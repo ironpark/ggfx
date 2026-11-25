@@ -111,8 +111,10 @@ func (t *fakeTexture) Update(r image.Rectangle, p []byte, stride int) error {
 	return t.dev.failure("texture-update")
 }
 
-func (t *fakeTexture) Clear([4]float32) error {
-	return errors.New("fake: Clear is not used")
+// Clear records the color of the call.
+func (t *fakeTexture) Clear(c [4]float32) error {
+	t.dev.record("%s clear %v", t.name, c)
+	return t.dev.failure("texture-clear")
 }
 
 // Read returns the bytes that the test prepared, or zeros of the wanted length.

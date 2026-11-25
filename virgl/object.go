@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"image"
 	"slices"
 
 	"github.com/ironpark/ggfx/internal/gpu3d"
@@ -123,12 +124,16 @@ func (k *objectCounts) removeAll(objects map[uint32]any) {
 	}
 }
 
-// subContext holds the objects and the bound objects of one sub-context.
+// subContext holds the objects, the bound objects, and the render state of one sub-context.
 type subContext struct {
 	objects                                map[uint32]any
-	counts                                 *objectCounts // the connection totals
-	blend, rasterizer, dsa, vertexElements uint32        // bound handles, 0 is none
-	shaders                                [6]uint32     // bound shader handles by stage
+	counts                                 *objectCounts                 // the connection totals
+	blend, rasterizer, dsa, vertexElements uint32                        // bound handles, 0 is none
+	shaders                                [6]uint32                     // bound shader handles by stage
+	framebuffer                            struct{ color, depth uint32 } // surface handles, 0 is none
+	viewport                               [6]float32                    // scale x, y, z and translate x, y, z of viewport 0
+	scissor                                image.Rectangle               // scissor 0, kept when scissorSet is true
+	scissorSet                             bool
 }
 
 // contextTable holds the sub-contexts of one connection, the current one, and the connection totals.
