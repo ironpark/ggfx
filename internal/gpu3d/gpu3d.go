@@ -1,0 +1,531 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Package gpu3d holds plain 3D descriptors and the Device interface.
+package gpu3d
+
+import (
+	"errors"
+	"fmt"
+	"image"
+	"math"
+)
+
+// Limits of the descriptors. Each value is an inclusive bound.
+const (
+	maxBufferBytes     = 256 << 20 // largest buffer, in bytes
+	maxTextureSide     = 8192      // largest texture width and height
+	maxTextureBytes    = 256 << 20 // largest texture, Width*Height*4
+	maxShaderBytes     = 1 << 20   // largest shader source, in bytes
+	maxAttributes      = 16        // attributes of one pipeline
+	maxAttributeSlot   = 15        // shader input slot
+	maxAttributeBuffer = 15        // vertex buffer index
+	maxAttributeOffset = 2047      // byte offset in a vertex
+	maxBlendMask       = 15        // four color bits
+	maxBlendOp         = 4         // largest blend operation
+	maxCullFace        = 2         // 0 none, 1 front, 2 back
+	maxVertexBuffers   = 16        // vertex buffers of one draw
+	maxVertexStride    = 2048      // bytes between two vertices
+	maxVertexOffset    = 256 << 20 // byte offset of a vertex buffer
+	maxConstBytes      = 65536     // shader constants, in bytes
+	maxScissorSide     = 8192      // largest scissor corner coordinate
+	minViewportOrigin  = -32768    // smallest viewport X and Y
+	maxViewportOrigin  = 32767     // largest viewport X and Y
+	maxViewportSide    = 32768     // largest viewport W and H
+	maxDrawCount       = 1 << 24   // vertices or indexes of one draw
+	maxBaseVertex      = 1 << 24   // magnitude of the base vertex
+	maxFirstPlusCount  = 1<<31 - 1 // largest First plus Count
+)
+
+// Format is the layout of one texel or one vertex element.
+type Format uint8
+
+const (
+	// FormatUnknown is the zero value. No resource accepts it.
+	FormatUnknown Format = iota
+	// FormatRGBA8 is four unsigned bytes in R, G, B, A order.
+	FormatRGBA8
+	// FormatBGRA8 is four unsigned bytes in B, G, R, A order.
+	FormatBGRA8
+	// FormatRGBX8 is FormatRGBA8 with an unused alpha byte.
+	FormatRGBX8
+	// FormatBGRX8 is FormatBGRA8 with an unused alpha byte.
+	FormatBGRX8
+	// FormatR32F is one 32-bit float.
+	FormatR32F
+	// FormatRG32F is two 32-bit floats.
+	FormatRG32F
+	// FormatRGB32F is three 32-bit floats.
+	FormatRGB32F
+	// FormatRGBA32F is four 32-bit floats.
+	FormatRGBA32F
+	// FormatRGBA8Vertex is 4 normalized bytes as a vertex attribute.
+	FormatRGBA8Vertex
+)
+
+// Size returns the number of bytes of one element of f, or 0 for an unknown format.
+func (f Format) Size() int {
+	switch f {
+	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR32F, FormatRGBA8Vertex:
+		return 4
+	case FormatRG32F:
+		return 8
+	case FormatRGB32F:
+		return 12
+	case FormatRGBA32F:
+		return 16
+	}
+	return 0
+}
+
+// Color reports whether f is a color format that a texture can use.
+func (f Format) Color() bool {
+	switch f {
+	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8:
+		return true
+	}
+	return false
+}
+
+// Vertex reports whether f is a format that a vertex attribute can use.
+func (f Format) Vertex() bool {
+	switch f {
+	case FormatR32F, FormatRG32F, FormatRGB32F, FormatRGBA32F, FormatRGBA8Vertex:
+		return true
+	}
+	return false
+}
+
+// Usage is a set of bits that tells how a resource is bound.
+type Usage uint8
+
+const (
+	// UsageVertex binds a buffer as vertex data.
+	UsageVertex Usage = 1 << iota
+	// UsageIndex binds a buffer as index data.
+	UsageIndex
+	// UsageConstant binds a buffer as shader constants.
+	UsageConstant
+	// UsageRenderTarget lets a draw or a clear write a texture.
+	UsageRenderTarget
+	// UsageSampled lets a shader read a texture.
+	UsageSampled
+)
+
+// BufferDesc describes a buffer.
+type BufferDesc struct {
+	Size  int   // size in bytes
+	Usage Usage // binding bits
+}
+
+// TextureDesc describes a 2D texture with one mip level.
+type TextureDesc struct {
+	Width, Height int    // size in texels
+	Format        Format // a color format
+	Usage         Usage  // render target and sampled bits only
+}
+
+// Attribute maps one vertex element to a shader input slot.
+type Attribute struct {
+	Slot   int    // shader input slot, 0 to 15
+	Buffer int    // vertex buffer index, 0 to 15
+	Offset int    // byte offset in the vertex, 0 to 2047
+	Format Format // a vertex format
+}
+
+// Blend is the blend state of a pipeline. The factors and operations are virgl numbers.
+type Blend struct {
+	Enable                                 bool  // blending is on
+	SrcRGB, DstRGB, OpRGB, SrcA, DstA, OpA uint8 // the virgl numbers
+	WriteMask                              uint8 // bit 0 R to bit 3 A
+}
+
+// PipelineDesc describes a shader pair and its fixed state.
+type PipelineDesc struct {
+	VertexHLSL, FragmentHLSL   string      // shader source, not empty, at most 1 MiB
+	VertexEntry, FragmentEntry string      // entry point names, not empty
+	Attributes                 []Attribute // at most 16 attributes with distinct slots
+	Blend                      Blend       // blend state
+	CullFace                   uint8       // 0 none, 1 front, 2 back
+	FrontCCW                   bool        // front faces are counterclockwise
+	Scissor                    bool        // scissor in rows of the target
+}
+
+// Viewport maps clip space to the target.
+type Viewport struct {
+	X, Y       float32 // origin, -32768 to 32767
+	W, H       float32 // size, 0 to 32768
+	MinZ, MaxZ float32 // depth range, 0 to 1 with MinZ at most MaxZ
+}
+
+// VertexBuffer binds a buffer to one vertex buffer index.
+type VertexBuffer struct {
+	Buffer Buffer // source buffer, not nil
+	Stride int    // bytes between two vertices, 0 to 2048
+	Offset int    // byte offset of the first vertex, 0 to 256 MiB
+}
+
+// DrawCall describes one draw into a target.
+type DrawCall struct {
+	Target        Texture         // render target, not nil
+	Pipeline      Pipeline        // shaders and fixed state, not nil
+	VertexBuffers []VertexBuffer  // at most 16
+	IndexBuffer   Buffer          // nil for a draw without indexes
+	IndexSize     int             // 2 or 4 when IndexBuffer is set
+	IndexOffset   int             // byte offset of the first index
+	VSConstants   []byte          // multiple of 16, at most 65536 bytes
+	FSConstants   []byte          // multiple of 16, at most 65536 bytes
+	Viewport      Viewport        // viewport of the draw
+	Scissor       image.Rectangle // scissor in rows of the target
+	First, Count  int             // first vertex and vertex count
+	BaseVertex    int             // added to each index
+}
+
+// Buffer is a GPU buffer.
+type Buffer interface {
+	// Update copies p to the buffer at byte offset off.
+	Update(off int, p []byte) error
+	// Close releases the buffer.
+	Close()
+}
+
+// Texture is a GPU texture.
+type Texture interface {
+	// Update copies p to the rectangle r. Stride is the row length of p in bytes.
+	Update(r image.Rectangle, p []byte, stride int) error
+	// Clear sets every texel to the color c.
+	Clear(c [4]float32) error
+	// Read returns the rectangle r with rows of stride bytes.
+	Read(r image.Rectangle, stride int) ([]byte, error)
+	// Close releases the texture.
+	Close()
+}
+
+// Pipeline is a compiled shader pair with its fixed state.
+type Pipeline interface {
+	// Close releases the pipeline.
+	Close()
+}
+
+// Device draws with one GPU adapter.
+type Device interface {
+	// AdapterName returns the name of the adapter.
+	AdapterName() string
+	// NewBuffer creates a buffer that matches the descriptor.
+	NewBuffer(BufferDesc) (Buffer, error)
+	// NewTexture creates a texture that matches the descriptor.
+	NewTexture(TextureDesc) (Texture, error)
+	// NewPipeline compiles the shaders of the descriptor.
+	NewPipeline(PipelineDesc) (Pipeline, error)
+	// Draw runs one draw call.
+	Draw(DrawCall) error
+	// Close releases the device.
+	Close()
+}
+
+// Validate reports whether d can create a buffer.
+func (d BufferDesc) Validate() error {
+	if err := validateRange("BufferDesc.Size", d.Size, 1, maxBufferBytes); err != nil {
+		return err
+	}
+	if d.Usage == 0 {
+		return errors.New("gpu3d: BufferDesc.Usage is 0, set at least one bit")
+	}
+	if d.Usage&^(UsageVertex|UsageIndex|UsageConstant) != 0 {
+		return fmt.Errorf("gpu3d: BufferDesc.Usage %#x has a bit that a buffer cannot use", d.Usage)
+	}
+	return nil
+}
+
+// Validate reports whether d can create a texture.
+func (d TextureDesc) Validate() error {
+	if err := validateRange("TextureDesc.Width", d.Width, 1, maxTextureSide); err != nil {
+		return err
+	}
+	if err := validateRange("TextureDesc.Height", d.Height, 1, maxTextureSide); err != nil {
+		return err
+	}
+	if !d.Format.Color() {
+		return fmt.Errorf("gpu3d: TextureDesc.Format %d is not a color format", d.Format)
+	}
+	if d.Usage == 0 {
+		return errors.New("gpu3d: TextureDesc.Usage is 0, set at least one bit")
+	}
+	if d.Usage&^(UsageRenderTarget|UsageSampled) != 0 {
+		return fmt.Errorf("gpu3d: TextureDesc.Usage %#x has a bit that a texture cannot use", d.Usage)
+	}
+	if size := d.Width * d.Height * 4; size > maxTextureBytes {
+		return fmt.Errorf("gpu3d: TextureDesc.Width*Height*4 is %d bytes, the limit is %d", size, maxTextureBytes)
+	}
+	return nil
+}
+
+// Validate reports whether a is a valid vertex attribute.
+func (a Attribute) Validate() error {
+	if err := validateRange("Attribute.Slot", a.Slot, 0, maxAttributeSlot); err != nil {
+		return err
+	}
+	if err := validateRange("Attribute.Buffer", a.Buffer, 0, maxAttributeBuffer); err != nil {
+		return err
+	}
+	if err := validateRange("Attribute.Offset", a.Offset, 0, maxAttributeOffset); err != nil {
+		return err
+	}
+	if !a.Format.Vertex() {
+		return fmt.Errorf("gpu3d: Attribute.Format %d is not a vertex format", a.Format)
+	}
+	return nil
+}
+
+// Validate reports whether b is a valid blend state.
+// It reads the factors and operations only when Enable is true.
+func (b Blend) Validate() error {
+	if err := validateRange("Blend.WriteMask", int(b.WriteMask), 0, maxBlendMask); err != nil {
+		return err
+	}
+	if !b.Enable {
+		return nil
+	}
+	factors := []struct {
+		field string
+		value uint8
+	}{
+		{"Blend.SrcRGB", b.SrcRGB},
+		{"Blend.DstRGB", b.DstRGB},
+		{"Blend.SrcA", b.SrcA},
+		{"Blend.DstA", b.DstA},
+	}
+	for _, f := range factors {
+		if err := validateBlendFactor(f.field, f.value); err != nil {
+			return err
+		}
+	}
+	ops := []struct {
+		field string
+		value uint8
+	}{
+		{"Blend.OpRGB", b.OpRGB},
+		{"Blend.OpA", b.OpA},
+	}
+	for _, op := range ops {
+		if err := validateRange(op.field, int(op.value), 0, maxBlendOp); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Validate reports whether p can create a pipeline.
+func (p PipelineDesc) Validate() error {
+	if err := validateShader("PipelineDesc.VertexHLSL", p.VertexHLSL); err != nil {
+		return err
+	}
+	if err := validateShader("PipelineDesc.FragmentHLSL", p.FragmentHLSL); err != nil {
+		return err
+	}
+	if p.VertexEntry == "" {
+		return errors.New("gpu3d: PipelineDesc.VertexEntry is empty")
+	}
+	if p.FragmentEntry == "" {
+		return errors.New("gpu3d: PipelineDesc.FragmentEntry is empty")
+	}
+	if len(p.Attributes) > maxAttributes {
+		return fmt.Errorf("gpu3d: PipelineDesc.Attributes has %d entries, the limit is %d", len(p.Attributes), maxAttributes)
+	}
+	var used uint16 // bit n is set when slot n is taken
+	for _, a := range p.Attributes {
+		if err := a.Validate(); err != nil {
+			return err
+		}
+		bit := uint16(1) << a.Slot
+		if used&bit != 0 {
+			return fmt.Errorf("gpu3d: Attribute.Slot %d is used by two attributes", a.Slot)
+		}
+		used |= bit
+	}
+	if err := p.Blend.Validate(); err != nil {
+		return err
+	}
+	return validateRange("PipelineDesc.CullFace", int(p.CullFace), 0, maxCullFace)
+}
+
+// Validate reports whether v is a valid viewport.
+func (v Viewport) Validate() error {
+	finite := []struct {
+		field string
+		value float32
+	}{
+		{"Viewport.X", v.X},
+		{"Viewport.Y", v.Y},
+		{"Viewport.W", v.W},
+		{"Viewport.H", v.H},
+		{"Viewport.MinZ", v.MinZ},
+		{"Viewport.MaxZ", v.MaxZ},
+	}
+	for _, f := range finite {
+		if math.IsNaN(float64(f.value)) || math.IsInf(float64(f.value), 0) {
+			return fmt.Errorf("gpu3d: %s %g is not finite", f.field, f.value)
+		}
+	}
+	if err := validateFloat("Viewport.X", v.X, minViewportOrigin, maxViewportOrigin); err != nil {
+		return err
+	}
+	if err := validateFloat("Viewport.Y", v.Y, minViewportOrigin, maxViewportOrigin); err != nil {
+		return err
+	}
+	if err := validateFloat("Viewport.W", v.W, 0, maxViewportSide); err != nil {
+		return err
+	}
+	if err := validateFloat("Viewport.H", v.H, 0, maxViewportSide); err != nil {
+		return err
+	}
+	if err := validateFloat("Viewport.MinZ", v.MinZ, 0, 1); err != nil {
+		return err
+	}
+	if err := validateFloat("Viewport.MaxZ", v.MaxZ, 0, 1); err != nil {
+		return err
+	}
+	if v.MinZ > v.MaxZ {
+		return fmt.Errorf("gpu3d: Viewport.MinZ %g is above Viewport.MaxZ %g", v.MinZ, v.MaxZ)
+	}
+	return nil
+}
+
+// Validate reports whether b is a valid vertex buffer binding.
+func (b VertexBuffer) Validate() error {
+	if b.Buffer == nil {
+		return errors.New("gpu3d: VertexBuffer.Buffer is nil")
+	}
+	if err := validateRange("VertexBuffer.Stride", b.Stride, 0, maxVertexStride); err != nil {
+		return err
+	}
+	return validateRange("VertexBuffer.Offset", b.Offset, 0, maxVertexOffset)
+}
+
+// Validate reports whether c is a valid draw. It detects a nil
+// interface only. A typed nil that is stored in an interface passes.
+func (c DrawCall) Validate() error {
+	if c.Target == nil {
+		return errors.New("gpu3d: DrawCall.Target is nil")
+	}
+	if c.Pipeline == nil {
+		return errors.New("gpu3d: DrawCall.Pipeline is nil")
+	}
+	if len(c.VertexBuffers) > maxVertexBuffers {
+		return fmt.Errorf("gpu3d: DrawCall.VertexBuffers has %d entries, the limit is %d", len(c.VertexBuffers), maxVertexBuffers)
+	}
+	for _, vb := range c.VertexBuffers {
+		if err := vb.Validate(); err != nil {
+			return err
+		}
+	}
+	if c.IndexBuffer != nil && c.IndexSize != 2 && c.IndexSize != 4 {
+		return fmt.Errorf("gpu3d: DrawCall.IndexSize %d is not 2 or 4", c.IndexSize)
+	}
+	if c.IndexOffset < 0 {
+		return fmt.Errorf("gpu3d: DrawCall.IndexOffset %d is negative", c.IndexOffset)
+	}
+	if c.IndexBuffer != nil && c.IndexOffset%c.IndexSize != 0 {
+		return fmt.Errorf("gpu3d: DrawCall.IndexOffset %d is not a multiple of DrawCall.IndexSize %d", c.IndexOffset, c.IndexSize)
+	}
+	if err := validateConstants("DrawCall.VSConstants", c.VSConstants); err != nil {
+		return err
+	}
+	if err := validateConstants("DrawCall.FSConstants", c.FSConstants); err != nil {
+		return err
+	}
+	if err := c.Viewport.Validate(); err != nil {
+		return err
+	}
+	if err := validateScissor(c.Scissor); err != nil {
+		return err
+	}
+	if err := validateRange("DrawCall.Count", c.Count, 0, maxDrawCount); err != nil {
+		return err
+	}
+	if c.First < 0 {
+		return fmt.Errorf("gpu3d: DrawCall.First %d is negative", c.First)
+	}
+	if end := int64(c.First) + int64(c.Count); end > maxFirstPlusCount {
+		return fmt.Errorf("gpu3d: DrawCall.First+Count is %d, the limit is %d", end, maxFirstPlusCount)
+	}
+	return validateRange("DrawCall.BaseVertex", c.BaseVertex, -maxBaseVertex, maxBaseVertex)
+}
+
+// validateRange returns an error that names field when v is outside lo to hi.
+func validateRange(field string, v, lo, hi int) error {
+	if v < lo || v > hi {
+		return fmt.Errorf("gpu3d: %s %d is outside %d to %d", field, v, lo, hi)
+	}
+	return nil
+}
+
+// validateFloat returns an error that names field when v is outside lo to hi.
+// The caller confirms that v is finite.
+func validateFloat(field string, v, lo, hi float32) error {
+	if v < lo || v > hi {
+		return fmt.Errorf("gpu3d: %s %g is outside %g to %g", field, v, lo, hi)
+	}
+	return nil
+}
+
+// validateShader returns an error when a shader source is empty or too large.
+func validateShader(field, text string) error {
+	if text == "" {
+		return fmt.Errorf("gpu3d: %s is empty", field)
+	}
+	if len(text) > maxShaderBytes {
+		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(text), maxShaderBytes)
+	}
+	return nil
+}
+
+// validateBlendFactor returns an error when f is not an accepted
+// single-source virgl blend factor.
+func validateBlendFactor(field string, f uint8) error {
+	if (f >= 1 && f <= 8) || (f >= 0x11 && f <= 0x15) || f == 0x17 || f == 0x18 {
+		return nil
+	}
+	switch f {
+	case 9, 10, 0x19, 0x1a:
+		return fmt.Errorf("gpu3d: %s %#x is a two-source factor, which is not accepted", field, f)
+	}
+	return fmt.Errorf("gpu3d: %s %#x is not an accepted blend factor", field, f)
+}
+
+// validateConstants returns an error when a constant block is not a
+// multiple of 16 bytes or is larger than the limit.
+func validateConstants(field string, b []byte) error {
+	if len(b)%16 != 0 {
+		return fmt.Errorf("gpu3d: %s has %d bytes, which is not a multiple of 16", field, len(b))
+	}
+	if len(b) > maxConstBytes {
+		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(b), maxConstBytes)
+	}
+	return nil
+}
+
+// validateScissor returns an error when r is not a valid scissor rectangle.
+func validateScissor(r image.Rectangle) error {
+	if r.Min.X < 0 || r.Min.Y < 0 {
+		return fmt.Errorf("gpu3d: DrawCall.Scissor min %v is negative", r.Min)
+	}
+	if r.Min.X > r.Max.X || r.Min.Y > r.Max.Y {
+		return fmt.Errorf("gpu3d: DrawCall.Scissor min %v is above max %v", r.Min, r.Max)
+	}
+	if r.Max.X > maxScissorSide || r.Max.Y > maxScissorSide {
+		return fmt.Errorf("gpu3d: DrawCall.Scissor max %v is above %d", r.Max, maxScissorSide)
+	}
+	return nil
+}

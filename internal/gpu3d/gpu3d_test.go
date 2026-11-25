@@ -1,0 +1,625 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package gpu3d
+
+import (
+	"image"
+	"math"
+	"strings"
+	"testing"
+)
+
+// fakeBuffer, fakeTexture, fakePipeline, and fakeDevice implement the
+// interfaces without a backend. The validation tests use them as
+// non-nil resources.
+type fakeBuffer struct{}
+
+func (fakeBuffer) Update(off int, p []byte) error { return nil }
+func (fakeBuffer) Close()                         {}
+
+type fakeTexture struct{}
+
+func (fakeTexture) Update(r image.Rectangle, p []byte, stride int) error { return nil }
+func (fakeTexture) Clear(c [4]float32) error                             { return nil }
+func (fakeTexture) Read(r image.Rectangle, stride int) ([]byte, error)   { return nil, nil }
+func (fakeTexture) Close()                                               {}
+
+type fakePipeline struct{}
+
+func (fakePipeline) Close() {}
+
+type fakeDevice struct{}
+
+func (fakeDevice) AdapterName() string                        { return "fake" }
+func (fakeDevice) NewBuffer(BufferDesc) (Buffer, error)       { return fakeBuffer{}, nil }
+func (fakeDevice) NewTexture(TextureDesc) (Texture, error)    { return fakeTexture{}, nil }
+func (fakeDevice) NewPipeline(PipelineDesc) (Pipeline, error) { return fakePipeline{}, nil }
+func (fakeDevice) Draw(DrawCall) error                        { return nil }
+func (fakeDevice) Close()                                     {}
+
+// The compiler confirms that the fakes implement the interfaces.
+var (
+	_ Buffer   = fakeBuffer{}
+	_ Texture  = fakeTexture{}
+	_ Pipeline = fakePipeline{}
+	_ Device   = fakeDevice{}
+)
+
+// validator is implemented by every descriptor.
+type validator interface{ Validate() error }
+
+// editCase changes a valid value and names the field that must be reported.
+type editCase[T validator] struct {
+	name  string
+	edit  func(*T) // nil keeps the valid value
+	field string   // empty when the edited value must be valid
+}
+
+// runEditCases applies each edit to a copy of base and calls Validate.
+func runEditCases[T validator](t *testing.T, base T, cases []editCase[T]) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := base
+			if tc.edit != nil {
+				tc.edit(&v)
+			}
+			expectError(t, v.Validate(), tc.field)
+		})
+	}
+}
+
+// expectError fails the test when err does not match field.
+// An empty field means that err must be nil.
+func expectError(t *testing.T, err error, field string) {
+	t.Helper()
+	if field == "" {
+		if err != nil {
+			t.Fatalf("got error %q, want nil", err)
+		}
+		return
+	}
+	if err == nil {
+		t.Fatalf("got nil, want an error that names %s", field)
+	}
+	if !strings.HasPrefix(err.Error(), "gpu3d: ") {
+		t.Errorf("error %q does not start with %q", err, "gpu3d: ")
+	}
+	if !strings.Contains(err.Error(), field) {
+		t.Errorf("error %q does not name %s", err, field)
+	}
+}
+
+// validPipeline returns a pipeline that passes Validate.
+func validPipeline() PipelineDesc {
+	return PipelineDesc{
+		VertexHLSL:    "vs",
+		FragmentHLSL:  "fs",
+		VertexEntry:   "vs_main",
+		FragmentEntry: "fs_main",
+		Attributes:    []Attribute{{Slot: 0, Buffer: 0, Offset: 0, Format: FormatRGB32F}},
+	}
+}
+
+// validDrawCall returns a draw that passes Validate.
+func validDrawCall() DrawCall {
+	return DrawCall{
+		Target:        fakeTexture{},
+		Pipeline:      fakePipeline{},
+		VertexBuffers: []VertexBuffer{{Buffer: fakeBuffer{}, Stride: 16, Offset: 0}},
+		Viewport:      Viewport{W: 64, H: 64, MinZ: 0, MaxZ: 1},
+		Scissor:       image.Rect(0, 0, 64, 64),
+		First:         0,
+		Count:         3,
+		BaseVertex:    0,
+	}
+}
+
+// manyAttributes returns n attributes. Attribute i uses slot i % 16.
+func manyAttributes(n int) []Attribute {
+	attrs := make([]Attribute, n)
+	for i := range attrs {
+		attrs[i] = Attribute{Slot: i % 16, Buffer: 0, Offset: 0, Format: FormatRGB32F}
+	}
+	return attrs
+}
+
+// manyVertexBuffers returns n valid vertex buffers.
+func manyVertexBuffers(n int) []VertexBuffer {
+	vbs := make([]VertexBuffer, n)
+	for i := range vbs {
+		vbs[i] = VertexBuffer{Buffer: fakeBuffer{}, Stride: 16, Offset: 0}
+	}
+	return vbs
+}
+
+// withIndex returns an edit that binds an index buffer with a size and an offset.
+func withIndex(size, offset int) func(*DrawCall) {
+	return func(c *DrawCall) {
+		c.IndexBuffer = fakeBuffer{}
+		c.IndexSize = size
+		c.IndexOffset = offset
+	}
+}
+
+// blendFactorFields lists the four factor fields of Blend.
+var blendFactorFields = []struct {
+	field string
+	set   func(*Blend, uint8)
+}{
+	{"Blend.SrcRGB", func(b *Blend, v uint8) { b.SrcRGB = v }},
+	{"Blend.DstRGB", func(b *Blend, v uint8) { b.DstRGB = v }},
+	{"Blend.SrcA", func(b *Blend, v uint8) { b.SrcA = v }},
+	{"Blend.DstA", func(b *Blend, v uint8) { b.DstA = v }},
+}
+
+// setTo returns an edit that stores v with set.
+func setTo(set func(*Blend, uint8), v uint8) func(*Blend) {
+	return func(b *Blend) { set(b, v) }
+}
+
+// TestFakesImplementInterfaces calls the fakes through the interfaces.
+func TestFakesImplementInterfaces(t *testing.T) {
+	var d Device = fakeDevice{}
+	if d.AdapterName() == "" {
+		t.Fatal("AdapterName is empty")
+	}
+	buf, err := d.NewBuffer(BufferDesc{Size: 16, Usage: UsageVertex})
+	if err != nil || buf == nil {
+		t.Fatalf("NewBuffer = %v, %v; want a buffer and nil", buf, err)
+	}
+	buf.Close()
+	tex, err := d.NewTexture(TextureDesc{Width: 1, Height: 1, Format: FormatRGBA8, Usage: UsageSampled})
+	if err != nil || tex == nil {
+		t.Fatalf("NewTexture = %v, %v; want a texture and nil", tex, err)
+	}
+	tex.Close()
+	pipe, err := d.NewPipeline(validPipeline())
+	if err != nil || pipe == nil {
+		t.Fatalf("NewPipeline = %v, %v; want a pipeline and nil", pipe, err)
+	}
+	pipe.Close()
+	if err := d.Draw(validDrawCall()); err != nil {
+		t.Fatalf("Draw = %v, want nil", err)
+	}
+	d.Close()
+}
+
+// TestFormatSize tests the byte size of every format.
+func TestFormatSize(t *testing.T) {
+	tests := []struct {
+		name string
+		f    Format
+		want int
+	}{
+		{"unknown", FormatUnknown, 0},
+		{"rgba8", FormatRGBA8, 4},
+		{"bgra8", FormatBGRA8, 4},
+		{"rgbx8", FormatRGBX8, 4},
+		{"bgrx8", FormatBGRX8, 4},
+		{"r32f", FormatR32F, 4},
+		{"rg32f", FormatRG32F, 8},
+		{"rgb32f", FormatRGB32F, 12},
+		{"rgba32f", FormatRGBA32F, 16},
+		{"rgba8 vertex", FormatRGBA8Vertex, 4},
+		{"invalid 255", Format(255), 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.f.Size(); got != tc.want {
+				t.Errorf("Format(%d).Size() = %d, want %d", tc.f, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestFormatClasses tests which formats are color formats and vertex formats.
+func TestFormatClasses(t *testing.T) {
+	tests := []struct {
+		name   string
+		f      Format
+		color  bool
+		vertex bool
+	}{
+		{"unknown", FormatUnknown, false, false},
+		{"rgba8", FormatRGBA8, true, false},
+		{"bgra8", FormatBGRA8, true, false},
+		{"rgbx8", FormatRGBX8, true, false},
+		{"bgrx8", FormatBGRX8, true, false},
+		{"r32f", FormatR32F, false, true},
+		{"rg32f", FormatRG32F, false, true},
+		{"rgb32f", FormatRGB32F, false, true},
+		{"rgba32f", FormatRGBA32F, false, true},
+		{"rgba8 vertex", FormatRGBA8Vertex, false, true},
+		{"invalid 255", Format(255), false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.f.Color(); got != tc.color {
+				t.Errorf("Format(%d).Color() = %v, want %v", tc.f, got, tc.color)
+			}
+			if got := tc.f.Vertex(); got != tc.vertex {
+				t.Errorf("Format(%d).Vertex() = %v, want %v", tc.f, got, tc.vertex)
+			}
+		})
+	}
+}
+
+func TestBufferDescValidate(t *testing.T) {
+	runEditCases(t, BufferDesc{Size: 1024, Usage: UsageVertex}, []editCase[BufferDesc]{
+		{name: "base"},
+		{name: "size smallest", edit: func(d *BufferDesc) { d.Size = 1 }},
+		{name: "size largest", edit: func(d *BufferDesc) { d.Size = 268435456 }},
+		{name: "size zero", edit: func(d *BufferDesc) { d.Size = 0 }, field: "BufferDesc.Size"},
+		{name: "size above largest", edit: func(d *BufferDesc) { d.Size = 268435457 }, field: "BufferDesc.Size"},
+		{name: "size negative", edit: func(d *BufferDesc) { d.Size = -1 }, field: "BufferDesc.Size"},
+		{name: "usage smallest vertex", edit: func(d *BufferDesc) { d.Usage = UsageVertex }},
+		{name: "usage largest all buffer bits", edit: func(d *BufferDesc) { d.Usage = UsageVertex | UsageIndex | UsageConstant }},
+		{name: "usage zero", edit: func(d *BufferDesc) { d.Usage = 0 }, field: "BufferDesc.Usage"},
+		{name: "usage render target", edit: func(d *BufferDesc) { d.Usage = UsageRenderTarget }, field: "BufferDesc.Usage"},
+		{name: "usage sampled", edit: func(d *BufferDesc) { d.Usage = UsageSampled }, field: "BufferDesc.Usage"},
+		{name: "usage bit above sampled", edit: func(d *BufferDesc) { d.Usage = 0x20 }, field: "BufferDesc.Usage"},
+		{name: "usage top bit", edit: func(d *BufferDesc) { d.Usage = 0x80 }, field: "BufferDesc.Usage"},
+	})
+}
+
+func TestTextureDescValidate(t *testing.T) {
+	runEditCases(t, TextureDesc{Width: 64, Height: 64, Format: FormatRGBA8, Usage: UsageSampled}, []editCase[TextureDesc]{
+		{name: "base"},
+		{name: "width smallest", edit: func(d *TextureDesc) { d.Width = 1 }},
+		{name: "width largest", edit: func(d *TextureDesc) { d.Width = 8192 }},
+		{name: "width zero", edit: func(d *TextureDesc) { d.Width = 0 }, field: "TextureDesc.Width"},
+		{name: "width above largest", edit: func(d *TextureDesc) { d.Width = 8193 }, field: "TextureDesc.Width"},
+		{name: "width negative", edit: func(d *TextureDesc) { d.Width = -1 }, field: "TextureDesc.Width"},
+		{name: "height smallest", edit: func(d *TextureDesc) { d.Height = 1 }},
+		{name: "height largest", edit: func(d *TextureDesc) { d.Height = 8192 }},
+		{name: "height zero", edit: func(d *TextureDesc) { d.Height = 0 }, field: "TextureDesc.Height"},
+		{name: "height above largest", edit: func(d *TextureDesc) { d.Height = 8193 }, field: "TextureDesc.Height"},
+		{name: "height negative", edit: func(d *TextureDesc) { d.Height = -1 }, field: "TextureDesc.Height"},
+		{name: "format bgra8", edit: func(d *TextureDesc) { d.Format = FormatBGRA8 }},
+		{name: "format rgbx8", edit: func(d *TextureDesc) { d.Format = FormatRGBX8 }},
+		{name: "format bgrx8", edit: func(d *TextureDesc) { d.Format = FormatBGRX8 }},
+		{name: "format r32f", edit: func(d *TextureDesc) { d.Format = FormatR32F }, field: "TextureDesc.Format"},
+		{name: "format rgba8 vertex", edit: func(d *TextureDesc) { d.Format = FormatRGBA8Vertex }, field: "TextureDesc.Format"},
+		{name: "format unknown", edit: func(d *TextureDesc) { d.Format = FormatUnknown }, field: "TextureDesc.Format"},
+		{name: "format 255", edit: func(d *TextureDesc) { d.Format = Format(255) }, field: "TextureDesc.Format"},
+		{name: "usage render target", edit: func(d *TextureDesc) { d.Usage = UsageRenderTarget }},
+		{name: "usage both allowed bits", edit: func(d *TextureDesc) { d.Usage = UsageRenderTarget | UsageSampled }},
+		{name: "usage zero", edit: func(d *TextureDesc) { d.Usage = 0 }, field: "TextureDesc.Usage"},
+		{name: "usage vertex", edit: func(d *TextureDesc) { d.Usage = UsageVertex }, field: "TextureDesc.Usage"},
+		{name: "usage index", edit: func(d *TextureDesc) { d.Usage = UsageIndex }, field: "TextureDesc.Usage"},
+		{name: "usage constant", edit: func(d *TextureDesc) { d.Usage = UsageConstant }, field: "TextureDesc.Usage"},
+		{name: "usage bit above sampled", edit: func(d *TextureDesc) { d.Usage = 0x20 }, field: "TextureDesc.Usage"},
+	})
+}
+
+// TestTextureDescMaxBytes tests the 256 MiB limit at its largest accepted size.
+func TestTextureDescMaxBytes(t *testing.T) {
+	// 8192 x 8192 x 4 is exactly 268435456 bytes.
+	for _, f := range []Format{FormatRGBA8, FormatBGRX8} {
+		d := TextureDesc{Width: 8192, Height: 8192, Format: f, Usage: UsageSampled}
+		expectError(t, d.Validate(), "")
+	}
+	d := TextureDesc{Width: 8192, Height: 8193, Format: FormatRGBA8, Usage: UsageSampled}
+	expectError(t, d.Validate(), "TextureDesc.Height")
+}
+
+func TestAttributeValidate(t *testing.T) {
+	runEditCases(t, Attribute{Slot: 0, Buffer: 0, Offset: 0, Format: FormatRGB32F}, []editCase[Attribute]{
+		{name: "base"},
+		{name: "slot largest", edit: func(a *Attribute) { a.Slot = 15 }},
+		{name: "slot above largest", edit: func(a *Attribute) { a.Slot = 16 }, field: "Attribute.Slot"},
+		{name: "slot negative", edit: func(a *Attribute) { a.Slot = -1 }, field: "Attribute.Slot"},
+		{name: "buffer largest", edit: func(a *Attribute) { a.Buffer = 15 }},
+		{name: "buffer above largest", edit: func(a *Attribute) { a.Buffer = 16 }, field: "Attribute.Buffer"},
+		{name: "buffer negative", edit: func(a *Attribute) { a.Buffer = -1 }, field: "Attribute.Buffer"},
+		{name: "offset largest", edit: func(a *Attribute) { a.Offset = 2047 }},
+		{name: "offset above largest", edit: func(a *Attribute) { a.Offset = 2048 }, field: "Attribute.Offset"},
+		{name: "offset negative", edit: func(a *Attribute) { a.Offset = -1 }, field: "Attribute.Offset"},
+		{name: "format r32f", edit: func(a *Attribute) { a.Format = FormatR32F }},
+		{name: "format rg32f", edit: func(a *Attribute) { a.Format = FormatRG32F }},
+		{name: "format rgba32f", edit: func(a *Attribute) { a.Format = FormatRGBA32F }},
+		{name: "format rgba8 vertex", edit: func(a *Attribute) { a.Format = FormatRGBA8Vertex }},
+		{name: "format rgba8 is a color format", edit: func(a *Attribute) { a.Format = FormatRGBA8 }, field: "Attribute.Format"},
+		{name: "format unknown", edit: func(a *Attribute) { a.Format = FormatUnknown }, field: "Attribute.Format"},
+		{name: "format 255", edit: func(a *Attribute) { a.Format = Format(255) }, field: "Attribute.Format"},
+	})
+}
+
+func TestBlendValidate(t *testing.T) {
+	base := Blend{Enable: true, SrcRGB: 1, DstRGB: 0x11, OpRGB: 0, SrcA: 1, DstA: 0x11, OpA: 0, WriteMask: 15}
+	cases := []editCase[Blend]{{name: "base"}}
+	for _, f := range blendFactorFields {
+		name := strings.TrimPrefix(f.field, "Blend.")
+		cases = append(cases,
+			editCase[Blend]{name: name + " smallest ONE", edit: setTo(f.set, 1)},
+			editCase[Blend]{name: name + " largest INV_CONST_ALPHA", edit: setTo(f.set, 0x18)},
+			editCase[Blend]{name: name + " zero", edit: setTo(f.set, 0), field: f.field},
+			editCase[Blend]{name: name + " gap 0x16", edit: setTo(f.set, 0x16), field: f.field},
+			editCase[Blend]{name: name + " above largest", edit: setTo(f.set, 0x1b), field: f.field},
+		)
+	}
+	cases = append(cases,
+		editCase[Blend]{name: "OpRGB smallest ADD", edit: func(b *Blend) { b.OpRGB = 0 }},
+		editCase[Blend]{name: "OpRGB largest MAX", edit: func(b *Blend) { b.OpRGB = 4 }},
+		editCase[Blend]{name: "OpRGB above largest", edit: func(b *Blend) { b.OpRGB = 5 }, field: "Blend.OpRGB"},
+		editCase[Blend]{name: "OpA smallest ADD", edit: func(b *Blend) { b.OpA = 0 }},
+		editCase[Blend]{name: "OpA largest MAX", edit: func(b *Blend) { b.OpA = 4 }},
+		editCase[Blend]{name: "OpA above largest", edit: func(b *Blend) { b.OpA = 5 }, field: "Blend.OpA"},
+		editCase[Blend]{name: "write mask smallest", edit: func(b *Blend) { b.WriteMask = 0 }},
+		editCase[Blend]{name: "write mask largest", edit: func(b *Blend) { b.WriteMask = 15 }},
+		editCase[Blend]{name: "write mask above largest", edit: func(b *Blend) { b.WriteMask = 16 }, field: "Blend.WriteMask"},
+		editCase[Blend]{name: "disabled reads no factor or operation", edit: func(b *Blend) {
+			*b = Blend{Enable: false, SrcRGB: 9, DstRGB: 0x16, OpRGB: 200, SrcA: 10, DstA: 0, OpA: 9, WriteMask: 15}
+		}},
+		editCase[Blend]{name: "disabled write mask above largest", edit: func(b *Blend) { *b = Blend{WriteMask: 16} }, field: "Blend.WriteMask"},
+	)
+	runEditCases(t, base, cases)
+}
+
+// TestBlendTwoSourceFactors tests that each two-source factor names its field.
+func TestBlendTwoSourceFactors(t *testing.T) {
+	values := []struct {
+		name  string
+		value uint8
+	}{
+		{"SRC1_COLOR", 9},
+		{"SRC1_ALPHA", 10},
+		{"INV_SRC1_COLOR", 0x19},
+		{"INV_SRC1_ALPHA", 0x1a},
+	}
+	for _, f := range blendFactorFields {
+		for _, v := range values {
+			t.Run(strings.TrimPrefix(f.field, "Blend.")+" "+v.name, func(t *testing.T) {
+				b := Blend{Enable: true, SrcRGB: 1, DstRGB: 1, SrcA: 1, DstA: 1, WriteMask: 15}
+				f.set(&b, v.value)
+				expectError(t, b.Validate(), f.field)
+			})
+		}
+	}
+}
+
+// TestBlendNumbers tests the virgl numbers of the blend factors and operations.
+// Each name is the Gallium enum name, and each number comes from the decoder card.
+func TestBlendNumbers(t *testing.T) {
+	factors := []struct {
+		name   string
+		value  uint8
+		accept bool
+	}{
+		{"PIPE_BLENDFACTOR_ONE", 1, true},
+		{"PIPE_BLENDFACTOR_SRC_COLOR", 2, true},
+		{"PIPE_BLENDFACTOR_SRC_ALPHA", 3, true},
+		{"PIPE_BLENDFACTOR_DST_ALPHA", 4, true},
+		{"PIPE_BLENDFACTOR_DST_COLOR", 5, true},
+		{"PIPE_BLENDFACTOR_SRC_ALPHA_SATURATE", 6, true},
+		{"PIPE_BLENDFACTOR_CONST_COLOR", 7, true},
+		{"PIPE_BLENDFACTOR_CONST_ALPHA", 8, true},
+		{"PIPE_BLENDFACTOR_SRC1_COLOR", 9, false},
+		{"PIPE_BLENDFACTOR_SRC1_ALPHA", 10, false},
+		{"PIPE_BLENDFACTOR_ZERO", 0x11, true},
+		{"PIPE_BLENDFACTOR_INV_SRC_COLOR", 0x12, true},
+		{"PIPE_BLENDFACTOR_INV_SRC_ALPHA", 0x13, true},
+		{"PIPE_BLENDFACTOR_INV_DST_ALPHA", 0x14, true},
+		{"PIPE_BLENDFACTOR_INV_DST_COLOR", 0x15, true},
+		{"PIPE_BLENDFACTOR_INV_CONST_COLOR", 0x17, true},
+		{"PIPE_BLENDFACTOR_INV_CONST_ALPHA", 0x18, true},
+		{"PIPE_BLENDFACTOR_INV_SRC1_COLOR", 0x19, false},
+		{"PIPE_BLENDFACTOR_INV_SRC1_ALPHA", 0x1a, false},
+	}
+	for _, f := range factors {
+		t.Run(f.name, func(t *testing.T) {
+			b := Blend{Enable: true, SrcRGB: f.value, DstRGB: 1, SrcA: 1, DstA: 1, WriteMask: 15}
+			field := ""
+			if !f.accept {
+				field = "Blend.SrcRGB"
+			}
+			expectError(t, b.Validate(), field)
+		})
+	}
+
+	ops := []struct {
+		name  string
+		value uint8
+	}{
+		{"PIPE_BLEND_ADD", 0},
+		{"PIPE_BLEND_SUBTRACT", 1},
+		{"PIPE_BLEND_REVERSE_SUBTRACT", 2},
+		{"PIPE_BLEND_MIN", 3},
+		{"PIPE_BLEND_MAX", 4},
+	}
+	for _, op := range ops {
+		t.Run(op.name, func(t *testing.T) {
+			b := Blend{Enable: true, SrcRGB: 1, DstRGB: 1, OpRGB: op.value, SrcA: 1, DstA: 1, OpA: op.value, WriteMask: 15}
+			expectError(t, b.Validate(), "")
+		})
+	}
+}
+
+func TestPipelineDescValidate(t *testing.T) {
+	runEditCases(t, validPipeline(), []editCase[PipelineDesc]{
+		{name: "base"},
+		{name: "vertex hlsl one byte", edit: func(p *PipelineDesc) { p.VertexHLSL = "v" }},
+		{name: "vertex hlsl 1 MiB", edit: func(p *PipelineDesc) { p.VertexHLSL = strings.Repeat("v", 1048576) }},
+		{name: "vertex hlsl 1 MiB plus one byte", edit: func(p *PipelineDesc) { p.VertexHLSL = strings.Repeat("v", 1048577) }, field: "PipelineDesc.VertexHLSL"},
+		{name: "vertex hlsl empty", edit: func(p *PipelineDesc) { p.VertexHLSL = "" }, field: "PipelineDesc.VertexHLSL"},
+		{name: "fragment hlsl one byte", edit: func(p *PipelineDesc) { p.FragmentHLSL = "f" }},
+		{name: "fragment hlsl 1 MiB", edit: func(p *PipelineDesc) { p.FragmentHLSL = strings.Repeat("f", 1048576) }},
+		{name: "fragment hlsl 1 MiB plus one byte", edit: func(p *PipelineDesc) { p.FragmentHLSL = strings.Repeat("f", 1048577) }, field: "PipelineDesc.FragmentHLSL"},
+		{name: "fragment hlsl empty", edit: func(p *PipelineDesc) { p.FragmentHLSL = "" }, field: "PipelineDesc.FragmentHLSL"},
+		{name: "vertex entry one byte", edit: func(p *PipelineDesc) { p.VertexEntry = "v" }},
+		{name: "vertex entry empty", edit: func(p *PipelineDesc) { p.VertexEntry = "" }, field: "PipelineDesc.VertexEntry"},
+		{name: "fragment entry one byte", edit: func(p *PipelineDesc) { p.FragmentEntry = "f" }},
+		{name: "fragment entry empty", edit: func(p *PipelineDesc) { p.FragmentEntry = "" }, field: "PipelineDesc.FragmentEntry"},
+		{name: "no attributes", edit: func(p *PipelineDesc) { p.Attributes = nil }},
+		{name: "sixteen attributes", edit: func(p *PipelineDesc) { p.Attributes = manyAttributes(16) }},
+		{name: "seventeen attributes", edit: func(p *PipelineDesc) { p.Attributes = manyAttributes(17) }, field: "PipelineDesc.Attributes"},
+		{name: "attribute slot above largest", edit: func(p *PipelineDesc) {
+			p.Attributes = []Attribute{{Slot: 16, Format: FormatRGB32F}}
+		}, field: "Attribute.Slot"},
+		{name: "attribute format invalid", edit: func(p *PipelineDesc) {
+			p.Attributes = []Attribute{{Format: FormatRGBA8}}
+		}, field: "Attribute.Format"},
+		{name: "blend two-source factor", edit: func(p *PipelineDesc) {
+			p.Blend = Blend{Enable: true, SrcRGB: 9, DstRGB: 1, SrcA: 1, DstA: 1}
+		}, field: "Blend.SrcRGB"},
+		{name: "cull face none", edit: func(p *PipelineDesc) { p.CullFace = 0 }},
+		{name: "cull face front", edit: func(p *PipelineDesc) { p.CullFace = 1 }},
+		{name: "cull face back", edit: func(p *PipelineDesc) { p.CullFace = 2 }},
+		{name: "cull face above back", edit: func(p *PipelineDesc) { p.CullFace = 3 }, field: "PipelineDesc.CullFace"},
+	})
+}
+
+// TestPipelineDescSameSlot tests that two attributes cannot share a slot.
+func TestPipelineDescSameSlot(t *testing.T) {
+	p := validPipeline()
+	p.Attributes = []Attribute{
+		{Slot: 3, Buffer: 0, Offset: 0, Format: FormatRGB32F},
+		{Slot: 3, Buffer: 1, Offset: 0, Format: FormatRGB32F},
+	}
+	expectError(t, p.Validate(), "Attribute.Slot")
+	p.Attributes[1].Slot = 4
+	expectError(t, p.Validate(), "")
+}
+
+func TestViewportValidate(t *testing.T) {
+	runEditCases(t, Viewport{W: 64, H: 64, MinZ: 0, MaxZ: 1}, []editCase[Viewport]{
+		{name: "base"},
+		{name: "x smallest", edit: func(v *Viewport) { v.X = -32768 }},
+		{name: "x largest", edit: func(v *Viewport) { v.X = 32767 }},
+		{name: "x above largest", edit: func(v *Viewport) { v.X = 32768 }, field: "Viewport.X"},
+		{name: "x below smallest", edit: func(v *Viewport) { v.X = -32769 }, field: "Viewport.X"},
+		{name: "y smallest", edit: func(v *Viewport) { v.Y = -32768 }},
+		{name: "y largest", edit: func(v *Viewport) { v.Y = 32767 }},
+		{name: "y above largest", edit: func(v *Viewport) { v.Y = 32768 }, field: "Viewport.Y"},
+		{name: "y below smallest", edit: func(v *Viewport) { v.Y = -32769 }, field: "Viewport.Y"},
+		{name: "w smallest", edit: func(v *Viewport) { v.W = 0 }},
+		{name: "w largest", edit: func(v *Viewport) { v.W = 32768 }},
+		{name: "w above largest", edit: func(v *Viewport) { v.W = 32769 }, field: "Viewport.W"},
+		{name: "w negative", edit: func(v *Viewport) { v.W = -1 }, field: "Viewport.W"},
+		{name: "h smallest", edit: func(v *Viewport) { v.H = 0 }},
+		{name: "h largest", edit: func(v *Viewport) { v.H = 32768 }},
+		{name: "h above largest", edit: func(v *Viewport) { v.H = 32769 }, field: "Viewport.H"},
+		{name: "h negative", edit: func(v *Viewport) { v.H = -1 }, field: "Viewport.H"},
+		{name: "minz smallest", edit: func(v *Viewport) { v.MinZ = 0 }},
+		{name: "minz and maxz largest", edit: func(v *Viewport) { v.MinZ = 1; v.MaxZ = 1 }},
+		{name: "minz negative", edit: func(v *Viewport) { v.MinZ = -0.5 }, field: "Viewport.MinZ"},
+		{name: "minz above largest", edit: func(v *Viewport) { v.MinZ = 1.5; v.MaxZ = 1.5 }, field: "Viewport.MinZ"},
+		{name: "minz above maxz", edit: func(v *Viewport) { v.MinZ = 0.5; v.MaxZ = 0.25 }, field: "Viewport.MinZ"},
+		{name: "maxz smallest", edit: func(v *Viewport) { v.MaxZ = 0 }},
+		{name: "maxz largest", edit: func(v *Viewport) { v.MaxZ = 1 }},
+		{name: "maxz negative", edit: func(v *Viewport) { v.MaxZ = -0.5 }, field: "Viewport.MaxZ"},
+		{name: "maxz above largest", edit: func(v *Viewport) { v.MaxZ = 1.5 }, field: "Viewport.MaxZ"},
+	})
+}
+
+// TestViewportNonFinite tests that NaN and infinities fail in each field.
+func TestViewportNonFinite(t *testing.T) {
+	values := []struct {
+		name  string
+		value float32
+	}{
+		{"NaN", float32(math.NaN())},
+		{"+Inf", float32(math.Inf(1))},
+		{"-Inf", float32(math.Inf(-1))},
+	}
+	fields := []struct {
+		field string
+		set   func(*Viewport, float32)
+	}{
+		{"Viewport.X", func(v *Viewport, f float32) { v.X = f }},
+		{"Viewport.Y", func(v *Viewport, f float32) { v.Y = f }},
+		{"Viewport.W", func(v *Viewport, f float32) { v.W = f }},
+		{"Viewport.H", func(v *Viewport, f float32) { v.H = f }},
+		{"Viewport.MinZ", func(v *Viewport, f float32) { v.MinZ = f }},
+		{"Viewport.MaxZ", func(v *Viewport, f float32) { v.MaxZ = f }},
+	}
+	for _, f := range fields {
+		for _, val := range values {
+			t.Run(f.field+" "+val.name, func(t *testing.T) {
+				v := Viewport{W: 64, H: 64, MinZ: 0, MaxZ: 1}
+				f.set(&v, val.value)
+				expectError(t, v.Validate(), f.field)
+			})
+		}
+	}
+}
+
+func TestVertexBufferValidate(t *testing.T) {
+	runEditCases(t, VertexBuffer{Buffer: fakeBuffer{}, Stride: 16, Offset: 0}, []editCase[VertexBuffer]{
+		{name: "base"},
+		{name: "buffer nil", edit: func(v *VertexBuffer) { v.Buffer = nil }, field: "VertexBuffer.Buffer"},
+		{name: "stride smallest", edit: func(v *VertexBuffer) { v.Stride = 0 }},
+		{name: "stride largest", edit: func(v *VertexBuffer) { v.Stride = 2048 }},
+		{name: "stride above largest", edit: func(v *VertexBuffer) { v.Stride = 2049 }, field: "VertexBuffer.Stride"},
+		{name: "stride negative", edit: func(v *VertexBuffer) { v.Stride = -1 }, field: "VertexBuffer.Stride"},
+		{name: "offset smallest", edit: func(v *VertexBuffer) { v.Offset = 0 }},
+		{name: "offset largest", edit: func(v *VertexBuffer) { v.Offset = 268435456 }},
+		{name: "offset above largest", edit: func(v *VertexBuffer) { v.Offset = 268435457 }, field: "VertexBuffer.Offset"},
+		{name: "offset negative", edit: func(v *VertexBuffer) { v.Offset = -1 }, field: "VertexBuffer.Offset"},
+	})
+}
+
+func TestDrawCallValidate(t *testing.T) {
+	runEditCases(t, validDrawCall(), []editCase[DrawCall]{
+		{name: "base"},
+		{name: "target nil", edit: func(c *DrawCall) { c.Target = nil }, field: "DrawCall.Target"},
+		{name: "pipeline nil", edit: func(c *DrawCall) { c.Pipeline = nil }, field: "DrawCall.Pipeline"},
+		{name: "no vertex buffers", edit: func(c *DrawCall) { c.VertexBuffers = nil }},
+		{name: "sixteen vertex buffers", edit: func(c *DrawCall) { c.VertexBuffers = manyVertexBuffers(16) }},
+		{name: "seventeen vertex buffers", edit: func(c *DrawCall) { c.VertexBuffers = manyVertexBuffers(17) }, field: "DrawCall.VertexBuffers"},
+		{name: "vertex buffer nil", edit: func(c *DrawCall) { c.VertexBuffers = []VertexBuffer{{Stride: 16}} }, field: "VertexBuffer.Buffer"},
+		{name: "vertex buffer stride above largest", edit: func(c *DrawCall) {
+			c.VertexBuffers = []VertexBuffer{{Buffer: fakeBuffer{}, Stride: 2049}}
+		}, field: "VertexBuffer.Stride"},
+		{name: "index size 2", edit: withIndex(2, 0)},
+		{name: "index size 4", edit: withIndex(4, 0)},
+		{name: "index size 3", edit: withIndex(3, 0), field: "DrawCall.IndexSize"},
+		{name: "index size 0 with index buffer", edit: withIndex(0, 0), field: "DrawCall.IndexSize"},
+		{name: "index offset smallest", edit: withIndex(4, 0)},
+		{name: "index offset multiple of size", edit: withIndex(4, 4)},
+		{name: "index offset not a multiple of size", edit: withIndex(4, 2), field: "DrawCall.IndexOffset"},
+		{name: "index offset negative", edit: withIndex(4, -4), field: "DrawCall.IndexOffset"},
+		{name: "index offset negative without index buffer", edit: func(c *DrawCall) { c.IndexOffset = -4 }, field: "DrawCall.IndexOffset"},
+		{name: "vs constants 16 bytes", edit: func(c *DrawCall) { c.VSConstants = make([]byte, 16) }},
+		{name: "vs constants largest", edit: func(c *DrawCall) { c.VSConstants = make([]byte, 65536) }},
+		{name: "vs constants above largest", edit: func(c *DrawCall) { c.VSConstants = make([]byte, 65552) }, field: "DrawCall.VSConstants"},
+		{name: "vs constants not a multiple of 16", edit: func(c *DrawCall) { c.VSConstants = make([]byte, 15) }, field: "DrawCall.VSConstants"},
+		{name: "fs constants largest", edit: func(c *DrawCall) { c.FSConstants = make([]byte, 65536) }},
+		{name: "fs constants above largest", edit: func(c *DrawCall) { c.FSConstants = make([]byte, 65552) }, field: "DrawCall.FSConstants"},
+		{name: "fs constants not a multiple of 16", edit: func(c *DrawCall) { c.FSConstants = make([]byte, 17) }, field: "DrawCall.FSConstants"},
+		{name: "viewport width above largest", edit: func(c *DrawCall) { c.Viewport.W = 32769 }, field: "Viewport.W"},
+		{name: "scissor largest", edit: func(c *DrawCall) { c.Scissor = image.Rect(0, 0, 8192, 8192) }},
+		{name: "scissor empty", edit: func(c *DrawCall) { c.Scissor = image.Rect(3, 3, 3, 3) }},
+		{name: "scissor min negative", edit: func(c *DrawCall) { c.Scissor = image.Rect(-1, 0, 8, 8) }, field: "DrawCall.Scissor"},
+		// image.Rect swaps inverted corners, so the literal keeps Min above Max.
+		{name: "scissor min above max", edit: func(c *DrawCall) {
+			c.Scissor = image.Rectangle{Min: image.Pt(5, 0), Max: image.Pt(4, 8)}
+		}, field: "DrawCall.Scissor"},
+		{name: "scissor max above largest", edit: func(c *DrawCall) { c.Scissor = image.Rect(0, 0, 8193, 8) }, field: "DrawCall.Scissor"},
+		{name: "first largest with count zero", edit: func(c *DrawCall) { c.First = 2147483647; c.Count = 0 }},
+		{name: "first plus count at largest", edit: func(c *DrawCall) { c.First = 2147483646; c.Count = 1 }},
+		{name: "first negative", edit: func(c *DrawCall) { c.First = -1 }, field: "DrawCall.First"},
+		{name: "first plus count above largest", edit: func(c *DrawCall) { c.First = 2147483647; c.Count = 1 }, field: "DrawCall.First"},
+		{name: "count smallest", edit: func(c *DrawCall) { c.Count = 0 }},
+		{name: "count largest", edit: func(c *DrawCall) { c.Count = 16777216 }},
+		{name: "count above largest", edit: func(c *DrawCall) { c.Count = 16777217 }, field: "DrawCall.Count"},
+		{name: "count negative", edit: func(c *DrawCall) { c.Count = -1 }, field: "DrawCall.Count"},
+		{name: "base vertex smallest", edit: func(c *DrawCall) { c.BaseVertex = -16777216 }},
+		{name: "base vertex largest", edit: func(c *DrawCall) { c.BaseVertex = 16777216 }},
+		{name: "base vertex below smallest", edit: func(c *DrawCall) { c.BaseVertex = -16777217 }, field: "DrawCall.BaseVertex"},
+		{name: "base vertex above largest", edit: func(c *DrawCall) { c.BaseVertex = 16777217 }, field: "DrawCall.BaseVertex"},
+	})
+}
