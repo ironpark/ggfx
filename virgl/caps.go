@@ -29,11 +29,9 @@ import (
 // A name keeps at most rendererField-1 bytes, so that a zero byte ends it.
 const rendererField = 64
 
-// bset bits of virgl_caps_bool_set1.
-const (
-	bsetBlendEqSep               = 1 << 7
-	bsetFragmentCoordConventions = 1 << 15
-)
+// bsetBlendEqSep is the bset bit blend_eq_sep of virgl_caps_bool_set1.
+// The bit fragment_coord_conventions (bit 15) stays 0, so Mesa sends no coordinate properties.
+const bsetBlendEqSep = 1 << 7
 
 // primTriangles is the bit of PIPE_PRIM_TRIANGLES in prim_mask.
 const primTriangles = 1 << 4
@@ -75,7 +73,7 @@ func Caps(adapter string) (v1, v2 []byte) {
 	w.mask(color...)                                                                                                                            // render
 	w.mask(proto.FormatZ32Float, proto.FormatZ24UnormS8Uint, proto.FormatS8UintZ24Unorm, proto.FormatZ24X8Unorm)                                // depthstencil
 	w.mask(proto.FormatR32Float, proto.FormatR32G32Float, proto.FormatR32G32B32Float, proto.FormatR32G32B32A32Float, proto.FormatR8G8B8A8Unorm) // vertexbuffer
-	w.word(bsetBlendEqSep | bsetFragmentCoordConventions)                                                                                       // bset
+	w.word(bsetBlendEqSep)                                                                                                                      // bset
 	w.word(130)                                                                                                                                 // glsl_level
 	w.word(1)                                                                                                                                   // max_texture_array_layers
 	w.word(0)                                                                                                                                   // max_streamout_buffers
@@ -141,7 +139,7 @@ func Caps(adapter string) (v1, v2 []byte) {
 	w.float(0)       // max_anisotropy
 	w.word(16)       // max_texture_samplers
 	w.zeros(16)      // supported_multisample_formats
-	w.word(65536)    // max_const_buffer_size[0], PIPE_SHADER_VERTEX
+	w.word(65520)    // max_const_buffer_size[0], PIPE_SHADER_VERTEX; the decoder appends the sys vector
 	w.word(65536)    // max_const_buffer_size[1], PIPE_SHADER_FRAGMENT
 	w.zeros(4)       // max_const_buffer_size[2..5]
 	w.word(0)        // num_video_caps

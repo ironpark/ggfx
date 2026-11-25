@@ -45,7 +45,7 @@ type capsField struct {
 // The offsets are byte offsets in virgl_caps_v1 and virgl_caps_v2 of virgl_hw.h.
 var capsScalars = []capsField{
 	{"max_version", 0, 1},
-	{"bset", 260, 0x8080}, // bit 7 blend_eq_sep and bit 15 fragment_coord_conventions
+	{"bset", 260, 0x80}, // bit 7 blend_eq_sep only; bit 15 fragment_coord_conventions is 0
 	{"glsl_level", 264, 130},
 	{"max_texture_array_layers", 268, 1},
 	{"max_render_targets", 280, 1},
@@ -70,7 +70,7 @@ var capsScalars = []capsField{
 	{"max_texture_cube_size", 492, 4096},
 	{"host_feature_check_version", 556, 5},
 	{"max_texture_samplers", 764, 16},
-	{"max_const_buffer_size[vertex]", 832, 65536},
+	{"max_const_buffer_size[vertex]", 832, 65520},
 	{"max_const_buffer_size[fragment]", 836, 65536},
 }
 
