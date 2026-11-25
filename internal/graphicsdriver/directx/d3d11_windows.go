@@ -634,6 +634,7 @@ type _ID3D11DepthStencilState_Vtbl struct {
 	GetDesc uintptr
 }
 
+// Release releases the depth-stencil state.
 func (i *_ID3D11DepthStencilState) Release() uint32 {
 	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	return uint32(r)
@@ -771,9 +772,14 @@ func (i *_ID3D11Device) CreateDepthStencilView(pResource unsafe.Pointer, pDesc *
 	return dsv, nil
 }
 
+// emptyInputElement is the element pointer of an empty layout. Direct3D never reads it, because the count is 0.
+var emptyInputElement _D3D11_INPUT_ELEMENT_DESC
+
 func (i *_ID3D11Device) CreateInputLayout(inputElementDescs []_D3D11_INPUT_ELEMENT_DESC, pShaderBytecodeWithInputSignature unsafe.Pointer, bytecodeLength uintptr) (*_ID3D11InputLayout, error) {
 	var inputLayout *_ID3D11InputLayout
-	var pInputElementDescs *_D3D11_INPUT_ELEMENT_DESC
+	// Direct3D refuses a count of 0 with a null pointer, and it accepts a count of 0 with a valid
+	// pointer. A shader without inputs needs the empty layout.
+	pInputElementDescs := &emptyInputElement
 	if len(inputElementDescs) > 0 {
 		pInputElementDescs = &inputElementDescs[0]
 	}

@@ -30,6 +30,16 @@ type Device3D struct {
 	device  *_ID3D11Device
 	context *_ID3D11DeviceContext
 	name    string
+
+	// rasterizers, blends, and depthStencils cache the states by value. Each cache holds at most
+	// maxStateCache objects.
+	rasterizers   map[_D3D11_RASTERIZER_DESC]*_ID3D11RasterizerState
+	blends        map[_D3D11_BLEND_DESC]*_ID3D11BlendState
+	depthStencils map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState
+
+	// vsConstants and fsConstants are the constant buffers of the vertex and pixel stages.
+	vsConstants constantBuffer3D
+	fsConstants constantBuffer3D
 }
 
 // NewDevice3D creates a Direct3D 11 device with its immediate context.
@@ -82,9 +92,12 @@ func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
 		return nil, err
 	}
 	return &Device3D{
-		device:  device,
-		context: context,
-		name:    windows.UTF16ToString(desc.Description[:]),
+		device:        device,
+		context:       context,
+		name:          windows.UTF16ToString(desc.Description[:]),
+		rasterizers:   map[_D3D11_RASTERIZER_DESC]*_ID3D11RasterizerState{},
+		blends:        map[_D3D11_BLEND_DESC]*_ID3D11BlendState{},
+		depthStencils: map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState{},
 	}, nil
 }
 
@@ -93,11 +106,13 @@ func (d *Device3D) AdapterName() string {
 	return d.name
 }
 
-// Close releases the context and the device. A second call does nothing.
+// Close releases the caches, the constant buffers, the context, and the device. A second call does
+// nothing.
 func (d *Device3D) Close() {
 	if d.context != nil {
 		d.context.ClearState()
 		d.context.Flush()
+		d.releaseCaches()
 		d.context.Release()
 		d.context = nil
 	}

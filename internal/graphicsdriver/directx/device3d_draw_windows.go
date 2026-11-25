@@ -1,0 +1,784 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package directx
+
+import (
+	"errors"
+	"fmt"
+	"image"
+	"slices"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+	"unsafe"
+
+	"github.com/ironpark/ggfx/internal/gpu3d"
+)
+
+var (
+	_ gpu3d.Device   = (*Device3D)(nil)
+	_ gpu3d.Pipeline = (*pipeline3D)(nil)
+)
+
+const (
+	// maxStateCache is the largest number of objects in one state cache.
+	maxStateCache = 256
+	// maxErrorBytes is the largest length of an error of NewPipeline, in bytes.
+	maxErrorBytes = 4096
+	// maxVertexSlots is the number of vertex buffer indexes. Attribute.Buffer is below it.
+	maxVertexSlots = 16
+	// minConstantBytes is the size of the smallest constant buffer, in bytes.
+	minConstantBytes = 256
+)
+
+// pipeline3D is a compiled shader pair with its input layout and its fixed state. It implements
+// gpu3d.Pipeline.
+type pipeline3D struct {
+	dev    *Device3D
+	desc   gpu3d.PipelineDesc
+	vs     *_ID3D11VertexShader
+	ps     *_ID3D11PixelShader
+	layout *_ID3D11InputLayout // nil without attributes
+
+	// ends holds, for each vertex buffer index, the largest Offset plus Format.Size of the
+	// attributes that read the buffer. Zero means that no attribute reads it.
+	ends [maxVertexSlots]int
+}
+
+// constantBuffer3D is a dynamic constant buffer of one shader stage.
+type constantBuffer3D struct {
+	buf  *_ID3D11Buffer
+	size int // size of buf in bytes
+}
+
+// release releases the buffer. The constant buffer can grow again after it.
+func (c *constantBuffer3D) release() {
+	if c.buf != nil {
+		c.buf.Release()
+		c.buf = nil
+	}
+	c.size = 0
+}
+
+// stateObject is a Direct3D state object that a cache releases.
+type stateObject interface {
+	Release() uint32
+}
+
+// cachedState returns the object of key from cache. When the cache has no such object, it creates
+// one with create. A full cache releases all its objects and then empties.
+func cachedState[K comparable, V stateObject](cache map[K]V, key K, create func(K) (V, error)) (V, error) {
+	if obj, ok := cache[key]; ok {
+		return obj, nil
+	}
+	if len(cache) >= maxStateCache {
+		releaseCache(cache)
+	}
+	obj, err := create(key)
+	if err != nil {
+		var zero V
+		return zero, err
+	}
+	cache[key] = obj
+	return obj, nil
+}
+
+// releaseCache releases every object of cache and empties the cache.
+func releaseCache[K comparable, V stateObject](cache map[K]V) {
+	for _, obj := range cache {
+		obj.Release()
+	}
+	clear(cache)
+}
+
+// releaseCaches releases the cached states and the constant buffers. Close calls it while the
+// context is open, because the caches exist only for a ready device.
+func (d *Device3D) releaseCaches() {
+	releaseCache(d.rasterizers)
+	releaseCache(d.blends)
+	releaseCache(d.depthStencils)
+	d.vsConstants.release()
+	d.fsConstants.release()
+}
+
+// NewPipeline compiles the shaders of desc and creates the input layout. The compiler text is part of
+// the error. The error text is valid UTF-8 and holds at most maxErrorBytes. The pipeline keeps no
+// shader source.
+func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) {
+	if err := desc.Validate(); err != nil {
+		return nil, err
+	}
+	if err := d.ready(); err != nil {
+		return nil, err
+	}
+	if desc.Blend.Enable && hasConstantBlendFactor(desc.Blend) {
+		return nil, errors.New("directx: constant blend factors are not supported")
+	}
+	vsBlob, err := compileStage(desc.VertexHLSL, desc.VertexEntry, "vs_5_0")
+	if err != nil {
+		return nil, limitError(fmt.Errorf("directx: vertex shader: %w", err))
+	}
+	defer vsBlob.Release()
+	psBlob, err := compileStage(desc.FragmentHLSL, desc.FragmentEntry, "ps_5_0")
+	if err != nil {
+		return nil, limitError(fmt.Errorf("directx: fragment shader: %w", err))
+	}
+	defer psBlob.Release()
+	p, err := d.newPipeline(desc, vsBlob, psBlob)
+	if err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// compileStage compiles the HLSL source of one stage and returns the blob of its entry point. The
+// source name is empty, so the compiler text does not name a file or the working directory.
+func compileStage(src, entry, target string) (*_ID3DBlob, error) {
+	return _D3DCompile([]byte(src), "", nil, nil, entry, target, shaderCompileFlags, 0)
+}
+
+// limitError returns an error whose text is valid UTF-8, has no control character except newline and
+// tab, and has at most maxErrorBytes. The cut keeps whole UTF-8 characters.
+func limitError(err error) error {
+	msg := strings.Map(keepErrorRune, strings.ToValidUTF8(err.Error(), "�"))
+	if len(msg) > maxErrorBytes {
+		n := maxErrorBytes
+		for n > 0 && !utf8.RuneStart(msg[n]) {
+			n--
+		}
+		msg = msg[:n]
+	}
+	return errors.New(msg)
+}
+
+// keepErrorRune returns r, or -1 to drop it, when r is a control character other than newline and
+// tab. A compiler text can hold a NUL byte at its end.
+func keepErrorRune(r rune) rune {
+	if unicode.IsControl(r) && r != '\n' && r != '\t' {
+		return -1
+	}
+	return r
+}
+
+// hasConstantBlendFactor reports whether a factor of b reads the blend color. A DrawCall has no blend
+// color, so NewPipeline refuses such a factor.
+func hasConstantBlendFactor(b gpu3d.Blend) bool {
+	for _, f := range []uint8{b.SrcRGB, b.DstRGB, b.SrcA, b.DstA} {
+		switch f {
+		case 7, 8, 0x17, 0x18:
+			return true
+		}
+	}
+	return false
+}
+
+// newPipeline creates the shaders and the input layout from the compiled blobs. It releases every
+// object that it created when a step fails.
+func (d *Device3D) newPipeline(desc gpu3d.PipelineDesc, vsBlob, psBlob *_ID3DBlob) (*pipeline3D, error) {
+	vs, err := d.device.CreateVertexShader(vsBlob.GetBufferPointer(), vsBlob.GetBufferSize(), nil)
+	if err != nil {
+		return nil, err
+	}
+	ps, err := d.device.CreatePixelShader(psBlob.GetBufferPointer(), psBlob.GetBufferSize(), nil)
+	if err != nil {
+		vs.Release()
+		return nil, err
+	}
+	layout, err := d.newInputLayout(desc.Attributes, vsBlob)
+	if err != nil {
+		ps.Release()
+		vs.Release()
+		return nil, err
+	}
+	// The pipeline keeps its own attributes, and it drops the shader source, which the compile used.
+	desc.Attributes = slices.Clone(desc.Attributes)
+	desc.VertexHLSL, desc.FragmentHLSL = "", ""
+	return &pipeline3D{
+		dev:    d,
+		desc:   desc,
+		vs:     vs,
+		ps:     ps,
+		layout: layout,
+		ends:   attributeEnds(desc.Attributes),
+	}, nil
+}
+
+// newInputLayout creates the input layout of attrs against the vertex shader blob. Without attributes
+// the layout has no elements. Direct3D accepts that only for a shader without inputs.
+func (d *Device3D) newInputLayout(attrs []gpu3d.Attribute, vsBlob *_ID3DBlob) (*_ID3D11InputLayout, error) {
+	elems := make([]_D3D11_INPUT_ELEMENT_DESC, len(attrs))
+	for i, a := range attrs {
+		format, err := vertexFormat3D(a.Format)
+		if err != nil {
+			return nil, err
+		}
+		elems[i] = _D3D11_INPUT_ELEMENT_DESC{
+			SemanticName:      vertexAttributeSemanticName,
+			SemanticIndex:     uint32(a.Slot),
+			Format:            format,
+			InputSlot:         uint32(a.Buffer),
+			AlignedByteOffset: uint32(a.Offset),
+			InputSlotClass:    _D3D11_INPUT_PER_VERTEX_DATA,
+		}
+	}
+	return d.device.CreateInputLayout(elems, vsBlob.GetBufferPointer(), vsBlob.GetBufferSize())
+}
+
+// vertexFormat3D returns the DXGI format of a vertex format.
+func vertexFormat3D(f gpu3d.Format) (_DXGI_FORMAT, error) {
+	switch f {
+	case gpu3d.FormatR32F:
+		return _DXGI_FORMAT_R32_FLOAT, nil
+	case gpu3d.FormatRG32F:
+		return _DXGI_FORMAT_R32G32_FLOAT, nil
+	case gpu3d.FormatRGB32F:
+		return _DXGI_FORMAT_R32G32B32_FLOAT, nil
+	case gpu3d.FormatRGBA32F:
+		return _DXGI_FORMAT_R32G32B32A32_FLOAT, nil
+	case gpu3d.FormatRGBA8Vertex:
+		return _DXGI_FORMAT_R8G8B8A8_UNORM, nil
+	}
+	return _DXGI_FORMAT_UNKNOWN, fmt.Errorf("directx: vertex format %d has no DXGI format", f)
+}
+
+// attributeEnds returns, for each vertex buffer index, the largest end of the attributes that
+// read it. NewPipeline has validated the buffer indexes.
+func attributeEnds(attrs []gpu3d.Attribute) [maxVertexSlots]int {
+	var ends [maxVertexSlots]int
+	for _, a := range attrs {
+		if end := a.Offset + a.Format.Size(); end > ends[a.Buffer] {
+			ends[a.Buffer] = end
+		}
+	}
+	return ends
+}
+
+// Close releases the shaders and the input layout. A second call does nothing.
+func (p *pipeline3D) Close() {
+	if p.layout != nil {
+		p.layout.Release()
+		p.layout = nil
+	}
+	if p.vs != nil {
+		p.vs.Release()
+		p.vs = nil
+	}
+	if p.ps != nil {
+		p.ps.Release()
+		p.ps = nil
+	}
+}
+
+// checkSlots returns an error when an attribute reads a vertex buffer that the draw does not have.
+func (p *pipeline3D) checkSlots(buffers int) error {
+	for _, a := range p.desc.Attributes {
+		if a.Buffer >= buffers {
+			return fmt.Errorf("directx: the attribute at slot %d reads DrawCall.VertexBuffers[%d], which is missing", a.Slot, a.Buffer)
+		}
+	}
+	return nil
+}
+
+// drawBinding holds the objects that one draw binds.
+type drawBinding struct {
+	target *texture3D
+	pipe   *pipeline3D
+	vbs    []*buffer3D
+	ib     *buffer3D // nil for a draw without indexes
+	rect   image.Rectangle
+
+	vsCB *_ID3D11Buffer
+	fsCB *_ID3D11Buffer
+	rs   *_ID3D11RasterizerState
+	bs   *_ID3D11BlendState
+	ds   *_ID3D11DepthStencilState
+}
+
+// Draw runs one draw call. It tests each object and each range before it binds anything, so a
+// failed draw leaves the bindings of the device unchanged.
+func (d *Device3D) Draw(c gpu3d.DrawCall) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if err := d.ready(); err != nil {
+		return err
+	}
+	target, err := d.openTarget(c.Target)
+	if err != nil {
+		return err
+	}
+	pipe, err := d.openPipeline(c.Pipeline)
+	if err != nil {
+		return err
+	}
+	vbs, err := d.openVertexBuffers(c.VertexBuffers)
+	if err != nil {
+		return err
+	}
+	ib, err := d.openIndexBuffer(c.IndexBuffer)
+	if err != nil {
+		return err
+	}
+	if err := pipe.checkSlots(len(c.VertexBuffers)); err != nil {
+		return err
+	}
+	rect, ok := drawRect(c, pipe, target.bounds())
+	if !ok {
+		return nil
+	}
+	if err := checkRanges(c, pipe, vbs, ib); err != nil {
+		return err
+	}
+	return d.runDraw(c, drawBinding{target: target, pipe: pipe, vbs: vbs, ib: ib, rect: rect})
+}
+
+// openTarget returns the texture of t when it is an open render target of d.
+func (d *Device3D) openTarget(t gpu3d.Texture) (*texture3D, error) {
+	tex, ok := t.(*texture3D)
+	if !ok || tex == nil || tex.dev != d || tex.tex == nil {
+		return nil, errors.New("directx: DrawCall.Target is not an open texture of this device")
+	}
+	if tex.rtv == nil {
+		return nil, errors.New("directx: DrawCall.Target has no UsageRenderTarget")
+	}
+	return tex, nil
+}
+
+// openPipeline returns the pipeline of p when it is an open pipeline of d.
+func (d *Device3D) openPipeline(p gpu3d.Pipeline) (*pipeline3D, error) {
+	pipe, ok := p.(*pipeline3D)
+	if !ok || pipe == nil || pipe.dev != d || pipe.vs == nil {
+		return nil, errors.New("directx: DrawCall.Pipeline is not an open pipeline of this device")
+	}
+	return pipe, nil
+}
+
+// openBuffer returns the buffer of b when it is an open buffer of d with the usage use. The field
+// and the usage name appear in the error.
+func (d *Device3D) openBuffer(b gpu3d.Buffer, field string, use gpu3d.Usage, useName string) (*buffer3D, error) {
+	buf, ok := b.(*buffer3D)
+	if !ok || buf == nil || buf.dev != d || buf.buf == nil {
+		return nil, fmt.Errorf("directx: %s is not an open buffer of this device", field)
+	}
+	if buf.desc.Usage&use == 0 {
+		return nil, fmt.Errorf("directx: %s has no %s", field, useName)
+	}
+	return buf, nil
+}
+
+// openVertexBuffers returns the buffers of vbs. Each buffer needs UsageVertex.
+func (d *Device3D) openVertexBuffers(vbs []gpu3d.VertexBuffer) ([]*buffer3D, error) {
+	out := make([]*buffer3D, len(vbs))
+	for i, vb := range vbs {
+		field := fmt.Sprintf("DrawCall.VertexBuffers[%d].Buffer", i)
+		buf, err := d.openBuffer(vb.Buffer, field, gpu3d.UsageVertex, "UsageVertex")
+		if err != nil {
+			return nil, err
+		}
+		out[i] = buf
+	}
+	return out, nil
+}
+
+// openIndexBuffer returns the index buffer of b, or nil when b is nil. The buffer needs UsageIndex.
+func (d *Device3D) openIndexBuffer(b gpu3d.Buffer) (*buffer3D, error) {
+	if b == nil {
+		return nil, nil
+	}
+	return d.openBuffer(b, "DrawCall.IndexBuffer", gpu3d.UsageIndex, "UsageIndex")
+}
+
+// drawRect returns the scissor rectangle of a draw into a target with the bounds. The flag is false
+// when the draw paints nothing: it has no vertex, an empty viewport, or an empty scissor.
+func drawRect(c gpu3d.DrawCall, pipe *pipeline3D, bounds image.Rectangle) (image.Rectangle, bool) {
+	if c.Count == 0 || c.Viewport.W == 0 || c.Viewport.H == 0 {
+		return image.Rectangle{}, false
+	}
+	if !pipe.desc.Scissor {
+		return bounds, true
+	}
+	r := c.Scissor.Intersect(bounds)
+	return r, !r.Empty()
+}
+
+// checkRanges returns an error when a draw reads past the end of a buffer. An indexed draw tests
+// the index buffer only, because Direct3D returns zeros for a vertex outside its buffer.
+func checkRanges(c gpu3d.DrawCall, pipe *pipeline3D, vbs []*buffer3D, ib *buffer3D) error {
+	if ib != nil {
+		return checkIndexRange(c, ib)
+	}
+	return checkVertexRanges(c, pipe, vbs)
+}
+
+// checkVertexRanges returns an error when a vertex buffer that an attribute reads is too short. The
+// last byte of the draw of a slot is at offset + stride*(first+count-1) + end.
+func checkVertexRanges(c gpu3d.DrawCall, pipe *pipeline3D, vbs []*buffer3D) error {
+	last := int64(c.First) + int64(c.Count) - 1
+	for slot, end := range pipe.ends {
+		if end == 0 {
+			continue
+		}
+		vb := c.VertexBuffers[slot]
+		need := int64(vb.Offset) + int64(vb.Stride)*last + int64(end)
+		if size := vbs[slot].desc.Size; need > int64(size) {
+			return fmt.Errorf("directx: DrawCall.VertexBuffers[%d] needs %d bytes, the buffer has %d", slot, need, size)
+		}
+	}
+	return nil
+}
+
+// checkIndexRange returns an error when the indexes of the draw end past the index buffer.
+func checkIndexRange(c gpu3d.DrawCall, ib *buffer3D) error {
+	need := int64(c.IndexOffset) + int64(c.IndexSize)*(int64(c.First)+int64(c.Count))
+	if size := ib.desc.Size; need > int64(size) {
+		return fmt.Errorf("directx: DrawCall.IndexBuffer needs %d bytes, the buffer has %d", need, size)
+	}
+	return nil
+}
+
+// runDraw creates the constant buffers and the states, binds the draw, runs it, and unbinds it. The
+// creations come before the first bind, so an error changes no binding.
+func (d *Device3D) runDraw(c gpu3d.DrawCall, b drawBinding) error {
+	var err error
+	if b.vsCB, err = d.updateConstants(&d.vsConstants, c.VSConstants); err != nil {
+		return err
+	}
+	if b.fsCB, err = d.updateConstants(&d.fsConstants, c.FSConstants); err != nil {
+		return err
+	}
+	if b.rs, b.bs, b.ds, err = d.stateObjects(b.pipe.desc, hasAlpha3D(b.target.desc.Format)); err != nil {
+		return err
+	}
+	d.bind(c, b)
+	d.issue(c)
+	d.unbind(vertexSlots(c.VertexBuffers))
+	return nil
+}
+
+// vertexSlots returns the number of vertex buffer slots that Direct3D binds for vbs. There is at
+// least one slot, because IASetVertexBuffers needs a first element.
+func vertexSlots(vbs []gpu3d.VertexBuffer) int {
+	return max(len(vbs), 1)
+}
+
+// constantBufferSize returns the size of the constant buffer for n bytes. It is the next power of
+// two, and at least minConstantBytes.
+func constantBufferSize(n int) int {
+	size := minConstantBytes
+	for size < n {
+		size *= 2
+	}
+	return size
+}
+
+// newConstantBuffer creates a dynamic constant buffer of size bytes that the CPU writes.
+func (d *Device3D) newConstantBuffer(size int) (*_ID3D11Buffer, error) {
+	return d.device.CreateBuffer(&_D3D11_BUFFER_DESC{
+		ByteWidth:      uint32(size),
+		Usage:          _D3D11_USAGE_DYNAMIC,
+		BindFlags:      uint32(_D3D11_BIND_CONSTANT_BUFFER),
+		CPUAccessFlags: uint32(_D3D11_CPU_ACCESS_WRITE),
+	}, nil)
+}
+
+// updateConstants writes data to the constant buffer cb and returns the buffer. It grows cb when
+// cb is too small. It returns nil when data is empty.
+func (d *Device3D) updateConstants(cb *constantBuffer3D, data []byte) (*_ID3D11Buffer, error) {
+	if len(data) == 0 {
+		return nil, nil
+	}
+	if need := constantBufferSize(len(data)); cb.buf == nil || cb.size < need {
+		buf, err := d.newConstantBuffer(need)
+		if err != nil {
+			return nil, err
+		}
+		cb.release()
+		cb.buf, cb.size = buf, need
+	}
+	var mapped _D3D11_MAPPED_SUBRESOURCE
+	if err := d.context.Map(unsafe.Pointer(cb.buf), 0, _D3D11_MAP_WRITE_DISCARD, 0, &mapped); err != nil {
+		return nil, err
+	}
+	// WRITE_DISCARD leaves the old bytes in the memory, so the bytes after data are cleared too.
+	dst := unsafe.Slice((*byte)(mapped.pData), cb.size)
+	clear(dst[copy(dst, data):])
+	d.context.Unmap(unsafe.Pointer(cb.buf), 0)
+	return cb.buf, nil
+}
+
+// stateObjects returns the rasterizer, blend, and depth-stencil states of the pipeline desc for a
+// target with or without alpha.
+func (d *Device3D) stateObjects(desc gpu3d.PipelineDesc, targetAlpha bool) (*_ID3D11RasterizerState, *_ID3D11BlendState, *_ID3D11DepthStencilState, error) {
+	rs, err := d.cachedRasterizer(rasterizerDesc(desc))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	bs, err := d.cachedBlend(blendDesc(desc.Blend, targetAlpha))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	ds, err := d.cachedDepthStencil(depthStencilDesc())
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return rs, bs, ds, nil
+}
+
+// cachedRasterizer returns the rasterizer state of desc from the cache.
+func (d *Device3D) cachedRasterizer(desc _D3D11_RASTERIZER_DESC) (*_ID3D11RasterizerState, error) {
+	return cachedState(d.rasterizers, desc, func(k _D3D11_RASTERIZER_DESC) (*_ID3D11RasterizerState, error) {
+		return d.device.CreateRasterizerState(&k)
+	})
+}
+
+// cachedBlend returns the blend state of desc from the cache.
+func (d *Device3D) cachedBlend(desc _D3D11_BLEND_DESC) (*_ID3D11BlendState, error) {
+	return cachedState(d.blends, desc, func(k _D3D11_BLEND_DESC) (*_ID3D11BlendState, error) {
+		return d.device.CreateBlendState(&k)
+	})
+}
+
+// cachedDepthStencil returns the depth-stencil state of desc from the cache.
+func (d *Device3D) cachedDepthStencil(desc _D3D11_DEPTH_STENCIL_DESC) (*_ID3D11DepthStencilState, error) {
+	return cachedState(d.depthStencils, desc, func(k _D3D11_DEPTH_STENCIL_DESC) (*_ID3D11DepthStencilState, error) {
+		return d.device.CreateDepthStencilState(&k)
+	})
+}
+
+// cullModes3D maps the cull face of a pipeline to a Direct3D cull mode. The cull face is 0 none,
+// 1 front, or 2 back.
+var cullModes3D = [...]_D3D11_CULL_MODE{_D3D11_CULL_NONE, _D3D11_CULL_FRONT, _D3D11_CULL_BACK}
+
+// rasterizerDesc returns the rasterizer state of the pipeline desc. The depth clip is always on.
+func rasterizerDesc(desc gpu3d.PipelineDesc) _D3D11_RASTERIZER_DESC {
+	return _D3D11_RASTERIZER_DESC{
+		FillMode:              _D3D11_FILL_SOLID,
+		CullMode:              cullModes3D[desc.CullFace],
+		FrontCounterClockwise: boolBOOL(desc.FrontCCW),
+		DepthClipEnable:       1,
+		ScissorEnable:         boolBOOL(desc.Scissor),
+	}
+}
+
+// boolBOOL returns the Direct3D BOOL of v.
+func boolBOOL(v bool) _BOOL {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+// blendFactors3D maps the virgl blend factors to Direct3D blend factors.
+var blendFactors3D = map[uint8]_D3D11_BLEND{
+	1:    _D3D11_BLEND_ONE,
+	2:    _D3D11_BLEND_SRC_COLOR,
+	3:    _D3D11_BLEND_SRC_ALPHA,
+	4:    _D3D11_BLEND_DEST_ALPHA,
+	5:    _D3D11_BLEND_DEST_COLOR,
+	6:    _D3D11_BLEND_SRC_ALPHA_SAT,
+	0x11: _D3D11_BLEND_ZERO,
+	0x12: _D3D11_BLEND_INV_SRC_COLOR,
+	0x13: _D3D11_BLEND_INV_SRC_ALPHA,
+	0x14: _D3D11_BLEND_INV_DEST_ALPHA,
+	0x15: _D3D11_BLEND_INV_DEST_COLOR,
+}
+
+// alphaBlendFactors3D replaces a factor of the alpha blend that Direct3D does not allow. A color
+// factor becomes its alpha factor, and SRC_ALPHA_SATURATE becomes ONE.
+var alphaBlendFactors3D = map[_D3D11_BLEND]_D3D11_BLEND{
+	_D3D11_BLEND_SRC_COLOR:      _D3D11_BLEND_SRC_ALPHA,
+	_D3D11_BLEND_INV_SRC_COLOR:  _D3D11_BLEND_INV_SRC_ALPHA,
+	_D3D11_BLEND_DEST_COLOR:     _D3D11_BLEND_DEST_ALPHA,
+	_D3D11_BLEND_INV_DEST_COLOR: _D3D11_BLEND_INV_DEST_ALPHA,
+	_D3D11_BLEND_SRC_ALPHA_SAT:  _D3D11_BLEND_ONE,
+}
+
+// blendFactor3D returns the Direct3D factor of the virgl factor f. The alpha flag selects the alpha
+// blend. A target without alpha reads DST_ALPHA as 1 and INV_DST_ALPHA as 0. NewPipeline has validated
+// f when blending is on.
+func blendFactor3D(f uint8, alpha, targetAlpha bool) _D3D11_BLEND {
+	b := blendFactors3D[f]
+	if alpha {
+		if a, ok := alphaBlendFactors3D[b]; ok {
+			b = a
+		}
+	}
+	if !targetAlpha {
+		switch b {
+		case _D3D11_BLEND_DEST_ALPHA:
+			return _D3D11_BLEND_ONE
+		case _D3D11_BLEND_INV_DEST_ALPHA:
+			return _D3D11_BLEND_ZERO
+		}
+	}
+	return b
+}
+
+// hasAlpha3D reports whether a target of format f stores alpha.
+func hasAlpha3D(f gpu3d.Format) bool {
+	return f == gpu3d.FormatRGBA8 || f == gpu3d.FormatBGRA8
+}
+
+// blendOps3D maps the virgl blend operations 0 to 4 to the Direct3D operations 1 to 5.
+var blendOps3D = [...]_D3D11_BLEND_OP{
+	_D3D11_BLEND_OP_ADD,
+	_D3D11_BLEND_OP_SUBTRACT,
+	_D3D11_BLEND_OP_REV_SUBTRACT,
+	_D3D11_BLEND_OP_MIN,
+	_D3D11_BLEND_OP_MAX,
+}
+
+// blendOp3D returns the Direct3D operation of the virgl operation op. NewPipeline has limited op to
+// 0 to 4 when blending is on.
+func blendOp3D(op uint8) _D3D11_BLEND_OP {
+	return blendOps3D[op]
+}
+
+// blendDesc returns the blend state of b for a target with or without alpha. The write mask applies
+// with blending and without it.
+func blendDesc(b gpu3d.Blend, targetAlpha bool) _D3D11_BLEND_DESC {
+	rt := _D3D11_RENDER_TARGET_BLEND_DESC{
+		SrcBlend:              _D3D11_BLEND_ONE,
+		DestBlend:             _D3D11_BLEND_ZERO,
+		BlendOp:               _D3D11_BLEND_OP_ADD,
+		SrcBlendAlpha:         _D3D11_BLEND_ONE,
+		DestBlendAlpha:        _D3D11_BLEND_ZERO,
+		BlendOpAlpha:          _D3D11_BLEND_OP_ADD,
+		RenderTargetWriteMask: b.WriteMask,
+	}
+	if b.Enable {
+		rt.BlendEnable = 1
+		rt.SrcBlend = blendFactor3D(b.SrcRGB, false, targetAlpha)
+		rt.DestBlend = blendFactor3D(b.DstRGB, false, targetAlpha)
+		rt.BlendOp = blendOp3D(b.OpRGB)
+		rt.SrcBlendAlpha = blendFactor3D(b.SrcA, true, targetAlpha)
+		rt.DestBlendAlpha = blendFactor3D(b.DstA, true, targetAlpha)
+		rt.BlendOpAlpha = blendOp3D(b.OpA)
+	}
+	return _D3D11_BLEND_DESC{RenderTarget: [8]_D3D11_RENDER_TARGET_BLEND_DESC{rt}}
+}
+
+// depthStencilDesc returns the depth-stencil state with depth and stencil off. Zero is not a valid
+// comparison or stencil operation, so those fields get valid values.
+func depthStencilDesc() _D3D11_DEPTH_STENCIL_DESC {
+	keep := _D3D11_DEPTH_STENCILOP_DESC{
+		StencilFailOp:      _D3D11_STENCIL_OP_KEEP,
+		StencilDepthFailOp: _D3D11_STENCIL_OP_KEEP,
+		StencilPassOp:      _D3D11_STENCIL_OP_KEEP,
+		StencilFunc:        _D3D11_COMPARISON_ALWAYS,
+	}
+	return _D3D11_DEPTH_STENCIL_DESC{
+		DepthWriteMask:   _D3D11_DEPTH_WRITE_MASK_ZERO,
+		DepthFunc:        _D3D11_COMPARISON_ALWAYS,
+		StencilReadMask:  _D3D11_DEFAULT_STENCIL_READ_MASK,
+		StencilWriteMask: _D3D11_DEFAULT_STENCIL_WRITE_MASK,
+		FrontFace:        keep,
+		BackFace:         keep,
+	}
+}
+
+// viewport3D returns the Direct3D viewport of v.
+func viewport3D(v gpu3d.Viewport) _D3D11_VIEWPORT {
+	return _D3D11_VIEWPORT{
+		TopLeftX: v.X,
+		TopLeftY: v.Y,
+		Width:    v.W,
+		Height:   v.H,
+		MinDepth: v.MinZ,
+		MaxDepth: v.MaxZ,
+	}
+}
+
+// rect3D returns the Direct3D rectangle of r. The rows of r are the rows of the target.
+func rect3D(r image.Rectangle) _D3D11_RECT {
+	return _D3D11_RECT{
+		left:   int32(r.Min.X),
+		top:    int32(r.Min.Y),
+		right:  int32(r.Max.X),
+		bottom: int32(r.Max.Y),
+	}
+}
+
+// indexFormat3D returns the DXGI format of an index of size bytes. Every size but 4 is 2 bytes.
+func indexFormat3D(size int) _DXGI_FORMAT {
+	if size == 4 {
+		return _DXGI_FORMAT_R32_UINT
+	}
+	return _DXGI_FORMAT_R16_UINT
+}
+
+// bind binds the state and the resources of one draw to the device context.
+func (d *Device3D) bind(c gpu3d.DrawCall, b drawBinding) {
+	ctx := d.context
+	ctx.IASetInputLayout(b.pipe.layout)
+	d.bindVertexBuffers(c.VertexBuffers, b.vbs)
+
+	var ib *_ID3D11Buffer
+	var ibOffset uint32
+	if b.ib != nil {
+		ib = b.ib.buf
+		ibOffset = uint32(c.IndexOffset)
+	}
+	ctx.IASetIndexBuffer(ib, indexFormat3D(c.IndexSize), ibOffset)
+	ctx.IASetPrimitiveTopology(_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+
+	ctx.VSSetShader(b.pipe.vs, nil)
+	ctx.PSSetShader(b.pipe.ps, nil)
+	ctx.VSSetConstantBuffers(0, []*_ID3D11Buffer{b.vsCB})
+	ctx.PSSetConstantBuffers(0, []*_ID3D11Buffer{b.fsCB})
+
+	ctx.RSSetState(b.rs)
+	ctx.OMSetBlendState(b.bs, nil, 0xffffffff)
+	ctx.OMSetDepthStencilState(b.ds, 0)
+	ctx.RSSetViewports([]_D3D11_VIEWPORT{viewport3D(c.Viewport)})
+	ctx.RSSetScissorRects([]_D3D11_RECT{rect3D(b.rect)})
+	ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{b.target.rtv}, nil)
+}
+
+// bindVertexBuffers binds the buffers of vbs to the slots 0 to len(vbs)-1. Direct3D needs one slot,
+// so a draw without buffers binds one nil slot.
+func (d *Device3D) bindVertexBuffers(vbs []gpu3d.VertexBuffer, bufs []*buffer3D) {
+	n := vertexSlots(vbs)
+	d3dBufs := make([]*_ID3D11Buffer, n)
+	strides := make([]uint32, n)
+	offsets := make([]uint32, n)
+	for i, vb := range vbs {
+		d3dBufs[i] = bufs[i].buf
+		strides[i] = uint32(vb.Stride)
+		offsets[i] = uint32(vb.Offset)
+	}
+	d.context.IASetVertexBuffers(0, d3dBufs, strides, offsets)
+}
+
+// issue runs the draw of c. DrawCall.Validate limits the first vertex and the count to 32 bits.
+func (d *Device3D) issue(c gpu3d.DrawCall) {
+	if c.IndexBuffer != nil {
+		d.context.DrawIndexed(uint32(c.Count), uint32(c.First), int32(c.BaseVertex))
+		return
+	}
+	d.context.Draw(uint32(c.Count), uint32(c.First))
+}
+
+// unbind unbinds the render target, the vertex buffers, the index buffer, and the constant buffers,
+// so that each resource can be updated or closed. The slots is the number of vertex buffer slots
+// that the draw bound.
+func (d *Device3D) unbind(slots int) {
+	ctx := d.context
+	ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+	ctx.IASetVertexBuffers(0, make([]*_ID3D11Buffer, slots), make([]uint32, slots), make([]uint32, slots))
+	ctx.IASetIndexBuffer(nil, _DXGI_FORMAT_R16_UINT, 0)
+	ctx.VSSetConstantBuffers(0, []*_ID3D11Buffer{nil})
+	ctx.PSSetConstantBuffers(0, []*_ID3D11Buffer{nil})
+}

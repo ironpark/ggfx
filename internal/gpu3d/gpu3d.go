@@ -27,7 +27,8 @@ const (
 	maxBufferBytes     = 256 << 20 // largest buffer, in bytes
 	maxTextureSide     = 8192      // largest texture width and height
 	maxTextureBytes    = 256 << 20 // largest texture, Width*Height*4
-	maxShaderBytes     = 1 << 20   // largest shader source, in bytes
+	maxShaderBytes     = 256 << 10 // largest shader source, in bytes
+	maxEntryBytes      = 64        // longest entry point name, in bytes
 	maxAttributes      = 16        // attributes of one pipeline
 	maxAttributeSlot   = 15        // shader input slot
 	maxAttributeBuffer = 15        // vertex buffer index
@@ -155,8 +156,8 @@ type Blend struct {
 
 // PipelineDesc describes a shader pair and its fixed state.
 type PipelineDesc struct {
-	VertexHLSL, FragmentHLSL   string      // shader source, not empty, at most 1 MiB
-	VertexEntry, FragmentEntry string      // entry point names, not empty
+	VertexHLSL, FragmentHLSL   string      // shader source, not empty, at most 256 KiB
+	VertexEntry, FragmentEntry string      // entry point names, 1 to 64 bytes of [A-Za-z0-9_], no leading digit
 	Attributes                 []Attribute // at most 16 attributes with distinct slots
 	Blend                      Blend       // blend state
 	CullFace                   uint8       // 0 none, 1 front, 2 back
@@ -336,11 +337,11 @@ func (p PipelineDesc) Validate() error {
 	if err := validateShader("PipelineDesc.FragmentHLSL", p.FragmentHLSL); err != nil {
 		return err
 	}
-	if p.VertexEntry == "" {
-		return errors.New("gpu3d: PipelineDesc.VertexEntry is empty")
+	if err := validateEntry("PipelineDesc.VertexEntry", p.VertexEntry); err != nil {
+		return err
 	}
-	if p.FragmentEntry == "" {
-		return errors.New("gpu3d: PipelineDesc.FragmentEntry is empty")
+	if err := validateEntry("PipelineDesc.FragmentEntry", p.FragmentEntry); err != nil {
+		return err
 	}
 	if len(p.Attributes) > maxAttributes {
 		return fmt.Errorf("gpu3d: PipelineDesc.Attributes has %d entries, the limit is %d", len(p.Attributes), maxAttributes)
@@ -497,6 +498,26 @@ func validateShader(field, text string) error {
 	}
 	if len(text) > maxShaderBytes {
 		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(text), maxShaderBytes)
+	}
+	return nil
+}
+
+// validateEntry returns an error when name is not an entry point name. A name has 1 to maxEntryBytes
+// bytes of ASCII letters, digits, and underscores, and it does not start with a digit.
+func validateEntry(field, name string) error {
+	if name == "" {
+		return fmt.Errorf("gpu3d: %s is empty", field)
+	}
+	if len(name) > maxEntryBytes {
+		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(name), maxEntryBytes)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isLetter := c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !(isDigit && i > 0) {
+			return fmt.Errorf("gpu3d: %s %q is not an entry point name", field, name)
+		}
 	}
 	return nil
 }
