@@ -45,7 +45,9 @@ const (
 	maxViewportSide    = 32768     // largest viewport W and H
 	maxDrawCount       = 1 << 24   // vertices or indexes of one draw
 	maxBaseVertex      = 1 << 24   // magnitude of the base vertex
-	maxFirstPlusCount  = 1<<31 - 1 // largest First plus Count
+	maxFirstPlusCount  = 1<<31 - 1 // largest First, and largest First plus Count
+	maxIndexOffset     = 256 << 20 // byte offset of the first index
+	maxViewportEnd     = 32767     // largest X plus W, and largest Y plus H
 )
 
 // Format is the layout of one texel or one vertex element.
@@ -399,6 +401,13 @@ func (v Viewport) Validate() error {
 	if v.MinZ > v.MaxZ {
 		return fmt.Errorf("gpu3d: Viewport.MinZ %g is above Viewport.MaxZ %g", v.MinZ, v.MaxZ)
 	}
+	// Each field is inside its own range now, so the sums cannot overflow.
+	if v.X+v.W > maxViewportEnd {
+		return fmt.Errorf("gpu3d: Viewport.X %g plus Viewport.W %g is above %d", v.X, v.W, maxViewportEnd)
+	}
+	if v.Y+v.H > maxViewportEnd {
+		return fmt.Errorf("gpu3d: Viewport.Y %g plus Viewport.H %g is above %d", v.Y, v.H, maxViewportEnd)
+	}
 	return nil
 }
 
@@ -433,8 +442,8 @@ func (c DrawCall) Validate() error {
 	if c.IndexBuffer != nil && c.IndexSize != 2 && c.IndexSize != 4 {
 		return fmt.Errorf("gpu3d: DrawCall.IndexSize %d is not 2 or 4", c.IndexSize)
 	}
-	if c.IndexOffset < 0 {
-		return fmt.Errorf("gpu3d: DrawCall.IndexOffset %d is negative", c.IndexOffset)
+	if err := validateRange("DrawCall.IndexOffset", c.IndexOffset, 0, maxIndexOffset); err != nil {
+		return err
 	}
 	if c.IndexBuffer != nil && c.IndexOffset%c.IndexSize != 0 {
 		return fmt.Errorf("gpu3d: DrawCall.IndexOffset %d is not a multiple of DrawCall.IndexSize %d", c.IndexOffset, c.IndexSize)
@@ -454,11 +463,12 @@ func (c DrawCall) Validate() error {
 	if err := validateRange("DrawCall.Count", c.Count, 0, maxDrawCount); err != nil {
 		return err
 	}
-	if c.First < 0 {
-		return fmt.Errorf("gpu3d: DrawCall.First %d is negative", c.First)
+	if err := validateRange("DrawCall.First", c.First, 0, maxFirstPlusCount); err != nil {
+		return err
 	}
-	if end := int64(c.First) + int64(c.Count); end > maxFirstPlusCount {
-		return fmt.Errorf("gpu3d: DrawCall.First+Count is %d, the limit is %d", end, maxFirstPlusCount)
+	// The subtraction cannot overflow, because Count is at most maxDrawCount here.
+	if c.First > maxFirstPlusCount-c.Count {
+		return fmt.Errorf("gpu3d: DrawCall.First %d plus DrawCall.Count %d is above %d", c.First, c.Count, maxFirstPlusCount)
 	}
 	return validateRange("DrawCall.BaseVertex", c.BaseVertex, -maxBaseVertex, maxBaseVertex)
 }
