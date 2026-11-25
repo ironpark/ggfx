@@ -392,7 +392,7 @@ func TestBlendTwoSourceFactors(t *testing.T) {
 }
 
 // TestBlendNumbers tests the virgl numbers of the blend factors and operations.
-// Each name is the Gallium enum name, and each number comes from the decoder card.
+// Each name is the Gallium enum name, and each number comes from the virgl protocol header.
 func TestBlendNumbers(t *testing.T) {
 	factors := []struct {
 		name   string

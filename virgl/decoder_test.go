@@ -35,6 +35,7 @@ var decoderRecordings = []string{
 	"testdata/triangle.stream",
 	"testdata/limited/clear.stream",
 	"testdata/limited/triangle.stream",
+	"testdata/limited/scene.stream",
 }
 
 // clearColor is the color of the recorded clear.
@@ -525,6 +526,29 @@ func TestDecoderZeroWords(t *testing.T) {
 	mustSubmit(t, dec, nil)
 	mustSubmit(t, dec, []uint32{})
 	wantCalls(t, dev)
+}
+
+// repeatClears returns n CLEAR commands with a color bit, which clear color 0 when a surface is set.
+func repeatClears(n int) []uint32 {
+	var words []uint32
+	for range n {
+		words = append(words, clearCmd(4, [4]float32{})...)
+	}
+	return words
+}
+
+// TestDecoderClearCountsDraws checks that a CLEAR counts toward the draw limit of a submit. Draws and
+// clears share the limit of maxSubmitDraws per submit, and each submit starts its count at zero.
+func TestDecoderClearCountsDraws(t *testing.T) {
+	dec, _ := newFakeDecoder(t)
+	mustSubmit(t, dec, repeatClears(maxSubmitDraws))
+	wantCommandErr(t, dec.Submit(repeatClears(maxSubmitDraws+1)), maxSubmitDraws, "CLEAR",
+		"submit has 65537 draws and clears, the limit is 65536")
+
+	half := maxSubmitDraws / 2
+	mustSubmit(t, dec, flat(repeatDraws(half, 0), repeatClears(half)))
+	wantCommandErr(t, dec.Submit(flat(repeatDraws(half, 0), repeatClears(half+1))), maxSubmitDraws, "CLEAR",
+		"submit has 65537 draws and clears, the limit is 65536")
 }
 
 func TestDecoderUnsupported(t *testing.T) {

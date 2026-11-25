@@ -18,6 +18,7 @@
 # Usage: RUNGV=<rungv program> [GVX_CACHE_DIR=<layer cache>] [CAPS=<caps file>] run.sh [DEST_DIR]
 # DEST_DIR defaults to the virgl/testdata directory, the parent of this directory.
 # The script copies clear.stream, triangle.stream, triangle.txt, and llvmpipe.txt to DEST_DIR.
+# It also copies scene.stream, scene.txt, and scene_llvmpipe.txt when the guest made them.
 # It keeps clear.txt in the work directory, which it prints.
 
 set -uo pipefail
@@ -62,5 +63,10 @@ fi
 for f in clear.stream triangle.stream triangle.txt llvmpipe.txt; do
 	cp "$work/out/$f" "$dest/$f" || exit 1
 done
-echo "run.sh: copied clear.stream triangle.stream triangle.txt llvmpipe.txt to $dest"
+for f in scene.stream scene.txt scene_llvmpipe.txt; do
+	if [ -f "$work/out/$f" ]; then
+		cp "$work/out/$f" "$dest/$f" || exit 1
+	fi
+done
+echo "run.sh: copied the recordings and the text outputs to $dest"
 echo "run.sh: clear.txt stays in $work/out/clear.txt"

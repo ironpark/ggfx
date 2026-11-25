@@ -30,6 +30,7 @@ import (
 const (
 	limitedTriangle = "testdata/limited/triangle.stream"
 	limitedClear    = "testdata/limited/clear.stream"
+	limitedScene    = "testdata/limited/scene.stream"
 )
 
 // validVertexWGSL is a vertex shader that returns its input position.

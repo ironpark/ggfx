@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"slices"
 
 	"github.com/ironpark/ggfx/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
@@ -54,9 +53,8 @@ const (
 
 // blendObject is a BLEND object. The logic op function and the dither bits are not kept.
 type blendObject struct {
-	independent bool // S0 bit 0
-	logicOp     bool // S0 bit 1
-	targets     [8]gpu3d.Blend
+	logicOp bool // S0 bit 1
+	targets [8]gpu3d.Blend
 }
 
 // rasterizerObject is a RASTERIZER object.
@@ -90,11 +88,11 @@ type vertexElementsObject struct{ elements []vertexElement }
 // surfaceObject is a SURFACE object. The level and layers words hold a texture surface.
 type surfaceObject struct{ resource, format, level, layers uint32 }
 
-// samplerViewObject is a SAMPLER_VIEW object. Its words are kept as they arrive.
-type samplerViewObject struct{ raw []uint32 }
+// samplerViewObject is a SAMPLER_VIEW object. The decoder keeps none of its state.
+type samplerViewObject struct{}
 
-// samplerStateObject is a SAMPLER_STATE object. Its words are kept as they arrive.
-type samplerStateObject struct{ raw []uint32 }
+// samplerStateObject is a SAMPLER_STATE object. The decoder keeps none of its state.
+type samplerStateObject struct{}
 
 // objectCounts holds the share of the connection limits that the stored objects use.
 type objectCounts struct {
@@ -326,12 +324,12 @@ func decodeObject(obj uint8, args []uint32) (any, error) {
 		if len(args) != samplerViewWords {
 			return nil, countError(name, args, samplerViewWords)
 		}
-		return samplerViewObject{raw: slices.Clone(args[1:])}, nil
+		return samplerViewObject{}, nil
 	case proto.ObjectSamplerState:
 		if len(args) != samplerStateWords {
 			return nil, countError(name, args, samplerStateWords)
 		}
-		return samplerStateObject{raw: slices.Clone(args[1:])}, nil
+		return samplerStateObject{}, nil
 	case proto.ObjectVertexElements:
 		ve, err := decodeVertexElements(args)
 		if err != nil {
@@ -355,7 +353,6 @@ func field(w uint32, shift, width uint) uint32 {
 // decodeBlend reads a BLEND object. args holds the handle, S0, S1, and eight S2 words.
 func decodeBlend(args []uint32) blendObject {
 	var b blendObject
-	b.independent = bitSet(args[1], 0)
 	b.logicOp = bitSet(args[1], 1)
 	for i := range b.targets {
 		b.targets[i] = decodeBlendTarget(args[3+i])

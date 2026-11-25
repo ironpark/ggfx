@@ -775,7 +775,7 @@ func TestDrawDepthRules(t *testing.T) {
 	}
 }
 
-// TestDrawMissingState checks the error of each state that a draw needs, in the order of the card.
+// TestDrawMissingState checks the error of each state that a draw needs, in the order of the checks.
 func TestDrawMissingState(t *testing.T) {
 	cases := []struct{ skip, text string }{
 		{"color", "no color surface is set"},
@@ -1128,8 +1128,8 @@ func setSampleMaskCmd(mask uint32) []uint32 {
 	return cmdWords(proto.CmdSetSampleMask, 0, mask)
 }
 
-// TestDrawIndexedStartFolded checks the Mesa encoding of an indexed draw. Mesa folds start into the
-// index buffer offset, so the first vertex is 0 and start is ignored.
+// TestDrawIndexedStartFolded checks the Mesa encoding of an indexed draw. Mesa sends start 6 and the index
+// buffer offset 12 bytes, as scene.stream holds. The first vertex is 0, and start is ignored.
 func TestDrawIndexedStartFolded(t *testing.T) {
 	dec, dev := newDrawFixture(t, "")
 	mustSubmit(t, dec, flat(setIndexBufferCmd(3, 2, 12), drawCmd(6, 6, 4, 1, 1, 0, 0, 0, 0, 0, 0, 0)))
@@ -1175,7 +1175,7 @@ func TestDrawSubmitDrawLimit(t *testing.T) {
 	mustSubmit(t, dec, repeatDraws(65536, 0))
 	wantCounts(t, dev, 0, 0)
 	wantCommandErr(t, dec.Submit(repeatDraws(65537, 0)), 65536, "DRAW_VBO",
-		"submit has 65537 draws, the limit is 65536")
+		"submit has 65537 draws and clears, the limit is 65536")
 }
 
 // TestDrawSubmitLimitsReset checks that each submit starts its draw and vertex counts at zero.

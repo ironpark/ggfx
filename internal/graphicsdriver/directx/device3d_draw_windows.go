@@ -47,14 +47,23 @@ const (
 // gpu3d.Pipeline.
 type pipeline3D struct {
 	dev    *Device3D
-	desc   gpu3d.PipelineDesc
+	state  pipelineState
 	vs     *_ID3D11VertexShader
 	ps     *_ID3D11PixelShader
-	layout *_ID3D11InputLayout // nil without attributes
+	layout *_ID3D11InputLayout // created for the attributes, which may be none
 
 	// ends holds, for each vertex buffer index, the largest Offset plus Format.Size of the
 	// attributes that read the buffer. Zero means that no attribute reads it.
 	ends [maxVertexSlots]int
+}
+
+// pipelineState is the part of a pipeline descriptor that a draw reads. It keeps no shader source.
+type pipelineState struct {
+	attrs    []gpu3d.Attribute
+	blend    gpu3d.Blend
+	cullFace uint8
+	frontCCW bool
+	scissor  bool
 }
 
 // constantBuffer3D is a dynamic constant buffer of one shader stage.
@@ -202,12 +211,16 @@ func (d *Device3D) newPipeline(desc gpu3d.PipelineDesc, vsBlob, psBlob *_ID3DBlo
 		vs.Release()
 		return nil, err
 	}
-	// The pipeline keeps its own attributes, and it drops the shader source, which the compile used.
-	desc.Attributes = slices.Clone(desc.Attributes)
-	desc.VertexHLSL, desc.FragmentHLSL = "", ""
+	// The pipeline keeps the state that a draw reads. It does not keep the shader source or the entries.
 	return &pipeline3D{
-		dev:    d,
-		desc:   desc,
+		dev: d,
+		state: pipelineState{
+			attrs:    slices.Clone(desc.Attributes),
+			blend:    desc.Blend,
+			cullFace: desc.CullFace,
+			frontCCW: desc.FrontCCW,
+			scissor:  desc.Scissor,
+		},
 		vs:     vs,
 		ps:     ps,
 		layout: layout,
@@ -283,7 +296,7 @@ func (p *pipeline3D) Close() {
 
 // checkSlots returns an error when an attribute reads a vertex buffer that the draw does not have.
 func (p *pipeline3D) checkSlots(buffers int) error {
-	for _, a := range p.desc.Attributes {
+	for _, a := range p.state.attrs {
 		if a.Buffer >= buffers {
 			return fmt.Errorf("directx: the attribute at slot %d reads DrawCall.VertexBuffers[%d], which is missing", a.Slot, a.Buffer)
 		}
@@ -406,7 +419,7 @@ func drawRect(c gpu3d.DrawCall, pipe *pipeline3D, bounds image.Rectangle) (image
 	if c.Count == 0 || c.Viewport.W == 0 || c.Viewport.H == 0 {
 		return image.Rectangle{}, false
 	}
-	if !pipe.desc.Scissor {
+	if !pipe.state.scissor {
 		return bounds, true
 	}
 	r := c.Scissor.Intersect(bounds)
@@ -458,7 +471,7 @@ func (d *Device3D) runDraw(c gpu3d.DrawCall, b drawBinding) error {
 	if b.fsCB, err = d.updateConstants(&d.fsConstants, c.FSConstants); err != nil {
 		return err
 	}
-	if b.rs, b.bs, b.ds, err = d.stateObjects(b.pipe.desc, hasAlpha3D(b.target.desc.Format)); err != nil {
+	if b.rs, b.bs, b.ds, err = d.stateObjects(b.pipe.state, hasAlpha3D(b.target.desc.Format)); err != nil {
 		return err
 	}
 	d.bind(c, b)
@@ -518,14 +531,14 @@ func (d *Device3D) updateConstants(cb *constantBuffer3D, data []byte) (*_ID3D11B
 	return cb.buf, nil
 }
 
-// stateObjects returns the rasterizer, blend, and depth-stencil states of the pipeline desc for a
+// stateObjects returns the rasterizer, blend, and depth-stencil states of the pipeline state st for a
 // target with or without alpha.
-func (d *Device3D) stateObjects(desc gpu3d.PipelineDesc, targetAlpha bool) (*_ID3D11RasterizerState, *_ID3D11BlendState, *_ID3D11DepthStencilState, error) {
-	rs, err := d.cachedRasterizer(rasterizerDesc(desc))
+func (d *Device3D) stateObjects(st pipelineState, targetAlpha bool) (*_ID3D11RasterizerState, *_ID3D11BlendState, *_ID3D11DepthStencilState, error) {
+	rs, err := d.cachedRasterizer(rasterizerDesc(st))
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	bs, err := d.cachedBlend(blendDesc(desc.Blend, targetAlpha))
+	bs, err := d.cachedBlend(blendDesc(st.blend, targetAlpha))
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -561,14 +574,14 @@ func (d *Device3D) cachedDepthStencil(desc _D3D11_DEPTH_STENCIL_DESC) (*_ID3D11D
 // 1 front, or 2 back.
 var cullModes3D = [...]_D3D11_CULL_MODE{_D3D11_CULL_NONE, _D3D11_CULL_FRONT, _D3D11_CULL_BACK}
 
-// rasterizerDesc returns the rasterizer state of the pipeline desc. The depth clip is always on.
-func rasterizerDesc(desc gpu3d.PipelineDesc) _D3D11_RASTERIZER_DESC {
+// rasterizerDesc returns the rasterizer state of the pipeline state st. The depth clip is always on.
+func rasterizerDesc(st pipelineState) _D3D11_RASTERIZER_DESC {
 	return _D3D11_RASTERIZER_DESC{
 		FillMode:              _D3D11_FILL_SOLID,
-		CullMode:              cullModes3D[desc.CullFace],
-		FrontCounterClockwise: boolBOOL(desc.FrontCCW),
+		CullMode:              cullModes3D[st.cullFace],
+		FrontCounterClockwise: boolBOOL(st.frontCCW),
 		DepthClipEnable:       1,
-		ScissorEnable:         boolBOOL(desc.Scissor),
+		ScissorEnable:         boolBOOL(st.scissor),
 	}
 }
 
@@ -606,8 +619,9 @@ var alphaBlendFactors3D = map[_D3D11_BLEND]_D3D11_BLEND{
 }
 
 // blendFactor3D returns the Direct3D factor of the virgl factor f. The alpha flag selects the alpha
-// blend. A target without alpha reads DST_ALPHA as 1 and INV_DST_ALPHA as 0. NewPipeline has validated
-// f when blending is on.
+// blend. A target without alpha reads DST_ALPHA as 1 and INV_DST_ALPHA as 0. The color factor
+// SRC_ALPHA_SATURATE is min(source alpha, 1 - destination alpha), so it is 0 on such a target.
+// NewPipeline has validated f when blending is on.
 func blendFactor3D(f uint8, alpha, targetAlpha bool) _D3D11_BLEND {
 	b := blendFactors3D[f]
 	if alpha {
@@ -620,6 +634,8 @@ func blendFactor3D(f uint8, alpha, targetAlpha bool) _D3D11_BLEND {
 		case _D3D11_BLEND_DEST_ALPHA:
 			return _D3D11_BLEND_ONE
 		case _D3D11_BLEND_INV_DEST_ALPHA:
+			return _D3D11_BLEND_ZERO
+		case _D3D11_BLEND_SRC_ALPHA_SAT:
 			return _D3D11_BLEND_ZERO
 		}
 	}

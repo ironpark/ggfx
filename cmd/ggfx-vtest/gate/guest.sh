@@ -15,8 +15,8 @@
 
 # Runs in the debian:trixie guest of the decoder gate. It starts socat, which
 # forwards the vtest socket of Mesa to the ggfx-vtest server of the host. Then it
-# runs the triangle program for the clear and for the triangle. The argument is
-# the TCP port of the server. The outputs go to /work/out. The last line is
+# runs the triangle program for the clear, the triangle, and the scene. The argument
+# is the TCP port of the server. The outputs go to /work/out. The last line is
 # GUEST-OK, or GUEST-FAILED with the reason.
 
 socat_pid=
@@ -72,5 +72,6 @@ run_case() {
 
 run_case clear clear
 run_case triangle
+run_case scene scene
 kill "$socat_pid" 2>/dev/null
 echo GUEST-OK

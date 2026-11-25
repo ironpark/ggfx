@@ -33,7 +33,7 @@ const (
 	maxBindingOffset  = 256 << 20 // byte offset of a vertex buffer
 	maxConstantBytes  = 65536     // bytes of the constants of one stage
 	maxDrawCount      = 1 << 20   // vertices of one draw
-	maxSubmitDraws    = 65536     // draws of one submit
+	maxSubmitDraws    = 65536     // draws and clears of one submit
 	maxSubmitVertices = 1 << 24   // vertices of one submit
 	maxPipelines      = 256       // cached pipelines of one connection
 	maxAttributeSlots = 16        // attributes of one pipeline
@@ -210,12 +210,12 @@ func (d *Decoder) drawVBO(args []uint32) error {
 	return d.draw(p)
 }
 
-// countDraw adds one draw of count vertices to the counts of the submit. It fails when the submit
-// passes the limit of draws or the limit of vertices.
+// countDraw adds one draw or clear of count vertices to the counts of the submit. A clear passes 0.
+// It fails when the submit passes the limit of draws and clears or the limit of vertices.
 func (d *Decoder) countDraw(count uint32) error {
 	d.submitDraws++
 	if d.submitDraws > maxSubmitDraws {
-		return fmt.Errorf("virgl: submit has %d draws, the limit is %d", d.submitDraws, maxSubmitDraws)
+		return fmt.Errorf("virgl: submit has %d draws and clears, the limit is %d", d.submitDraws, maxSubmitDraws)
 	}
 	d.submitVerts += int(count)
 	if d.submitVerts > maxSubmitVertices {
@@ -316,8 +316,8 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	}, true, nil
 }
 
-// loadDrawState returns the bound objects of the current sub-context. The checks follow the order
-// of the card: color, shaders, vertex elements, rasterizer, blend, DSA, and viewport.
+// loadDrawState returns the bound objects of the current sub-context. The checks run in the order:
+// color, shaders, vertex elements, rasterizer, blend, DSA, and viewport.
 func (d *Decoder) loadDrawState() (drawState, error) {
 	sub := d.ctx.cur()
 	var st drawState
@@ -374,15 +374,7 @@ func boundObject[T any](c *subContext, handle uint32, what string) (T, error) {
 
 // drawTarget returns the texture and the bounds of the color surface handle.
 func (d *Decoder) drawTarget(handle uint32) (gpu3d.Texture, image.Rectangle, error) {
-	tex, err := d.colorSurface(handle)
-	if err != nil {
-		return nil, image.Rectangle{}, err
-	}
-	surf, err := d.ctx.cur().surface(handle)
-	if err != nil {
-		return nil, image.Rectangle{}, err
-	}
-	_, res, err := d.res.colorTexture(surf.resource)
+	tex, res, err := d.colorSurface(handle)
 	if err != nil {
 		return nil, image.Rectangle{}, err
 	}
@@ -530,8 +522,9 @@ func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 	return key, nil
 }
 
-// firstVertex returns the first vertex of a draw. An indexed draw has none: Mesa folds start into the
-// index buffer offset, and the host reads the indexes from that offset.
+// firstVertex returns the first vertex of a draw. An indexed draw has none. Mesa sends the start of an
+// indexed draw and also the index buffer offset that holds it. The host reads the indexes from the
+// offset, so the start is ignored.
 func firstVertex(p drawArgs) int {
 	if p.indexed {
 		return 0

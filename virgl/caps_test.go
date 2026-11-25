@@ -17,6 +17,7 @@ package virgl
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"slices"
 	"strings"
@@ -324,10 +325,26 @@ func commandCounts(t *testing.T, path string) (cmds, objs map[uint8]int) {
 	return cmds, objs
 }
 
-// compareCounts reports each number whose count differs from the table. A number that is not in a map counts as 0.
-func compareCounts(t *testing.T, what string, name func(uint8) string, got, want map[uint8]int) {
+// messageCounts returns the count of each vtest ID of the client messages of a recording.
+func messageCounts(t *testing.T, path string) map[uint32]int {
 	t.Helper()
-	keys := map[uint8]bool{}
+	msgs, err := proto.ReadStream(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := map[uint32]int{}
+	for _, m := range msgs {
+		if !m.Server && len(m.Data) >= 8 {
+			counts[binary.LittleEndian.Uint32(m.Data[4:8])]++
+		}
+	}
+	return counts
+}
+
+// compareCounts reports each number whose count differs from the table. A number that is not in a map counts as 0.
+func compareCounts[K comparable](t *testing.T, what string, name func(K) string, got, want map[K]int) {
+	t.Helper()
+	keys := map[K]bool{}
 	for k := range got {
 		keys[k] = true
 	}
@@ -336,7 +353,7 @@ func compareCounts(t *testing.T, what string, name func(uint8) string, got, want
 	}
 	for k := range keys {
 		if got[k] != want[k] {
-			t.Errorf("%s: %s (%d) count %d, want %d", what, name(k), k, got[k], want[k])
+			t.Errorf("%s: %s (%v) count %d, want %d", what, name(k), k, got[k], want[k])
 		}
 	}
 }
@@ -347,19 +364,28 @@ func TestLimitedRecordings(t *testing.T) {
 		file string
 		cmds map[uint8]int
 		objs map[uint8]int
+		ids  map[uint32]int
 	}{
 		{"clear.stream",
 			map[uint8]int{1: 3, 5: 1, 7: 1, 28: 1, 29: 1},
-			map[uint8]int{4: 2, 8: 1}},
+			map[uint8]int{4: 2, 8: 1},
+			map[uint32]int{1: 1, 2: 1, 4: 5, 6: 1, 7: 11, 8: 1, 9: 1}},
 		{"triangle.stream",
 			map[uint8]int{1: 7, 2: 4, 4: 1, 5: 1, 6: 1, 7: 1, 8: 1, 14: 1, 22: 1, 28: 1, 29: 1, 31: 2},
-			map[uint8]int{1: 1, 2: 1, 3: 1, 4: 2, 5: 1, 8: 1}},
+			map[uint8]int{1: 1, 2: 1, 3: 1, 4: 2, 5: 1, 8: 1},
+			map[uint32]int{1: 1, 2: 2, 4: 5, 5: 1, 6: 1, 7: 11, 8: 1, 9: 1}},
+		{"scene.stream",
+			map[uint8]int{1: 9, 2: 8, 4: 1, 5: 1, 6: 1, 7: 1, 8: 5, 11: 5, 12: 10, 14: 1, 15: 1, 22: 1, 28: 2, 29: 1, 31: 2},
+			map[uint8]int{1: 2, 2: 2, 3: 1, 4: 2, 5: 1, 8: 1},
+			map[uint32]int{1: 1, 2: 3, 4: 17, 5: 3, 6: 2, 7: 36, 8: 1, 9: 1}},
 	}
 	for _, tt := range tests {
 		path := limitedDir + "/" + tt.file
 		cmds, objs := commandCounts(t, path)
 		compareCounts(t, tt.file, proto.CmdName, cmds, tt.cmds)
 		compareCounts(t, tt.file+" objects", proto.ObjectName, objs, tt.objs)
+		compareCounts(t, tt.file+" messages", func(id uint32) string { return fmt.Sprintf("ID %d", id) },
+			messageCounts(t, path), tt.ids)
 
 		// The replies hold the capability sets that the recorder was given.
 		if got := replyBody(t, path, proto.MsgGetCaps2); !bytes.Equal(got, caps2) {

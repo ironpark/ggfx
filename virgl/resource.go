@@ -12,9 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package virgl decodes the virgl commands that Mesa sends to a server and draws with a gpu3d device.
-// This package is for test programs only.
-// It sends guest shaders to the host GPU driver without confinement.
 package virgl
 
 import (

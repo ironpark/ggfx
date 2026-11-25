@@ -163,7 +163,7 @@ has_line() {
 }
 
 renderer="GL_RENDERER: virgl ($adapter)"
-for name in clear triangle; do
+for name in clear triangle scene; do
 	if ! has_line "$TMP/work/out/$name.txt" "$renderer"; then
 		fail "$name.txt does not hold \"$renderer\""
 	fi
@@ -177,6 +177,9 @@ if ! "$TMP/comparepix$exe" -const 51,102,153,255 "$(native "$TMP/work/out/clear.
 fi
 if ! "$TMP/comparepix$exe" "$(native "$root/virgl/testdata/llvmpipe.txt")" "$(native "$TMP/work/out/triangle.txt")" 2; then
 	fail "triangle.txt differs from virgl/testdata/llvmpipe.txt"
+fi
+if ! "$TMP/comparepix$exe" "$(native "$root/virgl/testdata/limited/scene_llvmpipe.txt")" "$(native "$TMP/work/out/scene.txt")" 2; then
+	fail "scene.txt differs from virgl/testdata/limited/scene_llvmpipe.txt"
 fi
 
 if awk '/connection/ && !/closed/ { bad = 1 } END { exit !bad }' "$TMP/server.log"; then

@@ -22,6 +22,7 @@ import (
 	"image"
 	"math"
 	"os"
+	"reflect"
 	"strings"
 	"syscall"
 	"testing"
@@ -1079,10 +1080,7 @@ func TestDevice3DDrawRasterizerState(t *testing.T) {
 		{2, true, false, _D3D11_CULL_BACK, 1, 0},
 		{2, false, true, _D3D11_CULL_BACK, 0, 1},
 	} {
-		desc := drawPipelineDesc(drawPixelHLSL)
-		desc.CullFace = c.cull
-		desc.FrontCCW = c.frontCCW
-		desc.Scissor = c.scissor
+		st := pipelineState{cullFace: c.cull, frontCCW: c.frontCCW, scissor: c.scissor}
 		want := _D3D11_RASTERIZER_DESC{
 			FillMode:              _D3D11_FILL_SOLID,
 			CullMode:              c.wantCull,
@@ -1090,7 +1088,7 @@ func TestDevice3DDrawRasterizerState(t *testing.T) {
 			DepthClipEnable:       1,
 			ScissorEnable:         c.wantScissor,
 		}
-		if got := rasterizerDesc(desc); got != want {
+		if got := rasterizerDesc(st); got != want {
 			t.Errorf("cull %d frontCCW %t scissor %t: rasterizer state %+v, want %+v", c.cull, c.frontCCW, c.scissor, got, want)
 		}
 	}
@@ -1522,17 +1520,38 @@ func TestDevice3DDrawErrorText(t *testing.T) {
 	})
 }
 
+// TestDevice3DDrawPipelineKeepsNoSource checks that a pipeline keeps no string, so no shader source
+// stays in memory after the compile.
 func TestDevice3DDrawPipelineKeepsNoSource(t *testing.T) {
 	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
 		p := mustPipeline(t, d, drawPipelineDesc(drawPixelHLSL))
-		dp, ok := p.(*pipeline3D)
-		if !ok {
+		if _, ok := p.(*pipeline3D); !ok {
 			t.Fatalf("NewPipeline returned %T, want *pipeline3D", p)
 		}
-		if dp.desc.VertexHLSL != "" || dp.desc.FragmentHLSL != "" {
-			t.Fatalf("the pipeline keeps %d and %d bytes of HLSL, want none", len(dp.desc.VertexHLSL), len(dp.desc.FragmentHLSL))
+		if field := stringField(reflect.TypeOf(pipeline3D{}), "pipeline3D"); field != "" {
+			t.Fatalf("the pipeline keeps a string in %s", field)
 		}
 	})
+}
+
+// stringField returns the path of the first field of t that holds a string. It follows the struct
+// fields and the elements of arrays, and it does not follow pointers or slices. It returns "" when no
+// such field exists.
+func stringField(t reflect.Type, path string) string {
+	switch t.Kind() {
+	case reflect.String:
+		return path
+	case reflect.Struct:
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if p := stringField(f.Type, path+"."+f.Name); p != "" {
+				return p
+			}
+		}
+	case reflect.Array:
+		return stringField(t.Elem(), path+"[]")
+	}
+	return ""
 }
 
 func TestDevice3DDrawNoAlphaTarget(t *testing.T) {
@@ -1554,6 +1573,37 @@ func TestDevice3DDrawNoAlphaTarget(t *testing.T) {
 			{"BGRX8", gpu3d.FormatBGRX8, [4]byte{204, 51, 102, 255}},
 			// With alpha 0, DST_ALPHA reads as 0, so the color is 0.
 			{"RGBA8 with alpha 0", gpu3d.FormatRGBA8, [4]byte{0, 0, 0, 255}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				target := mustTexture(t, d, gpu3d.TextureDesc{Width: drawSize, Height: drawSize, Format: c.format, Usage: gpu3d.UsageRenderTarget})
+				clearTexture(t, target, [4]float32{0.2, 0.4, 0.6, 0})
+				mustDraw(t, d, baseCall(target, p, triangleBindings(vb), 6))
+				requireImage(t, c.name, readAll(t, target), uniform(c.want), 1)
+			})
+		}
+	})
+}
+
+// TestDevice3DDrawSaturateNoAlpha checks SRC_ALPHA_SATURATE as a color factor. Without alpha, the
+// destination alpha reads as 1, so the factor is min(source alpha, 1 - 1) and the color is 0. With
+// alpha and a destination alpha of 0, the factor is min(source alpha, 1), so the color keeps its value.
+func TestDevice3DDrawSaturateNoAlpha(t *testing.T) {
+	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
+		vb := newVertexBuffer(t, d, quadList([3]float32{0.4, 0.2, 0.8}))
+
+		// SRC_ALPHA_SATURATE is 6, and ZERO is 0x11.
+		desc := drawPipelineDesc(drawPixelHLSL)
+		desc.Blend = gpu3d.Blend{Enable: true, SrcRGB: 6, DstRGB: 0x11, OpRGB: 0, SrcA: 1, DstA: 0x11, OpA: 0, WriteMask: 15}
+		p := mustPipeline(t, d, desc)
+
+		for _, c := range []struct {
+			name   string
+			format gpu3d.Format
+			want   [4]byte
+		}{
+			{"RGBX8", gpu3d.FormatRGBX8, [4]byte{0, 0, 0, 255}},
+			{"BGRX8", gpu3d.FormatBGRX8, [4]byte{0, 0, 0, 255}},
+			{"RGBA8 with alpha 0", gpu3d.FormatRGBA8, [4]byte{102, 51, 204, 255}},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				target := mustTexture(t, d, gpu3d.TextureDesc{Width: drawSize, Height: drawSize, Format: c.format, Usage: gpu3d.UsageRenderTarget})

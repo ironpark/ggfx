@@ -148,6 +148,26 @@ func TestDrawStream(t *testing.T) {
 	})
 }
 
+// TestDrawScene replays the limited scene recording on each device. The scene holds two quads in one
+// index buffer, uniform changes, a scissor, a blend, and a buffer update. Each TRANSFER_GET reply may
+// differ by 2 in each channel from the recording.
+func TestDrawScene(t *testing.T) {
+	forEachShaderDevice(t, func(t *testing.T, d *directx.Device3D) {
+		client, replies := splitRecording(t, limitedScene)
+		dec := NewDecoder(d)
+		t.Cleanup(dec.Close)
+		var out bytes.Buffer
+		rw := struct {
+			io.Reader
+			io.Writer
+		}{bytes.NewReader(client), &out}
+		if err := vtest.Serve(rw, dec); err != nil {
+			t.Fatalf("Serve: %v", err)
+		}
+		verifyDrawReplies(t, out.Bytes(), replies, d.AdapterName())
+	})
+}
+
 // verifyDrawReplies splits got into the replies of the recording. Pixel replies may differ by 2 in
 // each channel. Every other reply must equal the recording, except the renderer field.
 func verifyDrawReplies(t *testing.T, got []byte, want [][]byte, adapter string) {

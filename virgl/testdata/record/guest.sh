@@ -117,4 +117,13 @@ echo "== clear"
 record clear clear
 cat "$OUT/clear.txt"
 
+echo "== scene llvmpipe"
+GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
+	timeout 60 /tmp/triangle scene >"$OUT/scene_llvmpipe.txt" 2>&1 || { cat "$OUT/scene_llvmpipe.txt"; fail "llvmpipe scene run"; }
+cat "$OUT/scene_llvmpipe.txt"
+
+echo "== scene"
+record scene scene
+cat "$OUT/scene.txt"
+
 echo "RECORD-OK"

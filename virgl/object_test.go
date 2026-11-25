@@ -32,6 +32,7 @@ var objectRecordings = []string{
 	"testdata/triangle.stream",
 	"testdata/limited/clear.stream",
 	"testdata/limited/triangle.stream",
+	"testdata/limited/scene.stream",
 }
 
 // triangleCounts and clearCounts hold the object counts of the README files.
@@ -332,7 +333,7 @@ func verifyTriangleBinds(t *testing.T, sub *subContext) {
 func verifyTriangleObjects(t *testing.T, sub *subContext) {
 	t.Helper()
 	b, ok := sub.objects[5].(blendObject)
-	if !ok || b.independent || b.logicOp || b.targets[0] != (gpu3d.Blend{WriteMask: 15}) {
+	if !ok || b.logicOp || b.targets[0] != (gpu3d.Blend{WriteMask: 15}) {
 		t.Fatalf("blend object %+v, want disabled target 0 with mask 15", sub.objects[5])
 	}
 	r, ok := sub.objects[6].(rasterizerObject)
@@ -461,9 +462,8 @@ func TestObjectBlend(t *testing.T) {
 	for _, s0 := range []uint32{0, 1, 2, 3, 0xfffffffe} {
 		args := make([]uint32, blendWords)
 		args[1] = s0
-		b := decodeBlend(args)
-		if b.independent != (s0&1 != 0) || b.logicOp != (s0&2 != 0) {
-			t.Errorf("S0 %#x: independent %v, logic op %v", s0, b.independent, b.logicOp)
+		if b := decodeBlend(args); b.logicOp != (s0&2 != 0) {
+			t.Errorf("S0 %#x: logic op %v", s0, b.logicOp)
 		}
 	}
 }

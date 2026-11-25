@@ -41,7 +41,7 @@ const anyWords = -1
 // wordRule is the range of word counts that an ignored command accepts.
 type wordRule struct{ min, max int }
 
-// ignoredCommands lists the commands that set state this milestone does not use.
+// ignoredCommands lists the commands that set state the decoder does not use.
 // The decoder accepts each of them and verifies only the word count.
 var ignoredCommands = map[uint8]wordRule{
 	proto.CmdNop:                         {0, anyWords},
