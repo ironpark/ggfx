@@ -1,0 +1,691 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package virgl
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"slices"
+
+	"github.com/ironpark/ggfx/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/proto"
+	"github.com/ironpark/ggfx/virgl/tgsi"
+)
+
+// Limits of the object tables. Each value is an inclusive bound.
+const (
+	maxSubContexts    = 64       // sub-contexts of one connection, sub-context 0 included
+	maxObjects        = 4096     // objects of one sub-context
+	maxConnObjects    = 8192     // objects of one connection
+	maxConnShaders    = 1024     // shader objects of one connection, complete or not
+	maxConnShaderText = 16 << 20 // announced bytes of the incomplete shaders of one connection
+	maxShaderText     = 1 << 20  // bytes of one shader text, zero byte included
+	maxShaderStage    = 5        // largest stage of BIND_SHADER
+	maxVertexElements = 16       // elements of one VERTEX_ELEMENTS object
+	maxVertexBuffer   = 15       // largest vertex buffer index
+	maxVertexOffset   = 2047     // largest element offset, in bytes
+	shaderContinue    = 1 << 31  // bit of the offset word that marks a continuation part
+)
+
+// Word counts of the objects, handle included. Each count comes from the header.
+const (
+	blendWords        = 11 // VIRGL_OBJ_BLEND_SIZE
+	rasterizerWords   = 9  // VIRGL_OBJ_RS_SIZE
+	dsaWords          = 5  // VIRGL_OBJ_DSA_SIZE
+	surfaceWords      = 5  // VIRGL_OBJ_SURFACE_SIZE
+	samplerViewWords  = 6  // VIRGL_OBJ_SAMPLER_VIEW_SIZE
+	samplerStateWords = 9  // VIRGL_OBJ_SAMPLER_STATE_SIZE
+	shaderMinWords    = 5  // VIRGL_OBJ_SHADER_HDR_SIZE with no stream output
+)
+
+// blendObject is a BLEND object. The logic op function and the dither bits are not kept.
+type blendObject struct {
+	independent bool // S0 bit 0
+	logicOp     bool // S0 bit 1
+	targets     [8]gpu3d.Blend
+}
+
+// rasterizerObject is a RASTERIZER object.
+type rasterizerObject struct {
+	clipHalfZ, scissor, frontCCW, discard, flatShade bool
+	cullFace                                         uint8
+	fillFront, fillBack                              uint8
+	raw                                              [8]uint32 // the words after the handle
+}
+
+// dsaObject is a DSA object. Its words are kept as they arrive.
+type dsaObject struct{ raw [4]uint32 }
+
+// shaderObject is a SHADER object. Its text arrives in parts until it is complete.
+type shaderObject struct {
+	stage  uint32
+	shader *tgsi.Shader // nil until the text is complete
+	text   []byte
+	want   int // full length with the zero byte
+}
+
+// vertexElement is one element of a VERTEX_ELEMENTS object.
+type vertexElement struct {
+	offset, divisor, buffer uint32
+	format                  gpu3d.Format
+}
+
+// vertexElementsObject is a VERTEX_ELEMENTS object with 0 to 16 elements.
+type vertexElementsObject struct{ elements []vertexElement }
+
+// surfaceObject is a SURFACE object. The level and layers words hold a texture surface.
+type surfaceObject struct{ resource, format, level, layers uint32 }
+
+// samplerViewObject is a SAMPLER_VIEW object. Its words are kept as they arrive.
+type samplerViewObject struct{ raw []uint32 }
+
+// samplerStateObject is a SAMPLER_STATE object. Its words are kept as they arrive.
+type samplerStateObject struct{ raw []uint32 }
+
+// objectCounts holds the share of the connection limits that the stored objects use.
+type objectCounts struct {
+	objects int // stored objects, shaders included
+	shaders int // shader objects, complete or not
+	text    int // announced lengths of the incomplete shaders, in bytes
+}
+
+// add changes the counts by the share of one stored object. Pass +1 when the object is
+// stored and -1 when it is removed.
+func (k *objectCounts) add(v any, sign int) {
+	k.objects += sign
+	sh, ok := v.(*shaderObject)
+	if !ok {
+		return
+	}
+	k.shaders += sign
+	if sh.shader == nil {
+		k.text += sign * sh.want
+	}
+}
+
+// removeAll gives back the share of each object in objects.
+func (k *objectCounts) removeAll(objects map[uint32]any) {
+	for _, v := range objects {
+		k.add(v, -1)
+	}
+}
+
+// subContext holds the objects and the bound objects of one sub-context.
+type subContext struct {
+	objects                                map[uint32]any
+	counts                                 *objectCounts // the connection totals
+	blend, rasterizer, dsa, vertexElements uint32        // bound handles, 0 is none
+	shaders                                [6]uint32     // bound shader handles by stage
+}
+
+// contextTable holds the sub-contexts of one connection, the current one, and the connection totals.
+type contextTable struct {
+	subs    map[uint32]*subContext
+	current uint32
+	counts  objectCounts
+}
+
+// newSubContext returns an empty sub-context that counts on counts.
+func newSubContext(counts *objectCounts) *subContext {
+	return &subContext{objects: make(map[uint32]any), counts: counts}
+}
+
+// newContextTable returns a table with sub-context 0 as the current one.
+func newContextTable() *contextTable {
+	t := &contextTable{subs: make(map[uint32]*subContext)}
+	t.subs[0] = newSubContext(&t.counts)
+	return t
+}
+
+// cur returns the current sub-context. The table always holds it.
+func (t *contextTable) cur() *subContext {
+	return t.subs[t.current]
+}
+
+// objectCommand applies one object or sub-context command to the table.
+func (t *contextTable) objectCommand(cmd, obj uint8, args []uint32) error {
+	switch cmd {
+	case proto.CmdCreateObject:
+		return t.cur().createObject(obj, args)
+	case proto.CmdBindObject:
+		return t.cur().bindObject(obj, args)
+	case proto.CmdBindShader:
+		return t.cur().bindShader(args)
+	case proto.CmdDestroyObject:
+		return t.cur().destroyObject(obj, args)
+	case proto.CmdCreateSubCtx:
+		return t.createSubCtx(args)
+	case proto.CmdSetSubCtx:
+		return t.setSubCtx(args)
+	case proto.CmdDestroySubCtx:
+		return t.destroySubCtx(args)
+	}
+	return fmt.Errorf("virgl: %s is not an object command", proto.CmdName(cmd))
+}
+
+// createSubCtx adds the sub-context whose ID is args[0].
+func (t *contextTable) createSubCtx(args []uint32) error {
+	if len(args) != 1 {
+		return countError("CREATE_SUB_CTX", args, 1)
+	}
+	id := args[0]
+	if _, ok := t.subs[id]; ok {
+		return fmt.Errorf("virgl: sub-context %d: the ID is already in use", id)
+	}
+	if len(t.subs) >= maxSubContexts {
+		return fmt.Errorf("virgl: sub-context %d: the connection holds %d sub-contexts, the limit is %d",
+			id, len(t.subs), maxSubContexts)
+	}
+	t.subs[id] = newSubContext(&t.counts)
+	return nil
+}
+
+// setSubCtx makes the sub-context whose ID is args[0] the current one.
+func (t *contextTable) setSubCtx(args []uint32) error {
+	if len(args) != 1 {
+		return countError("SET_SUB_CTX", args, 1)
+	}
+	if _, ok := t.subs[args[0]]; !ok {
+		return fmt.Errorf("virgl: sub-context %d: unknown ID", args[0])
+	}
+	t.current = args[0]
+	return nil
+}
+
+// destroySubCtx removes the sub-context whose ID is args[0] and all its objects. The current one becomes 0.
+func (t *contextTable) destroySubCtx(args []uint32) error {
+	if len(args) != 1 {
+		return countError("DESTROY_SUB_CTX", args, 1)
+	}
+	id := args[0]
+	if id == 0 {
+		return errors.New("virgl: sub-context 0: ID 0 cannot be destroyed")
+	}
+	sub, ok := t.subs[id]
+	if !ok {
+		return fmt.Errorf("virgl: sub-context %d: unknown ID", id)
+	}
+	t.counts.removeAll(sub.objects)
+	delete(t.subs, id)
+	if t.current == id {
+		t.current = 0
+	}
+	return nil
+}
+
+// countError names a command or object, its handle, and both word counts.
+func countError(name string, args []uint32, want int) error {
+	if len(args) == 0 {
+		return fmt.Errorf("virgl: %s: got 0 words, want %d", name, want)
+	}
+	return fmt.Errorf("virgl: %s handle %d: got %d words, want %d", name, args[0], len(args), want)
+}
+
+// verifyRoom fails when the current sub-context or the connection holds the most objects.
+func (c *subContext) verifyRoom(name string, handle uint32) error {
+	if len(c.objects) >= maxObjects {
+		return fmt.Errorf("virgl: %s handle %d: the sub-context holds %d objects, the limit is %d",
+			name, handle, len(c.objects), maxObjects)
+	}
+	if c.counts.objects >= maxConnObjects {
+		return fmt.Errorf("virgl: %s handle %d: the connection holds %d objects, the limit is %d",
+			name, handle, c.counts.objects, maxConnObjects)
+	}
+	return nil
+}
+
+// verifyShaderRoom fails when one more shader of length bytes would pass a connection limit.
+func (c *subContext) verifyShaderRoom(handle uint32, length int) error {
+	if c.counts.shaders >= maxConnShaders {
+		return fmt.Errorf("virgl: SHADER handle %d: the connection holds %d shaders, the limit is %d",
+			handle, c.counts.shaders, maxConnShaders)
+	}
+	if c.counts.text+length > maxConnShaderText {
+		return fmt.Errorf("virgl: SHADER handle %d: the incomplete shaders would announce %d bytes, the limit is %d",
+			handle, c.counts.text+length, maxConnShaderText)
+	}
+	return nil
+}
+
+// createObject stores a new object of type obj. A SHADER command goes to createShader.
+func (c *subContext) createObject(obj uint8, args []uint32) error {
+	if len(args) == 0 {
+		return errors.New("virgl: CREATE_OBJECT: got 0 words, want a handle")
+	}
+	handle := args[0]
+	name := proto.ObjectName(obj)
+	if handle == 0 {
+		return fmt.Errorf("virgl: %s handle 0: handle 0 is reserved", name)
+	}
+	if obj == proto.ObjectShader {
+		return c.createShader(handle, args)
+	}
+	if _, ok := c.objects[handle]; ok {
+		return fmt.Errorf("virgl: %s handle %d: the handle is already in use", name, handle)
+	}
+	if err := c.verifyRoom(name, handle); err != nil {
+		return err
+	}
+	v, err := decodeObject(obj, args)
+	if err != nil {
+		return err
+	}
+	c.objects[handle] = v
+	c.counts.add(v, +1)
+	return nil
+}
+
+// decodeObject builds the object of type obj from its words. args holds the handle first.
+func decodeObject(obj uint8, args []uint32) (any, error) {
+	name := proto.ObjectName(obj)
+	switch obj {
+	case proto.ObjectBlend:
+		if len(args) != blendWords {
+			return nil, countError(name, args, blendWords)
+		}
+		return decodeBlend(args), nil
+	case proto.ObjectRasterizer:
+		if len(args) != rasterizerWords {
+			return nil, countError(name, args, rasterizerWords)
+		}
+		return decodeRasterizer(args), nil
+	case proto.ObjectDSA:
+		if len(args) != dsaWords {
+			return nil, countError(name, args, dsaWords)
+		}
+		return decodeDSA(args), nil
+	case proto.ObjectSurface:
+		if len(args) != surfaceWords {
+			return nil, countError(name, args, surfaceWords)
+		}
+		return surfaceObject{resource: args[1], format: args[2], level: args[3], layers: args[4]}, nil
+	case proto.ObjectSamplerView:
+		if len(args) != samplerViewWords {
+			return nil, countError(name, args, samplerViewWords)
+		}
+		return samplerViewObject{raw: slices.Clone(args[1:])}, nil
+	case proto.ObjectSamplerState:
+		if len(args) != samplerStateWords {
+			return nil, countError(name, args, samplerStateWords)
+		}
+		return samplerStateObject{raw: slices.Clone(args[1:])}, nil
+	case proto.ObjectVertexElements:
+		ve, err := decodeVertexElements(args)
+		if err != nil {
+			return nil, err
+		}
+		return ve, nil
+	}
+	return nil, fmt.Errorf("virgl: %s handle %d: the object type is not supported", name, args[0])
+}
+
+// bitSet reports whether bit n of w is set.
+func bitSet(w uint32, n uint) bool {
+	return w>>n&1 != 0
+}
+
+// field returns the width bits of w that start at bit shift.
+func field(w uint32, shift, width uint) uint32 {
+	return w >> shift & (uint32(1)<<width - 1)
+}
+
+// decodeBlend reads a BLEND object. args holds the handle, S0, S1, and eight S2 words.
+func decodeBlend(args []uint32) blendObject {
+	var b blendObject
+	b.independent = bitSet(args[1], 0)
+	b.logicOp = bitSet(args[1], 1)
+	for i := range b.targets {
+		b.targets[i] = decodeBlendTarget(args[3+i])
+	}
+	return b
+}
+
+// decodeBlendTarget reads one S2 word of a BLEND object.
+func decodeBlendTarget(w uint32) gpu3d.Blend {
+	return gpu3d.Blend{
+		Enable:    bitSet(w, 0),
+		OpRGB:     uint8(field(w, 1, 3)),
+		SrcRGB:    uint8(field(w, 4, 5)),
+		DstRGB:    uint8(field(w, 9, 5)),
+		OpA:       uint8(field(w, 14, 3)),
+		SrcA:      uint8(field(w, 17, 5)),
+		DstA:      uint8(field(w, 22, 5)),
+		WriteMask: uint8(field(w, 27, 4)),
+	}
+}
+
+// decodeRasterizer reads a RASTERIZER object. args holds the handle, then eight state words.
+func decodeRasterizer(args []uint32) rasterizerObject {
+	s0 := args[1]
+	r := rasterizerObject{
+		flatShade: bitSet(s0, 0),
+		clipHalfZ: bitSet(s0, 2),
+		discard:   bitSet(s0, 3),
+		cullFace:  uint8(field(s0, 8, 2)),
+		fillFront: uint8(field(s0, 10, 2)),
+		fillBack:  uint8(field(s0, 12, 2)),
+		scissor:   bitSet(s0, 14),
+		frontCCW:  bitSet(s0, 15),
+	}
+	copy(r.raw[:], args[1:])
+	return r
+}
+
+// decodeDSA reads a DSA object. args holds the handle, then four state words.
+func decodeDSA(args []uint32) dsaObject {
+	var d dsaObject
+	copy(d.raw[:], args[1:])
+	return d
+}
+
+// decodeVertexElements reads a VERTEX_ELEMENTS object with 0 to 16 elements.
+func decodeVertexElements(args []uint32) (vertexElementsObject, error) {
+	handle := args[0]
+	n := len(args) - 1
+	if n%4 != 0 || n/4 > maxVertexElements {
+		return vertexElementsObject{}, fmt.Errorf(
+			"virgl: VERTEX_ELEMENTS handle %d: got %d words, want 1 + 4*n for n from 0 to %d",
+			handle, len(args), maxVertexElements)
+	}
+	elems := make([]vertexElement, n/4)
+	for i := range elems {
+		e, err := decodeVertexElement(handle, i, args[1+4*i:5+4*i])
+		if err != nil {
+			return vertexElementsObject{}, err
+		}
+		elems[i] = e
+	}
+	return vertexElementsObject{elements: elems}, nil
+}
+
+// decodeVertexElement reads element i from its four words: offset, divisor, buffer index, and format.
+func decodeVertexElement(handle uint32, i int, w []uint32) (vertexElement, error) {
+	offset, divisor, buffer, format := w[0], w[1], w[2], w[3]
+	if offset > maxVertexOffset {
+		return vertexElement{}, fmt.Errorf("virgl: VERTEX_ELEMENTS handle %d: element %d offset %d is above %d",
+			handle, i, offset, maxVertexOffset)
+	}
+	if buffer > maxVertexBuffer {
+		return vertexElement{}, fmt.Errorf("virgl: VERTEX_ELEMENTS handle %d: element %d buffer index %d is above %d",
+			handle, i, buffer, maxVertexBuffer)
+	}
+	f, ok := vertexFormat(format)
+	if !ok {
+		return vertexElement{}, fmt.Errorf("virgl: VERTEX_ELEMENTS handle %d: element %d format %d is not a vertex format",
+			handle, i, format)
+	}
+	return vertexElement{offset: offset, divisor: divisor, buffer: buffer, format: f}, nil
+}
+
+// createShader stores the first part of a shader, or adds a continuation part to it.
+func (c *subContext) createShader(handle uint32, args []uint32) error {
+	if len(args) < shaderMinWords {
+		return fmt.Errorf("virgl: SHADER handle %d: got %d words, want at least %d", handle, len(args), shaderMinWords)
+	}
+	stage, offset := args[1], args[2]
+	if args[4] != 0 {
+		return fmt.Errorf("virgl: SHADER handle %d: stream output count %d, want 0", handle, args[4])
+	}
+	if stage > proto.StageFragment {
+		return fmt.Errorf("virgl: SHADER handle %d: stage %d is not vertex or fragment", handle, stage)
+	}
+	words := args[shaderMinWords:]
+	if offset&shaderContinue != 0 {
+		return c.continueShader(handle, stage, offset&^shaderContinue, words)
+	}
+	return c.startShader(handle, stage, offset, words)
+}
+
+// startShader stores a first part. The length word is the full length with the zero byte.
+func (c *subContext) startShader(handle, stage, length uint32, words []uint32) error {
+	if _, ok := c.objects[handle]; ok {
+		return fmt.Errorf("virgl: SHADER handle %d: the handle is already in use", handle)
+	}
+	if length == 0 || length > maxShaderText {
+		return fmt.Errorf("virgl: SHADER handle %d: length %d is not in 1 to %d", handle, length, maxShaderText)
+	}
+	if err := c.verifyRoom("SHADER", handle); err != nil {
+		return err
+	}
+	if err := c.verifyShaderRoom(handle, int(length)); err != nil {
+		return err
+	}
+	sh := &shaderObject{stage: stage, want: int(length)}
+	sh.addWords(words)
+	c.objects[handle] = sh
+	c.counts.add(sh, +1)
+	if len(sh.text) < sh.want {
+		return nil
+	}
+	return c.finishShader(handle, sh)
+}
+
+// continueShader adds a continuation part to an incomplete shader. The offset is the byte count so far.
+func (c *subContext) continueShader(handle, stage, offset uint32, words []uint32) error {
+	v, ok := c.objects[handle]
+	if !ok {
+		return fmt.Errorf("virgl: SHADER handle %d: continuation of an unknown handle", handle)
+	}
+	sh, ok := v.(*shaderObject)
+	if !ok {
+		return fmt.Errorf("virgl: SHADER handle %d: continuation of a %s object", handle, proto.ObjectName(objectType(v)))
+	}
+	if sh.shader != nil {
+		return fmt.Errorf("virgl: SHADER handle %d: continuation of a complete shader", handle)
+	}
+	if stage != sh.stage {
+		return fmt.Errorf("virgl: SHADER handle %d: continuation stage %d, first part stage %d", handle, stage, sh.stage)
+	}
+	if int(offset) != len(sh.text) {
+		return fmt.Errorf("virgl: SHADER handle %d: continuation offset %d, want %d", handle, offset, len(sh.text))
+	}
+	sh.addWords(words)
+	if len(sh.text) < sh.want {
+		return nil
+	}
+	return c.finishShader(handle, sh)
+}
+
+// finishShader parses a complete text. A text that does not parse removes the object.
+func (c *subContext) finishShader(handle uint32, sh *shaderObject) error {
+	s, err := parseShaderText(sh.text, sh.stage)
+	if err != nil {
+		c.counts.add(sh, -1)
+		delete(c.objects, handle)
+		return fmt.Errorf("virgl: SHADER handle %d: %w", handle, err)
+	}
+	c.counts.text -= sh.want
+	sh.shader = s
+	sh.text = nil
+	return nil
+}
+
+// addWords appends the text bytes of words. It stops at the full length.
+func (s *shaderObject) addWords(words []uint32) {
+	need := s.want - len(s.text)
+	for _, w := range words {
+		for k := 0; k < 4 && need > 0; k++ {
+			s.text = append(s.text, byte(w>>(8*k)))
+			need--
+		}
+		if need == 0 {
+			return
+		}
+	}
+}
+
+// parseShaderText verifies the zero byte at its end, then parses the text without it.
+func parseShaderText(text []byte, stage uint32) (*tgsi.Shader, error) {
+	if len(text) == 0 || text[len(text)-1] != 0 {
+		return nil, errors.New("the text has no zero byte at its end")
+	}
+	body := text[:len(text)-1]
+	if bytes.IndexByte(body, 0) >= 0 {
+		return nil, errors.New("the text has a zero byte before its end")
+	}
+	s, err := tgsi.Parse(string(body))
+	if err != nil {
+		return nil, fmt.Errorf("parse: %w", err)
+	}
+	parsed := uint32(proto.StageFragment)
+	if s.Vertex {
+		parsed = proto.StageVertex
+	}
+	if parsed != stage {
+		return nil, fmt.Errorf("stage word %d, the text is stage %d", stage, parsed)
+	}
+	return s, nil
+}
+
+// bindSlot returns the bound handle of an object type. It returns nil for a type that cannot be bound.
+func (c *subContext) bindSlot(obj uint8) *uint32 {
+	switch obj {
+	case proto.ObjectBlend:
+		return &c.blend
+	case proto.ObjectRasterizer:
+		return &c.rasterizer
+	case proto.ObjectDSA:
+		return &c.dsa
+	case proto.ObjectVertexElements:
+		return &c.vertexElements
+	}
+	return nil
+}
+
+// bindObject binds the object of type obj that args[0] names. Handle 0 unbinds.
+func (c *subContext) bindObject(obj uint8, args []uint32) error {
+	name := "BIND_OBJECT " + proto.ObjectName(obj)
+	if len(args) != 1 {
+		return countError(name, args, 1)
+	}
+	handle := args[0]
+	slot := c.bindSlot(obj)
+	if slot == nil {
+		return fmt.Errorf("virgl: %s handle %d: the type cannot be bound", name, handle)
+	}
+	if handle == 0 {
+		*slot = 0
+		return nil
+	}
+	v, ok := c.objects[handle]
+	if !ok {
+		return fmt.Errorf("virgl: %s handle %d: unknown handle", name, handle)
+	}
+	if objectType(v) != obj {
+		return fmt.Errorf("virgl: %s handle %d: the handle is a %s object", name, handle, proto.ObjectName(objectType(v)))
+	}
+	*slot = handle
+	return nil
+}
+
+// bindShader binds the shader that args[0] names to the stage args[1]. Handle 0 unbinds.
+func (c *subContext) bindShader(args []uint32) error {
+	if len(args) != 2 {
+		return countError("BIND_SHADER", args, 2)
+	}
+	handle, stage := args[0], args[1]
+	if stage > maxShaderStage {
+		return fmt.Errorf("virgl: BIND_SHADER handle %d: stage %d is not in 0 to %d", handle, stage, maxShaderStage)
+	}
+	if handle == 0 {
+		c.shaders[stage] = 0
+		return nil
+	}
+	if stage > proto.StageFragment {
+		return fmt.Errorf("virgl: BIND_SHADER handle %d: stage %d takes no shader", handle, stage)
+	}
+	if err := c.verifyBindable(handle, stage); err != nil {
+		return err
+	}
+	c.shaders[stage] = handle
+	return nil
+}
+
+// verifyBindable fails unless handle is a complete shader of the stage.
+func (c *subContext) verifyBindable(handle, stage uint32) error {
+	v, ok := c.objects[handle]
+	if !ok {
+		return fmt.Errorf("virgl: BIND_SHADER handle %d: unknown handle", handle)
+	}
+	sh, ok := v.(*shaderObject)
+	if !ok {
+		return fmt.Errorf("virgl: BIND_SHADER handle %d: the handle is a %s object", handle, proto.ObjectName(objectType(v)))
+	}
+	if sh.shader == nil {
+		return fmt.Errorf("virgl: BIND_SHADER handle %d: the shader is not complete", handle)
+	}
+	if sh.stage != stage {
+		return fmt.Errorf("virgl: BIND_SHADER handle %d: the shader is stage %d, not %d", handle, sh.stage, stage)
+	}
+	return nil
+}
+
+// destroyObject removes the object of type obj that args[0] names, and unbinds it.
+func (c *subContext) destroyObject(obj uint8, args []uint32) error {
+	name := "DESTROY_OBJECT " + proto.ObjectName(obj)
+	if len(args) != 1 {
+		return countError(name, args, 1)
+	}
+	handle := args[0]
+	v, ok := c.objects[handle]
+	if !ok {
+		return fmt.Errorf("virgl: %s handle %d: unknown handle", name, handle)
+	}
+	if objectType(v) != obj {
+		return fmt.Errorf("virgl: %s handle %d: the handle is a %s object", name, handle, proto.ObjectName(objectType(v)))
+	}
+	c.counts.add(v, -1)
+	delete(c.objects, handle)
+	c.unbind(handle)
+	return nil
+}
+
+// unbind clears each bound slot and each shader stage that hold handle.
+func (c *subContext) unbind(handle uint32) {
+	for _, obj := range []uint8{proto.ObjectBlend, proto.ObjectRasterizer, proto.ObjectDSA, proto.ObjectVertexElements} {
+		if slot := c.bindSlot(obj); *slot == handle {
+			*slot = 0
+		}
+	}
+	for i, h := range c.shaders {
+		if h == handle {
+			c.shaders[i] = 0
+		}
+	}
+}
+
+// objectType returns the object type number of a stored object.
+func objectType(v any) uint8 {
+	switch v.(type) {
+	case blendObject:
+		return proto.ObjectBlend
+	case rasterizerObject:
+		return proto.ObjectRasterizer
+	case dsaObject:
+		return proto.ObjectDSA
+	case *shaderObject:
+		return proto.ObjectShader
+	case vertexElementsObject:
+		return proto.ObjectVertexElements
+	case surfaceObject:
+		return proto.ObjectSurface
+	case samplerViewObject:
+		return proto.ObjectSamplerView
+	case samplerStateObject:
+		return proto.ObjectSamplerState
+	}
+	return proto.ObjectNull
+}
