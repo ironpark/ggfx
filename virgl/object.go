@@ -132,8 +132,13 @@ type subContext struct {
 	shaders                                [6]uint32                     // bound shader handles by stage
 	framebuffer                            struct{ color, depth uint32 } // surface handles, 0 is none
 	viewport                               [6]float32                    // scale x, y, z and translate x, y, z of viewport 0
+	viewportSet                            bool                          // SET_VIEWPORT_STATE has set viewport 0
 	scissor                                image.Rectangle               // scissor 0, kept when scissorSet is true
 	scissorSet                             bool
+	vertexBuffers                          []vertexBufferBinding // SET_VERTEX_BUFFERS, indexed by buffer
+	indexBuffer                            indexBufferBinding    // SET_INDEX_BUFFER
+	constants                              [2][]byte             // vertex and fragment constants
+	sampleMask                             uint32                // SET_SAMPLE_MASK, all ones until it is set
 }
 
 // contextTable holds the sub-contexts of one connection, the current one, and the connection totals.
@@ -145,7 +150,7 @@ type contextTable struct {
 
 // newSubContext returns an empty sub-context that counts on counts.
 func newSubContext(counts *objectCounts) *subContext {
-	return &subContext{objects: make(map[uint32]any), counts: counts}
+	return &subContext{objects: make(map[uint32]any), counts: counts, sampleMask: 0xffffffff}
 }
 
 // newContextTable returns a table with sub-context 0 as the current one.

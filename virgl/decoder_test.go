@@ -528,7 +528,7 @@ func TestDecoderZeroWords(t *testing.T) {
 }
 
 func TestDecoderUnsupported(t *testing.T) {
-	accepted := []uint8{0, 1, 2, 3, 4, 5, 7, 10, 13, 14, 15, 18, 22, 23, 24, 25, 28, 29, 30, 31, 33, 41, 44, 46, 52}
+	accepted := []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 18, 22, 23, 24, 25, 28, 29, 30, 31, 32, 33, 38, 41, 44, 46, 52}
 	dec, _ := newFakeDecoder(t)
 	for cmd := range 256 {
 		if slices.Contains(accepted, uint8(cmd)) {
@@ -588,15 +588,24 @@ func FuzzDecoder(f *testing.F) {
 			f.Add(wordsToBytes(words))
 		}
 	}
+	for _, words := range drawSeeds() {
+		f.Add(wordsToBytes(words))
+	}
 	f.Fuzz(func(t *testing.T, data []byte) {
 		words, err := proto.Words(data[:len(data)&^3])
 		if err != nil {
 			t.Fatal(err)
 		}
-		dec := NewDecoder(newFakeDevice())
+		dec := NewDecoder(newDrawDevice())
 		defer dec.Close()
-		if err := dec.CreateResource(texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64)); err != nil {
-			t.Fatal(err)
+		for _, a := range []vtest.ResourceArgs{
+			texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64),
+			bufArgs(2, 96),
+			bufArgs(3, 12),
+		} {
+			if err := dec.CreateResource(a); err != nil {
+				t.Fatal(err)
+			}
 		}
 		err = dec.Submit(words)
 		if err != nil && !strings.HasPrefix(err.Error(), "virgl: ") && !strings.Contains(err.Error(), "proto: ") {

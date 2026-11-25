@@ -44,19 +44,20 @@ type wordRule struct{ min, max int }
 // ignoredCommands lists the commands that set state this milestone does not use.
 // The decoder accepts each of them and verifies only the word count.
 var ignoredCommands = map[uint8]wordRule{
-	proto.CmdNop:                 {0, anyWords},
-	proto.CmdSetSamplerViews:     {2, anyWords},
-	proto.CmdSetStencilRef:       {1, 1},
-	proto.CmdSetBlendColor:       {4, 4},
-	proto.CmdBindSamplerStates:   {2, anyWords},
-	proto.CmdSetPolygonStipple:   {32, 32},
-	proto.CmdSetClipState:        {32, 32},
-	proto.CmdSetSampleMask:       {1, 1},
-	proto.CmdSetStreamoutTargets: {1, 1},
-	proto.CmdSetMinSamples:       {1, 1},
-	proto.CmdSetDebugFlags:       {0, anyWords},
-	proto.CmdSetTweaks:           {2, 2},
-	proto.CmdLinkShader:          {6, 6},
+	proto.CmdNop:                         {0, anyWords},
+	proto.CmdSetSamplerViews:             {2, anyWords},
+	proto.CmdSetStencilRef:               {1, 1},
+	proto.CmdSetBlendColor:               {4, 4},
+	proto.CmdBindSamplerStates:           {2, anyWords},
+	proto.CmdSetPolygonStipple:           {32, 32},
+	proto.CmdSetClipState:                {32, 32},
+	proto.CmdSetTessState:                {6, 6},
+	proto.CmdSetFramebufferStateNoAttach: {2, 2},
+	proto.CmdSetStreamoutTargets:         {1, 1},
+	proto.CmdSetMinSamples:               {1, 1},
+	proto.CmdSetDebugFlags:               {0, anyWords},
+	proto.CmdSetTweaks:                   {2, 2},
+	proto.CmdLinkShader:                  {6, 6},
 }
 
 var (
@@ -67,11 +68,14 @@ var (
 // Decoder runs the requests of one connection on one device. Only the goroutine that calls
 // vtest.Serve may use it. Close does not close the device.
 type Decoder struct {
-	dev    gpu3d.Device
-	res    *resourceTable
-	ctx    *contextTable
-	v1, v2 []byte
-	closed bool
+	dev       gpu3d.Device
+	res       *resourceTable
+	ctx       *contextTable
+	v1, v2    []byte
+	pipelines map[pipelineKey]pipelineEntry // cached pipelines, closed by Close
+	// draws and vertices of the current submit, reset by each Submit
+	submitDraws, submitVerts int
+	closed                   bool
 }
 
 var _ vtest.Backend = (*Decoder)(nil)
@@ -80,11 +84,12 @@ var _ vtest.Backend = (*Decoder)(nil)
 func NewDecoder(dev gpu3d.Device) *Decoder {
 	v1, v2 := Caps(dev.AdapterName())
 	return &Decoder{
-		dev: dev,
-		res: newResourceTable(dev),
-		ctx: newContextTable(),
-		v1:  v1,
-		v2:  v2,
+		dev:       dev,
+		res:       newResourceTable(dev),
+		ctx:       newContextTable(),
+		v1:        v1,
+		v2:        v2,
+		pipelines: make(map[pipelineKey]pipelineEntry),
 	}
 }
 
@@ -125,12 +130,13 @@ func (d *Decoder) Get(t vtest.Transfer) ([]byte, error) {
 	return d.res.get(t)
 }
 
-// Close closes the resources of the connection. A second call does nothing.
+// Close closes the pipelines and then the resources of the connection. A second call does nothing.
 func (d *Decoder) Close() {
 	if d.closed {
 		return
 	}
 	d.closed = true
+	d.closePipelines()
 	d.res.close()
 }
 
@@ -140,6 +146,7 @@ func (d *Decoder) Submit(words []uint32) error {
 	if d.closed {
 		return errClosed
 	}
+	d.submitDraws, d.submitVerts = 0, 0
 	for index := 0; len(words) > 0; index++ {
 		cmd, obj, args, rest, err := proto.Next(words)
 		if err != nil {
@@ -168,8 +175,8 @@ func (d *Decoder) command(cmd, obj uint8, args []uint32) (bool, error) {
 	return false, d.stateCommand(cmd, obj, args)
 }
 
-// stateCommand runs a command that sets the framebuffer, a viewport, a scissor, or an object.
-// Every other command is not supported.
+// stateCommand runs a command that sets the framebuffer, a viewport, a scissor, the draw state, or an
+// object. Every other command is not supported.
 func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 	switch cmd {
 	case proto.CmdSetFramebufferState:
@@ -180,6 +187,16 @@ func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 		return d.setScissors(args)
 	case proto.CmdClear:
 		return d.clearCommand(args)
+	case proto.CmdSetVertexBuffers:
+		return d.setVertexBuffers(args)
+	case proto.CmdSetIndexBuffer:
+		return d.setIndexBuffer(args)
+	case proto.CmdSetConstantBuffer:
+		return d.setConstantBuffer(args)
+	case proto.CmdSetSampleMask:
+		return d.setSampleMask(args)
+	case proto.CmdDrawVBO:
+		return d.drawVBO(args)
 	case proto.CmdCreateObject, proto.CmdBindObject, proto.CmdDestroyObject, proto.CmdBindShader,
 		proto.CmdCreateSubCtx, proto.CmdSetSubCtx, proto.CmdDestroySubCtx:
 		return d.ctx.objectCommand(cmd, obj, args)
@@ -255,6 +272,7 @@ func (d *Decoder) setViewports(args []uint32) error {
 	for i := range sub.viewport {
 		sub.viewport[i] = math.Float32frombits(vals[i])
 	}
+	sub.viewportSet = true
 	return nil
 }
 
