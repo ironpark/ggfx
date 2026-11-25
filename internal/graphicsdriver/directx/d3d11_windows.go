@@ -883,6 +883,15 @@ func (i *_ID3D11Device) CreateVertexShader(pShaderBytecode unsafe.Pointer, bytec
 	return vertexShader, nil
 }
 
+// GetDeviceRemovedReason returns nil when the device is not removed.
+func (i *_ID3D11Device) GetDeviceRemovedReason() error {
+	r, _, _ := syscall.Syscall(i.vtbl.GetDeviceRemovedReason, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	if uint32(r) == uint32(windows.S_OK) {
+		return nil
+	}
+	return fmt.Errorf("directx: ID3D11Device::GetDeviceRemovedReason: %w", handleError(windows.Handle(uint32(r))))
+}
+
 func (i *_ID3D11Device) QueryInterface(riid *windows.GUID) (unsafe.Pointer, error) {
 	var v unsafe.Pointer
 	r, _, _ := syscall.Syscall(i.vtbl.QueryInterface, 3, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(riid)), uintptr(unsafe.Pointer(&v)))
@@ -1081,6 +1090,20 @@ func (i *_ID3D11DeviceContext) ClearDepthStencilView(pDepthStencilView *_ID3D11D
 func (i *_ID3D11DeviceContext) Draw(vertexCount uint32, startVertexLocation uint32) {
 	_, _, _ = syscall.Syscall(i.vtbl.Draw, 3, uintptr(unsafe.Pointer(i)),
 		uintptr(vertexCount), uintptr(startVertexLocation))
+}
+
+func (i *_ID3D11DeviceContext) ClearRenderTargetView(pRenderTargetView *_ID3D11RenderTargetView, color *[4]float32) {
+	_, _, _ = syscall.Syscall(i.vtbl.ClearRenderTargetView, 3, uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(pRenderTargetView)), uintptr(unsafe.Pointer(color)))
+	runtime.KeepAlive(pRenderTargetView)
+	runtime.KeepAlive(color)
+}
+
+func (i *_ID3D11DeviceContext) CopyResource(pDstResource unsafe.Pointer, pSrcResource unsafe.Pointer) {
+	_, _, _ = syscall.Syscall(i.vtbl.CopyResource, 3, uintptr(unsafe.Pointer(i)),
+		uintptr(pDstResource), uintptr(pSrcResource))
+	runtime.KeepAlive(pDstResource)
+	runtime.KeepAlive(pSrcResource)
 }
 
 func (i *_ID3D11DeviceContext) CopySubresourceRegion(pDstResource unsafe.Pointer, dstSubresource uint32, dstX uint32, dstY uint32, dstZ uint32, pSrcResource unsafe.Pointer, srcSubresource uint32, pSrcBox *_D3D11_BOX) {
