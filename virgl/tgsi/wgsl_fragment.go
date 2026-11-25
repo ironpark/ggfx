@@ -1,0 +1,157 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package tgsi
+
+import (
+	"fmt"
+	"strings"
+)
+
+// FragmentWGSL writes the WGSL text of a fragment shader. The linked inputs of s must equal
+// l.Fragment. The input structure holds every varying of the vertex shader, also the unread ones.
+// Direct3D 11 needs the same register order in both stages up to the last register that
+// the pixel shader reads, so the two structures must list the same varyings.
+func FragmentWGSL(s *Shader, l Linkage) (string, error) {
+	if err := requireStage(s, false, "FragmentWGSL"); err != nil {
+		return "", err
+	}
+	if err := validateRegisterCount(s); err != nil {
+		return "", err
+	}
+	if err := validateFragmentProperties(s); err != nil {
+		return "", err
+	}
+	if err := validateFragmentInputs(s); err != nil {
+		return "", err
+	}
+	if err := validateLinkage(l); err != nil {
+		return "", err
+	}
+	if !sameLinks(l.Fragment, linkedInputs(s, l.Vertex)) {
+		return "", fmt.Errorf("tgsi: FragmentWGSL linkage does not match the linked inputs of the shader")
+	}
+	color, found, err := fragmentColor(s)
+	if err != nil {
+		return "", err
+	}
+	code, err := codeText(s, "fc")
+	if err != nil {
+		return "", err
+	}
+	vars, err := varText(s)
+	if err != nil {
+		return "", err
+	}
+	inputStruct, param := fsInputStruct(s, l)
+	var b strings.Builder
+	fmt.Fprintf(&b, "struct FSConst { c: array<vec4<f32>, %d> }\n", ConstCount(s))
+	b.WriteString("@group(0) @binding(0) var<uniform> fc: FSConst;\n")
+	b.WriteString(inputStruct)
+	fmt.Fprintf(&b, "@fragment fn fs_main(%s) -> @location(0) vec4<f32> {\n", param)
+	b.WriteString(fsInputLets(s, l))
+	b.WriteString(immText(s))
+	b.WriteString(vars)
+	b.WriteString(code)
+	if found {
+		fmt.Fprintf(&b, "  return %s;\n}\n", outName(color))
+	} else {
+		b.WriteString("  return vec4<f32>();\n}\n")
+	}
+	return b.String(), nil
+}
+
+// validateFragmentProperties refuses a coordinate property with a value other than 0.
+// Other properties, such as FS_COLOR0_WRITES_ALL_CBUFS, are ignored.
+func validateFragmentProperties(s *Shader) error {
+	for _, name := range []string{"FS_COORD_ORIGIN", "FS_COORD_PIXEL_CENTER"} {
+		if v, ok := s.Properties[name]; ok && v != 0 {
+			return fmt.Errorf("tgsi: property %s is %d, only 0 is supported", name, v)
+		}
+	}
+	return nil
+}
+
+// fragmentColor returns the OUT register of COLOR[0], and whether the shader declares one.
+// COLOR[1] and higher are declared and ignored. A shader without COLOR[0] returns zero.
+func fragmentColor(s *Shader) (int, bool, error) {
+	color, found := -1, 0
+	for _, r := range registers(s, FileOut) {
+		switch {
+		case r.semantic == "":
+			return -1, false, fmt.Errorf("tgsi: OUT[%d] has no semantic", r.reg)
+		case r.semantic == "COLOR" && r.index == 0:
+			color = r.reg
+			found++
+		case r.semantic == "COLOR":
+			// COLOR[1] and higher are declared and ignored.
+		default:
+			return -1, false, fmt.Errorf("tgsi: OUT semantic %s is not supported in a fragment shader", r.semantic)
+		}
+	}
+	if found > 1 {
+		return -1, false, fmt.Errorf("tgsi: COLOR[0] is declared twice")
+	}
+	return color, found == 1, nil
+}
+
+// fsInputStruct writes the input structure and returns the text of the parameter.
+// A shader without IN registers has neither a structure nor a parameter.
+// A structure without members is not written, and its function has no parameter.
+func fsInputStruct(s *Shader, l Linkage) (string, string) {
+	ins := registers(s, FileIn)
+	if len(ins) == 0 {
+		return "", ""
+	}
+	var members []string
+	if hasPosition(ins) {
+		members = append(members, "@builtin(position) pos: vec4<f32>")
+	}
+	members = append(members, varyingMembers(l.Vertex)...)
+	if len(members) == 0 {
+		return "", ""
+	}
+	return structText("FSIn", members), "fin: FSIn"
+}
+
+// hasPosition reports whether one of the IN registers is the POSITION input.
+func hasPosition(ins []sigReg) bool {
+	for _, r := range ins {
+		if r.semantic == "POSITION" {
+			return true
+		}
+	}
+	return false
+}
+
+// fsInputLets writes one let declaration for each IN register.
+func fsInputLets(s *Shader, l Linkage) string {
+	var b strings.Builder
+	for _, r := range registers(s, FileIn) {
+		fmt.Fprintf(&b, "  let in%d = %s;\n", r.reg, fsInputValue(r, l))
+	}
+	return b.String()
+}
+
+// fsInputValue returns the value of an IN register: the position, a linked varying, or a constant.
+// A register without a varying partner has the constant (0, 0, 0, 1).
+func fsInputValue(r sigReg, l Linkage) string {
+	if r.semantic == "POSITION" {
+		return "fin.pos"
+	}
+	if i := findLink(l.Vertex, r.semantic, r.index); i >= 0 {
+		return fmt.Sprintf("fin.v%d", l.Vertex[i].Location)
+	}
+	return "vec4<f32>(0.0, 0.0, 0.0, 1.0)"
+}
