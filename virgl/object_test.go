@@ -783,6 +783,44 @@ func TestObjectBind(t *testing.T) {
 		err := tbl.objectCommand(proto.CmdBindShader, 0, []uint32{2})
 		wantError(t, err, "BIND_SHADER handle 2: got 1 words, want 2")
 	})
+	t.Run("unbinding one shader stage keeps the other", func(t *testing.T) {
+		tbl := bindTable(t)
+		mustOK(t, bindShaderCmd(tbl, 2, 0))
+		mustOK(t, bindShaderCmd(tbl, 3, 1))
+
+		// Unbinding the fragment stage keeps the vertex stage.
+		mustOK(t, bindShaderCmd(tbl, 0, 1))
+		if tbl.cur().shaders != [6]uint32{2, 0, 0, 0, 0, 0} {
+			t.Fatalf("after unbinding stage 1: shaders %v, want [2 0 0 0 0 0]", tbl.cur().shaders)
+		}
+
+		// Rebind the fragment stage, then unbind the vertex stage.
+		mustOK(t, bindShaderCmd(tbl, 3, 1))
+		mustOK(t, bindShaderCmd(tbl, 0, 0))
+		if tbl.cur().shaders != [6]uint32{0, 3, 0, 0, 0, 0} {
+			t.Fatalf("after unbinding stage 0: shaders %v, want [0 3 0 0 0 0]", tbl.cur().shaders)
+		}
+	})
+	t.Run("handle 0 at stages 2 to 5 changes nothing", func(t *testing.T) {
+		tbl := bindTable(t)
+		mustOK(t, bindShaderCmd(tbl, 2, 0))
+		mustOK(t, bindShaderCmd(tbl, 3, 1))
+		for stage := uint32(2); stage <= 5; stage++ {
+			mustOK(t, bindShaderCmd(tbl, 0, stage))
+		}
+		if tbl.cur().shaders != [6]uint32{2, 3, 0, 0, 0, 0} {
+			t.Fatalf("after handle 0 at stages 2 to 5: shaders %v, want [2 3 0 0 0 0]", tbl.cur().shaders)
+		}
+	})
+	t.Run("destroying the bound fragment shader keeps the vertex shader", func(t *testing.T) {
+		tbl := bindTable(t)
+		mustOK(t, bindShaderCmd(tbl, 2, 0))
+		mustOK(t, bindShaderCmd(tbl, 3, 1))
+		mustOK(t, destroyCmd(tbl, proto.ObjectShader, 3))
+		if tbl.cur().shaders != [6]uint32{2, 0, 0, 0, 0, 0} {
+			t.Fatalf("after destroying the fragment shader: shaders %v, want [2 0 0 0 0 0]", tbl.cur().shaders)
+		}
+	})
 }
 
 func TestObjectSubContext(t *testing.T) {
