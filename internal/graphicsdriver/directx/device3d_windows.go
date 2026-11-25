@@ -1,0 +1,108 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package directx
+
+import (
+	"golang.org/x/sys/windows"
+)
+
+// Device3DOptions are the options of NewDevice3D.
+type Device3DOptions struct {
+	// WARP selects the software adapter of Windows.
+	WARP bool
+}
+
+// Device3D is a Direct3D 11 device of its own. It does not share objects with the 2D renderer.
+// Only one goroutine, locked to its thread, may use a Device3D.
+type Device3D struct {
+	device  *_ID3D11Device
+	context *_ID3D11DeviceContext
+	name    string
+}
+
+// NewDevice3D creates a Direct3D 11 device with its immediate context.
+func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
+	driverType := _D3D_DRIVER_TYPE_HARDWARE
+	if o.WARP {
+		driverType = _D3D_DRIVER_TYPE_WARP
+	}
+
+	// Shader model 5.0 needs feature level 11.0.
+	featureLevels := []_D3D_FEATURE_LEVEL{_D3D_FEATURE_LEVEL_11_0}
+
+	// The adapter must be nil when the driver type is not unknown.
+	d, _, c, err := _D3D11CreateDevice(nil, driverType, 0, 0, featureLevels, true, true)
+	if err != nil {
+		return nil, err
+	}
+	device := (*_ID3D11Device)(d)
+	context := (*_ID3D11DeviceContext)(c)
+	defer func() {
+		if ferr != nil {
+			context.Release()
+			device.Release()
+		}
+	}()
+
+	// The DXGI device, the adapter, and the adapter1 are not kept, so each one is released here.
+	dd, err := device.QueryInterface(&_IID_IDXGIDevice)
+	if err != nil {
+		return nil, err
+	}
+	dxgiDevice := (*_IDXGIDevice)(dd)
+	defer dxgiDevice.Release()
+
+	adapter, err := dxgiDevice.GetAdapter()
+	if err != nil {
+		return nil, err
+	}
+	defer adapter.Release()
+
+	ad, err := adapter.QueryInterface(&_IID_IDXGIAdapter1)
+	if err != nil {
+		return nil, err
+	}
+	adapter1 := (*_IDXGIAdapter1)(ad)
+	defer adapter1.Release()
+
+	desc, err := adapter1.GetDesc1()
+	if err != nil {
+		return nil, err
+	}
+	return &Device3D{
+		device:  device,
+		context: context,
+		name:    windows.UTF16ToString(desc.Description[:]),
+	}, nil
+}
+
+// AdapterName returns the description of the adapter of the device.
+func (d *Device3D) AdapterName() string {
+	return d.name
+}
+
+// Close releases the context and the device. A second call does nothing.
+func (d *Device3D) Close() {
+	if d.context != nil {
+		d.context.ClearState()
+		d.context.Flush()
+		d.context.Release()
+		d.context = nil
+	}
+	if d.device != nil {
+		d.device.Release()
+		d.device = nil
+	}
+}
