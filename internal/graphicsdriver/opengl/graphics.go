@@ -244,6 +244,14 @@ func (g *Graphics) SupportsPixelFormat(format graphicsdriver.PixelFormat) bool {
 }
 
 func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, false)
+}
+
+func (g *Graphics) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, true)
+}
+
+func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
 	if !g.SupportsPixelFormat(format) {
 		return nil, fmt.Errorf("opengl: unsupported pixel format %s", format)
 	}
@@ -261,6 +269,17 @@ func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat
 		return nil, err
 	}
 	i.texture = t
+	if withDepth {
+		dt, err := g.context.newDepthTexture(w, h)
+		if err != nil {
+			g.context.deleteTexture(t)
+			return nil, err
+		}
+		i.depthTexture = dt
+		i.hasDepth = true
+		i.pendingDepthClear = true
+		i.clearDepthVal = 1.0
+	}
 	return i, nil
 }
 
@@ -398,7 +417,7 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	return nil
 }
 
-func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	if shader == nil {
 		return fmt.Errorf("opengl: shader is nil")
 	}
@@ -414,6 +433,12 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 		return err
 	}
 	g.context.blend(blend)
+	flipsY := g.FlipsY()
+	if destination.surface != nil {
+		flipsY = destination.surface.FlipsY()
+	}
+	sh := shader.(*Shader)
+	g.context.setRenderState(renderState, destination.hasDepth, flipsY, sh.desc.Is3D)
 
 	// The projection is already flipped for the default framebuffer (see Surface.FlipsY).
 	var imgs [graphics.ShaderSrcImageCount]textureVariable
@@ -459,6 +484,11 @@ func (g *Graphics) MaxImageSize() int {
 
 // FlipsY reports false: clip-space Y = -1 is a texture's first row, which is the image's top.
 func (g *Graphics) FlipsY() bool {
+	return false
+}
+
+// ClipSpaceDepthZeroToOne reports false: OpenGL clip-space Z is [-1, 1].
+func (g *Graphics) ClipSpaceDepthZeroToOne() bool {
 	return false
 }
 

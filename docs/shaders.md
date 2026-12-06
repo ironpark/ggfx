@@ -161,3 +161,85 @@ space rules, which every backend honors, so no driver reorders them.
 
 Shader model 5.0 is required on DirectX (feature level 11.0), GLSL 3.30 on
 desktop OpenGL and GLSL ES 3.00 on WebGL 2.
+
+## 3D shaders
+
+`NewShader3D` compiles a WGSL shader with custom vertex and fragment stages for
+3D rendering, depth testing, and face culling. 3D shaders are drawn with
+`Image.DrawTrianglesShader` (passing `DrawRectShader` a 3D shader panics).
+Vertices are packed into `ggfx.Vertex` with `ggfx.Vertex3D(pos, normal, uv, color)`.
+
+A 3D shader must define both `fn vertex(v: Vertex3D) -> VertexOut3D` and
+`fn fragment(v: Fragment3D) -> vec4f` (without `@vertex` or `@fragment`
+attributes). The 3D prelude defines:
+
+| Struct | Members |
+|---|---|
+| `Vertex3D` | `position: vec3f`, `normal: vec3f`, `uv: vec2f`, `color: vec4f` |
+| `VertexOut3D` | `clip_pos: vec4f`, `world_pos: vec3f`, `world_norm: vec3f`, `uv: vec2f`, `color: vec4f`, `extra: vec4f` |
+| `Fragment3D` | `position: vec4f`, `world_pos: vec3f`, `world_norm: vec3f`, `uv: vec2f`, `color: vec4f`, `extra: vec4f` |
+
+In `Fragment3D`, `position` is the backend's native `@builtin(position)`
+fragment coordinate (`xy` in destination texture pixels, `z` window depth,
+`w` reciprocal clip `w`). Note that `position.y` follows the backend's native
+framebuffer orientation.
+
+### Clip-space and winding conventions
+
+`vertex` returns `clip_pos` in a single backend-independent clip space:
+
+- **Depth range**: `z` in `[0, w]` (NDC `[0, 1]`, matching Metal, Direct3D, and
+  Vulkan). On OpenGL and WebGL, the prelude automatically remaps `z` to `[-w, w]`.
+- **Vertical axis**: Y-up (`+1` at the top of the destination region, `-1` at
+  the bottom). The prelude automatically maps `clip_pos` into the destination
+  image or sub-image region and flips Y for each backend's render target.
+- **Front-facing winding**: counter-clockwise (CCW) triangles in Y-up NDC are
+  front-facing, matching `front_facing()` and `CullMode` (`CullNone`,
+  `CullBack`, `CullFront`).
+
+### 3D texture sampling helpers
+
+In addition to the pixel-coordinate helpers above, the 3D prelude provides
+normalized `[0, 1]` UV bilinear sampling helpers and texture presence queries
+for each source slot `N` (`0`…`3`):
+
+| Helper | Meaning |
+|---|---|
+| `sample_srcN(uv)` | Bilinearly samples source image `N` at normalized `uv` with repeat wrapping (transparent black if unbound). |
+| `sample_srcN_clamp(uv)` | Bilinearly samples source image `N` at normalized `uv` with clamp-to-edge wrapping (transparent black if unbound). |
+| `srcN_has_texture()` | Reports whether source image `N` is bound (`Images[N] != nil`). |
+
+Source textures are bound only to the fragment stage. Calling any texture read
+helper (or referencing `ggfx_srcN`) from `vertex` or a helper reachable from
+`vertex` is rejected at compile time by `NewShader3D`.
+
+### Depth buffers and render state
+
+Create a render target with a 32-bit float depth buffer (`D32F`) using
+`NewImageWithOptions(bounds, &NewImageOptions{Depth: true})`. Depth-backed
+images are unmanaged (never placed on an internal texture atlas) and their
+depth attachment is included in GPU memory accounting.
+
+- `Image.ClearDepth(depth)` resets the depth buffer to `depth` in `[0, 1]`
+  (values outside `[0, 1]` are clamped to `[0, 1]`, and `NaN` is treated as
+  `1.0`). On a `SubImage`, `ClearDepth` clears only the sub-image's bounds and
+  preserves depth outside them; on an empty, disposed, or non-depth image it is
+  a no-op.
+- `DrawTrianglesShaderOptions.DepthTest` (`DepthNone`, `DepthLess`,
+  `DepthLessEqual`, `DepthGreater`, `DepthGreaterEqual`, `DepthEqual`,
+  `DepthAlways`), `DepthWrite`, and `CullMode` control depth testing, depth
+  writes, and face culling per draw.
+- Setting `DepthTest != DepthNone` or `DepthWrite == true` with a 2D shader
+  (`NewShader`) panics in `DrawTrianglesShader`; depth testing and writing
+  require a 3D shader (`NewShader3D`).
+
+### Supported backends
+
+3D shaders, depth buffers, and `RenderState` are supported on:
+
+- Metal (macOS / iOS)
+- OpenGL 3.3 / OpenGL ES 3.0 / WebGL 2
+- Direct3D 11 and Direct3D 12 (Windows `amd64` and `arm64`)
+
+They are not supported by the `remote` or `zigdriver` drivers, which reject
+3D shaders, depth images, and non-zero `RenderState` with explicit errors.

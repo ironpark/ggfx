@@ -226,11 +226,11 @@ func RunSuite(t *testing.T, g graphicsdriver.Graphics, opts Options) {
 			var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 			srcs[0] = src
 			versions := allocVersions()
-			if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: clip, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uniforms, versions); err != nil {
+			if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: clip, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, versions); err != nil {
 				return err
 			}
 			// Repeat draw with identical uniform versions to verify driver version caching.
-			if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: clip, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uniforms, versions); err != nil {
+			if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: clip, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, versions); err != nil {
 				return err
 			}
 

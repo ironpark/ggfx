@@ -38,6 +38,32 @@ func NewShader(src []byte) (*Shader, error) {
 	return newShader(src, "")
 }
 
+// NewShader3D compiles a 3D WGSL shader source defining `fn vertex(v: Vertex3D) -> VertexOut3D`
+// and `fn fragment(v: Fragment3D) -> vec4f` and returns the resulting Shader.
+//
+// 3D shaders are drawn with [Image.DrawTrianglesShader] (using [Vertex3D] to pack attributes)
+// and cannot be passed to [Image.DrawRectShader]. User vertex shaders output clip-space
+// coordinates with Y-up, Z in [0, w], and counter-clockwise front-facing winding; ggfx adapts
+// Y orientation, depth range, and sub-image destination regions automatically per backend.
+// Source textures may only be read in the fragment stage; reading them in the vertex stage
+// returns a compile error.
+//
+// For the full 3D shader contract, helpers, and supported backends, see docs/shaders.md.
+func NewShader3D(src []byte) (*Shader, error) {
+	program, err := shader.CompileUser3D(src)
+	if err != nil {
+		return nil, err
+	}
+	return &Shader{
+		shader: atlas.NewShader(program, ""),
+	}, nil
+}
+
+// Is3D reports whether the shader was created with [NewShader3D].
+func (s *Shader) Is3D() bool {
+	return s != nil && s.shader != nil && s.shader.Is3D()
+}
+
 func newShader(src []byte, name string) (*Shader, error) {
 	program, err := shader.CompileUser(src)
 	if err != nil {

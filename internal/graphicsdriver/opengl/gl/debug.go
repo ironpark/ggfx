@@ -134,6 +134,22 @@ func (d *DebugContext) CheckFramebufferStatus(arg0 uint32) uint32 {
 	return out0
 }
 
+func (d *DebugContext) Clear(arg0 uint32) {
+	d.Context.Clear(arg0)
+	fmt.Fprintln(os.Stderr, "Clear")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at Clear", e))
+	}
+}
+
+func (d *DebugContext) ClearDepthf(arg0 float32) {
+	d.Context.ClearDepthf(arg0)
+	fmt.Fprintln(os.Stderr, "ClearDepthf")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at ClearDepthf", e))
+	}
+}
+
 func (d *DebugContext) CompileShader(arg0 uint32) {
 	d.Context.CompileShader(arg0)
 	fmt.Fprintln(os.Stderr, "CompileShader")
@@ -196,6 +212,14 @@ func (d *DebugContext) CreateVertexArray() uint32 {
 	return out0
 }
 
+func (d *DebugContext) CullFace(arg0 uint32) {
+	d.Context.CullFace(arg0)
+	fmt.Fprintln(os.Stderr, "CullFace")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at CullFace", e))
+	}
+}
+
 func (d *DebugContext) DeleteBuffer(arg0 uint32) {
 	d.Context.DeleteBuffer(arg0)
 	fmt.Fprintln(os.Stderr, "DeleteBuffer")
@@ -249,6 +273,30 @@ func (d *DebugContext) DeleteVertexArray(arg0 uint32) {
 	fmt.Fprintln(os.Stderr, "DeleteVertexArray")
 	if e := d.Context.GetError(); e != NO_ERROR {
 		panic(fmt.Sprintf("gl: GetError() returned %d at DeleteVertexArray", e))
+	}
+}
+
+func (d *DebugContext) DepthFunc(arg0 uint32) {
+	d.Context.DepthFunc(arg0)
+	fmt.Fprintln(os.Stderr, "DepthFunc")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at DepthFunc", e))
+	}
+}
+
+func (d *DebugContext) DepthMask(arg0 bool) {
+	d.Context.DepthMask(arg0)
+	fmt.Fprintln(os.Stderr, "DepthMask")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at DepthMask", e))
+	}
+}
+
+func (d *DebugContext) Disable(arg0 uint32) {
+	d.Context.Disable(arg0)
+	fmt.Fprintln(os.Stderr, "Disable")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at Disable", e))
 	}
 }
 
@@ -306,6 +354,14 @@ func (d *DebugContext) FramebufferTexture2D(arg0 uint32, arg1 uint32, arg2 uint3
 	fmt.Fprintln(os.Stderr, "FramebufferTexture2D")
 	if e := d.Context.GetError(); e != NO_ERROR {
 		panic(fmt.Sprintf("gl: GetError() returned %d at FramebufferTexture2D", e))
+	}
+}
+
+func (d *DebugContext) FrontFace(arg0 uint32) {
+	d.Context.FrontFace(arg0)
+	fmt.Fprintln(os.Stderr, "FrontFace")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at FrontFace", e))
 	}
 }
 

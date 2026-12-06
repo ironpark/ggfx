@@ -31,10 +31,12 @@ type shader11 struct {
 	graphics               *graphics11
 	userConstantBufferSize uint32
 	pixelShaderBlob        *_ID3DBlob
+	is3D                   bool
 
-	// vertexStage is shared and owned by graphics.
-	vertexStage *vertexStage11
-	pixelShader *_ID3D11PixelShader
+	// vertexStage is shared and owned by graphics for 2D shaders, or owned by s for 3D shaders.
+	vertexStage     *vertexStage11
+	ownsVertexStage bool
+	pixelShader     *_ID3D11PixelShader
 
 	// userConstantBuffer is the constant buffer for the user's uniform block, or nil when the shader
 	// has none. The internal block's buffer is shared (see graphics11.internalConstantBuffer).
@@ -57,6 +59,14 @@ func (s *shader11) Dispose() {
 	if s.userConstantBuffer != nil {
 		s.userConstantBuffer.Release()
 		s.userConstantBuffer = nil
+	}
+	if s.ownsVertexStage && s.vertexStage != nil {
+		if s.vertexStage.vertexShader != nil {
+			s.vertexStage.vertexShader.Release()
+		}
+		if s.vertexStage.inputLayout != nil {
+			s.vertexStage.inputLayout.Release()
+		}
 	}
 	s.vertexStage = nil
 }
@@ -156,4 +166,30 @@ func (g *graphics11) vertexStage(desc *graphicsdriver.ShaderDescriptor) (_ *vert
 	}
 	g.vertexStages[desc.TextureCount] = v
 	return v, nil
+}
+
+func (g *graphics11) newVertexStage3D(desc *graphicsdriver.ShaderDescriptor) (_ *vertexStage11, ferr error) {
+	blob, err := compileVertexShader(desc)
+	if err != nil {
+		return nil, err
+	}
+	defer blob.Release()
+
+	vs, err := g.device.CreateVertexShader(blob.GetBufferPointer(), blob.GetBufferSize(), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if ferr != nil {
+			vs.Release()
+		}
+	}()
+	il, err := g.device.CreateInputLayout(inputElementDescsForDX11, blob.GetBufferPointer(), blob.GetBufferSize())
+	if err != nil {
+		return nil, err
+	}
+	return &vertexStage11{
+		vertexShader: vs,
+		inputLayout:  il,
+	}, nil
 }

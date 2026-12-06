@@ -40,6 +40,8 @@ type Context interface {
 	BufferInit(target uint32, size int, usage uint32)
 	BufferSubData(target uint32, offset int, data []byte)
 	CheckFramebufferStatus(target uint32) uint32
+	Clear(mask uint32)
+	ClearDepthf(d float32)
 	CompileShader(shader uint32)
 	CreateBuffer() uint32
 	CreateFramebuffer() uint32
@@ -47,6 +49,7 @@ type Context interface {
 	CreateShader(xtype uint32) uint32
 	CreateTexture() uint32
 	CreateVertexArray() uint32
+	CullFace(mode uint32)
 	DeleteBuffer(buffer uint32)
 	DeleteFramebuffer(framebuffer uint32)
 	DeleteProgram(program uint32)
@@ -54,6 +57,9 @@ type Context interface {
 	DeleteSync(sync uintptr)
 	DeleteTexture(texture uint32)
 	DeleteVertexArray(array uint32)
+	DepthFunc(fn uint32)
+	DepthMask(flag bool)
+	Disable(cap uint32)
 	DrawElements(mode uint32, count int32, xtype uint32, offset int)
 	Enable(cap uint32)
 	EnableVertexAttribArray(index uint32)
@@ -61,6 +67,7 @@ type Context interface {
 	Finish()
 	Flush()
 	FramebufferTexture2D(target uint32, attachment uint32, textarget uint32, texture uint32, level int32)
+	FrontFace(mode uint32)
 	GetError() uint32
 	GetExtension(name string) any
 	GetInteger(pname uint32) int

@@ -89,7 +89,21 @@ type Graphics struct {
 	// vertexStages are the shared vertex functions by texture count.
 	vertexStages map[int]vertexStage
 
+	// depthStencilStates caches Metal depth-stencil states by (DepthTest, DepthWrite).
+	depthStencilStates map[depthStencilKey]mtl.DepthStencilState
+
+	// depthClear* cache the depth-only fullscreen triangle pipeline used for sub-region ClearDepth.
+	depthClearLib       mtl.Library
+	depthClearVS        mtl.Function
+	depthClearFS        mtl.Function
+	depthClearPipelines map[mtl.PixelFormat]mtl.RenderPipelineState
+
 	pool cocoa.NSAutoreleasePool
+}
+
+type depthStencilKey struct {
+	depthTest  graphicsdriver.DepthFunc
+	depthWrite bool
 }
 
 var (
@@ -801,12 +815,22 @@ func mtlPixelFormat(format graphicsdriver.PixelFormat) mtl.PixelFormat {
 }
 
 func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, false)
+}
+
+func (g *Graphics) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, true)
+}
+
+func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
 	graphicsdriver.CheckSize("metal", width, height, g.MaxImageSize())
+	iw := graphics.InternalImageSize(width)
+	ih := graphics.InternalImageSize(height)
 	td := mtl.TextureDescriptor{
 		TextureType: mtl.TextureType2D,
 		PixelFormat: mtlPixelFormat(format),
-		Width:       graphics.InternalImageSize(width),
-		Height:      graphics.InternalImageSize(height),
+		Width:       iw,
+		Height:      ih,
 		StorageMode: textureStorageMode(g.device),
 		Usage:       mtl.TextureUsageShaderRead | mtl.TextureUsageRenderTarget,
 	}
@@ -839,7 +863,223 @@ func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat
 			return nil, fmt.Errorf("metal: NewTextureViewWithSwizzle(%dx%d) failed", width, height)
 		}
 	}
+	if withDepth {
+		dtd := mtl.TextureDescriptor{
+			TextureType: mtl.TextureType2D,
+			PixelFormat: mtl.PixelFormatDepth32Float,
+			Width:       iw,
+			Height:      ih,
+			StorageMode: mtl.StorageModePrivate,
+			Usage:       mtl.TextureUsageRenderTarget,
+		}
+		dt := g.device.NewTextureWithDescriptor(dtd)
+		if dt == (mtl.Texture{}) {
+			if i.sampled != (mtl.Texture{}) {
+				i.sampled.Release()
+			}
+			t.Release()
+			return nil, fmt.Errorf("metal: NewTextureWithDescriptor(%dx%d, Depth32Float) failed", width, height)
+		}
+		i.depthTexture = dt
+		i.hasDepth = true
+		i.pendingDepthClear = true
+		i.clearDepth = 1.0
+	}
 	return i, nil
+}
+
+func depthFuncToMetal(f graphicsdriver.DepthFunc) mtl.CompareFunction {
+	switch f {
+	case graphicsdriver.DepthNone, graphicsdriver.DepthAlways:
+		return mtl.CompareFunctionAlways
+	case graphicsdriver.DepthLess:
+		return mtl.CompareFunctionLess
+	case graphicsdriver.DepthLessEqual:
+		return mtl.CompareFunctionLessEqual
+	case graphicsdriver.DepthGreater:
+		return mtl.CompareFunctionGreater
+	case graphicsdriver.DepthGreaterEqual:
+		return mtl.CompareFunctionGreaterEqual
+	case graphicsdriver.DepthEqual:
+		return mtl.CompareFunctionEqual
+	default:
+		panic(fmt.Sprintf("metal: invalid depth func: %d", f))
+	}
+}
+
+func cullModeToMetal(c graphicsdriver.CullMode) mtl.CullMode {
+	switch c {
+	case graphicsdriver.CullNone:
+		return mtl.CullModeNone
+	case graphicsdriver.CullBack:
+		return mtl.CullModeBack
+	case graphicsdriver.CullFront:
+		return mtl.CullModeFront
+	default:
+		panic(fmt.Sprintf("metal: invalid cull mode: %d", c))
+	}
+}
+
+func (g *Graphics) depthStencilState(key depthStencilKey) (mtl.DepthStencilState, error) {
+	if dss, ok := g.depthStencilStates[key]; ok {
+		return dss, nil
+	}
+	dss := g.device.NewDepthStencilStateWithDescriptor(mtl.DepthStencilDescriptor{
+		DepthCompareFunction: depthFuncToMetal(key.depthTest),
+		DepthWriteEnabled:    key.depthWrite,
+	})
+	if dss == (mtl.DepthStencilState{}) {
+		return mtl.DepthStencilState{}, fmt.Errorf("metal: device.NewDepthStencilStateWithDescriptor(%+v) failed", key)
+	}
+	if g.depthStencilStates == nil {
+		g.depthStencilStates = map[depthStencilKey]mtl.DepthStencilState{}
+	}
+	g.depthStencilStates[key] = dss
+	return dss, nil
+}
+
+const depthClearMSL = `#include <metal_stdlib>
+using namespace metal;
+vertex float4 ggfx_clear_depth_vs(uint vid [[vertex_id]], constant float& depth [[buffer(3)]]) {
+	float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+	return float4(pos, depth, 1.0);
+}
+fragment void ggfx_clear_depth_fs() {}
+`
+
+func (g *Graphics) depthClearPipeline(pix mtl.PixelFormat) (mtl.RenderPipelineState, error) {
+	if rps, ok := g.depthClearPipelines[pix]; ok {
+		return rps, nil
+	}
+	if g.depthClearVS == (mtl.Function{}) {
+		lib, err := g.device.NewLibraryWithSource(depthClearMSL, mtl.CompileOptions{})
+		if err != nil {
+			return mtl.RenderPipelineState{}, fmt.Errorf("metal: device.MakeLibrary for depth clear failed: %w", err)
+		}
+		vs, err := lib.NewFunctionWithName("ggfx_clear_depth_vs")
+		if err != nil {
+			lib.Release()
+			return mtl.RenderPipelineState{}, fmt.Errorf("metal: lib.MakeFunction for depth clear vs failed: %w", err)
+		}
+		fs, err := lib.NewFunctionWithName("ggfx_clear_depth_fs")
+		if err != nil {
+			vs.Release()
+			lib.Release()
+			return mtl.RenderPipelineState{}, fmt.Errorf("metal: lib.MakeFunction for depth clear fs failed: %w", err)
+		}
+		g.depthClearLib = lib
+		g.depthClearVS = vs
+		g.depthClearFS = fs
+	}
+	rpld := mtl.RenderPipelineDescriptor{
+		VertexFunction:             g.depthClearVS,
+		FragmentFunction:           g.depthClearFS,
+		DepthAttachmentPixelFormat: mtl.PixelFormatDepth32Float,
+	}
+	rpld.ColorAttachments[0].PixelFormat = pix
+	rpld.ColorAttachments[0].BlendingEnabled = false
+	rpld.ColorAttachments[0].WriteMask = mtl.ColorWriteMaskNone
+
+	rps, err := g.device.NewRenderPipelineStateWithDescriptor(rpld)
+	if err != nil {
+		return mtl.RenderPipelineState{}, fmt.Errorf("metal: device.NewRenderPipelineStateWithDescriptor for depth clear failed: %w", err)
+	}
+	if g.depthClearPipelines == nil {
+		g.depthClearPipelines = map[mtl.PixelFormat]mtl.RenderPipelineState{}
+	}
+	g.depthClearPipelines[pix] = rps
+	return rps, nil
+}
+
+func (g *Graphics) clearDepthRegion(dst *Image, depth float32, region image.Rectangle) error {
+	rps, err := g.depthClearPipeline(dst.colorPixelFormat())
+	if err != nil {
+		return err
+	}
+	dk := depthStencilKey{
+		depthTest:  graphicsdriver.DepthAlways,
+		depthWrite: true,
+	}
+	dss, err := g.depthStencilState(dk)
+	if err != nil {
+		return err
+	}
+
+	var lastSurface *Surface
+	if g.lastDst != nil {
+		lastSurface = g.lastDst.surface
+	}
+	if lastSurface != dst.surface {
+		g.flushCommandBufferIfNeeded(false)
+	}
+	if g.lastDst != dst {
+		g.flushRenderCommandEncoderIfNeeded()
+	}
+	g.lastDst = dst
+
+	if g.rce == (mtl.RenderCommandEncoder{}) {
+		var rpd mtl.RenderPassDescriptor
+		t := dst.mtlTexture()
+		if t == (mtl.Texture{}) {
+			return nil
+		}
+		rpd.ColorAttachments[0].LoadAction = mtl.LoadActionLoad
+		rpd.ColorAttachments[0].StoreAction = mtl.StoreActionStore
+		rpd.ColorAttachments[0].Texture = t
+		rpd.ColorAttachments[0].ClearColor = mtl.ClearColor{}
+
+		rpd.DepthAttachment.Texture = dst.depthTexture
+		rpd.DepthAttachment.StoreAction = mtl.StoreActionStore
+		if dst.pendingDepthClear {
+			rpd.DepthAttachment.LoadAction = mtl.LoadActionClear
+			rpd.DepthAttachment.ClearDepth = float64(dst.clearDepth)
+			dst.pendingDepthClear = false
+		} else {
+			rpd.DepthAttachment.LoadAction = mtl.LoadActionLoad
+		}
+
+		g.rce = g.encoderCommandBuffer().RenderCommandEncoderWithDescriptor(rpd)
+	}
+
+	st := &g.rceState
+	if w, h := dst.internalSize(); st.viewportWidth != w || st.viewportHeight != h {
+		g.rce.SetViewport(mtl.Viewport{
+			OriginX: 0,
+			OriginY: 0,
+			Width:   float64(w),
+			Height:  float64(h),
+			ZNear:   0,
+			ZFar:    1,
+		})
+		st.viewportWidth, st.viewportHeight = w, h
+	}
+	if st.pipeline != rps {
+		g.rce.SetRenderPipelineState(rps)
+		st.pipeline = rps
+	}
+	if !st.dssSet || st.dssKey != dk {
+		g.rce.SetDepthStencilState(dss)
+		st.dssKey = dk
+		st.dssSet = true
+	}
+	if !st.cullSet || st.cullMode != graphicsdriver.CullNone {
+		g.rce.SetCullMode(mtl.CullModeNone)
+		st.cullMode = graphicsdriver.CullNone
+		st.cullSet = true
+	}
+	if !st.scissorSet || st.scissor != region {
+		g.rce.SetScissorRect(mtl.ScissorRect{
+			X:      region.Min.X,
+			Y:      region.Min.Y,
+			Width:  region.Dx(),
+			Height: region.Dy(),
+		})
+		st.scissor = region
+		st.scissorSet = true
+	}
+	g.rce.SetVertexBytes(unsafe.Pointer(&depth), unsafe.Sizeof(depth), 3)
+	g.rce.DrawPrimitives(mtl.PrimitiveTypeTriangle, 0, 3)
+	return nil
 }
 
 func blendFactorToMetalBlendFactor(c graphicsdriver.BlendFactor) mtl.BlendFactor {
@@ -913,20 +1153,28 @@ type rceState struct {
 	pipeline       mtl.RenderPipelineState
 	scissor        image.Rectangle
 	scissorSet     bool
+	dssKey         depthStencilKey
+	dssSet         bool
+	cullMode       graphicsdriver.CullMode
+	cullSet        bool
+	winding        mtl.Winding
+	windingSet     bool
 
 	// The uniform blocks last set, which a draw does not send again: the projection, all the
-	// vertex function reads of the internal block, and the versions, shader identities and byte
-	// sizes of the fragment function's blocks, 0 when none is set.
+	// vertex function reads of the internal block (for 2D), or internal version (for 3D), and
+	// the versions, shader identities and byte sizes of the fragment/vertex blocks, 0 when none is set.
 	vertexInternalSet       bool
+	vertexInternalVersion   uint64
 	projection              [16]uint32
 	fragmentInternalVersion uint64
 	fragmentInternalShader  uint64
 	userVersion             uint64
 	userShader              uint64
 	userBytes               uintptr
+	userVertexBound         bool
 }
 
-func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs [graphics.ShaderSrcImageCount]*Image, indexOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend) error {
+func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs [graphics.ShaderSrcImageCount]*Image, indexOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState) error {
 	var totalIndices int
 	for _, r := range dstRegions {
 		if r.IndexCount < 0 {
@@ -1007,6 +1255,18 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		rpd.ColorAttachments[0].Texture = t
 		rpd.ColorAttachments[0].ClearColor = mtl.ClearColor{}
 
+		if dst.hasDepth {
+			rpd.DepthAttachment.Texture = dst.depthTexture
+			rpd.DepthAttachment.StoreAction = mtl.StoreActionStore
+			if dst.pendingDepthClear {
+				rpd.DepthAttachment.LoadAction = mtl.LoadActionClear
+				rpd.DepthAttachment.ClearDepth = float64(dst.clearDepth)
+				dst.pendingDepthClear = false
+			} else {
+				rpd.DepthAttachment.LoadAction = mtl.LoadActionLoad
+			}
+		}
+
 		g.rce = g.encoderCommandBuffer().RenderCommandEncoderWithDescriptor(rpd)
 	}
 
@@ -1017,7 +1277,7 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 			OriginY: 0,
 			Width:   float64(w),
 			Height:  float64(h),
-			ZNear:   -1,
+			ZNear:   0,
 			ZFar:    1,
 		})
 		st.viewportWidth, st.viewportHeight = w, h
@@ -1031,17 +1291,22 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 	// the shader expects, the projection flipped for Metal's framebuffer (see FlipsY), and are sent
 	// as given: Metal copies the bytes at the call.
 	//
-	// naga declares a buffer argument only for a block the function reads: the vertex function
-	// takes the internal block alone, and the fragment function the internal block only when
-	// FragmentReadsInternalUniforms. A block bound to an encoder stays bound across pipelines, so
-	// one equal to the last sent is not sent again: the vertex function's when its projection is,
-	// which its version would not tell, and the fragment function's when its version is.
+	// naga declares a buffer argument only for a block the function reads: the 2D vertex function
+	// takes the internal block alone (and reads only projection), a 3D vertex function may read
+	// any part of the internal block as well as the user uniform block, and the fragment function
+	// takes the internal block only when FragmentReadsInternalUniforms.
 	internal := (*[graphics.PreservedUniformDwordCount]uint32)(uniforms)
 	const p = graphics.ProjectionMatrixUniformDwordIndex
 	const internalSize = unsafe.Sizeof(*internal)
-	if projection := [16]uint32(internal[p : p+16]); !st.vertexInternalSet || st.projection != projection {
+	projection := [16]uint32(internal[p : p+16])
+	needVertexInternal := !st.vertexInternalSet || st.projection != projection
+	if shader.desc.Is3D && (versions.Internal == 0 || st.vertexInternalVersion != versions.Internal) {
+		needVertexInternal = true
+	}
+	if needVertexInternal {
 		g.rce.SetVertexBytes(unsafe.Pointer(internal), internalSize, graphicsdriver.MetalInternalUniformBufferIndex)
 		st.vertexInternalSet = true
+		st.vertexInternalVersion = versions.Internal
 		st.projection = projection
 	}
 	if shader.desc.FragmentReadsInternalUniforms &&
@@ -1052,23 +1317,32 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 	}
 	if user := uniforms[graphics.PreservedUniformDwordCount:]; len(user) > 0 {
 		nbytes := unsafe.Sizeof(user[0]) * uintptr(len(user))
-		if versions.User == 0 || st.userVersion != versions.User || st.userBytes != nbytes || st.userShader != shader.id {
+		needVertexUser := shader.desc.VertexReadsUserUniforms
+		if versions.User == 0 || st.userVersion != versions.User || st.userBytes != nbytes || st.userShader != shader.id || (needVertexUser && !st.userVertexBound) {
 			if nbytes <= graphicsdriver.MetalMaxInlineUniformBytes {
-				g.rce.SetFragmentBytes(unsafe.Pointer(unsafe.SliceData(user)), nbytes, graphicsdriver.MetalUserUniformBufferIndex)
+				ptr := unsafe.Pointer(unsafe.SliceData(user))
+				g.rce.SetFragmentBytes(ptr, nbytes, graphicsdriver.MetalUserUniformBufferIndex)
+				if needVertexUser {
+					g.rce.SetVertexBytes(ptr, nbytes, graphicsdriver.MetalUserUniformBufferIndex)
+				}
 			} else {
 				buf, offset := g.uploadSpace(nbytes, uniformBufferAlignment)
 				if buf == (mtl.Buffer{}) {
 					return fmt.Errorf("metal: allocating uniform buffer (%d bytes) failed", nbytes)
 				}
-				dst := unsafe.Slice((*byte)(buf.Contents()), offset+nbytes)
-				src := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(user))), nbytes)
-				copy(dst[offset:], src)
+				dstBuf := unsafe.Slice((*byte)(buf.Contents()), offset+nbytes)
+				srcBuf := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(user))), nbytes)
+				copy(dstBuf[offset:], srcBuf)
 				buf.DidModifyRange(offset, nbytes)
 				g.rce.SetFragmentBuffer(buf, int(offset), graphicsdriver.MetalUserUniformBufferIndex)
+				if needVertexUser {
+					g.rce.SetVertexBuffer(buf, int(offset), graphicsdriver.MetalUserUniformBufferIndex)
+				}
 			}
 			st.userVersion = versions.User
 			st.userBytes = nbytes
 			st.userShader = shader.id
+			st.userVertexBound = needVertexUser
 		}
 	}
 
@@ -1079,13 +1353,43 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		}
 	}
 
-	rps, err := shader.RenderPipelineState(dst.colorPixelFormat(), blend)
+	rps, err := shader.RenderPipelineState(dst.colorPixelFormat(), dst.depthPixelFormat(), blend)
 	if err != nil {
 		return err
 	}
 	if st.pipeline != rps {
 		g.rce.SetRenderPipelineState(rps)
 		st.pipeline = rps
+	}
+
+	if dst.hasDepth {
+		dk := depthStencilKey{
+			depthTest:  renderState.DepthTest,
+			depthWrite: renderState.DepthWrite,
+		}
+		if !st.dssSet || st.dssKey != dk {
+			dss, err := g.depthStencilState(dk)
+			if err != nil {
+				return err
+			}
+			g.rce.SetDepthStencilState(dss)
+			st.dssKey = dk
+			st.dssSet = true
+		}
+	}
+	winding := mtl.WindingClockwise
+	if shader.desc.Is3D {
+		winding = mtl.WindingCounterClockwise
+	}
+	if !st.windingSet || st.winding != winding {
+		g.rce.SetFrontFacingWinding(winding)
+		st.winding = winding
+		st.windingSet = true
+	}
+	if !st.cullSet || st.cullMode != renderState.CullMode {
+		g.rce.SetCullMode(cullModeToMetal(renderState.CullMode))
+		st.cullMode = renderState.CullMode
+		st.cullSet = true
 	}
 
 	for _, dstRegion := range dstRegions {
@@ -1110,7 +1414,7 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 	return nil
 }
 
-func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	if shader == nil {
 		return fmt.Errorf("metal: shader is nil")
 	}
@@ -1122,11 +1426,16 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 		}
 	}
 
-	return g.draw(dst.(*Image), dstRegions, srcImages, indexOffset, shader.(*Shader), uniforms, versions, blend)
+	return g.draw(dst.(*Image), dstRegions, srcImages, indexOffset, shader.(*Shader), uniforms, versions, blend, renderState)
 }
 
 // FlipsY reports true: a texture's rows go down from clip-space Y = 1.
 func (g *Graphics) FlipsY() bool {
+	return true
+}
+
+// ClipSpaceDepthZeroToOne reports true: Metal clip-space Z is [0, 1].
+func (g *Graphics) ClipSpaceDepthZeroToOne() bool {
 	return true
 }
 
@@ -1202,6 +1511,12 @@ type Image struct {
 	// sampled is the view of texture that shaders sample, for an A8 image; zero for the others,
 	// which are sampled as texture.
 	sampled mtl.Texture
+
+	// depthTexture is the 32-bit float depth attachment when hasDepth is true.
+	depthTexture      mtl.Texture
+	hasDepth          bool
+	pendingDepthClear bool
+	clearDepth        float32
 }
 
 func (i *Image) colorPixelFormat() mtl.PixelFormat {
@@ -1209,6 +1524,33 @@ func (i *Image) colorPixelFormat() mtl.PixelFormat {
 		return i.surface.view.colorPixelFormat()
 	}
 	return mtlPixelFormat(i.format)
+}
+
+func (i *Image) depthPixelFormat() mtl.PixelFormat {
+	if i.hasDepth {
+		return mtl.PixelFormatDepth32Float
+	}
+	return 0
+}
+
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
+	if !i.hasDepth || i.texture == (mtl.Texture{}) {
+		return nil
+	}
+	iw, ih := i.internalSize()
+	region = region.Intersect(image.Rect(0, 0, iw, ih))
+	if region.Empty() {
+		return nil
+	}
+	if image.Rect(0, 0, i.width, i.height).In(region) {
+		if i.graphics.lastDst == i {
+			i.graphics.flushRenderCommandEncoderIfNeeded()
+		}
+		i.pendingDepthClear = true
+		i.clearDepth = depth
+		return nil
+	}
+	return i.graphics.clearDepthRegion(i, depth, region)
 }
 
 func (i *Image) internalSize() (int, int) {
@@ -1244,6 +1586,10 @@ func (i *Image) Dispose() {
 	if i.sampled != (mtl.Texture{}) {
 		i.sampled.Release()
 		i.sampled = mtl.Texture{}
+	}
+	if i.depthTexture != (mtl.Texture{}) {
+		i.depthTexture.Release()
+		i.depthTexture = mtl.Texture{}
 	}
 	if i.texture != (mtl.Texture{}) {
 		i.texture.Release()

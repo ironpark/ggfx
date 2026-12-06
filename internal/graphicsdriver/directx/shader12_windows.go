@@ -19,19 +19,23 @@ import (
 )
 
 // pipelineStateKey identifies a pipeline state of a shader. A pipeline state is made for one
-// render target format, so the format of the image drawn into is part of the key.
+// render target format, depth format, blend, and render state, so all are part of the key.
 type pipelineStateKey struct {
-	blend     graphicsdriver.Blend
-	rtvFormat _DXGI_FORMAT
+	blend       graphicsdriver.Blend
+	renderState graphicsdriver.RenderState
+	rtvFormat   _DXGI_FORMAT
+	dsvFormat   _DXGI_FORMAT
 }
 
 type shader12 struct {
 	graphics               *graphics12
 	userConstantBufferSize uint32
+	is3D                   bool
 
-	// vertexShader is shared and must not be released. The pipeline states copy the bytecode.
-	vertexShader *_ID3DBlob
-	pixelShader  *_ID3DBlob
+	// vertexShader is shared for 2D shaders (must not be released) and owned for 3D shaders.
+	vertexShader     *_ID3DBlob
+	ownsVertexShader bool
+	pixelShader      *_ID3DBlob
 
 	pipelineStates map[pipelineStateKey]*_ID3D12PipelineState
 }
@@ -50,20 +54,28 @@ func (s *shader12) disposeImpl() {
 		s.pixelShader.Release()
 		s.pixelShader = nil
 	}
-	// The vertex shader is shared (see vertexShaderBlob).
+	if s.ownsVertexShader && s.vertexShader != nil {
+		s.vertexShader.Release()
+	}
 	s.vertexShader = nil
 }
 
-func (s *shader12) pipelineState(blend graphicsdriver.Blend, rtvFormat _DXGI_FORMAT) (*_ID3D12PipelineState, error) {
+func (s *shader12) pipelineState(blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, rtvFormat, dsvFormat _DXGI_FORMAT) (*_ID3D12PipelineState, error) {
+	if dsvFormat == _DXGI_FORMAT_UNKNOWN {
+		renderState.DepthTest = graphicsdriver.DepthNone
+		renderState.DepthWrite = false
+	}
 	key := pipelineStateKey{
-		blend:     blend,
-		rtvFormat: rtvFormat,
+		blend:       blend,
+		renderState: renderState,
+		rtvFormat:   rtvFormat,
+		dsvFormat:   dsvFormat,
 	}
 	if state, ok := s.pipelineStates[key]; ok {
 		return state, nil
 	}
 
-	state, err := s.graphics.pipelineStates.newPipelineState(s.graphics.device, s.vertexShader, s.pixelShader, blend, rtvFormat)
+	state, err := s.graphics.pipelineStates.newPipelineState(s.graphics.device, s.vertexShader, s.pixelShader, blend, renderState, rtvFormat, dsvFormat, s.is3D)
 	if err != nil {
 		return nil, err
 	}

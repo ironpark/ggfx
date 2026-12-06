@@ -40,6 +40,11 @@ type image12 struct {
 	resState          _D3D12_RESOURCE_STATES
 	texture           *_ID3D12Resource
 	rtvDescriptorHeap *_ID3D12DescriptorHeap
+
+	depthTexture      *_ID3D12Resource
+	dsvDescriptorHeap *_ID3D12DescriptorHeap
+	pendingDepthClear bool
+	clearDepthVal     float32
 }
 
 func (i *image12) Dispose() {
@@ -48,6 +53,14 @@ func (i *image12) Dispose() {
 }
 
 func (i *image12) disposeImpl() {
+	if i.dsvDescriptorHeap != nil {
+		i.dsvDescriptorHeap.Release()
+		i.dsvDescriptorHeap = nil
+	}
+	if i.depthTexture != nil {
+		i.depthTexture.Release()
+		i.depthTexture = nil
+	}
 	if i.rtvDescriptorHeap != nil {
 		i.rtvDescriptorHeap.Release()
 		i.rtvDescriptorHeap = nil
@@ -56,6 +69,48 @@ func (i *image12) disposeImpl() {
 		i.texture.Release()
 		i.texture = nil
 	}
+}
+
+func (i *image12) ClearDepth(depth float32, region image.Rectangle) error {
+	if i.dsvDescriptorHeap == nil {
+		return nil
+	}
+	iw, ih := i.internalSize()
+	region = region.Intersect(image.Rect(0, 0, iw, ih))
+	if region.Empty() {
+		return nil
+	}
+	dsv, err := i.dsvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
+	if err != nil {
+		return err
+	}
+	if image.Rect(0, 0, i.width, i.height).In(region) {
+		i.pendingDepthClear = false
+		i.graphics.needFlushDrawCommandList = true
+		i.graphics.drawCommandList.ClearDepthStencilView(dsv, _D3D12_CLEAR_FLAG_DEPTH, depth, 0, nil)
+		return nil
+	}
+	if i.pendingDepthClear {
+		i.pendingDepthClear = false
+		i.graphics.drawCommandList.ClearDepthStencilView(dsv, _D3D12_CLEAR_FLAG_DEPTH, i.clearDepthVal, 0, nil)
+	}
+	i.graphics.needFlushDrawCommandList = true
+	i.graphics.drawCommandList.ClearDepthStencilView(dsv, _D3D12_CLEAR_FLAG_DEPTH, depth, 0, []_D3D12_RECT{
+		{
+			left:   int32(region.Min.X),
+			top:    int32(region.Min.Y),
+			right:  int32(region.Max.X),
+			bottom: int32(region.Max.Y),
+		},
+	})
+	return nil
+}
+
+func (i *image12) dsvFormat() _DXGI_FORMAT {
+	if i.dsvDescriptorHeap != nil {
+		return _DXGI_FORMAT_D32_FLOAT
+	}
+	return _DXGI_FORMAT_UNKNOWN
 }
 
 func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
@@ -339,6 +394,15 @@ func (i *image12) setAsRenderTarget(drawCommandList *_ID3D12GraphicsCommandList,
 	rtv, err := i.rtvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
 	if err != nil {
 		return err
+	}
+
+	if i.dsvDescriptorHeap != nil {
+		dsv, err := i.dsvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
+		if err != nil {
+			return err
+		}
+		drawCommandList.OMSetRenderTargets([]_D3D12_CPU_DESCRIPTOR_HANDLE{rtv}, false, &dsv)
+		return nil
 	}
 
 	drawCommandList.OMSetRenderTargets([]_D3D12_CPU_DESCRIPTOR_HANDLE{rtv}, false, nil)

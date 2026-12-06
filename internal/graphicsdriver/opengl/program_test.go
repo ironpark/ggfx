@@ -47,6 +47,8 @@ func (r *recordingGLContext) IsES() bool           { return false }
 func (r *recordingGLContext) GetError() uint32     { return gl.NO_ERROR }
 
 func (r *recordingGLContext) Enable(uint32)                                    {}
+func (r *recordingGLContext) Disable(uint32)                                   {}
+func (r *recordingGLContext) DepthMask(bool)                                   {}
 func (r *recordingGLContext) BlendFuncSeparate(uint32, uint32, uint32, uint32) {}
 func (r *recordingGLContext) BlendEquationSeparate(uint32, uint32)             {}
 func (r *recordingGLContext) GetInteger(uint32) int                            { return 0 }

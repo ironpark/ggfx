@@ -103,7 +103,11 @@ func (*drawDriver) FlipsY() bool {
 	return false
 }
 
-func (*drawDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (*drawDriver) ClipSpaceDepthZeroToOne() bool {
+	return true
+}
+
+func (*drawDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	return nil
 }
 
@@ -118,7 +122,7 @@ func enqueueQuads(q *graphicscommand.CommandQueueForTesting, dst *graphicscomman
 		if !merge && i%2 == 1 {
 			blend = graphicsdriver.BlendCopy
 		}
-		q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, blend, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
+		q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
 	}
 }
 
@@ -314,7 +318,7 @@ func (g *projectionDriver) FlipsY() bool {
 	return g.flipsY
 }
 
-func (g *projectionDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (g *projectionDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	g.projection = slices.Clone(uniforms[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16])
 	return nil
 }
@@ -337,7 +341,7 @@ func TestProjectionFlipsY(t *testing.T) {
 	} {
 		var q graphicscommand.CommandQueueForTesting
 		driver := projectionDriver{flipsY: tc.driverFlipsY}
-		q.EnqueueDrawTrianglesCommand(tc.dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quadVertices(w, h), graphics.QuadIndices(), graphicsdriver.BlendSourceOver, image.Rect(0, 0, w, h), [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
+		q.EnqueueDrawTrianglesCommand(tc.dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quadVertices(w, h), graphics.QuadIndices(), graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, image.Rect(0, 0, w, h), [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
 		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
 			t.Fatal(err)
 		}
@@ -381,7 +385,7 @@ type versionedDraw struct {
 	internal, user []uint32
 }
 
-func (g *versionDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (g *versionDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	g.draws = append(g.draws, versionedDraw{
 		versions: versions,
 		internal: slices.Clone(uniforms[:graphics.PreservedUniformDwordCount]),
@@ -400,7 +404,7 @@ func TestUniformVersions(t *testing.T) {
 	var q graphicscommand.CommandQueueForTesting
 	var driver versionDriver
 	draw := func(dst *graphicscommand.Image, blend graphicsdriver.Blend, user ...uint32) {
-		q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quadVertices(w, h), graphics.QuadIndices(), blend, image.Rect(0, 0, w, h), [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, user)
+		q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quadVertices(w, h), graphics.QuadIndices(), blend, graphicsdriver.RenderState{}, image.Rect(0, 0, w, h), [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, user)
 	}
 	for range 2 {
 		draw(offscreen, graphicsdriver.BlendSourceOver, 1, 2)

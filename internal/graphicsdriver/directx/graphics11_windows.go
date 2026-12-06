@@ -16,6 +16,7 @@ package directx
 
 import (
 	"fmt"
+	"image"
 	"slices"
 	"unsafe"
 
@@ -46,6 +47,17 @@ func init() {
 type blendStateKey struct {
 	blend     graphicsdriver.Blend
 	writeMask uint8
+}
+
+type rasterizerStateKey11 struct {
+	cullMode  graphicsdriver.CullMode
+	depthClip bool
+	frontCCW  bool
+}
+
+type depthStencilStateKey11 struct {
+	depthTest  graphicsdriver.DepthFunc
+	depthWrite bool
 }
 
 type graphics11 struct {
@@ -83,8 +95,13 @@ type graphics11 struct {
 	vertexBufferUse recent.Peak
 	indexBufferUse  recent.Peak
 
-	rasterizerState *_ID3D11RasterizerState
-	blendStates     map[blendStateKey]*_ID3D11BlendState
+	rasterizerState    *_ID3D11RasterizerState
+	rasterizerStates   map[rasterizerStateKey11]*_ID3D11RasterizerState
+	depthStencilStates map[depthStencilStateKey11]*_ID3D11DepthStencilState
+	blendStates        map[blendStateKey]*_ID3D11BlendState
+
+	clearDepthVS *_ID3D11VertexShader
+	clearDepthCB *_ID3D11Buffer
 }
 
 // drawState11 is the pipeline state the last draw bound, so that a draw sets only what changed, as
@@ -97,15 +114,18 @@ type drawState11 struct {
 	viewportWidth  int
 	viewportHeight int
 	rtv            *_ID3D11RenderTargetView
+	dsv            *_ID3D11DepthStencilView
 	srvs           [graphics.ShaderSrcImageCount]*_ID3D11ShaderResourceView
 
-	vertexShader    *_ID3D11VertexShader
-	inputLayout     *_ID3D11InputLayout
-	pixelShader     *_ID3D11PixelShader
-	constantBuffers [2]*_ID3D11Buffer
-	blendState      *_ID3D11BlendState
-	scissor         _D3D11_RECT
-	scissorValid    bool
+	vertexShader      *_ID3D11VertexShader
+	inputLayout       *_ID3D11InputLayout
+	pixelShader       *_ID3D11PixelShader
+	constantBuffers   [2]*_ID3D11Buffer
+	blendState        *_ID3D11BlendState
+	rasterizerState   *_ID3D11RasterizerState
+	depthStencilState *_ID3D11DepthStencilState
+	scissor           _D3D11_RECT
+	scissorValid      bool
 }
 
 // surface11 is the swap chain on one window.
@@ -399,13 +419,23 @@ func (g *graphics11) SupportsPixelFormat(format graphicsdriver.PixelFormat) bool
 }
 
 func (g *graphics11) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, false)
+}
+
+func (g *graphics11) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, true)
+}
+
+func (g *graphics11) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
 	graphicsdriver.CheckSize("directx", width, height, g.MaxImageSize())
 	if format != graphicsdriver.PixelFormatRGBA8 {
 		return nil, fmt.Errorf("directx: unsupported pixel format %s", format)
 	}
+	iw := uint32(graphics.InternalImageSize(width))
+	ih := uint32(graphics.InternalImageSize(height))
 	t, err := g.device.CreateTexture2D(&_D3D11_TEXTURE2D_DESC{
-		Width:     uint32(graphics.InternalImageSize(width)),
-		Height:    uint32(graphics.InternalImageSize(height)),
+		Width:     iw,
+		Height:    ih,
 		MipLevels: 1, // 0 doesn't work when shrinking the image.
 		ArraySize: 1,
 		Format:    _DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -427,6 +457,34 @@ func (g *graphics11) NewImage(width, height int, format graphicsdriver.PixelForm
 		width:    width,
 		height:   height,
 		texture:  t,
+	}
+	if withDepth {
+		dt, err := g.device.CreateTexture2D(&_D3D11_TEXTURE2D_DESC{
+			Width:     iw,
+			Height:    ih,
+			MipLevels: 1,
+			ArraySize: 1,
+			Format:    _DXGI_FORMAT_D32_FLOAT,
+			SampleDesc: _DXGI_SAMPLE_DESC{
+				Count:   1,
+				Quality: 0,
+			},
+			Usage:     _D3D11_USAGE_DEFAULT,
+			BindFlags: uint32(_D3D11_BIND_DEPTH_STENCIL),
+		}, nil)
+		if err != nil {
+			t.Release()
+			return nil, err
+		}
+		dsv, err := g.device.CreateDepthStencilView(unsafe.Pointer(dt), nil)
+		if err != nil {
+			dt.Release()
+			t.Release()
+			return nil, err
+		}
+		g.deviceContext.ClearDepthStencilView(dsv, uint8(_D3D11_CLEAR_DEPTH), 1.0, 0)
+		i.depthTexture = dt
+		i.depthStencilView = dsv
 	}
 	return i, nil
 }
@@ -497,7 +555,14 @@ func (g *graphics11) NewShader(desc *graphicsdriver.ShaderDescriptor) (_ graphic
 			psh.Release()
 		}
 	}()
-	vs, err := g.vertexStage(desc)
+	var vs *vertexStage11
+	var ownsVS bool
+	if desc.Is3D {
+		vs, err = g.newVertexStage3D(desc)
+		ownsVS = true
+	} else {
+		vs, err = g.vertexStage(desc)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -506,7 +571,9 @@ func (g *graphics11) NewShader(desc *graphicsdriver.ShaderDescriptor) (_ graphic
 		graphics:               g,
 		userConstantBufferSize: userConstantBufferSize(desc),
 		pixelShaderBlob:        psh,
+		is3D:                   desc.Is3D,
 		vertexStage:            vs,
+		ownsVertexStage:        ownsVS,
 	}
 	return s, nil
 }
@@ -516,7 +583,12 @@ func (g *graphics11) FlipsY() bool {
 	return true
 }
 
-func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+// ClipSpaceDepthZeroToOne reports true: Direct3D clip-space Z is [0, 1].
+func (g *graphics11) ClipSpaceDepthZeroToOne() bool {
+	return true
+}
+
+func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	dst := dstImage.(*image11)
 	if dst.surface != nil {
 		dst.surface.drawn = true
@@ -560,6 +632,20 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 	if err != nil {
 		return err
 	}
+	effDepth := renderState
+	if dst.depthStencilView == nil {
+		effDepth.DepthTest = graphicsdriver.DepthNone
+		effDepth.DepthWrite = false
+	}
+	depthClip := shader.is3D || effDepth.DepthTest != graphicsdriver.DepthNone || effDepth.DepthWrite
+	rs, err := g.rasterizerStateFor(rasterizerStateKey11{cullMode: renderState.CullMode, depthClip: depthClip, frontCCW: shader.is3D})
+	if err != nil {
+		return err
+	}
+	dss, err := g.depthStencilStateFor(depthStencilStateKey11{depthTest: effDepth.DepthTest, depthWrite: effDepth.DepthWrite})
+	if err != nil {
+		return err
+	}
 
 	// Bind only what differs from the last draw. Nothing below fails, so st matches the device
 	// context once it is done.
@@ -567,7 +653,7 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 	known := st.bound
 	ctx := g.deviceContext
 
-	if !known || st.rtv != rtv {
+	if !known || st.rtv != rtv || st.dsv != dst.depthStencilView {
 		// Direct3D 11 unbinds a shader input whose resource becomes the render target. Unbind the
 		// inputs first when dst is one of them, so that the runtime changes nothing behind st and the
 		// debug layer does not warn. With nothing known, unbind them as well.
@@ -575,8 +661,9 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 			st.srvs = [graphics.ShaderSrcImageCount]*_ID3D11ShaderResourceView{}
 			ctx.PSSetShaderResources(0, st.srvs[:])
 		}
-		ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{rtv}, nil)
+		ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{rtv}, dst.depthStencilView)
 		st.rtv = rtv
+		st.dsv = dst.depthStencilView
 	}
 	if !known || st.srvs != srvs {
 		ctx.PSSetShaderResources(0, srvs[:])
@@ -622,6 +709,14 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 	if !known || st.blendState != bs {
 		ctx.OMSetBlendState(bs, nil, 0xffffffff)
 		st.blendState = bs
+	}
+	if !known || st.rasterizerState != rs {
+		ctx.RSSetState(rs)
+		st.rasterizerState = rs
+	}
+	if !known || st.depthStencilState != dss {
+		ctx.OMSetDepthStencilState(dss, 0)
+		st.depthStencilState = dss
 	}
 
 	// When a source is the destination itself, the runtime leaves that input unbound, which st does
@@ -693,4 +788,179 @@ func (g *graphics11) blendState(blend graphicsdriver.Blend) (*_ID3D11BlendState,
 	}
 	g.blendStates[key] = bs
 	return bs, nil
+}
+
+func cullModeToD3D11(c graphicsdriver.CullMode) _D3D11_CULL_MODE {
+	switch c {
+	case graphicsdriver.CullNone:
+		return _D3D11_CULL_NONE
+	case graphicsdriver.CullBack:
+		return _D3D11_CULL_BACK
+	case graphicsdriver.CullFront:
+		return _D3D11_CULL_FRONT
+	default:
+		panic(fmt.Sprintf("directx: invalid cull mode %d", c))
+	}
+}
+
+func depthFuncToD3D11(f graphicsdriver.DepthFunc) _D3D11_COMPARISON_FUNC {
+	switch f {
+	case graphicsdriver.DepthNone, graphicsdriver.DepthAlways:
+		return _D3D11_COMPARISON_ALWAYS
+	case graphicsdriver.DepthLess:
+		return _D3D11_COMPARISON_LESS
+	case graphicsdriver.DepthLessEqual:
+		return _D3D11_COMPARISON_LESS_EQUAL
+	case graphicsdriver.DepthGreater:
+		return _D3D11_COMPARISON_GREATER
+	case graphicsdriver.DepthGreaterEqual:
+		return _D3D11_COMPARISON_GREATER_EQUAL
+	case graphicsdriver.DepthEqual:
+		return _D3D11_COMPARISON_EQUAL
+	default:
+		panic(fmt.Sprintf("directx: invalid depth func %d", f))
+	}
+}
+
+func (g *graphics11) rasterizerStateFor(key rasterizerStateKey11) (*_ID3D11RasterizerState, error) {
+	if key == (rasterizerStateKey11{}) && g.rasterizerState != nil {
+		return g.rasterizerState, nil
+	}
+	if rs, ok := g.rasterizerStates[key]; ok {
+		return rs, nil
+	}
+	var depthClip _BOOL
+	if key.depthClip {
+		depthClip = 1
+	}
+	var frontCCW _BOOL
+	if key.frontCCW {
+		frontCCW = 1
+	}
+	rs, err := g.device.CreateRasterizerState(&_D3D11_RASTERIZER_DESC{
+		FillMode:              _D3D11_FILL_SOLID,
+		CullMode:              cullModeToD3D11(key.cullMode),
+		FrontCounterClockwise: frontCCW,
+		DepthClipEnable:       depthClip,
+		ScissorEnable:         1,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if g.rasterizerStates == nil {
+		g.rasterizerStates = map[rasterizerStateKey11]*_ID3D11RasterizerState{}
+	}
+	g.rasterizerStates[key] = rs
+	return rs, nil
+}
+
+func (g *graphics11) depthStencilStateFor(key depthStencilStateKey11) (*_ID3D11DepthStencilState, error) {
+	if dss, ok := g.depthStencilStates[key]; ok {
+		return dss, nil
+	}
+	var depthEnable _BOOL
+	if key.depthTest != graphicsdriver.DepthNone || key.depthWrite {
+		depthEnable = 1
+	}
+	writeMask := _D3D11_DEPTH_WRITE_MASK_ZERO
+	if key.depthWrite {
+		writeMask = _D3D11_DEPTH_WRITE_MASK_ALL
+	}
+	dss, err := g.device.CreateDepthStencilState(&_D3D11_DEPTH_STENCIL_DESC{
+		DepthEnable:    depthEnable,
+		DepthWriteMask: writeMask,
+		DepthFunc:      depthFuncToD3D11(key.depthTest),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if g.depthStencilStates == nil {
+		g.depthStencilStates = map[depthStencilStateKey11]*_ID3D11DepthStencilState{}
+	}
+	g.depthStencilStates[key] = dss
+	return dss, nil
+}
+
+const clearDepthHLSL11 = `cbuffer ClearDepthCB : register(b0) { float depth; float3 pad; };
+float4 main(uint vid : SV_VertexID) : SV_Position {
+	float2 pos = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? 3.0 : -1.0);
+	return float4(pos, depth, 1.0);
+}
+`
+
+func (g *graphics11) ensureClearDepthResources() error {
+	if g.clearDepthVS == nil {
+		blob, err := _D3DCompile([]byte(clearDepthHLSL11), "clear_depth", nil, nil, "main", VertexShaderProfile, shaderCompileFlags, 0)
+		if err != nil {
+			return fmt.Errorf("directx: D3DCompile for depth clear vertex shader failed: %w", err)
+		}
+		defer blob.Release()
+		vs, err := g.device.CreateVertexShader(blob.GetBufferPointer(), blob.GetBufferSize(), nil)
+		if err != nil {
+			return err
+		}
+		g.clearDepthVS = vs
+	}
+	if g.clearDepthCB == nil {
+		cb, err := g.newConstantBuffer(16)
+		if err != nil {
+			return err
+		}
+		g.clearDepthCB = cb
+	}
+	return nil
+}
+
+func (g *graphics11) clearDepthRegion(dst *image11, depth float32, region image.Rectangle) error {
+	if err := g.ensureClearDepthResources(); err != nil {
+		return err
+	}
+	rs, err := g.rasterizerStateFor(rasterizerStateKey11{cullMode: graphicsdriver.CullNone, depthClip: true})
+	if err != nil {
+		return err
+	}
+	dss, err := g.depthStencilStateFor(depthStencilStateKey11{depthTest: graphicsdriver.DepthAlways, depthWrite: true})
+	if err != nil {
+		return err
+	}
+
+	ctx := g.deviceContext
+	var mapped _D3D11_MAPPED_SUBRESOURCE
+	if err := ctx.Map(unsafe.Pointer(g.clearDepthCB), 0, _D3D11_MAP_WRITE_DISCARD, 0, &mapped); err != nil {
+		return err
+	}
+	copy(unsafe.Slice((*float32)(mapped.pData), 4), []float32{depth, 0, 0, 0})
+	ctx.Unmap(unsafe.Pointer(g.clearDepthCB), 0)
+
+	w, h := dst.internalSize()
+	ctx.OMSetRenderTargets(nil, dst.depthStencilView)
+	ctx.RSSetViewports([]_D3D11_VIEWPORT{
+		{
+			TopLeftX: 0,
+			TopLeftY: 0,
+			Width:    float32(w),
+			Height:   float32(h),
+			MinDepth: 0,
+			MaxDepth: 1,
+		},
+	})
+	ctx.RSSetScissorRects([]_D3D11_RECT{
+		{
+			left:   int32(region.Min.X),
+			top:    int32(region.Min.Y),
+			right:  int32(region.Max.X),
+			bottom: int32(region.Max.Y),
+		},
+	})
+	ctx.IASetInputLayout(nil)
+	ctx.VSSetShader(g.clearDepthVS, nil)
+	ctx.PSSetShader(nil, nil)
+	ctx.VSSetConstantBuffers(0, []*_ID3D11Buffer{g.clearDepthCB})
+	ctx.RSSetState(rs)
+	ctx.OMSetDepthStencilState(dss, 0)
+	ctx.Draw(3, 0)
+
+	// Pipeline state was modified behind DrawTriangles; reset cached bindings.
+	g.state = drawState11{}
+	return nil
 }

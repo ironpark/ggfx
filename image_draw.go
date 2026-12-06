@@ -23,6 +23,7 @@ import (
 	"github.com/ironpark/ggfx/internal/builtinshader"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/pool"
 	"github.com/ironpark/ggfx/internal/recent"
 	"github.com/ironpark/ggfx/internal/render"
@@ -161,7 +162,7 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 	if !skipMipmap {
 		skipMipmap = canSkipMipmap(det, filter)
 	}
-	i.image.DrawTriangles(srcs, vs[:], is, blend, dr, [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
+	i.image.DrawTriangles(srcs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
 }
 
 // Vertex represents a vertex passed to DrawTriangles.
@@ -391,7 +392,40 @@ func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint3
 	if !skipMipmap {
 		skipMipmap = filter != builtinshader.FilterLinear
 	}
-	i.image.DrawTriangles(srcs, vs, indices, blend, i.adjustedBounds(), [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
+	i.image.DrawTriangles(srcs, vs, indices, blend, graphicsdriver.RenderState{}, i.adjustedBounds(), [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
+}
+
+// DepthFunc specifies the depth comparison function for depth testing.
+type DepthFunc uint8
+
+const (
+	DepthNone DepthFunc = iota
+	DepthLess
+	DepthLessEqual
+	DepthGreater
+	DepthGreaterEqual
+	DepthEqual
+	DepthAlways
+)
+
+// CullMode specifies which triangle faces are culled during rasterization.
+type CullMode uint8
+
+const (
+	CullNone CullMode = iota
+	CullBack
+	CullFront
+)
+
+// Vertex3D packs 3D vertex attributes (position, normal, UV, color) into a [Vertex]
+// for use with [NewShader3D] and [Image.DrawTrianglesShader].
+func Vertex3D(pos [3]float32, normal [3]float32, uv [2]float32, col [4]float32) Vertex {
+	return Vertex{
+		DstX: pos[0], DstY: pos[1],
+		SrcX: uv[0], SrcY: uv[1],
+		ColorR: col[0], ColorG: col[1], ColorB: col[2], ColorA: col[3],
+		Custom0: pos[2], Custom1: normal[0], Custom2: normal[1], Custom3: normal[2],
+	}
 }
 
 // DrawTrianglesShaderOptions represents options for DrawTrianglesShader.
@@ -421,6 +455,18 @@ type DrawTrianglesShaderOptions struct {
 
 	// Images is a set of the source images. The images may have different sizes.
 	Images [4]*Image
+
+	// DepthTest specifies the depth comparison function.
+	// The default (zero) value is DepthNone (depth testing disabled).
+	DepthTest DepthFunc
+
+	// DepthWrite specifies whether passing fragments update the destination's depth buffer.
+	// The default (zero) value is false (depth writes disabled).
+	DepthWrite bool
+
+	// CullMode specifies which triangle faces to cull.
+	// The default (zero) value is CullNone (no face culling).
+	CullMode CullMode
 }
 
 // Check the number of images.
@@ -444,6 +490,9 @@ var _ [len(DrawTrianglesShaderOptions{}.Images) - graphics.ShaderSrcImageCount]s
 //
 // When the given shader is disposed, DrawTrianglesShader panics.
 //
+// If DepthTest is not DepthNone or DepthWrite is true with a 2D shader (one not created with
+// [NewShader3D]), DrawTrianglesShader panics.
+//
 // When a specified image is non-nil and is disposed, DrawTrianglesShader panics.
 //
 // If a specified uniform variable's length or type doesn't match with an expected one, DrawTrianglesShader panics.
@@ -460,6 +509,9 @@ func (i *Image) DrawTrianglesShader[I Index](vertices []Vertex, indices []I, sha
 	}
 
 	if options != nil {
+		if !shader.Is3D() && (options.DepthTest != DepthNone || options.DepthWrite) {
+			panic("ggfx: DepthTest and DepthWrite require a 3D shader (NewShader3D)")
+		}
 		for _, img := range options.Images {
 			if img == nil {
 				continue
@@ -505,15 +557,25 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 	blend := options.Blend.internalBlend()
 
 	vs := s.ensureVertices(len(vertices) * graphics.VertexFloatCount)
-	dx, dy := i.positionOffsetF32()
-	sx, sy := negZero, negZero
-	if src := options.Images[0]; src != nil {
-		sx, sy = src.positionOffsetF32()
+	if shader.Is3D() {
+		copy(vs, vertexFloats(vertices))
+	} else {
+		dx, dy := i.positionOffsetF32()
+		sx, sy := negZero, negZero
+		if src := options.Images[0]; src != nil {
+			sx, sy = src.positionOffsetF32()
+		}
+		graphics.ConvertVertices(vs, vertexFloats(vertices), dx, dy, sx, sy, graphics.ConvertVerticesCopyCustom)
 	}
-	graphics.ConvertVertices(vs, vertexFloats(vertices), dx, dy, sx, sy, graphics.ConvertVerticesCopyCustom)
+
+	renderState := graphicsdriver.RenderState{
+		DepthTest:  graphicsdriver.DepthFunc(options.DepthTest),
+		DepthWrite: options.DepthWrite,
+		CullMode:   graphicsdriver.CullMode(options.CullMode),
+	}
 
 	uniforms := s.uniformsBlock(shader, options.UniformBlock, options.Uniforms)
-	i.image.DrawTriangles(imgs, vs, indices, blend, i.adjustedBounds(), srcRegions, shader.shader, uniforms, true)
+	i.image.DrawTriangles(imgs, vs, indices, blend, renderState, i.adjustedBounds(), srcRegions, shader.shader, uniforms, true)
 }
 
 // useShaderSources flushes the pending work of the source images of a shader draw and marks them
@@ -577,6 +639,7 @@ var _ [len(DrawRectShaderOptions{}.Images)]struct{} = [graphics.ShaderSrcImageCo
 // For the details about shaders, see docs/shaders.md.
 //
 // When the given shader is disposed, DrawRectShader panics.
+// When the given shader was created with [NewShader3D], DrawRectShader panics.
 // When one of the specified image is non-nil and its size is different from (width, height), DrawRectShader panics.
 // When one of the specified image is non-nil and is disposed, DrawRectShader panics.
 //
@@ -595,6 +658,9 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 
 	if shader.isDisposed() {
 		panic("ggfx: the given shader to DrawRectShader must not be disposed")
+	}
+	if shader.Is3D() {
+		panic("ggfx: DrawRectShader cannot be used with a 3D shader; use DrawTrianglesShader")
 	}
 
 	if options != nil {
@@ -660,7 +726,7 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 		uniforms = s.uniformsBlock(shader, nil, options.Uniforms)
 	}
 	dr := i.adjustedBounds()
-	i.image.DrawTriangles(imgs, vs[:], is, blend, dr, srcRegions, shader.shader, uniforms, true)
+	i.image.DrawTriangles(imgs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, srcRegions, shader.shader, uniforms, true)
 }
 
 // drawScratch holds the per-call temporary buffers for drawing, pooled across calls so concurrent

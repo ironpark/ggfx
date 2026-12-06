@@ -136,8 +136,16 @@ type Program struct {
 	ReadsSrcRegions bool
 
 	// FragmentReadsInternalUniforms reports whether the fragment stage reads the internal uniform
-	// block at all. The vertex stage reads only the projection.
+	// block at all. The vertex stage reads only the projection (or, for 3D shaders, also dst
+	// region / user code).
 	FragmentReadsInternalUniforms bool
+
+	// VertexReadsUserUniforms reports whether the vertex stage (or any function reachable from it)
+	// reads the user uniform block at group 1 binding 0.
+	VertexReadsUserUniforms bool
+
+	// Is3D reports whether the program was compiled with Prelude3D (custom vertex + fragment).
+	Is3D bool
 
 	// mask is 1 for each dword of the internal uniform block the program reads, 0 otherwise.
 	mask []uint32
@@ -151,20 +159,40 @@ func CompileUser(src []byte) (*Program, error) {
 	return Compile(src, graphics.ShaderSrcImageCount)
 }
 
+// CompileUser3D compiles a 3D WGSL vertex+fragment shader with graphics.ShaderSrcImageCount source textures.
+func CompileUser3D(src []byte) (*Program, error) {
+	return Compile3D(src, graphics.ShaderSrcImageCount)
+}
+
 // Compile compiles a local user shader. textureCount is how many source textures the prelude
 // declares.
 func Compile(src []byte, textureCount int) (*Program, error) {
-	return compile(src, textureCount, localCompileLimits)
+	return compile(src, textureCount, false, localCompileLimits)
+}
+
+// Compile3D compiles a local 3D user shader with custom vertex and fragment functions.
+func Compile3D(src []byte, textureCount int) (*Program, error) {
+	return compile(src, textureCount, true, localCompileLimits)
 }
 
 // CompileUntrusted compiles an untrusted WGSL shader (such as one received over a remote stream)
 // under strict uniform block and constant-sized aggregate limits.
 func CompileUntrusted(src []byte, textureCount int) (*Program, error) {
-	return compile(src, textureCount, untrustedCompileLimits)
+	return compile(src, textureCount, false, untrustedCompileLimits)
 }
 
-func compile(src []byte, textureCount int, lim compileLimits) (*Program, error) {
-	prelude := Prelude(textureCount)
+// CompileUntrusted3D compiles an untrusted 3D WGSL shader under strict limits.
+func CompileUntrusted3D(src []byte, textureCount int) (*Program, error) {
+	return compile(src, textureCount, true, untrustedCompileLimits)
+}
+
+func compile(src []byte, textureCount int, is3D bool, lim compileLimits) (*Program, error) {
+	var prelude string
+	if is3D {
+		prelude = Prelude3D(textureCount)
+	} else {
+		prelude = Prelude(textureCount)
+	}
 	source := prelude + "\n" + string(src)
 	preludeLines := strings.Count(prelude, "\n") + 1
 
@@ -204,6 +232,7 @@ func compile(src []byte, textureCount int, lim compileLimits) (*Program, error) 
 		Module:       module,
 		TextureCount: textureCount,
 		Source:       append([]byte(nil), src...),
+		Is3D:         is3D,
 	}
 	if err := p.reflectUniforms(lim); err != nil {
 		return nil, err

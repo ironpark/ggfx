@@ -19,6 +19,7 @@ package opengl
 import (
 	"errors"
 	"fmt"
+	"image"
 
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
@@ -26,11 +27,12 @@ import (
 )
 
 type Image struct {
-	graphics    *Graphics
-	texture     textureNative
-	framebuffer *framebuffer
-	width       int
-	height      int
+	graphics     *Graphics
+	texture      textureNative
+	depthTexture textureNative
+	framebuffer  *framebuffer
+	width        int
+	height       int
 
 	// format is the format of the texture. A screen image is always PixelFormatRGBA8.
 	format graphicsdriver.PixelFormat
@@ -42,6 +44,10 @@ type Image struct {
 	// in, which is the screen image of a surface without a Presenter. The other screen images are
 	// textures.
 	screen bool
+
+	hasDepth          bool
+	pendingDepthClear bool
+	clearDepthVal     float32
 }
 
 // framebuffer is a wrapper of OpenGL's framebuffer.
@@ -55,12 +61,40 @@ func (i *Image) Dispose() {
 	if i.framebuffer != nil {
 		i.graphics.context.deleteFramebuffer(i.framebuffer.native)
 	}
+	if i.depthTexture != 0 {
+		i.graphics.context.deleteTexture(i.depthTexture)
+	}
 	if i.texture != 0 {
 		i.graphics.context.deleteTexture(i.texture)
 	}
 	if i.surface != nil && i.surface.screen == i {
 		i.surface.screen = nil
 	}
+}
+
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
+	if !i.hasDepth {
+		return nil
+	}
+	w, h := i.viewportSize()
+	region = region.Intersect(image.Rect(0, 0, w, h))
+	if region.Empty() {
+		return nil
+	}
+	if image.Rect(0, 0, i.width, i.height).In(region) {
+		i.pendingDepthClear = false
+		if err := i.ensureFramebuffer(); err != nil {
+			return err
+		}
+		i.graphics.context.clearDepth(i.framebuffer, depth, image.Rect(0, 0, w, h), false)
+		return nil
+	}
+	// Let any initial full-attachment pendingDepthClear run before the partial clear.
+	if err := i.ensureFramebuffer(); err != nil {
+		return err
+	}
+	i.graphics.context.clearDepth(i.framebuffer, depth, region, i.screen)
+	return nil
 }
 
 func (i *Image) setViewport() error {
@@ -105,11 +139,15 @@ func (i *Image) ensureFramebuffer() error {
 		return nil
 	}
 
-	f, err := i.graphics.context.newFramebuffer(i.texture, w, h)
+	f, err := i.graphics.context.newFramebuffer(i.texture, i.depthTexture, w, h)
 	if err != nil {
 		return err
 	}
 	i.framebuffer = f
+	if i.hasDepth && i.pendingDepthClear {
+		i.pendingDepthClear = false
+		i.graphics.context.clearDepth(i.framebuffer, i.clearDepthVal, image.Rect(0, 0, w, h), false)
+	}
 	return nil
 }
 

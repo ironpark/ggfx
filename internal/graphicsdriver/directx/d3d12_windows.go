@@ -16,12 +16,13 @@ package directx
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"structs"
+	"sync"
 	"syscall"
 	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"golang.org/x/sys/windows"
 )
 
@@ -1447,15 +1448,31 @@ type _ID3D12GraphicsCommandList_Vtbl struct {
 	ExecuteIndirect                    uintptr
 }
 
+var d3d12ClearDSVFuncs sync.Map // map[uintptr]func(self, dsv uintptr, clearFlags uint32, depth float32, stencil uint8, numRects uint32, rects unsafe.Pointer)
+
 func (i *_ID3D12GraphicsCommandList) ClearDepthStencilView(depthStencilView _D3D12_CPU_DESCRIPTOR_HANDLE, clearFlags _D3D12_CLEAR_FLAGS, depth float32, stencil uint8, rects []_D3D12_RECT) {
-	var pRects *_D3D12_RECT
+	var pRects unsafe.Pointer
 	if len(rects) > 0 {
-		pRects = &rects[0]
+		pRects = unsafe.Pointer(&rects[0])
 	}
-	_, _, _ = syscall.Syscall9(i.vtbl.ClearDepthStencilView, 7, uintptr(unsafe.Pointer(i)),
-		depthStencilView.ptr, uintptr(clearFlags), uintptr(math.Float32bits(depth)),
-		uintptr(stencil), uintptr(len(rects)), uintptr(unsafe.Pointer(pRects)),
-		0, 0)
+	// Use purego.RegisterFunc so the float32 Depth parameter is passed in the proper FP register
+	// (s0 on windows/arm64, xmm3 on windows/amd64) rather than only integer registers via SyscallN.
+	fnPtr := i.vtbl.ClearDepthStencilView
+	v, ok := d3d12ClearDSVFuncs.Load(fnPtr)
+	if !ok {
+		var fn func(self, dsv uintptr, clearFlags uint32, depth float32, stencil uint8, numRects uint32, rects unsafe.Pointer)
+		purego.RegisterFunc(&fn, fnPtr)
+		v, _ = d3d12ClearDSVFuncs.LoadOrStore(fnPtr, fn)
+	}
+	v.(func(self, dsv uintptr, clearFlags uint32, depth float32, stencil uint8, numRects uint32, rects unsafe.Pointer))(
+		uintptr(unsafe.Pointer(i)),
+		depthStencilView.ptr,
+		uint32(clearFlags),
+		depth,
+		stencil,
+		uint32(len(rects)),
+		pRects,
+	)
 	runtime.KeepAlive(rects)
 }
 

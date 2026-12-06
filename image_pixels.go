@@ -19,6 +19,7 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"math"
 
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
@@ -31,6 +32,38 @@ var _ draw.RGBA64Image = (*Image)(nil)
 // When the image is disposed, Clear does nothing.
 func (i *Image) Clear() {
 	i.Fill(color.Transparent)
+}
+
+// ClearDepth resets the image's depth buffer to depth (typically 1.0).
+//
+// depth must be in the range [0, 1]; values outside [0, 1] are clamped to [0, 1],
+// and NaN is treated as 1.0.
+//
+// When called on a sub-image, ClearDepth clears only the sub-image's bounds, leaving
+// depth outside those bounds untouched.
+//
+// When the image is disposed, empty, or does not have a depth buffer, ClearDepth does nothing.
+func (i *Image) ClearDepth(depth float32) {
+	i.copyCheck()
+	if i.isDisposed() {
+		return
+	}
+
+	region := i.adjustedBounds()
+	if region.Empty() {
+		return
+	}
+	if math.IsNaN(float64(depth)) {
+		depth = 1.0
+	} else if depth < 0 {
+		depth = 0
+	} else if depth > 1 {
+		depth = 1
+	}
+
+	i.flushPending()
+	i.updateAccessTime()
+	i.image.ClearDepth(depth, region)
 }
 
 // Fill fills the image with a solid color.

@@ -23,8 +23,9 @@ import (
 )
 
 type shaderRpsKey struct {
-	blend graphicsdriver.Blend
-	pix   mtl.PixelFormat
+	blend    graphicsdriver.Blend
+	pix      mtl.PixelFormat
+	depthPix mtl.PixelFormat
 }
 
 type Shader struct {
@@ -34,9 +35,11 @@ type Shader struct {
 	desc *graphicsdriver.ShaderDescriptor
 	lib  mtl.Library
 	fs   mtl.Function
-	// vs is shared (see Graphics.vertexFunction) and must not be released.
-	vs   mtl.Function
-	rpss map[shaderRpsKey]mtl.RenderPipelineState
+	// vs is shared for 2D shaders (see Graphics.vertexFunction) and owned for 3D shaders.
+	vs     mtl.Function
+	vsLib  mtl.Library
+	ownsVS bool
+	rpss   map[shaderRpsKey]mtl.RenderPipelineState
 }
 
 func newShader(graphics *Graphics, device mtl.Device, desc *graphicsdriver.ShaderDescriptor) (*Shader, error) {
@@ -62,6 +65,10 @@ func (s *Shader) Dispose() {
 	}
 	s.fs.Release()
 	s.lib.Release()
+	if s.ownsVS {
+		s.vs.Release()
+		s.vsLib.Release()
+	}
 }
 
 // vertexStage is a vertex function shared by every shader of a texture count: the prelude fixes the
@@ -97,27 +104,65 @@ func (g *Graphics) vertexFunction(textureCount int, src graphicsdriver.ShaderSou
 	return fn, nil
 }
 
-func (s *Shader) init(device mtl.Device) (err error) {
-	vs, err := s.graphics.vertexFunction(s.desc.TextureCount, s.desc.Source)
-	if err != nil {
-		return err
+func (s *Shader) init(device mtl.Device) error {
+	var vs mtl.Function
+	var vsLib mtl.Library
+	var ownsVS bool
+	var lib mtl.Library
+	var fs mtl.Function
+	ok := false
+	defer func() {
+		if ok {
+			return
+		}
+		if fs != (mtl.Function{}) {
+			fs.Release()
+		}
+		if lib != (mtl.Library{}) {
+			lib.Release()
+		}
+		if ownsVS {
+			if vs != (mtl.Function{}) {
+				vs.Release()
+			}
+			if vsLib != (mtl.Library{}) {
+				vsLib.Release()
+			}
+		}
+	}()
+
+	if s.desc.Is3D {
+		vscode, err := s.desc.Source.VertexStage(graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguageMSL})
+		if err != nil {
+			return fmt.Errorf("metal: translating the 3D vertex shader to MSL failed: %w", err)
+		}
+		vsLib, err = device.NewLibraryWithSource(string(vscode.Code), mtl.CompileOptions{})
+		if err != nil {
+			return fmt.Errorf("metal: device.MakeLibrary for 3D vertex failed: %w, source: %s", err, vscode.Code)
+		}
+		ownsVS = true
+		vs, err = vsLib.NewFunctionWithName(vscode.EntryPoint)
+		if err != nil {
+			return fmt.Errorf("metal: lib.MakeFunction for 3D vertex failed: %w, source: %s", err, vscode.Code)
+		}
+	} else {
+		var err error
+		vs, err = s.graphics.vertexFunction(s.desc.TextureCount, s.desc.Source)
+		if err != nil {
+			return err
+		}
 	}
 
 	code, err := s.desc.Source.FragmentStage(graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguageMSL})
 	if err != nil {
 		return fmt.Errorf("metal: translating the fragment shader to MSL failed: %w", err)
 	}
-	lib, err := device.NewLibraryWithSource(string(code.Code), mtl.CompileOptions{})
+	lib, err = device.NewLibraryWithSource(string(code.Code), mtl.CompileOptions{})
 	if err != nil {
 		return fmt.Errorf("metal: device.MakeLibrary failed: %w, source: %s", err, code.Code)
 	}
-	defer func() {
-		if err != nil {
-			lib.Release()
-		}
-	}()
 
-	fs, err := lib.NewFunctionWithName(code.EntryPoint)
+	fs, err = lib.NewFunctionWithName(code.EntryPoint)
 	if err != nil {
 		return fmt.Errorf("metal: lib.MakeFunction for fragment failed: %w, source: %s", err, code.Code)
 	}
@@ -125,6 +170,9 @@ func (s *Shader) init(device mtl.Device) (err error) {
 	s.lib = lib
 	s.fs = fs
 	s.vs = vs
+	s.vsLib = vsLib
+	s.ownsVS = ownsVS
+	ok = true
 	return nil
 }
 
@@ -155,19 +203,21 @@ func newVertexDescriptor() *mtl.VertexDescriptor {
 	return d
 }
 
-func (s *Shader) RenderPipelineState(pix mtl.PixelFormat, blend graphicsdriver.Blend) (mtl.RenderPipelineState, error) {
+func (s *Shader) RenderPipelineState(pix, depthPix mtl.PixelFormat, blend graphicsdriver.Blend) (mtl.RenderPipelineState, error) {
 	key := shaderRpsKey{
-		blend: blend,
-		pix:   pix,
+		blend:    blend,
+		pix:      pix,
+		depthPix: depthPix,
 	}
 	if rps, ok := s.rpss[key]; ok {
 		return rps, nil
 	}
 
 	rpld := mtl.RenderPipelineDescriptor{
-		VertexFunction:   s.vs,
-		VertexDescriptor: vertexDescriptor,
-		FragmentFunction: s.fs,
+		VertexFunction:             s.vs,
+		VertexDescriptor:           vertexDescriptor,
+		FragmentFunction:           s.fs,
+		DepthAttachmentPixelFormat: depthPix,
 	}
 
 	rpld.ColorAttachments[0].PixelFormat = pix

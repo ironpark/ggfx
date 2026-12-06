@@ -108,7 +108,7 @@ func BenchmarkDraw10k(b *testing.B) {
 				b.Fatal(err)
 			}
 			for range 10_000 {
-				if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendSourceOver, uniforms, vers); err != nil {
+				if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, vers); err != nil {
 					b.Fatal(err)
 				}
 			}
@@ -174,7 +174,7 @@ func BenchmarkDraw1kAlternatingDst(b *testing.B) {
 				b.Fatal(err)
 			}
 			for i := range 1_000 {
-				if err := g.DrawTriangles(dsts[i&1], srcs, sh, regions, 0, graphicsdriver.BlendSourceOver, uniforms, vers); err != nil {
+				if err := g.DrawTriangles(dsts[i&1], srcs, sh, regions, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, vers); err != nil {
 					b.Fatal(err)
 				}
 			}

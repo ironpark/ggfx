@@ -74,3 +74,7 @@ func (s *Shader) ReadsSourceRegions() bool {
 	_, src := s.readsRegions()
 	return src
 }
+
+func (s *Shader) is3D() bool {
+	return s != nil && s.ir != nil && s.ir.Is3D
+}

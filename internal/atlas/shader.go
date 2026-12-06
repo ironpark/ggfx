@@ -47,6 +47,11 @@ func (s *Shader) Program() *shader.Program {
 	return s.ir
 }
 
+// Is3D reports whether the shader was compiled as a 3D vertex+fragment shader.
+func (s *Shader) Is3D() bool {
+	return s != nil && s.ir != nil && s.ir.Is3D
+}
+
 func (s *Shader) ensureShader() *graphicscommand.Shader {
 	if s.shader != nil {
 		return s.shader

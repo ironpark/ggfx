@@ -78,7 +78,7 @@ fn fragment(v: Vertex) -> vec4f {
 			x, y := float32(i%16*16), float32(i/16%16*16)
 			graphics.QuadVerticesFromDstAndSrc(vs, x, y, x+16, y+16, 0, 0, 16, 16, 1, 1, 1, 1)
 			dr := image.Rect(int(x), int(y), int(x)+16, int(y)+16)
-			dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, uniforms[i][:])
+			dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, uniforms[i][:])
 		}
 		flush()
 	}

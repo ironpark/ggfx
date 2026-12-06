@@ -87,6 +87,23 @@ func vertexShaderBlob(desc *graphicsdriver.ShaderDescriptor) (*_ID3DBlob, error)
 	return b, nil
 }
 
+// compileVertexShader compiles desc's own vertex shader (for 3D shaders). The caller owns the
+// returned blob and must release it.
+func compileVertexShader(desc *graphicsdriver.ShaderDescriptor) (*_ID3DBlob, error) {
+	if desc == nil || desc.Source == nil {
+		return nil, fmt.Errorf("directx: shader descriptor has no source")
+	}
+	code, err := desc.Source.VertexStage(hlslShaderTarget)
+	if err != nil {
+		return nil, fmt.Errorf("directx: translating the 3D vertex shader to HLSL failed: %w", err)
+	}
+	b, err := _D3DCompile(code.Code, "shader", nil, nil, code.EntryPoint, VertexShaderProfile, shaderCompileFlags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("directx: D3DCompile for the 3D vertex shader failed, original source: %s, %w", code.Code, err)
+	}
+	return b, nil
+}
+
 // compileShader returns the program's pixel shader. The vertex shader is shared (see
 // vertexShaderBlob), and D3D links the stages by signature: the pixel shader's input comes from the
 // prelude's GgfxVertexOut whatever the user's code reads, so it matches the shared vertex shader's

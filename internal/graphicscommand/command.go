@@ -78,6 +78,7 @@ type drawTrianglesCommand struct {
 	srcs            [graphics.ShaderSrcImageCount]*Image
 	numVertexFloats int
 	blend           graphicsdriver.Blend
+	renderState     graphicsdriver.RenderState
 	dstRegions      []graphicsdriver.DstRegion
 	shader          *Shader
 	uniforms        []uint32
@@ -184,13 +185,27 @@ func (c *drawTrianglesCommand) Exec(commandQueue *commandQueue, graphicsDriver g
 	// same for every draw to dst. Flip it here, where the driver is at hand, for a render target
 	// whose rows go down from Y = 1. The terms are set, not negated, so a second run cannot undo it.
 	// Flipped and unflipped blocks that were equal at enqueueing get different versions above.
-	if flipsY {
+	if c.shader.is3D() {
+		p := c.uniforms[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16]
+		if flipsY {
+			p[0] = math.Float32bits(1)
+		} else {
+			p[0] = math.Float32bits(-1)
+		}
+		if graphicsDriver.ClipSpaceDepthZeroToOne() {
+			p[5] = math.Float32bits(1)
+			p[10] = math.Float32bits(0)
+		} else {
+			p[5] = math.Float32bits(2)
+			p[10] = math.Float32bits(-1)
+		}
+	} else if flipsY {
 		p := c.uniforms[graphics.ProjectionMatrixUniformDwordIndex:]
 		p[5] |= 1 << 31 // -2/dh: an IEEE float is negated by its sign bit alone.
 		p[13] = math.Float32bits(1)
 	}
 
-	return graphicsDriver.DrawTriangles(c.dst.image, imgs, c.shader.shader, c.dstRegions, indexOffset, c.blend, c.uniforms, versions)
+	return graphicsDriver.DrawTriangles(c.dst.image, imgs, c.shader.shader, c.dstRegions, indexOffset, c.blend, c.renderState, c.uniforms, versions)
 }
 
 func (c *drawTrianglesCommand) NeedsSync() bool {
@@ -209,10 +224,32 @@ func (c *drawTrianglesCommand) numIndices() int {
 	return nindices
 }
 
-// canMergeWithoutUniforms reports whether a draw to dst from srcs with blend and shader can be
-// merged with c as far as those go: it can when its uniforms are c's too.
-func (c *drawTrianglesCommand) canMergeWithoutUniforms(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, blend graphicsdriver.Blend, shader *Shader) bool {
-	return c.shader == shader && c.dst == dst && c.srcs == srcs && c.blend == blend
+// canMergeWithoutUniforms reports whether a draw to dst from srcs with blend, renderState and shader
+// can be merged with c as far as those go: it can when its uniforms are c's too.
+func (c *drawTrianglesCommand) canMergeWithoutUniforms(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, shader *Shader) bool {
+	return c.shader == shader && c.dst == dst && c.srcs == srcs && c.blend == blend && c.renderState == renderState
+}
+
+// clearDepthCommand represents a command to clear an image's depth buffer in region.
+type clearDepthCommand struct {
+	dst    *Image
+	depth  float32
+	region image.Rectangle
+}
+
+func (c *clearDepthCommand) String() string {
+	return fmt.Sprintf("clear-depth: dst: %d, depth: %g, region: %s", c.dst.id, c.depth, c.region)
+}
+
+func (c *clearDepthCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	if c.dst.image == nil || c.region.Empty() {
+		return nil
+	}
+	return c.dst.image.ClearDepth(c.depth, c.region)
+}
+
+func (c *clearDepthCommand) NeedsSync() bool {
+	return false
 }
 
 // writePixelsCommand represents a command to replace pixels of an image.
@@ -397,12 +434,13 @@ type newImageCommand struct {
 	width     int
 	height    int
 	format    graphicsdriver.PixelFormat
+	depth     bool
 	surface   graphicsdriver.Surface
 	attribute string
 }
 
 func (c *newImageCommand) String() string {
-	str := fmt.Sprintf("new-image: result: %d, width: %d, height: %d, format: %s, screen: %t", c.result.id, c.width, c.height, c.format, c.surface != nil)
+	str := fmt.Sprintf("new-image: result: %d, width: %d, height: %d, format: %s, depth: %t, screen: %t", c.result.id, c.width, c.height, c.format, c.depth, c.surface != nil)
 	if c.attribute != "" {
 		str += ", attribute: " + c.attribute
 	}
@@ -414,6 +452,8 @@ func (c *newImageCommand) Exec(commandQueue *commandQueue, graphicsDriver graphi
 	var err error
 	if c.surface != nil {
 		c.result.image, err = c.surface.NewScreenImage(c.width, c.height)
+	} else if c.depth {
+		c.result.image, err = graphicsDriver.NewDepthImage(c.width, c.height, c.format)
 	} else {
 		c.result.image, err = graphicsDriver.NewImage(c.width, c.height, c.format)
 	}

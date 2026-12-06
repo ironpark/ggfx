@@ -1043,7 +1043,7 @@ func (r *Replayer) draw(g graphicsdriver.Graphics, d *dec, target *Target, res *
 		User:     r.userVersion(user, sh.seq),
 	}
 	res.Draws++
-	return g.DrawTriangles(dstImg, srcs, sh.shader, regions, int(offset), blend, uniforms, versions)
+	return g.DrawTriangles(dstImg, srcs, sh.shader, regions, int(offset), blend, graphicsdriver.RenderState{}, uniforms, versions)
 }
 
 // retarget returns a copy of uniforms written for a screen of the target's size rewritten for the

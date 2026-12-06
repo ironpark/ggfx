@@ -62,9 +62,9 @@ func BenchmarkFlushUnmergedDraws(b *testing.B) {
 			graphics.QuadVerticesFromDstAndSrc(vs, x, y, x+16, y+16, 0, 0, 16, 16, 1, 1, 1, 1)
 			dr := image.Rect(int(x), int(y), int(x)+16, int(y)+16)
 			if i%2 == 0 {
-				dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{src}, vs, is, graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, nearestFilterShader, nil)
+				dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{src}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, nearestFilterShader, nil)
 			} else {
-				dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, fill, nil)
+				dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, fill, nil)
 			}
 		}
 		flush()

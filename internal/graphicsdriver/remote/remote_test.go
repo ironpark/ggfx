@@ -120,19 +120,19 @@ func scenario(t testing.TB, g graphicsdriver.Graphics, screen graphicsdriver.Ima
 	must(g.SetVertices(vs, is))
 	must(g.DrawTriangles(a, [graphics.ShaderSrcImageCount]graphicsdriver.Image{b}, s1,
 		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 30, 20), IndexCount: 6}}, 0,
-		graphicsdriver.BlendSourceOver, uniformsFor(builtin, 32, 32, 1), graphicsdriver.UniformVersions{Internal: 1, User: 2}))
+		graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniformsFor(builtin, 32, 32, 1), graphicsdriver.UniformVersions{Internal: 1, User: 2}))
 	must(g.DrawTriangles(screen, [graphics.ShaderSrcImageCount]graphicsdriver.Image{a}, s1,
 		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 100, 50), IndexCount: 6}, {Region: image.Rect(150, 60, screenW, screenH), IndexCount: 0}}, 6,
-		graphicsdriver.BlendCopy, uniformsFor(builtin, screenW, screenH, 9), graphicsdriver.UniformVersions{Internal: 3, User: 2}))
+		graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniformsFor(builtin, screenW, screenH, 9), graphicsdriver.UniformVersions{Internal: 3, User: 2}))
 	must(g.DrawTriangles(screen, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, s2,
 		[]graphicsdriver.DstRegion{{Region: image.Rect(10, 10, 20, 20), IndexCount: 6}}, 12,
-		graphicsdriver.BlendClear, uniformsFor(user, screenW, screenH, 9), graphicsdriver.UniformVersions{Internal: 4, User: 5}))
+		graphicsdriver.BlendClear, graphicsdriver.RenderState{}, uniformsFor(user, screenW, screenH, 9), graphicsdriver.UniformVersions{Internal: 4, User: 5}))
 
 	vs, is = quads(1)
 	must(g.SetVertices(vs, is))
 	must(g.DrawTriangles(b, [graphics.ShaderSrcImageCount]graphicsdriver.Image{a}, s1,
 		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 17, 9), IndexCount: 6}}, 0,
-		graphicsdriver.BlendSourceOver, uniformsFor(builtin, 32, 16, 5), graphicsdriver.UniformVersions{Internal: 6, User: 7}))
+		graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniformsFor(builtin, 32, 16, 5), graphicsdriver.UniformVersions{Internal: 6, User: 7}))
 
 	b.Dispose()
 	s2.Dispose()
@@ -645,10 +645,10 @@ type versionCaptureDriver struct {
 	seenSrcs [][graphics.ShaderSrcImageCount]graphicsdriver.Image
 }
 
-func (d *versionCaptureDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (d *versionCaptureDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	d.seen = append(d.seen, versions)
 	d.seenSrcs = append(d.seenSrcs, srcs)
-	return d.Graphics.DrawTriangles(dst, srcs, sh, dstRegions, indexOffset, blend, uniforms, versions)
+	return d.Graphics.DrawTriangles(dst, srcs, sh, dstRegions, indexOffset, blend, renderState, uniforms, versions)
 }
 
 func TestReplayBindsEmptyTextureForUnboundShaderSlot(t *testing.T) {
@@ -1605,7 +1605,7 @@ func TestSetDamageEmptySlice(t *testing.T) {
 		}
 		if err := g.DrawTriangles(screen, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh,
 			[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
-			graphicsdriver.BlendCopy, uniformsFor(user, screenW, screenH, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+			graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniformsFor(user, screenW, screenH, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1783,7 +1783,7 @@ fn fragment(v: Vertex) -> vec4f {
 			{Region: image.Rect(1, 2, 10, 12), IndexCount: 6},
 			{Region: image.Rect(13, 14, 25, 28), IndexCount: 12},
 		}
-		if err := g.DrawTriangles(dst, srcs, sh, regions, 6, blend, uniformsFor(prog, 32, 32, 7), graphicsdriver.UniformVersions{Internal: 11, User: 13}); err != nil {
+		if err := g.DrawTriangles(dst, srcs, sh, regions, 6, blend, graphicsdriver.RenderState{}, uniformsFor(prog, 32, 32, 7), graphicsdriver.UniformVersions{Internal: 11, User: 13}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1859,7 +1859,7 @@ func TestSetDamageCoalescedAndOffscreenSchedules(t *testing.T) {
 		}
 		if err := g.DrawTriangles(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh,
 			[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
-			graphicsdriver.BlendCopy, uniformsFor(user, w, h, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+			graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniformsFor(user, w, h, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -2280,6 +2280,65 @@ fn fragment(v: Vertex) -> vec4f { return v.color * u.Data[0]; }
 	}
 	if _, shaders := g.Live(); shaders != 0 {
 		t.Errorf("driver live shaders = %d after rejected shader, want 0", shaders)
+	}
+}
+
+func TestRemoteRejects3DAndRenderState(t *testing.T) {
+	g := NewGraphics(Info{MaxImageSize: 4096}, discardTransport{})
+
+	if _, err := g.NewDepthImage(16, 16, graphicsdriver.PixelFormatRGBA8); err == nil {
+		t.Fatal("NewDepthImage succeeded on remote driver, want error")
+	}
+
+	prog3D, err := shader.CompileUser3D([]byte(`
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	return VertexOut3D(vec4f(v.position, 1.0), v.position, v.normal, v.uv, v.color, vec4f(0.0));
+}
+fn fragment(v: Fragment3D) -> vec4f { return v.color; }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.NewShader(prog3D.Descriptor()); err == nil {
+		t.Fatal("NewShader(Is3D=true) succeeded on remote driver, want error")
+	}
+
+	prog2D, err := shader.CompileUser([]byte(`fn fragment(v: Vertex) -> vec4f { return v.color; }`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog2D.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := g.NewImage(16, 16, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = g.DrawTriangles(img, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh,
+		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 3}},
+		0, graphicsdriver.BlendSourceOver,
+		graphicsdriver.RenderState{CullMode: graphicsdriver.CullBack},
+		make([]uint32, graphics.PreservedUniformDwordCount),
+		graphicsdriver.UniformVersions{Internal: 1, User: 1})
+	if err == nil {
+		t.Fatal("DrawTriangles with non-zero RenderState succeeded on remote driver, want error")
+	}
+
+	// Verify fakedriver records depth images, ClearDepth region, and DrawTriangles RenderState.
+	fake := fakedriver.New()
+	dimg, err := fake.NewDepthImage(16, 16, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !dimg.(*fakedriver.Image).HasDepth() {
+		t.Fatal("fakedriver NewDepthImage HasDepth() = false, want true")
+	}
+	if err := dimg.ClearDepth(0.5, image.Rect(0, 0, 8, 8)); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.Log) < 2 || !strings.HasPrefix(fake.Log[0], "NewDepthImage ") || !strings.Contains(fake.Log[1], "(0,0)-(8,8)") {
+		t.Fatalf("unexpected fakedriver log: %v", fake.Log)
 	}
 }
 

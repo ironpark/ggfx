@@ -48,7 +48,7 @@ func copyRegion(dst, src *graphicscommand.Image, region image.Rectangle) {
 	vs := make([]float32, 4*graphics.VertexFloatCount)
 	x0, y0, x1, y1 := float32(region.Min.X), float32(region.Min.Y), float32(region.Max.X), float32(region.Max.Y)
 	graphics.QuadVerticesFromDstAndSrc(vs, x0, y0, x1, y1, x0, y0, x1, y1, 1, 1, 1, 1)
-	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{src}, vs, graphics.QuadIndices(), graphicsdriver.BlendCopy, region, [graphics.ShaderSrcImageCount]image.Rectangle{region}, nearestFilterShader, nil)
+	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{src}, vs, graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{region}, nearestFilterShader, nil)
 }
 
 var clearFillShader = graphicscommand.NewShader(etesting.ShaderProgramFill(0, 0, 0, 0), "")
@@ -58,7 +58,7 @@ func clearRegion(dst *graphicscommand.Image, region image.Rectangle) {
 	vs := make([]float32, 4*graphics.VertexFloatCount)
 	x0, y0, x1, y1 := float32(region.Min.X), float32(region.Min.Y), float32(region.Max.X), float32(region.Max.Y)
 	graphics.QuadVerticesFromDstAndSrc(vs, x0, y0, x1, y1, 0, 0, 0, 0, 0, 0, 0, 0)
-	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, graphics.QuadIndices(), graphicsdriver.BlendClear, region, [graphics.ShaderSrcImageCount]image.Rectangle{}, clearFillShader, nil)
+	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, graphics.QuadIndices(), graphicsdriver.BlendClear, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{}, clearFillShader, nil)
 }
 
 // pixelAt reads the pixel at (x, y) of img.

@@ -129,6 +129,9 @@ type backend struct {
 	// page.
 	format graphicsdriver.PixelFormat
 
+	// hasDepth reports whether backendImage has an attached 32-bit float depth buffer.
+	hasDepth bool
+
 	// sourceInThisFrame reports whether this backend is used as a source in this frame.
 	// sourceInThisFrame is reset every frame.
 	sourceInThisFrame bool
@@ -170,7 +173,7 @@ func (b *backend) tryAlloc(width, height int) (*packing.Node, bool) {
 	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, float32(sw), float32(sh), 0, 0, float32(sw), float32(sh), 1, 1, 1, 1)
 	is := graphics.QuadIndices()
 	dr := image.Rect(0, 0, sw, sh)
-	newImg.DrawTriangles(srcs, vs, is, graphicsdriver.BlendCopy, dr, [graphics.ShaderSrcImageCount]image.Rectangle{dr}, NearestFilterShader().ensureShader(), nil)
+	newImg.DrawTriangles(srcs, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{dr}, NearestFilterShader().ensureShader(), nil)
 	src.Dispose()
 	b.backendImage = newImg
 	b.width = pageW
@@ -190,7 +193,7 @@ func clearImage(dst *graphicscommand.Image, region image.Rectangle) {
 	vs := make([]float32, 4*graphics.VertexFloatCount)
 	graphics.QuadVerticesFromDstAndSrc(vs, float32(region.Min.X), float32(region.Min.Y), float32(region.Max.X), float32(region.Max.Y), 0, 0, 0, 0, 0, 0, 0, 0)
 	is := graphics.QuadIndices()
-	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendClear, region, [graphics.ShaderSrcImageCount]image.Rectangle{}, clearShader().ensureShader(), nil)
+	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendClear, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{}, clearShader().ensureShader(), nil)
 }
 
 var (
@@ -246,6 +249,7 @@ type imageImpl struct {
 	width     int
 	height    int
 	imageType ImageType
+	depth     bool
 
 	// format is the format the image was made with, and the format of the pixels of WritePixels
 	// and ReadPixels. Its backend's format is the same, or RGBA8 where the driver lacks it (see
@@ -380,7 +384,7 @@ func (i *Image) ensureIsolatedFromSource(backends []*backend) {
 	dr := image.Rect(0, 0, i.width, i.height)
 	sr := image.Rect(0, 0, i.width, i.height)
 
-	newI.drawTriangles([graphics.ShaderSrcImageCount]*Image{i}, vs, is, graphicsdriver.BlendCopy, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader(), nil)
+	newI.drawTriangles([graphics.ShaderSrcImageCount]*Image{i}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader(), nil)
 	newI.moveTo(i)
 }
 
@@ -411,7 +415,7 @@ func (i *Image) putOnSourceBackend() {
 	is := graphics.QuadIndices()
 	dr := image.Rect(0, 0, i.width, i.height)
 	sr := image.Rect(0, 0, i.width, i.height)
-	newI.drawTriangles([graphics.ShaderSrcImageCount]*Image{i}, vs, is, graphicsdriver.BlendCopy, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader(), nil)
+	newI.drawTriangles([graphics.ShaderSrcImageCount]*Image{i}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader(), nil)
 
 	newI.moveTo(i)
 	i.usedAsSourceCount = 0
@@ -448,7 +452,7 @@ func (i *imageImpl) regionWithPadding() image.Rectangle {
 //	9: Custom1
 //	10: Custom2
 //	11: Custom3
-func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 
@@ -461,15 +465,15 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 		copy(us, uniforms)
 
 		appendDeferred(func() {
-			i.drawTriangles(srcs, vs, is, blend, dstRegion, srcRegions, shader, us)
+			i.drawTriangles(srcs, vs, is, blend, renderState, dstRegion, srcRegions, shader, us)
 		})
 		return
 	}
 
-	i.drawTriangles(srcs, vertices, indices, blend, dstRegion, srcRegions, shader, uniforms)
+	i.drawTriangles(srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 }
 
-func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
 	backends := make([]*backend, 0, len(srcs))
 	for _, src := range srcs {
 		if src == nil {
@@ -498,15 +502,17 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	// TODO: Check if dstRegion does not to violate the region.
 	dstRegion = dstRegion.Add(r.Min)
 
-	dx, dy := float32(r.Min.X), float32(r.Min.Y)
+	if !shader.Is3D() {
+		dx, dy := float32(r.Min.X), float32(r.Min.Y)
 
-	// Without a source, leave the source positions untouched with -0.
-	oxf, oyf := float32(math.Copysign(0, -1)), float32(math.Copysign(0, -1))
-	if srcs[0] != nil {
-		r := srcs[0].regionWithPadding()
-		oxf, oyf = float32(r.Min.X), float32(r.Min.Y)
+		// Without a source, leave the source positions untouched with -0.
+		oxf, oyf := float32(math.Copysign(0, -1)), float32(math.Copysign(0, -1))
+		if srcs[0] != nil {
+			r := srcs[0].regionWithPadding()
+			oxf, oyf = float32(r.Min.X), float32(r.Min.Y)
+		}
+		graphics.TranslateVertices(vertices, dx, dy, oxf, oyf)
 	}
-	graphics.TranslateVertices(vertices, dx, dy, oxf, oyf)
 
 	var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
 	for i, src := range srcs {
@@ -528,7 +534,50 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 		}
 	}
 
-	i.backend.backendImage.DrawTriangles(imgs, vertices, indices, blend, dstRegion, srcRegions, shader.ensureShader(), uniforms)
+	i.backend.backendImage.DrawTriangles(imgs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader.ensureShader(), uniforms)
+}
+
+// ClearDepth clears the image's depth buffer in region to depth.
+// If the image does not have a depth buffer or region is empty, ClearDepth is a no-op.
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if !i.depth || region.Empty() {
+		return
+	}
+
+	if !inFrame {
+		appendDeferred(func() {
+			i.clearDepth(depth, region)
+		})
+		return
+	}
+
+	i.clearDepth(depth, region)
+}
+
+func (i *Image) clearDepth(depth float32, region image.Rectangle) {
+	if !i.depth || region.Empty() {
+		return
+	}
+	region = region.Intersect(image.Rect(0, 0, i.width, i.height))
+	if region.Empty() {
+		return
+	}
+	if i.backend == nil {
+		i.allocate(nil, false)
+		i.backendCreatedInThisFrame = true
+	}
+	if !i.isOnAtlas() && image.Rect(0, 0, i.width, i.height).In(region) {
+		// Clearing the entire logical image on an unmanaged depth backend expands to the full
+		// backing texture so drivers take their fast full-attachment depth clear path.
+		iw, ih := i.backend.backendImage.InternalSize()
+		i.backend.backendImage.ClearDepth(depth, image.Rect(0, 0, iw, ih))
+		return
+	}
+	r := i.regionWithPadding()
+	i.backend.backendImage.ClearDepth(depth, region.Add(r.Min))
 }
 
 // WritePixels replaces the pixels on the image.
@@ -861,6 +910,21 @@ func NewImageWithFormat(width, height int, imageType ImageType, format graphicsd
 	}
 }
 
+// NewDepthImage returns an unmanaged image of the given pixel format with a 32-bit float depth
+// buffer attachment. It is never placed on an internal texture atlas.
+func NewDepthImage(width, height int, format graphicsdriver.PixelFormat) *Image {
+	format.BytesPerPixel() // Panics on an unknown format.
+	return &Image{
+		imageImpl: &imageImpl{
+			width:     width,
+			height:    height,
+			imageType: ImageTypeUnmanaged,
+			depth:     true,
+			format:    format,
+		},
+	}
+}
+
 // Format returns the format the image was made with.
 func (i *Image) Format() graphicsdriver.PixelFormat {
 	return i.format
@@ -970,12 +1034,19 @@ func (i *Image) allocate(forbiddenBackends []*backend, asSource bool) {
 		// which no API defines. Direct3D 12 reads alpha 1 there from an R8 texture whose view
 		// maps every component to red. An image as large as a texture can be goes without.
 		wp, hp := min(i.width+1, maxSize), min(i.height+1, maxSize)
+		var backendImg *graphicscommand.Image
+		if i.depth {
+			backendImg = graphicscommand.NewDepthImage(wp, hp, format, "")
+		} else {
+			backendImg = graphicscommand.NewImageWithFormat(wp, hp, format, "")
+		}
 		i.backend = &backend{
 			width:        wp,
 			height:       hp,
-			backendImage: graphicscommand.NewImageWithFormat(wp, hp, format, ""),
+			backendImage: backendImg,
 			source:       asSource,
 			format:       format,
+			hasDepth:     i.depth,
 		}
 		// Clear the whole texture, not the image alone, so that the texels past the image, which
 		// the filter reads, are empty: Direct3D 12 leaves a new render target undefined.
@@ -1194,6 +1265,9 @@ func Trim(graphicsDriver graphicsdriver.Graphics, now int64) error {
 	return err
 }
 
+// depthBytesPerPixel is the size of a 32-bit float depth attachment pixel (D32_FLOAT).
+const depthBytesPerPixel = 4
+
 func TotalGPUImageMemoryUsageInBytes() int64 {
 	backendsM.Lock()
 	defer backendsM.Unlock()
@@ -1204,7 +1278,11 @@ func TotalGPUImageMemoryUsageInBytes() int64 {
 			continue
 		}
 		w, h := b.backendImage.InternalSize()
-		sum += int64(b.format.BytesPerPixel()) * int64(w) * int64(h)
+		bpp := int64(b.format.BytesPerPixel())
+		if b.hasDepth {
+			bpp += depthBytesPerPixel
+		}
+		sum += bpp * int64(w) * int64(h)
 	}
 	return sum
 }
@@ -1219,6 +1297,7 @@ type BackendStats struct {
 	Atlas    bool
 	Source   bool
 	Screen   bool
+	HasDepth bool
 	Format   graphicsdriver.PixelFormat
 	UsedArea int64
 	Images   int
@@ -1232,7 +1311,7 @@ func ReadBackendStats(dst []BackendStats) []BackendStats {
 		if b.backendImage == nil {
 			continue
 		}
-		s := BackendStats{Width: b.width, Height: b.height, Source: b.source, Screen: b.screen, Format: b.format}
+		s := BackendStats{Width: b.width, Height: b.height, Source: b.source, Screen: b.screen, HasDepth: b.hasDepth, Format: b.format}
 		s.InternalWidth, s.InternalHeight = b.backendImage.InternalSize()
 		if b.page != nil {
 			s.Atlas = true

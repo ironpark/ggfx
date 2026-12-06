@@ -91,6 +91,8 @@ type ShaderDescriptor struct {
 	TextureCount                  int
 	UniformDwordCount             int // user block, multiple of 4, 0 without one
 	FragmentReadsInternalUniforms bool
+	Is3D                          bool
+	VertexReadsUserUniforms       bool
 	WGSL                          []byte // the user's WGSL without the prelude (remote driver)
 	Source                        ShaderSource
 }

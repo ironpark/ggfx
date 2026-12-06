@@ -200,13 +200,13 @@ fn fragment(v: Vertex) -> vec4f { return vec4f(dst_size() / 16.0, 0.0, 1.0); }
 
 	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 	sameVersions := graphicsdriver.UniformVersions{Internal: 100, User: 7}
-	if err := g.DrawTriangles(dst, srcs, shSmall, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uSmall, sameVersions); err != nil {
+	if err := g.DrawTriangles(dst, srcs, shSmall, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uSmall, sameVersions); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcs, shLarge, []graphicsdriver.DstRegion{{Region: image.Rect(4, 0, 8, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uLarge, sameVersions); err != nil {
+	if err := g.DrawTriangles(dst, srcs, shLarge, []graphicsdriver.DstRegion{{Region: image.Rect(4, 0, 8, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uLarge, sameVersions); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcs, shSame, []graphicsdriver.DstRegion{{Region: image.Rect(8, 0, 12, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uSame, sameVersions); err != nil {
+	if err := g.DrawTriangles(dst, srcs, shSame, []graphicsdriver.DstRegion{{Region: image.Rect(8, 0, 12, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uSame, sameVersions); err != nil {
 		t.Fatal(err)
 	}
 
@@ -215,10 +215,10 @@ fn fragment(v: Vertex) -> vec4f { return vec4f(dst_size() / 16.0, 0.0, 1.0); }
 	uIntA[graphics.DstRegionOriginUniformDwordIndex] = math.Float32bits(16) // red
 	uIntB := makeInternalUniforms(internalProgB, w, h)
 	uIntB[graphics.DstRegionSizeUniformDwordIndex+1] = math.Float32bits(16) // green
-	if err := g.DrawTriangles(dst, srcs, shIntA, []graphicsdriver.DstRegion{{Region: image.Rect(12, 0, 14, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uIntA, graphicsdriver.UniformVersions{Internal: 200, User: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcs, shIntA, []graphicsdriver.DstRegion{{Region: image.Rect(12, 0, 14, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uIntA, graphicsdriver.UniformVersions{Internal: 200, User: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcs, shIntB, []graphicsdriver.DstRegion{{Region: image.Rect(14, 0, 16, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uIntB, graphicsdriver.UniformVersions{Internal: 200, User: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcs, shIntB, []graphicsdriver.DstRegion{{Region: image.Rect(14, 0, 16, 16), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uIntB, graphicsdriver.UniformVersions{Internal: 200, User: 1}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -303,7 +303,7 @@ fn fragment(v: Vertex) -> vec4f { return u.Color; }
 	u[base+2] = math.Float32bits(1)
 	u[base+3] = math.Float32bits(1)
 	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
-	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, w, h), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, w, h), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
 		t.Fatal(err)
 	}
 	pix := make([]byte, 4*w*h)
@@ -613,11 +613,11 @@ func TestDrawZeroIndicesAndMissingBuffers(t *testing.T) {
 	vers := graphicsdriver.UniformVersions{Internal: 1, User: 1}
 
 	// Zero-count draw with no SetVertices must succeed without calling Metal with nil indexBuffer.
-	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 0}}, 0, graphicsdriver.BlendCopy, u, vers); err != nil {
+	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 0}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, vers); err != nil {
 		t.Fatalf("zero-count DrawTriangles without SetVertices failed: %v", err)
 	}
 	// Positive-count draw with no SetVertices must return an error.
-	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}, 0, graphicsdriver.BlendCopy, u, vers); err == nil {
+	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, vers); err == nil {
 		t.Fatal("positive-count DrawTriangles without SetVertices succeeded, want error")
 	}
 
@@ -634,10 +634,10 @@ func TestDrawZeroIndicesAndMissingBuffers(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.End(graphicsdriver.FlushModeEndFrame)
-	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 0}}, 0, graphicsdriver.BlendCopy, u, vers); err != nil {
+	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 0}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, vers); err != nil {
 		t.Fatalf("zero-count DrawTriangles after intermediate End failed: %v", err)
 	}
-	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}, 0, graphicsdriver.BlendCopy, u, vers); err == nil {
+	if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, vers); err == nil {
 		t.Fatal("positive-count DrawTriangles after intermediate End without SetVertices succeeded, want error")
 	}
 }
@@ -680,7 +680,7 @@ func TestDrawSkipsZeroCountRegionInNonZeroDraw(t *testing.T) {
 		{Region: image.Rect(0, 0, 8, h), IndexCount: 0},
 		{Region: image.Rect(8, 0, w, h), IndexCount: len(is)},
 	}
-	if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
 		t.Fatal(err)
 	}
 	pix := make([]byte, 4*w*h)

@@ -29,7 +29,7 @@ func (i *Image) BufferedWritePixelsArgsForTesting() []WritePixelsCommandArgs {
 }
 
 func PrependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle) []uint32 {
-	return prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions)
+	return prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, false)
 }
 
 type CommandQueueForTesting = commandQueue
@@ -72,7 +72,7 @@ func NewCommandQueueManagerForTesting() *commandQueueManager {
 }
 
 func (c *commandQueueManager) EnqueueDrawTrianglesForTesting(dst *Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, shader *Shader) {
-	c.enqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*Image{}, vertices, indices, blend, dstRegion, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
+	c.enqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*Image{}, vertices, indices, blend, graphicsdriver.RenderState{}, dstRegion, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
 }
 
 func (c *commandQueueManager) FlushSyncForTesting(driver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {

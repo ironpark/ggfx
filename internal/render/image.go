@@ -172,6 +172,13 @@ func NewImageWithFormat(width, height int, imageType atlas.ImageType, format gra
 	return i
 }
 
+// NewDepthImage returns an unmanaged image of the given pixel format with a 32-bit float depth buffer.
+func NewDepthImage(width, height int, format graphicsdriver.PixelFormat) *Image {
+	i := newImage(atlas.NewDepthImage(width, height, format), width, height, atlas.ImageTypeUnmanaged)
+	i.format = format
+	return i
+}
+
 // Format returns the image's pixel format.
 func (i *Image) Format() graphicsdriver.PixelFormat {
 	return i.format
@@ -314,16 +321,16 @@ func (i *Image) Dispose() {
 
 // DrawTriangles draws triangles from srcs. It changes vertices in place: copying them is the
 // caller's.
-func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *atlas.Shader, uniforms []uint32, canSkipMipmap bool) {
+func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *atlas.Shader, uniforms []uint32, canSkipMipmap bool) {
 	var l imagesLocker
 	l.lock(i, srcs)
 	defer l.unlock()
 
-	i.drawTriangles(srcs, vertices, indices, blend, dstRegion, srcRegions, shader, uniforms, canSkipMipmap)
+	i.drawTriangles(srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms, canSkipMipmap)
 }
 
 // drawTriangles must be called with the mutexes of the image and the source images locked.
-func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *atlas.Shader, uniforms []uint32, canSkipMipmap bool) {
+func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *atlas.Shader, uniforms []uint32, canSkipMipmap bool) {
 	if i.disposed.Load() {
 		return
 	}
@@ -379,7 +386,7 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	}
 
 	i.cache.writeBackPixelsIfNeeded(i.img)
-	i.img.DrawTriangles(imgs, vertices, indices, blend, dstRegion, srcRegions, shader, uniforms)
+	i.img.DrawTriangles(imgs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 
 	// After rendering, the pixel cache and the levels are no longer valid.
 	i.cache.reset()
@@ -470,6 +477,21 @@ func (i *Image) Clear() {
 	i.Fill(0, 0, 0, 0, image.Rect(0, 0, i.width, i.height))
 }
 
+// ClearDepth clears the image's depth buffer in region to depth.
+// It is a no-op if the image is disposed, region is empty, or the image has no depth buffer.
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) {
+	if region.Empty() {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	if i.disposed.Load() {
+		return
+	}
+	i.img.ClearDepth(depth, region)
+}
+
 // Fill fills region with the premultiplied color (r, g, b, a). An A8 image keeps a.
 func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	if i.format == graphicsdriver.PixelFormatA8 {
@@ -506,5 +528,5 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	}
 	sr := image.Rect(0, 0, whiteImage.width, whiteImage.height)
 	// i.lastBlend is updated in drawTriangles.
-	i.drawTriangles(srcs, i.tmpVerticesForFill, is, blend, region, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil, true)
+	i.drawTriangles(srcs, i.tmpVerticesForFill, is, blend, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil, true)
 }

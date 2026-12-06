@@ -77,6 +77,25 @@ func convertBlendOperation(o graphicsdriver.BlendOperation) blendOperation {
 	}
 }
 
+func convertDepthFunc(f graphicsdriver.DepthFunc) uint32 {
+	switch f {
+	case graphicsdriver.DepthNone, graphicsdriver.DepthAlways:
+		return gl.ALWAYS
+	case graphicsdriver.DepthLess:
+		return gl.LESS
+	case graphicsdriver.DepthLessEqual:
+		return gl.LEQUAL
+	case graphicsdriver.DepthGreater:
+		return gl.GREATER
+	case graphicsdriver.DepthGreaterEqual:
+		return gl.GEQUAL
+	case graphicsdriver.DepthEqual:
+		return gl.EQUAL
+	default:
+		panic(fmt.Sprintf("opengl: invalid depth func %d", f))
+	}
+}
+
 type (
 	textureNative     uint32
 	framebufferNative uint32
@@ -96,6 +115,9 @@ type context struct {
 	lastViewportWidth         int
 	lastViewportHeight        int
 	lastBlend                 graphicsdriver.Blend
+	lastRenderState           graphicsdriver.RenderState
+	lastRenderStateValid      bool
+	lastFrontFace             uint32
 	lastScissor               [4]int32
 	lastScissorValid          bool
 	maxTextureSize            int
@@ -179,10 +201,16 @@ func (c *context) reset() error {
 	c.lastViewportWidth = 0
 	c.lastViewportHeight = 0
 	c.lastBlend = graphicsdriver.Blend{}
+	c.lastRenderState = graphicsdriver.RenderState{}
+	c.lastRenderStateValid = false
+	c.lastFrontFace = 0
 	c.lastScissorValid = false
 
 	c.ctx.Enable(gl.BLEND)
 	c.ctx.Enable(gl.SCISSOR_TEST)
+	c.ctx.Disable(gl.DEPTH_TEST)
+	c.ctx.DepthMask(false)
+	c.ctx.Disable(gl.CULL_FACE)
 	c.blend(graphicsdriver.BlendSourceOver)
 	c.screenFramebuffer = framebufferNative(c.ctx.GetInteger(gl.FRAMEBUFFER_BINDING))
 	// TODO: Need to update screenFramebufferWidth/Height?
@@ -214,6 +242,77 @@ func (c *context) blend(blend graphicsdriver.Blend) {
 		uint32(convertBlendOperation(blend.BlendOperationRGB)),
 		uint32(convertBlendOperation(blend.BlendOperationAlpha)),
 	)
+}
+
+func (c *context) setRenderState(rs graphicsdriver.RenderState, hasDepth bool, flipsY bool, is3D bool) {
+	if !hasDepth {
+		rs.DepthTest = graphicsdriver.DepthNone
+		rs.DepthWrite = false
+	}
+	if !c.lastRenderStateValid || c.lastRenderState != rs {
+		if rs.DepthTest == graphicsdriver.DepthNone && !rs.DepthWrite {
+			c.ctx.Disable(gl.DEPTH_TEST)
+			c.ctx.DepthMask(false)
+		} else {
+			c.ctx.Enable(gl.DEPTH_TEST)
+			c.ctx.DepthFunc(convertDepthFunc(rs.DepthTest))
+			c.ctx.DepthMask(rs.DepthWrite)
+		}
+		switch rs.CullMode {
+		case graphicsdriver.CullNone:
+			c.ctx.Disable(gl.CULL_FACE)
+		case graphicsdriver.CullBack:
+			c.ctx.Enable(gl.CULL_FACE)
+			c.ctx.CullFace(gl.BACK)
+		case graphicsdriver.CullFront:
+			c.ctx.Enable(gl.CULL_FACE)
+			c.ctx.CullFace(gl.FRONT)
+		default:
+			panic(fmt.Sprintf("opengl: invalid cull mode %d", rs.CullMode))
+		}
+		c.lastRenderState = rs
+		c.lastRenderStateValid = true
+	}
+
+	// 2D shaders treat clockwise in Y-down destination coordinates as front-facing
+	// (GL_CCW on unflipped offscreen FBOs, GL_CW on Y-flipped default framebuffers).
+	// 3D shaders treat counter-clockwise in Y-up NDC as front-facing
+	// (GL_CW on unflipped offscreen FBOs where clip Y is negated, GL_CCW on Y-flipped framebuffers).
+	frontFace := uint32(gl.CW)
+	if is3D == flipsY {
+		frontFace = gl.CCW
+	}
+	if c.lastFrontFace != frontFace {
+		c.ctx.FrontFace(frontFace)
+		c.lastFrontFace = frontFace
+	}
+}
+
+func (c *context) clearDepth(f *framebuffer, depth float32, region image.Rectangle, flipsScissorY bool) {
+	c.bindFramebuffer(f.native)
+	y := region.Min.Y
+	if flipsScissorY {
+		y = f.viewportHeight - region.Max.Y
+	}
+	c.scissor(int32(region.Min.X), int32(y), int32(region.Dx()), int32(region.Dy()))
+	c.ctx.DepthMask(true)
+	c.ctx.ClearDepthf(depth)
+	c.ctx.Clear(gl.DEPTH_BUFFER_BIT)
+	c.lastRenderStateValid = false
+}
+
+func (c *context) newDepthTexture(width, height int) (textureNative, error) {
+	t := c.ctx.CreateTexture()
+	if t <= 0 {
+		return 0, errors.New("opengl: creating depth texture failed")
+	}
+	c.bindTexture(textureNative(t))
+	c.ctx.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+	c.ctx.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+	c.ctx.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+	c.ctx.TexParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+	c.ctx.TexImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT32F, int32(width), int32(height), gl.DEPTH_COMPONENT, gl.FLOAT, nil)
+	return textureNative(t), nil
 }
 
 // newTexture makes a texture of format. An A8 texture is GL_R8 sampled through the swizzle RRRR, so
@@ -337,7 +436,7 @@ func (c *context) deleteTexture(t textureNative) {
 	c.ctx.DeleteTexture(uint32(t))
 }
 
-func (c *context) newFramebuffer(texture textureNative, width, height int) (*framebuffer, error) {
+func (c *context) newFramebuffer(texture, depthTexture textureNative, width, height int) (*framebuffer, error) {
 	f := c.ctx.CreateFramebuffer()
 	if f <= 0 {
 		return nil, fmt.Errorf("opengl: creating framebuffer failed: the returned value is not positive but %d", f)
@@ -345,6 +444,9 @@ func (c *context) newFramebuffer(texture textureNative, width, height int) (*fra
 	c.bindFramebuffer(framebufferNative(f))
 
 	c.ctx.FramebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, uint32(texture), 0)
+	if depthTexture != 0 {
+		c.ctx.FramebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, uint32(depthTexture), 0)
+	}
 
 	if shouldCheckFramebufferStatus() {
 		if s := c.ctx.CheckFramebufferStatus(gl.FRAMEBUFFER); s != gl.FRAMEBUFFER_COMPLETE {

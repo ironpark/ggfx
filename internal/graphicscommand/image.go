@@ -33,6 +33,7 @@ type Image struct {
 	internalWidth  int
 	internalHeight int
 	screen         bool
+	depth          bool
 
 	// format is the format of the image's pixels, and of the pixels of WritePixels and ReadPixels.
 	format graphicsdriver.PixelFormat
@@ -75,21 +76,28 @@ func genNextImageID() int {
 // NewImage returns a new RGBA8 image. The pixel data just after NewImage is undetermined.
 // A non-nil surface makes the image the screen image of that surface.
 func NewImage(width, height int, surface graphicsdriver.Surface, attribute string) *Image {
-	return newImage(width, height, graphicsdriver.PixelFormatRGBA8, surface, attribute)
+	return newImage(width, height, graphicsdriver.PixelFormatRGBA8, false, surface, attribute)
 }
 
 // NewImageWithFormat returns a new offscreen image of the given pixel format, which the driver
 // must support (see SupportsPixelFormat). The pixel data just after NewImageWithFormat is
 // undetermined.
 func NewImageWithFormat(width, height int, format graphicsdriver.PixelFormat, attribute string) *Image {
-	return newImage(width, height, format, nil, attribute)
+	return newImage(width, height, format, false, nil, attribute)
 }
 
-func newImage(width, height int, format graphicsdriver.PixelFormat, surface graphicsdriver.Surface, attribute string) *Image {
+// NewDepthImage returns a new offscreen image of the given pixel format with a 32-bit float depth
+// buffer attachment.
+func NewDepthImage(width, height int, format graphicsdriver.PixelFormat, attribute string) *Image {
+	return newImage(width, height, format, true, nil, attribute)
+}
+
+func newImage(width, height int, format graphicsdriver.PixelFormat, depth bool, surface graphicsdriver.Surface, attribute string) *Image {
 	i := &Image{
 		width:     width,
 		height:    height,
 		screen:    surface != nil,
+		depth:     depth,
 		format:    format,
 		readable:  surface != nil && ScreenReadable(surface),
 		id:        genNextImageID(),
@@ -103,6 +111,7 @@ func newImage(width, height int, format graphicsdriver.PixelFormat, surface grap
 		width:     width,
 		height:    height,
 		format:    format,
+		depth:     depth,
 		surface:   surface,
 		attribute: attribute,
 	}
@@ -269,7 +278,7 @@ func (i *Image) InternalSize() (int, int) {
 //
 // If the source image is not specified, i.e., the first element of srcs is nil, the
 // elements for the source image position are passed as they are.
-func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
 	for _, src := range srcs {
 		if src == nil {
 			continue
@@ -288,7 +297,21 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	}
 	i.touch(dstRegion)
 
-	theCommandQueueManager.enqueueDrawTrianglesCommand(i, srcs, vertices, indices, blend, dstRegion, srcRegions, shader, uniforms)
+	theCommandQueueManager.enqueueDrawTrianglesCommand(i, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
+}
+
+// ClearDepth enqueues a depth buffer clear for region of the image. It is a no-op if the image
+// has no depth buffer or region is empty.
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) {
+	if !i.depth || region.Empty() {
+		return
+	}
+	c := &clearDepthCommand{
+		dst:    i,
+		depth:  depth,
+		region: region,
+	}
+	theCommandQueueManager.enqueueCommand(c)
 }
 
 // ReadPixels reads the image's pixels, in the image's format.

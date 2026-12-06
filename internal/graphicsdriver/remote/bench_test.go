@@ -43,6 +43,7 @@ func (noopDriver) SetVertices([]float32, []uint32) error               { return 
 func (noopDriver) NeedsClearingScreen() bool                           { return false }
 func (noopDriver) MaxImageSize() int                                   { return 4096 }
 func (noopDriver) FlipsY() bool                                        { return false }
+func (noopDriver) ClipSpaceDepthZeroToOne() bool                       { return true }
 func (noopDriver) SupportsPixelFormat(graphicsdriver.PixelFormat) bool { return true }
 func (noopDriver) NewSurface(graphicsdriver.SurfaceDescriptor) (graphicsdriver.Surface, error) {
 	return nil, nil
@@ -50,15 +51,19 @@ func (noopDriver) NewSurface(graphicsdriver.SurfaceDescriptor) (graphicsdriver.S
 func (noopDriver) NewImage(int, int, graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
 	return noopImage{}, nil
 }
+func (noopDriver) NewDepthImage(int, int, graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return noopImage{}, nil
+}
 func (noopDriver) NewShader(*graphicsdriver.ShaderDescriptor) (graphicsdriver.Shader, error) {
 	return noopShader{}, nil
 }
-func (noopDriver) DrawTriangles(graphicsdriver.Image, [graphics.ShaderSrcImageCount]graphicsdriver.Image, graphicsdriver.Shader, []graphicsdriver.DstRegion, int, graphicsdriver.Blend, []uint32, graphicsdriver.UniformVersions) error {
+func (noopDriver) DrawTriangles(graphicsdriver.Image, [graphics.ShaderSrcImageCount]graphicsdriver.Image, graphicsdriver.Shader, []graphicsdriver.DstRegion, int, graphicsdriver.Blend, graphicsdriver.RenderState, []uint32, graphicsdriver.UniformVersions) error {
 	return nil
 }
 func (noopImage) Dispose()                                      {}
 func (noopImage) ReadPixels([]graphicsdriver.PixelsArgs) error  { return nil }
 func (noopImage) WritePixels([]graphicsdriver.PixelsArgs) error { return nil }
+func (noopImage) ClearDepth(float32, image.Rectangle) error     { return nil }
 func (noopShader) Dispose()                                     {}
 
 func BenchmarkEncodeFrame(b *testing.B) {
@@ -92,7 +97,7 @@ func BenchmarkEncodeFrame(b *testing.B) {
 	// Warm up batch buffer.
 	_ = g.SetVertices(vs, is)
 	for i := range 32 {
-		_ = g.DrawTriangles(screen, srcs, sh, regions, i*6, graphicsdriver.BlendSourceOver, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2})
+		_ = g.DrawTriangles(screen, srcs, sh, regions, i*6, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2})
 	}
 	s.(*Surface).SetDamage(damage)
 	_ = g.End(graphicsdriver.FlushModePresent)
@@ -102,7 +107,7 @@ func BenchmarkEncodeFrame(b *testing.B) {
 	for b.Loop() {
 		_ = g.SetVertices(vs, is)
 		for i := range 32 {
-			_ = g.DrawTriangles(screen, srcs, sh, regions, i*6, graphicsdriver.BlendSourceOver, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2})
+			_ = g.DrawTriangles(screen, srcs, sh, regions, i*6, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2})
 		}
 		s.(*Surface).SetDamage(damage)
 		_ = g.End(graphicsdriver.FlushModePresent)
@@ -160,7 +165,7 @@ func BenchmarkReplayFrame(b *testing.B) {
 	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 	_ = g.SetVertices(vs, is)
 	for i := range 32 {
-		_ = g.DrawTriangles(screen, srcs, sh, regions, i*6, graphicsdriver.BlendSourceOver, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2})
+		_ = g.DrawTriangles(screen, srcs, sh, regions, i*6, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2})
 	}
 	s.(*Surface).SetDamage([]image.Rectangle{image.Rect(0, 0, 100, 50)})
 	_ = g.End(graphicsdriver.FlushModePresent)

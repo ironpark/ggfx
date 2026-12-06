@@ -88,7 +88,7 @@ func TestDisposedScreenNeverReallocates(t *testing.T) {
 	sr := [graphics.ShaderSrcImageCount]image.Rectangle{dr}
 
 	oldScreen.Fill(0, 0, 1, 1, dr)
-	oldScreen.DrawTriangles([graphics.ShaderSrcImageCount]*Image{src}, vs[:], graphics.QuadIndices(), graphicsdriver.BlendCopy, dr, sr, atlas.NearestFilterShader(), nil, true)
+	oldScreen.DrawTriangles([graphics.ShaderSrcImageCount]*Image{src}, vs[:], graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, sr, atlas.NearestFilterShader(), nil, true)
 	oldScreen.DrawQuads([]*Image{src}, vs[:], graphicsdriver.BlendCopy, dr, []image.Rectangle{dr}, atlas.NearestFilterShader())
 	oldScreen.WritePixel(1, 1, [4]byte{1, 2, 3, 4})
 	oldScreen.WritePixels(make([]byte, 4*4*4), image.Rect(0, 0, 4, 4))
@@ -96,7 +96,7 @@ func TestDisposedScreenNeverReallocates(t *testing.T) {
 	oldScreen.ReadPixels(make([]byte, 4*4*4), image.Rect(0, 0, 4, 4))
 
 	// Also try drawing from oldScreen into newScreen.
-	newScreen.DrawTriangles([graphics.ShaderSrcImageCount]*Image{oldScreen}, vs[:], graphics.QuadIndices(), graphicsdriver.BlendCopy, dr, sr, atlas.NearestFilterShader(), nil, true)
+	newScreen.DrawTriangles([graphics.ShaderSrcImageCount]*Image{oldScreen}, vs[:], graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, sr, atlas.NearestFilterShader(), nil, true)
 	newScreen.DrawQuads([]*Image{oldScreen}, vs[:], graphicsdriver.BlendCopy, dr, []image.Rectangle{dr}, atlas.NearestFilterShader())
 	newScreen.Fill(0, 1, 0, 1, image.Rect(0, 0, 128, 128))
 

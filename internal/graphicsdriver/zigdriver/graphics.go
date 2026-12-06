@@ -312,6 +312,11 @@ func (g *Graphics) FlipsY() bool {
 	return g.caps.Flags&CapFlagFlipsY != 0
 }
 
+// ClipSpaceDepthZeroToOne implements graphicsdriver.Graphics.
+func (g *Graphics) ClipSpaceDepthZeroToOne() bool {
+	return true
+}
+
 // SupportsDirectComposition implements graphicsdriver.DirectCompositionReporter.
 func (g *Graphics) SupportsDirectComposition() bool {
 	return g.caps.Flags&CapFlagDirectComposition != 0
@@ -544,11 +549,15 @@ func (g *Graphics) DrawTriangles(
 	dstRegions []graphicsdriver.DstRegion,
 	indexOffset int,
 	blend graphicsdriver.Blend,
+	renderState graphicsdriver.RenderState,
 	uniforms []uint32,
 	versions graphicsdriver.UniformVersions,
 ) error {
 	if g.closed.Load() {
 		return ErrClosed
+	}
+	if renderState != (graphicsdriver.RenderState{}) {
+		return fmt.Errorf("%w: 3D depth/cull render state is not supported by zigdriver", ErrUnsupported)
 	}
 
 	dstImg, ok := dst.(*Image)

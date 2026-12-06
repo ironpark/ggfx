@@ -16,12 +16,13 @@ package directx
 
 import (
 	"fmt"
-	"math"
 	"runtime"
 	"structs"
+	"sync"
 	"syscall"
 	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"golang.org/x/sys/windows"
 )
 
@@ -1006,11 +1007,31 @@ func (i *_ID3D11DeviceContext) Flush() {
 		0, 0)
 }
 
+var d3d11ClearDSVFuncs sync.Map // map[uintptr]func(self, dsv uintptr, clearFlags uint32, depth float32, stencil uint8)
+
 func (i *_ID3D11DeviceContext) ClearDepthStencilView(pDepthStencilView *_ID3D11DepthStencilView, clearFlags uint8, depth float32, stencil uint8) {
-	_, _, _ = syscall.Syscall6(i.vtbl.ClearDepthStencilView, 5, uintptr(unsafe.Pointer(i)),
-		uintptr(unsafe.Pointer(pDepthStencilView)), uintptr(clearFlags), uintptr(math.Float32bits(depth)),
-		uintptr(stencil), 0)
+	// Use purego.RegisterFunc so the float32 Depth parameter is passed in the proper FP register
+	// (s0 on windows/arm64, xmm3 on windows/amd64) rather than only integer registers via SyscallN.
+	fnPtr := i.vtbl.ClearDepthStencilView
+	v, ok := d3d11ClearDSVFuncs.Load(fnPtr)
+	if !ok {
+		var fn func(self, dsv uintptr, clearFlags uint32, depth float32, stencil uint8)
+		purego.RegisterFunc(&fn, fnPtr)
+		v, _ = d3d11ClearDSVFuncs.LoadOrStore(fnPtr, fn)
+	}
+	v.(func(self, dsv uintptr, clearFlags uint32, depth float32, stencil uint8))(
+		uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(pDepthStencilView)),
+		uint32(clearFlags),
+		depth,
+		stencil,
+	)
 	runtime.KeepAlive(pDepthStencilView)
+}
+
+func (i *_ID3D11DeviceContext) Draw(vertexCount uint32, startVertexLocation uint32) {
+	_, _, _ = syscall.Syscall(i.vtbl.Draw, 3, uintptr(unsafe.Pointer(i)),
+		uintptr(vertexCount), uintptr(startVertexLocation))
 }
 
 func (i *_ID3D11DeviceContext) CopySubresourceRegion(pDstResource unsafe.Pointer, dstSubresource uint32, dstX uint32, dstY uint32, dstZ uint32, pSrcResource unsafe.Pointer, srcSubresource uint32, pSrcBox *_D3D11_BOX) {

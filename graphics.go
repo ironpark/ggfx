@@ -82,7 +82,11 @@ func ReadDebugInfo(d *DebugInfo) {
 	d.Flushes, d.Commands, d.Vertices, d.QueueBufferBytes = graphicscommand.Counts()
 	d.AtlasPages, d.Isolated, d.ScreenBytes = d.AtlasPages[:0], AtlasPage{}, 0
 	for _, b := range atlas.ReadBackendStats(nil) {
-		p := AtlasPage{Width: b.Width, Height: b.Height, Bytes: int64(b.Format.BytesPerPixel()) * int64(b.InternalWidth) * int64(b.InternalHeight),
+		bpp := int64(b.Format.BytesPerPixel())
+		if b.HasDepth {
+			bpp += 4 // 32-bit float depth attachment (D32F)
+		}
+		p := AtlasPage{Width: b.Width, Height: b.Height, Bytes: bpp * int64(b.InternalWidth) * int64(b.InternalHeight),
 			UsedPixels: b.UsedArea, Images: b.Images, Source: b.Source, Format: PixelFormat(b.Format)}
 		if b.Screen {
 			d.ScreenBytes += p.Bytes

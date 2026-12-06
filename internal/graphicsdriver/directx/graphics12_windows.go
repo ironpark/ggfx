@@ -17,6 +17,7 @@ package directx
 import (
 	"errors"
 	"fmt"
+	"image"
 	"slices"
 	"unsafe"
 
@@ -1354,15 +1355,25 @@ func (g *graphics12) SupportsPixelFormat(format graphicsdriver.PixelFormat) bool
 }
 
 func (g *graphics12) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, false)
+}
+
+func (g *graphics12) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, true)
+}
+
+func (g *graphics12) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
 	if !g.SupportsPixelFormat(format) {
 		return nil, fmt.Errorf("directx: unsupported pixel format %s", format)
 	}
 	graphicsdriver.CheckSize("directx", width, height, g.MaxImageSize())
+	iw := uint64(graphics.InternalImageSize(width))
+	ih := uint32(graphics.InternalImageSize(height))
 	desc := _D3D12_RESOURCE_DESC{
 		Dimension:        _D3D12_RESOURCE_DIMENSION_TEXTURE2D,
 		Alignment:        0,
-		Width:            uint64(graphics.InternalImageSize(width)),
-		Height:           uint32(graphics.InternalImageSize(height)),
+		Width:            iw,
+		Height:           ih,
 		DepthOrArraySize: 1,
 		MipLevels:        1,
 		Format:           dxgiFormat(format),
@@ -1393,6 +1404,61 @@ func (g *graphics12) NewImage(width, height int, format graphicsdriver.PixelForm
 		format:   format,
 		texture:  t,
 		resState: state,
+	}
+	if withDepth {
+		depthDesc := _D3D12_RESOURCE_DESC{
+			Dimension:        _D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+			Alignment:        0,
+			Width:            iw,
+			Height:           ih,
+			DepthOrArraySize: 1,
+			MipLevels:        1,
+			Format:           _DXGI_FORMAT_D32_FLOAT,
+			SampleDesc: _DXGI_SAMPLE_DESC{
+				Count:   1,
+				Quality: 0,
+			},
+			Layout: _D3D12_TEXTURE_LAYOUT_UNKNOWN,
+			Flags:  _D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+		}
+		clearVal := _D3D12_CLEAR_VALUE{
+			Format: _DXGI_FORMAT_D32_FLOAT,
+			Color:  [4]float32{1.0, 0, 0, 0},
+		}
+		dt, err := g.device.CreateCommittedResource(&_D3D12_HEAP_PROPERTIES{
+			Type:                 _D3D12_HEAP_TYPE_DEFAULT,
+			CPUPageProperty:      _D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+			MemoryPoolPreference: _D3D12_MEMORY_POOL_UNKNOWN,
+			CreationNodeMask:     1,
+			VisibleNodeMask:      1,
+		}, _D3D12_HEAP_FLAG_NONE, &depthDesc, _D3D12_RESOURCE_STATE_DEPTH_WRITE, &clearVal)
+		if err != nil {
+			t.Release()
+			return nil, err
+		}
+		dsvHeap, err := g.device.CreateDescriptorHeap(&_D3D12_DESCRIPTOR_HEAP_DESC{
+			Type:           _D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+			NumDescriptors: 1,
+			Flags:          _D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+			NodeMask:       0,
+		})
+		if err != nil {
+			dt.Release()
+			t.Release()
+			return nil, err
+		}
+		dsvHandle, err := dsvHeap.GetCPUDescriptorHandleForHeapStart()
+		if err != nil {
+			dsvHeap.Release()
+			dt.Release()
+			t.Release()
+			return nil, err
+		}
+		g.device.CreateDepthStencilView(dt, nil, dsvHandle)
+		i.depthTexture = dt
+		i.dsvDescriptorHeap = dsvHeap
+		i.pendingDepthClear = true
+		i.clearDepthVal = 1.0
 	}
 	return i, nil
 }
@@ -1438,19 +1504,32 @@ func (g *graphics12) MaxImageSize() int {
 }
 
 func (g *graphics12) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdriver.Shader, error) {
-	vsh, err := vertexShaderBlob(desc)
+	var vsh *_ID3DBlob
+	var ownsVS bool
+	var err error
+	if desc.Is3D {
+		vsh, err = compileVertexShader(desc)
+		ownsVS = true
+	} else {
+		vsh, err = vertexShaderBlob(desc)
+	}
 	if err != nil {
 		return nil, err
 	}
 	psh, err := compileShader(desc)
 	if err != nil {
+		if ownsVS {
+			vsh.Release()
+		}
 		return nil, err
 	}
 
 	s := &shader12{
 		graphics:               g,
 		userConstantBufferSize: userConstantBufferSize(desc),
+		is3D:                   desc.Is3D,
 		vertexShader:           vsh,
+		ownsVertexShader:       ownsVS,
 		pixelShader:            psh,
 	}
 	return s, nil
@@ -1461,7 +1540,12 @@ func (g *graphics12) FlipsY() bool {
 	return true
 }
 
-func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+// ClipSpaceDepthZeroToOne reports true: Direct3D clip-space Z is [0, 1].
+func (g *graphics12) ClipSpaceDepthZeroToOne() bool {
+	return true
+}
+
+func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	if shaderImpl == nil {
 		return fmt.Errorf("directx: shader is nil")
 	}
@@ -1519,6 +1603,12 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 		g.drawListState.rtvImage = dst
 		g.drawListState.rtvBackIndex = backIdx
 	}
+	if dst.pendingDepthClear {
+		iw, ih := dst.internalSize()
+		if err := dst.ClearDepth(dst.clearDepthVal, image.Rect(0, 0, iw, ih)); err != nil {
+			return err
+		}
+	}
 
 	shader := shaderImpl.(*shader12)
 
@@ -1563,7 +1653,7 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 	}
 
 	// The projection is already flipped for Direct3D's render targets (see FlipsY).
-	if err := g.pipelineStates.drawTriangles(g.device, g.drawCommandList, &g.drawListState, g.frameIndex, dst.renderTargetFormat(), srcImages, shader, dstRegions, uniforms[:graphics.PreservedUniformDwordCount], uniforms[graphics.PreservedUniformDwordCount:], versions, blend, indexOffset); err != nil {
+	if err := g.pipelineStates.drawTriangles(g.device, g.drawCommandList, &g.drawListState, g.frameIndex, dst.renderTargetFormat(), dst.dsvFormat(), srcImages, shader, dstRegions, uniforms[:graphics.PreservedUniformDwordCount], uniforms[graphics.PreservedUniformDwordCount:], versions, blend, renderState, indexOffset); err != nil {
 		return err
 	}
 

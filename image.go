@@ -195,7 +195,7 @@ func MaxImageSize() int {
 //
 // NewImage panics once host.Terminate was called.
 func NewImage(width, height int) *Image {
-	return newImage(image.Rect(0, 0, width, height), atlas.ImageTypeRegular, PixelFormatRGBA)
+	return newImage(image.Rect(0, 0, width, height), atlas.ImageTypeRegular, PixelFormatRGBA, false)
 }
 
 // NewImageOptions represents options for NewImage.
@@ -212,6 +212,12 @@ type NewImageOptions struct {
 	// Format is the image's pixel format. The default (zero) value is PixelFormatRGBA.
 	// See [PixelFormatAlpha].
 	Format PixelFormat
+
+	// Depth specifies whether the image has a 32-bit float depth buffer attachment.
+	// When Depth is true, the image is always allocated as an isolated unmanaged render target
+	// (never placed on an internal texture atlas) and its depth buffer can be cleared with
+	// [Image.ClearDepth] and tested/written via [DrawTrianglesShaderOptions].
+	Depth bool
 }
 
 // NewImageWithOptions returns an empty image with the given bounds and the options.
@@ -233,13 +239,15 @@ type NewImageOptions struct {
 func NewImageWithOptions(bounds image.Rectangle, options *NewImageOptions) *Image {
 	imageType := atlas.ImageTypeRegular
 	format := PixelFormatRGBA
+	var depth bool
 	if options != nil {
-		if options.Unmanaged {
+		if options.Unmanaged || options.Depth {
 			imageType = atlas.ImageTypeUnmanaged
 		}
 		format = options.Format
+		depth = options.Depth
 	}
-	return newImage(bounds, imageType, format)
+	return newImage(bounds, imageType, format, depth)
 }
 
 // What ggfx/host, ggfx/vector and ggfx/remote need of Image that is not exported goes through the
@@ -264,7 +272,7 @@ func init() {
 	})
 }
 
-func newImage(bounds image.Rectangle, imageType atlas.ImageType, format PixelFormat) *Image {
+func newImage(bounds image.Rectangle, imageType atlas.ImageType, format PixelFormat, depth bool) *Image {
 	if render.Terminated() {
 		panic("ggfx: NewImage cannot be called after Terminate")
 	}
@@ -281,7 +289,11 @@ func newImage(bounds image.Rectangle, imageType atlas.ImageType, format PixelFor
 	}
 
 	i := &Image{}
-	i.image = render.NewImageWithFormat(width, height, imageType, graphicsdriver.PixelFormat(format))
+	if depth {
+		i.image = render.NewDepthImage(width, height, graphicsdriver.PixelFormat(format))
+	} else {
+		i.image = render.NewImageWithFormat(width, height, imageType, graphicsdriver.PixelFormat(format))
+	}
 	i.bounds = bounds
 	i.addr = i
 	return i

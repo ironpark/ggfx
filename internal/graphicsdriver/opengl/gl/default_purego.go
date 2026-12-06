@@ -39,9 +39,11 @@ type defaultContext struct {
 	gpBufferData              uintptr
 	gpBufferSubData           uintptr
 	gpCheckFramebufferStatus  uintptr
+	gpClear                   uintptr
 	gpCompileShader           uintptr
 	gpCreateProgram           uintptr
 	gpCreateShader            uintptr
+	gpCullFace                uintptr
 	gpDeleteBuffers           uintptr
 	gpDeleteFramebuffers      uintptr
 	gpDeleteProgram           uintptr
@@ -49,6 +51,9 @@ type defaultContext struct {
 	gpDeleteSync              uintptr
 	gpDeleteTextures          uintptr
 	gpDeleteVertexArrays      uintptr
+	gpDepthFunc               uintptr
+	gpDepthMask               uintptr
+	gpDisable                 uintptr
 	gpDrawElements            uintptr
 	gpEnable                  uintptr
 	gpEnableVertexAttribArray uintptr
@@ -56,6 +61,7 @@ type defaultContext struct {
 	gpFinish                  uintptr
 	gpFlush                   uintptr
 	gpFramebufferTexture2D    uintptr
+	gpFrontFace               uintptr
 	gpGenBuffers              uintptr
 	gpGenFramebuffers         uintptr
 	gpGenTextures             uintptr
@@ -81,6 +87,9 @@ type defaultContext struct {
 	gpVertexAttribPointer     uintptr
 	gpViewport                uintptr
 	gpWaitSync                uintptr
+
+	fnClearDepth  func(float64)
+	fnClearDepthf func(float32)
 
 	isES bool
 
@@ -260,6 +269,40 @@ func (c *defaultContext) BufferSubData(target uint32, offset int, data []byte) {
 
 func (c *defaultContext) CheckFramebufferStatus(target uint32) uint32 {
 	return uint32(c.call1(c.gpCheckFramebufferStatus, uintptr(target)))
+}
+
+func (c *defaultContext) Clear(mask uint32) {
+	c.call1(c.gpClear, uintptr(mask))
+}
+
+func (c *defaultContext) ClearDepthf(d float32) {
+	if c.fnClearDepthf != nil {
+		c.fnClearDepthf(d)
+		return
+	}
+	if c.fnClearDepth != nil {
+		c.fnClearDepth(float64(d))
+	}
+}
+
+func (c *defaultContext) CullFace(mode uint32) {
+	c.call1(c.gpCullFace, uintptr(mode))
+}
+
+func (c *defaultContext) DepthFunc(fn uint32) {
+	c.call1(c.gpDepthFunc, uintptr(fn))
+}
+
+func (c *defaultContext) DepthMask(flag bool) {
+	c.call1(c.gpDepthMask, uintptr(boolToInt(flag)))
+}
+
+func (c *defaultContext) Disable(cap uint32) {
+	c.call1(c.gpDisable, uintptr(cap))
+}
+
+func (c *defaultContext) FrontFace(mode uint32) {
+	c.call1(c.gpFrontFace, uintptr(mode))
 }
 
 func (c *defaultContext) CompileShader(shader uint32) {
@@ -529,9 +572,11 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpBufferData = g.get("glBufferData")
 	c.gpBufferSubData = g.get("glBufferSubData")
 	c.gpCheckFramebufferStatus = g.get("glCheckFramebufferStatus")
+	c.gpClear = g.get("glClear")
 	c.gpCompileShader = g.get("glCompileShader")
 	c.gpCreateProgram = g.get("glCreateProgram")
 	c.gpCreateShader = g.get("glCreateShader")
+	c.gpCullFace = g.get("glCullFace")
 	c.gpDeleteBuffers = g.get("glDeleteBuffers")
 	c.gpDeleteFramebuffers = g.get("glDeleteFramebuffers")
 	c.gpDeleteProgram = g.get("glDeleteProgram")
@@ -539,6 +584,9 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpDeleteSync = g.get("glDeleteSync")
 	c.gpDeleteTextures = g.get("glDeleteTextures")
 	c.gpDeleteVertexArrays = g.get("glDeleteVertexArrays")
+	c.gpDepthFunc = g.get("glDepthFunc")
+	c.gpDepthMask = g.get("glDepthMask")
+	c.gpDisable = g.get("glDisable")
 	c.gpDrawElements = g.get("glDrawElements")
 	c.gpEnable = g.get("glEnable")
 	c.gpEnableVertexAttribArray = g.get("glEnableVertexAttribArray")
@@ -546,6 +594,7 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpFinish = g.get("glFinish")
 	c.gpFlush = g.get("glFlush")
 	c.gpFramebufferTexture2D = g.get("glFramebufferTexture2D")
+	c.gpFrontFace = g.get("glFrontFace")
 	c.gpGenBuffers = g.get("glGenBuffers")
 	c.gpGenFramebuffers = g.get("glGenFramebuffers")
 	c.gpGenTextures = g.get("glGenTextures")
@@ -571,6 +620,16 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpVertexAttribPointer = g.get("glVertexAttribPointer")
 	c.gpViewport = g.get("glViewport")
 	c.gpWaitSync = g.get("glWaitSync")
+
+	if c.isES {
+		if gp := g.get("glClearDepthf"); gp != 0 {
+			purego.RegisterFunc(&c.fnClearDepthf, gp)
+		}
+	} else {
+		if gp := g.get("glClearDepth"); gp != 0 {
+			purego.RegisterFunc(&c.fnClearDepth, gp)
+		}
+	}
 
 	return g.error()
 }

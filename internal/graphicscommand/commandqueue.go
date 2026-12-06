@@ -163,7 +163,7 @@ func mustUseDifferentVertexBuffer(nextNumVertexFloats int) bool {
 }
 
 // EnqueueDrawTrianglesCommand enqueues a drawing-image command.
-func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
 	if len(vertices) > maxVertexFloatCount {
 		panic(fmt.Sprintf("graphicscommand: len(vertices) must equal to or less than %d but was %d", maxVertexFloatCount, len(vertices)))
 	}
@@ -187,7 +187,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 	// TODO: If dst is the screen, reorder the command to be the last.
 	var last *drawTrianglesCommand
 	if !split && 0 < len(q.commands) {
-		if c, ok := q.commands[len(q.commands)-1].(*drawTrianglesCommand); ok && c.canMergeWithoutUniforms(dst, srcs, blend, shader) {
+		if c, ok := q.commands[len(q.commands)-1].(*drawTrianglesCommand); ok && c.canMergeWithoutUniforms(dst, srcs, blend, renderState, shader) {
 			last = c
 		}
 	}
@@ -207,7 +207,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 
 	// prependPreservedUniforms not only prepends values to the given slice but also creates a new slice.
 	// Allocating a new slice is necessary to make EnqueueDrawTrianglesCommand safe so far.
-	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions)
+	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, shader.is3D())
 
 	// Zero the internal uniforms the shader never reads, so that draws which differ only in
 	// their regions can be merged.
@@ -228,6 +228,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 	c.srcs = srcs
 	c.numVertexFloats = len(vertices)
 	c.blend = blend
+	c.renderState = renderState
 	c.dstRegions = append(c.dstRegions[:0], graphicsdriver.DstRegion{
 		Region:     dstRegion,
 		IndexCount: len(indices),
@@ -514,14 +515,14 @@ func imageRectangleToRectangleF32(r image.Rectangle) rectangleF32 {
 	}
 }
 
-func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle) []uint32 {
+func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool) []uint32 {
 	origUniforms := uniforms
 	uniforms = q.uint32sBuffer.alloc(len(origUniforms) + graphics.PreservedUniformDwordCount)
 	copy(uniforms[graphics.PreservedUniformDwordCount:], origUniforms)
-	return prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions)
+	return prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, is3D)
 }
 
-func prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle) []uint32 {
+func prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool) []uint32 {
 	// The layout is documented at graphics.PreservedUniformDwordCount.
 	_ = uniforms[graphics.PreservedUniformDwordCount-1]
 
@@ -569,14 +570,22 @@ func prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.Shad
 	// drawTrianglesCommand.Exec flips it for a driver whose render target for dst has its rows go
 	// down (see graphicsdriver.Graphics.FlipsY). Draws to one destination get the same matrix,
 	// which merging them needs.
+	// For 3D shaders, Exec fills p[0], p[5], p[10] with clip-space Y/Z adjustments; write a
+	// distinct canonical sentinel here so 2D and 3D draws never compare equal for uniform versioning.
 	p := uniforms[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16]
 	clear(p)
-	p[0] = math.Float32bits(2 / float32(dw))
-	p[5] = math.Float32bits(2 / float32(dh))
-	p[10] = math.Float32bits(1)
-	p[12] = math.Float32bits(-1)
-	p[13] = math.Float32bits(-1)
-	p[15] = math.Float32bits(1)
+	if is3D {
+		p[0] = math.Float32bits(1)
+		p[5] = math.Float32bits(1)
+		p[10] = math.Float32bits(0)
+	} else {
+		p[0] = math.Float32bits(2 / float32(dw))
+		p[5] = math.Float32bits(2 / float32(dh))
+		p[10] = math.Float32bits(1)
+		p[12] = math.Float32bits(-1)
+		p[13] = math.Float32bits(-1)
+		p[15] = math.Float32bits(1)
+	}
 
 	return uniforms
 }
@@ -813,11 +822,11 @@ func (c *commandQueueManager) putCommandQueue(commandQueue *commandQueue) {
 	c.sweepPoolIfNeeded()
 }
 
-func (c *commandQueueManager) enqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+func (c *commandQueueManager) enqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
 	if c.current == nil {
 		c.current = c.getQueue()
 	}
-	c.current.EnqueueDrawTrianglesCommand(dst, srcs, vertices, indices, blend, dstRegion, srcRegions, shader, uniforms)
+	c.current.EnqueueDrawTrianglesCommand(dst, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 }
 
 func (c *commandQueueManager) flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {

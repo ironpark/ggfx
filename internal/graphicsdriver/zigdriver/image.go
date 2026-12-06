@@ -77,6 +77,16 @@ func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat
 	}, nil
 }
 
+// NewDepthImage implements graphicsdriver.Graphics.
+func (g *Graphics) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return nil, fmt.Errorf("%w: depth images are not supported by zigdriver", ErrUnsupported)
+}
+
+// ClearDepth implements graphicsdriver.Image.
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
+	return nil
+}
+
 // Dispose implements graphicsdriver.Image.
 func (i *Image) Dispose() {
 	if i.disposed || i.g.closed.Load() {

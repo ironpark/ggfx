@@ -105,9 +105,10 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 	g.deferredPixels = 0
 	return nil
 }
-func (g *Graphics) NeedsClearingScreen() bool { return false }
-func (g *Graphics) MaxImageSize() int         { return MaxImageSize }
-func (g *Graphics) FlipsY() bool              { return false }
+func (g *Graphics) NeedsClearingScreen() bool     { return false }
+func (g *Graphics) MaxImageSize() int             { return MaxImageSize }
+func (g *Graphics) FlipsY() bool                  { return false }
+func (g *Graphics) ClipSpaceDepthZeroToOne() bool { return true }
 func (g *Graphics) SupportsPixelFormat(f graphicsdriver.PixelFormat) bool {
 	return f <= graphicsdriver.PixelFormatA8
 }
@@ -123,7 +124,7 @@ type Surface struct {
 }
 
 func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
-	return s.g.newImage(width, height, graphicsdriver.PixelFormatRGBA8), nil
+	return s.g.newImage(width, height, graphicsdriver.PixelFormatRGBA8, false), nil
 }
 
 func (s *Surface) FlipsY() bool { return false }
@@ -149,15 +150,20 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 
 // NewImage makes an image.
 func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
-	return g.newImage(width, height, format), nil
+	return g.newImage(width, height, format, false), nil
+}
+
+// NewDepthImage makes an image with a depth buffer.
+func (g *Graphics) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, true), nil
 }
 
 // NewTarget makes an image as a viewer's target for a remote screen is: like any image.
 func (g *Graphics) NewTarget(width, height int) *Image {
-	return g.newImage(width, height, graphicsdriver.PixelFormatRGBA8)
+	return g.newImage(width, height, graphicsdriver.PixelFormatRGBA8, false)
 }
 
-func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat) *Image {
+func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat, depth bool) *Image {
 	if width < 1 || height < 1 || width > MaxImageSize || height > MaxImageSize || !g.SupportsPixelFormat(format) {
 		panic(fmt.Sprintf("fakedriver: NewImage %dx%d of format %d", width, height, format))
 	}
@@ -168,9 +174,13 @@ func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat
 	g.pinnedPixels += backing
 	g.peakPinnedImages = max(g.peakPinnedImages, g.pinnedImages)
 	g.peakPinnedPixels = max(g.peakPinnedPixels, g.pinnedPixels)
-	i := &Image{g: g, id: g.next, width: width, height: height, backingPixels: backing, format: format,
+	i := &Image{g: g, id: g.next, width: width, height: height, backingPixels: backing, format: format, depth: depth,
 		pixels: make([]byte, format.BytesPerPixel()*int(backing))}
-	g.logf("NewImage #%d %dx%d %s", i.id, width, height, format)
+	if depth {
+		g.logf("NewDepthImage #%d %dx%d %s", i.id, width, height, format)
+	} else {
+		g.logf("NewImage #%d %dx%d %s", i.id, width, height, format)
+	}
 	return i
 }
 
@@ -197,7 +207,7 @@ func (g *Graphics) block(v uint64) int {
 	return n
 }
 
-func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	d := g.alive(dst)
 	var ids [graphics.ShaderSrcImageCount]int
 	for k, src := range srcs {
@@ -235,7 +245,7 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 	if len(uniforms) != graphics.PreservedUniformDwordCount+s.desc.UniformDwordCount {
 		panic(fmt.Sprintf("fakedriver: %d dwords of uniforms", len(uniforms)))
 	}
-	g.logf("DrawTriangles #%d %v #%d %v %d %v %s %d %d", d.id, ids, s.id, dstRegions, indexOffset, blend,
+	g.logf("DrawTriangles #%d %v #%d %v %d %v %v %s %d %d", d.id, ids, s.id, dstRegions, indexOffset, blend, renderState,
 		hash(unsafe.Slice((*byte)(unsafe.Pointer(&uniforms[0])), 4*len(uniforms))), g.block(versions.Internal), g.block(versions.User))
 	return nil
 }
@@ -255,9 +265,13 @@ type Image struct {
 	width, height int
 	backingPixels int64
 	format        graphicsdriver.PixelFormat
+	depth         bool
 	pixels        []byte
 	disposed      bool
 }
+
+// HasDepth reports whether the image was created with a depth buffer.
+func (i *Image) HasDepth() bool { return i.depth }
 
 // bounds returns the pixels of the image's texture, which is of its internal size, as a real
 // driver's is.
@@ -315,6 +329,12 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		}
 		i.g.logf("ReadPixels #%d %v", i.id, r)
 	}
+	return nil
+}
+
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
+	i.g.alive(i)
+	i.g.logf("ClearDepth #%d %g %v", i.id, depth, region)
 	return nil
 }
 

@@ -36,6 +36,8 @@ func (p *Program) Descriptor() *graphicsdriver.ShaderDescriptor {
 			TextureCount:                  p.TextureCount,
 			UniformDwordCount:             p.UniformDwordCount,
 			FragmentReadsInternalUniforms: p.FragmentReadsInternalUniforms,
+			Is3D:                          p.Is3D,
+			VertexReadsUserUniforms:       p.VertexReadsUserUniforms,
 			WGSL:                          p.Source,
 			Source:                        p,
 		}
@@ -53,9 +55,13 @@ var (
 	vertexStages  = map[vertexStageKey]func() (graphicsdriver.ShaderStageCode, error){}
 )
 
-// VertexStage translates the shared vertex stage for p.TextureCount to target. Results are cached
-// per (TextureCount, target) and shared by every program with the same TextureCount.
+// VertexStage translates the vertex stage for p to target. For 2D shaders, results are cached
+// per (TextureCount, target) and shared by every program with the same TextureCount. For 3D
+// shaders, p's own vertex stage is translated directly.
 func (p *Program) VertexStage(target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
+	if p.Is3D {
+		return translate(p.Module, p.TextureCount, ir.StageVertex, VertexEntryPoint, target)
+	}
 	return vertexStage(p.TextureCount, target)
 }
 

@@ -17,27 +17,43 @@
 package gl
 
 const (
+	ALWAYS                     = 0x0207
 	ARRAY_BUFFER               = 0x8892
+	BACK                       = 0x0405
 	UNIFORM_BUFFER             = 0x8A11
 	INVALID_INDEX              = 0xFFFFFFFF
 	BLEND                      = 0x0BE2
+	CCW                        = 0x0901
 	CLAMP_TO_EDGE              = 0x812F
 	COLOR_ATTACHMENT0          = 0x8CE0
 	COLOR_BUFFER_BIT           = 0x4000
+	CULL_FACE                  = 0x0B44
+	CW                         = 0x0900
+	DEPTH_ATTACHMENT           = 0x8D00
+	DEPTH_BUFFER_BIT           = 0x0100
+	DEPTH_COMPONENT            = 0x1902
+	DEPTH_COMPONENT32F         = 0x8CAC
+	DEPTH_TEST                 = 0x0B71
 	DST_ALPHA                  = 0x0304
 	DST_COLOR                  = 0x0306
 	DYNAMIC_DRAW               = 0x88E8
 	ELEMENT_ARRAY_BUFFER       = 0x8893
+	EQUAL                      = 0x0202
 	FALSE                      = 0
 	FLOAT                      = 0x1406
 	FRAGMENT_SHADER            = 0x8B30
 	FRAMEBUFFER                = 0x8D40
 	FRAMEBUFFER_BINDING        = 0x8CA6
 	FRAMEBUFFER_COMPLETE       = 0x8CD5
+	FRONT                      = 0x0404
 	FUNC_ADD                   = 0x8006
 	FUNC_REVERSE_SUBTRACT      = 0x800b
 	FUNC_SUBTRACT              = 0x800a
+	GEQUAL                     = 0x0206
+	GREATER                    = 0x0204
 	INFO_LOG_LENGTH            = 0x8B84
+	LEQUAL                     = 0x0203
+	LESS                       = 0x0201
 	LINK_STATUS                = 0x8B82
 	MAX                        = 0x8008
 	MAJOR_VERSION              = 0x821B
@@ -45,7 +61,9 @@ const (
 	MIN                        = 0x8007
 	MINOR_VERSION              = 0x821C
 	NEAREST                    = 0x2600
+	NEVER                      = 0x0200
 	NO_ERROR                   = 0
+	NOTEQUAL                   = 0x0205
 	ONE                        = 1
 	ONE_MINUS_DST_ALPHA        = 0x0305
 	ONE_MINUS_DST_COLOR        = 0x0307

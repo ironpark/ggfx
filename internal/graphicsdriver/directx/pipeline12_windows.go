@@ -282,13 +282,13 @@ var nullShaderResourceViewDesc = _D3D12_SHADER_RESOURCE_VIEW_DESC{
 
 // drawTriangles records a draw. internal is the internal uniform block and user the user's block.
 // The caller must make sure that hasRoom(frameIndex) holds.
-func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, shader *shader12, dstRegions []graphicsdriver.DstRegion, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, indexOffset int) error {
+func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat, dsvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, shader *shader12, dstRegions []graphicsdriver.DstRegion, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, indexOffset int) error {
 	f := &p.frames[frameIndex]
 	if f.descriptors+numConstantBufferAndSourceTextures > maxDescriptorsPerFrame {
 		return fmt.Errorf("directx: too many draws in a frame")
 	}
 
-	ps, err := shader.pipelineState(blend, rtvFormat)
+	ps, err := shader.pipelineState(blend, renderState, rtvFormat, dsvFormat)
 	if err != nil {
 		return err
 	}
@@ -515,19 +515,71 @@ func (p *pipelineStates) ensureRootSignature(device *_ID3D12Device) (*_ID3D12Roo
 	return p.rootSignature, nil
 }
 
-// newPipelineState creates a pipeline state that draws into a render target view of rtvFormat.
+func cullModeToD3D12(c graphicsdriver.CullMode) _D3D12_CULL_MODE {
+	switch c {
+	case graphicsdriver.CullNone:
+		return _D3D12_CULL_MODE_NONE
+	case graphicsdriver.CullBack:
+		return _D3D12_CULL_MODE_BACK
+	case graphicsdriver.CullFront:
+		return _D3D12_CULL_MODE_FRONT
+	default:
+		panic(fmt.Sprintf("directx: invalid cull mode %d", c))
+	}
+}
+
+func depthFuncToD3D12(f graphicsdriver.DepthFunc) _D3D12_COMPARISON_FUNC {
+	switch f {
+	case graphicsdriver.DepthNone, graphicsdriver.DepthAlways:
+		return _D3D12_COMPARISON_FUNC_ALWAYS
+	case graphicsdriver.DepthLess:
+		return _D3D12_COMPARISON_FUNC_LESS
+	case graphicsdriver.DepthLessEqual:
+		return _D3D12_COMPARISON_FUNC_LESS_EQUAL
+	case graphicsdriver.DepthGreater:
+		return _D3D12_COMPARISON_FUNC_GREATER
+	case graphicsdriver.DepthGreaterEqual:
+		return _D3D12_COMPARISON_FUNC_GREATER_EQUAL
+	case graphicsdriver.DepthEqual:
+		return _D3D12_COMPARISON_FUNC_EQUAL
+	default:
+		panic(fmt.Sprintf("directx: invalid depth func %d", f))
+	}
+}
+
+// newPipelineState creates a pipeline state that draws into a render target view of rtvFormat
+// (and optional depth stencil view of dsvFormat).
 //
 // An R8 target (an A8 image) blends its red channel by the color part of blend. It has no alpha
 // channel, so a destination-alpha factor reads 1, as graphicsdriver.PixelFormatA8 documents;
 // the alpha part of blend is unused. R8_UNORM is a required render target and blendable format
 // at feature level 11_0, the lowest Direct3D 12 runs at.
-func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3DBlob, blend graphicsdriver.Blend, rtvFormat _DXGI_FORMAT) (*_ID3D12PipelineState, error) {
+func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3DBlob, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, rtvFormat, dsvFormat _DXGI_FORMAT, is3D bool) (*_ID3D12PipelineState, error) {
 	rootSignature, err := p.ensureRootSignature(device)
 	if err != nil {
 		return nil, err
 	}
 
 	writeMask := uint8(_D3D12_COLOR_WRITE_ENABLE_ALL)
+
+	var depthEnable _BOOL
+	var depthWriteMask _D3D12_DEPTH_WRITE_MASK
+	depthFunc := _D3D12_COMPARISON_FUNC_ALWAYS
+	if dsvFormat != _DXGI_FORMAT_UNKNOWN && (renderState.DepthTest != graphicsdriver.DepthNone || renderState.DepthWrite) {
+		depthEnable = 1
+		if renderState.DepthWrite {
+			depthWriteMask = _D3D12_DEPTH_WRITE_MASK_ALL
+		}
+		depthFunc = depthFuncToD3D12(renderState.DepthTest)
+	}
+	var depthClipEnable _BOOL
+	if is3D || depthEnable != 0 {
+		depthClipEnable = 1
+	}
+	var frontCCW _BOOL
+	if is3D {
+		frontCCW = 1
+	}
 
 	// Create a pipeline state.
 	psoDesc := _D3D12_GRAPHICS_PIPELINE_STATE_DESC{
@@ -561,16 +613,21 @@ func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3D
 		SampleMask: math.MaxUint32,
 		RasterizerState: _D3D12_RASTERIZER_DESC{
 			FillMode:              _D3D12_FILL_MODE_SOLID,
-			CullMode:              _D3D12_CULL_MODE_NONE,
-			FrontCounterClockwise: 0,
+			CullMode:              cullModeToD3D12(renderState.CullMode),
+			FrontCounterClockwise: frontCCW,
 			DepthBias:             _D3D12_DEFAULT_DEPTH_BIAS,
 			DepthBiasClamp:        _D3D12_DEFAULT_DEPTH_BIAS_CLAMP,
 			SlopeScaledDepthBias:  _D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS,
-			DepthClipEnable:       0,
+			DepthClipEnable:       depthClipEnable,
 			MultisampleEnable:     0,
 			AntialiasedLineEnable: 0,
 			ForcedSampleCount:     0,
 			ConservativeRaster:    _D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF,
+		},
+		DepthStencilState: _D3D12_DEPTH_STENCIL_DESC{
+			DepthEnable:    depthEnable,
+			DepthWriteMask: depthWriteMask,
+			DepthFunc:      depthFunc,
 		},
 		InputLayout: _D3D12_INPUT_LAYOUT_DESC{
 			pInputElementDescs: &inputElementDescsForDX12[0],
@@ -581,7 +638,7 @@ func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3D
 		RTVFormats: [8]_DXGI_FORMAT{
 			rtvFormat,
 		},
-		DSVFormat: _DXGI_FORMAT_UNKNOWN,
+		DSVFormat: dsvFormat,
 		SampleDesc: _DXGI_SAMPLE_DESC{
 			Count:   1,
 			Quality: 0,

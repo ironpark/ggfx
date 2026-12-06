@@ -35,6 +35,8 @@ type defaultContext struct {
 	fnBufferData              js.Value
 	fnBufferSubData           js.Value
 	fnCheckFramebufferStatus  js.Value
+	fnClear                   js.Value
+	fnClearDepth              js.Value
 	fnCompileShader           js.Value
 	fnCreateBuffer            js.Value
 	fnCreateFramebuffer       js.Value
@@ -42,6 +44,7 @@ type defaultContext struct {
 	fnCreateShader            js.Value
 	fnCreateTexture           js.Value
 	fnCreateVertexArray       js.Value
+	fnCullFace                js.Value
 	fnDeleteBuffer            js.Value
 	fnDeleteFramebuffer       js.Value
 	fnDeleteProgram           js.Value
@@ -49,12 +52,16 @@ type defaultContext struct {
 	fnDeleteSync              js.Value
 	fnDeleteTexture           js.Value
 	fnDeleteVertexArray       js.Value
+	fnDepthFunc               js.Value
+	fnDepthMask               js.Value
+	fnDisable                 js.Value
 	fnDrawElements            js.Value
 	fnEnable                  js.Value
 	fnEnableVertexAttribArray js.Value
 	fnFenceSync               js.Value
 	fnFinish                  js.Value
 	fnFramebufferTexture2D    js.Value
+	fnFrontFace               js.Value
 	fnFlush                   js.Value
 	fnGetError                js.Value
 	fnGetExtension            js.Value
@@ -148,6 +155,8 @@ func NewDefaultContext(v js.Value) (Context, error) {
 		fnBufferData:              v.Get("bufferData").Call("bind", v),
 		fnBufferSubData:           v.Get("bufferSubData").Call("bind", v),
 		fnCheckFramebufferStatus:  v.Get("checkFramebufferStatus").Call("bind", v),
+		fnClear:                   v.Get("clear").Call("bind", v),
+		fnClearDepth:              v.Get("clearDepth").Call("bind", v),
 		fnCompileShader:           v.Get("compileShader").Call("bind", v),
 		fnCreateBuffer:            v.Get("createBuffer").Call("bind", v),
 		fnCreateFramebuffer:       v.Get("createFramebuffer").Call("bind", v),
@@ -155,6 +164,7 @@ func NewDefaultContext(v js.Value) (Context, error) {
 		fnCreateShader:            v.Get("createShader").Call("bind", v),
 		fnCreateTexture:           v.Get("createTexture").Call("bind", v),
 		fnCreateVertexArray:       v.Get("createVertexArray").Call("bind", v),
+		fnCullFace:                v.Get("cullFace").Call("bind", v),
 		fnDeleteBuffer:            v.Get("deleteBuffer").Call("bind", v),
 		fnDeleteFramebuffer:       v.Get("deleteFramebuffer").Call("bind", v),
 		fnDeleteProgram:           v.Get("deleteProgram").Call("bind", v),
@@ -162,12 +172,16 @@ func NewDefaultContext(v js.Value) (Context, error) {
 		fnDeleteSync:              v.Get("deleteSync").Call("bind", v),
 		fnDeleteTexture:           v.Get("deleteTexture").Call("bind", v),
 		fnDeleteVertexArray:       v.Get("deleteVertexArray").Call("bind", v),
+		fnDepthFunc:               v.Get("depthFunc").Call("bind", v),
+		fnDepthMask:               v.Get("depthMask").Call("bind", v),
+		fnDisable:                 v.Get("disable").Call("bind", v),
 		fnDrawElements:            v.Get("drawElements").Call("bind", v),
 		fnEnable:                  v.Get("enable").Call("bind", v),
 		fnEnableVertexAttribArray: v.Get("enableVertexAttribArray").Call("bind", v),
 		fnFenceSync:               v.Get("fenceSync").Call("bind", v),
 		fnFinish:                  v.Get("finish").Call("bind", v),
 		fnFramebufferTexture2D:    v.Get("framebufferTexture2D").Call("bind", v),
+		fnFrontFace:               v.Get("frontFace").Call("bind", v),
 		fnFlush:                   v.Get("flush").Call("bind", v),
 		fnGetError:                v.Get("getError").Call("bind", v),
 		fnGetExtension:            v.Get("getExtension").Call("bind", v),
@@ -270,6 +284,34 @@ func (c *defaultContext) BufferSubData(target uint32, offset int, data []byte) {
 
 func (c *defaultContext) CheckFramebufferStatus(target uint32) uint32 {
 	return uint32(c.fnCheckFramebufferStatus.Invoke(target).Int())
+}
+
+func (c *defaultContext) Clear(mask uint32) {
+	c.fnClear.Invoke(mask)
+}
+
+func (c *defaultContext) ClearDepthf(d float32) {
+	c.fnClearDepth.Invoke(d)
+}
+
+func (c *defaultContext) CullFace(mode uint32) {
+	c.fnCullFace.Invoke(mode)
+}
+
+func (c *defaultContext) DepthFunc(fn uint32) {
+	c.fnDepthFunc.Invoke(fn)
+}
+
+func (c *defaultContext) DepthMask(flag bool) {
+	c.fnDepthMask.Invoke(flag)
+}
+
+func (c *defaultContext) Disable(cap uint32) {
+	c.fnDisable.Invoke(cap)
+}
+
+func (c *defaultContext) FrontFace(mode uint32) {
+	c.fnFrontFace.Invoke(mode)
 }
 
 func (c *defaultContext) CompileShader(shader uint32) {

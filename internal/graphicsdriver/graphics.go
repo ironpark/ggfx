@@ -40,6 +40,36 @@ const (
 	FlushModePresent
 )
 
+// DepthFunc specifies the depth comparison function for depth testing.
+type DepthFunc uint8
+
+const (
+	DepthNone DepthFunc = iota
+	DepthLess
+	DepthLessEqual
+	DepthGreater
+	DepthGreaterEqual
+	DepthEqual
+	DepthAlways
+)
+
+// CullMode specifies which triangle faces are culled during rasterization.
+type CullMode uint8
+
+const (
+	CullNone CullMode = iota
+	CullBack
+	CullFront
+)
+
+// RenderState controls 3D depth-buffer and face-culling state for a draw call.
+// The zero value disables depth testing, depth writing, and face culling (2D behavior).
+type RenderState struct {
+	DepthTest  DepthFunc
+	DepthWrite bool
+	CullMode   CullMode
+}
+
 type Graphics interface {
 	Initialize() error
 	ColorSpace() color.ColorSpace
@@ -51,6 +81,10 @@ type Graphics interface {
 	// NewImage creates an offscreen image of the given size and pixel format. A driver is only
 	// asked for a format it reports with SupportsPixelFormat.
 	NewImage(width, height int, format PixelFormat) (Image, error)
+
+	// NewDepthImage creates an offscreen image of the given size and color pixel format with an
+	// attached 32-bit float depth buffer.
+	NewDepthImage(width, height int, format PixelFormat) (Image, error)
 
 	// SupportsPixelFormat reports whether NewImage can make images of format, with the semantics
 	// PixelFormat documents. Every driver supports PixelFormatRGBA8. SupportsPixelFormat is called
@@ -74,10 +108,14 @@ type Graphics interface {
 	// change.
 	FlipsY() bool
 
+	// ClipSpaceDepthZeroToOne reports whether the driver's normalized device coordinate depth
+	// range is [0, 1] (Metal, Direct3D, Vulkan) rather than [-1, 1] (OpenGL / WebGL).
+	ClipSpaceDepthZeroToOne() bool
+
 	// DrawTriangles draws srcs onto dst with the given parameters. dst, srcs and shader are the
 	// driver's own, made by this Graphics or its surfaces; a nil source is an unused slot.
 	// versions identify the contents of uniforms' two blocks.
-	DrawTriangles(dst Image, srcs [graphics.ShaderSrcImageCount]Image, shader Shader, dstRegions []DstRegion, indexOffset int, blend Blend, uniforms []uint32, versions UniformVersions) error
+	DrawTriangles(dst Image, srcs [graphics.ShaderSrcImageCount]Image, shader Shader, dstRegions []DstRegion, indexOffset int, blend Blend, renderState RenderState, uniforms []uint32, versions UniformVersions) error
 }
 
 // UniformVersions are the versions of a draw's internal and user uniform blocks. Two blocks of
@@ -123,6 +161,9 @@ type Image interface {
 	// len(Pixels) is BytesPerPixel * Region.Dx() * Region.Dy().
 	ReadPixels(args []PixelsArgs) error
 	WritePixels(args []PixelsArgs) error
+	// ClearDepth clears the image's depth buffer in region to depth. If the image has no depth
+	// buffer or region is empty, ClearDepth is a no-op.
+	ClearDepth(depth float32, region image.Rectangle) error
 }
 
 type PixelsArgs struct {

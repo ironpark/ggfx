@@ -189,22 +189,39 @@ func (p *Program) reflectInternalReads() error {
 		return nil
 	}
 
-	// Compaction leaves only functions an entry point calls, and the prelude's vertex entry point
-	// calls none, so every function belongs to the fragment stage.
+	vertFuncs := reachableFunctions(p.Module, ir.StageVertex)
+	fragFuncs := reachableFunctions(p.Module, ir.StageFragment)
+
+	// Validate vertex-stage resource usage and detect whether the vertex stage reads user uniforms.
+	// Source textures are only bound to the fragment stage across drivers, so reading them from the
+	// vertex stage must be rejected at compile time rather than failing or sampling black at draw time.
+	for _, fn := range vertFuncs {
+		for _, e := range fn.Expressions {
+			ev, ok := e.Kind.(ir.ExprGlobalVariable)
+			if !ok || int(ev.Variable) >= len(p.Module.GlobalVariables) {
+				continue
+			}
+			g := &p.Module.GlobalVariables[ev.Variable]
+			switch g.Space {
+			case ir.SpaceHandle:
+				return fmt.Errorf("shader: vertex stage cannot read source texture %q; source textures are only available in the fragment stage", g.Name)
+			case ir.SpaceUniform:
+				if g.Binding != nil && *g.Binding == UserUniformBinding {
+					p.VertexReadsUserUniforms = true
+				}
+			}
+		}
+	}
+
 	frag := make([]uint32, l.DwordCount)
-	for i := range p.Module.Functions {
-		if err := scan(&p.Module.Functions[i], frag); err != nil {
+	for _, fn := range fragFuncs {
+		if err := scan(fn, frag); err != nil {
 			return err
 		}
 	}
 	all := make([]uint32, l.DwordCount)
-	for i := range p.Module.EntryPoints {
-		ep := &p.Module.EntryPoints[i]
-		mask := all
-		if ep.Stage == ir.StageFragment {
-			mask = frag
-		}
-		if err := scan(&ep.Function, mask); err != nil {
+	for _, fn := range vertFuncs {
+		if err := scan(fn, all); err != nil {
 			return err
 		}
 	}
@@ -217,6 +234,50 @@ func (p *Program) reflectInternalReads() error {
 	p.ReadsSrcRegions = readsAny(all, l.SrcOrigins, l.Projection)
 	p.FragmentReadsInternalUniforms = readsAny(frag, 0, len(frag))
 	return nil
+}
+
+// reachableFunctions returns the entry point function(s) for stage and every helper function
+// transitively called from them in module.
+func reachableFunctions(module *ir.Module, stage ir.ShaderStage) []*ir.Function {
+	var out []*ir.Function
+	visited := make([]bool, len(module.Functions))
+
+	var walkBlock func(b ir.Block)
+	walkBlock = func(b ir.Block) {
+		for _, st := range b {
+			switch s := st.Kind.(type) {
+			case ir.StmtBlock:
+				walkBlock(s.Block)
+			case ir.StmtIf:
+				walkBlock(s.Accept)
+				walkBlock(s.Reject)
+			case ir.StmtSwitch:
+				for _, c := range s.Cases {
+					walkBlock(c.Body)
+				}
+			case ir.StmtLoop:
+				walkBlock(s.Body)
+				walkBlock(s.Continuing)
+			case ir.StmtCall:
+				h := int(s.Function)
+				if h >= 0 && h < len(module.Functions) && !visited[h] {
+					visited[h] = true
+					fn := &module.Functions[h]
+					out = append(out, fn)
+					walkBlock(fn.Body)
+				}
+			}
+		}
+	}
+
+	for i := range module.EntryPoints {
+		ep := &module.EntryPoints[i]
+		if ep.Stage == stage {
+			out = append(out, &ep.Function)
+			walkBlock(ep.Function.Body)
+		}
+	}
+	return out
 }
 
 // findInternalBlock returns the internal uniform block of module, found by its binding.

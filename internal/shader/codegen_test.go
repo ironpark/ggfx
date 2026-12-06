@@ -306,3 +306,100 @@ func checkSPIRVBindings(t *testing.T, label string, got, want map[spirvBinding]b
 		}
 	}
 }
+
+const codegen3DShader = `
+struct Uniforms {
+	mvp: mat4x4f,
+	tint: vec4f,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	out.clip_pos = u.mvp * vec4f(v.position, 1.0);
+	out.world_pos = v.position;
+	out.world_norm = v.normal;
+	out.uv = v.uv;
+	out.color = v.color;
+	out.extra = vec4f(1.0);
+	return out;
+}
+
+fn fragment(v: Fragment3D) -> vec4f {
+	var c = v.color * u.tint;
+	if src0_has_texture() {
+		c = c * sample_src0(v.uv);
+	}
+	if src1_has_texture() {
+		c = c + sample_src1_clamp(v.uv) * 0.5;
+	}
+	if !front_facing() {
+		c = c * 0.5;
+	}
+	return c;
+}
+`
+
+func TestCodegen3DAllTargets(t *testing.T) {
+	prog, err := shader.CompileUser3D([]byte(codegen3DShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !prog.Is3D {
+		t.Fatal("expected prog.Is3D == true")
+	}
+	desc := prog.Descriptor()
+	if !desc.Is3D || !desc.VertexReadsUserUniforms {
+		t.Fatalf("expected Is3D=true, VertexReadsUserUniforms=true; got %+v", desc)
+	}
+
+	targets := []graphicsdriver.ShaderTarget{
+		{Language: graphicsdriver.ShaderLanguageMSL},
+		{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50},
+		{Language: graphicsdriver.ShaderLanguageGLSL, Version: 330},
+		{Language: graphicsdriver.ShaderLanguageGLSLES, Version: 300},
+		{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10},
+	}
+
+	for _, target := range targets {
+		t.Run(target.Language.String(), func(t *testing.T) {
+			vs, err := desc.Source.VertexStage(target)
+			if err != nil {
+				t.Fatalf("VertexStage(%+v): %v", target, err)
+			}
+			if len(vs.Code) == 0 || vs.EntryPoint == "" {
+				t.Fatalf("empty vertex output: %+v", vs)
+			}
+			fs, err := desc.Source.FragmentStage(target)
+			if err != nil {
+				t.Fatalf("FragmentStage(%+v): %v", target, err)
+			}
+			if len(fs.Code) == 0 || fs.EntryPoint == "" {
+				t.Fatalf("empty fragment output: %+v", fs)
+			}
+			switch target.Language {
+			case graphicsdriver.ShaderLanguageMSL:
+				if !strings.Contains(string(vs.Code), "[[buffer(1)]]") || !strings.Contains(string(vs.Code), "[[buffer(2)]]") {
+					t.Errorf("MSL 3D vertex missing expected buffer bindings:\n%s", vs.Code)
+				}
+			case graphicsdriver.ShaderLanguageHLSL:
+				if !strings.Contains(string(vs.Code), "register(b0)") || !strings.Contains(string(vs.Code), "register(b1)") {
+					t.Errorf("HLSL 3D vertex missing expected registers:\n%s", vs.Code)
+				}
+			case graphicsdriver.ShaderLanguageGLSL, graphicsdriver.ShaderLanguageGLSLES:
+				var hasInternal, hasUser bool
+				for _, blk := range vs.UniformBlocks {
+					if blk.Kind == graphicsdriver.ShaderUniformBlockInternal {
+						hasInternal = true
+					}
+					if blk.Kind == graphicsdriver.ShaderUniformBlockUser {
+						hasUser = true
+					}
+				}
+				if !hasInternal || !hasUser {
+					t.Errorf("GLSL 3D vertex uniform blocks = %+v, want both internal and user", vs.UniformBlocks)
+				}
+			}
+		})
+	}
+}

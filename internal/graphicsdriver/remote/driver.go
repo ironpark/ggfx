@@ -107,11 +107,12 @@ func (g *Graphics) newID() uint32 {
 	return g.next
 }
 
-func (g *Graphics) Initialize() error            { return nil }
-func (g *Graphics) ColorSpace() color.ColorSpace { return color.ColorSpace(g.info.ColorSpace) }
-func (g *Graphics) Begin() error                 { return nil }
-func (g *Graphics) MaxImageSize() int            { return g.info.MaxImageSize }
-func (g *Graphics) FlipsY() bool                 { return g.info.FlipsY }
+func (g *Graphics) Initialize() error             { return nil }
+func (g *Graphics) ColorSpace() color.ColorSpace  { return color.ColorSpace(g.info.ColorSpace) }
+func (g *Graphics) Begin() error                  { return nil }
+func (g *Graphics) MaxImageSize() int             { return g.info.MaxImageSize }
+func (g *Graphics) FlipsY() bool                  { return g.info.FlipsY }
+func (g *Graphics) ClipSpaceDepthZeroToOne() bool { return true }
 
 // NeedsClearingScreen reports true: the viewer's target holds the last frame, which a frame the
 // app does not draw over (the first one at a new size) must not show.
@@ -192,6 +193,10 @@ func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat
 	return i, nil
 }
 
+func (g *Graphics) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return nil, errors.New("remote: depth images are not supported")
+}
+
 // NewSurface returns the surface of the viewer's window. desc.Kind must be SurfaceKindRemote.
 func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdriver.Surface, error) {
 	if desc.Kind != graphicsdriver.SurfaceKindRemote {
@@ -211,6 +216,9 @@ func (g *Graphics) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdri
 	if desc == nil || desc.WGSL == nil {
 		return nil, errors.New("remote: the shader descriptor has no WGSL source to send")
 	}
+	if desc.Is3D {
+		return nil, errors.New("remote: 3D shaders are not supported")
+	}
 	s := &Shader{g: g, id: g.newID()}
 	g.e.u8(opNewShader)
 	g.e.u32(s.id)
@@ -226,7 +234,10 @@ func idOf(i graphicsdriver.Image) uint32 {
 	return i.(*Image).id
 }
 
-func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	if renderState != (graphicsdriver.RenderState{}) {
+		return errors.New("remote: 3D depth/cull render state is not supported")
+	}
 	d := dst.(*Image)
 	if d.screen {
 		g.drawn = true
@@ -381,6 +392,10 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	err := g.t.ReadPixels(g.batch(), i.id, regions, dsts)
 	g.reset()
 	return err
+}
+
+func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
+	return nil
 }
 
 // Shader is a shader of the app's, compiled again on the viewer's side.

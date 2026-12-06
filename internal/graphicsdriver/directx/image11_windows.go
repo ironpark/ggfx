@@ -37,6 +37,8 @@ type image11 struct {
 	texture            *_ID3D11Texture2D
 	renderTargetView   *_ID3D11RenderTargetView
 	shaderResourceView *_ID3D11ShaderResourceView
+	depthTexture       *_ID3D11Texture2D
+	depthStencilView   *_ID3D11DepthStencilView
 }
 
 func (i *image11) internalSize() (int, int) {
@@ -63,6 +65,30 @@ func (i *image11) disposeBuffers() {
 		i.shaderResourceView.Release()
 		i.shaderResourceView = nil
 	}
+	if i.depthStencilView != nil {
+		i.depthStencilView.Release()
+		i.depthStencilView = nil
+	}
+	if i.depthTexture != nil {
+		i.depthTexture.Release()
+		i.depthTexture = nil
+	}
+}
+
+func (i *image11) ClearDepth(depth float32, region image.Rectangle) error {
+	if i.depthStencilView == nil {
+		return nil
+	}
+	iw, ih := i.internalSize()
+	region = region.Intersect(image.Rect(0, 0, iw, ih))
+	if region.Empty() {
+		return nil
+	}
+	if image.Rect(0, 0, i.width, i.height).In(region) {
+		i.graphics.deviceContext.ClearDepthStencilView(i.depthStencilView, uint8(_D3D11_CLEAR_DEPTH), depth, 0)
+		return nil
+	}
+	return i.graphics.clearDepthRegion(i, depth, region)
 }
 
 func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {

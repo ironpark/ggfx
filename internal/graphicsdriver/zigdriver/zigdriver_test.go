@@ -166,7 +166,7 @@ func TestStateCacheBindsSkipped(t *testing.T) {
 	vers := graphicsdriver.UniformVersions{Internal: 1001, User: 2002}
 
 	for range 5 {
-		if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, uniforms, vers); err != nil {
+		if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, vers); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -401,7 +401,7 @@ func TestErrorPaths(t *testing.T) {
 
 		var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 		regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 6}}
-		err = g.DrawTriangles(img, srcs, sh, regions, 0, graphicsdriver.BlendCopy, make([]uint32, 10), graphicsdriver.UniformVersions{Internal: 1})
+		err = g.DrawTriangles(img, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, make([]uint32, 10), graphicsdriver.UniformVersions{Internal: 1})
 		if !errors.Is(err, ErrInvalidArgument) {
 			t.Fatalf("DrawTriangles bad uniforms len = %v, want ErrInvalidArgument", err)
 		}
@@ -484,7 +484,7 @@ func TestShaderDisposeAndNewInSameBatch(t *testing.T) {
 	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 	srcs[0] = src
 	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: len(is)}}
-	if err := g.DrawTriangles(dst, srcs, s2, regions, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcs, s2, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatalf("DrawTriangles with s2: %v", err)
 	}
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
@@ -585,7 +585,7 @@ func TestSubmitAllocs(t *testing.T) {
 		if err := g.SetVertices(vs, is); err != nil {
 			t.Fatal(err)
 		}
-		if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendSourceOver, uniforms, vers); err != nil {
+		if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, vers); err != nil {
 			t.Fatal(err)
 		}
 		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
@@ -869,7 +869,7 @@ func TestSharedUploadArenaActiveAndRollover(t *testing.T) {
 	uniforms[56] = 0x3f800000
 	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, imgW, imgH), IndexCount: len(is)}}
-	if err := g.DrawTriangles(img, srcs, sh, regions, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+	if err := g.DrawTriangles(img, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
 		t.Fatalf("DrawTriangles rollover: %v", err)
 	}
 	if g.shared.arenaID == arenaBeforeDraw && g.shared.cursor == len(g.shared.buf) {
@@ -1015,7 +1015,7 @@ func TestDrawTrianglesRejectsSrcEqualsDst(t *testing.T) {
 	if err := g.SetVertices(vs, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(img, srcs, sh, regions, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(img, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
@@ -1089,7 +1089,7 @@ func TestSetVerticesEmptyAndScissorEdgeCases(t *testing.T) {
 		{Region: image.Rect(100, 100, 120, 120), IndexCount: 0},
 		{Region: image.Rect(-4, -4, 8, 8), IndexCount: len(is)},
 	}
-	if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatalf("DrawTriangles scissor edge cases: %v", err)
 	}
 	sh.Dispose()
@@ -1264,10 +1264,10 @@ func TestOffscreenBatchAbortRecovery(t *testing.T) {
 	if err := g.SetVertices(vs, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
@@ -1292,7 +1292,7 @@ func TestOffscreenBatchAbortRecovery(t *testing.T) {
 	if err := g.SetVertices(vs, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsValid, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 8), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsValid, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 8), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatalf("DrawTriangles after recovery: %v", err)
 	}
 	if err := dst.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: blue[:4*8*4], Region: image.Rect(4, 0, 8, 8)}}); err != nil {
@@ -1386,7 +1386,7 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	if err := g.SetVertices(degenerateQuad, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.End(graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidArgument) {
@@ -1398,7 +1398,7 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
@@ -1412,7 +1412,7 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	if err := g.SetVertices(validQuad, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, 8*8*4)
@@ -1489,7 +1489,7 @@ func TestAbortedBatchRequeuesDisposals(t *testing.T) {
 	if err := g.SetVertices(vs, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(img2, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(img2, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	img2.Dispose()
@@ -1566,7 +1566,7 @@ func TestConsecutiveRenderPassesSameDestination(t *testing.T) {
 	srcsB[0] = srcB
 
 	// Render pass 1: draw red into left half of dst.
-	if err := g.DrawTriangles(dst, srcsA, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 8), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsA, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 8), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	// Close render pass 1 with an intervening upload to srcB, then open render pass 2 on dst
@@ -1574,7 +1574,7 @@ func TestConsecutiveRenderPassesSameDestination(t *testing.T) {
 	if err := srcB.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: blue, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsB, sh, []graphicsdriver.DstRegion{{Region: image.Rect(4, 0, 8, 8), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsB, sh, []graphicsdriver.DstRegion{{Region: image.Rect(4, 0, 8, 8), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
@@ -1588,7 +1588,7 @@ func TestConsecutiveRenderPassesSameDestination(t *testing.T) {
 	if err := g.SetVertices(vs, is); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsB, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 4), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+	if err := g.DrawTriangles(dst, srcsB, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 4), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, 8*8*4)

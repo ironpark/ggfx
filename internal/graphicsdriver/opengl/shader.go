@@ -33,9 +33,10 @@ type Shader struct {
 	// KHR_parallel_shader_compile, shaders made one after another compile in parallel until then.
 	linked bool
 
-	// vertex is the shared vertex stage attached to p. fs is the fragment stage, and fssrc its
-	// source, kept for the error message until linked.
+	// vertex is the shared vertex stage (2D) or owned vertex stage (3D) attached to p.
+	// fs is the fragment stage, and fssrc its source, kept for the error message until linked.
 	vertex         *vertexShader
+	ownsVertex     bool
 	fs             shader
 	fssrc          string
 	fsBlocks       []graphicsdriver.ShaderUniformBlock
@@ -64,6 +65,7 @@ func newShader(graphics *Graphics, desc *graphicsdriver.ShaderDescriptor) (*Shad
 
 func (s *Shader) Dispose() {
 	s.deleteFragmentShader()
+	s.deleteOwnedVertexShader()
 	s.graphics.deleteProgram(s.p)
 }
 
@@ -99,13 +101,33 @@ func (g *Graphics) vertexShader(textureCount int, src graphicsdriver.ShaderSourc
 }
 
 func (s *Shader) compile() error {
-	vs, err := s.graphics.vertexShader(s.desc.TextureCount, s.desc.Source)
-	if err != nil {
-		return err
+	var vs *vertexShader
+	var ownsVertex bool
+	if s.desc.Is3D {
+		vscode, err := s.desc.Source.VertexStage(s.graphics.context.shaderTarget())
+		if err != nil {
+			return fmt.Errorf("opengl: translating the 3D vertex shader to GLSL failed: %w", err)
+		}
+		vssrc := string(vscode.Code)
+		sh, err := s.graphics.context.newShader(gl.VERTEX_SHADER, vssrc)
+		if err != nil {
+			return err
+		}
+		vs = &vertexShader{shader: sh, src: vssrc, blocks: vscode.UniformBlocks}
+		ownsVertex = true
+	} else {
+		var err error
+		vs, err = s.graphics.vertexShader(s.desc.TextureCount, s.desc.Source)
+		if err != nil {
+			return err
+		}
 	}
 
 	fscode, err := s.desc.Source.FragmentStage(s.graphics.context.shaderTarget())
 	if err != nil {
+		if ownsVertex {
+			s.graphics.context.ctx.DeleteShader(uint32(vs.shader))
+		}
 		return fmt.Errorf("opengl: translating the fragment shader to GLSL failed: %w", err)
 	}
 	fssrc := string(fscode.Code)
@@ -116,17 +138,24 @@ func (s *Shader) compile() error {
 
 	fs, err := s.graphics.context.newShader(gl.FRAGMENT_SHADER, fssrc)
 	if err != nil {
+		if ownsVertex {
+			s.graphics.context.ctx.DeleteShader(uint32(vs.shader))
+		}
 		return err
 	}
 
 	p, err := s.graphics.context.newProgram([]shader{vs.shader, fs})
 	if err != nil {
 		s.graphics.context.ctx.DeleteShader(uint32(fs))
+		if ownsVertex {
+			s.graphics.context.ctx.DeleteShader(uint32(vs.shader))
+		}
 		return err
 	}
 
 	s.p = p
 	s.vertex = vs
+	s.ownsVertex = ownsVertex
 	s.fs = fs
 	s.fssrc = fssrc
 	s.fsBlocks = fscode.UniformBlocks
@@ -151,6 +180,7 @@ func (s *Shader) link() error {
 			programInfo, vertexShaderInfo, s.vertex.src, fragmentShaderInfo, s.fssrc)
 	}
 	s.deleteFragmentShader()
+	s.deleteOwnedVertexShader()
 
 	// Attach the uniform blocks to their binding points. A block a stage does not read is not
 	// emitted, so bind whatever the stage reports. The vertex stage's blocks are the shared vertex
@@ -193,4 +223,12 @@ func (s *Shader) deleteFragmentShader() {
 	}
 	s.graphics.context.ctx.DeleteShader(uint32(s.fs))
 	s.fs = 0
+}
+
+func (s *Shader) deleteOwnedVertexShader() {
+	if !s.ownsVertex || s.vertex == nil || s.vertex.shader == 0 {
+		return
+	}
+	s.graphics.context.ctx.DeleteShader(uint32(s.vertex.shader))
+	s.vertex.shader = 0
 }

@@ -73,6 +73,9 @@ func (g *Graphics) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdri
 	if desc == nil || desc.Source == nil {
 		return nil, fmt.Errorf("%w: nil shader descriptor or source", ErrInvalidArgument)
 	}
+	if desc.Is3D {
+		return nil, fmt.Errorf("%w: 3D shaders are not supported by zigdriver", ErrUnsupported)
+	}
 	if desc.TextureCount < 0 || desc.TextureCount > MaxSrcImages {
 		return nil, fmt.Errorf("%w: texture count %d out of range [0,%d]", ErrInvalidArgument, desc.TextureCount, MaxSrcImages)
 	}
