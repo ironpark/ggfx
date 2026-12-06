@@ -112,10 +112,25 @@ func (g *Graphics) present() (retErr error) {
 
 	var presented bool
 	var switched bool
+	var drawSync uintptr
+	var blitSyncBuf [4]uintptr
+	blitSyncs := blitSyncBuf[:0]
 	defer func() {
+		restored := !switched
 		if switched {
 			if err := g.makeContextCurrent(); err != nil {
 				retErr = errors.Join(retErr, err)
+			} else {
+				restored = true
+			}
+		}
+		if restored {
+			for _, sync := range blitSyncs {
+				g.context.ctx.WaitSync(sync, 0, gl.TIMEOUT_IGNORED)
+				g.context.ctx.DeleteSync(sync)
+			}
+			if drawSync != 0 {
+				g.context.ctx.DeleteSync(drawSync)
 			}
 		}
 	}()
@@ -127,11 +142,28 @@ func (g *Graphics) present() (retErr error) {
 		if s.presenter == nil || s.hidden.Load() {
 			continue
 		}
+		if !switched {
+			// Place a GPU fence in the drawing context and flush it before switching to any
+			// presenter context so writes to the shared screen texture complete before BlitFramebuffer.
+			drawSync = g.context.ctx.FenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
+			if drawSync != 0 {
+				g.context.ctx.Flush()
+			}
+		}
 		if err := s.presenter.MakeContextCurrent(); err != nil {
 			return err
 		}
 		switched = true
+		if drawSync != 0 {
+			g.context.ctx.WaitSync(drawSync, 0, gl.TIMEOUT_IGNORED)
+		}
 		s.copyScreen()
+		// Fence the blit in the presenter context so the drawing context's next frame waits
+		// for BlitFramebuffer to finish reading s.screen.texture before overwriting it.
+		if blitSync := g.context.ctx.FenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0); blitSync != 0 {
+			g.context.ctx.Flush()
+			blitSyncs = append(blitSyncs, blitSync)
+		}
 
 		// Only the first swap of a frame waits for the display. Waiting on every window would
 		// wait one refresh per window.

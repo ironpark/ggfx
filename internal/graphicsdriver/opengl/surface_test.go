@@ -17,6 +17,7 @@
 package opengl
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/ironpark/ggfx/internal/color"
@@ -31,12 +32,30 @@ type surfaceTestGLContext struct {
 	blitCalls       int
 	nextTexture     uint32
 	nextFramebuffer uint32
+	nextSync        uintptr
 	procAddrFn      func(string) uintptr
 	procAddrSet     int
+	currentCtx      string
+	events          []string
 }
 
 func (c *surfaceTestGLContext) Flush() {
 	c.flushCalls++
+	c.events = append(c.events, c.currentCtx+":Flush")
+}
+
+func (c *surfaceTestGLContext) FenceSync(condition uint32, flags uint32) uintptr {
+	c.nextSync++
+	c.events = append(c.events, c.currentCtx+":FenceSync")
+	return c.nextSync
+}
+
+func (c *surfaceTestGLContext) WaitSync(sync uintptr, flags uint32, timeout uint64) {
+	c.events = append(c.events, c.currentCtx+":WaitSync")
+}
+
+func (c *surfaceTestGLContext) DeleteSync(sync uintptr) {
+	c.events = append(c.events, c.currentCtx+":DeleteSync")
 }
 
 func (c *surfaceTestGLContext) GetInteger(pname uint32) int {
@@ -71,6 +90,7 @@ func (c *surfaceTestGLContext) BindFramebuffer(uint32, uint32)                  
 func (c *surfaceTestGLContext) FramebufferTexture2D(uint32, uint32, uint32, uint32, int32) {}
 func (c *surfaceTestGLContext) BlitFramebuffer(int32, int32, int32, int32, int32, int32, int32, int32, uint32, uint32) {
 	c.blitCalls++
+	c.events = append(c.events, c.currentCtx+":BlitFramebuffer")
 }
 
 func (c *surfaceTestGLContext) SetProcAddressFunc(fn func(string) uintptr) {
@@ -80,10 +100,14 @@ func (c *surfaceTestGLContext) SetProcAddressFunc(fn func(string) uintptr) {
 
 type fakeDrawingContext struct {
 	makeCurrentCalls int
+	onMakeCurrent    func()
 }
 
 func (c *fakeDrawingContext) MakeContextCurrent() error {
 	c.makeCurrentCalls++
+	if c.onMakeCurrent != nil {
+		c.onMakeCurrent()
+	}
 	return nil
 }
 
@@ -104,10 +128,15 @@ type fakePresenter struct {
 	makeCurrentCalls int
 	swapIntervals    []int
 	swapBuffersCalls int
+	onMakeCurrent    func()
+	onSwapBuffers    func()
 }
 
 func (p *fakePresenter) MakeContextCurrent() error {
 	p.makeCurrentCalls++
+	if p.onMakeCurrent != nil {
+		p.onMakeCurrent()
+	}
 	return nil
 }
 
@@ -118,6 +147,9 @@ func (p *fakePresenter) SwapInterval(interval int) error {
 
 func (p *fakePresenter) SwapBuffers() error {
 	p.swapBuffersCalls++
+	if p.onSwapBuffers != nil {
+		p.onSwapBuffers()
+	}
 	return nil
 }
 
@@ -244,5 +276,59 @@ func TestSetDrawingContextInjectsProcAddressFunc(t *testing.T) {
 				t.Fatalf("expected procAddrFn to be cleared, got non-nil")
 			}
 		})
+	}
+}
+
+func TestPresentSynchronizesAcrossContexts(t *testing.T) {
+	rec := &surfaceTestGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	drawCtx := &fakeDrawingContext{
+		onMakeCurrent: func() { rec.currentCtx = "draw" },
+	}
+	g.SetDrawingContext(drawCtx)
+	if err := g.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	p1 := &fakePresenter{
+		onMakeCurrent: func() { rec.currentCtx = "p1" },
+		onSwapBuffers: func() { rec.events = append(rec.events, "p1:SwapBuffers") },
+	}
+	s1 := &Surface{graphics: g, presenter: p1}
+	g.surfaces = []*Surface{s1}
+	if _, err := s1.NewScreenImage(64, 64); err != nil {
+		t.Fatalf("s1.NewScreenImage: %v", err)
+	}
+
+	// Nothing drawn: End(FlushModePresent) must only flush and not create sync objects.
+	rec.events = nil
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("End(no draw): %v", err)
+	}
+	if !slices.Equal(rec.events, []string{"draw:Flush"}) {
+		t.Fatalf("no-draw present events = %v, want [draw:Flush]", rec.events)
+	}
+
+	// Drawn surface: synchronize draw -> presenter BlitFramebuffer, and presenter BlitFramebuffer -> draw.
+	rec.events = nil
+	s1.drawn = true
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("End(drawn): %v", err)
+	}
+	want := []string{
+		"draw:Flush",
+		"draw:FenceSync",
+		"draw:Flush",
+		"p1:WaitSync",
+		"p1:BlitFramebuffer",
+		"p1:FenceSync",
+		"p1:Flush",
+		"p1:SwapBuffers",
+		"draw:WaitSync",
+		"draw:DeleteSync",
+		"draw:DeleteSync",
+	}
+	if !slices.Equal(rec.events, want) {
+		t.Fatalf("present sync events:\n got: %v\nwant: %v", rec.events, want)
 	}
 }

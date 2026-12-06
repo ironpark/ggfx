@@ -131,7 +131,9 @@ func TestSetUniformsOrphaningAndCaching(t *testing.T) {
 		t.Fatalf("unchanged versions: got %v, want no GL calls", rec.calls)
 	}
 
-	// Distinct user version: must orphan the existing UBO before BufferSubData on desktop GL.
+	// Distinct user version: must orphan the existing UBO, upload data, and re-bind its
+	// indexed UBO binding point on desktop GL so drivers that cache backing storage addresses
+	// at BindBufferBase (e.g. NVIDIA Linux) sample the freshly orphaned allocation.
 	rec.resetCalls()
 	g.state.setUniforms(&g.context, u16, graphicsdriver.UniformVersions{Internal: 1, User: 11})
 	var want []glCall
@@ -139,12 +141,16 @@ func TestSetUniformsOrphaningAndCaching(t *testing.T) {
 		want = append(want, glCall{op: "BufferInit", u0: gl.UNIFORM_BUFFER, size: 16, i0: gl.DYNAMIC_DRAW})
 	}
 	want = append(want, glCall{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: 0, size: 16})
+	if orphanBuffers {
+		want = append(want, glCall{op: "BindBufferBase", u0: gl.UNIFORM_BUFFER, i0: 1, i1: int(g.state.uniformBuffers[1])})
+	}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("user rewrite: got %v, want %v", rec.calls, want)
 	}
 
 	// Growing the user block to 64 bytes, then writing a 16-byte block, must orphan at the
-	// allocated 64-byte buffer size so a subsequent 64-byte write stays within storage bounds.
+	// allocated 64-byte buffer size so a subsequent 64-byte write stays within storage bounds,
+	// and re-bind the indexed binding point afterward.
 	u64 := make([]uint32, graphics.PreservedUniformDwordCount+16)
 	g.state.setUniforms(&g.context, u64, graphicsdriver.UniformVersions{Internal: 1, User: 12})
 	rec.resetCalls()
@@ -153,6 +159,7 @@ func TestSetUniformsOrphaningAndCaching(t *testing.T) {
 		wantSmall := []glCall{
 			{op: "BufferInit", u0: gl.UNIFORM_BUFFER, size: 64, i0: gl.DYNAMIC_DRAW},
 			{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: 0, size: 16},
+			{op: "BindBufferBase", u0: gl.UNIFORM_BUFFER, i0: 1, i1: int(g.state.uniformBuffers[1])},
 		}
 		if !slices.Equal(rec.calls, wantSmall) {
 			t.Fatalf("smaller rewrite after grow: got %v, want %v", rec.calls, wantSmall)

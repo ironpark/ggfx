@@ -46,11 +46,13 @@ type defaultContext struct {
 	gpDeleteFramebuffers      uintptr
 	gpDeleteProgram           uintptr
 	gpDeleteShader            uintptr
+	gpDeleteSync              uintptr
 	gpDeleteTextures          uintptr
 	gpDeleteVertexArrays      uintptr
 	gpDrawElements            uintptr
 	gpEnable                  uintptr
 	gpEnableVertexAttribArray uintptr
+	gpFenceSync               uintptr
 	gpFinish                  uintptr
 	gpFlush                   uintptr
 	gpFramebufferTexture2D    uintptr
@@ -78,6 +80,7 @@ type defaultContext struct {
 	gpUseProgram              uintptr
 	gpVertexAttribPointer     uintptr
 	gpViewport                uintptr
+	gpWaitSync                uintptr
 
 	isES bool
 
@@ -317,6 +320,13 @@ func (c *defaultContext) DeleteShader(shader uint32) {
 	c.call1(c.gpDeleteShader, uintptr(shader))
 }
 
+func (c *defaultContext) DeleteSync(sync uintptr) {
+	if sync == 0 || c.gpDeleteSync == 0 {
+		return
+	}
+	c.call1(c.gpDeleteSync, sync)
+}
+
 func (c *defaultContext) DeleteTexture(texture uint32) {
 	c.tmpUint32 = texture
 	c.call2(c.gpDeleteTextures, 1, uintptr(unsafe.Pointer(&c.tmpUint32)))
@@ -337,6 +347,13 @@ func (c *defaultContext) Enable(cap uint32) {
 
 func (c *defaultContext) EnableVertexAttribArray(index uint32) {
 	c.call1(c.gpEnableVertexAttribArray, uintptr(index))
+}
+
+func (c *defaultContext) FenceSync(condition uint32, flags uint32) uintptr {
+	if c.gpFenceSync == 0 {
+		return 0
+	}
+	return c.call2(c.gpFenceSync, uintptr(condition), uintptr(flags))
 }
 
 func (c *defaultContext) Finish() {
@@ -483,6 +500,17 @@ func (c *defaultContext) Viewport(x int32, y int32, width int32, height int32) {
 	c.call4(c.gpViewport, uintptr(x), uintptr(y), uintptr(width), uintptr(height))
 }
 
+func (c *defaultContext) WaitSync(sync uintptr, flags uint32, timeout uint64) {
+	if sync == 0 || c.gpWaitSync == 0 {
+		return
+	}
+	if ^uintptr(0)>>32 != 0 {
+		c.call3(c.gpWaitSync, sync, uintptr(flags), uintptr(timeout))
+		return
+	}
+	c.call4(c.gpWaitSync, sync, uintptr(flags), uintptr(uint32(timeout)), uintptr(uint32(timeout>>32)))
+}
+
 func (c *defaultContext) LoadFunctions() error {
 	g := procAddressGetter{ctx: c}
 
@@ -508,11 +536,13 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpDeleteFramebuffers = g.get("glDeleteFramebuffers")
 	c.gpDeleteProgram = g.get("glDeleteProgram")
 	c.gpDeleteShader = g.get("glDeleteShader")
+	c.gpDeleteSync = g.get("glDeleteSync")
 	c.gpDeleteTextures = g.get("glDeleteTextures")
 	c.gpDeleteVertexArrays = g.get("glDeleteVertexArrays")
 	c.gpDrawElements = g.get("glDrawElements")
 	c.gpEnable = g.get("glEnable")
 	c.gpEnableVertexAttribArray = g.get("glEnableVertexAttribArray")
+	c.gpFenceSync = g.get("glFenceSync")
 	c.gpFinish = g.get("glFinish")
 	c.gpFlush = g.get("glFlush")
 	c.gpFramebufferTexture2D = g.get("glFramebufferTexture2D")
@@ -540,6 +570,7 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpUseProgram = g.get("glUseProgram")
 	c.gpVertexAttribPointer = g.get("glVertexAttribPointer")
 	c.gpViewport = g.get("glViewport")
+	c.gpWaitSync = g.get("glWaitSync")
 
 	return g.error()
 }

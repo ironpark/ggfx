@@ -227,6 +227,14 @@ func (s *openGLState) setUniforms(context *context, uniforms []uint32, versions 
 		}
 		bs := unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), size)
 		context.ctx.BufferSubData(gl.UNIFORM_BUFFER, 0, bs)
+		if !created && orphanBuffers {
+			// Re-bind the indexed UBO binding point after orphaning: some drivers (notably
+			// NVIDIA's Linux OpenGL driver) cache the backing address at BindBufferBase and
+			// can keep reading stale storage if glBufferData reallocates it without rebinding.
+			context.ctx.BindBufferBase(gl.UNIFORM_BUFFER, bindings[i], uint32(b))
+			s.boundUniformBuffers[i] = b
+			s.boundUniformBuffer = b
+		}
 		s.uniformVersions[i] = blockVersions[i]
 	}
 }

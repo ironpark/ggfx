@@ -228,6 +228,14 @@ func (d *DebugContext) DeleteShader(arg0 uint32) {
 	}
 }
 
+func (d *DebugContext) DeleteSync(arg0 uintptr) {
+	d.Context.DeleteSync(arg0)
+	fmt.Fprintln(os.Stderr, "DeleteSync")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at DeleteSync", e))
+	}
+}
+
 func (d *DebugContext) DeleteTexture(arg0 uint32) {
 	d.Context.DeleteTexture(arg0)
 	fmt.Fprintln(os.Stderr, "DeleteTexture")
@@ -266,6 +274,15 @@ func (d *DebugContext) EnableVertexAttribArray(arg0 uint32) {
 	if e := d.Context.GetError(); e != NO_ERROR {
 		panic(fmt.Sprintf("gl: GetError() returned %d at EnableVertexAttribArray", e))
 	}
+}
+
+func (d *DebugContext) FenceSync(arg0 uint32, arg1 uint32) uintptr {
+	out0 := d.Context.FenceSync(arg0, arg1)
+	fmt.Fprintln(os.Stderr, "FenceSync")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at FenceSync", e))
+	}
+	return out0
 }
 
 func (d *DebugContext) Finish() {
@@ -472,5 +489,13 @@ func (d *DebugContext) Viewport(arg0 int32, arg1 int32, arg2 int32, arg3 int32) 
 	fmt.Fprintln(os.Stderr, "Viewport")
 	if e := d.Context.GetError(); e != NO_ERROR {
 		panic(fmt.Sprintf("gl: GetError() returned %d at Viewport", e))
+	}
+}
+
+func (d *DebugContext) WaitSync(arg0 uintptr, arg1 uint32, arg2 uint64) {
+	d.Context.WaitSync(arg0, arg1, arg2)
+	fmt.Fprintln(os.Stderr, "WaitSync")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at WaitSync", e))
 	}
 }

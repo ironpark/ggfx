@@ -51,11 +51,13 @@ type Context interface {
 	DeleteFramebuffer(framebuffer uint32)
 	DeleteProgram(program uint32)
 	DeleteShader(shader uint32)
+	DeleteSync(sync uintptr)
 	DeleteTexture(texture uint32)
 	DeleteVertexArray(array uint32)
 	DrawElements(mode uint32, count int32, xtype uint32, offset int)
 	Enable(cap uint32)
 	EnableVertexAttribArray(index uint32)
+	FenceSync(condition uint32, flags uint32) uintptr
 	Finish()
 	Flush()
 	FramebufferTexture2D(target uint32, attachment uint32, textarget uint32, texture uint32, level int32)
@@ -80,4 +82,5 @@ type Context interface {
 	UseProgram(program uint32)
 	VertexAttribPointer(index uint32, size int32, xtype uint32, normalized bool, stride int32, offset int)
 	Viewport(x int32, y int32, width int32, height int32)
+	WaitSync(sync uintptr, flags uint32, timeout uint64)
 }

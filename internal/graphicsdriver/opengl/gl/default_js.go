@@ -46,11 +46,13 @@ type defaultContext struct {
 	fnDeleteFramebuffer       js.Value
 	fnDeleteProgram           js.Value
 	fnDeleteShader            js.Value
+	fnDeleteSync              js.Value
 	fnDeleteTexture           js.Value
 	fnDeleteVertexArray       js.Value
 	fnDrawElements            js.Value
 	fnEnable                  js.Value
 	fnEnableVertexAttribArray js.Value
+	fnFenceSync               js.Value
 	fnFinish                  js.Value
 	fnFramebufferTexture2D    js.Value
 	fnFlush                   js.Value
@@ -76,11 +78,13 @@ type defaultContext struct {
 	fnUseProgram              js.Value
 	fnVertexAttribPointer     js.Value
 	fnViewport                js.Value
+	fnWaitSync                js.Value
 
 	buffers      values
 	framebuffers values
 	programs     values
 	shaders      values
+	syncs        values
 	textures     values
 	vertexArrays values
 
@@ -155,11 +159,13 @@ func NewDefaultContext(v js.Value) (Context, error) {
 		fnDeleteFramebuffer:       v.Get("deleteFramebuffer").Call("bind", v),
 		fnDeleteProgram:           v.Get("deleteProgram").Call("bind", v),
 		fnDeleteShader:            v.Get("deleteShader").Call("bind", v),
+		fnDeleteSync:              v.Get("deleteSync").Call("bind", v),
 		fnDeleteTexture:           v.Get("deleteTexture").Call("bind", v),
 		fnDeleteVertexArray:       v.Get("deleteVertexArray").Call("bind", v),
 		fnDrawElements:            v.Get("drawElements").Call("bind", v),
 		fnEnable:                  v.Get("enable").Call("bind", v),
 		fnEnableVertexAttribArray: v.Get("enableVertexAttribArray").Call("bind", v),
+		fnFenceSync:               v.Get("fenceSync").Call("bind", v),
 		fnFinish:                  v.Get("finish").Call("bind", v),
 		fnFramebufferTexture2D:    v.Get("framebufferTexture2D").Call("bind", v),
 		fnFlush:                   v.Get("flush").Call("bind", v),
@@ -185,6 +191,7 @@ func NewDefaultContext(v js.Value) (Context, error) {
 		fnUseProgram:              v.Get("useProgram").Call("bind", v),
 		fnVertexAttribPointer:     v.Get("vertexAttribPointer").Call("bind", v),
 		fnViewport:                v.Get("viewport").Call("bind", v),
+		fnWaitSync:                v.Get("waitSync").Call("bind", v),
 	}
 
 	return g, nil
@@ -325,6 +332,15 @@ func (c *defaultContext) DeleteShader(shader uint32) {
 	c.shaders.delete(shader)
 }
 
+func (c *defaultContext) DeleteSync(sync uintptr) {
+	if sync == 0 {
+		return
+	}
+	id := uint32(sync)
+	c.fnDeleteSync.Invoke(c.syncs.get(id))
+	c.syncs.delete(id)
+}
+
 func (c *defaultContext) DeleteTexture(texture uint32) {
 	c.fnDeleteTexture.Invoke(c.textures.get(texture))
 	c.textures.delete(texture)
@@ -349,6 +365,14 @@ func (c *defaultContext) Enable(cap uint32) {
 
 func (c *defaultContext) EnableVertexAttribArray(index uint32) {
 	c.fnEnableVertexAttribArray.Invoke(index)
+}
+
+func (c *defaultContext) FenceSync(condition uint32, flags uint32) uintptr {
+	sync := c.fnFenceSync.Invoke(condition, flags)
+	if sync.IsNull() || sync.IsUndefined() {
+		return 0
+	}
+	return uintptr(c.syncs.create(sync))
 }
 
 func (c *defaultContext) Finish() {
@@ -499,4 +523,13 @@ func (c *defaultContext) VertexAttribPointer(index uint32, size int32, xtype uin
 
 func (c *defaultContext) Viewport(x int32, y int32, width int32, height int32) {
 	c.fnViewport.Invoke(x, y, width, height)
+}
+
+func (c *defaultContext) WaitSync(sync uintptr, flags uint32, timeout uint64) {
+	if sync == 0 {
+		return
+	}
+	// WebGL2 defines TIMEOUT_IGNORED as -1 (GLint64).
+	t := int64(timeout)
+	c.fnWaitSync.Invoke(c.syncs.get(uint32(sync)), flags, t)
 }
