@@ -88,16 +88,14 @@ func (g *Graphics) Begin() error {
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
+	if mode == graphicsdriver.FlushModePresent {
+		return g.present()
+	}
+
 	if g.initialized {
 		// Call glFlush to prevent black flicking (especially on Android (#226) and iOS).
 		// TODO: examples/sprites worked without this. Is this really needed?
 		g.context.ctx.Flush()
-	}
-
-	if mode == graphicsdriver.FlushModePresent {
-		if err := g.present(); err != nil {
-			return err
-		}
 	}
 
 	return nil
@@ -112,6 +110,7 @@ func (g *Graphics) present() (retErr error) {
 
 	var presented bool
 	var switched bool
+	var flushed bool
 	var drawSync uintptr
 	var blitSyncBuf [4]uintptr
 	blitSyncs := blitSyncBuf[:0]
@@ -143,11 +142,13 @@ func (g *Graphics) present() (retErr error) {
 			continue
 		}
 		if !switched {
-			// Place a GPU fence in the drawing context and flush it before switching to any
-			// presenter context so writes to the shared screen texture complete before BlitFramebuffer.
-			drawSync = g.context.ctx.FenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
-			if drawSync != 0 {
+			// Place a GPU fence in the drawing context and flush it together with prior draws
+			// before switching to any presenter context so writes to the shared screen texture
+			// complete before BlitFramebuffer.
+			if g.initialized {
+				drawSync = g.context.ctx.FenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)
 				g.context.ctx.Flush()
+				flushed = true
 			}
 		}
 		if err := s.presenter.MakeContextCurrent(); err != nil {
@@ -185,6 +186,9 @@ func (g *Graphics) present() (retErr error) {
 			return err
 		}
 		presented = true
+	}
+	if !flushed && g.initialized {
+		g.context.ctx.Flush()
 	}
 	return nil
 }

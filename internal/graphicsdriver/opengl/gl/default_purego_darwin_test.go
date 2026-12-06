@@ -42,12 +42,15 @@ func newNoopPuregoContext(tb testing.TB) *defaultContext {
 		gpBlitFramebuffer:       fn,
 		gpBufferData:            fn,
 		gpBufferSubData:         fn,
+		gpDeleteSync:            fn,
 		gpDrawElements:          fn,
+		gpFenceSync:             fn,
 		gpFlush:                 fn,
 		gpScissor:               fn,
 		gpUniform1i:             fn,
 		gpUseProgram:            fn,
 		gpViewport:              fn,
+		gpWaitSync:              fn,
 	}
 }
 
@@ -72,7 +75,10 @@ func TestPuregoPerDrawZeroAllocs(t *testing.T) {
 		c.Scissor(0, 0, 16, 16)
 		c.DrawElements(TRIANGLES, 6, UNSIGNED_INT, 0)
 		c.BlitFramebuffer(0, 0, 16, 16, 0, 16, 16, 0, COLOR_BUFFER_BIT, NEAREST)
+		sync := c.FenceSync(SYNC_GPU_COMMANDS_COMPLETE, 0)
 		c.Flush()
+		c.WaitSync(sync, 0, TIMEOUT_IGNORED)
+		c.DeleteSync(sync)
 	})
 	if allocs != 0 {
 		t.Fatalf("per-draw purego GL calls allocated %.1f times/run, want 0", allocs)

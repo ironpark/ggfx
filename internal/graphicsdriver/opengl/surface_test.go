@@ -316,7 +316,6 @@ func TestPresentSynchronizesAcrossContexts(t *testing.T) {
 		t.Fatalf("End(drawn): %v", err)
 	}
 	want := []string{
-		"draw:Flush",
 		"draw:FenceSync",
 		"draw:Flush",
 		"p1:WaitSync",
