@@ -45,9 +45,12 @@ inline fn leaveAutoreleasePool(pool: ?*anyopaque) void {
     }
 }
 
-/// Replays one batch between beginBatch and endBatch, aborting on replay/end failure and
-/// latching the terminal device-lost state only when the API reports DeviceLost or the
-/// backend signals an unrecoverable execution/WSI state.
+/// Two-phase transactional batch execution:
+/// - Pass 1 (`validateBatch`) + `HandleUndo` capacity reservation run before `beginBatch`
+///   so any malformed batch, handle error, or pre-reservation OOM causes zero backend mutations.
+/// - Pass 2 (`executeBatch` + `endBatch`) aborts uncommitted GPU state and rolls back any
+///   newly registered image handles in reverse order on recoverable errors, latching terminal
+///   device-lost only when `DeviceLost` or unrecoverable backend/WSI failure occurs.
 fn runBatch(
     dev: *Device,
     batch: *const abi.Batch,
@@ -55,21 +58,38 @@ fn runBatch(
     out_res: *abi.SubmitResult,
     diag: *Diag,
 ) Error!void {
+    const gpa = dev.alloc_state.allocator();
+
+    // Pass 1: zero-mutation full preflight validation before beginBatch.
+    const validated = try replayer.validateBatch(gpa, dev.impl, batch, dev.vertices_valid, diag);
+
+    // Pre-reserve HandleUndo log capacity before beginBatch so Pass 2 recording cannot OOM.
+    var undo: replayer.HandleUndo = .{};
+    defer undo.deinit(gpa);
+    try undo.ensureCapacity(gpa, validated.new_image_count);
+
+    // Pass 2: execute and commit.
     dev.impl.beginBatch(diag) catch |err| {
         if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
         return err;
     };
-    replayer.replayWithState(dev.impl, batch, &dev.vertices_valid, diag) catch |err| {
+    replayer.executeBatch(dev.impl, &validated, &dev.vertices_valid, &undo, diag) catch |err| {
         dev.vertices_valid = false;
-        if (dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost()) {
+        const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
+        if (terminal) {
             dev.markLost();
+        } else {
+            undo.rollback(dev.impl);
         }
         return err;
     };
     dev.impl.endBatch(mode, out_res, diag) catch |err| {
         dev.vertices_valid = false;
-        if (dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost()) {
+        const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
+        if (terminal) {
             dev.markLost();
+        } else {
+            undo.rollback(dev.impl);
         }
         return err;
     };
@@ -88,9 +108,9 @@ fn checkNotLost(dev: *const Device, diag: *Diag) bool {
 
 fn parseFlushMode(mode: u32) Error!abi.FlushMode {
     return switch (mode) {
-        @intFromEnum(abi.FlushMode.intermediate) => .intermediate,
-        @intFromEnum(abi.FlushMode.end_frame) => .end_frame,
-        @intFromEnum(abi.FlushMode.present) => .present,
+        @backingInt(abi.FlushMode.intermediate) => .intermediate,
+        @backingInt(abi.FlushMode.end_frame) => .end_frame,
+        @backingInt(abi.FlushMode.present) => .present,
         else => error.InvalidArgument,
     };
 }
@@ -202,6 +222,28 @@ pub export fn ggfx_device_set_main_thread_mode(
     dev.impl.setMainThreadMode(mode);
 }
 
+pub export fn ggfx_device_trim(
+    dev_opt: ?*Device,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
+    dev.vertices_valid = false;
+    dev.impl.trim(&diag) catch |err| {
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        return errors.toStatus(err);
+    };
+    return .ok;
+}
+
 pub export fn ggfx_submit(
     dev_opt: ?*Device,
     batch_opt: ?*const abi.Batch,
@@ -275,7 +317,6 @@ pub export fn ggfx_create_shader(
 
 pub export fn ggfx_read_pixels(
     dev_opt: ?*Device,
-    pending_opt: ?*const abi.Batch,
     image_id: u32,
     regions_opt: ?[*]const abi.ReadRegion,
     region_count: u32,
@@ -300,11 +341,6 @@ pub export fn ggfx_read_pixels(
         };
         break :blk ptr[0..region_count];
     };
-
-    if (pending_opt) |pending| {
-        var dummy_res = std.mem.zeroes(abi.SubmitResult);
-        runBatch(dev, pending, .intermediate, &dummy_res, &diag) catch |err| return errors.toStatus(err);
-    }
 
     dev.impl.readPixels(image_id, regions, &diag) catch |err| {
         dev.vertices_valid = false;
@@ -366,8 +402,8 @@ pub export fn ggfx_device_is_occluded(dev_opt: ?*Device) callconv(.c) u32 {
 
 pub export fn ggfx_surface_create(
     dev_opt: ?*Device,
-    surface_id: u32,
     desc_opt: ?*const abi.SurfaceDesc,
+    out_surface_handle_opt: ?*u64,
     out_caps_opt: ?*abi.SurfaceCaps,
     err_buf: ?[*]u8,
     err_cap: usize,
@@ -385,6 +421,10 @@ pub export fn ggfx_surface_create(
         diag.set("desc is null");
         return .err_invalid_argument;
     };
+    const out_surface_handle = out_surface_handle_opt orelse {
+        diag.set("out_surface_handle is null");
+        return .err_invalid_argument;
+    };
     const out_caps = out_caps_opt orelse {
         diag.set("out_caps is null");
         return .err_invalid_argument;
@@ -397,31 +437,42 @@ pub export fn ggfx_surface_create(
         return .err_invalid_argument;
     }
 
+    out_surface_handle.* = 0;
     out_caps.* = std.mem.zeroes(abi.SurfaceCaps);
-    dev.impl.createSurface(surface_id, desc, out_caps, &diag) catch |err| {
+    const handle = dev.impl.createSurface(desc, out_caps, &diag) catch |err| {
         if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
         return errors.toStatus(err);
     };
+    out_surface_handle.* = handle;
     return .ok;
 }
 
 pub export fn ggfx_surface_set_window_state(
     dev_opt: ?*Device,
-    surface_id: u32,
+    surface_handle: u64,
     state_flags: u32,
 ) callconv(.c) void {
     const dev = dev_opt orelse return;
     if (dev.isLost()) return;
-    dev.impl.setWindowState(surface_id, state_flags);
+    dev.impl.setWindowState(surface_handle, state_flags);
 }
 
 pub export fn ggfx_surface_kept(
     dev_opt: ?*Device,
-    surface_id: u32,
+    surface_handle: u64,
 ) callconv(.c) u32 {
     const dev = dev_opt orelse return 0;
     if (dev.isLost()) return 0;
-    return if (dev.impl.surfaceKept(surface_id)) 1 else 0;
+    return if (dev.impl.surfaceKept(surface_handle)) 1 else 0;
+}
+
+pub export fn ggfx_surface_reset_kept(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+) callconv(.c) void {
+    const dev = dev_opt orelse return;
+    if (dev.isLost()) return;
+    dev.impl.surfaceResetKept(surface_handle);
 }
 
 pub export fn ggfx_debug_stats(
@@ -468,7 +519,7 @@ test "device_create rejects ABI version mismatch without writing output structs"
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version - 1,
-        .backend = @intFromEnum(abi.Backend.null),
+        .backend = @backingInt(abi.Backend.null),
         .color_space = 1,
         .flags = 0,
         .frames_in_flight = 2,
@@ -496,7 +547,7 @@ test "terminal device-lost state rejects all subsequent operations until destroy
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
-        .backend = @intFromEnum(abi.Backend.null),
+        .backend = @backingInt(abi.Backend.null),
         .color_space = 1,
         .flags = 0,
         .frames_in_flight = 2,
@@ -524,12 +575,12 @@ test "terminal device-lost state rejects all subsequent operations until destroy
     var res: abi.SubmitResult = undefined;
     try std.testing.expectEqual(
         abi.Status.err_surface_lost,
-        ggfx_submit(dev, &empty_batch, @intFromEnum(abi.FlushMode.present), &res, &err_buf, err_buf.len),
+        ggfx_submit(dev, &empty_batch, @backingInt(abi.FlushMode.present), &res, &err_buf, err_buf.len),
     );
     try std.testing.expect(!dev.?.isLost());
     try std.testing.expectEqual(
         abi.Status.ok,
-        ggfx_submit(dev, &empty_batch, @intFromEnum(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
+        ggfx_submit(dev, &empty_batch, @backingInt(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
     );
 
     // An uncertain submission failure latches terminal device-lost state so every subsequent
@@ -537,14 +588,14 @@ test "terminal device-lost state rejects all subsequent operations until destroy
     dev.?.impl.fail_next_end_batch = .{ .err = error.OutOfMemory, .mark_lost = true };
     try std.testing.expectEqual(
         abi.Status.err_out_of_memory,
-        ggfx_submit(dev, &empty_batch, @intFromEnum(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
+        ggfx_submit(dev, &empty_batch, @backingInt(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
     );
     try std.testing.expect(dev.?.isLost());
 
     // Every subsequent API entry point must report err_device_lost without mutating outputs.
     try std.testing.expectEqual(
         abi.Status.err_device_lost,
-        ggfx_submit(dev, &empty_batch, @intFromEnum(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
+        ggfx_submit(dev, &empty_batch, @backingInt(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
     );
     const shader_desc = std.mem.zeroes(abi.ShaderDesc);
     try std.testing.expectEqual(
@@ -553,7 +604,7 @@ test "terminal device-lost state rejects all subsequent operations until destroy
     );
     try std.testing.expectEqual(
         abi.Status.err_device_lost,
-        ggfx_read_pixels(dev, null, 1, null, 0, &err_buf, err_buf.len),
+        ggfx_read_pixels(dev, 1, null, 0, &err_buf, err_buf.len),
     );
     try std.testing.expectEqual(
         abi.Status.err_device_lost,
@@ -563,12 +614,18 @@ test "terminal device-lost state rejects all subsequent operations until destroy
         abi.Status.err_device_lost,
         ggfx_present_on_main_thread(dev, &err_buf, err_buf.len),
     );
+    try std.testing.expectEqual(
+        abi.Status.err_device_lost,
+        ggfx_device_trim(dev, &err_buf, err_buf.len),
+    );
     const surf_desc = std.mem.zeroes(abi.SurfaceDesc);
+    var surf_handle: u64 = 0xDEADBEEF;
     var surf_caps: abi.SurfaceCaps = undefined;
     try std.testing.expectEqual(
         abi.Status.err_device_lost,
-        ggfx_surface_create(dev, 1, &surf_desc, &surf_caps, &err_buf, err_buf.len),
+        ggfx_surface_create(dev, &surf_desc, &surf_handle, &surf_caps, &err_buf, err_buf.len),
     );
+    try std.testing.expectEqual(@as(u64, 0xDEADBEEF), surf_handle);
     var arena: abi.UploadArena = undefined;
     @memset(std.mem.asBytes(&arena), 0x5A);
     try std.testing.expectEqual(
@@ -587,7 +644,7 @@ test "read_pixels error clears vertices_valid to match abortBatch" {
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
-        .backend = @intFromEnum(abi.Backend.null),
+        .backend = @backingInt(abi.Backend.null),
         .color_space = 1,
         .flags = 0,
         .frames_in_flight = 2,
@@ -605,15 +662,14 @@ test "read_pixels error clears vertices_valid to match abortBatch" {
     const indices = [_]u32{ 0, 1, 2 };
     var sv: abi.CmdSetVertices align(8) = .{
         .hdr = .{
-            .op = @intFromEnum(abi.Op.set_vertices),
+            .op = @backingInt(abi.Op.set_vertices),
             .flags = 0,
             .aux = 0,
             .size = @sizeOf(abi.CmdSetVertices),
         },
-        .vertices = &verts,
-        .indices = &indices,
         .vertex_float_count = verts.len,
         .index_count = indices.len,
+        .data = .{ .host = .{ .vertices = &verts, .indices = &indices } },
     };
     const batch = abi.Batch{
         .struct_size = @sizeOf(abi.Batch),
@@ -627,7 +683,7 @@ test "read_pixels error clears vertices_valid to match abortBatch" {
     var res: abi.SubmitResult = undefined;
     try std.testing.expectEqual(
         abi.Status.ok,
-        ggfx_submit(dev, &batch, @intFromEnum(abi.FlushMode.intermediate), &res, &err_buf, err_buf.len),
+        ggfx_submit(dev, &batch, @backingInt(abi.FlushMode.intermediate), &res, &err_buf, err_buf.len),
     );
     try std.testing.expect(dev.?.vertices_valid);
 
@@ -640,7 +696,7 @@ test "read_pixels error clears vertices_valid to match abortBatch" {
     }};
     try std.testing.expectEqual(
         abi.Status.err_unknown_handle,
-        ggfx_read_pixels(dev, null, 999, &region, 1, &err_buf, err_buf.len),
+        ggfx_read_pixels(dev, 999, &region, 1, &err_buf, err_buf.len),
     );
     try std.testing.expect(!dev.?.vertices_valid);
     try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));

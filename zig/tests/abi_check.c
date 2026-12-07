@@ -6,7 +6,13 @@
 #define CHECK_OFF(T, F, K) _Static_assert(offsetof(T, F) == (K), "offsetof(" #T ", " #F ") != " #K)
 
 _Static_assert(sizeof(void*) == 8, "64-bit platform required");
-_Static_assert(GGFX_DRIVER_ABI_VERSION == 2u, "GGFX_DRIVER_ABI_VERSION must be 2");
+_Static_assert(GGFX_DRIVER_ABI_VERSION == 3u, "GGFX_DRIVER_ABI_VERSION must be 3");
+_Static_assert(GGFX_OP_CLEAR_DEPTH == 10, "GGFX_OP_CLEAR_DEPTH must be 10");
+_Static_assert(GGFX_CAP_SUPPORTS_3D == (1u << 8), "GGFX_CAP_SUPPORTS_3D must be bit 8");
+_Static_assert(GGFX_SHADER_IS_3D == (1u << 1), "GGFX_SHADER_IS_3D must be bit 1");
+_Static_assert(GGFX_SHADER_VERTEX_READS_USER == (1u << 2), "GGFX_SHADER_VERTEX_READS_USER must be bit 2");
+_Static_assert(GGFX_IMAGE_FLAG_DEPTH == (1u << 0), "GGFX_IMAGE_FLAG_DEPTH must be bit 0");
+_Static_assert(GGFX_VERTICES_SHARED_ARENA == (1u << 0), "GGFX_VERTICES_SHARED_ARENA must be bit 0");
 
 /* GgfxRect: 16 B */
 CHECK_SIZE(GgfxRect, 16);
@@ -24,6 +30,13 @@ CHECK_OFF(GgfxBlend, dst_a, 3);
 CHECK_OFF(GgfxBlend, op_rgb, 4);
 CHECK_OFF(GgfxBlend, op_a, 5);
 
+/* GgfxRenderState: 4 B */
+CHECK_SIZE(GgfxRenderState, 4);
+CHECK_OFF(GgfxRenderState, depth_func, 0);
+CHECK_OFF(GgfxRenderState, depth_write, 1);
+CHECK_OFF(GgfxRenderState, cull_mode, 2);
+CHECK_OFF(GgfxRenderState, reserved, 3);
+
 /* GgfxDeviceOptions: 48 B */
 CHECK_SIZE(GgfxDeviceOptions, 48);
 CHECK_OFF(GgfxDeviceOptions, struct_size, 0);
@@ -36,8 +49,8 @@ CHECK_OFF(GgfxDeviceOptions, dx_feature_level, 24);
 CHECK_OFF(GgfxDeviceOptions, main_thread_mode, 28);
 CHECK_OFF(GgfxDeviceOptions, reserved, 32);
 
-/* GgfxDriverCaps: 96 B */
-CHECK_SIZE(GgfxDriverCaps, 96);
+/* GgfxDriverCaps: 112 B */
+CHECK_SIZE(GgfxDriverCaps, 112);
 CHECK_OFF(GgfxDriverCaps, struct_size, 0);
 CHECK_OFF(GgfxDriverCaps, backend, 4);
 CHECK_OFF(GgfxDriverCaps, max_image_size, 8);
@@ -47,6 +60,9 @@ CHECK_OFF(GgfxDriverCaps, shader_version, 20);
 CHECK_OFF(GgfxDriverCaps, color_space, 24);
 CHECK_OFF(GgfxDriverCaps, frames_in_flight, 28);
 CHECK_OFF(GgfxDriverCaps, device_name, 32);
+CHECK_OFF(GgfxDriverCaps, max_upload_arena_bytes, 96);
+CHECK_OFF(GgfxDriverCaps, vertex_alignment, 104);
+CHECK_OFF(GgfxDriverCaps, reserved0, 108);
 
 /* GgfxCmdHeader: 8 B */
 CHECK_SIZE(GgfxCmdHeader, 8);
@@ -138,12 +154,33 @@ CHECK_OFF(GgfxUploadArena, row_pitch_alignment, 32);
 CHECK_OFF(GgfxUploadArena, reserved, 36);
 
 /* Command records */
-CHECK_SIZE(GgfxCmdSetVertices, 32);
+CHECK_SIZE(GgfxVerticesHost, 24);
+CHECK_OFF(GgfxVerticesHost, vertices, 0);
+CHECK_OFF(GgfxVerticesHost, indices, 8);
+CHECK_OFF(GgfxVerticesHost, reserved, 16);
+
+CHECK_SIZE(GgfxVerticesShared, 24);
+CHECK_OFF(GgfxVerticesShared, arena_id, 0);
+CHECK_OFF(GgfxVerticesShared, v_offset, 4);
+CHECK_OFF(GgfxVerticesShared, v_bytes, 8);
+CHECK_OFF(GgfxVerticesShared, i_offset, 12);
+CHECK_OFF(GgfxVerticesShared, i_bytes, 16);
+CHECK_OFF(GgfxVerticesShared, reserved, 20);
+
+CHECK_SIZE(GgfxCmdSetVertices, 40);
 CHECK_OFF(GgfxCmdSetVertices, hdr, 0);
-CHECK_OFF(GgfxCmdSetVertices, vertices, 8);
-CHECK_OFF(GgfxCmdSetVertices, indices, 16);
-CHECK_OFF(GgfxCmdSetVertices, vertex_float_count, 24);
-CHECK_OFF(GgfxCmdSetVertices, index_count, 28);
+CHECK_OFF(GgfxCmdSetVertices, vertex_float_count, 8);
+CHECK_OFF(GgfxCmdSetVertices, index_count, 12);
+CHECK_OFF(GgfxCmdSetVertices, data, 16);
+CHECK_OFF(GgfxCmdSetVertices, data.host.vertices, 16);
+CHECK_OFF(GgfxCmdSetVertices, data.host.indices, 24);
+CHECK_OFF(GgfxCmdSetVertices, data.host.reserved, 32);
+CHECK_OFF(GgfxCmdSetVertices, data.shared.arena_id, 16);
+CHECK_OFF(GgfxCmdSetVertices, data.shared.v_offset, 20);
+CHECK_OFF(GgfxCmdSetVertices, data.shared.v_bytes, 24);
+CHECK_OFF(GgfxCmdSetVertices, data.shared.i_offset, 28);
+CHECK_OFF(GgfxCmdSetVertices, data.shared.i_bytes, 32);
+CHECK_OFF(GgfxCmdSetVertices, data.shared.reserved, 36);
 
 CHECK_SIZE(GgfxCmdNewImage, 32);
 CHECK_OFF(GgfxCmdNewImage, hdr, 0);
@@ -154,12 +191,13 @@ CHECK_OFF(GgfxCmdNewImage, internal_width, 20);
 CHECK_OFF(GgfxCmdNewImage, internal_height, 24);
 CHECK_OFF(GgfxCmdNewImage, reserved, 28);
 
-CHECK_SIZE(GgfxCmdNewScreenImage, 24);
+CHECK_SIZE(GgfxCmdNewScreenImage, 32);
 CHECK_OFF(GgfxCmdNewScreenImage, hdr, 0);
-CHECK_OFF(GgfxCmdNewScreenImage, id, 8);
-CHECK_OFF(GgfxCmdNewScreenImage, surface_id, 12);
-CHECK_OFF(GgfxCmdNewScreenImage, width, 16);
-CHECK_OFF(GgfxCmdNewScreenImage, height, 20);
+CHECK_OFF(GgfxCmdNewScreenImage, surface_handle, 8);
+CHECK_OFF(GgfxCmdNewScreenImage, id, 16);
+CHECK_OFF(GgfxCmdNewScreenImage, width, 20);
+CHECK_OFF(GgfxCmdNewScreenImage, height, 24);
+CHECK_OFF(GgfxCmdNewScreenImage, reserved, 28);
 
 CHECK_SIZE(GgfxCmdDisposeImage, 16);
 CHECK_OFF(GgfxCmdDisposeImage, hdr, 0);
@@ -173,8 +211,7 @@ CHECK_OFF(GgfxCmdDisposeShader, reserved, 12);
 
 CHECK_SIZE(GgfxCmdDisposeSurface, 16);
 CHECK_OFF(GgfxCmdDisposeSurface, hdr, 0);
-CHECK_OFF(GgfxCmdDisposeSurface, surface_id, 8);
-CHECK_OFF(GgfxCmdDisposeSurface, reserved, 12);
+CHECK_OFF(GgfxCmdDisposeSurface, surface_handle, 8);
 
 CHECK_SIZE(GgfxPixelsRegion, 24);
 CHECK_OFF(GgfxPixelsRegion, rect, 0);
@@ -205,9 +242,16 @@ CHECK_OFF(GgfxCmdDrawTriangles, user_version, 56);
 CHECK_OFF(GgfxCmdDrawTriangles, internal_offset, 64);
 CHECK_OFF(GgfxCmdDrawTriangles, user_offset, 68);
 CHECK_OFF(GgfxCmdDrawTriangles, user_dwords, 72);
-CHECK_OFF(GgfxCmdDrawTriangles, reserved1, 76);
+CHECK_OFF(GgfxCmdDrawTriangles, render_state, 76);
 
-CHECK_SIZE(GgfxCmdSetDamage, 16);
+CHECK_SIZE(GgfxCmdSetDamage, 24);
 CHECK_OFF(GgfxCmdSetDamage, hdr, 0);
-CHECK_OFF(GgfxCmdSetDamage, surface_id, 8);
-CHECK_OFF(GgfxCmdSetDamage, count, 12);
+CHECK_OFF(GgfxCmdSetDamage, surface_handle, 8);
+CHECK_OFF(GgfxCmdSetDamage, count, 16);
+CHECK_OFF(GgfxCmdSetDamage, reserved, 20);
+
+CHECK_SIZE(GgfxCmdClearDepth, 32);
+CHECK_OFF(GgfxCmdClearDepth, hdr, 0);
+CHECK_OFF(GgfxCmdClearDepth, image_id, 8);
+CHECK_OFF(GgfxCmdClearDepth, depth, 12);
+CHECK_OFF(GgfxCmdClearDepth, rect, 16);

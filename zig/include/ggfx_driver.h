@@ -1,4 +1,4 @@
-/* ggfx_driver.h — C ABI contract for the ggfx Zig graphics driver (ABI v2).
+/* ggfx_driver.h — C ABI contract for the ggfx Zig graphics driver (ABI v3).
  *
  * 64-bit little-endian only (amd64 / arm64).
  * All exported functions use pointer and scalar arguments only (purego compatible).
@@ -30,6 +30,7 @@
  *    - ggfx_device_is_occluded
  *    - ggfx_surface_set_window_state
  *    - ggfx_surface_kept
+ *    - ggfx_surface_reset_kept
  *
  * 3. Render-serialized ([render-serialized] — externally serialized, never
  *    concurrent with another [render-serialized] call):
@@ -38,6 +39,7 @@
  *    - ggfx_create_shader
  *    - ggfx_read_pixels
  *    - ggfx_finish_forced_frame
+ *    - ggfx_device_trim
  *    - ggfx_debug_stats             (reads non-atomic render-serialized backend
  *                                    counters such as images.live,
  *                                    pipelines.liveCount(), submits, and draws;
@@ -90,15 +92,20 @@
  *      post-submit wait (notably GGFX_ERR_OUT_OF_MEMORY or GGFX_ERR_INTERNAL),
  *      internal device_lost may be latched and subsequent calls will report
  *      GGFX_ERR_DEVICE_LOST.
- *    - On mid-batch failure, uncommitted GPU command buffers and active vertex
- *      bindings are aborted. Under the current ABI v2 single-pass replayer,
- *      handles created by earlier commands in the failing batch (e.g.
- *      GGFX_OP_NEW_IMAGE / GGFX_OP_NEW_SCREEN_IMAGE) may remain registered in
- *      the backend handle tables (automatic HandleUndo rollback is planned for
- *      Wave 3 / ABI v3). Callers must treat handles from the failed batch as
- *      failed/unusable and clean them up—along with any unexecuted disposals—
- *      by issuing idempotent GGFX_OP_DISPOSE_* commands (disposal of an unknown
- *      handle is a no-op in the replayer) to prevent live-device resource leaks.
+ *    - On mid-batch failure, the ABI v3 two-phase transactional replayer
+ *      enforces the atomic non-creation invariant ("a failed batch creates no
+ *      persistent handles"):
+ *        * Pass 1 (zero-mutation preflight) validates the entire batch before
+ *          calling beginBatch; any structural, alignment, overflow, enum, or
+ *          handle-transition error fails with zero backend mutations.
+ *        * Pass 2 (execute + HandleUndo rollback) pre-reserves undo capacity
+ *          for OP_NEW_IMAGE / OP_NEW_SCREEN_IMAGE before beginBatch; if a
+ *          recoverable backend error occurs mid-batch (e.g. OutOfMemory or
+ *          SurfaceLost), abortBatch discards uncommitted GPU command buffers
+ *          and active vertex bindings, and newly registered image handles from
+ *          the failing batch are rolled back in reverse order via disposeImage.
+ *      Pending disposals remain idempotent (disposing an unknown handle is a
+ *      no-op) so callers may safely re-queue unexecuted disposals.
  *    - GGFX_ERR_SURFACE_LOST indicates a transient swapchain/drawable loss
  *      recoverable by recreating/resizing the screen image on a later frame.
  *    - GGFX_ERR_LEAK_DETECTED is returned exclusively by ggfx_device_destroy
@@ -115,7 +122,7 @@
 extern "C" {
 #endif
 
-#define GGFX_DRIVER_ABI_VERSION 2u
+#define GGFX_DRIVER_ABI_VERSION 3u
 
 /* Status codes
  *
@@ -126,10 +133,10 @@ extern "C" {
  *                                  remain valid afterward.
  *
  * Recoverable (device stays alive unless internal device_lost was latched on
- * uncertain submit/post-submit wait; uncommitted GPU batch state and active
- * vertex bindings are aborted, while under ABI v2 earlier handles from a
- * partially replayed batch may remain in tables until cleaned up with
- * idempotent GGFX_OP_DISPOSE_* — Wave 3 ABI v3 adds HandleUndo rollback):
+ * uncertain submit/post-submit wait; Pass 1 rejects invalid batches with zero
+ * backend mutation, and Pass 2 aborts uncommitted GPU batch state and rolls
+ * back newly created image handles via HandleUndo so failed batches leave no
+ * persistent handles):
  *   GGFX_ERR_INVALID_ARGUMENT    — Null/bad arguments or out-of-range parameters.
  *   GGFX_ERR_ABI_MISMATCH        — Caller ABI version != GGFX_DRIVER_ABI_VERSION.
  *   GGFX_ERR_BACKEND_UNAVAILABLE — Requested backend could not be initialized.
@@ -230,7 +237,26 @@ enum {
     GGFX_OP_DISPOSE_SURFACE  = 6,
     GGFX_OP_WRITE_PIXELS     = 7,
     GGFX_OP_DRAW_TRIANGLES   = 8,
-    GGFX_OP_SET_DAMAGE       = 9
+    GGFX_OP_SET_DAMAGE       = 9,
+    GGFX_OP_CLEAR_DEPTH      = 10
+};
+
+/* Depth comparison functions (GgfxRenderState.depth_func) */
+enum {
+    GGFX_DEPTH_FUNC_NONE          = 0,
+    GGFX_DEPTH_FUNC_LESS          = 1,
+    GGFX_DEPTH_FUNC_LESS_EQUAL    = 2,
+    GGFX_DEPTH_FUNC_GREATER       = 3,
+    GGFX_DEPTH_FUNC_GREATER_EQUAL = 4,
+    GGFX_DEPTH_FUNC_EQUAL         = 5,
+    GGFX_DEPTH_FUNC_ALWAYS        = 6
+};
+
+/* Face culling modes (GgfxRenderState.cull_mode) */
+enum {
+    GGFX_CULL_NONE  = 0,
+    GGFX_CULL_BACK  = 1,
+    GGFX_CULL_FRONT = 2
 };
 
 /* GgfxDeviceOptions.flags */
@@ -250,6 +276,7 @@ enum {
 #define GGFX_CAP_KEPT_SURFACES         (1u << 5)
 #define GGFX_CAP_DAMAGE_SURFACES       (1u << 6)
 #define GGFX_CAP_SHARED_UPLOAD_ARENA   (1u << 7)
+#define GGFX_CAP_SUPPORTS_3D           (1u << 8)
 
 /* GgfxUploadArena.flags */
 #define GGFX_ARENA_FLAG_GPU_MAPPED (1u << 0)
@@ -261,6 +288,14 @@ enum {
 
 /* GgfxShaderDesc.flags */
 #define GGFX_SHADER_FRAGMENT_READS_INTERNAL (1u << 0)
+#define GGFX_SHADER_IS_3D                   (1u << 1)
+#define GGFX_SHADER_VERTEX_READS_USER       (1u << 2)
+
+/* GgfxCmdNewImage.hdr.flags */
+#define GGFX_IMAGE_FLAG_DEPTH (1u << 0)
+
+/* GgfxCmdSetVertices.hdr.flags */
+#define GGFX_VERTICES_SHARED_ARENA (1u << 0)
 
 /* GgfxSurfaceDesc.flags */
 #define GGFX_SURFACE_TRANSPARENT (1u << 0)
@@ -303,6 +338,13 @@ typedef struct GgfxBlend {
     uint8_t op_a;
 } GgfxBlend;
 
+typedef struct GgfxRenderState {
+    uint8_t depth_func;
+    uint8_t depth_write;
+    uint8_t cull_mode;
+    uint8_t reserved;
+} GgfxRenderState;
+
 /* API structs */
 typedef struct GgfxDeviceOptions {
     uint32_t struct_size;
@@ -326,6 +368,9 @@ typedef struct GgfxDriverCaps {
     uint32_t color_space;
     uint32_t frames_in_flight;
     uint8_t  device_name[64];
+    uint64_t max_upload_arena_bytes;
+    uint32_t vertex_alignment;
+    uint32_t reserved0;
 } GgfxDriverCaps;
 
 typedef struct GgfxCmdHeader {
@@ -418,12 +463,29 @@ typedef struct GgfxUploadArena {
 } GgfxUploadArena;
 
 /* Command records (8-byte aligned inside GgfxBatch.cmds) */
-typedef struct GgfxCmdSetVertices {
-    GgfxCmdHeader   hdr;
+typedef struct GgfxVerticesHost {
     const float*    vertices;
     const uint32_t* indices;
-    uint32_t        vertex_float_count;
-    uint32_t        index_count;
+    uint64_t        reserved;
+} GgfxVerticesHost;
+
+typedef struct GgfxVerticesShared {
+    uint32_t arena_id;
+    uint32_t v_offset;
+    uint32_t v_bytes;
+    uint32_t i_offset;
+    uint32_t i_bytes;
+    uint32_t reserved;
+} GgfxVerticesShared;
+
+typedef struct GgfxCmdSetVertices {
+    GgfxCmdHeader hdr;
+    uint32_t      vertex_float_count;
+    uint32_t      index_count;
+    union {
+        GgfxVerticesHost   host;
+        GgfxVerticesShared shared;
+    } data;
 } GgfxCmdSetVertices;
 
 typedef struct GgfxCmdNewImage {
@@ -438,10 +500,11 @@ typedef struct GgfxCmdNewImage {
 
 typedef struct GgfxCmdNewScreenImage {
     GgfxCmdHeader hdr;
+    uint64_t      surface_handle;
     uint32_t      id;
-    uint32_t      surface_id;
     uint32_t      width;
     uint32_t      height;
+    uint32_t      reserved;
 } GgfxCmdNewScreenImage;
 
 typedef struct GgfxCmdDisposeImage {
@@ -458,8 +521,7 @@ typedef struct GgfxCmdDisposeShader {
 
 typedef struct GgfxCmdDisposeSurface {
     GgfxCmdHeader hdr;
-    uint32_t      surface_id;
-    uint32_t      reserved;
+    uint64_t      surface_handle;
 } GgfxCmdDisposeSurface;
 
 typedef struct GgfxPixelsRegion {
@@ -482,31 +544,43 @@ typedef struct GgfxDrawRegion {
 } GgfxDrawRegion;
 
 typedef struct GgfxCmdDrawTriangles {
-    GgfxCmdHeader hdr;
-    uint32_t      dst_id;
-    uint32_t      shader_id;
-    uint32_t      src_ids[4];
-    uint32_t      index_offset;
-    uint32_t      region_count;
-    GgfxBlend     blend;
-    uint16_t      reserved0;
-    uint64_t      internal_version;
-    uint64_t      user_version;
-    uint32_t      internal_offset;
-    uint32_t      user_offset;
-    uint32_t      user_dwords;
-    uint32_t      reserved1;
+    GgfxCmdHeader   hdr;
+    uint32_t        dst_id;
+    uint32_t        shader_id;
+    uint32_t        src_ids[4];
+    uint32_t        index_offset;
+    uint32_t        region_count;
+    GgfxBlend       blend;
+    uint16_t        reserved0;
+    uint64_t        internal_version;
+    uint64_t        user_version;
+    uint32_t        internal_offset;
+    uint32_t        user_offset;
+    uint32_t        user_dwords;
+    GgfxRenderState render_state;
     /* Followed by GgfxDrawRegion[region_count] */
 } GgfxCmdDrawTriangles;
 
 typedef struct GgfxCmdSetDamage {
     GgfxCmdHeader hdr;
-    uint32_t      surface_id;
+    uint64_t      surface_handle;
     uint32_t      count;
+    uint32_t      reserved;
     /* Followed by GgfxRect[count] (0 if count == GGFX_DAMAGE_FULL) */
 } GgfxCmdSetDamage;
 
-/* Exported functions (15)
+typedef struct GgfxCmdClearDepth {
+    GgfxCmdHeader hdr;
+    uint32_t      image_id;
+    float         depth;
+    GgfxRect      rect;
+} GgfxCmdClearDepth;
+
+/* Exported functions (17)
+ *
+ * Surface handles are 64-bit generational tokens:
+ *   surface_handle = ((uint64_t)generation << 32) | (uint64_t)slot_id
+ *   with generation >= 1 and slot_id >= 1 (0 is invalid).
  *
  * Thread affinity tags on each declaration below:
  *   [any-thread]        Safe to call concurrently from any thread.
@@ -533,20 +607,25 @@ GgfxStatus ggfx_device_destroy(GgfxDevice* dev, char* err, size_t cap);
 /* [any-thread] Configures main-thread presentation mode (atomic/synchronized). No-op if lost. */
 void       ggfx_device_set_main_thread_mode(GgfxDevice* dev, uint32_t mode);
 
-/* [render-serialized] Validates and replays a command batch, then flushes per flush_mode.
+/* [render-serialized] Waits for GPU idle and reclaims high-water backend memory caches/pools. */
+GgfxStatus ggfx_device_trim(GgfxDevice* dev, char* err, size_t cap);
+
+/* [render-serialized] Validates (Pass 1) and replays (Pass 2 + HandleUndo) a command batch,
+ * then flushes per flush_mode.
  * Surface resize (GGFX_OP_NEW_SCREEN_IMAGE) and disposal (GGFX_OP_DISPOSE_SURFACE)
  * execute strictly through this serialized command stream.
- * Pre-submit recoverable errors abort uncommitted batch state without latching device_lost;
- * uncertain submit/wait failures may latch internal device_lost even when returning a
- * non-DEVICE_LOST code such as GGFX_ERR_OUT_OF_MEMORY or GGFX_ERR_INTERNAL. */
+ * Pre-submit recoverable errors roll back newly created handles and abort uncommitted batch
+ * state without latching device_lost; uncertain submit/wait failures may latch internal
+ * device_lost even when returning a non-DEVICE_LOST code. */
 GgfxStatus ggfx_submit(GgfxDevice* dev, const GgfxBatch* batch, uint32_t flush_mode, GgfxSubmitResult* out_res, char* err, size_t cap);
 
 /* [render-serialized] Compiles and registers a shader under shader_id.
  * Recoverable errors (e.g. GGFX_ERR_SHADER_COMPILE, GGFX_ERR_OUT_OF_MEMORY) leave device alive. */
 GgfxStatus ggfx_create_shader(GgfxDevice* dev, uint32_t shader_id, const GgfxShaderDesc* desc, char* err, size_t cap);
 
-/* [render-serialized] Optionally submits pending (intermediate) and reads image pixels into regions. */
-GgfxStatus ggfx_read_pixels(GgfxDevice* dev, const GgfxBatch* pending, uint32_t image_id,
+/* [render-serialized] Reads image pixels into regions. Callers must flush any prior pending
+ * commands via ggfx_submit(GGFX_FLUSH_INTERMEDIATE) before calling ggfx_read_pixels. */
+GgfxStatus ggfx_read_pixels(GgfxDevice* dev, uint32_t image_id,
                             const GgfxReadRegion* regions, uint32_t region_count, char* err, size_t cap);
 
 /* [render-serialized] Completes a forced/synchronous frame (e.g. live-resize presentation barrier). */
@@ -559,15 +638,20 @@ GgfxStatus ggfx_present_on_main_thread(GgfxDevice* dev, char* err, size_t cap);
 /* [any-thread] Returns 1 if the device/window is currently occluded, 0 otherwise (or if lost). */
 uint32_t   ggfx_device_is_occluded(GgfxDevice* dev);
 
-/* [main-thread] Registers a native window surface under surface_id.
- * Subsequent resize/dispose of this surface occurs via ggfx_submit ([render-serialized]). */
-GgfxStatus ggfx_surface_create(GgfxDevice* dev, uint32_t surface_id, const GgfxSurfaceDesc* desc, GgfxSurfaceCaps* out_caps, char* err, size_t cap);
+/* [main-thread] Registers a native window surface and writes its 64-bit generational token to
+ * out_surface_handle. Subsequent resize/dispose executes via ggfx_submit ([render-serialized]). */
+GgfxStatus ggfx_surface_create(GgfxDevice* dev, const GgfxSurfaceDesc* desc,
+                               uint64_t* out_surface_handle, GgfxSurfaceCaps* out_caps, char* err, size_t cap);
 
-/* [any-thread] Updates host window state flags (GGFX_WINDOW_*) for surface_id. No-op if lost. */
-void       ggfx_surface_set_window_state(GgfxDevice* dev, uint32_t surface_id, uint32_t state_flags);
+/* [any-thread] Updates host window state flags (GGFX_WINDOW_*) for surface_handle. No-op if lost or stale. */
+void       ggfx_surface_set_window_state(GgfxDevice* dev, uint64_t surface_handle, uint32_t state_flags);
 
-/* [any-thread] Returns 1 if surface_id's last presented backbuffer contents were preserved, 0 otherwise. */
-uint32_t   ggfx_surface_kept(GgfxDevice* dev, uint32_t surface_id);
+/* [any-thread] Returns 1 if surface_handle's last presented backbuffer contents were preserved, 0 otherwise. */
+uint32_t   ggfx_surface_kept(GgfxDevice* dev, uint64_t surface_handle);
+
+/* [any-thread] Clears preserved backbuffer state for surface_handle so the next frame redraws fresh.
+ * No-op if lost or stale. */
+void       ggfx_surface_reset_kept(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [render-serialized] Snapshots non-atomic backend diagnostic counters into out.
  * Must not run concurrently with render execution; remains safe to call after device_lost. */

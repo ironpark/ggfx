@@ -33,7 +33,7 @@ const Image = struct {
     format: abi.PixelFormat,
     vk_format: vk.Format,
     is_screen: bool,
-    surface_id: u32,
+    surface_handle: u64,
     vk_image: vk.Image = .null_handle,
     alloc: memory_mod.Allocation = .{},
     sample_view: vk.ImageView = .null_handle,
@@ -281,7 +281,7 @@ pub const Backend = struct {
     in_render_pass: bool = false,
     current_dst_id: u32 = 0,
     current_dst_is_screen: bool = false,
-    current_dst_surface_id: u32 = 0,
+    current_dst_surface_handle: u64 = 0,
     current_dst_extent: vk.Extent2D = .{ .width = 0, .height = 0 },
 
     // Vertex / index upload state.
@@ -314,13 +314,13 @@ pub const Backend = struct {
     // Resource handle tables.
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(pipeline_mod.Shader) = .{},
-    surfaces: handles.HandleTable(*swapchain_mod.Surface) = .{},
+    surfaces: handles.SurfaceTable(*swapchain_mod.Surface) = .{},
     surfaces_lock: sync.Mutex = .{},
 
     readback: upload_mod.ReadbackBuffer = .{},
     readback_in_flight: bool = false,
     readback_offsets: std.ArrayList(u64) = .empty,
-    drawn_surfaces: std.ArrayList(u32) = .empty,
+    drawn_surfaces: std.ArrayList(u64) = .empty,
     acquired_in_batch: bool = false,
     device_lost: std.atomic.Value(bool) = .init(false),
     img_layout_undo: std.ArrayList(ImgLayoutUndo) = .empty,
@@ -402,6 +402,9 @@ pub const Backend = struct {
         );
 
         caps.flags |= abi.cap_shared_upload_arena;
+        caps.max_upload_arena_bytes = upload_arena.max_size;
+        caps.vertex_alignment = upload_arena.default_vertex_alignment;
+        caps.reserved0 = 0;
         return self;
     }
 
@@ -448,11 +451,9 @@ pub const Backend = struct {
 
         // Destroy all remaining live surfaces.
         self.surfaces_lock.lock();
-        for (self.surfaces.items.items) |*slot| {
-            if (slot.*) |surf| {
-                surf.deinit(gpa, &self.inst, &self.dev);
-                slot.* = null;
-            }
+        var surf_it = self.surfaces.iterator();
+        while (surf_it.next()) |entry| {
+            entry.value.*.deinit(gpa, &self.inst, &self.dev);
         }
         self.surfaces.deinit(gpa);
         self.surfaces_lock.unlock();
@@ -558,7 +559,7 @@ pub const Backend = struct {
         self.in_render_pass = false;
         self.current_dst_id = 0;
         self.current_dst_is_screen = false;
-        self.current_dst_surface_id = 0;
+        self.current_dst_surface_handle = 0;
         self.resetBindState();
         return entry.cb;
     }
@@ -571,7 +572,7 @@ pub const Backend = struct {
         self.in_render_pass = false;
         self.current_dst_id = 0;
         self.current_dst_is_screen = false;
-        self.current_dst_surface_id = 0;
+        self.current_dst_surface_handle = 0;
         // Vulkan graphics pipeline and descriptor-set bindings remain valid across render
         // passes within the same command buffer; invalidation is handled on CB begin/submit,
         // abortBatch, and resource disposal.
@@ -790,18 +791,32 @@ pub const Backend = struct {
         img.layout = .transfer_dst_optimal;
     }
 
-    fn addDrawnSurface(self: *Backend, surface_id: u32) Error!void {
-        for (self.drawn_surfaces.items) |sid| {
-            if (sid == surface_id) return;
+    fn addDrawnSurface(self: *Backend, surface_handle: u64) Error!void {
+        for (self.drawn_surfaces.items) |sh| {
+            if (sh == surface_handle) return;
         }
-        self.drawn_surfaces.append(self.gpa, surface_id) catch return error.OutOfMemory;
+        self.drawn_surfaces.append(self.gpa, surface_handle) catch return error.OutOfMemory;
     }
 
-    fn lookupSurface(self: *Backend, surface_id: u32) ?*swapchain_mod.Surface {
+    fn lookupSurface(self: *Backend, surface_handle: u64) ?*swapchain_mod.Surface {
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        const ptr = self.surfaces.getOpt(surface_id) orelse return null;
+        const ptr = self.surfaces.getOpt(surface_handle) orelse return null;
         return ptr.*;
+    }
+
+    pub fn hasImage(self: *const Backend, id: u32) bool {
+        return self.images.contains(id);
+    }
+
+    pub fn hasShader(self: *const Backend, id: u32) bool {
+        return self.shaders.contains(id);
+    }
+
+    pub fn hasSurface(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        return self.surfaces.contains(handle);
     }
 
     // -------------------------------------------------------------------------
@@ -820,7 +835,7 @@ pub const Backend = struct {
         self.in_render_pass = false;
         self.current_dst_id = 0;
         self.current_dst_is_screen = false;
-        self.current_dst_surface_id = 0;
+        self.current_dst_surface_handle = 0;
 
         switch (self.cb_phase.onAbort()) {
             .none => {},
@@ -1080,6 +1095,24 @@ pub const Backend = struct {
         self.vb_bound = false;
     }
 
+    pub fn setVerticesShared(
+        self: *Backend,
+        arena_id: u32,
+        v_offset: u32,
+        v_bytes: u32,
+        i_offset: u32,
+        i_bytes: u32,
+        diag: *Diag,
+    ) Error!void {
+        _ = self;
+        _ = arena_id;
+        _ = v_offset;
+        _ = i_offset;
+        if (v_bytes == 0 or i_bytes == 0) return;
+        diag.set("vulkan: shared-arena vertex binding is not yet implemented");
+        return error.Unsupported;
+    }
+
     pub fn newImage(
         self: *Backend,
         id: u32,
@@ -1088,8 +1121,13 @@ pub const Backend = struct {
         iw: u32,
         ih: u32,
         fmt: abi.PixelFormat,
+        with_depth: bool,
         diag: *Diag,
     ) Error!void {
+        if (with_depth) {
+            diag.set("vulkan: depth images are not yet implemented");
+            return error.Unsupported;
+        }
         if (w == 0 or h == 0 or w > self.dev.max_image_size or h > self.dev.max_image_size) {
             diag.print("vulkan: invalid image dimensions {d}x{d}", .{ w, h });
             return error.InvalidArgument;
@@ -1217,7 +1255,7 @@ pub const Backend = struct {
             .format = fmt,
             .vk_format = vk_fmt,
             .is_screen = false,
-            .surface_id = 0,
+            .surface_handle = 0,
             .vk_image = vk_img,
             .alloc = allocation,
             .sample_view = sample_view,
@@ -1230,7 +1268,7 @@ pub const Backend = struct {
     pub fn newScreenImage(
         self: *Backend,
         id: u32,
-        surface_id: u32,
+        surface_handle: u64,
         w: u32,
         h: u32,
         diag: *Diag,
@@ -1239,13 +1277,13 @@ pub const Backend = struct {
             diag.print("vulkan: invalid screen image dimensions {d}x{d}", .{ w, h });
             return error.InvalidArgument;
         }
-        const surf = self.lookupSurface(surface_id) orelse {
-            diag.print("vulkan: unknown surface_id {d}", .{surface_id});
+        const surf = self.lookupSurface(surface_handle) orelse {
+            diag.print("vulkan: unknown surface_handle 0x{x}", .{surface_handle});
             return error.UnknownHandle;
         };
 
         // End any open render pass and flush active CB if resizing an existing swapchain.
-        if (self.in_render_pass and self.current_dst_is_screen and self.current_dst_surface_id == surface_id) {
+        if (self.in_render_pass and self.current_dst_is_screen and self.current_dst_surface_handle == surface_handle) {
             self.endRenderPass();
         }
         if (surf.swapchain != .null_handle and (surf.extent.width != w or surf.extent.height != h or surf.needs_recreate or surf.suboptimal)) {
@@ -1270,7 +1308,7 @@ pub const Backend = struct {
             .format = .rgba8,
             .vk_format = surf.format,
             .is_screen = true,
-            .surface_id = surface_id,
+            .surface_handle = surface_handle,
         });
     }
 
@@ -1317,13 +1355,13 @@ pub const Backend = struct {
         frame.deferred_shaders.appendAssumeCapacity(sh);
     }
 
-    pub fn disposeSurface(self: *Backend, id: u32) Error!void {
-        if (self.lookupSurface(id) == null) return error.UnknownHandle;
+    pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
+        if (self.lookupSurface(handle) == null) return error.UnknownHandle;
 
-        if (self.in_render_pass and self.current_dst_is_screen and self.current_dst_surface_id == id) {
+        if (self.in_render_pass and self.current_dst_is_screen and self.current_dst_surface_handle == handle) {
             self.endRenderPass();
         }
-        // Flush any recorded command buffer and wait for the device to become idle while `id`
+        // Flush any recorded command buffer and wait for the device to become idle while `handle`
         // is still registered; if either fails, keep ownership registered and mark device lost.
         var none_diag = Diag.none();
         if (self.active_cb != null) {
@@ -1335,7 +1373,7 @@ pub const Backend = struct {
         };
 
         self.surfaces_lock.lock();
-        const surf = self.surfaces.remove(id) catch |err| {
+        const surf = self.surfaces.remove(handle) catch |err| {
             self.surfaces_lock.unlock();
             return err;
         };
@@ -1344,7 +1382,7 @@ pub const Backend = struct {
         // Remove from drawn_surfaces if present.
         var i: usize = 0;
         while (i < self.drawn_surfaces.items.len) {
-            if (self.drawn_surfaces.items[i] == id) {
+            if (self.drawn_surfaces.items[i] == handle) {
                 _ = self.drawn_surfaces.swapRemove(i);
             } else {
                 i += 1;
@@ -1582,8 +1620,8 @@ pub const Backend = struct {
         // Resolve destination target (if screen, lazily acquire swapchain image).
         var target_surf: ?*swapchain_mod.Surface = null;
         if (dst.is_screen) {
-            const surf = self.lookupSurface(dst.surface_id) orelse {
-                diag.print("vulkan: drawTriangles unknown surface {d}", .{dst.surface_id});
+            const surf = self.lookupSurface(dst.surface_handle) orelse {
+                diag.print("vulkan: drawTriangles unknown surface 0x{x}", .{dst.surface_handle});
                 return error.UnknownHandle;
             };
             const ok = try surf.acquireNextImage(
@@ -1651,7 +1689,7 @@ pub const Backend = struct {
                     surf.cleared = true;
                 }
                 surf.drawn = true;
-                try self.addDrawnSurface(dst.surface_id);
+                try self.addDrawnSurface(dst.surface_handle);
             } else {
                 if (dst.layout == .undefined) {
                     try self.recordImgLayoutUndo(dc.dst, dst.layout);
@@ -1697,7 +1735,7 @@ pub const Backend = struct {
             self.in_render_pass = true;
             self.current_dst_id = dc.dst;
             self.current_dst_is_screen = dst.is_screen;
-            self.current_dst_surface_id = dst.surface_id;
+            self.current_dst_surface_handle = dst.surface_handle;
             self.current_dst_extent = rp_extent;
             self.cache.scissor_valid = false;
         }
@@ -1887,9 +1925,18 @@ pub const Backend = struct {
         }
     }
 
-    pub fn setDamage(self: *Backend, surface_id: u32, rects: ?[]align(4) const abi.Rect) Error!void {
+    pub fn clearDepth(self: *Backend, id: u32, depth: f32, rect: abi.Rect, diag: *Diag) Error!void {
+        _ = self;
+        _ = id;
+        _ = depth;
+        _ = rect;
+        diag.set("vulkan: clearDepth is not yet implemented");
+        return error.Unsupported;
+    }
+
+    pub fn setDamage(self: *Backend, surface_handle: u64, rects: ?[]align(4) const abi.Rect) Error!void {
         _ = rects;
-        if (self.lookupSurface(surface_id) == null) return error.UnknownHandle;
+        if (self.lookupSurface(surface_handle) == null) return error.UnknownHandle;
     }
 
     pub fn createShader(self: *Backend, id: u32, desc: *const abi.ShaderDesc, diag: *Diag) Error!void {
@@ -2065,45 +2112,63 @@ pub const Backend = struct {
 
     pub fn createSurface(
         self: *Backend,
-        id: u32,
         desc: *const abi.SurfaceDesc,
         caps: *abi.SurfaceCaps,
         diag: *Diag,
-    ) Error!void {
-        if (id == 0) {
-            diag.set("vulkan: surface id must not be 0");
-            return error.InvalidArgument;
-        }
-
-        // Check for duplicate before allocating Vulkan surface.
-        self.surfaces_lock.lock();
-        const dup = self.surfaces.getOpt(id) != null;
-        self.surfaces_lock.unlock();
-        if (dup) {
-            diag.print("vulkan: duplicate surface id {d}", .{id});
-            return error.DuplicateHandle;
-        }
-
+    ) Error!u64 {
         const surf = try swapchain_mod.Surface.init(self.gpa, &self.inst, &self.dev, desc, caps, diag);
         errdefer surf.deinit(self.gpa, &self.inst, &self.dev);
 
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        try self.surfaces.put(self.gpa, id, surf);
+        return try self.surfaces.insert(self.gpa, surf);
     }
 
-    pub fn setWindowState(self: *Backend, id: u32, flags: u32) void {
+    pub fn setWindowState(self: *Backend, handle: u64, flags: u32) void {
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        if (self.surfaces.getOpt(id)) |slot| {
+        if (self.surfaces.getOpt(handle)) |slot| {
             slot.*.window_state.store(flags, .release);
         }
     }
 
-    pub fn surfaceKept(self: *Backend, id: u32) bool {
+    pub fn surfaceKept(self: *Backend, handle: u64) bool {
         _ = self;
-        _ = id;
+        _ = handle;
         return false;
+    }
+
+    pub fn surfaceResetKept(self: *Backend, handle: u64) void {
+        _ = self;
+        _ = handle;
+    }
+
+    pub fn trim(self: *Backend, diag: *Diag) Error!void {
+        if (self.active_cb != null) {
+            try self.submitActiveCommandBuffer(&.{}, diag);
+        }
+        self.dev.waitIdleChecked(diag) catch |err| {
+            self.markDeviceLost();
+            return err;
+        };
+        for (self.frames[0..self.frames_in_flight]) |*f| {
+            f.drainDeferred(self.gpa, &self.dev, &self.mem);
+            f.upload.reset(&self.dev, &self.mem, &self.shared_pool);
+        }
+        self.shared_pool.deinit(.{ .dev = &self.dev, .mem = &self.mem });
+        if (self.shared_upload_chunk) |chunk| {
+            upload_mod.destroyChunk(&self.dev, &self.mem, chunk);
+            self.shared_upload_chunk = null;
+            self.shared_arena_id = 0;
+            self.markAllDescsDirty();
+        }
+        self.readback.deinit(&self.dev, &self.mem);
+        self.current_vb = .null_handle;
+        self.current_vb_offset = 0;
+        self.current_ib = .null_handle;
+        self.current_ib_offset = 0;
+        self.vb_bound = false;
+        _ = self.mem.reclaimAllEmptyBlocks();
     }
 
     pub fn setMainThreadMode(self: *Backend, mode: u32) void {
@@ -2168,7 +2233,7 @@ pub const Backend = struct {
 
     pub fn stats(self: *Backend, out: *abi.DebugStats) void {
         self.surfaces_lock.lock();
-        const live_surfaces: u64 = self.surfaces.live;
+        const live_surfaces: u64 = self.surfaces.liveCount();
         self.surfaces_lock.unlock();
 
         out.* = .{

@@ -5,6 +5,16 @@
 pub const default_size: u64 = 4 << 20; // 4 MiB
 /// Largest arena a backend will allocate.
 pub const max_size: u64 = 256 << 20; // 256 MiB
+/// Default vertex offset alignment (bytes) reported in GgfxDriverCaps.vertex_alignment.
+pub const default_vertex_alignment: u32 = 16;
+
+/// Validates that `[offset, offset + bytes)` does not overflow u32, meets `alignment`
+/// (when `alignment > 1`), and fits within `capacity`.
+pub fn validateSharedRange(offset: u32, bytes: u32, alignment: u32, capacity: usize) bool {
+    if (alignment > 1 and (offset % alignment) != 0) return false;
+    const end = @import("std").math.add(u32, offset, bytes) catch return false;
+    return @as(usize, end) <= capacity;
+}
 
 /// Offset of `slice` inside the mapping `[base, base + cap)`, or null when any
 /// part of it lies outside.
@@ -164,4 +174,13 @@ test "rangeContainsAny detects live GPU addresses inside retired upload buffers"
     try std.testing.expect(rangeContainsAny(0x1000, 0x400, &.{ 0, 0x1000 }));
     try std.testing.expect(rangeContainsAny(0x1000, 0x400, &.{ 0x2000, 0x13FF }));
     try std.testing.expect(!rangeContainsAny(0x1000, 0, &.{0x1000}));
+}
+
+test "validateSharedRange checks alignment, u32 overflow, and capacity" {
+    const std = @import("std");
+    try std.testing.expect(validateSharedRange(0, 64, 16, 128));
+    try std.testing.expect(validateSharedRange(64, 64, 16, 128));
+    try std.testing.expect(!validateSharedRange(8, 64, 16, 128));
+    try std.testing.expect(!validateSharedRange(64, 65, 16, 128));
+    try std.testing.expect(!validateSharedRange(0xFFFF_FFF0, 0x20, 16, 0xFFFF_FFFF));
 }

@@ -3,11 +3,10 @@ const ggfx = @import("ggfx");
 const alloc = ggfx.alloc;
 const abi = ggfx.abi;
 const errors = ggfx.errors;
+const handles = ggfx.handles;
 const replayer = ggfx.replayer;
 const null_backend = ggfx.null_backend;
 const Diag = errors.Diag;
-
-const golden_batch_bytes = @embedFile("golden/batch_v1.bin");
 
 test "AllocatorState clean lifecycle reports ok" {
     var state: alloc.AllocatorState = .init;
@@ -51,18 +50,25 @@ test "C ABI device create/destroy lifecycle has zero leaks" {
     var caps: abi.DriverCaps = undefined;
     var err_buf: [256]u8 = undefined;
 
-    try std.testing.expectEqual(@as(u32, 2), ggfx.ggfx_abi_version());
+    try std.testing.expectEqual(@as(u32, 3), ggfx.ggfx_abi_version());
     try std.testing.expectEqual(
         abi.Status.ok,
         ggfx.ggfx_device_create(&opts, &dev, &caps, &err_buf, err_buf.len),
     );
     try std.testing.expect(dev != null);
     try std.testing.expectEqual(@as(u32, @sizeOf(abi.DriverCaps)), caps.struct_size);
+    try std.testing.expect((caps.flags & abi.cap_supports_3d) != 0);
+    try std.testing.expectEqual(ggfx.upload_arena.max_size, caps.max_upload_arena_bytes);
+    try std.testing.expectEqual(@as(u32, 16), caps.vertex_alignment);
 
     var stats: abi.DebugStats = undefined;
     try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_debug_stats(dev, &stats));
     try std.testing.expectEqual(@as(u64, 0), stats.live_images);
 
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_device_trim(dev, &err_buf, err_buf.len),
+    );
     try std.testing.expectEqual(
         abi.Status.ok,
         ggfx.ggfx_device_destroy(dev, &err_buf, err_buf.len),
@@ -93,13 +99,13 @@ test "C ABI device create rejects ABI mismatch" {
 }
 
 // =============================================================================
-// Wave 0 (§4.2.2): Deterministic OOM fault injection across null backend + replayer
+// Deterministic OOM fault injection across ABI v3 null backend + 2-phase replayer
 // =============================================================================
 
 const FixedBatchBuf = struct {
-    cmds: [2048]u8 align(16) = @splat(0),
+    cmds: [4096]u8 align(16) = @splat(0),
     cmds_len: usize = 0,
-    payload: [1024]u8 align(16) = @splat(0),
+    payload: [2048]u8 align(16) = @splat(0),
     payload_len: usize = 0,
     cmd_count: u32 = 0,
 
@@ -127,10 +133,40 @@ const FixedBatchBuf = struct {
                 .aux = 0,
                 .size = @sizeOf(abi.CmdSetVertices),
             },
-            .vertices = if (verts.len == 0) null else verts.ptr,
-            .indices = if (indices.len == 0) null else indices.ptr,
             .vertex_float_count = @intCast(verts.len),
             .index_count = @intCast(indices.len),
+            .data = .{ .host = .{
+                .vertices = if (verts.len == 0) null else verts.ptr,
+                .indices = if (indices.len == 0) null else indices.ptr,
+            } },
+        });
+        self.cmd_count += 1;
+    }
+
+    fn appendSetVerticesShared(
+        self: *FixedBatchBuf,
+        arena_id: u32,
+        v_offset: u32,
+        v_floats: u32,
+        i_offset: u32,
+        i_count: u32,
+    ) void {
+        self.appendStruct(abi.CmdSetVertices{
+            .hdr = .{
+                .op = @backingInt(abi.Op.set_vertices),
+                .flags = abi.vertices_shared_arena,
+                .aux = 0,
+                .size = @sizeOf(abi.CmdSetVertices),
+            },
+            .vertex_float_count = v_floats,
+            .index_count = i_count,
+            .data = .{ .shared = .{
+                .arena_id = arena_id,
+                .v_offset = v_offset,
+                .v_bytes = v_floats * @sizeOf(f32),
+                .i_offset = i_offset,
+                .i_bytes = i_count * @sizeOf(u32),
+            } },
         });
         self.cmd_count += 1;
     }
@@ -143,11 +179,12 @@ const FixedBatchBuf = struct {
         iw: u32,
         ih: u32,
         fmt: abi.PixelFormat,
+        with_depth: bool,
     ) void {
         self.appendStruct(abi.CmdNewImage{
             .hdr = .{
                 .op = @backingInt(abi.Op.new_image),
-                .flags = 0,
+                .flags = if (with_depth) abi.image_flag_depth else 0,
                 .aux = @intCast(@backingInt(fmt)),
                 .size = @sizeOf(abi.CmdNewImage),
             },
@@ -161,7 +198,7 @@ const FixedBatchBuf = struct {
         self.cmd_count += 1;
     }
 
-    fn appendNewScreenImage(self: *FixedBatchBuf, id: u32, surface_id: u32, w: u32, h: u32) void {
+    fn appendNewScreenImage(self: *FixedBatchBuf, id: u32, surface_handle: u64, w: u32, h: u32) void {
         self.appendStruct(abi.CmdNewScreenImage{
             .hdr = .{
                 .op = @backingInt(abi.Op.new_screen_image),
@@ -169,10 +206,11 @@ const FixedBatchBuf = struct {
                 .aux = 0,
                 .size = @sizeOf(abi.CmdNewScreenImage),
             },
+            .surface_handle = surface_handle,
             .id = id,
-            .surface_id = surface_id,
             .width = w,
             .height = h,
+            .reserved = 0,
         });
         self.cmd_count += 1;
     }
@@ -192,7 +230,22 @@ const FixedBatchBuf = struct {
         self.cmd_count += 1;
     }
 
-    fn appendSetDamage(self: *FixedBatchBuf, surface_id: u32, rects: ?[]const abi.Rect) void {
+    fn appendClearDepth(self: *FixedBatchBuf, image_id: u32, depth: f32, rect: abi.Rect) void {
+        self.appendStruct(abi.CmdClearDepth{
+            .hdr = .{
+                .op = @backingInt(abi.Op.clear_depth),
+                .flags = 0,
+                .aux = 0,
+                .size = @sizeOf(abi.CmdClearDepth),
+            },
+            .image_id = image_id,
+            .depth = depth,
+            .rect = rect,
+        });
+        self.cmd_count += 1;
+    }
+
+    fn appendSetDamage(self: *FixedBatchBuf, surface_handle: u64, rects: ?[]const abi.Rect) void {
         if (rects) |rs| {
             self.appendStruct(abi.CmdSetDamage{
                 .hdr = .{
@@ -201,8 +254,9 @@ const FixedBatchBuf = struct {
                     .aux = 0,
                     .size = @intCast(@sizeOf(abi.CmdSetDamage) + rs.len * @sizeOf(abi.Rect)),
                 },
-                .surface_id = surface_id,
+                .surface_handle = surface_handle,
                 .count = @intCast(rs.len),
+                .reserved = 0,
             });
             for (rs) |r| self.appendStruct(r);
         } else {
@@ -213,8 +267,9 @@ const FixedBatchBuf = struct {
                     .aux = 0,
                     .size = @sizeOf(abi.CmdSetDamage),
                 },
-                .surface_id = surface_id,
+                .surface_handle = surface_handle,
                 .count = abi.damage_full,
+                .reserved = 0,
             });
         }
         self.cmd_count += 1;
@@ -228,6 +283,7 @@ const FixedBatchBuf = struct {
         internal_off: u32,
         user_off: u32,
         user_dwords: u32,
+        render_state: abi.RenderState,
         regions: []const abi.DrawRegion,
     ) void {
         self.appendStruct(abi.CmdDrawTriangles{
@@ -249,7 +305,7 @@ const FixedBatchBuf = struct {
             .internal_offset = internal_off,
             .user_offset = user_off,
             .user_dwords = user_dwords,
-            .reserved1 = 0,
+            .render_state = render_state,
         });
         for (regions) |r| self.appendStruct(r);
         self.cmd_count += 1;
@@ -283,7 +339,7 @@ const FixedBatchBuf = struct {
         self.cmd_count += 1;
     }
 
-    fn appendDisposeSurface(self: *FixedBatchBuf, id: u32) void {
+    fn appendDisposeSurface(self: *FixedBatchBuf, surface_handle: u64) void {
         self.appendStruct(abi.CmdDisposeSurface{
             .hdr = .{
                 .op = @backingInt(abi.Op.dispose_surface),
@@ -291,8 +347,7 @@ const FixedBatchBuf = struct {
                 .aux = 0,
                 .size = @sizeOf(abi.CmdDisposeSurface),
             },
-            .surface_id = id,
-            .reserved = 0,
+            .surface_handle = surface_handle,
         });
         self.cmd_count += 1;
     }
@@ -310,80 +365,7 @@ const FixedBatchBuf = struct {
     }
 };
 
-const LifecycleFixture = struct {
-    verts: [8]f32 = .{ 0, 0, 1, 0, 0, 1, 1, 1 },
-    indices: [6]u32 = .{ 0, 1, 2, 0, 2, 3 },
-    expected_rgba: [16]u8 = undefined,
-    b1: FixedBatchBuf = .{},
-    b2: FixedBatchBuf = .{},
-
-    fn init(self: *LifecycleFixture) void {
-        for (&self.expected_rgba, 0..) |*b, i| b.* = @intCast(0x30 + i);
-        const a8_pix = [_]u8{ 0xA1, 0xA2, 0xA3, 0xA4 };
-        var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
-        internal_u[56] = 0x3f80_0000;
-        const user_u = [_]u32{ 11, 22, 33, 44 };
-
-        // Batch 1: setVertices -> newImage (RGBA8 & A8) -> newScreenImage -> writePixels ->
-        // setDamage (rects & full) -> drawTriangles -> present.
-        self.b1 = .{};
-        self.b1.appendSetVertices(&self.verts, &self.indices);
-        self.b1.appendNewImage(1, 8, 8, 16, 16, .rgba8);
-        self.b1.appendNewImage(5, 4, 4, 16, 16, .a8);
-        self.b1.appendNewScreenImage(12, 8, 64, 64);
-
-        const rgba_off = self.b1.appendPayload(&self.expected_rgba);
-        const a8_off = self.b1.appendPayload(&a8_pix);
-        self.b1.appendWritePixels(1, &.{.{
-            .rect = .{ .x0 = 1, .y0 = 1, .x1 = 3, .y1 = 3 },
-            .payload_offset = rgba_off,
-            .payload_len = self.expected_rgba.len,
-        }});
-        self.b1.appendWritePixels(5, &.{.{
-            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
-            .payload_offset = a8_off,
-            .payload_len = a8_pix.len,
-        }});
-
-        self.b1.appendSetDamage(8, &.{.{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }});
-        self.b1.appendSetDamage(8, null);
-
-        const int_off = self.b1.appendPayload(std.mem.sliceAsBytes(&internal_u));
-        const usr_off = self.b1.appendPayload(std.mem.sliceAsBytes(&user_u));
-        self.b1.appendDrawTriangles(
-            12,
-            6,
-            .{ 1, 5, 0, 0 },
-            int_off,
-            usr_off,
-            user_u.len,
-            &.{
-                .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, .index_count = 6, .reserved = 0 },
-                .{ .rect = .{ .x0 = 32, .y0 = 32, .x1 = 64, .y1 = 64 }, .index_count = 6, .reserved = 0 },
-            },
-        );
-
-        // Batch 2: grow image handle table again with a higher ID -> writePixels -> dispose all.
-        self.b2 = .{};
-        self.b2.appendNewImage(24, 4, 4, 8, 8, .rgba8);
-        const rgba2_off = self.b2.appendPayload(&self.expected_rgba);
-        self.b2.appendWritePixels(24, &.{.{
-            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
-            .payload_offset = rgba2_off,
-            .payload_len = self.expected_rgba.len,
-        }});
-        self.b2.appendDisposeImage(1);
-        self.b2.appendDisposeImage(5);
-        self.b2.appendDisposeImage(12);
-        self.b2.appendDisposeImage(24);
-        self.b2.appendDisposeShader(1);
-        self.b2.appendDisposeShader(6);
-        self.b2.appendDisposeSurface(1);
-        self.b2.appendDisposeSurface(8);
-    }
-};
-
-fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator, fx: *const LifecycleFixture) anyerror!void {
+fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator) anyerror!void {
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
@@ -402,7 +384,7 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator, fx: *const LifecycleF
     const be = try null_backend.Backend.init(gpa, &opts, &caps, &diag);
     defer be.deinit();
 
-    // Create two surfaces and two shaders at spaced IDs to force HandleTable allocation & growth.
+    // Create two surfaces and two shaders.
     const surf_desc = abi.SurfaceDesc{
         .struct_size = @sizeOf(abi.SurfaceDesc),
         .kind = @backingInt(abi.SurfaceKind.x11),
@@ -414,8 +396,8 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator, fx: *const LifecycleF
         .height_hint = 64,
     };
     var surf_caps: abi.SurfaceCaps = undefined;
-    try be.createSurface(1, &surf_desc, &surf_caps, &diag);
-    try be.createSurface(8, &surf_desc, &surf_caps, &diag);
+    const sh1 = try be.createSurface(&surf_desc, &surf_caps, &diag);
+    const sh2 = try be.createSurface(&surf_desc, &surf_caps, &diag);
 
     const vs = "vs";
     const fs = "fs";
@@ -424,7 +406,7 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator, fx: *const LifecycleF
         .format = @backingInt(abi.ShaderFormat.spirv),
         .texture_count = 2,
         .user_uniform_dwords = 4,
-        .flags = abi.shader_fragment_reads_internal,
+        .flags = abi.shader_fragment_reads_internal | abi.shader_is_3d | abi.shader_vertex_reads_user,
         .reserved = 0,
         .vertex = .{ .code = vs.ptr, .code_len = vs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
         .fragment = .{ .code = fs.ptr, .code_len = fs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
@@ -437,22 +419,93 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator, fx: *const LifecycleF
     try be.acquireUploadArena(4096, &arena, &diag);
     try be.acquireUploadArena(300 * 1024, &arena, &diag);
 
-    // Replay Batch 1 (create images/screen, writePixels, setDamage, drawTriangles, present).
+    var expected_rgba: [16]u8 = undefined;
+    for (&expected_rgba, 0..) |*b, i| b.* = @intCast(0x30 + i);
+    const a8_pix = [_]u8{ 0xA1, 0xA2, 0xA3, 0xA4 };
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    internal_u[56] = 0x3f80_0000;
+    const user_u = [_]u32{ 11, 22, 33, 44 };
+    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
+
+    // Batch 1: exercises all ABI v3 ops 1..10 (including SHARED_ARENA vertices, depth image,
+    // CLEAR_DEPTH, RenderState, 64-bit surface handles, present).
+    var b1 = FixedBatchBuf{};
+    b1.appendSetVertices(&verts, &indices);
+    b1.appendSetVerticesShared(arena.arena_id, 0, 8, 32, 6);
+    b1.appendNewImage(1, 8, 8, 16, 16, .rgba8, true);
+    b1.appendNewImage(5, 4, 4, 16, 16, .a8, false);
+    b1.appendNewScreenImage(12, sh2, 64, 64);
+    b1.appendClearDepth(1, 0.75, .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 });
+
+    const rgba_off = b1.appendPayload(&expected_rgba);
+    const a8_off = b1.appendPayload(&a8_pix);
+    b1.appendWritePixels(1, &.{.{
+        .rect = .{ .x0 = 1, .y0 = 1, .x1 = 3, .y1 = 3 },
+        .payload_offset = rgba_off,
+        .payload_len = expected_rgba.len,
+    }});
+    b1.appendWritePixels(5, &.{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
+        .payload_offset = a8_off,
+        .payload_len = a8_pix.len,
+    }});
+
+    b1.appendSetDamage(sh2, &.{.{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }});
+    b1.appendSetDamage(sh2, null);
+
+    const int_off = b1.appendPayload(std.mem.sliceAsBytes(&internal_u));
+    const usr_off = b1.appendPayload(std.mem.sliceAsBytes(&user_u));
+    b1.appendDrawTriangles(
+        1,
+        6,
+        .{ 5, 0, 0, 0 },
+        int_off,
+        usr_off,
+        user_u.len,
+        .{ .depth_func = @backingInt(abi.DepthFunc.less), .depth_write = 1, .cull_mode = @backingInt(abi.CullMode.back) },
+        &.{
+            .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 }, .index_count = 6, .reserved = 0 },
+        },
+    );
+    b1.appendDrawTriangles(
+        12,
+        6,
+        .{ 1, 5, 0, 0 },
+        int_off,
+        usr_off,
+        user_u.len,
+        .{},
+        &.{
+            .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, .index_count = 6, .reserved = 0 },
+            .{ .rect = .{ .x0 = 32, .y0 = 32, .x1 = 64, .y1 = 64 }, .index_count = 6, .reserved = 0 },
+        },
+    );
+
     var vertices_valid = false;
     var submit_res: abi.SubmitResult = undefined;
-    const batch1 = fx.b1.asBatch(1);
+    const batch1 = b1.asBatch(1);
+    const v1 = try replayer.validateBatch(gpa, be, &batch1, vertices_valid, &diag);
+    var undo1: replayer.HandleUndo = .{};
+    defer undo1.deinit(gpa);
+    try undo1.ensureCapacity(gpa, v1.new_image_count);
     try be.beginBatch(&diag);
-    replayer.replayWithState(be, &batch1, &vertices_valid, &diag) catch |err| {
+    replayer.executeBatch(be, &v1, &vertices_valid, &undo1, &diag) catch |err| {
         _ = be.abortBatch();
+        undo1.rollback(be);
         return err;
     };
     be.endBatch(.present, &submit_res, &diag) catch |err| {
         _ = be.abortBatch();
+        undo1.rollback(be);
         return err;
     };
     vertices_valid = false;
     try std.testing.expectEqual(@as(u32, 1), submit_res.presented_surfaces);
     try std.testing.expectEqual(@as(u64, 1), submit_res.completed_frames);
+    try std.testing.expect(be.surfaceKept(sh2));
+    be.surfaceResetKept(sh2);
+    try std.testing.expect(!be.surfaceKept(sh2));
 
     // Verify uploaded pixels via readPixels.
     var read_out: [16]u8 = @splat(0);
@@ -462,144 +515,62 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator, fx: *const LifecycleF
         .dst_len = read_out.len,
     }};
     try be.readPixels(1, &rr, &diag);
-    try std.testing.expectEqualSlices(u8, &fx.expected_rgba, &read_out);
+    try std.testing.expectEqualSlices(u8, &expected_rgba, &read_out);
 
-    // Replay Batch 2 (additional image creation/write + full disposal of every resource).
-    const batch2 = fx.b2.asBatch(2);
+    // Batch 2: create >16 images (spills HandleUndo to heap!) + dispose everything + trim.
+    var b2 = FixedBatchBuf{};
+    for (20..40) |id| {
+        b2.appendNewImage(@intCast(id), 4, 4, 8, 8, .rgba8, (id % 2) == 0);
+    }
+    for (20..40) |id| {
+        b2.appendDisposeImage(@intCast(id));
+    }
+    b2.appendDisposeImage(1);
+    b2.appendDisposeImage(5);
+    b2.appendDisposeImage(12);
+    b2.appendDisposeShader(1);
+    b2.appendDisposeShader(6);
+    b2.appendDisposeSurface(sh1);
+    b2.appendDisposeSurface(sh2);
+
+    const batch2 = b2.asBatch(2);
+    const v2 = try replayer.validateBatch(gpa, be, &batch2, vertices_valid, &diag);
+    var undo2: replayer.HandleUndo = .{};
+    defer undo2.deinit(gpa);
+    try undo2.ensureCapacity(gpa, v2.new_image_count);
     try be.beginBatch(&diag);
-    replayer.replayWithState(be, &batch2, &vertices_valid, &diag) catch |err| {
+    replayer.executeBatch(be, &v2, &vertices_valid, &undo2, &diag) catch |err| {
         _ = be.abortBatch();
+        undo2.rollback(be);
         return err;
     };
     be.endBatch(.end_frame, &submit_res, &diag) catch |err| {
         _ = be.abortBatch();
+        undo2.rollback(be);
         return err;
     };
+
+    try be.trim(&diag);
 
     var st: abi.DebugStats = undefined;
     be.stats(&st);
     try std.testing.expectEqual(@as(u64, 0), st.live_images);
     try std.testing.expectEqual(@as(u64, 0), st.live_shaders);
     try std.testing.expectEqual(@as(u64, 0), st.live_surfaces);
-    try std.testing.expectEqual(@as(u64, 2), st.draws);
+    try std.testing.expectEqual(@as(u64, 3), st.draws);
+    try std.testing.expectEqual(@as(u64, 1), be.depth_clears);
+    try std.testing.expectEqual(@as(u64, 1), be.trims);
 }
 
-test "null backend + replayer multi-command sequence has zero leaks under checkAllAllocationFailures" {
-    var fx = LifecycleFixture{};
-    fx.init();
-
+test "null backend + 2-phase replayer ABI v3 lifecycle has zero leaks under checkAllAllocationFailures" {
     try std.testing.checkAllAllocationFailures(
         std.testing.allocator,
         runNullBackendReplayerLifecycle,
-        .{&fx},
+        .{},
     );
 }
 
-const GoldenReplayFixture = struct {
-    cmds: []align(16) const u8,
-    payload: []align(16) const u8,
-    batch: abi.Batch,
-};
-
-fn runGoldenReplayOom(gpa: std.mem.Allocator, fx: *const GoldenReplayFixture) anyerror!void {
-    const opts = abi.DeviceOptions{
-        .struct_size = @sizeOf(abi.DeviceOptions),
-        .abi_version = abi.driver_abi_version,
-        .backend = @backingInt(abi.Backend.null),
-        .color_space = 1,
-        .flags = 0,
-        .frames_in_flight = 2,
-        .dx_feature_level = 0,
-        .main_thread_mode = 0,
-        .reserved = .{ 0, 0 },
-    };
-    var caps: abi.DriverCaps = undefined;
-    var err_buf: [256]u8 = undefined;
-    var diag = Diag.init(&err_buf, err_buf.len);
-
-    const be = try null_backend.Backend.init(gpa, &opts, &caps, &diag);
-    defer be.deinit();
-
-    const surf_desc = abi.SurfaceDesc{
-        .struct_size = @sizeOf(abi.SurfaceDesc),
-        .kind = @backingInt(abi.SurfaceKind.x11),
-        .flags = 0,
-        .reserved = 0,
-        .handle1 = 1,
-        .handle2 = 2,
-        .width_hint = 640,
-        .height_hint = 480,
-    };
-    var surf_caps: abi.SurfaceCaps = undefined;
-    try be.createSurface(10, &surf_desc, &surf_caps, &diag);
-
-    const vs = "vs";
-    const fs = "fs";
-    const shader_desc = abi.ShaderDesc{
-        .struct_size = @sizeOf(abi.ShaderDesc),
-        .format = @backingInt(abi.ShaderFormat.spirv),
-        .texture_count = 2,
-        .user_uniform_dwords = 4,
-        .flags = abi.shader_fragment_reads_internal,
-        .reserved = 0,
-        .vertex = .{ .code = vs.ptr, .code_len = vs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
-        .fragment = .{ .code = fs.ptr, .code_len = fs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
-    };
-    try be.createShader(7, &shader_desc, &diag);
-
-    // Pre-bind active vertices so the golden batch's indexed DRAW_TRIANGLES executes end-to-end.
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
-    const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
-    try be.beginBatch(&diag);
-    try be.setVertices(&verts, &indices, &diag);
-    replayer.replay(be, &fx.batch, &diag) catch |err| {
-        _ = be.abortBatch();
-        return err;
-    };
-    var res: abi.SubmitResult = undefined;
-    try be.endBatch(.present, &res, &diag);
-    try std.testing.expectEqual(@as(u64, 2), be.draws);
-}
-
-test "golden batch_v1.bin replay on null backend has zero leaks under checkAllAllocationFailures" {
-    const gpa = std.testing.allocator;
-    const cmd_count = std.mem.readInt(u32, golden_batch_bytes[8..12], .little);
-    const cmds_len: usize = @intCast(std.mem.readInt(u64, golden_batch_bytes[16..24], .little));
-    const payload_len: usize = @intCast(std.mem.readInt(u64, golden_batch_bytes[24..32], .little));
-    const sequence = std.mem.readInt(u64, golden_batch_bytes[32..40], .little);
-    const cmds_aligned = (cmds_len + 15) & ~@as(usize, 15);
-    const pay_start = 48 + cmds_aligned;
-
-    const cmds_buf = try gpa.alignedAlloc(u8, .@"16", cmds_len);
-    defer gpa.free(cmds_buf);
-    @memcpy(cmds_buf, golden_batch_bytes[48 .. 48 + cmds_len]);
-
-    const payload_buf = try gpa.alignedAlloc(u8, .@"16", payload_len);
-    defer gpa.free(payload_buf);
-    @memcpy(payload_buf, golden_batch_bytes[pay_start .. pay_start + payload_len]);
-
-    const fx = GoldenReplayFixture{
-        .cmds = cmds_buf,
-        .payload = payload_buf,
-        .batch = .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = cmd_count,
-            .cmds = cmds_buf.ptr,
-            .cmds_len = cmds_len,
-            .payload = payload_buf.ptr,
-            .payload_len = payload_len,
-            .sequence = sequence,
-        },
-    };
-
-    try std.testing.checkAllAllocationFailures(
-        std.testing.allocator,
-        runGoldenReplayOom,
-        .{&fx},
-    );
-}
-
-test "null backend remains usable after recoverable mid-batch OOM and frees all memory" {
+test "Pass 2 HandleUndo rolls back all newly created images on mid-batch OOM with zero leaks" {
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
@@ -623,39 +594,59 @@ test "null backend remains usable after recoverable mid-batch OOM and frees all 
         const be = try null_backend.Backend.init(gpa, &opts, &caps, &diag);
         errdefer be.deinit();
 
-        // Create image 1 cleanly before arming OOM.
-        try be.newImage(1, 4, 4, 8, 8, .rgba8, &diag);
+        // Pre-existing live image 1 must survive any failed batch untouched.
+        try be.newImage(1, 4, 4, 8, 8, .rgba8, false, &diag);
 
-        // Arm OOM at `fail_offset` allocations into newImage(20, ...) and disable in-place
-        // resize/remap so HandleTable growth always hits alloc and both pixels + images.put
-        // failure points are deterministically exercised.
+        // Arm OOM at `fail_offset` allocations during a multi-image batch (creates 10, 11, 20 with depth).
         failing.fail_index = failing.alloc_index + fail_offset;
         failing.resize_fail_index = failing.resize_index;
 
         var bb = FixedBatchBuf{};
-        bb.appendNewImage(20, 8, 8, 16, 16, .rgba8);
+        bb.appendNewImage(10, 4, 4, 8, 8, .rgba8, false);
+        bb.appendNewImage(11, 4, 4, 8, 8, .a8, true);
+        bb.appendNewImage(20, 8, 8, 16, 16, .rgba8, true);
         const oom_batch = bb.asBatch(1);
         var vv = false;
-        try be.beginBatch(&diag);
-        const replay_res = replayer.replayWithState(be, &oom_batch, &vv, &diag);
 
-        // Restore both alloc and resize failure indices before recovery and teardown.
+        const replay_res: errors.Error!void = blk: {
+            const validated = replayer.validateBatch(gpa, be, &oom_batch, vv, &diag) catch |e| break :blk e;
+            var undo: replayer.HandleUndo = .{};
+            defer undo.deinit(gpa);
+            undo.ensureCapacity(gpa, validated.new_image_count) catch |e| break :blk e;
+            be.beginBatch(&diag) catch |e| break :blk e;
+            replayer.executeBatch(be, &validated, &vv, &undo, &diag) catch |e| {
+                _ = be.abortBatch();
+                undo.rollback(be);
+                break :blk e;
+            };
+            var res: abi.SubmitResult = undefined;
+            be.endBatch(.end_frame, &res, &diag) catch |e| {
+                _ = be.abortBatch();
+                undo.rollback(be);
+                break :blk e;
+            };
+        };
+
+        // Restore allocator before assertions, recovery, and teardown.
         failing.fail_index = std.math.maxInt(usize);
         failing.resize_fail_index = std.math.maxInt(usize);
 
         if (replay_res) |_| {
-            var res: abi.SubmitResult = undefined;
-            try be.endBatch(.end_frame, &res, &diag);
+            var st: abi.DebugStats = undefined;
+            be.stats(&st);
+            try std.testing.expectEqual(@as(u64, 4), st.live_images);
 
             var dispose_bb = FixedBatchBuf{};
             dispose_bb.appendDisposeImage(1);
+            dispose_bb.appendDisposeImage(10);
+            dispose_bb.appendDisposeImage(11);
             dispose_bb.appendDisposeImage(20);
             const dispose_batch = dispose_bb.asBatch(2);
             try be.beginBatch(&diag);
-            try replayer.replayWithState(be, &dispose_batch, &vv, &diag);
+            try replayer.replayWithState(gpa, be, &dispose_batch, &vv, &diag);
+            var res: abi.SubmitResult = undefined;
             try be.endBatch(.end_frame, &res, &diag);
 
-            var st: abi.DebugStats = undefined;
             be.stats(&st);
             try std.testing.expectEqual(@as(u64, 0), st.live_images);
 
@@ -667,24 +658,31 @@ test "null backend remains usable after recoverable mid-batch OOM and frees all 
             try std.testing.expectEqual(error.OutOfMemory, err);
             oom_points_tested += 1;
 
-            // Recoverable OOM during replay must NOT latch device-lost.
-            try std.testing.expect(!be.abortBatch());
             try std.testing.expect(!be.isDeviceLost());
 
-            // Existing live image 1 must remain intact and image 20 must not be registered.
+            // Atomic non-creation invariant: ONLY pre-existing image 1 may be live;
+            // images 10, 11, and 20 MUST all be rolled back!
             var st_mid: abi.DebugStats = undefined;
             be.stats(&st_mid);
             try std.testing.expectEqual(@as(u64, 1), st_mid.live_images);
+            try std.testing.expect(be.hasImage(1));
+            try std.testing.expect(!be.hasImage(10));
+            try std.testing.expect(!be.hasImage(11));
+            try std.testing.expect(!be.hasImage(20));
 
-            // Recovery: retry creating image 20 and dispose all live images cleanly.
+            // Recovery: retry the exact same IDs (10, 11, 20) cleanly and dispose all.
             var retry_bb = FixedBatchBuf{};
-            retry_bb.appendNewImage(20, 8, 8, 16, 16, .rgba8);
+            retry_bb.appendNewImage(10, 4, 4, 8, 8, .rgba8, false);
+            retry_bb.appendNewImage(11, 4, 4, 8, 8, .a8, true);
+            retry_bb.appendNewImage(20, 8, 8, 16, 16, .rgba8, true);
             retry_bb.appendDisposeImage(1);
+            retry_bb.appendDisposeImage(10);
+            retry_bb.appendDisposeImage(11);
             retry_bb.appendDisposeImage(20);
             const retry_batch = retry_bb.asBatch(2);
             var res: abi.SubmitResult = undefined;
             try be.beginBatch(&diag);
-            try replayer.replayWithState(be, &retry_batch, &vv, &diag);
+            try replayer.replayWithState(gpa, be, &retry_batch, &vv, &diag);
             try be.endBatch(.end_frame, &res, &diag);
 
             var st: abi.DebugStats = undefined;
@@ -697,6 +695,6 @@ test "null backend remains usable after recoverable mid-batch OOM and frees all 
         }
     }
 
-    // Both allocation sites inside newImage (pixels + images.put table growth) must be exercised.
-    try std.testing.expect(oom_points_tested >= 2);
+    // Multiple allocation sites across images 10, 11 (pixels + depth), and 20 (pixels + depth + table growth).
+    try std.testing.expect(oom_points_tested >= 5);
 }

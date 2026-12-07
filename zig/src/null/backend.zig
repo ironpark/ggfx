@@ -19,9 +19,11 @@ const Image = struct {
     internal_width: u32,
     internal_height: u32,
     format: abi.PixelFormat,
+    with_depth: bool,
     is_screen: bool,
-    surface_id: u32,
+    surface_handle: u64,
     pixels: []u8,
+    depth_pixels: []f32,
 };
 
 const Shader = struct {
@@ -36,7 +38,9 @@ const Surface = struct {
     flags: u32,
     handle1: u64,
     handle2: u64,
+    window_state: u32 = 0,
     drawn: bool = false,
+    kept: bool = false,
 };
 
 /// Reference GPU-less backend for cross-OS testing, ABI validation, and CI.
@@ -44,7 +48,7 @@ pub const Backend = struct {
     gpa: Allocator,
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(Shader) = .{},
-    surfaces: handles.HandleTable(Surface) = .{},
+    surfaces: handles.SurfaceTable(Surface) = .{},
     surfaces_lock: sync.Mutex = .{},
 
     cache: state_cache.BindCache = .{},
@@ -52,8 +56,11 @@ pub const Backend = struct {
 
     occluded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
+    begin_batch_calls: u64 = 0,
     submits: u64 = 0,
     draws: u64 = 0,
+    depth_clears: u64 = 0,
+    trims: u64 = 0,
     binds_skipped: u64 = 0,
     uploaded_bytes: u64 = 0,
     completed_frames: u64 = 0,
@@ -63,6 +70,7 @@ pub const Backend = struct {
     has_vertices: bool = false,
     device_lost: std.atomic.Value(bool) = .init(false),
     fail_next_end_batch: ?struct { err: Error, mark_lost: bool } = null,
+    fail_nth_new_image: ?struct { countdown: u32, err: Error } = null,
 
     pub fn init(gpa: Allocator, opts: *const abi.DeviceOptions, caps: *abi.DriverCaps, diag: *Diag) Error!*Backend {
         _ = diag;
@@ -73,16 +81,23 @@ pub const Backend = struct {
 
         caps.* = std.mem.zeroes(abi.DriverCaps);
         caps.struct_size = @sizeOf(abi.DriverCaps);
-        caps.backend = @intFromEnum(abi.Backend.null);
+        caps.backend = @backingInt(abi.Backend.null);
         caps.max_image_size = max_image_size;
-        caps.flags = abi.cap_supports_a8 | abi.cap_shared_upload_arena;
-        caps.shader_format = @intFromEnum(abi.ShaderFormat.spirv);
+        caps.flags = abi.cap_supports_a8 |
+            abi.cap_kept_surfaces |
+            abi.cap_damage_surfaces |
+            abi.cap_shared_upload_arena |
+            abi.cap_supports_3d;
+        caps.shader_format = @backingInt(abi.ShaderFormat.spirv);
         caps.shader_version = 10;
         caps.color_space = opts.color_space;
         caps.frames_in_flight = if (opts.frames_in_flight == 3) 3 else 2;
         const name = "ggfx-null";
         @memcpy(caps.device_name[0..name.len], name);
         caps.device_name[name.len] = 0;
+        caps.max_upload_arena_bytes = upload_arena.max_size;
+        caps.vertex_alignment = upload_arena.default_vertex_alignment;
+        caps.reserved0 = 0;
 
         return self;
     }
@@ -92,6 +107,7 @@ pub const Backend = struct {
         for (self.images.items.items) |*slot| {
             if (slot.*) |img| {
                 if (img.pixels.len > 0) gpa.free(img.pixels);
+                if (img.depth_pixels.len > 0) gpa.free(img.depth_pixels);
                 slot.* = null;
             }
         }
@@ -111,8 +127,23 @@ pub const Backend = struct {
         gpa.destroy(self);
     }
 
+    pub fn hasImage(self: *const Backend, id: u32) bool {
+        return self.images.contains(id);
+    }
+
+    pub fn hasShader(self: *const Backend, id: u32) bool {
+        return self.shaders.contains(id);
+    }
+
+    pub fn hasSurface(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        return self.surfaces.contains(handle);
+    }
+
     pub fn beginBatch(self: *Backend, diag: *Diag) Error!void {
         _ = diag;
+        self.begin_batch_calls += 1;
         self.cache.reset();
         self.has_drawn = false;
     }
@@ -146,12 +177,12 @@ pub const Backend = struct {
             .present => {
                 var presented: u32 = 0;
                 self.surfaces_lock.lock();
-                for (self.surfaces.items.items) |*slot| {
-                    if (slot.*) |*surf| {
-                        if (surf.drawn) {
-                            surf.drawn = false;
-                            presented += 1;
-                        }
+                var it = self.surfaces.iterator();
+                while (it.next()) |entry| {
+                    if (entry.value.drawn) {
+                        entry.value.drawn = false;
+                        entry.value.kept = true;
+                        presented += 1;
                     }
                 }
                 self.surfaces_lock.unlock();
@@ -175,6 +206,33 @@ pub const Backend = struct {
         self.has_vertices = true;
     }
 
+    pub fn setVerticesShared(
+        self: *Backend,
+        arena_id: u32,
+        v_offset: u32,
+        v_bytes: u32,
+        i_offset: u32,
+        i_bytes: u32,
+        diag: *Diag,
+    ) Error!void {
+        if (v_bytes == 0 or i_bytes == 0) return;
+        if (self.shared_arena.len == 0 or arena_id == 0 or arena_id != self.shared_arena_id) {
+            diag.print("null: invalid or stale shared upload arena_id {d}", .{arena_id});
+            return error.InvalidArgument;
+        }
+        if (!upload_arena.validateSharedRange(v_offset, v_bytes, upload_arena.default_vertex_alignment, self.shared_arena.len)) {
+            diag.set("null: shared vertex slice misaligned or out of arena bounds");
+            return error.InvalidArgument;
+        }
+        if (!upload_arena.validateSharedRange(i_offset, i_bytes, @alignOf(u32), self.shared_arena.len)) {
+            diag.set("null: shared index slice misaligned or out of arena bounds");
+            return error.InvalidArgument;
+        }
+        self.uploaded_bytes += @as(u64, v_bytes) + @as(u64, i_bytes);
+        self.cache.vertex_buffer = @intFromPtr(self.shared_arena.ptr) + v_offset;
+        self.has_vertices = true;
+    }
+
     pub fn newImage(
         self: *Backend,
         id: u32,
@@ -183,8 +241,18 @@ pub const Backend = struct {
         iw: u32,
         ih: u32,
         fmt: abi.PixelFormat,
+        with_depth: bool,
         diag: *Diag,
     ) Error!void {
+        if (self.fail_nth_new_image) |*f| {
+            if (f.countdown == 0) {
+                const err = f.err;
+                self.fail_nth_new_image = null;
+                diag.set("null: injected newImage failure");
+                return err;
+            }
+            f.countdown -= 1;
+        }
         if (w == 0 or h == 0 or w > max_image_size or h > max_image_size) {
             diag.print("invalid image dimensions {d}x{d}", .{ w, h });
             return error.InvalidArgument;
@@ -203,22 +271,33 @@ pub const Backend = struct {
         errdefer self.gpa.free(pixels);
         @memset(pixels, 0);
 
+        const depth_pixels: []f32 = if (with_depth) blk: {
+            const depth_count_u64 = @as(u64, internal_w) * @as(u64, internal_h);
+            const depth_count = std.math.cast(usize, depth_count_u64) orelse return error.OutOfMemory;
+            const buf = self.gpa.alloc(f32, depth_count) catch return error.OutOfMemory;
+            @memset(buf, 1.0);
+            break :blk buf;
+        } else &.{};
+        errdefer if (depth_pixels.len > 0) self.gpa.free(depth_pixels);
+
         try self.images.put(self.gpa, id, .{
             .width = w,
             .height = h,
             .internal_width = internal_w,
             .internal_height = internal_h,
             .format = fmt,
+            .with_depth = with_depth,
             .is_screen = false,
-            .surface_id = 0,
+            .surface_handle = 0,
             .pixels = pixels,
+            .depth_pixels = depth_pixels,
         });
     }
 
     pub fn newScreenImage(
         self: *Backend,
         id: u32,
-        surface_id: u32,
+        surface_handle: u64,
         w: u32,
         h: u32,
         diag: *Diag,
@@ -228,10 +307,10 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
         self.surfaces_lock.lock();
-        const has_surf = self.surfaces.getOpt(surface_id) != null;
+        const has_surf = self.surfaces.contains(surface_handle);
         self.surfaces_lock.unlock();
         if (!has_surf) {
-            diag.print("unknown surface_id {d}", .{surface_id});
+            diag.print("unknown surface_handle 0x{x}", .{surface_handle});
             return error.UnknownHandle;
         }
 
@@ -241,15 +320,18 @@ pub const Backend = struct {
             .internal_width = w,
             .internal_height = h,
             .format = .rgba8,
+            .with_depth = false,
             .is_screen = true,
-            .surface_id = surface_id,
+            .surface_handle = surface_handle,
             .pixels = &.{},
+            .depth_pixels = &.{},
         });
     }
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
         const img = try self.images.remove(id);
         if (img.pixels.len > 0) self.gpa.free(img.pixels);
+        if (img.depth_pixels.len > 0) self.gpa.free(img.depth_pixels);
         self.cache.reset();
         self.has_drawn = false;
     }
@@ -259,10 +341,10 @@ pub const Backend = struct {
         self.cache.pipeline = 0;
     }
 
-    pub fn disposeSurface(self: *Backend, id: u32) Error!void {
+    pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        _ = try self.surfaces.remove(id);
+        _ = try self.surfaces.remove(handle);
     }
 
     pub fn writePixels(
@@ -307,6 +389,37 @@ pub const Backend = struct {
         }
     }
 
+    pub fn clearDepth(
+        self: *Backend,
+        id: u32,
+        depth: f32,
+        rect: abi.Rect,
+        diag: *Diag,
+    ) Error!void {
+        if (!(depth >= 0.0 and depth <= 1.0)) {
+            diag.set("null: clearDepth depth must be finite in [0, 1]");
+            return error.InvalidArgument;
+        }
+        const img = try self.images.get(id);
+        if (!img.with_depth or img.depth_pixels.len == 0) {
+            diag.print("null: clearDepth called on image {d} without depth buffer", .{id});
+            return error.InvalidArgument;
+        }
+        const bounds = rect.validate(img.internal_width, img.internal_height) orelse {
+            diag.set("null: clearDepth rect out of image bounds");
+            return error.InvalidArgument;
+        };
+        if (bounds.dx == 0 or bounds.dy == 0) return;
+
+        const stride: usize = img.internal_width;
+        var row: usize = 0;
+        while (row < bounds.dy) : (row += 1) {
+            const row_start = (@as(usize, bounds.y0) + row) * stride + bounds.x0;
+            @memset(img.depth_pixels[row_start .. row_start + bounds.dx], depth);
+        }
+        self.depth_clears += 1;
+    }
+
     pub fn drawTriangles(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
         const dst = self.images.get(dc.dst) catch {
             diag.print("drawTriangles: unknown dst image {d}", .{dc.dst});
@@ -316,6 +429,10 @@ pub const Backend = struct {
             diag.print("drawTriangles: unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
         };
+        if ((dc.render_state.depth_func != @backingInt(abi.DepthFunc.none) or dc.render_state.depth_write != 0) and !dst.with_depth) {
+            diag.print("null: depth test/write requires image {d} with GGFX_IMAGE_FLAG_DEPTH", .{dc.dst});
+            return error.InvalidArgument;
+        }
         for (dc.srcs) |src_id| {
             if (src_id == 0) continue;
             if (src_id == dc.dst) {
@@ -346,14 +463,14 @@ pub const Backend = struct {
 
         if (dst.is_screen) {
             self.surfaces_lock.lock();
-            if (self.surfaces.getOpt(dst.surface_id)) |surf| {
+            if (self.surfaces.getOpt(dst.surface_handle)) |surf| {
                 surf.drawn = true;
             }
             self.surfaces_lock.unlock();
         }
 
         // Track bind cache hits to exercise and verify state caching behavior.
-        const pipe_key = packPipelineKey(dc.shader, dc.blend);
+        const pipe_key = packPipelineKey(dc.shader, dc.blend, dc.render_state);
         if (self.cache.pipeline == pipe_key) {
             self.binds_skipped += 1;
         } else {
@@ -414,11 +531,11 @@ pub const Backend = struct {
         self.has_drawn = true;
     }
 
-    pub fn setDamage(self: *Backend, surface_id: u32, rects: ?[]align(4) const abi.Rect) Error!void {
+    pub fn setDamage(self: *Backend, surface_handle: u64, rects: ?[]align(4) const abi.Rect) Error!void {
         _ = rects;
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        _ = try self.surfaces.get(surface_id);
+        _ = try self.surfaces.get(surface_handle);
     }
 
     pub fn createShader(self: *Backend, id: u32, desc: *const abi.ShaderDesc, diag: *Diag) Error!void {
@@ -496,12 +613,11 @@ pub const Backend = struct {
 
     pub fn createSurface(
         self: *Backend,
-        id: u32,
         desc: *const abi.SurfaceDesc,
         caps: *abi.SurfaceCaps,
         diag: *Diag,
-    ) Error!void {
-        switch (@as(abi.SurfaceKind, @enumFromInt(desc.kind))) {
+    ) Error!u64 {
+        switch (@as(abi.SurfaceKind, @fromBackingInt(@intCast(desc.kind)))) {
             .nsview, .hwnd, .x11, .wayland => {},
             _ => {
                 diag.print("unknown surface kind {d}", .{desc.kind});
@@ -510,7 +626,7 @@ pub const Backend = struct {
         }
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        try self.surfaces.put(self.gpa, id, .{
+        const handle = try self.surfaces.insert(self.gpa, .{
             .kind = desc.kind,
             .flags = desc.flags,
             .handle1 = desc.handle1,
@@ -519,22 +635,39 @@ pub const Backend = struct {
 
         caps.* = .{
             .struct_size = @sizeOf(abi.SurfaceCaps),
-            .flags = 0,
-            .native_format = @intFromEnum(abi.NativeFormat.rgba8),
+            .flags = abi.surface_cap_kept | abi.surface_cap_damage | abi.surface_cap_window_state,
+            .native_format = @backingInt(abi.NativeFormat.rgba8),
             .reserved = 0,
         };
+        return handle;
     }
 
-    pub fn setWindowState(self: *Backend, id: u32, flags: u32) void {
-        _ = self;
-        _ = id;
-        _ = flags;
+    pub fn setWindowState(self: *Backend, handle: u64, flags: u32) void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        if (self.surfaces.getOpt(handle)) |surf| {
+            surf.window_state = flags;
+            if ((flags & abi.window_hidden) != 0) {
+                surf.kept = false;
+            }
+        }
     }
 
-    pub fn surfaceKept(self: *Backend, id: u32) bool {
-        _ = self;
-        _ = id;
+    pub fn surfaceKept(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        if (self.surfaces.getOpt(handle)) |surf| {
+            return surf.kept;
+        }
         return false;
+    }
+
+    pub fn surfaceResetKept(self: *Backend, handle: u64) void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        if (self.surfaces.getOpt(handle)) |surf| {
+            surf.kept = false;
+        }
     }
 
     pub fn setMainThreadMode(self: *Backend, mode: u32) void {
@@ -548,7 +681,7 @@ pub const Backend = struct {
 
     pub fn stats(self: *Backend, out: *abi.DebugStats) void {
         self.surfaces_lock.lock();
-        const live_surfaces: u64 = self.surfaces.live;
+        const live_surfaces: u64 = self.surfaces.liveCount();
         self.surfaces_lock.unlock();
 
         out.* = .{
@@ -592,15 +725,31 @@ pub const Backend = struct {
             .reserved = 0,
         };
     }
+
+    pub fn trim(self: *Backend, diag: *Diag) Error!void {
+        _ = diag;
+        self.cache.reset();
+        self.has_drawn = false;
+        self.has_vertices = false;
+        if (self.shared_arena.len > 0) {
+            self.gpa.free(self.shared_arena);
+            self.shared_arena = &.{};
+            self.shared_arena_id = 0;
+        }
+        self.trims += 1;
+    }
 };
 
-fn packPipelineKey(shader_id: u32, blend: abi.Blend) usize {
+fn packPipelineKey(shader_id: u32, blend: abi.Blend, render_state: abi.RenderState) usize {
     var h: u64 = shader_id;
     h = (h << 8) | blend.src_rgb;
     h = (h << 8) | blend.src_a;
     h = (h << 8) | blend.dst_rgb;
     h = (h << 8) | blend.dst_a;
     h ^= (@as(u64, blend.op_rgb) << 40) | (@as(u64, blend.op_a) << 48);
+    h ^= (@as(u64, render_state.depth_func) << 56) |
+        (@as(u64, render_state.depth_write) << 60) |
+        (@as(u64, render_state.cull_mode) << 62);
     // Reserve 0 for "unbound".
     return if (h == 0) 1 else @intCast(h);
 }
@@ -611,7 +760,7 @@ test "null backend writePixels and readPixels roundtrip (RGBA8 and A8) plus bind
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
-        .backend = @intFromEnum(abi.Backend.null),
+        .backend = @backingInt(abi.Backend.null),
         .color_space = 1,
         .flags = 0,
         .frames_in_flight = 2,
@@ -623,12 +772,15 @@ test "null backend writePixels and readPixels roundtrip (RGBA8 and A8) plus bind
     const be = try Backend.init(gpa, &opts, &caps, &diag);
     defer be.deinit();
 
-    try std.testing.expectEqual(@as(u32, @intFromEnum(abi.Backend.null)), caps.backend);
+    try std.testing.expectEqual(@as(u32, @backingInt(abi.Backend.null)), caps.backend);
     try std.testing.expect((caps.flags & abi.cap_supports_a8) != 0);
+    try std.testing.expect((caps.flags & abi.cap_supports_3d) != 0);
+    try std.testing.expectEqual(upload_arena.max_size, caps.max_upload_arena_bytes);
+    try std.testing.expectEqual(@as(u32, 16), caps.vertex_alignment);
 
     // Create RGBA8 4x4 image and A8 4x4 image.
-    try be.newImage(1, 4, 4, 16, 16, .rgba8, &diag);
-    try be.newImage(2, 4, 4, 16, 16, .a8, &diag);
+    try be.newImage(1, 4, 4, 16, 16, .rgba8, false, &diag);
+    try be.newImage(2, 4, 4, 16, 16, .a8, false, &diag);
 
     // Write 2x2 subrect at (1, 1) in RGBA8.
     var payload: [32]u8 align(16) = undefined;
@@ -687,7 +839,7 @@ test "null backend writePixels and readPixels roundtrip (RGBA8 and A8) plus bind
     const fs_code = "fs";
     const shader_desc = abi.ShaderDesc{
         .struct_size = @sizeOf(abi.ShaderDesc),
-        .format = @intFromEnum(abi.ShaderFormat.spirv),
+        .format = @backingInt(abi.ShaderFormat.spirv),
         .texture_count = 1,
         .user_uniform_dwords = 4,
         .flags = abi.shader_fragment_reads_internal,
@@ -747,7 +899,7 @@ test "null backend pitched writePixels, screen sampling error, src==dst and scis
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
-        .backend = @intFromEnum(abi.Backend.null),
+        .backend = @backingInt(abi.Backend.null),
         .color_space = 1,
         .flags = 0,
         .frames_in_flight = 2,
@@ -759,7 +911,7 @@ test "null backend pitched writePixels, screen sampling error, src==dst and scis
     const be = try Backend.init(gpa, &opts, &caps, &diag);
     defer be.deinit();
 
-    try be.newImage(1, 5, 3, 16, 16, .rgba8, &diag);
+    try be.newImage(1, 5, 3, 16, 16, .rgba8, false, &diag);
     defer _ = be.disposeImage(1) catch {};
 
     // Pitched 5x3 RGBA8 upload with 256B row pitch: 2*256 + 20 = 532 bytes.
@@ -791,7 +943,7 @@ test "null backend pitched writePixels, screen sampling error, src==dst and scis
     // Create a surface and screen image to verify screen sampling returns Unsupported.
     var sdesc = abi.SurfaceDesc{
         .struct_size = @sizeOf(abi.SurfaceDesc),
-        .kind = @intFromEnum(abi.SurfaceKind.x11),
+        .kind = @backingInt(abi.SurfaceKind.x11),
         .flags = 0,
         .reserved = 0,
         .handle1 = 1,
@@ -800,16 +952,16 @@ test "null backend pitched writePixels, screen sampling error, src==dst and scis
         .height_hint = 16,
     };
     var scaps: abi.SurfaceCaps = undefined;
-    try be.createSurface(50, &sdesc, &scaps, &diag);
-    defer _ = be.disposeSurface(50) catch {};
-    try be.newScreenImage(2, 50, 16, 16, &diag);
+    const shandle = try be.createSurface(&sdesc, &scaps, &diag);
+    defer _ = be.disposeSurface(shandle) catch {};
+    try be.newScreenImage(2, shandle, 16, 16, &diag);
     defer _ = be.disposeImage(2) catch {};
 
     const vs_code = "vs";
     const fs_code = "fs";
     const shader_desc = abi.ShaderDesc{
         .struct_size = @sizeOf(abi.ShaderDesc),
-        .format = @intFromEnum(abi.ShaderFormat.spirv),
+        .format = @backingInt(abi.ShaderFormat.spirv),
         .texture_count = 1,
         .user_uniform_dwords = 0,
         .flags = 0,
@@ -860,4 +1012,142 @@ test "null backend pitched writePixels, screen sampling error, src==dst and scis
     var st: abi.DebugStats = undefined;
     be.stats(&st);
     try std.testing.expectEqual(@as(u64, 0), st.draws);
+}
+
+test "null backend ABI v3 depth image, clearDepth, RenderState, shared arena vertices, trim, and surfaceResetKept" {
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    const opts = abi.DeviceOptions{
+        .struct_size = @sizeOf(abi.DeviceOptions),
+        .abi_version = abi.driver_abi_version,
+        .backend = @backingInt(abi.Backend.null),
+        .color_space = 1,
+        .flags = 0,
+        .frames_in_flight = 2,
+        .dx_feature_level = 0,
+        .main_thread_mode = 0,
+        .reserved = .{ 0, 0 },
+    };
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    // Depth-enabled image vs non-depth image.
+    try be.newImage(1, 4, 4, 8, 8, .rgba8, true, &diag);
+    try be.newImage(2, 4, 4, 8, 8, .rgba8, false, &diag);
+
+    // clearDepth succeeds on depth image and fails on non-depth image.
+    try be.clearDepth(1, 0.5, .{ .x0 = 1, .y0 = 1, .x1 = 3, .y1 = 3 }, &diag);
+    try std.testing.expectEqual(@as(u64, 1), be.depth_clears);
+    const img1 = try be.images.get(1);
+    try std.testing.expectEqual(@as(f32, 1.0), img1.depth_pixels[0]);
+    try std.testing.expectEqual(@as(f32, 0.5), img1.depth_pixels[1 * 8 + 1]);
+    try std.testing.expectEqual(@as(f32, 0.5), img1.depth_pixels[2 * 8 + 2]);
+    try std.testing.expectEqual(@as(f32, 1.0), img1.depth_pixels[3 * 8 + 3]);
+
+    try std.testing.expectError(
+        error.InvalidArgument,
+        be.clearDepth(2, 1.0, .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 }, &diag),
+    );
+
+    // Acquire shared arena and bind vertices from it.
+    var arena: abi.UploadArena = undefined;
+    try be.acquireUploadArena(4096, &arena, &diag);
+    try be.setVerticesShared(arena.arena_id, 0, 32, 32, 24, &diag);
+    try std.testing.expect(be.has_vertices);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        be.setVerticesShared(arena.arena_id + 99, 0, 32, 32, 24, &diag),
+    );
+
+    // Create 3D shader and verify RenderState validation against image depth capability.
+    const vs = "vs";
+    const fs = "fs";
+    const sdesc = abi.ShaderDesc{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.spirv),
+        .texture_count = 0,
+        .user_uniform_dwords = 4,
+        .flags = abi.shader_is_3d | abi.shader_vertex_reads_user,
+        .reserved = 0,
+        .vertex = .{ .code = vs.ptr, .code_len = vs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+        .fragment = .{ .code = fs.ptr, .code_len = fs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+    };
+    try be.createShader(10, &sdesc, &diag);
+
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const user_u = [_]u32{ 1, 2, 3, 4 };
+    const regions = [_]abi.DrawRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 },
+        .index_count = 6,
+        .reserved = 0,
+    }};
+    var dc = replayer.DrawCall{
+        .dst = 1,
+        .srcs = .{ 0, 0, 0, 0 },
+        .shader = 10,
+        .index_offset = 0,
+        .blend = .{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 },
+        .render_state = .{
+            .depth_func = @backingInt(abi.DepthFunc.less_equal),
+            .depth_write = 1,
+            .cull_mode = @backingInt(abi.CullMode.back),
+        },
+        .internal = &internal_u,
+        .internal_version = 1,
+        .user = &user_u,
+        .user_version = 1,
+        .regions = &regions,
+    };
+    try be.beginBatch(&diag);
+    try be.drawTriangles(&dc, &diag);
+
+    // Depth-enabled draw onto non-depth image 2 must fail.
+    dc.dst = 2;
+    try std.testing.expectError(error.InvalidArgument, be.drawTriangles(&dc, &diag));
+
+    // Surface kept -> present -> surfaceResetKept + stale handle rejection.
+    const surf_desc = abi.SurfaceDesc{
+        .struct_size = @sizeOf(abi.SurfaceDesc),
+        .kind = @backingInt(abi.SurfaceKind.x11),
+        .flags = 0,
+        .reserved = 0,
+        .handle1 = 1,
+        .handle2 = 2,
+        .width_hint = 16,
+        .height_hint = 16,
+    };
+    var surf_caps: abi.SurfaceCaps = undefined;
+    const h1 = try be.createSurface(&surf_desc, &surf_caps, &diag);
+    try std.testing.expect(!be.surfaceKept(h1));
+    try be.newScreenImage(3, h1, 16, 16, &diag);
+    var scr_dc = dc;
+    scr_dc.dst = 3;
+    scr_dc.render_state = .{};
+    try be.drawTriangles(&scr_dc, &diag);
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.present, &res, &diag);
+    try std.testing.expectEqual(@as(u32, 1), res.presented_surfaces);
+    try std.testing.expect(be.surfaceKept(h1));
+
+    be.surfaceResetKept(h1);
+    try std.testing.expect(!be.surfaceKept(h1));
+
+    // Dispose and reuse surface slot; old handle must be rejected.
+    try be.disposeImage(3);
+    try be.disposeSurface(h1);
+    const h2 = try be.createSurface(&surf_desc, &surf_caps, &diag);
+    try std.testing.expectEqual(handles.surfaceSlotId(h1), handles.surfaceSlotId(h2));
+    try std.testing.expect(handles.surfaceGen(h2) > handles.surfaceGen(h1));
+    try std.testing.expect(!be.hasSurface(h1));
+    try std.testing.expect(be.hasSurface(h2));
+
+    // Trim frees shared upload arena and invalidates old arena_id.
+    try be.trim(&diag);
+    try std.testing.expectEqual(@as(u64, 1), be.trims);
+    try std.testing.expectEqual(@as(usize, 0), be.shared_arena.len);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        be.setVerticesShared(arena.arena_id, 0, 32, 32, 24, &diag),
+    );
 }

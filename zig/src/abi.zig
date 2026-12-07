@@ -7,7 +7,7 @@ comptime {
     }
 }
 
-pub const driver_abi_version: u32 = 2;
+pub const driver_abi_version: u32 = 3;
 
 pub const Status = enum(i32) {
     ok = 0,
@@ -92,6 +92,7 @@ pub const Op = enum(u8) {
     write_pixels = 7,
     draw_triangles = 8,
     set_damage = 9,
+    clear_depth = 10,
     _,
 
     pub fn name(self: Op) []const u8 {
@@ -105,9 +106,26 @@ pub const Op = enum(u8) {
             .write_pixels => "WRITE_PIXELS",
             .draw_triangles => "DRAW_TRIANGLES",
             .set_damage => "SET_DAMAGE",
+            .clear_depth => "CLEAR_DEPTH",
             _ => "UNKNOWN",
         };
     }
+};
+
+pub const DepthFunc = enum(u8) {
+    none = 0,
+    less = 1,
+    less_equal = 2,
+    greater = 3,
+    greater_equal = 4,
+    equal = 5,
+    always = 6,
+};
+
+pub const CullMode = enum(u8) {
+    none = 0,
+    back = 1,
+    front = 2,
 };
 
 // DeviceOptions.flags
@@ -127,6 +145,7 @@ pub const cap_unified_memory: u32 = 1 << 4;
 pub const cap_kept_surfaces: u32 = 1 << 5;
 pub const cap_damage_surfaces: u32 = 1 << 6;
 pub const cap_shared_upload_arena: u32 = 1 << 7;
+pub const cap_supports_3d: u32 = 1 << 8;
 
 // UploadArena.flags
 pub const arena_flag_gpu_mapped: u32 = 1 << 0;
@@ -138,6 +157,14 @@ pub const result_needs_main_thread_present: u32 = 1 << 1;
 
 // ShaderDesc.flags
 pub const shader_fragment_reads_internal: u32 = 1 << 0;
+pub const shader_is_3d: u32 = 1 << 1;
+pub const shader_vertex_reads_user: u32 = 1 << 2;
+
+// CmdNewImage.hdr.flags
+pub const image_flag_depth: u8 = 1 << 0;
+
+// CmdSetVertices.hdr.flags
+pub const vertices_shared_arena: u8 = 1 << 0;
 
 // SurfaceDesc.flags
 pub const surface_transparent: u32 = 1 << 0;
@@ -215,6 +242,25 @@ pub const Blend = extern struct {
     }
 };
 
+pub const RenderState = extern struct {
+    depth_func: u8 = 0,
+    depth_write: u8 = 0,
+    cull_mode: u8 = 0,
+    reserved: u8 = 0,
+
+    pub fn eql(a: RenderState, b: RenderState) bool {
+        return a.depth_func == b.depth_func and
+            a.depth_write == b.depth_write and
+            a.cull_mode == b.cull_mode;
+    }
+
+    pub fn isValid(self: RenderState) bool {
+        return self.depth_func <= @backingInt(DepthFunc.always) and
+            self.depth_write <= 1 and
+            self.cull_mode <= @backingInt(CullMode.front);
+    }
+};
+
 pub const DeviceOptions = extern struct {
     struct_size: u32,
     abi_version: u32,
@@ -237,6 +283,9 @@ pub const DriverCaps = extern struct {
     color_space: u32,
     frames_in_flight: u32,
     device_name: [64]u8,
+    max_upload_arena_bytes: u64,
+    vertex_alignment: u32,
+    reserved0: u32,
 };
 
 pub const CmdHeader = extern struct {
@@ -328,12 +377,31 @@ pub const UploadArena = extern struct {
     reserved: u32,
 };
 
-pub const CmdSetVertices = extern struct {
-    hdr: CmdHeader,
+pub const VerticesHost = extern struct {
     vertices: ?[*]const f32,
     indices: ?[*]const u32,
+    reserved: u64 = 0,
+};
+
+pub const VerticesShared = extern struct {
+    arena_id: u32,
+    v_offset: u32,
+    v_bytes: u32,
+    i_offset: u32,
+    i_bytes: u32,
+    reserved: u32 = 0,
+};
+
+pub const VerticesData = extern union {
+    host: VerticesHost,
+    shared: VerticesShared,
+};
+
+pub const CmdSetVertices = extern struct {
+    hdr: CmdHeader,
     vertex_float_count: u32,
     index_count: u32,
+    data: VerticesData,
 };
 
 pub const CmdNewImage = extern struct {
@@ -348,10 +416,11 @@ pub const CmdNewImage = extern struct {
 
 pub const CmdNewScreenImage = extern struct {
     hdr: CmdHeader,
+    surface_handle: u64,
     id: u32,
-    surface_id: u32,
     width: u32,
     height: u32,
+    reserved: u32,
 };
 
 pub const CmdDisposeImage = extern struct {
@@ -368,8 +437,7 @@ pub const CmdDisposeShader = extern struct {
 
 pub const CmdDisposeSurface = extern struct {
     hdr: CmdHeader,
-    surface_id: u32,
-    reserved: u32,
+    surface_handle: u64,
 };
 
 pub const PixelsRegion = extern struct {
@@ -404,13 +472,21 @@ pub const CmdDrawTriangles = extern struct {
     internal_offset: u32,
     user_offset: u32,
     user_dwords: u32,
-    reserved1: u32,
+    render_state: RenderState,
 };
 
 pub const CmdSetDamage = extern struct {
     hdr: CmdHeader,
-    surface_id: u32,
+    surface_handle: u64,
     count: u32,
+    reserved: u32,
+};
+
+pub const CmdClearDepth = extern struct {
+    hdr: CmdHeader,
+    image_id: u32,
+    depth: f32,
+    rect: Rect,
 };
 
 // Exhaustive comptime size and offset assertions (mirrors zig/tests/abi_check.c and zigdriver/abi_test.go).
@@ -448,6 +524,12 @@ comptime {
     checkOffset(Blend, "op_rgb", 4);
     checkOffset(Blend, "op_a", 5);
 
+    checkSize(RenderState, 4);
+    checkOffset(RenderState, "depth_func", 0);
+    checkOffset(RenderState, "depth_write", 1);
+    checkOffset(RenderState, "cull_mode", 2);
+    checkOffset(RenderState, "reserved", 3);
+
     checkSize(DeviceOptions, 48);
     checkOffset(DeviceOptions, "struct_size", 0);
     checkOffset(DeviceOptions, "abi_version", 4);
@@ -459,7 +541,7 @@ comptime {
     checkOffset(DeviceOptions, "main_thread_mode", 28);
     checkOffset(DeviceOptions, "reserved", 32);
 
-    checkSize(DriverCaps, 96);
+    checkSize(DriverCaps, 112);
     checkOffset(DriverCaps, "struct_size", 0);
     checkOffset(DriverCaps, "backend", 4);
     checkOffset(DriverCaps, "max_image_size", 8);
@@ -469,6 +551,9 @@ comptime {
     checkOffset(DriverCaps, "color_space", 24);
     checkOffset(DriverCaps, "frames_in_flight", 28);
     checkOffset(DriverCaps, "device_name", 32);
+    checkOffset(DriverCaps, "max_upload_arena_bytes", 96);
+    checkOffset(DriverCaps, "vertex_alignment", 104);
+    checkOffset(DriverCaps, "reserved0", 108);
 
     checkSize(CmdHeader, 8);
     checkOffset(CmdHeader, "op", 0);
@@ -549,12 +634,24 @@ comptime {
     checkOffset(UploadArena, "row_pitch_alignment", 32);
     checkOffset(UploadArena, "reserved", 36);
 
-    checkSize(CmdSetVertices, 32);
+    checkSize(VerticesHost, 24);
+    checkOffset(VerticesHost, "vertices", 0);
+    checkOffset(VerticesHost, "indices", 8);
+    checkOffset(VerticesHost, "reserved", 16);
+
+    checkSize(VerticesShared, 24);
+    checkOffset(VerticesShared, "arena_id", 0);
+    checkOffset(VerticesShared, "v_offset", 4);
+    checkOffset(VerticesShared, "v_bytes", 8);
+    checkOffset(VerticesShared, "i_offset", 12);
+    checkOffset(VerticesShared, "i_bytes", 16);
+    checkOffset(VerticesShared, "reserved", 20);
+
+    checkSize(CmdSetVertices, 40);
     checkOffset(CmdSetVertices, "hdr", 0);
-    checkOffset(CmdSetVertices, "vertices", 8);
-    checkOffset(CmdSetVertices, "indices", 16);
-    checkOffset(CmdSetVertices, "vertex_float_count", 24);
-    checkOffset(CmdSetVertices, "index_count", 28);
+    checkOffset(CmdSetVertices, "vertex_float_count", 8);
+    checkOffset(CmdSetVertices, "index_count", 12);
+    checkOffset(CmdSetVertices, "data", 16);
 
     checkSize(CmdNewImage, 32);
     checkOffset(CmdNewImage, "hdr", 0);
@@ -565,12 +662,13 @@ comptime {
     checkOffset(CmdNewImage, "internal_height", 24);
     checkOffset(CmdNewImage, "reserved", 28);
 
-    checkSize(CmdNewScreenImage, 24);
+    checkSize(CmdNewScreenImage, 32);
     checkOffset(CmdNewScreenImage, "hdr", 0);
-    checkOffset(CmdNewScreenImage, "id", 8);
-    checkOffset(CmdNewScreenImage, "surface_id", 12);
-    checkOffset(CmdNewScreenImage, "width", 16);
-    checkOffset(CmdNewScreenImage, "height", 20);
+    checkOffset(CmdNewScreenImage, "surface_handle", 8);
+    checkOffset(CmdNewScreenImage, "id", 16);
+    checkOffset(CmdNewScreenImage, "width", 20);
+    checkOffset(CmdNewScreenImage, "height", 24);
+    checkOffset(CmdNewScreenImage, "reserved", 28);
 
     checkSize(CmdDisposeImage, 16);
     checkOffset(CmdDisposeImage, "hdr", 0);
@@ -584,8 +682,7 @@ comptime {
 
     checkSize(CmdDisposeSurface, 16);
     checkOffset(CmdDisposeSurface, "hdr", 0);
-    checkOffset(CmdDisposeSurface, "surface_id", 8);
-    checkOffset(CmdDisposeSurface, "reserved", 12);
+    checkOffset(CmdDisposeSurface, "surface_handle", 8);
 
     checkSize(PixelsRegion, 24);
     checkOffset(PixelsRegion, "rect", 0);
@@ -616,19 +713,32 @@ comptime {
     checkOffset(CmdDrawTriangles, "internal_offset", 64);
     checkOffset(CmdDrawTriangles, "user_offset", 68);
     checkOffset(CmdDrawTriangles, "user_dwords", 72);
-    checkOffset(CmdDrawTriangles, "reserved1", 76);
+    checkOffset(CmdDrawTriangles, "render_state", 76);
 
-    checkSize(CmdSetDamage, 16);
+    checkSize(CmdSetDamage, 24);
     checkOffset(CmdSetDamage, "hdr", 0);
-    checkOffset(CmdSetDamage, "surface_id", 8);
-    checkOffset(CmdSetDamage, "count", 12);
+    checkOffset(CmdSetDamage, "surface_handle", 8);
+    checkOffset(CmdSetDamage, "count", 16);
+    checkOffset(CmdSetDamage, "reserved", 20);
+
+    checkSize(CmdClearDepth, 32);
+    checkOffset(CmdClearDepth, "hdr", 0);
+    checkOffset(CmdClearDepth, "image_id", 8);
+    checkOffset(CmdClearDepth, "depth", 12);
+    checkOffset(CmdClearDepth, "rect", 16);
 }
 
 test "abi version and status constants" {
-    try std.testing.expectEqual(@as(u32, 2), driver_abi_version);
-    try std.testing.expectEqual(@as(i32, 0), @intFromEnum(Status.ok));
-    try std.testing.expectEqual(@as(i32, 13), @intFromEnum(Status.err_leak_detected));
-    try std.testing.expectEqual(@as(u32, 255), @intFromEnum(Backend.null));
+    try std.testing.expectEqual(@as(u32, 3), driver_abi_version);
+    try std.testing.expectEqual(@as(i32, 0), @backingInt(Status.ok));
+    try std.testing.expectEqual(@as(i32, 13), @backingInt(Status.err_leak_detected));
+    try std.testing.expectEqual(@as(u32, 255), @backingInt(Backend.null));
+    try std.testing.expectEqual(@as(u8, 10), @backingInt(Op.clear_depth));
     try std.testing.expectEqual(@as(u32, 4), PixelFormat.rgba8.bytesPerPixel());
     try std.testing.expectEqual(@as(u32, 1), PixelFormat.a8.bytesPerPixel());
+    try std.testing.expect((RenderState{}).isValid());
+    try std.testing.expect((RenderState{ .depth_func = 6, .depth_write = 1, .cull_mode = 2 }).isValid());
+    try std.testing.expect(!(RenderState{ .depth_func = 7 }).isValid());
+    try std.testing.expect(!(RenderState{ .depth_write = 2 }).isValid());
+    try std.testing.expect(!(RenderState{ .cull_mode = 3 }).isValid());
 }
