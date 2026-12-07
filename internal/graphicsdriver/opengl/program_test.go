@@ -352,18 +352,45 @@ func TestContextResetLoadFunctionsFailureAndRetry(t *testing.T) {
 		t.Fatalf("MaxImageSize() = %d, want 4096", got)
 	}
 
-	// Subsequent Reset() reuses loaded functions and refreshes cached maxTextureSize.
+	// Subsequent Reset() makes the drawing context current, reloads GL function pointers for the
+	// current context, and refreshes cached maxTextureSize.
+	drawCtx := &fakeDrawingContext{}
+	g.drawingContext = drawCtx
 	rec.maxTexSizeVal = 8192
 	if err := g.Reset(); err != nil {
 		t.Fatalf("Reset() failed: %v", err)
 	}
-	if rec.loadCalls != 3 {
-		t.Fatalf("loadCalls after Reset() = %d, want 3 (already loaded)", rec.loadCalls)
+	if drawCtx.makeCurrentCalls != 1 {
+		t.Fatalf("MakeContextCurrent calls on Reset() = %d, want 1", drawCtx.makeCurrentCalls)
+	}
+	if rec.loadCalls != 4 {
+		t.Fatalf("loadCalls after Reset() = %d, want 4 (reloaded on Reset)", rec.loadCalls)
 	}
 	if got := g.MaxImageSize(); got != 8192 {
 		t.Fatalf("MaxImageSize() after Reset() = %d, want 8192", got)
 	}
+
+	// Reset() failing MakeContextCurrent must mark initialized=false without reloading or calling GL.
+	errMakeCurrent := errors.New("make context current failed")
+	g.drawingContext = failingDrawingContext{err: errMakeCurrent}
+	enableBefore := rec.enableCalls
+	if err := g.Reset(); !errors.Is(err, errMakeCurrent) {
+		t.Fatalf("Reset() with failing MakeContextCurrent err = %v, want %v", err, errMakeCurrent)
+	}
+	if g.initialized {
+		t.Fatal("g.initialized = true after failed Reset(), want false")
+	}
+	if rec.loadCalls != 4 {
+		t.Fatalf("loadCalls after failed MakeContextCurrent = %d, want 4", rec.loadCalls)
+	}
+	if rec.enableCalls != enableBefore {
+		t.Fatalf("GL Enable called after failed MakeContextCurrent: got %d, want %d", rec.enableCalls, enableBefore)
+	}
 }
+
+type failingDrawingContext struct{ err error }
+
+func (c failingDrawingContext) MakeContextCurrent() error { return c.err }
 
 // TestImageAndShaderDisposeIdempotent verifies that double Dispose() on Image and Shader
 // deletes each underlying GL resource at most once and zeroes all handles.

@@ -167,13 +167,23 @@ func sizeForLevel(x int, level int) int {
 
 // isMipmapRegionAligned reports whether r can safely sample from mipmap level L of a
 // srcW x srcH parent without bleeding neighboring pixels outside r or exceeding the
-// floor(w/2) coverage generated at level L.
-//
-// An empty region is an unused-slot sentinel and imposes no alignment constraint. A region
-// covering the entire parent has no out-of-bounds neighbors and keeps existing mipmap behavior
-// as long as level L is non-empty. Any strict sub-image must align both Min and Max to the
-// 2^L texel grid and stay completely within [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L].
+// floor(w/2) coverage generated at level L, assuming the shader does not clamp/wrap against
+// the scaled source region (AddressUnsafe).
 func isMipmapRegionAligned(r image.Rectangle, srcW, srcH, level int) bool {
+	return isMipmapRegionAlignedForMode(r, srcW, srcH, level, false)
+}
+
+// isMipmapRegionAlignedForMode reports whether r can safely sample from mipmap level L of a
+// srcW x srcH parent.
+//
+// An empty region is an unused-slot sentinel and imposes no alignment constraint. When the
+// shader does not read source regions (e.g. AddressUnsafe), a region covering the entire parent
+// has no out-of-bounds neighbors and keeps existing mipmap behavior as long as level L is
+// non-empty. When the shader reads source regions (e.g. AddressClampToZero / AddressRepeat) or r
+// is a strict sub-image, both Min and Max must align to the 2^L texel grid and stay completely
+// within [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L] so right/bottom odd tails
+// are neither clipped to zero nor wrapped early.
+func isMipmapRegionAlignedForMode(r image.Rectangle, srcW, srcH, level int, readsSrcRegions bool) bool {
 	if level <= 0 || r.Empty() {
 		return true
 	}
@@ -182,7 +192,7 @@ func isMipmapRegionAligned(r image.Rectangle, srcW, srcH, level int) bool {
 	if covW <= 0 || covH <= 0 {
 		return false
 	}
-	if r == image.Rect(0, 0, srcW, srcH) {
+	if !readsSrcRegions && r == image.Rect(0, 0, srcW, srcH) {
 		return true
 	}
 	mask := (1 << level) - 1
@@ -195,8 +205,14 @@ func isMipmapRegionAligned(r image.Rectangle, srcW, srcH, level int) bool {
 // clampMipmapLevelForRegion returns the highest mipmap level in [0, min(requestedLevel, maxMipmapLevel)]
 // for which r satisfies the 2^L alignment and coverage invariant on a srcW x srcH parent.
 func clampMipmapLevelForRegion(r image.Rectangle, srcW, srcH, requestedLevel int) int {
+	return clampMipmapLevelForMode(r, srcW, srcH, requestedLevel, false)
+}
+
+// clampMipmapLevelForMode is clampMipmapLevelForRegion parameterized by whether the shader reads
+// source regions (AddressClampToZero / AddressRepeat / custom shaders using src_origins/src_sizes).
+func clampMipmapLevelForMode(r image.Rectangle, srcW, srcH, requestedLevel int, readsSrcRegions bool) int {
 	for level := min(requestedLevel, maxMipmapLevel); level > 0; level-- {
-		if isMipmapRegionAligned(r, srcW, srcH, level) {
+		if isMipmapRegionAlignedForMode(r, srcW, srcH, level, readsSrcRegions) {
 			return level
 		}
 	}

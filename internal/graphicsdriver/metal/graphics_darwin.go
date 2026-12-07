@@ -363,12 +363,10 @@ func (s *Surface) endFrameWithoutPresent() {
 	s.damage, s.damaged = s.damage[:0], false
 }
 
-// discardPending drops any acquired-but-unpresented drawable or swap-chain slot.
-// Must run on the rendering thread.
-func (s *Surface) discardPending() {
-	if s.graphics != nil && s.graphics.lastDst != nil && s.graphics.lastDst.surface == s {
-		s.graphics.flushRenderCommandEncoderIfNeeded()
-	}
+// discardPendingResources releases any acquired-but-unpresented drawable or swap-chain slot
+// owned by s without touching Graphics encoder state. Callers must serialize against active
+// frames via view.stateMu (either on the render thread or while dropping == true && !inFrame).
+func (s *Surface) discardPendingResources() {
 	if s.chained {
 		if s.view.chain != nil {
 			s.view.chain.discardDrawing()
@@ -383,6 +381,27 @@ func (s *Surface) discardPending() {
 		s.drawableTex = mtl.Texture{}
 		s.cleared = false
 	}
+}
+
+func (s *Surface) invalidateDrawableTextureInRCEState() {
+	if s.graphics == nil || s.drawableTex == (mtl.Texture{}) {
+		return
+	}
+	for k, t := range s.graphics.rceState.textures {
+		if t == s.drawableTex {
+			s.graphics.rceState.textures[k] = mtl.Texture{}
+		}
+	}
+}
+
+// discardPending drops any acquired-but-unpresented drawable or swap-chain slot.
+// Must run on the rendering thread.
+func (s *Surface) discardPending() {
+	if s.graphics != nil && s.graphics.lastDst != nil && s.graphics.lastDst.surface == s {
+		s.graphics.flushRenderCommandEncoderIfNeeded()
+	}
+	s.invalidateDrawableTextureInRCEState()
+	s.discardPendingResources()
 	s.view.clearPendingDrawable()
 	s.view.dropIfHidden(s.resetKeptAndDamage)
 }
@@ -473,19 +492,26 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 	if hidden {
 		s.resetKeptAndDamage()
 	}
-	s.view.setWindowState(liveResizing, fullscreen, hidden)
+	s.view.setWindowState(liveResizing, fullscreen, hidden, s.discardPendingResources)
 }
 
 func (s *Surface) Dispose() {
 	g := s.graphics
-	s.discardPending()
+	if !s.view.beginRelease() {
+		return
+	}
+	if g != nil && g.lastDst != nil && g.lastDst.surface == s {
+		g.flushRenderCommandEncoderIfNeeded()
+	}
+	s.invalidateDrawableTextureInRCEState()
+	s.discardPendingResources()
 	s.mu.Lock()
 	s.forgetLastLocked()
 	s.keep = false
 	s.pendingState = drawableFresh
 	s.damage, s.damaged = s.damage[:0], false
 	s.mu.Unlock()
-	s.view.release()
+	s.view.releaseResources()
 	g.surfacesMu.Lock()
 	g.surfaces = slices.DeleteFunc(g.surfaces, func(t *Surface) bool { return t == s })
 	g.surfacesMu.Unlock()
@@ -569,7 +595,8 @@ func (g *Graphics) Begin() error {
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 	surfaces := g.snapshotSurfaces()
 	g.flushCommandBufferIfNeeded(mode == graphicsdriver.FlushModePresent)
-	if mode != graphicsdriver.FlushModeIntermediate {
+	endOfFrame := mode != graphicsdriver.FlushModeIntermediate
+	if endOfFrame {
 		for _, s := range surfaces {
 			if s.view.windowHidden.Load() && (s.chained || s.drawable != (ca.MetalDrawable{})) {
 				s.discardPending()
@@ -578,7 +605,7 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 		}
 	}
 	for _, s := range surfaces {
-		s.view.endFrameAndDropIfHidden(s.resetKeptAndDamage)
+		s.view.endFrameAndDropIfHidden(endOfFrame, s.discardPendingResources, s.resetKeptAndDamage)
 	}
 	g.pool.Release()
 	g.pool.ID = 0

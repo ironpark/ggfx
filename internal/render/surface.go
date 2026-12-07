@@ -29,12 +29,14 @@ type Surface struct {
 	screen  *Image
 	kept    bool // the frame being drawn starts from the last
 
-	// resizeGen increments whenever the screen image is replaced on a size change; disposedGen
-	// advances on the render thread once the ordered callback queued right after the old screen's
-	// Dispose has run (or been dropped on flush error). While disposedGen < resizeGen, Screen
-	// reports kept = false without consulting KeptSurface.Kept().
-	resizeGen   uint64
-	disposedGen atomic.Uint64
+	// resizeGen increments whenever the screen image is replaced on a size change or failure
+	// recovery; disposedGen advances on the render thread only when the ordered callback queued
+	// after the replacement completes without abort. If the flush aborts before the callback runs,
+	// recreateScreen is latched so the next Screen(w, h) call (even at the same size) keeps
+	// kept = false and recreates s.screen instead of reusing a proxyFailed image.
+	resizeGen      uint64
+	disposedGen    atomic.Uint64
+	recreateScreen atomic.Bool
 }
 
 // NewSurface makes a surface for the native target described by desc. In the browser, the first
@@ -65,18 +67,12 @@ func NewSurface(desc graphicsdriver.SurfaceDescriptor) (*Surface, error) {
 // one replaces the image, and the old one is deallocated. Screen is called once a frame, between
 // BeginFrame and EndFrame: it clears the image when the graphics driver does not keep it cleared.
 func (s *Surface) Screen(width, height int) *Image {
-	if s.screen != nil && (s.screen.width != width || s.screen.height != height) {
+	recreate := s.recreateScreen.Swap(false)
+	replaced := false
+	if s.screen != nil && (recreate || s.screen.width != width || s.screen.height != height) {
 		s.screen.Dispose()
 		s.screen = nil
-		s.resizeGen++
-		gen := s.resizeGen
-		atlas.EnqueueCallback(func() {
-			for cur := s.disposedGen.Load(); gen > cur; cur = s.disposedGen.Load() {
-				if s.disposedGen.CompareAndSwap(cur, gen) {
-					break
-				}
-			}
-		})
+		replaced = true
 	}
 	s.kept = false
 	if s.screen == nil {
@@ -89,6 +85,21 @@ func (s *Surface) Screen(width, height int) *Image {
 	// A frame that starts from the last is drawn over it, not afresh.
 	if !s.kept && driver.NeedsClearingScreen() {
 		s.screen.Clear()
+	}
+	if replaced {
+		s.resizeGen++
+		gen := s.resizeGen
+		atlas.EnqueueCallback(func(aborted bool) {
+			if aborted {
+				s.recreateScreen.Store(true)
+				return
+			}
+			for cur := s.disposedGen.Load(); gen > cur; cur = s.disposedGen.Load() {
+				if s.disposedGen.CompareAndSwap(cur, gen) {
+					break
+				}
+			}
+		})
 	}
 	return s.screen
 }

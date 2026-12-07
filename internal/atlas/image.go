@@ -831,8 +831,10 @@ func DisposeSurface(surface graphicsdriver.Surface) {
 }
 
 // EnqueueCallback runs f on the render thread in command order after every atlas operation made
-// so far, deferring until the next BeginFrame when called outside a frame.
-func EnqueueCallback(f func()) {
+// so far, deferring until the next BeginFrame when called outside a frame. f receives
+// aborted=false when executed in order, or aborted=true when the command queue is discarded
+// before f can run.
+func EnqueueCallback(f func(aborted bool)) {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 

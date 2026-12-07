@@ -434,7 +434,7 @@ func (c *disposeShaderCommand) NeedsSync() bool {
 
 // callbackCommand runs a function on the render thread in command order without forcing a sync.
 type callbackCommand struct {
-	f    func()
+	f    func(aborted bool)
 	done bool
 }
 
@@ -444,7 +444,7 @@ func (c *callbackCommand) String() string {
 
 func (c *callbackCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
 	c.done = true
-	c.f()
+	c.f(false)
 	return nil
 }
 
@@ -453,8 +453,9 @@ func (c *callbackCommand) NeedsSync() bool {
 }
 
 // EnqueueCallback schedules f to run on the render thread after every command queued so far,
-// without forcing a synchronous flush.
-func EnqueueCallback(f func()) {
+// without forcing a synchronous flush. f receives aborted=false when executed in command order,
+// or aborted=true when the queue is discarded before f runs.
+func EnqueueCallback(f func(aborted bool)) {
 	theCommandQueueManager.enqueueCommand(&callbackCommand{f: f})
 }
 

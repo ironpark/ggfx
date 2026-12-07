@@ -386,21 +386,31 @@ func (c *swapChain) idle() {
 }
 
 // drop lets go of both buffers and what the layer shows, for a window no longer shown. It runs
-// on the main thread, between frames.
+// between frames on either the main thread or the rendering thread.
 func (c *swapChain) drop() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.released || c.drawing >= 0 {
 		// A frame is being drawn; the window hides after it.
+		c.mu.Unlock()
 		return
 	}
 	c.dropped = true
+	flushedLayer := false
 	if c.layer != 0 {
+		objc.ID(class_CATransaction).Send(sel_begin)
+		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 		c.layer.Send(sel_setContents, uintptr(0))
+		objc.ID(class_CATransaction).Send(sel_commit)
+		flushedLayer = true
 	}
 	c.freeLocked(0)
 	c.freeLocked(1)
 	c.front = -1
+	c.mu.Unlock()
+	if flushedLayer {
+		// drop may run on the rendering thread, which has no NSRunLoop to commit implicit transactions.
+		ca.FlushTransaction()
+	}
 }
 
 // release lets go of everything the swap chain holds.

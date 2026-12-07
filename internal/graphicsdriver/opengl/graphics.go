@@ -412,6 +412,11 @@ func (g *Graphics) Initialize() error {
 
 // Reset resets or initializes the current OpenGL state.
 func (g *Graphics) Reset() error {
+	if err := g.makeContextCurrent(); err != nil {
+		g.initialized = false
+		return err
+	}
+	g.context.loaded = false
 	if err := g.state.reset(&g.context); err != nil {
 		g.initialized = false
 		return err

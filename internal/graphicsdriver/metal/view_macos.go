@@ -60,6 +60,12 @@ func (v *view) release() {
 	if !v.beginRelease() {
 		return
 	}
+	v.releaseResources()
+}
+
+// releaseResources releases the swap chain, display link, presented handler, and layer after
+// beginRelease has transitioned v to released.
+func (v *view) releaseResources() {
 	if v.chain != nil {
 		v.chain.release()
 		v.chain = nil
@@ -99,7 +105,12 @@ func (v *view) dropDrawables() {
 		return
 	}
 	if v.ml != (ca.MetalLayer{}) {
+		objc.ID(class_CATransaction).Send(sel_begin)
+		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 		v.ml.SetDrawableSize(1, 1)
+		objc.ID(class_CATransaction).Send(sel_commit)
+		// dropDrawables may run on the rendering thread, which has no NSRunLoop to commit implicit transactions.
+		ca.FlushTransaction()
 	}
 }
 

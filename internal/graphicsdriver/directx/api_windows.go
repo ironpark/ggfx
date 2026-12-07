@@ -29,6 +29,26 @@ func (h handleError) Error() string {
 	return fmt.Sprintf("HANDLE(%d)", h)
 }
 
+func (h handleError) IsDeviceLost() bool {
+	return h == _DXGI_ERROR_DEVICE_REMOVED || h == _DXGI_ERROR_DEVICE_HUNG || h == _DXGI_ERROR_DEVICE_RESET
+}
+
+type deviceLostError struct {
+	err error
+}
+
+func (e deviceLostError) Error() string {
+	return e.err.Error()
+}
+
+func (e deviceLostError) Unwrap() error {
+	return e.err
+}
+
+func (e deviceLostError) IsDeviceLost() bool {
+	return true
+}
+
 type (
 	_BOOL int32
 )

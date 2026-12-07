@@ -1231,14 +1231,14 @@ func (g *graphics12) waitForCommandQueue() error {
 // DXGI_ERROR_DEVICE_REMOVED, so appending the reason — and DRED's breadcrumbs/page-fault when enabled —
 // pinpoints the underlying cause.
 func (g *graphics12) withDeviceRemovedReason(err error) error {
-	if err == nil {
-		return nil
+	if err == nil || g.device == nil {
+		return err
 	}
 	if reason := g.device.GetDeviceRemovedReason(); reason != nil {
 		if g.dredEnabled {
 			g.dumpDRED()
 		}
-		return fmt.Errorf("%w (device removed reason: %w)", err, reason)
+		return deviceLostError{err: fmt.Errorf("%w (device removed reason: %w)", err, reason)}
 	}
 	return err
 }

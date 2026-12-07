@@ -288,6 +288,16 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 // writeBackPixelsIfNeeded applies the pending pixel writes to the GPU.
 // After writeBackPixelsIfNeeded, dots is cleared, but cached tiles might remain.
 func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) {
+	c.writeBackPixels(img, true)
+}
+
+// writeBackPixelsBeforeReset applies pending pixel writes immediately before a reset() that will
+// discard all cached tiles, avoiding a redundant registry insertion that reset() would undo.
+func (c *pixelCache) writeBackPixelsBeforeReset(img *atlas.Image) {
+	c.writeBackPixels(img, false)
+}
+
+func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
 	if len(c.tiles) > 0 {
 		now := recent.Now()
 		var becameClean bool
@@ -300,7 +310,7 @@ func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) {
 			t.used = now
 			becameClean = true
 		}
-		if becameClean && c.owner != nil {
+		if registerClean && becameClean && c.owner != nil {
 			c.owner.registerPixelCache()
 		}
 	}
@@ -385,7 +395,8 @@ func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) {
 	clear(c.dots)
 }
 
-// reset clears the cached tiles, keeping the allocated capacity for reuse.
+// reset clears the cached tiles, keeping the allocated capacity for reuse, and unregisters the
+// owner from thePixelCacheRegistry so no empty entry lingers until the next sweep.
 // The dots must be empty and no tile must need a write-back, as they are pending writes that must not be discarded.
 func (c *pixelCache) reset() {
 	if len(c.dots) > 0 {
@@ -397,6 +408,9 @@ func (c *pixelCache) reset() {
 		}
 	}
 	clear(c.tiles)
+	if c.owner != nil {
+		c.owner.unregisterPixelCache()
+	}
 }
 
 // dropUnused releases clean cached tiles that have not been accessed for more than

@@ -364,11 +364,12 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	if !canSkipMipmap && srcs[0] != nil && canUseMipmap(srcs[0].imageType) {
 		level = mipmapLevelFor(vertices, indices)
 		if level > 0 {
+			readsSrcRegions := shader != nil && shader.Program() != nil && shader.Program().ReadsSrcRegions
 			for k, src := range srcs {
 				if src == nil || !canUseMipmap(src.imageType) {
 					continue
 				}
-				level = clampMipmapLevelForRegion(srcRegions[k], src.width, src.height, level)
+				level = clampMipmapLevelForMode(srcRegions[k], src.width, src.height, level, readsSrcRegions)
 				if level == 0 {
 					break
 				}
@@ -408,7 +409,7 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 		}
 	}
 
-	i.cache.writeBackPixelsIfNeeded(i.img)
+	i.cache.writeBackPixelsBeforeReset(i.img)
 	i.img.DrawTriangles(imgs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 
 	// After rendering, the pixel cache and the levels are no longer valid.

@@ -49,15 +49,16 @@ type view struct {
 	// stateMu serializes frame activity, pending drawable ownership, hidden-window drawable
 	// reclamation, and view release so SetWindowState never races with an async intermediate flush
 	// or live-resize transaction. Never held across runOnMainThread or blocking Metal waits.
-	stateMu          sync.Mutex
-	stateCond        *sync.Cond
-	inFrame          bool
-	hasPending       bool
-	dropping         bool
-	released         bool
-	hideGen          uint64
-	droppedGen       uint64
-	drawablesDropped bool
+	stateMu              sync.Mutex
+	stateCond            *sync.Cond
+	inFrame              bool
+	hasPending           bool
+	pendingAfterEndFrame bool
+	dropping             bool
+	released             bool
+	hideGen              uint64
+	droppedGen           uint64
+	drawablesDropped     bool
 
 	// dropHook, when non-nil in tests, is invoked by dropDrawablesNow in place of/alongside layer drop.
 	dropHook func()
@@ -122,6 +123,7 @@ func (v *view) beginFrame() {
 	v.stateMu.Lock()
 	v.waitNotDroppingLocked()
 	v.inFrame = true
+	v.pendingAfterEndFrame = false
 	v.stateMu.Unlock()
 }
 
@@ -133,6 +135,8 @@ func (v *view) beginPendingDrawable() bool {
 		return false
 	}
 	v.hasPending = true
+	v.pendingAfterEndFrame = false
+	v.drawablesDropped = false
 	v.stateMu.Unlock()
 	return true
 }
@@ -140,6 +144,7 @@ func (v *view) beginPendingDrawable() bool {
 func (v *view) clearPendingDrawable() {
 	v.stateMu.Lock()
 	v.hasPending = false
+	v.pendingAfterEndFrame = false
 	v.stateMu.Unlock()
 }
 
@@ -153,56 +158,79 @@ func (v *view) beginRelease() bool {
 	v.released = true
 	v.inFrame = false
 	v.hasPending = false
+	v.pendingAfterEndFrame = false
 	v.stateMu.Unlock()
 	return true
 }
 
 // endFrameAndDropIfHidden marks the end of a render batch on the rendering thread and, if the
-// window is hidden with no unpresented drawable remaining, reclaims drawables and calls onDrop.
-func (v *view) endFrameAndDropIfHidden(onDrop func()) {
+// window is hidden and no intermediate-flush drawable remains in flight, reclaims drawables and
+// calls onDiscardPending (when an unpresented end-of-frame drawable is retired) and onDrop.
+func (v *view) endFrameAndDropIfHidden(endOfFrame bool, onDiscardPending, onDrop func()) {
 	v.stateMu.Lock()
 	v.inFrame = false
-	v.dropIfHiddenLocked(onDrop)
+	if endOfFrame && v.hasPending {
+		v.pendingAfterEndFrame = true
+	}
+	v.dropIfHiddenLocked(onDiscardPending, onDrop)
 }
 
 // dropIfHidden reclaims drawables on the rendering thread when no render batch or unpresented
-// drawable is active and a hide transition is still pending.
+// drawable is active and a hide transition or newly acquired hidden drawable needs reclamation.
 func (v *view) dropIfHidden(onDrop func()) {
 	v.stateMu.Lock()
-	v.dropIfHiddenLocked(onDrop)
+	v.dropIfHiddenLocked(nil, onDrop)
 }
 
-func (v *view) dropIfHiddenLocked(onDrop func()) {
-	if v.released || v.inFrame || v.hasPending || v.dropping || !v.windowHidden.Load() || v.hideGen <= v.droppedGen {
+func (v *view) dropIfHiddenLocked(onDiscardPending, onDrop func()) {
+	canDropPending := v.hasPending && v.pendingAfterEndFrame && onDiscardPending != nil
+	if v.released || v.inFrame || (v.hasPending && !canDropPending) || v.dropping || !v.windowHidden.Load() || (v.hideGen <= v.droppedGen && v.drawablesDropped) {
 		v.stateMu.Unlock()
 		return
 	}
 	gen := v.hideGen
 	v.dropping = true
+	if canDropPending {
+		v.hasPending = false
+		v.pendingAfterEndFrame = false
+	}
 	v.stateMu.Unlock()
 
+	v.finishDrop(gen, canDropPending, onDiscardPending, onDrop)
+}
+
+func (v *view) finishDrop(gen uint64, discardPending bool, onDiscardPending, onDrop func()) {
+	completed := false
+	defer func() {
+		v.stateMu.Lock()
+		if completed {
+			if gen > v.droppedGen {
+				v.droppedGen = gen
+			}
+			v.drawablesDropped = true
+		}
+		v.dropping = false
+		if v.stateCond != nil {
+			v.stateCond.Broadcast()
+		}
+		v.stateMu.Unlock()
+	}()
+	if discardPending && onDiscardPending != nil {
+		onDiscardPending()
+	}
 	if onDrop != nil {
 		onDrop()
 	}
 	v.dropDrawables()
-
-	v.stateMu.Lock()
-	if gen > v.droppedGen {
-		v.droppedGen = gen
-	}
-	v.drawablesDropped = true
-	v.dropping = false
-	if v.stateCond != nil {
-		v.stateCond.Broadcast()
-	}
-	v.stateMu.Unlock()
+	completed = true
 }
 
 // setWindowState records what the view's window is doing, for the next frame to take. When a
-// window transitions to hidden while quiescent (no active render batch or unpresented drawable),
-// drawables are reclaimed immediately so memory is freed even if Begin is never called again;
-// otherwise reclamation is deferred to the rendering thread's safe frame boundary.
-func (v *view) setWindowState(liveResizing, fullscreen, hidden bool) {
+// window transitions to hidden while quiescent (no active render batch, and either no pending
+// drawable or an unpresented end-of-frame drawable after FlushModeEndFrame), drawables are
+// reclaimed immediately so memory is freed even if Begin is never called again; otherwise
+// reclamation is deferred to the rendering thread's safe frame boundary.
+func (v *view) setWindowState(liveResizing, fullscreen, hidden bool, onDiscardPending func()) {
 	v.windowLiveResizing.Store(liveResizing)
 	v.windowFullscreen.Store(fullscreen)
 	wasHidden := v.windowHidden.Swap(hidden)
@@ -212,25 +240,19 @@ func (v *view) setWindowState(liveResizing, fullscreen, hidden bool) {
 	v.stateMu.Lock()
 	v.hideGen++
 	gen := v.hideGen
-	if v.released || v.inFrame || v.hasPending || v.dropping {
+	canDropPending := v.hasPending && v.pendingAfterEndFrame && onDiscardPending != nil
+	if v.released || v.inFrame || (v.hasPending && !canDropPending) || v.dropping {
 		v.stateMu.Unlock()
 		return
 	}
 	v.dropping = true
-	v.stateMu.Unlock()
-
-	v.dropDrawables()
-
-	v.stateMu.Lock()
-	if gen > v.droppedGen {
-		v.droppedGen = gen
-	}
-	v.drawablesDropped = true
-	v.dropping = false
-	if v.stateCond != nil {
-		v.stateCond.Broadcast()
+	if canDropPending {
+		v.hasPending = false
+		v.pendingAfterEndFrame = false
 	}
 	v.stateMu.Unlock()
+
+	v.finishDrop(gen, canDropPending, onDiscardPending, nil)
 }
 
 func (v *view) colorPixelFormat() mtl.PixelFormat {

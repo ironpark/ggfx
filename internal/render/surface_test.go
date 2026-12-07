@@ -379,15 +379,17 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	}
 	calls++
 
-	// 6. Case 3: one-shot Begin() failure on the flush carrying the dispose must still release
-	// the gate on queue drop so subsequent successful frames consult the driver's Kept().
+	// 6. Case 3: one-shot Begin() failure on the flush carrying the resize must abort the callback
+	// without advancing disposedGen, keep Kept() == false on the next same-size Screen() call, and
+	// recreate s.screen so the recovery flush succeeds; once that flush completes, subsequent
+	// frames consult the driver's Kept().
 	realDriver := driver
 	failDrv := &failOnceBeginDriver{Graphics: realDriver}
 	failDrv.failNext.Store(true)
 	driver = failDrv
 	defer func() { driver = realDriver }()
 
-	_ = s.Screen(192, 192)
+	failedScr := s.Screen(192, 192)
 	if err := EndFrame(); err != nil {
 		t.Fatalf("EndFrame before failing Begin: %v", err)
 	}
@@ -399,13 +401,89 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 		t.Fatalf("BeginFrame after failing Begin: %v", err)
 	}
 	surf.setDriverKept(true)
+	recoveredScr := s.Screen(192, 192)
+	if s.Kept() {
+		t.Fatalf("case 3 (immediately after aborted resize): Kept() = true, want false")
+	}
+	if recoveredScr == failedScr {
+		t.Fatalf("case 3 (same-size recovery): expected new screen image, got failed screen")
+	}
+	if got := surf.snapshotKeptCalls(); got != calls {
+		t.Fatalf("case 3 consulted driver Kept() during recovery frame: calls = %d, want %d", got, calls)
+	}
+	recoveredScr.Fill(0, 0, 1, 1, image.Rect(0, 0, 192, 192))
+	stepFrame(true, true)
+
 	_ = s.Screen(192, 192)
 	if !s.Kept() {
-		t.Fatalf("case 3 (after one-shot Begin failure): gate stuck shut, Kept() = false, want true")
+		t.Fatalf("case 3 (after recovery flush): gate stuck shut, Kept() = false, want true")
 	}
 	calls++
 	if got := surf.snapshotKeptCalls(); got != calls {
 		t.Fatalf("case 3 driver Kept() calls = %d, want %d", got, calls)
+	}
+}
+
+// TestSurfaceResizeFailureSameSizeRecovery verifies M2: if the flush carrying a resize fails
+// (leaving the newly created screen image in proxyFailed state and aborting the resize callback),
+// calling Screen(w, h) again at the exact same size recreates the screen image with Kept() == false
+// and allows subsequent draws and reads to succeed cleanly.
+func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
+	surf := &countingScreenSurface{}
+	s := &Surface{surface: surf}
+	defer s.Dispose()
+
+	scr := s.Screen(32, 32)
+	scr.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame initial: %v", err)
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush initial: %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame before resize: %v", err)
+	}
+
+	realDriver := driver
+	failDrv := &failOnceBeginDriver{Graphics: realDriver}
+	failDrv.failNext.Store(true)
+	driver = failDrv
+	defer func() { driver = realDriver }()
+
+	failedScr := s.Screen(64, 64)
+	failedScr.Fill(0, 1, 0, 1, image.Rect(0, 0, 64, 64))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame failing resize: %v", err)
+	}
+	if err := Flush(true); err == nil {
+		t.Fatalf("expected injected Begin failure on resize flush, got nil")
+	}
+	driver = realDriver
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame recovery: %v", err)
+	}
+
+	// Same size 64x64 must recreate the proxyFailed screen and render cleanly.
+	recoveredScr := s.Screen(64, 64)
+	if recoveredScr == failedScr {
+		t.Fatalf("same-size recovery returned stale failed screen")
+	}
+	if s.Kept() {
+		t.Fatalf("Kept() on recovery frame = true, want false")
+	}
+	recoveredScr.Fill(0, 0, 1, 1, image.Rect(0, 0, 64, 64))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame recovery: %v", err)
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush recovery failed: %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame post-recovery: %v", err)
+	}
+	if got, want := recoveredScr.ReadPixel(10, 10), [4]byte{0, 0, 0xff, 0xff}; got != want {
+		t.Fatalf("recovered screen pixel = %v, want %v", got, want)
 	}
 }
 

@@ -513,4 +513,77 @@ func TestSetWindowStateHiddenReclamation(t *testing.T) {
 	if damaged {
 		t.Fatal("damaged after deferred hidden drop = true, want false")
 	}
+
+	// Case 3 (M4a): While already hidden (hideGen == droppedGen, drawablesDropped == true),
+	// running a frame that acquires a drawable resets drawablesDropped so the frame's End
+	// reclaims drawables again instead of skipping because hideGen <= droppedGen.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.view.beginPendingDrawable() {
+		t.Fatal("beginPendingDrawable while hidden failed")
+	}
+	s.chained, s.drawableTex = true, tex
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if got := drops.Load(); got != 3 {
+		t.Fatalf("drops after hidden-state frame = %d, want 3", got)
+	}
+	if s.chained || s.drawableTex != (mtl.Texture{}) {
+		t.Fatalf("pending drawable not cleared after hidden-state EndFrame")
+	}
+
+	// Case 4 (M4b): Visible frame acquires a pending drawable and ends with FlushModeEndFrame
+	// (!inFrame && hasPending). Hiding afterwards must immediately discard the pending drawable
+	// and drop drawables without waiting for another Begin/End.
+	s.SetWindowState(false, false, false)
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if !s.view.beginPendingDrawable() {
+		t.Fatal("beginPendingDrawable for FlushModeEndFrame failed")
+	}
+	s.chained, s.drawableTex = true, tex
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if got := drops.Load(); got != 3 {
+		t.Fatalf("visible End(FlushModeEndFrame) dropped unexpectedly: drops = %d, want 3", got)
+	}
+	s.SetWindowState(false, false, true)
+	if got := drops.Load(); got != 4 {
+		t.Fatalf("hide after End(FlushModeEndFrame) drops = %d, want 4", got)
+	}
+	if s.chained || s.drawableTex != (mtl.Texture{}) {
+		t.Fatalf("pending drawable not discarded on hide after End(FlushModeEndFrame)")
+	}
+
+	// Case 5 (m5): Screen Image.Dispose / discardPending invalidates g.rceState.textures
+	// holding s.drawableTex, and a panic inside dropHook still clears v.dropping via defer.
+	s.SetWindowState(false, false, false)
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	s.chained, s.drawableTex = true, tex
+	g.rceState.textures[0] = tex
+	scrImg := &Image{graphics: g, surface: s, screen: true}
+	scrImg.Dispose()
+	if g.rceState.textures[0] != (mtl.Texture{}) {
+		t.Fatalf("g.rceState.textures[0] was not cleared on screen Image.Dispose()")
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	origHook := s.view.dropHook
+	s.view.dropHook = func() { panic("injected drop panic") }
+	func() {
+		defer func() { _ = recover() }()
+		s.SetWindowState(false, false, true)
+	}()
+	s.view.dropHook = origHook
+	// v.dropping must have been cleared by defer so beginFrame does not deadlock.
+	s.view.beginFrame()
+	s.view.endFrameAndDropIfHidden(true, s.discardPendingResources, s.resetKeptAndDamage)
 }

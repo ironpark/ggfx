@@ -331,6 +331,16 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		mgr = &theCommandQueueManager
 	}
 
+	if termErr := mgr.loadTerminalErr(); termErr != nil {
+		// A terminal error is permanently latched: never invoke the dead driver again.
+		// Pending disposals were already discarded when terminalErr was latched; settle
+		// this detached queue locally so proxies fail, ManagedBytes release, and callbacks abort.
+		q.resetCommands(mode, 0, nil, true)
+		priorErr := mgr.drainAsyncErr()
+		mgr.putCommandQueue(q)
+		return joinTerminalErr(priorErr, termErr)
+	}
+
 	// Disable asynchronous rendering when presenting, as vsync is on and asynchronous rendering
 	// causes a rendering delay (#2822).
 	// Also synchronize when a prior async error is latched or pending disposals are waiting so
@@ -357,8 +367,10 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		q.runFlushFunc = q.runFlush
 	}
 	if threadErr := runOnRenderThread(q.runFlushFunc, sync); threadErr != nil {
-		// runFlush never executed because the render thread is stopped. Settle the unsubmitted
-		// queue now so proxies transition to failed, ManagedBytes are released, and callbacks run.
+		// runFlush never executed because the render thread is stopped. Discard any carried
+		// disposals (the render thread has exited so no concurrent access is possible), latch the
+		// terminal error, and settle the unsubmitted queue now so proxies transition to failed,
+		// ManagedBytes are released, and callbacks abort.
 		logger := q.flushLogger
 		q.flushDriver = nil
 		q.flushLogger = nil
@@ -367,10 +379,12 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		if logger != nil {
 			logger.Flush()
 		}
+		_ = mgr.takePendingDisposals()
+		mgr.latchTerminalErr(threadErr)
 		q.resetCommands(mode, 0, nil, true)
 		priorErr := mgr.drainAsyncErr()
 		mgr.putCommandQueue(q)
-		return errors.Join(priorErr, threadErr)
+		return joinTerminalErr(priorErr, threadErr)
 	}
 
 	if sync {
@@ -380,7 +394,21 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		return err
 	}
 
-	return mgr.drainAsyncErr()
+	err := mgr.drainAsyncErr()
+	if termErr := mgr.loadTerminalErr(); termErr != nil {
+		return joinTerminalErr(err, termErr)
+	}
+	return err
+}
+
+func joinTerminalErr(priorErr, termErr error) error {
+	if priorErr == nil {
+		return termErr
+	}
+	if termErr == nil || errors.Is(priorErr, termErr) {
+		return priorErr
+	}
+	return errors.Join(priorErr, termErr)
 }
 
 // isTerminalError reports whether err represents a terminal device/thread loss where the driver
@@ -392,8 +420,27 @@ func isTerminalError(err error) bool {
 	if errors.Is(err, thread.ErrThreadStopped) {
 		return true
 	}
-	var dl interface{ IsDeviceLost() bool }
-	return errors.As(err, &dl) && dl.IsDeviceLost()
+	return hasDeviceLostError(err)
+}
+
+func hasDeviceLostError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if dl, ok := err.(interface{ IsDeviceLost() bool }); ok && dl.IsDeviceLost() {
+		return true
+	}
+	switch u := err.(type) {
+	case interface{ Unwrap() error }:
+		return hasDeviceLostError(u.Unwrap())
+	case interface{ Unwrap() []error }:
+		for _, e := range u.Unwrap() {
+			if hasDeviceLostError(e) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // runFlush runs the flush Flush set up, on the render thread.
@@ -417,17 +464,36 @@ func (q *commandQueue) runFlush() {
 		borrowed = nil
 	}
 
-	var err error
-	if isTerminalError(priorErr) {
-		var pending []command
+	termErr := mgr.loadTerminalErr()
+	if termErr == nil && isTerminalError(priorErr) {
 		if q.mgr != nil {
-			pending = q.mgr.takePendingDisposals()
+			_ = q.mgr.takePendingDisposals()
 		}
-		q.resetCommands(mode, 0, pending, true)
-		err = priorErr
+		mgr.latchTerminalErr(priorErr)
+		termErr = mgr.loadTerminalErr()
+	}
+
+	var err error
+	if termErr != nil {
+		if q.mgr != nil {
+			_ = q.mgr.takePendingDisposals()
+		}
+		q.resetCommands(mode, 0, nil, true)
+		err = joinTerminalErr(priorErr, termErr)
 	} else {
 		flushErr := q.flushWithBorrowed(driver, mode, logger, borrowed)
 		err = errors.Join(priorErr, flushErr)
+		if isTerminalError(flushErr) {
+			if q.mgr != nil {
+				_ = q.mgr.takePendingDisposals()
+			}
+			mgr.latchTerminalErr(flushErr)
+		} else if isTerminalError(err) {
+			if q.mgr != nil {
+				_ = q.mgr.takePendingDisposals()
+			}
+			mgr.latchTerminalErr(err)
+		}
 	}
 
 	if err != nil {
@@ -435,7 +501,9 @@ func (q *commandQueue) runFlush() {
 			q.flushErr = err
 			return
 		}
-		mgr.storeAsyncErr(err)
+		if termErr == nil || !mgr.hasAsyncErr() {
+			mgr.storeAsyncErr(err)
+		}
 	} else if mode != graphicsdriver.FlushModeIntermediate {
 		completedFrames.Add(1)
 	}
@@ -492,10 +560,10 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 			}
 		case *callbackCommand:
 			// Complete any unexecuted callback when a flush fails early and drops the queue so
-			// ordering gates (e.g. Surface resize) cannot stick shut forever.
+			// ordering gates (e.g. Surface resize) cannot stick shut forever, signaling aborted=true.
 			if !c.done {
 				c.done = true
-				c.f()
+				c.f(true)
 			}
 		}
 		q.commands[i] = nil
@@ -800,6 +868,10 @@ type commandQueueManager struct {
 	// asyncErr holds the error reported by an asynchronous flush until the next flush drains it.
 	asyncErr atomic.Pointer[error]
 
+	// terminalErr permanently latches the first terminal error (device lost or render thread
+	// stopped). Once set, subsequent flushes never invoke the driver again.
+	terminalErr atomic.Pointer[error]
+
 	// pendingDisposals holds unexecuted dispose* commands carried forward from failed batches so
 	// live driver resources do not leak on recoverable errors. Owned by the render thread.
 	pendingDisposals     []command
@@ -954,6 +1026,21 @@ func (c *commandQueueManager) storeAsyncErr(err error) {
 
 func (c *commandQueueManager) hasAsyncErr() bool {
 	return c.asyncErr.Load() != nil
+}
+
+func (c *commandQueueManager) loadTerminalErr() error {
+	if ep := c.terminalErr.Load(); ep != nil {
+		return *ep
+	}
+	return nil
+}
+
+func (c *commandQueueManager) latchTerminalErr(err error) {
+	if err == nil || !isTerminalError(err) {
+		return
+	}
+	e := err
+	c.terminalErr.CompareAndSwap(nil, &e)
 }
 
 func (c *commandQueueManager) hasPendingDisposals() bool {

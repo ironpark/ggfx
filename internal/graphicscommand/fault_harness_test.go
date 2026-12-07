@@ -503,6 +503,7 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	savedCurrent := theCommandQueueManager.current
 	savedGen := theCommandQueueManager.generation
 	savedAsyncErr := theCommandQueueManager.asyncErr.Swap(nil)
+	savedTerminalErr := theCommandQueueManager.terminalErr.Swap(nil)
 	savedPendingDisposals := theCommandQueueManager.pendingDisposals
 	savedPendingDisposalCount := theCommandQueueManager.pendingDisposalCount.Swap(0)
 	savedLastPoolSweep := theCommandQueueManager.lastPoolSweep.Swap(0)
@@ -590,11 +591,15 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 		}
 
 		_ = theCommandQueueManager.asyncErr.Swap(nil)
+		_ = theCommandQueueManager.terminalErr.Swap(nil)
 		theRenderThread = savedThread
 		theCommandQueueManager.current = savedCurrent
 		theCommandQueueManager.generation = savedGen
 		if savedAsyncErr != nil {
 			theCommandQueueManager.asyncErr.Store(savedAsyncErr)
+		}
+		if savedTerminalErr != nil {
+			theCommandQueueManager.terminalErr.Store(savedTerminalErr)
 		}
 		theCommandQueueManager.pendingDisposals = savedPendingDisposals
 		theCommandQueueManager.pendingDisposalCount.Store(savedPendingDisposalCount)
@@ -878,7 +883,11 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 
 	// Enqueue a non-sync command so FlushModeEndFrame runs asynchronously on the OSThread.
 	var cbRan atomic.Bool
-	EnqueueCallback(func() { cbRan.Store(true) })
+	var cbAborted atomic.Bool
+	EnqueueCallback(func(aborted bool) {
+		cbRan.Store(true)
+		cbAborted.Store(aborted)
+	})
 	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatalf("async FlushCommands returned immediate error %v, want nil", err)
 	}
@@ -886,8 +895,8 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 	// Block deterministically until the render goroutine is paused inside End().
 	waitForSignal(t, enterEndCh, "render goroutine entering End()")
 
-	if !cbRan.Load() {
-		t.Fatalf("callback did not run before End() barrier")
+	if !cbRan.Load() || cbAborted.Load() {
+		t.Fatalf("callback before End() barrier: ran=%v aborted=%v, want true, false", cbRan.Load(), cbAborted.Load())
 	}
 	if err := DrainAsyncErr(); err != nil {
 		t.Fatalf("asyncErr latched prematurely before End() released: %v", err)
@@ -928,6 +937,7 @@ func TestFaultDriverEndBarrierSafetyAndStateRestore(t *testing.T) {
 	theCommandQueueManager.peakM.Unlock()
 
 	var unexecutedCbRan atomic.Bool
+	var unexecutedCbAborted atomic.Bool
 
 	t.Run("early_exit_with_unconsumed_enterCh_and_rearm", func(t *testing.T) {
 		h := newFaultHarness(t, true)
@@ -959,7 +969,7 @@ func TestFaultDriverEndBarrierSafetyAndStateRestore(t *testing.T) {
 		// Arm barrier 1, trigger an async End() that enters barrier 1, then re-arm barrier 2
 		// without manually releasing barrier 1: barrier 1 must be released cleanly.
 		enter1, release1 := drv.armEndBarrier(true)
-		EnqueueCallback(func() {})
+		EnqueueCallback(func(bool) {})
 		if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
 			t.Fatalf("async flush 1: %v", err)
 		}
@@ -972,17 +982,20 @@ func TestFaultDriverEndBarrierSafetyAndStateRestore(t *testing.T) {
 
 		// Trigger a second async End() and return WITHOUT reading enter2 or calling release2.
 		// Cleanup must unblock End() and complete Sync() without deadlock.
-		EnqueueCallback(func() {})
+		EnqueueCallback(func(bool) {})
 		if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
 			t.Fatalf("async flush 2: %v", err)
 		}
 		// Leave an unflushed callback in current so cleanup must resetCommands() on it.
-		EnqueueCallback(func() { unexecutedCbRan.Store(true) })
+		EnqueueCallback(func(aborted bool) {
+			unexecutedCbRan.Store(true)
+			unexecutedCbAborted.Store(aborted)
+		})
 		_ = release2
 	})
 
-	if !unexecutedCbRan.Load() {
-		t.Errorf("unexecuted callback in discarded current queue was not released by cleanup resetCommands")
+	if !unexecutedCbRan.Load() || !unexecutedCbAborted.Load() {
+		t.Errorf("unexecuted callback in discarded current queue: ran=%v aborted=%v, want true, true", unexecutedCbRan.Load(), unexecutedCbAborted.Load())
 	}
 	if got := bufferBytes.Load(); got != beforeBuf {
 		t.Errorf("bufferBytes after faultHarness cleanup = %d, want %d", got, beforeBuf)
@@ -1107,7 +1120,7 @@ func runAsyncErrTOCTOUReadPixelsScenario(t *testing.T, failBeforeRead bool) {
 	})
 
 	// Kick off an async frame flush that will fail in End().
-	EnqueueCallback(func() {})
+	EnqueueCallback(func(bool) {})
 	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatalf("async FlushCommands: %v", err)
 	}
@@ -1189,7 +1202,7 @@ func runAsyncErrTOCTOUReadPixelsScenario(t *testing.T, failBeforeRead bool) {
 
 	// Subsequent healthy flush must succeed without touching callerBuf and must have
 	// preserved + executed imgDispose.Dispose().
-	EnqueueCallback(func() {})
+	EnqueueCallback(func(bool) {})
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
 		t.Fatalf("follow-up healthy flush failed: %v", err)
 	}
@@ -1339,7 +1352,7 @@ func runAsyncErrTOCTOURunExternalScenario(t *testing.T, failBeforeCall bool) {
 		},
 	})
 
-	EnqueueCallback(func() {})
+	EnqueueCallback(func(bool) {})
 	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatalf("async FlushCommands: %v", err)
 	}
@@ -1410,7 +1423,7 @@ func runAsyncErrTOCTOURunExternalScenario(t *testing.T, failBeforeCall bool) {
 	callerState = 3
 	_ = callerState
 
-	EnqueueCallback(func() {})
+	EnqueueCallback(func(bool) {})
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
 		t.Fatalf("follow-up flush: %v", err)
 	}
@@ -1740,7 +1753,11 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	img.WritePixels(mb, image.Rect(0, 0, 4, 4))
 	img.flushBufferedWritePixels()
 	var cbRan atomic.Bool
-	EnqueueCallback(func() { cbRan.Store(true) })
+	var cbAborted atomic.Bool
+	EnqueueCallback(func(aborted bool) {
+		cbRan.Store(true)
+		cbAborted.Store(aborted)
+	})
 
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, thread.ErrThreadStopped) {
 		t.Errorf("FlushCommands after stop = %v, want ErrThreadStopped", err)
@@ -1751,8 +1768,8 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	if mb.Len() != 0 {
 		t.Errorf("ManagedBytes not released on ErrThreadStopped flush")
 	}
-	if !cbRan.Load() {
-		t.Errorf("callbackCommand not completed on ErrThreadStopped flush")
+	if !cbRan.Load() || !cbAborted.Load() {
+		t.Errorf("callbackCommand on ErrThreadStopped flush: ran=%v aborted=%v, want true, true", cbRan.Load(), cbAborted.Load())
 	}
 
 	if err := img.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}}); !errors.Is(err, thread.ErrThreadStopped) {
@@ -1768,5 +1785,175 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	}
 	if extRan {
 		t.Errorf("RunExternal callback ran on stopped render thread")
+	}
+}
+
+type fakeDeviceLostErr struct{ msg string }
+
+func (e fakeDeviceLostErr) Error() string      { return e.msg }
+func (e fakeDeviceLostErr) IsDeviceLost() bool { return true }
+
+// TestTerminalErrPermanentLatch verifies M1:
+//  1. When async Flush 1 fails with a terminal device-lost error, an already-queued async Flush 2
+//     does NOT call driver.Begin(), discards pendingDisposals, aborts its callbacks, and settles
+//     its unexecuted commands.
+//  2. All subsequent sync and async flushes (plus ReadPixels and RunExternal) immediately return
+//     the latched terminal error without ever touching the dead driver again.
+func TestTerminalErrPermanentLatch(t *testing.T) {
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	imgLive := NewImage(4, 4, nil, "live")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("warmup flush: %v", err)
+	}
+
+	// Arm End barrier on async Flush 1 and return a terminal device-lost error from End().
+	lostErr := fakeDeviceLostErr{msg: "gpu device lost"}
+	enterEndCh, releaseEnd := drv.armEndBarrier(true)
+	defer releaseEnd()
+	drv.setHooks(faultHooks{
+		End: func(mode graphicsdriver.FlushMode) error {
+			return lostErr
+		},
+	})
+	beginBefore := drv.beginCalls.Load()
+
+	var cb1Aborted atomic.Bool
+	EnqueueCallback(func(aborted bool) { cb1Aborted.Store(aborted) })
+	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("async Flush 1 immediate err = %v, want nil", err)
+	}
+	waitForSignal(t, enterEndCh, "async Flush 1 End() barrier")
+
+	// Submit async Flush 2 while Flush 1 is still inside End() (before terminalErr is latched).
+	// Flush 2 blocks in CallAsync until Flush 1 finishes, then runs on the render thread.
+	var cb2Ran, cb2Aborted atomic.Bool
+	mb2 := makeFilledManagedBytes(4*4*4, 0x33)
+	imgLive.WritePixels(mb2, image.Rect(0, 0, 4, 4))
+	imgLive.flushBufferedWritePixels()
+	EnqueueCallback(func(aborted bool) {
+		cb2Ran.Store(true)
+		cb2Aborted.Store(aborted)
+	})
+
+	flush2Done := make(chan error, 1)
+	go func() {
+		flush2Done <- FlushCommands(drv, graphicsdriver.FlushModeEndFrame)
+	}()
+
+	// Give Flush 2 time to enter CallAsync, then release Flush 1's failing End().
+	time.Sleep(10 * time.Millisecond)
+	releaseEnd()
+
+	if err := <-flush2Done; err != nil && !errors.Is(err, lostErr) {
+		t.Fatalf("async Flush 2 unexpected err = %v", err)
+	}
+	Sync()
+
+	if got := drv.beginCalls.Load() - beginBefore; got != 1 {
+		t.Fatalf("driver.Begin() calls across Flush 1 + queued Flush 2 = %d, want 1 (Flush 2 must not invoke dead driver)", got)
+	}
+	if cb1Aborted.Load() {
+		t.Errorf("Flush 1 callback reported aborted=true even though it ran before End() failed")
+	}
+	if !cb2Ran.Load() || !cb2Aborted.Load() {
+		t.Errorf("Flush 2 callback: ran=%v aborted=%v, want true, true", cb2Ran.Load(), cb2Aborted.Load())
+	}
+	if mb2.Len() != 0 {
+		t.Errorf("Flush 2 ManagedBytes were not released")
+	}
+
+	// All subsequent sync and async flushes, ReadPixels, and RunExternal must immediately return
+	// lostErr without ever invoking driver.Begin() again.
+	beginAfterLatch := drv.beginCalls.Load()
+	for _, mode := range []graphicsdriver.FlushMode{
+		graphicsdriver.FlushModeEndFrame,
+		graphicsdriver.FlushModeIntermediate,
+		graphicsdriver.FlushModePresent,
+	} {
+		var cbRan, cbAborted atomic.Bool
+		postImg := NewImage(2, 2, nil, "post-terminal")
+		EnqueueCallback(func(aborted bool) {
+			cbRan.Store(true)
+			cbAborted.Store(aborted)
+		})
+		err := FlushCommands(drv, mode)
+		if !errors.Is(err, lostErr) {
+			t.Fatalf("post-latch FlushCommands(%v) err = %v, want %v", mode, err, lostErr)
+		}
+		if postImg.state != proxyFailed {
+			t.Errorf("post-latch image state = %v, want proxyFailed", postImg.state)
+		}
+		if !cbRan.Load() || !cbAborted.Load() {
+			t.Errorf("post-latch callback(%v): ran=%v aborted=%v, want true, true", mode, cbRan.Load(), cbAborted.Load())
+		}
+	}
+	if err := imgLive.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}}); !errors.Is(err, lostErr) {
+		t.Fatalf("post-latch ReadPixels err = %v, want %v", err, lostErr)
+	}
+	if err := RunExternal(drv, imgLive, func(graphicsdriver.Graphics, graphicsdriver.Image) error {
+		t.Errorf("RunExternal body ran after terminal error latch")
+		return nil
+	}); !errors.Is(err, lostErr) {
+		t.Fatalf("post-latch RunExternal err = %v, want %v", err, lostErr)
+	}
+	if got := drv.beginCalls.Load(); got != beginAfterLatch {
+		t.Fatalf("driver.Begin() called %d times after terminal latch, want 0", got-beginAfterLatch)
+	}
+	if got := theCommandQueueManager.pendingDisposalCount.Load(); got != 0 {
+		t.Fatalf("pendingDisposalCount after terminal latch = %d, want 0", got)
+	}
+}
+
+// TestErrThreadStoppedClearsPendingDisposals verifies m1: when ErrThreadStopped occurs in
+// flushQueued, any pendingDisposals carried over from earlier transient failures are cleared
+// so driver object references do not remain retained.
+func TestErrThreadStoppedClearsPendingDisposals(t *testing.T) {
+	h := newFaultHarness(t, false)
+	drv := h.driver
+
+	osTh := thread.NewOSThread()
+	theRenderThread = osTh
+	ctx, cancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		_ = osTh.LoopAndStop(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-loopDone
+	}()
+
+	img := NewImage(4, 4, nil, "pending-disposal")
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("initial flush: %v", err)
+	}
+
+	// Cause a transient Begin failure so img.Dispose() is stored in pendingDisposals.
+	drv.setHooks(faultHooks{
+		Begin: func() error { return errors.New("transient begin error") },
+	})
+	img.Dispose()
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err == nil {
+		t.Fatalf("expected transient Begin error")
+	}
+	if got := len(theCommandQueueManager.pendingDisposals); got != 1 {
+		t.Fatalf("len(pendingDisposals) = %d, want 1", got)
+	}
+
+	// Stop the render thread and attempt another flush.
+	cancel()
+	<-loopDone
+
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Fatalf("FlushCommands after stop = %v, want ErrThreadStopped", err)
+	}
+	if got := len(theCommandQueueManager.pendingDisposals); got != 0 {
+		t.Fatalf("len(pendingDisposals) after ErrThreadStopped = %d, want 0", got)
+	}
+	if got := theCommandQueueManager.pendingDisposalCount.Load(); got != 0 {
+		t.Fatalf("pendingDisposalCount after ErrThreadStopped = %d, want 0", got)
 	}
 }

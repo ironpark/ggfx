@@ -24,6 +24,12 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
+type noopImage struct {
+	graphicsdriver.Image
+}
+
+func (noopImage) Dispose() {}
+
 type frameDriver struct {
 	graphicsdriver.Graphics
 	images   int
@@ -37,7 +43,7 @@ func (*frameDriver) Begin() error {
 
 func (g *frameDriver) NewImage(int, int, graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
 	g.images++
-	return nil, nil
+	return noopImage{}, nil
 }
 
 func (g *frameDriver) End(mode graphicsdriver.FlushMode) error {
