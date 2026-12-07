@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"image"
 	"os"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -31,6 +32,7 @@ import (
 	"github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 	"github.com/ironpark/ggfx/internal/shader"
 	"github.com/ironpark/ggfx/internal/thread"
 )
@@ -76,8 +78,8 @@ type faultDriver struct {
 	enterEndCh        chan struct{}
 	releaseEndCh      chan struct{}
 	activeReleaseCh   chan struct{}
+	activeRelease     func()
 	endBarrierOneShot bool
-	releaseClosed     bool
 
 	logMu  sync.Mutex
 	events []faultEvent
@@ -128,36 +130,60 @@ func (d *faultDriver) snapshotHooks() faultHooks {
 }
 
 // armEndBarrier installs a channel barrier inside End(): the render goroutine signals
-// enterEndCh upon entering End() and blocks until releaseEndCh is signaled or closed.
+// enterEndCh upon entering End() and blocks until the returned release closure (or
+// releaseEndBarrier) is invoked. Any previously armed barrier is safely released first.
+// The returned release closure is protected by sync.Once and safe to call multiple times.
 // When oneShot is true, the barrier disarms itself after the first End() enters it.
-func (d *faultDriver) armEndBarrier(oneShot bool) (enterEndCh <-chan struct{}, releaseEndCh chan<- struct{}) {
-	enter := make(chan struct{})
-	release := make(chan struct{})
+func (d *faultDriver) armEndBarrier(oneShot bool) (enterEndCh <-chan struct{}, release func()) {
+	enter := make(chan struct{}, 1)
+	releaseCh := make(chan struct{})
+	var once sync.Once
+	rel := func() {
+		once.Do(func() {
+			d.barrierMu.Lock()
+			if d.releaseEndCh == releaseCh {
+				d.enterEndCh = nil
+				d.releaseEndCh = nil
+				d.endBarrierOneShot = false
+			}
+			if d.activeReleaseCh == releaseCh {
+				d.activeReleaseCh = nil
+				d.activeRelease = nil
+			}
+			d.barrierMu.Unlock()
+			close(releaseCh)
+		})
+	}
+
 	d.barrierMu.Lock()
+	prevRelease := d.activeRelease
 	d.enterEndCh = enter
-	d.releaseEndCh = release
-	d.activeReleaseCh = release
+	d.releaseEndCh = releaseCh
+	d.activeReleaseCh = releaseCh
+	d.activeRelease = rel
 	d.endBarrierOneShot = oneShot
-	d.releaseClosed = false
 	d.barrierMu.Unlock()
-	return enter, release
+
+	if prevRelease != nil {
+		prevRelease()
+	}
+	return enter, rel
 }
 
 // releaseEndBarrier unblocks any render goroutine waiting inside End() and disarms the barrier.
 // Safe to call multiple times (e.g. from t.Cleanup).
 func (d *faultDriver) releaseEndBarrier() {
 	d.barrierMu.Lock()
-	release := d.activeReleaseCh
-	alreadyClosed := d.releaseClosed
+	rel := d.activeRelease
 	d.enterEndCh = nil
 	d.releaseEndCh = nil
 	d.activeReleaseCh = nil
+	d.activeRelease = nil
 	d.endBarrierOneShot = false
-	if release != nil && !alreadyClosed {
-		d.releaseClosed = true
-		close(release)
-	}
 	d.barrierMu.Unlock()
+	if rel != nil {
+		rel()
+	}
 }
 
 func (d *faultDriver) recordEvent(ev faultEvent) {
@@ -228,7 +254,10 @@ func (d *faultDriver) End(mode graphicsdriver.FlushMode) error {
 	d.barrierMu.Unlock()
 
 	if enterCh != nil {
-		enterCh <- struct{}{}
+		select {
+		case enterCh <- struct{}{}:
+		case <-releaseCh:
+		}
 	}
 	if releaseCh != nil {
 		<-releaseCh
@@ -475,6 +504,20 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	savedCurrent := theCommandQueueManager.current
 	savedGen := theCommandQueueManager.generation
 	savedAsyncErr := theCommandQueueManager.asyncErr.Swap(nil)
+	savedLastPoolSweep := theCommandQueueManager.lastPoolSweep.Swap(0)
+	savedBufferBytes := bufferBytes.Load()
+	savedCompletedFrames := completedFrames.Load()
+	savedFlushes := flushes.Load()
+	savedCommandsRun := commandsRun.Load()
+	savedVerticesSent := verticesSent.Load()
+
+	theCommandQueueManager.peakM.Lock()
+	savedVerticesUse := theCommandQueueManager.verticesUse
+	savedIndicesUse := theCommandQueueManager.indicesUse
+	theCommandQueueManager.verticesUse = recent.Peak{}
+	theCommandQueueManager.indicesUse = recent.Peak{}
+	theCommandQueueManager.peakM.Unlock()
+
 	theCommandQueueManager.pool.m.Lock()
 	savedPool := theCommandQueueManager.pool.cache
 	theCommandQueueManager.pool.cache = nil
@@ -508,6 +551,43 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 			cancel()
 			<-loopDone
 		}
+
+		// Clean up all queues created during the test before restoring pre-test queues so
+		// unexecuted commands (e.g. callbacks, ManagedBytes) are released and each queue's
+		// reportedBufferBytes is accurately deducted from the global bufferBytes counter.
+		discardQueue := func(q *commandQueue) {
+			if q == nil {
+				return
+			}
+			for _, c := range q.commands {
+				if wpc, ok := c.(*writePixelsCommand); ok {
+					for _, a := range wpc.args {
+						if a.pixels != nil && a.pixels.Len() > 0 {
+							a.pixels.Release()
+						}
+					}
+				}
+			}
+			q.resetCommands(graphicsdriver.FlushModeIntermediate)
+			if q.reportedBufferBytes != 0 {
+				bufferBytes.Add(-q.reportedBufferBytes)
+				q.reportedBufferBytes = 0
+			}
+		}
+
+		discardQueue(theCommandQueueManager.current)
+		theCommandQueueManager.pool.m.Lock()
+		testPool := theCommandQueueManager.pool.cache
+		theCommandQueueManager.pool.cache = nil
+		theCommandQueueManager.pool.m.Unlock()
+		for _, q := range testPool {
+			discardQueue(q)
+		}
+
+		if got := bufferBytes.Load(); got != savedBufferBytes {
+			t.Errorf("faultHarness cleanup: bufferBytes after discarding test queues = %d, want %d", got, savedBufferBytes)
+		}
+
 		_ = theCommandQueueManager.asyncErr.Swap(nil)
 		theRenderThread = savedThread
 		theCommandQueueManager.current = savedCurrent
@@ -515,9 +595,20 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 		if savedAsyncErr != nil {
 			theCommandQueueManager.asyncErr.Store(savedAsyncErr)
 		}
+		theCommandQueueManager.lastPoolSweep.Store(savedLastPoolSweep)
+		theCommandQueueManager.peakM.Lock()
+		theCommandQueueManager.verticesUse = savedVerticesUse
+		theCommandQueueManager.indicesUse = savedIndicesUse
+		theCommandQueueManager.peakM.Unlock()
 		theCommandQueueManager.pool.m.Lock()
 		theCommandQueueManager.pool.cache = savedPool
 		theCommandQueueManager.pool.m.Unlock()
+
+		bufferBytes.Store(savedBufferBytes)
+		completedFrames.Store(savedCompletedFrames)
+		flushes.Store(savedFlushes)
+		commandsRun.Store(savedCommandsRun)
+		verticesSent.Store(savedVerticesSent)
 	})
 
 	return &faultHarness{driver: drv}
@@ -770,7 +861,8 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 	}
 
 	wantErr := errors.New("injected async End failure")
-	enterEndCh, releaseEndCh := drv.armEndBarrier(true)
+	enterEndCh, releaseEnd := drv.armEndBarrier(true)
+	defer releaseEnd()
 	drv.setHooks(faultHooks{
 		End: func(mode graphicsdriver.FlushMode) error {
 			if mode == graphicsdriver.FlushModeEndFrame {
@@ -798,7 +890,9 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 	}
 
 	// Release End() and wait for the render goroutine to finish latching wantErr.
-	releaseEndCh <- struct{}{}
+	releaseEnd()
+	// Calling releaseEnd a second time must be a safe no-op (sync.Once).
+	releaseEnd()
 	Sync()
 
 	if err := DrainAsyncErr(); !errors.Is(err, wantErr) {
@@ -812,6 +906,95 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 	}
 	if got := drv.liveImages.Load(); got != 0 {
 		t.Errorf("liveImages after cleanup = %d, want 0", got)
+	}
+}
+
+// TestFaultDriverEndBarrierSafetyAndStateRestore verifies that:
+//  1. An unconsumed enterEndCh never deadlocks End() or t.Cleanup's Sync() on early return.
+//  2. Re-arming armEndBarrier safely releases any previously held barrier without panicking.
+//  3. faultHarness restores bufferBytes, completedFrames, peak trackers, and lastPoolSweep,
+//     and releases unexecuted commands on discarded queues.
+func TestFaultDriverEndBarrierSafetyAndStateRestore(t *testing.T) {
+	beforeBuf := bufferBytes.Load()
+	beforeFrames := completedFrames.Load()
+	beforeSweep := theCommandQueueManager.lastPoolSweep.Load()
+	theCommandQueueManager.peakM.Lock()
+	beforeVPeak := theCommandQueueManager.verticesUse
+	beforeIPeak := theCommandQueueManager.indicesUse
+	theCommandQueueManager.peakM.Unlock()
+
+	var unexecutedCbRan atomic.Bool
+
+	t.Run("early_exit_with_unconsumed_enterCh_and_rearm", func(t *testing.T) {
+		h := newFaultHarness(t, true)
+		drv := h.driver
+
+		dst := NewImage(4, 4, nil, "state-restore-dst")
+		sh := NewShader(faultHarnessShaderIR(), "state-restore-sh")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatalf("warmup flush: %v", err)
+		}
+
+		// Grow vertex/index buffers, advance completedFrames, peak trackers, and lastPoolSweep.
+		dst.DrawTriangles(
+			[graphics.ShaderSrcImageCount]*Image{},
+			makeSimpleQuadVertices(4, 4),
+			graphics.QuadIndices(),
+			graphicsdriver.BlendCopy,
+			graphicsdriver.RenderState{},
+			image.Rect(0, 0, 4, 4),
+			[graphics.ShaderSrcImageCount]image.Rectangle{},
+			sh,
+			nil,
+		)
+		if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+			t.Fatalf("present flush: %v", err)
+		}
+		theCommandQueueManager.lastPoolSweep.Store(12345)
+
+		// Arm barrier 1, trigger an async End() that enters barrier 1, then re-arm barrier 2
+		// without manually releasing barrier 1: barrier 1 must be released cleanly.
+		enter1, release1 := drv.armEndBarrier(true)
+		EnqueueCallback(func() {})
+		if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatalf("async flush 1: %v", err)
+		}
+		waitForSignal(t, enter1, "barrier 1 entry")
+
+		_, release2 := drv.armEndBarrier(true)
+		// Calling release1 after re-arm must be a safe no-op.
+		release1()
+		release1()
+
+		// Trigger a second async End() and return WITHOUT reading enter2 or calling release2.
+		// Cleanup must unblock End() and complete Sync() without deadlock.
+		EnqueueCallback(func() {})
+		if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatalf("async flush 2: %v", err)
+		}
+		// Leave an unflushed callback in current so cleanup must resetCommands() on it.
+		EnqueueCallback(func() { unexecutedCbRan.Store(true) })
+		_ = release2
+	})
+
+	if !unexecutedCbRan.Load() {
+		t.Errorf("unexecuted callback in discarded current queue was not released by cleanup resetCommands")
+	}
+	if got := bufferBytes.Load(); got != beforeBuf {
+		t.Errorf("bufferBytes after faultHarness cleanup = %d, want %d", got, beforeBuf)
+	}
+	if got := completedFrames.Load(); got != beforeFrames {
+		t.Errorf("completedFrames after faultHarness cleanup = %d, want %d", got, beforeFrames)
+	}
+	if got := theCommandQueueManager.lastPoolSweep.Load(); got != beforeSweep {
+		t.Errorf("lastPoolSweep after faultHarness cleanup = %d, want %d", got, beforeSweep)
+	}
+	theCommandQueueManager.peakM.Lock()
+	afterVPeak := theCommandQueueManager.verticesUse
+	afterIPeak := theCommandQueueManager.indicesUse
+	theCommandQueueManager.peakM.Unlock()
+	if afterVPeak != beforeVPeak || afterIPeak != beforeIPeak {
+		t.Errorf("peak trackers not restored: got (%+v, %+v), want (%+v, %+v)", afterVPeak, afterIPeak, beforeVPeak, beforeIPeak)
 	}
 }
 
@@ -913,7 +1096,8 @@ func runAsyncErrTOCTOUReadPixelsScenario(t *testing.T, failBeforeRead bool) {
 	asyncErr := errors.New("injected async End failure")
 	var failEnd atomic.Bool
 	failEnd.Store(true)
-	enterEndCh, releaseEndCh := drv.armEndBarrier(true)
+	enterEndCh, releaseEnd := drv.armEndBarrier(true)
+	defer releaseEnd()
 	drv.setHooks(faultHooks{
 		End: func(mode graphicsdriver.FlushMode) error {
 			if mode == graphicsdriver.FlushModeEndFrame && failEnd.Swap(false) {
@@ -932,14 +1116,38 @@ func runAsyncErrTOCTOUReadPixelsScenario(t *testing.T, failBeforeRead bool) {
 
 	if failBeforeRead {
 		// Timing A: async error is already latched BEFORE ReadPixels enters flush().
-		releaseEndCh <- struct{}{}
+		releaseEnd()
 		Sync()
 	}
 
 	// Queue a disposal plus a synchronous ReadPixels borrowing callerBuf.
 	imgDispose.Dispose()
+
+	var poolLenBeforeRead int
+	if !failBeforeRead {
+		// Seed a pooled queue so we can observe deterministically (via pool.m) when
+		// ReadPixels has entered flush(), passed the initial asyncErr check, and popped
+		// the replacement queue right before blocking on the render thread.
+		theCommandQueueManager.pool.m.Lock()
+		if len(theCommandQueueManager.pool.cache) == 0 {
+			theCommandQueueManager.pool.cache = append(theCommandQueueManager.pool.cache, &commandQueue{})
+		}
+		poolLenBeforeRead = len(theCommandQueueManager.pool.cache)
+		theCommandQueueManager.pool.m.Unlock()
+	}
+
 	callerBuf := make([]byte, 4*4*4)
 	readDone := make(chan error, 1)
+	var readJoined bool
+	// Registered via defer (runs before newFaultHarness's t.Cleanup in LIFO order) so even on
+	// timeout or early t.Fatal, the barrier is released and the spawned ReadPixels goroutine
+	// always exits before global queue/thread state is restored.
+	defer func() {
+		releaseEnd()
+		if !readJoined {
+			<-readDone
+		}
+	}()
 	go func() {
 		readDone <- imgKeep.ReadPixels(drv, []graphicsdriver.PixelsArgs{
 			{Pixels: callerBuf, Region: image.Rect(0, 0, 4, 4)},
@@ -947,14 +1155,26 @@ func runAsyncErrTOCTOUReadPixelsScenario(t *testing.T, failBeforeRead bool) {
 	}()
 
 	if !failBeforeRead {
-		// Timing B: release the failing async End() while ReadPixels is in flight / queued behind it.
-		time.Sleep(5 * time.Millisecond)
-		releaseEndCh <- struct{}{}
+		// Timing B: wait deterministically until ReadPixels has detached the queue inside
+		// flush() (past the entry drainAsyncErr check), then release the failing async End().
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			theCommandQueueManager.pool.m.Lock()
+			remaining := len(theCommandQueueManager.pool.cache)
+			theCommandQueueManager.pool.m.Unlock()
+			if remaining < poolLenBeforeRead || len(readDone) > 0 || time.Now().After(deadline) {
+				break
+			}
+			runtime.Gosched()
+		}
+		runtime.Gosched()
+		releaseEnd()
 	}
 
 	var readErr error
 	select {
 	case readErr = <-readDone:
+		readJoined = true
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for ReadPixels to return")
 	}

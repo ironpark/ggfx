@@ -180,11 +180,14 @@ func FuzzPageAllocFreeExtend(f *testing.F) {
 					if n != nil {
 						t.Fatalf("step %d: Alloc(%d, %d) succeeded past maxSize=%d", step, w, h, maxSize)
 					}
-					if afterW != curW || afterH != curH {
-						t.Fatalf("step %d: oversized Alloc(%d, %d) changed page size from (%d, %d) to (%d, %d)", step, w, h, curW, curH, afterW, afterH)
-					}
 				}
-				if n != nil {
+				if n == nil {
+					// Whether oversized or within maxSize (extendAndAlloc rollback), a failed
+					// Alloc must leave the page size identical to before the call.
+					if afterW != curW || afterH != curH {
+						t.Fatalf("step %d: failed Alloc(%d, %d) changed page size from (%d, %d) to (%d, %d)", step, w, h, curW, curH, afterW, afterH)
+					}
+				} else {
 					live = append(live, liveAlloc{node: n, w: w, h: h})
 				}
 
@@ -421,11 +424,8 @@ func checkPageInvariants(t *testing.T, p *Page, live []liveAlloc, maxSize, overh
 	pageBounds := image.Rect(0, 0, pw, ph)
 	allocBounds := image.Rect(overhang, overhang, pw+overhang, ph+overhang)
 
-	if ar := p.AllocatedRegion(); !ar.Empty() && !ar.In(pageBounds) {
-		t.Fatalf("AllocatedRegion() %v not contained in page bounds %v", ar, pageBounds)
-	}
-
 	var expectedArea int64
+	var unionLive image.Rectangle
 	for i, ln := range live {
 		r := ln.node.Region()
 		if r.Dx() != ln.w || r.Dy() != ln.h {
@@ -441,7 +441,13 @@ func checkPageInvariants(t *testing.T, p *Page, live []liveAlloc, maxSize, overh
 				t.Fatalf("live[%d]: content region %v (from %v, overhang=%d) not contained in page bounds %v", i, content, r, overhang, pageBounds)
 			}
 		}
+		unionLive = unionLive.Union(r)
 		expectedArea += int64(ln.w) * int64(ln.h)
+	}
+
+	wantAllocRegion := unionLive.Intersect(pageBounds)
+	if ar := p.AllocatedRegion(); ar != wantAllocRegion {
+		t.Fatalf("AllocatedRegion() = %v, want %v (union(live)=%v ∩ pageBounds=%v)", ar, wantAllocRegion, unionLive, pageBounds)
 	}
 
 	// All live allocated regions (including overhang) must be pairwise disjoint.
@@ -467,22 +473,37 @@ func checkPageInvariants(t *testing.T, p *Page, live []liveAlloc, maxSize, overh
 		if p.root.region != allocBounds {
 			t.Fatalf("root.region = %v, want %v", p.root.region, allocBounds)
 		}
-		treeUsed := checkTreeNode(t, p.root)
+		seenUsed := make(map[*Node]struct{}, len(live))
+		treeUsed := checkTreeNode(t, p.root, seenUsed)
 		if treeUsed != len(live) {
 			t.Fatalf("tree has %d used leaves, want %d", treeUsed, len(live))
 		}
+		for i, ln := range live {
+			if _, ok := seenUsed[ln.node]; !ok {
+				t.Fatalf("live[%d] (%p, region=%v) is not reachable as a used leaf from p.root", i, ln.node, ln.node.Region())
+			}
+		}
 		checkFree(t, p.root)
+	} else if len(live) != 0 {
+		t.Fatalf("p.root is nil but %d live nodes exist", len(live))
 	}
 }
 
-func checkTreeNode(t *testing.T, n *Node) int {
+func checkTreeNode(t *testing.T, n *Node, seenUsed map[*Node]struct{}) int {
 	t.Helper()
 
 	if (n.child0 == nil) != (n.child1 == nil) {
 		t.Fatalf("node %v has only one child", n.region)
 	}
 	if n.child0 == nil {
+		if n.region.Dx() <= 0 || n.region.Dy() <= 0 {
+			t.Fatalf("leaf node %v has non-positive dimensions (%d, %d)", n.region, n.region.Dx(), n.region.Dy())
+		}
 		if n.used {
+			if _, dup := seenUsed[n]; dup {
+				t.Fatalf("used leaf %p (%v) visited more than once in tree walk", n, n.region)
+			}
+			seenUsed[n] = struct{}{}
 			return 1
 		}
 		return 0
@@ -509,5 +530,5 @@ func checkTreeNode(t *testing.T, n *Node) int {
 	if a0+a1 != ap {
 		t.Fatalf("children areas %d + %d != parent area %d for %v", a0, a1, ap, n.region)
 	}
-	return checkTreeNode(t, n.child0) + checkTreeNode(t, n.child1)
+	return checkTreeNode(t, n.child0, seenUsed) + checkTreeNode(t, n.child1, seenUsed)
 }

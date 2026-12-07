@@ -26,22 +26,41 @@ import (
 	"github.com/ironpark/ggfx/internal/shader"
 )
 
-func FuzzCompile2D(f *testing.F) {
-	seeds := []string{
-		// Minimal fragment entry point reading no internal uniforms.
-		`fn fragment(v: Vertex) -> vec4f {
+const spirvMagicWord uint32 = 0x07230203
+
+var compile2DTargets = []graphicsdriver.ShaderTarget{
+	{Language: graphicsdriver.ShaderLanguageMSL},
+	{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50},
+	{Language: graphicsdriver.ShaderLanguageGLSL, Version: 330},
+	{Language: graphicsdriver.ShaderLanguageGLSLES, Version: 300},
+	{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10},
+}
+
+var positiveCompile2DSeeds = []struct {
+	name string
+	src  string
+}{
+	{
+		name: "minimal_color",
+		src: `fn fragment(v: Vertex) -> vec4f {
 	return v.color;
 }`,
-		// Constant output, no texture or internal uniform access.
-		`fn fragment(v: Vertex) -> vec4f {
+	},
+	{
+		name: "constant_output",
+		src: `fn fragment(v: Vertex) -> vec4f {
 	return vec4f(0.25, 0.5, 0.75, 1.0);
 }`,
-		// Unsafe sampling (src0_unsafe_at): reads only projection in internal uniforms.
-		`fn fragment(v: Vertex) -> vec4f {
+	},
+	{
+		name: "unsafe_src0",
+		src: `fn fragment(v: Vertex) -> vec4f {
 	return src0_unsafe_at(v.src_pos) * v.color;
 }`,
-		// All 4 source textures via bounded src0_at..src3_at and *_from_src0 helpers.
-		`fn fragment(v: Vertex) -> vec4f {
+	},
+	{
+		name: "all_four_textures",
+		src: `fn fragment(v: Vertex) -> vec4f {
 	let c0 = src0_at(v.src_pos);
 	let c1 = src1_at(v.src_pos);
 	let c2 = src2_at(v.src_pos);
@@ -51,8 +70,10 @@ func FuzzCompile2D(f *testing.F) {
 	let f3 = src3_at_from_src0(v.src_pos);
 	return (c0 + c1 + c2 + c3 + f1 + f2 + f3) * 0.125;
 }`,
-		// Destination and source region / texture size helpers + front_facing.
-		`fn fragment(v: Vertex) -> vec4f {
+	},
+	{
+		name: "region_size_and_front_facing",
+		src: `fn fragment(v: Vertex) -> vec4f {
 	let d0 = dst_origin();
 	let ds = dst_size();
 	let dt = dst_texture_size();
@@ -64,8 +85,10 @@ func FuzzCompile2D(f *testing.F) {
 	let face = select(0.5, 1.0, front_facing());
 	return vec4f(uv, (s0o.x + s0s.y + s0t.x + s3t.y) / max(dt.x, 1.0), face);
 }`,
-		// Rich user uniform struct with scalars, vectors, matrices, arrays, and nested structs.
-		`struct Inner {
+	},
+	{
+		name: "rich_user_uniform_struct",
+		src: `struct Inner {
 	gain: f32,
 	offset: vec2f,
 	flags: u32,
@@ -91,15 +114,19 @@ fn fragment(v: Vertex) -> vec4f {
 	let col = u.palette[idx] * u.tint * u.inner.gain;
 	return col + r * f32(u.scalar_u + u.inner.flags) * 0.001 + vec4f(u.inner.offset, 0.0, 0.0);
 }`,
-		// Non-struct user uniform (single array with dynamic indexing).
-		`@group(1) @binding(0) var<uniform> weights: array<vec4f, 8>;
+	},
+	{
+		name: "non_struct_array_uniform",
+		src: `@group(1) @binding(0) var<uniform> weights: array<vec4f, 8>;
 
 fn fragment(v: Vertex) -> vec4f {
 	let i = u32(clamp(v.custom.x, 0.0, 7.0));
 	return src0_unsafe_at(v.src_pos) * weights[i];
 }`,
-		// Dynamic indexing into internal uniform arrays.
-		`@group(1) @binding(0) var<uniform> idx: i32;
+	},
+	{
+		name: "dynamic_internal_uniform_index",
+		src: `@group(1) @binding(0) var<uniform> idx: i32;
 
 fn fragment(v: Vertex) -> vec4f {
 	let k = clamp(idx, 0, 3);
@@ -107,20 +134,26 @@ fn fragment(v: Vertex) -> vec4f {
 	let s = ggfx_internal.src_sizes[k].xy;
 	return vec4f(o, s);
 }`,
-		// Whole-block load of ggfx_internal (marks all internal dwords reachable).
-		`fn fragment(v: Vertex) -> vec4f {
+	},
+	{
+		name: "whole_block_internal_load",
+		src: `fn fragment(v: Vertex) -> vec4f {
 	let blk = ggfx_internal;
 	return vec4f(blk.dst_origin, blk.dst_size);
 }`,
-		// Unused helper reading internal uniforms (compaction must drop it).
-		`fn unused_helper() -> vec4f {
+	},
+	{
+		name: "unused_helper_compaction",
+		src: `fn unused_helper() -> vec4f {
 	return vec4f(dst_origin(), src0_origin());
 }
 fn fragment(v: Vertex) -> vec4f {
 	return v.color * v.custom;
 }`,
-		// Transitive helper chain with control flow (if/switch/loop) and private global.
-		`var<private> acc: vec4f;
+	},
+	{
+		name: "transitive_helper_control_flow_private",
+		src: `var<private> acc: vec4f;
 
 fn sample_chain(pos: vec2f, mode: i32) -> vec4f {
 	switch mode {
@@ -137,36 +170,59 @@ fn fragment(v: Vertex) -> vec4f {
 	}
 	return acc * 0.333;
 }`,
-		// Builtin linear + repeat and pixelated + clamp shaders.
-		string(builtinshader.ShaderSource(builtinshader.FilterLinear, builtinshader.AddressRepeat)),
-		string(builtinshader.ShaderSource(builtinshader.FilterPixelated, builtinshader.AddressClampToZero)),
-		string(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe)),
-		// Negative seeds: syntax error, type mismatch, Kage-like input, forbidden bindings, limits.
-		`fn fragment(v: Vertex) -> vec4f { return v.color }`,
-		`fn fragment(v: Vertex) -> vec4f { return v.src_pos; }`,
-		`func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 { return imageSrc0At(srcPos) }`,
-		`@fragment fn bad(@location(0) p: vec2f) -> @location(0) vec4f { return vec4f(p, 0.0, 1.0); }`,
-		`@group(0) @binding(0) var<uniform> clash: vec4f;
-fn fragment(v: Vertex) -> vec4f { return clash; }`,
-		`@group(1) @binding(0) var<storage> buf: array<vec4f>;
-fn fragment(v: Vertex) -> vec4f { return buf[0]; }`,
-		`@group(1) @binding(0) var<uniform> too_big: array<vec4f, 1025>;
-fn fragment(v: Vertex) -> vec4f { return too_big[0]; }`,
-		``,
-	}
+	},
+	{
+		name: "builtin_linear_repeat",
+		src:  string(builtinshader.ShaderSource(builtinshader.FilterLinear, builtinshader.AddressRepeat)),
+	},
+	{
+		name: "builtin_pixelated_clamp",
+		src:  string(builtinshader.ShaderSource(builtinshader.FilterPixelated, builtinshader.AddressClampToZero)),
+	},
+	{
+		name: "builtin_nearest_unsafe",
+		src:  string(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe)),
+	},
+}
 
-	for i, s := range seeds {
-		f.Add([]byte(s), uint64(i+1)*0x9e3779b97f4a7c15)
+var negativeCompile2DSeeds = []string{
+	// Negative seeds: syntax error, type mismatch, Kage-like input, forbidden bindings, limits.
+	`fn fragment(v: Vertex) -> vec4f { return v.color }`,
+	`fn fragment(v: Vertex) -> vec4f { return v.src_pos; }`,
+	`func Fragment(dstPos vec4, srcPos vec2, color vec4) vec4 { return imageSrc0At(srcPos) }`,
+	`@fragment fn bad(@location(0) p: vec2f) -> @location(0) vec4f { return vec4f(p, 0.0, 1.0); }`,
+	`@group(0) @binding(0) var<uniform> clash: vec4f;
+fn fragment(v: Vertex) -> vec4f { return clash; }`,
+	`@group(1) @binding(0) var<storage> buf: array<vec4f>;
+fn fragment(v: Vertex) -> vec4f { return buf[0]; }`,
+	`@group(1) @binding(0) var<uniform> too_big: array<vec4f, 1025>;
+fn fragment(v: Vertex) -> vec4f { return too_big[0]; }`,
+	``,
+}
+
+func TestCompile2DSeedsValid(t *testing.T) {
+	for i, tc := range positiveCompile2DSeeds {
+		t.Run(tc.name, func(t *testing.T) {
+			prog, err := shader.CompileUntrusted([]byte(tc.src), 4)
+			if err != nil {
+				t.Fatalf("positive seed %q failed to compile: %v", tc.name, err)
+			}
+			checkCompiled2DProgramInvariants(t, prog, uint64(i+1)*0x9e3779b97f4a7c15, true)
+		})
+	}
+}
+
+func FuzzCompile2D(f *testing.F) {
+	seedIdx := 0
+	for _, s := range positiveCompile2DSeeds {
+		seedIdx++
+		f.Add([]byte(s.src), uint64(seedIdx)*0x9e3779b97f4a7c15)
+	}
+	for _, s := range negativeCompile2DSeeds {
+		seedIdx++
+		f.Add([]byte(s), uint64(seedIdx)*0x9e3779b97f4a7c15)
 	}
 	f.Add([]byte{0x00, 0xff, 0xfe, 0x7f, '\n', '{', '}'}, uint64(0xdeadbeefcafebabe))
-
-	targets := []graphicsdriver.ShaderTarget{
-		{Language: graphicsdriver.ShaderLanguageMSL},
-		{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50},
-		{Language: graphicsdriver.ShaderLanguageGLSL, Version: 330},
-		{Language: graphicsdriver.ShaderLanguageGLSLES, Version: 300},
-		{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10},
-	}
 
 	f.Fuzz(func(t *testing.T, src []byte, uSeed uint64) {
 		if len(src) > 4096 {
@@ -177,14 +233,90 @@ fn fragment(v: Vertex) -> vec4f { return too_big[0]; }`,
 			return
 		}
 
-		desc := prog.Descriptor()
-		for _, target := range targets {
-			_, _ = desc.Source.VertexStage(target)
-			_, _ = desc.Source.FragmentStage(target)
-		}
-
-		checkFilterInternalUniformsInvariants(t, prog, uSeed)
+		checkCompiled2DProgramInvariants(t, prog, uSeed, false)
 	})
+}
+
+func checkCompiled2DProgramInvariants(t *testing.T, prog *shader.Program, uSeed uint64, requireFragmentSuccess bool) {
+	t.Helper()
+
+	if prog.Is3D {
+		t.Fatalf("2D program has Is3D = true, want false")
+	}
+	if prog.VertexReadsUserUniforms {
+		t.Fatalf("2D program has VertexReadsUserUniforms = true, want false")
+	}
+	if prog.TextureCount != 4 {
+		t.Fatalf("TextureCount = %d, want 4", prog.TextureCount)
+	}
+	if prog.UniformDwordCount < 0 || prog.UniformDwordCount > shader.MaxUntrustedUserUniformDwords {
+		t.Fatalf("UniformDwordCount = %d, want in [0, %d]", prog.UniformDwordCount, shader.MaxUntrustedUserUniformDwords)
+	}
+	if prog.UniformDwordCount == 0 && len(prog.Uniforms) != 0 {
+		t.Fatalf("UniformDwordCount = 0, but len(Uniforms) = %d", len(prog.Uniforms))
+	}
+
+	seenSlots := make([]bool, prog.UniformDwordCount)
+	for _, u := range prog.Uniforms {
+		if len(u.Slots) != len(u.Kinds) {
+			t.Fatalf("uniform %q: len(Slots) = %d != len(Kinds) = %d", u.Name, len(u.Slots), len(u.Kinds))
+		}
+		for _, slot := range u.Slots {
+			if slot < 0 || slot >= prog.UniformDwordCount {
+				t.Fatalf("uniform %q: slot %d out of bounds [0, %d)", u.Name, slot, prog.UniformDwordCount)
+			}
+			if seenSlots[slot] {
+				t.Fatalf("uniform %q: overlapping dword slot %d", u.Name, slot)
+			}
+			seenSlots[slot] = true
+		}
+	}
+
+	desc := prog.Descriptor()
+	if desc.Is3D != prog.Is3D ||
+		desc.VertexReadsUserUniforms != prog.VertexReadsUserUniforms ||
+		desc.UniformDwordCount != prog.UniformDwordCount ||
+		desc.TextureCount != prog.TextureCount {
+		t.Fatalf("Descriptor metadata mismatch: desc=%+v prog=(Is3D=%v, VertexReadsUserUniforms=%v, UniformDwordCount=%d, TextureCount=%d)",
+			desc, prog.Is3D, prog.VertexReadsUserUniforms, prog.UniformDwordCount, prog.TextureCount)
+	}
+
+	for _, target := range compile2DTargets {
+		vs, err := desc.Source.VertexStage(target)
+		if err != nil {
+			t.Fatalf("VertexStage(%+v) failed: %v", target, err)
+		}
+		checkShaderStageOutput(t, "VertexStage", target, vs)
+
+		fs, err := desc.Source.FragmentStage(target)
+		if err != nil {
+			if requireFragmentSuccess {
+				t.Fatalf("FragmentStage(%+v) failed: %v", target, err)
+			}
+			continue
+		}
+		checkShaderStageOutput(t, "FragmentStage", target, fs)
+	}
+
+	checkFilterInternalUniformsInvariants(t, prog, uSeed)
+}
+
+func checkShaderStageOutput(t *testing.T, stage string, target graphicsdriver.ShaderTarget, out graphicsdriver.ShaderStageCode) {
+	t.Helper()
+	if len(out.Code) == 0 {
+		t.Fatalf("%s(%+v) returned empty code", stage, target)
+	}
+	if out.EntryPoint == "" {
+		t.Fatalf("%s(%+v) returned empty entry point", stage, target)
+	}
+	if target.Language == graphicsdriver.ShaderLanguageSPIRV {
+		if len(out.Code) < 4 || len(out.Code)%4 != 0 {
+			t.Fatalf("%s(%+v) returned invalid SPIR-V length %d", stage, target, len(out.Code))
+		}
+		if magic := binary.LittleEndian.Uint32(out.Code[:4]); magic != spirvMagicWord {
+			t.Fatalf("%s(%+v) SPIR-V magic = 0x%08x, want 0x%08x", stage, target, magic, spirvMagicWord)
+		}
+	}
 }
 
 func checkFilterInternalUniformsInvariants(t *testing.T, prog *shader.Program, uSeed uint64) {

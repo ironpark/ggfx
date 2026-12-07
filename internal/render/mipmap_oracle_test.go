@@ -15,6 +15,7 @@
 package render
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"math"
@@ -125,6 +126,50 @@ func (img *cpuRGBAImage) downsampleBox2x2() *cpuRGBAImage {
 		}
 	}
 	return dst
+}
+
+// downsampleRenderLevel mirrors render.(*Image).level's actual GPU downsampling pass
+// (QuadVerticesFromSrcAndMatrix at 0.5x scale + atlas.LinearFilterShader). On even-sized
+// dimensions this is identical to downsampleBox2x2; on odd-sized dimensions it reproduces
+// the exact destination vertex snapping from graphics.QuadVerticesFromSrcAndMatrix while
+// still keeping every bilinear tap strictly inside {2*x, 2*x+1} x {2*y, 2*y+1}.
+func (img *cpuRGBAImage) downsampleRenderLevel() *cpuRGBAImage {
+	dstW := img.width / 2
+	dstH := img.height / 2
+	if dstW == 0 || dstH == 0 {
+		return nil
+	}
+	var vs [4 * graphics.VertexFloatCount]float32
+	graphics.QuadVerticesFromSrcAndMatrix(vs[:], 0, 0, float32(img.width), float32(img.height), 0.5, 0, 0, 0.5, 0, 0, 1, 1, 1, 1)
+	adjW := float64(vs[graphics.VertexFloatCount])
+	adjH := float64(vs[2*graphics.VertexFloatCount+1])
+	srcRegion := image.Rect(0, 0, img.width, img.height)
+
+	dst := newCPURGBAImage(dstW, dstH)
+	for y := range dstH {
+		sy := (float64(y) + 0.5) / adjH * float64(img.height)
+		for x := range dstW {
+			sx := (float64(x) + 0.5) / adjW * float64(img.width)
+			dst.set(x, y, cpuSampleLinear(img, sx, sy, srcRegion, builtinshader.AddressUnsafe))
+		}
+	}
+	return dst
+}
+
+// buildRenderCPUMipmapChain constructs level 0..maxLevel matching render.(*Image).level
+// on both even- and odd-sized parents.
+func buildRenderCPUMipmapChain(base *cpuRGBAImage, maxLevel int) []*cpuRGBAImage {
+	chain := []*cpuRGBAImage{base}
+	cur := base
+	for range maxLevel {
+		next := cur.downsampleRenderLevel()
+		if next == nil {
+			break
+		}
+		chain = append(chain, next)
+		cur = next
+	}
+	return chain
 }
 
 // buildCPUMipmapChain constructs level 0..maxLevel using the floor(w/2) 2x2 box-filter chain.
@@ -280,9 +325,9 @@ func cpuSampleLinear(img *cpuRGBAImage, srcX, srcY float64, region image.Rectang
 }
 
 // cpuRenderShrunkQuad renders the expected RGBA8 output of drawing sub (optionally tiled
-// srcRepeatCols x srcRepeatRows times and shifted by srcEps) onto a dstW x dstH target
-// sampling from chain[level] with the given address mode.
-func cpuRenderShrunkQuad(chain []*cpuRGBAImage, level int, sub image.Rectangle, dstW, dstH int, srcRepeatCols, srcRepeatRows int, srcEpsX, srcEpsY float64, addr builtinshader.Address) *cpuRGBAImage {
+// srcRepeatCols x srcRepeatRows times, extended outward by srcOverscan, and shifted by srcEps)
+// onto a dstW x dstH target sampling from chain[level] with the given address mode.
+func cpuRenderShrunkQuad(chain []*cpuRGBAImage, level int, sub image.Rectangle, dstW, dstH int, srcRepeatCols, srcRepeatRows int, srcOverscanX, srcOverscanY, srcEpsX, srcEpsY float64, addr builtinshader.Address) *cpuRGBAImage {
 	out := newCPURGBAImage(dstW, dstH)
 	lvlImg := chain[level]
 	scaledRegion := image.Rect(sub.Min.X>>level, sub.Min.Y>>level, sub.Max.X>>level, sub.Max.Y>>level)
@@ -295,10 +340,12 @@ func cpuRenderShrunkQuad(chain []*cpuRGBAImage, level int, sub image.Rectangle, 
 		srcRepeatRows = 1
 	}
 
-	sx0 := float64(sub.Min.X) + srcEpsX
-	sy0 := float64(sub.Min.Y) + srcEpsY
-	sw := float64(sub.Dx() * srcRepeatCols)
-	sh := float64(sub.Dy() * srcRepeatRows)
+	sx0 := float64(sub.Min.X) - srcOverscanX + srcEpsX
+	sy0 := float64(sub.Min.Y) - srcOverscanY + srcEpsY
+	sx1 := float64(sub.Min.X+sub.Dx()*srcRepeatCols) + srcOverscanX + srcEpsX
+	sy1 := float64(sub.Min.Y+sub.Dy()*srcRepeatRows) + srcOverscanY + srcEpsY
+	sw := sx1 - sx0
+	sh := sy1 - sy0
 
 	for dy := range dstH {
 		v := (float64(dy) + 0.5) / float64(dstH)
@@ -312,6 +359,56 @@ func cpuRenderShrunkQuad(chain []*cpuRGBAImage, level int, sub image.Rectangle, 
 	return out
 }
 
+// cpuQuadBoundaryCrossings reports whether any pixel center sampled by the shrunk quad
+// has bilinear taps crossing below scaledRegion.Min (p0 < Min) and/or at or above
+// scaledRegion.Max (p1 >= Max).
+func cpuQuadBoundaryCrossings(level int, sub image.Rectangle, dstW, dstH, srcRepeatCols, srcRepeatRows int, srcOverscanX, srcOverscanY, srcEpsX, srcEpsY float64) (crossedMin, crossedMax bool) {
+	scaledRegion := image.Rect(sub.Min.X>>level, sub.Min.Y>>level, sub.Max.X>>level, sub.Max.Y>>level)
+	scale := float64(int(1) << level)
+
+	if srcRepeatCols <= 0 {
+		srcRepeatCols = 1
+	}
+	if srcRepeatRows <= 0 {
+		srcRepeatRows = 1
+	}
+
+	sx0 := float64(sub.Min.X) - srcOverscanX + srcEpsX
+	sy0 := float64(sub.Min.Y) - srcOverscanY + srcEpsY
+	sx1 := float64(sub.Min.X+sub.Dx()*srcRepeatCols) + srcOverscanX + srcEpsX
+	sy1 := float64(sub.Min.Y+sub.Dy()*srcRepeatRows) + srcOverscanY + srcEpsY
+	sw := sx1 - sx0
+	sh := sy1 - sy0
+
+	minX := float64(scaledRegion.Min.X)
+	minY := float64(scaledRegion.Min.Y)
+	maxX := float64(scaledRegion.Max.X)
+	maxY := float64(scaledRegion.Max.Y)
+
+	for dy := range dstH {
+		v := (float64(dy) + 0.5) / float64(dstH)
+		sy := (sy0 + v*sh) / scale
+		p0y := sy - 0.5
+		p1y := sy + 0.5
+		for dx := range dstW {
+			u := (float64(dx) + 0.5) / float64(dstW)
+			sx := (sx0 + u*sw) / scale
+			p0x := sx - 0.5
+			p1x := sx + 0.5
+			if p0x < minX || p0y < minY {
+				crossedMin = true
+			}
+			if p1x >= maxX || p1y >= maxY {
+				crossedMax = true
+			}
+			if crossedMin && crossedMax {
+				return true, true
+			}
+		}
+	}
+	return crossedMin, crossedMax
+}
+
 type mipmapSubImageCase struct {
 	parentW, parentH int
 	sub              image.Rectangle
@@ -320,12 +417,21 @@ type mipmapSubImageCase struct {
 	srcRepeatCols    int
 	srcRepeatRows    int
 	srcEpsX, srcEpsY float32
-	seed             uint64
+	// srcOverscanX/Y extend the level-0 source UV range outward on both sides of sub
+	// so bilinear taps genuinely cross p0 < scaledRegion.Min and p1 >= scaledRegion.Max.
+	srcOverscanX, srcOverscanY float32
+	seed                       uint64
 	// checkOracle enables per-pixel comparison against cpuRenderShrunkQuad.
 	checkOracle    bool
 	maxChannelDiff int
 	// requireMipLevel > 0 asserts that mipmapLevelFor actually requests at least this level.
 	requireMipLevel int
+	// requireBoundaryCross asserts that sampling crosses scaledRegion bounds and that
+	// AddressClampToZero and AddressRepeat produce distinct CPU oracle outputs.
+	requireBoundaryCross bool
+	// requireBothBoundsCross additionally asserts that both p0 < scaledRegion.Min and
+	// p1 >= scaledRegion.Max are exercised in the same draw.
+	requireBothBoundsCross bool
 }
 
 // verifyMipmapSubImageNoBleed renders a shrunk sub-image whose parent is surrounded by
@@ -355,12 +461,15 @@ func verifyMipmapSubImageNoBleed(t *testing.T, tc mipmapSubImageCase) {
 
 	repCols := max(tc.srcRepeatCols, 1)
 	repRows := max(tc.srcRepeatRows, 1)
+	sx0 := float32(tc.sub.Min.X) - tc.srcOverscanX + tc.srcEpsX
+	sy0 := float32(tc.sub.Min.Y) - tc.srcOverscanY + tc.srcEpsY
+	sx1 := float32(tc.sub.Min.X+tc.sub.Dx()*repCols) + tc.srcOverscanX + tc.srcEpsX
+	sy1 := float32(tc.sub.Min.Y+tc.sub.Dy()*repRows) + tc.srcOverscanY + tc.srcEpsY
 	var vs [4 * graphics.VertexFloatCount]float32
 	graphics.QuadVerticesFromDstAndSrc(
 		vs[:],
 		0, 0, float32(tc.dstW), float32(tc.dstH),
-		float32(tc.sub.Min.X)+tc.srcEpsX, float32(tc.sub.Min.Y)+tc.srcEpsY,
-		float32(tc.sub.Min.X+tc.sub.Dx()*repCols)+tc.srcEpsX, float32(tc.sub.Min.Y+tc.sub.Dy()*repRows)+tc.srcEpsY,
+		sx0, sy0, sx1, sy1,
 		1, 1, 1, 1,
 	)
 
@@ -396,7 +505,7 @@ func verifyMipmapSubImageNoBleed(t *testing.T, tc mipmapSubImageCase) {
 
 	got := make([]byte, 4*tc.dstW*tc.dstH)
 	dst.ReadPixels(got, dr)
-	if err := loadError(); err != nil {
+	if err := drainError(); err != nil {
 		t.Fatalf("ReadPixels recorded error: %v", err)
 	}
 
@@ -425,8 +534,29 @@ func verifyMipmapSubImageNoBleed(t *testing.T, tc mipmapSubImageCase) {
 	}
 
 	expectedLevel := maxAlignedMipmapLevel(tc.sub, tc.parentW, tc.parentH, reqLevel)
-	chain := buildCPUMipmapChain(cpuBase, expectedLevel)
-	want := cpuRenderShrunkQuad(chain, expectedLevel, tc.sub, tc.dstW, tc.dstH, repCols, repRows, float64(tc.srcEpsX), float64(tc.srcEpsY), tc.addr)
+	chain := buildRenderCPUMipmapChain(cpuBase, expectedLevel)
+	want := cpuRenderShrunkQuad(chain, expectedLevel, tc.sub, tc.dstW, tc.dstH, repCols, repRows, float64(tc.srcOverscanX), float64(tc.srcOverscanY), float64(tc.srcEpsX), float64(tc.srcEpsY), tc.addr)
+
+	if tc.requireBoundaryCross || tc.requireBothBoundsCross {
+		crossedMin, crossedMax := cpuQuadBoundaryCrossings(expectedLevel, tc.sub, tc.dstW, tc.dstH, repCols, repRows, float64(tc.srcOverscanX), float64(tc.srcOverscanY), float64(tc.srcEpsX), float64(tc.srcEpsY))
+		if tc.requireBothBoundsCross && (!crossedMin || !crossedMax) {
+			t.Fatalf("expected sampling across both scaledRegion.Min and scaledRegion.Max, got crossedMin=%v crossedMax=%v (level=%d sub=%v dst=%dx%d overscan=(%g,%g) eps=(%g,%g))",
+				crossedMin, crossedMax, expectedLevel, tc.sub, tc.dstW, tc.dstH, tc.srcOverscanX, tc.srcOverscanY, tc.srcEpsX, tc.srcEpsY)
+		}
+		if tc.requireBoundaryCross && !crossedMin && !crossedMax {
+			t.Fatalf("expected boundary crossing sampling outside scaledRegion, got none (level=%d sub=%v dst=%dx%d overscan=(%g,%g) eps=(%g,%g))",
+				expectedLevel, tc.sub, tc.dstW, tc.dstH, tc.srcOverscanX, tc.srcOverscanY, tc.srcEpsX, tc.srcEpsY)
+		}
+		otherAddr := builtinshader.AddressRepeat
+		if tc.addr == builtinshader.AddressRepeat {
+			otherAddr = builtinshader.AddressClampToZero
+		}
+		other := cpuRenderShrunkQuad(chain, expectedLevel, tc.sub, tc.dstW, tc.dstH, repCols, repRows, float64(tc.srcOverscanX), float64(tc.srcOverscanY), float64(tc.srcEpsX), float64(tc.srcEpsY), otherAddr)
+		if bytes.Equal(want.pixels, other.pixels) {
+			t.Fatalf("boundary case did not differentiate AddressClampToZero from AddressRepeat (level=%d sub=%v dst=%dx%d overscan=(%g,%g) eps=(%g,%g))",
+				expectedLevel, tc.sub, tc.dstW, tc.dstH, tc.srcOverscanX, tc.srcOverscanY, tc.srcEpsX, tc.srcEpsY)
+		}
+	}
 
 	tol := tc.maxChannelDiff
 	if tol <= 0 {
@@ -609,8 +739,11 @@ func TestMipmapSubImageAligned(t *testing.T) {
 			tc: mipmapSubImageCase{
 				parentW: 64, parentH: 64,
 				sub: image.Rect(16, 16, 48, 48), dstW: 6, dstH: 6,
-				addr: builtinshader.AddressClampToZero, srcEpsX: 0.05, srcEpsY: 0.05, seed: 51,
+				addr:         builtinshader.AddressClampToZero,
+				srcOverscanX: 2.0, srcOverscanY: 2.0,
+				srcEpsX: 0.25, srcEpsY: 0.25, seed: 51,
 				checkOracle: true, requireMipLevel: 2,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
 			},
 		},
 		{
@@ -618,17 +751,95 @@ func TestMipmapSubImageAligned(t *testing.T) {
 			tc: mipmapSubImageCase{
 				parentW: 64, parentH: 64,
 				sub: image.Rect(16, 16, 48, 48), dstW: 6, dstH: 6,
-				addr: builtinshader.AddressClampToZero, srcEpsX: -0.05, srcEpsY: -0.05, seed: 52,
+				addr:         builtinshader.AddressClampToZero,
+				srcOverscanX: 2.0, srcOverscanY: 2.0,
+				srcEpsX: -0.25, srcEpsY: -0.25, seed: 52,
 				checkOracle: true, requireMipLevel: 2,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
 			},
 		},
 		{
 			name: "L2_repeat_boundary_plus_eps",
 			tc: mipmapSubImageCase{
 				parentW: 64, parentH: 64,
-				sub: image.Rect(16, 16, 48, 48), dstW: 6, dstH: 6,
-				addr: builtinshader.AddressRepeat, srcEpsX: 0.25, srcEpsY: -0.25, seed: 53,
+				sub: image.Rect(16, 16, 48, 48), dstW: 12, dstH: 12,
+				srcRepeatCols: 2, srcRepeatRows: 2,
+				addr:         builtinshader.AddressRepeat,
+				srcOverscanX: 2.0, srcOverscanY: 2.0,
+				srcEpsX: 0.25, srcEpsY: -0.25, seed: 53,
 				checkOracle: true, requireMipLevel: 2,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
+			},
+		},
+		{
+			name: "L3_clamp_boundary_overscan",
+			tc: mipmapSubImageCase{
+				parentW: 128, parentH: 128,
+				sub: image.Rect(32, 16, 96, 80), dstW: 7, dstH: 7,
+				addr:         builtinshader.AddressClampToZero,
+				srcOverscanX: 5.0, srcOverscanY: 5.0,
+				srcEpsX: 0.5, srcEpsY: -0.5, seed: 54,
+				checkOracle: true, requireMipLevel: 3,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
+			},
+		},
+		{
+			name: "L4_repeat_boundary_overscan",
+			tc: mipmapSubImageCase{
+				parentW: 256, parentH: 256,
+				sub: image.Rect(64, 32, 192, 160), dstW: 7, dstH: 7,
+				addr:         builtinshader.AddressRepeat,
+				srcOverscanX: 10.0, srcOverscanY: 10.0,
+				srcEpsX: -1.0, srcEpsY: 1.0, seed: 55,
+				checkOracle: true, requireMipLevel: 4,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
+			},
+		},
+		// Odd-sized parents (parentW = cellsW*(1<<L) + oddTail) with 2^L-grid-aligned
+		// sub-images abutting the odd sentinel tail; these pass immediately in Wave 0.
+		{
+			name: "L1_odd_parent_35x29_clamp",
+			tc: mipmapSubImageCase{
+				parentW: 35, parentH: 29, // 17*2 + 1, 14*2 + 1
+				sub: image.Rect(4, 2, 34, 28), dstW: 10, dstH: 8,
+				addr:         builtinshader.AddressClampToZero,
+				srcOverscanX: 1.25, srcOverscanY: 1.25, seed: 61,
+				checkOracle: true, requireMipLevel: 1,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
+			},
+		},
+		{
+			name: "L2_odd_parent_51x43_repeat",
+			tc: mipmapSubImageCase{
+				parentW: 51, parentH: 43, // 12*4 + 3, 10*4 + 3
+				sub: image.Rect(8, 4, 48, 40), dstW: 12, dstH: 10,
+				srcRepeatCols: 2, srcRepeatRows: 2,
+				addr:         builtinshader.AddressRepeat,
+				srcOverscanX: 2.25, srcOverscanY: 2.25, seed: 62,
+				checkOracle: true, requireMipLevel: 2,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
+			},
+		},
+		{
+			name: "L3_odd_parent_101x85_clamp",
+			tc: mipmapSubImageCase{
+				parentW: 101, parentH: 85, // 12*8 + 5, 10*8 + 5
+				sub: image.Rect(16, 8, 96, 80), dstW: 7, dstH: 6,
+				addr:         builtinshader.AddressClampToZero,
+				srcOverscanX: 4.5, srcOverscanY: 4.5, seed: 63,
+				checkOracle: true, requireMipLevel: 3,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
+			},
+		},
+		{
+			name: "L4_odd_parent_139x123_repeat",
+			tc: mipmapSubImageCase{
+				parentW: 139, parentH: 123, // 8*16 + 11, 7*16 + 11
+				sub: image.Rect(16, 16, 128, 112), dstW: 5, dstH: 4,
+				addr:         builtinshader.AddressRepeat,
+				srcOverscanX: 8.5, srcOverscanY: 8.5, seed: 64,
+				checkOracle: true, requireMipLevel: 4,
+				requireBoundaryCross: true, requireBothBoundsCross: true,
 			},
 		},
 	}
@@ -726,25 +937,28 @@ func TestMipmapSubImageUnalignedAndOddParent(t *testing.T) {
 	}
 }
 
-// FuzzMipmapSubImageAligned fuzzes 2^L-aligned sub-images across mipmap levels,
-// address modes (ClampToZero / Repeat), and ±ε boundary shifts against the CPU oracle.
+// FuzzMipmapSubImageAligned fuzzes 2^L-aligned sub-images (on both even and odd-tailed
+// parents) across mipmap levels 1..4, address modes (ClampToZero / Repeat), repeat tiling,
+// and level-scaled overscan/±ε boundary shifts against the CPU oracle.
 func FuzzMipmapSubImageAligned(f *testing.F) {
-	// Seeds: levelHint, gridW, gridH, subMinX, subMinY, subW, subH, dstMode, addrMode, epsMode, seed
-	f.Add(uint8(1), uint8(8), uint8(8), uint8(1), uint8(1), uint8(6), uint8(6), uint8(0), uint8(0), int8(0), uint64(1))
-	f.Add(uint8(1), uint8(10), uint8(6), uint8(2), uint8(1), uint8(6), uint8(4), uint8(1), uint8(1), int8(1), uint64(2))
-	f.Add(uint8(2), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(0), int8(-1), uint64(3))
-	f.Add(uint8(2), uint8(12), uint8(10), uint8(3), uint8(2), uint8(6), uint8(5), uint8(2), uint8(1), int8(2), uint64(4))
-	f.Add(uint8(3), uint8(8), uint8(8), uint8(1), uint8(2), uint8(6), uint8(4), uint8(0), uint8(0), int8(-2), uint64(5))
-	f.Add(uint8(4), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(1), int8(0), uint64(6))
+	// Seeds: levelHint, gridW, gridH, subMinX, subMinY, subW, subH, dstMode, addrMode, epsMode, oddTailW, oddTailH, seed
+	f.Add(uint8(1), uint8(8), uint8(8), uint8(1), uint8(1), uint8(6), uint8(6), uint8(0), uint8(0), int8(0), uint8(0), uint8(0), uint64(1))
+	f.Add(uint8(1), uint8(10), uint8(6), uint8(2), uint8(1), uint8(6), uint8(4), uint8(1), uint8(1), int8(1), uint8(1), uint8(1), uint64(2))
+	f.Add(uint8(2), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(0), int8(-1), uint8(3), uint8(1), uint64(3))
+	f.Add(uint8(2), uint8(12), uint8(10), uint8(3), uint8(2), uint8(6), uint8(5), uint8(2), uint8(3), int8(2), uint8(2), uint8(3), uint64(4))
+	f.Add(uint8(3), uint8(8), uint8(8), uint8(1), uint8(2), uint8(6), uint8(4), uint8(0), uint8(0), int8(-2), uint8(5), uint8(3), uint64(5))
+	f.Add(uint8(3), uint8(8), uint8(8), uint8(2), uint8(2), uint8(6), uint8(6), uint8(1), uint8(2), int8(1), uint8(7), uint8(5), uint64(6))
+	f.Add(uint8(4), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(1), int8(1), uint8(11), uint8(9), uint64(7))
+	f.Add(uint8(4), uint8(8), uint8(8), uint8(1), uint8(1), uint8(7), uint8(7), uint8(2), uint8(3), int8(-1), uint8(15), uint8(13), uint64(8))
 
-	f.Fuzz(func(t *testing.T, levelHint, gridW, gridH, subMinX, subMinY, subW, subH, dstMode, addrMode uint8, epsMode int8, seed uint64) {
-		// Pick target mip level L in [1, 4] and align parent + sub-image to 2^L cells.
+	f.Fuzz(func(t *testing.T, levelHint, gridW, gridH, subMinX, subMinY, subW, subH, dstMode, addrMode uint8, epsMode int8, oddTailW, oddTailH uint8, seed uint64) {
+		// Pick target mip level L in [1, 4] and align sub-image to 2^L cells.
 		level := 1 + int(levelHint%4)
 		unit := 1 << level
 
-		// Keep parent size bounded to <= 256 so each fuzz iteration runs quickly on GPU.
+		// Keep parent size bounded (~256 + oddTail) so each fuzz iteration runs quickly on GPU.
 		// Need at least 3 cells per axis so a sub-image of >= 3 cells has a dst size strictly
-		// inside (1/2^(L+1), 1/2^L), avoiding float32 boundary flips from L to L+1 under ±ε.
+		// inside (1/2^(L+1), 1/2^L), avoiding float32 boundary flips from L to L+1.
 		maxCells := max(256/unit, 4)
 		cellsW := 3 + int(gridW)%max(maxCells-2, 1)
 		cellsH := 3 + int(gridH)%max(maxCells-2, 1)
@@ -756,8 +970,12 @@ func FuzzMipmapSubImageAligned(f *testing.F) {
 		subCellsW := 3 + int(subW)%max(remW-2, 1)
 		subCellsH := 3 + int(subH)%max(remH-2, 1)
 
-		parentW := cellsW * unit
-		parentH := cellsH * unit
+		// Add an optional odd tail in [0, 2^L - 1] filled with sentinel magenta so both even
+		// and odd-sized parents are exercised while keeping sub 2^L-grid-aligned within covW/covH.
+		tailW := int(oddTailW) % unit
+		tailH := int(oddTailH) % unit
+		parentW := cellsW*unit + tailW
+		parentH := cellsH*unit + tailH
 		sub := image.Rect(
 			minCellX*unit,
 			minCellY*unit,
@@ -765,46 +983,67 @@ func FuzzMipmapSubImageAligned(f *testing.F) {
 			(minCellY+subCellsH)*unit,
 		)
 
-		// Choose dst dimensions strictly inside (1/2^(level+1), 1/2^level):
-		//   dstW / (subCellsW * 2^level) < 1 / 2^level      <=>  dstW <= subCellsW - 1
-		//   dstW / (subCellsW * 2^level) > 1 / 2^(level+1)  <=>  dstW >= subCellsW/2 + 1
-		// Because subCellsW >= 3, subCellsW/2 + 1 <= subCellsW - 1 always holds.
-		loW := subCellsW/2 + 1
-		hiW := subCellsW - 1
-		loH := subCellsH/2 + 1
-		hiH := subCellsH - 1
-		dstW := loW + int(dstMode)%(hiW-loW+1)
-		dstH := loH + int(dstMode>>2)%(hiH-loH+1)
-
 		addr := builtinshader.AddressClampToZero
 		if addrMode&1 == 1 {
 			addr = builtinshader.AddressRepeat
 		}
+		repCols := 1 + int((addrMode>>1)&1)
+		repRows := 1 + int((addrMode>>2)&1)
 
-		var epsX, epsY float32
+		// Scale overscan and ±ε in proportion to unit = 2^level so higher mip levels (L=3, 4)
+		// genuinely sample across p0 < scaledRegion.Min and p1 >= scaledRegion.Max.
+		u := float32(unit)
+		var overscanX, overscanY, epsX, epsY float32
+		var reqBoundary, reqBothBounds bool
 		switch epsMode % 5 {
 		case 1:
-			epsX, epsY = 0.001, 0.001
+			overscanX, overscanY = 0.65*u, 0.65*u
+			epsX, epsY = 0.05*u, 0.05*u
+			reqBoundary, reqBothBounds = true, true
 		case -1:
-			epsX, epsY = -0.001, -0.001
+			overscanX, overscanY = 0.65*u, 0.65*u
+			epsX, epsY = -0.05*u, -0.05*u
+			reqBoundary, reqBothBounds = true, true
 		case 2:
-			epsX, epsY = 0.25, -0.125
+			epsX, epsY = 0.60*u, -0.60*u
+			reqBoundary, reqBothBounds = true, true
 		case -2:
-			epsX, epsY = -0.25, 0.125
+			epsX, epsY = -0.60*u, 0.60*u
+			reqBoundary, reqBothBounds = true, true
+		}
+		if repCols > 1 || repRows > 1 {
+			reqBoundary = true
 		}
 
+		// Choose dst dimensions strictly inside (1/2^(level+1), 1/2^level) relative to the
+		// effective level-L source span (including repeat tiling and overscan).
+		effCellsW := float64(subCellsW*repCols) + 2.0*float64(overscanX)/float64(unit)
+		effCellsH := float64(subCellsH*repRows) + 2.0*float64(overscanY)/float64(unit)
+		loW := int(math.Floor(effCellsW/2.0)) + 1
+		hiW := int(math.Ceil(effCellsW)) - 1
+		loH := int(math.Floor(effCellsH/2.0)) + 1
+		hiH := int(math.Ceil(effCellsH)) - 1
+		dstW := loW + int(dstMode)%(hiW-loW+1)
+		dstH := loH + int(dstMode>>2)%(hiH-loH+1)
+
 		verifyMipmapSubImageNoBleed(t, mipmapSubImageCase{
-			parentW:         parentW,
-			parentH:         parentH,
-			sub:             sub,
-			dstW:            dstW,
-			dstH:            dstH,
-			addr:            addr,
-			srcEpsX:         epsX,
-			srcEpsY:         epsY,
-			seed:            seed,
-			checkOracle:     true,
-			requireMipLevel: level,
+			parentW:                parentW,
+			parentH:                parentH,
+			sub:                    sub,
+			dstW:                   dstW,
+			dstH:                   dstH,
+			addr:                   addr,
+			srcRepeatCols:          repCols,
+			srcRepeatRows:          repRows,
+			srcOverscanX:           overscanX,
+			srcOverscanY:           overscanY,
+			srcEpsX:                epsX,
+			srcEpsY:                epsY,
+			seed:                   seed,
+			checkOracle:            true,
+			requireMipLevel:        level,
+			requireBoundaryCross:   reqBoundary,
+			requireBothBoundsCross: reqBothBounds,
 		})
 	})
 }
