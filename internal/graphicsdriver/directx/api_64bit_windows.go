@@ -48,9 +48,49 @@ type _D3D12_RESOURCE_DESC struct {
 type _D3D12_ROOT_PARAMETER struct {
 	_                structs.HostLayout
 	ParameterType    _D3D12_ROOT_PARAMETER_TYPE
-	DescriptorTable  _D3D12_ROOT_DESCRIPTOR_TABLE // Union
+	union            [2]uintptr // Union of _D3D12_ROOT_DESCRIPTOR_TABLE (16B), _D3D12_ROOT_CONSTANTS (12B), and _D3D12_ROOT_DESCRIPTOR (8B)
 	ShaderVisibility _D3D12_SHADER_VISIBILITY
 }
+
+func (p *_D3D12_ROOT_PARAMETER) setDescriptorTable(t _D3D12_ROOT_DESCRIPTOR_TABLE) {
+	p.union[0] = uintptr(t.NumDescriptorRanges)
+	p.union[1] = uintptr(unsafe.Pointer(t.pDescriptorRanges))
+}
+
+func (p *_D3D12_ROOT_PARAMETER) setDescriptor(d _D3D12_ROOT_DESCRIPTOR) {
+	p.union[0] = uintptr(d.ShaderRegister) | (uintptr(d.RegisterSpace) << 32)
+	p.union[1] = 0
+}
+
+func (p *_D3D12_ROOT_PARAMETER) descriptor() _D3D12_ROOT_DESCRIPTOR {
+	return _D3D12_ROOT_DESCRIPTOR{
+		ShaderRegister: uint32(p.union[0]),
+		RegisterSpace:  uint32(p.union[0] >> 32),
+	}
+}
+
+func (p *_D3D12_ROOT_PARAMETER) descriptorTableRaw() (numRanges uint32, ptr uintptr) {
+	return uint32(p.union[0]), p.union[1]
+}
+
+// Verify 64-bit C ABI layout of D3D12_ROOT_PARAMETER and its union variants.
+var (
+	_ [unsafe.Sizeof(_D3D12_ROOT_DESCRIPTOR{}) - 8]struct{}
+	_ [8 - unsafe.Sizeof(_D3D12_ROOT_DESCRIPTOR{})]struct{}
+	_ [unsafe.Sizeof(_D3D12_ROOT_DESCRIPTOR_TABLE{}) - 16]struct{}
+	_ [16 - unsafe.Sizeof(_D3D12_ROOT_DESCRIPTOR_TABLE{})]struct{}
+	_ [unsafe.Sizeof(_D3D12_ROOT_PARAMETER{}.union) - 16]struct{}
+	_ [16 - unsafe.Sizeof(_D3D12_ROOT_PARAMETER{}.union)]struct{}
+	_ [unsafe.Sizeof(_D3D12_ROOT_PARAMETER{}) - 32]struct{}
+	_ [32 - unsafe.Sizeof(_D3D12_ROOT_PARAMETER{})]struct{}
+	_ [unsafe.Alignof(_D3D12_ROOT_PARAMETER{}) - 8]struct{}
+	_ [8 - unsafe.Alignof(_D3D12_ROOT_PARAMETER{})]struct{}
+	_ [unsafe.Offsetof(_D3D12_ROOT_PARAMETER{}.ParameterType) - 0]struct{}
+	_ [unsafe.Offsetof(_D3D12_ROOT_PARAMETER{}.union) - 8]struct{}
+	_ [8 - unsafe.Offsetof(_D3D12_ROOT_PARAMETER{}.union)]struct{}
+	_ [unsafe.Offsetof(_D3D12_ROOT_PARAMETER{}.ShaderVisibility) - 24]struct{}
+	_ [24 - unsafe.Offsetof(_D3D12_ROOT_PARAMETER{}.ShaderVisibility)]struct{}
+)
 
 type _D3D12_TEXTURE_COPY_LOCATION_SubresourceIndex struct {
 	_                structs.HostLayout

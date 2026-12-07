@@ -17,6 +17,7 @@ package directx
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/graphics"
@@ -39,13 +40,21 @@ func init() {
 	}
 }
 
-// maxDrawsPerFrame is the worst-case number of draws that rewrite both CBV and SRV tables before
-// waiting for the GPU to reuse the frame's descriptors. Each draw uses at most
-// numConstantBufferAndSourceTextures descriptors (2 CBVs and 4 SRVs), so the heap holds
+// maxDrawsPerFrame is the worst-case number of draws that rewrite the SRV descriptor table before
+// waiting for the GPU to reuse the frame's descriptors. CBVs are bound directly via root CBVs and
+// do not consume descriptors from the heap. Each draw that changes source textures uses
+// graphics.ShaderSrcImageCount (4) SRV descriptors, so the heap holds
 // frameCount * maxDescriptorsPerFrame descriptors, well within the 1,000,000 of resource binding tier 1.
 const (
 	maxDrawsPerFrame       = 4096
-	maxDescriptorsPerFrame = maxDrawsPerFrame * numConstantBufferAndSourceTextures
+	maxDescriptorsPerFrame = maxDrawsPerFrame * graphics.ShaderSrcImageCount
+)
+
+// Root parameter indices for the D3D12 graphics root signature.
+const (
+	rootParamInternalCBV = 0 // b0, VISIBILITY_ALL
+	rootParamUserCBV     = 1 // b1, VISIBILITY_ALL (3D vertex shaders read b1 too)
+	rootParamSRVTable    = 2 // t0..t3, VISIBILITY_PIXEL
 )
 
 type pipelineStates struct {
@@ -86,8 +95,11 @@ type frameUniforms12 struct {
 	lastUserVersion     uint64
 	lastUserGPU         _D3D12_GPU_VIRTUAL_ADDRESS
 	lastUserSize        uint32
+	// zeroUserGPU is a 256B-aligned zero-initialized ring slice reused within the frame for draws
+	// with no user uniform data so b1 always receives a valid non-null GPU virtual address.
+	zeroUserGPU _D3D12_GPU_VIRTUAL_ADDRESS
 
-	// descriptors is how many descriptors have been taken from this frame's share of the heap.
+	// descriptors is how many SRV descriptors have been taken from this frame's share of the heap.
 	descriptors int
 }
 
@@ -147,6 +159,7 @@ func (f *frameUniforms12) reset() {
 	f.lastUserVersion = 0
 	f.lastUserGPU = 0
 	f.lastUserSize = 0
+	f.zeroUserGPU = 0
 }
 
 func (f *frameUniforms12) release() {
@@ -158,12 +171,6 @@ func (f *frameUniforms12) release() {
 	*f = frameUniforms12{}
 }
 
-// numConstantBuffers is how many constant buffer views a draw uses: the internal uniform block
-// and the user's uniform block.
-const numConstantBuffers = 2
-
-const numConstantBufferAndSourceTextures = numConstantBuffers + graphics.ShaderSrcImageCount
-
 // constantBufferAlignment is the alignment a constant buffer view's location and size need.
 const constantBufferAlignment = 256
 
@@ -174,9 +181,22 @@ func alignUpConstantBuffer(x uint32) uint32 {
 	return ((x-1)/constantBufferAlignment + 1) * constantBufferAlignment
 }
 
+// userConstantBufferAlignedSize returns the 256B-aligned ring allocation size for b1.
+// Shaders with no user uniform block still get a 256B zeroed slice so root CBV b1 is never null.
+func userConstantBufferAlignedSize(shaderUserSize uint32) uint32 {
+	return max(alignUpConstantBuffer(shaderUserSize), constantBufferAlignment)
+}
+
+// writeConstantBuffer copies src dwords into dst and zeroes any trailing unused dwords so reused
+// ring buffer slices never expose stale data from earlier frames.
+func writeConstantBuffer(dst, src []uint32) {
+	copied := copy(dst, src)
+	clear(dst[copied:])
+}
+
 func (p *pipelineStates) initialize(device *_ID3D12Device) (ferr error) {
 	// Create a CBV/SRV/UAV descriptor heap. Each frame owns maxDescriptorsPerFrame contiguous
-	// descriptors, allocated linearly as 2-descriptor CBV tables and 4-descriptor SRV tables.
+	// descriptors, allocated linearly as 4-descriptor SRV tables (CBVs are bound as root CBVs).
 	shaderH, err := device.CreateDescriptorHeap(&_D3D12_DESCRIPTOR_HEAP_DESC{
 		Type:           _D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
 		NumDescriptors: frameCount * maxDescriptorsPerFrame,
@@ -222,10 +242,10 @@ func (p *pipelineStates) release() {
 	p.shaderDescriptorGPUStart = _D3D12_GPU_DESCRIPTOR_HANDLE{}
 }
 
-// hasRoom reports whether the frame has enough descriptors left for a draw that updates both
-// descriptor tables.
+// hasRoom reports whether the frame has enough descriptors left for a draw that updates the SRV
+// descriptor table.
 func (p *pipelineStates) hasRoom(frameIndex int) bool {
-	return p.frames[frameIndex].descriptors+numConstantBufferAndSourceTextures <= maxDescriptorsPerFrame
+	return p.frames[frameIndex].descriptors+graphics.ShaderSrcImageCount <= maxDescriptorsPerFrame
 }
 
 // resetFrame makes the frame's uniform ring and descriptors available again. The caller must make
@@ -251,13 +271,12 @@ type drawListState12 struct {
 	scissor       _D3D12_RECT
 	scissorValid  bool
 
-	// Cached CBV and SRV descriptor table bindings for the current command list. Cleared whenever
-	// the command list or descriptor heap is reset.
-	cbvValid       bool
-	cbvInternalGPU _D3D12_GPU_VIRTUAL_ADDRESS
-	cbvInternalSz  uint32
-	cbvUserGPU     _D3D12_GPU_VIRTUAL_ADDRESS
-	cbvUserSz      uint32
+	// Cached root CBV (b0, b1) and SRV descriptor table bindings for the current command list.
+	// Cleared whenever the command list or frame uniform ring/descriptor heap is reset.
+	internalCBVValid bool
+	internalCBVGPU   _D3D12_GPU_VIRTUAL_ADDRESS
+	userCBVValid     bool
+	userCBVGPU       _D3D12_GPU_VIRTUAL_ADDRESS
 
 	srvValid     bool
 	srvResources [graphics.ShaderSrcImageCount]*_ID3D12Resource
@@ -265,8 +284,35 @@ type drawListState12 struct {
 }
 
 func (d *drawListState12) resetDescriptorBindings() {
-	d.cbvValid = false
+	d.internalCBVValid = false
+	d.internalCBVGPU = 0
+	d.userCBVValid = false
+	d.userCBVGPU = 0
 	d.srvValid = false
+	d.srvResources = [graphics.ShaderSrcImageCount]*_ID3D12Resource{}
+	d.srvFormats = [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat{}
+}
+
+// bindInternalCBV reports whether root parameter 0 (b0) needs to be bound to gpuAddr, updating the
+// cached command-list binding.
+func (d *drawListState12) bindInternalCBV(gpuAddr _D3D12_GPU_VIRTUAL_ADDRESS) bool {
+	if d.internalCBVValid && d.internalCBVGPU == gpuAddr {
+		return false
+	}
+	d.internalCBVValid = true
+	d.internalCBVGPU = gpuAddr
+	return true
+}
+
+// bindUserCBV reports whether root parameter 1 (b1) needs to be bound to gpuAddr, updating the
+// cached command-list binding.
+func (d *drawListState12) bindUserCBV(gpuAddr _D3D12_GPU_VIRTUAL_ADDRESS) bool {
+	if d.userCBVValid && d.userCBVGPU == gpuAddr {
+		return false
+	}
+	d.userCBVValid = true
+	d.userCBVGPU = gpuAddr
+	return true
 }
 
 // nullShaderResourceViewDesc describes the view in a source texture's slot that a draw does not use,
@@ -284,7 +330,7 @@ var nullShaderResourceViewDesc = _D3D12_SHADER_RESOURCE_VIEW_DESC{
 // The caller must make sure that hasRoom(frameIndex) holds.
 func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat, dsvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, shader *shader12, dstRegions []graphicsdriver.DstRegion, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, indexOffset int) error {
 	f := &p.frames[frameIndex]
-	if f.descriptors+numConstantBufferAndSourceTextures > maxDescriptorsPerFrame {
+	if f.descriptors+graphics.ShaderSrcImageCount > maxDescriptorsPerFrame {
 		return fmt.Errorf("directx: too many draws in a frame")
 	}
 
@@ -299,15 +345,25 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 
 	// Reuse already-uploaded uniform ring slices when the block version and CBV size match the
 	// previous draw in this frame (retired ring buffers remain valid until resetFrame).
-	// A shader without a user uniform block still gets a real, unused view rather than a null descriptor.
+	// A shader without a user uniform block still gets a real, 256B-aligned zeroed ring slice
+	// rather than a null GPU virtual address.
 	internalSize := alignUpConstantBuffer(internalConstantBufferSize)
-	userSize := max(alignUpConstantBuffer(shader.userConstantBufferSize), constantBufferAlignment)
+	if len(internal) > 0 && uint32(len(internal)*4) > internalSize {
+		return fmt.Errorf("directx: internal uniform block (%d bytes) exceeds constant buffer size (%d bytes)", len(internal)*4, internalSize)
+	}
+	userSize := userConstantBufferAlignedSize(shader.userConstantBufferSize)
 	if len(user) > 0 && uint32(len(user)*4) > userSize {
 		return fmt.Errorf("directx: user uniform block (%d bytes) exceeds shader size (%d bytes)", len(user)*4, userSize)
 	}
 
-	reuseInternal := versions.Internal != 0 && f.lastInternalVersion == versions.Internal && f.lastInternalSize == internalSize
-	reuseUser := versions.User != 0 && f.lastUserVersion == versions.User && f.lastUserSize == userSize
+	emptyUser := len(user) == 0 && userSize == constantBufferAlignment
+	reuseInternal := versions.Internal != 0 && f.lastInternalVersion == versions.Internal && f.lastInternalSize == internalSize && f.lastInternalGPU != 0
+	var reuseUser bool
+	if emptyUser {
+		reuseUser = f.zeroUserGPU != 0
+	} else {
+		reuseUser = versions.User != 0 && f.lastUserVersion == versions.User && f.lastUserSize == userSize && f.lastUserGPU != 0
+	}
 
 	var needSize uint32
 	if !reuseInternal {
@@ -329,7 +385,7 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 	internalGPU := f.lastInternalGPU
 	if !reuseInternal {
 		internalGPU = allocGPU
-		copy(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), len(internal)), internal)
+		writeConstantBuffer(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), internalSize/4), internal)
 		allocGPU += _D3D12_GPU_VIRTUAL_ADDRESS(internalSize)
 		allocCPU += uintptr(internalSize)
 		f.lastInternalVersion = versions.Internal
@@ -337,15 +393,24 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 		f.lastInternalSize = internalSize
 	}
 
-	userGPU := f.lastUserGPU
-	if !reuseUser {
-		userGPU = allocGPU
-		if len(user) > 0 {
-			copy(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), len(user)), user)
+	var userGPU _D3D12_GPU_VIRTUAL_ADDRESS
+	if emptyUser {
+		if reuseUser {
+			userGPU = f.zeroUserGPU
+		} else {
+			userGPU = allocGPU
+			writeConstantBuffer(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), userSize/4), nil)
+			f.zeroUserGPU = userGPU
 		}
-		f.lastUserVersion = versions.User
-		f.lastUserGPU = userGPU
-		f.lastUserSize = userSize
+	} else {
+		userGPU = f.lastUserGPU
+		if !reuseUser {
+			userGPU = allocGPU
+			writeConstantBuffer(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), userSize/4), user)
+			f.lastUserVersion = versions.User
+			f.lastUserGPU = userGPU
+			f.lastUserSize = userSize
+		}
 	}
 
 	if !listState.invariantsSet {
@@ -357,37 +422,13 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 		listState.invariantsSet = true
 	}
 
-	// Only write and bind the CBV table when the uniform buffers or sizes differ from the previous
-	// draw on this command list.
-	if !listState.cbvValid ||
-		listState.cbvInternalGPU != internalGPU ||
-		listState.cbvInternalSz != internalSize ||
-		listState.cbvUserGPU != userGPU ||
-		listState.cbvUserSz != userSize {
-		cbvOffset := int32(frameIndex*maxDescriptorsPerFrame + f.descriptors)
-		f.descriptors += numConstantBuffers
-
-		h := p.shaderDescriptorCPUStart
-		h.Offset(cbvOffset, p.shaderDescriptorSize)
-		device.CreateConstantBufferView(&_D3D12_CONSTANT_BUFFER_VIEW_DESC{
-			BufferLocation: internalGPU,
-			SizeInBytes:    internalSize,
-		}, h)
-		h.Offset(1, p.shaderDescriptorSize)
-		device.CreateConstantBufferView(&_D3D12_CONSTANT_BUFFER_VIEW_DESC{
-			BufferLocation: userGPU,
-			SizeInBytes:    userSize,
-		}, h)
-
-		gh := p.shaderDescriptorGPUStart
-		gh.Offset(cbvOffset, p.shaderDescriptorSize)
-		commandList.SetGraphicsRootDescriptorTable(0, gh)
-
-		listState.cbvValid = true
-		listState.cbvInternalGPU = internalGPU
-		listState.cbvInternalSz = internalSize
-		listState.cbvUserGPU = userGPU
-		listState.cbvUserSz = userSize
+	// Bind root CBVs independently so changing only internal (b0) or only user (b1) uniforms
+	// avoids rebinding the unchanged slot, without consuming shader descriptor heap entries.
+	if listState.bindInternalCBV(internalGPU) {
+		commandList.SetGraphicsRootConstantBufferView(rootParamInternalCBV, internalGPU)
+	}
+	if listState.bindUserCBV(userGPU) {
+		commandList.SetGraphicsRootConstantBufferView(rootParamUserCBV, userGPU)
 	}
 
 	// Only write and bind the SRV table when the source textures or formats differ from the
@@ -421,7 +462,7 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 
 		gh := p.shaderDescriptorGPUStart
 		gh.Offset(srvOffset, p.shaderDescriptorSize)
-		commandList.SetGraphicsRootDescriptorTable(1, gh)
+		commandList.SetGraphicsRootDescriptorTable(rootParamSRVTable, gh)
 
 		listState.srvValid = true
 		listState.srvResources = srvResources
@@ -452,45 +493,56 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 	return nil
 }
 
+func buildRootParameters(srvRange *_D3D12_DESCRIPTOR_RANGE) [3]_D3D12_ROOT_PARAMETER {
+	var rootParams [3]_D3D12_ROOT_PARAMETER
+	rootParams[rootParamInternalCBV] = _D3D12_ROOT_PARAMETER{
+		ParameterType:    _D3D12_ROOT_PARAMETER_TYPE_CBV,
+		ShaderVisibility: _D3D12_SHADER_VISIBILITY_ALL,
+	}
+	rootParams[rootParamInternalCBV].setDescriptor(_D3D12_ROOT_DESCRIPTOR{
+		ShaderRegister: 0, // b0: internal uniforms
+		RegisterSpace:  0,
+	})
+
+	rootParams[rootParamUserCBV] = _D3D12_ROOT_PARAMETER{
+		ParameterType:    _D3D12_ROOT_PARAMETER_TYPE_CBV,
+		ShaderVisibility: _D3D12_SHADER_VISIBILITY_ALL,
+	}
+	rootParams[rootParamUserCBV].setDescriptor(_D3D12_ROOT_DESCRIPTOR{
+		ShaderRegister: 1, // b1: user uniforms (read by both PS and 3D VS)
+		RegisterSpace:  0,
+	})
+
+	rootParams[rootParamSRVTable] = _D3D12_ROOT_PARAMETER{
+		ParameterType:    _D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+		ShaderVisibility: _D3D12_SHADER_VISIBILITY_PIXEL,
+	}
+	rootParams[rootParamSRVTable].setDescriptorTable(_D3D12_ROOT_DESCRIPTOR_TABLE{
+		NumDescriptorRanges: 1,
+		pDescriptorRanges:   srvRange,
+	})
+	return rootParams
+}
+
 // ensureRootSignature returns the root signature owned by p, which the caller must not release.
 func (p *pipelineStates) ensureRootSignature(device *_ID3D12Device) (*_ID3D12RootSignature, error) {
 	if p.rootSignature != nil {
 		return p.rootSignature, nil
 	}
 
-	cbv := _D3D12_DESCRIPTOR_RANGE{
-		RangeType:                         _D3D12_DESCRIPTOR_RANGE_TYPE_CBV, // b0, b1
-		NumDescriptors:                    numConstantBuffers,
-		BaseShaderRegister:                0,
-		RegisterSpace:                     0,
-		OffsetInDescriptorsFromTableStart: 0,
-	}
 	srv := _D3D12_DESCRIPTOR_RANGE{
-		RangeType:                         _D3D12_DESCRIPTOR_RANGE_TYPE_SRV, // t0
+		RangeType:                         _D3D12_DESCRIPTOR_RANGE_TYPE_SRV, // t0..t3
 		NumDescriptors:                    graphics.ShaderSrcImageCount,
 		BaseShaderRegister:                0,
 		RegisterSpace:                     0,
 		OffsetInDescriptorsFromTableStart: 0,
 	}
 
-	rootParams := [...]_D3D12_ROOT_PARAMETER{
-		{
-			ParameterType: _D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-			DescriptorTable: _D3D12_ROOT_DESCRIPTOR_TABLE{
-				NumDescriptorRanges: 1,
-				pDescriptorRanges:   &cbv,
-			},
-			ShaderVisibility: _D3D12_SHADER_VISIBILITY_ALL,
-		},
-		{
-			ParameterType: _D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
-			DescriptorTable: _D3D12_ROOT_DESCRIPTOR_TABLE{
-				NumDescriptorRanges: 1,
-				pDescriptorRanges:   &srv,
-			},
-			ShaderVisibility: _D3D12_SHADER_VISIBILITY_PIXEL,
-		},
-	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&srv)
+
+	rootParams := buildRootParameters(&srv)
 
 	// Create a root signature.
 	sig, err := _D3D12SerializeRootSignature(&_D3D12_ROOT_SIGNATURE_DESC{

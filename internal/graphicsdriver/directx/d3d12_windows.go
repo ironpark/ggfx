@@ -651,6 +651,12 @@ type _D3D12_RESOURCE_TRANSITION_BARRIER struct {
 	StateAfter  _D3D12_RESOURCE_STATES
 }
 
+type _D3D12_ROOT_DESCRIPTOR struct {
+	_              structs.HostLayout
+	ShaderRegister uint32
+	RegisterSpace  uint32
+}
+
 type _D3D12_ROOT_DESCRIPTOR_TABLE struct {
 	_                   structs.HostLayout
 	NumDescriptorRanges uint32
@@ -798,6 +804,7 @@ func _D3D12SerializeRootSignature(pRootSignature *_D3D12_ROOT_SIGNATURE_DESC, ve
 	var blob *_ID3DBlob
 	var errorBlob *_ID3DBlob
 	r, _, _ := procD3D12SerializeRootSignature.Call(uintptr(unsafe.Pointer(pRootSignature)), uintptr(version), uintptr(unsafe.Pointer(&blob)), uintptr(unsafe.Pointer(&errorBlob)))
+	runtime.KeepAlive(pRootSignature)
 	if errorBlob != nil {
 		defer errorBlob.Release()
 	}
@@ -1615,6 +1622,16 @@ func (i *_ID3D12GraphicsCommandList) SetDescriptorHeaps(descriptorHeaps []*_ID3D
 	_, _, _ = syscall.Syscall(i.vtbl.SetDescriptorHeaps, 3, uintptr(unsafe.Pointer(i)),
 		uintptr(len(descriptorHeaps)), uintptr(unsafe.Pointer(ppDescriptorHeaps)))
 	runtime.KeepAlive(descriptorHeaps)
+}
+
+func (i *_ID3D12GraphicsCommandList) SetGraphicsRootConstantBufferView(rootParameterIndex uint32, bufferLocation _D3D12_GPU_VIRTUAL_ADDRESS) {
+	if is64bit {
+		_, _, _ = syscall.SyscallN(i.vtbl.SetGraphicsRootConstantBufferView, uintptr(unsafe.Pointer(i)),
+			uintptr(rootParameterIndex), uintptr(bufferLocation))
+	} else {
+		_, _, _ = syscall.SyscallN(i.vtbl.SetGraphicsRootConstantBufferView, uintptr(unsafe.Pointer(i)),
+			uintptr(rootParameterIndex), uintptr(bufferLocation), uintptr(bufferLocation>>32))
+	}
 }
 
 func (i *_ID3D12GraphicsCommandList) SetGraphicsRootDescriptorTable(rootParameterIndex uint32, baseDescriptor _D3D12_GPU_DESCRIPTOR_HANDLE) {
