@@ -186,17 +186,18 @@ func Terminate() error {
 		}
 	}
 	graphicscommand.Terminate()
-	if c, ok := driver.(graphicsdriver.Closer); ok {
-		if err := c.Close(); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	if stopRenderThread != nil {
 		stopRenderThread()
 		<-renderThreadDone
 		stopRenderThread = nil
 		renderThreadDone = nil
 	}
+	if c, ok := driver.(graphicsdriver.Closer); ok {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	atlas.TerminateDeferred()
 	driver = nil
 	deviceReady.Store(false)
 	state.Store(phaseTerminated)

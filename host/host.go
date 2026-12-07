@@ -230,7 +230,7 @@ func (f Frame) Screen(s *Surface, width, height int) (*ggfx.Image, bool) {
 	prev := s.screen
 	next := bridge.Image[*ggfx.Image]().ScreenImage(prev, rscreen)
 	if prev != nil && prev != next {
-		bridge.Image[*ggfx.Image]().ClearPending(prev)
+		bridge.Image[*ggfx.Image]().DiscardPending(prev)
 	}
 	s.screen = next
 	if !slicesContains(frameScreens, next) {

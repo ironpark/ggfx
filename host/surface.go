@@ -180,7 +180,7 @@ func (s *Surface) SetDamage(rects []image.Rectangle) { s.surface.SetDamage(rects
 // system disposes a window's surface before it destroys the window.
 func (s *Surface) Dispose() {
 	if s.screen != nil {
-		bridge.Image[*ggfx.Image]().ClearPending(s.screen)
+		bridge.Image[*ggfx.Image]().DiscardPending(s.screen)
 		s.screen = nil
 	}
 	s.surface.Dispose()
@@ -195,7 +195,7 @@ func (s *Surface) Dispose() {
 // In [Options.SingleThread] mode, DisposeSync must be called on the renderer's thread.
 func (s *Surface) DisposeSync() error {
 	if s.screen != nil {
-		bridge.Image[*ggfx.Image]().ClearPending(s.screen)
+		bridge.Image[*ggfx.Image]().DiscardPending(s.screen)
 		s.screen = nil
 	}
 	return s.surface.DisposeSync()
