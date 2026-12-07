@@ -1,6 +1,7 @@
 const std = @import("std");
-const abi = @import("../abi.zig");
-const errors = @import("../errors.zig");
+const deps = @import("deps.zig");
+const abi = deps.abi;
+const errors = deps.errors;
 const vk = @import("vk.zig");
 const loader_mod = @import("loader.zig");
 const instance_mod = @import("instance.zig");
@@ -226,12 +227,12 @@ pub const Device = struct {
         // Populate DriverCaps (note: NO FLIPS_Y for Vulkan!).
         caps.* = std.mem.zeroes(abi.DriverCaps);
         caps.struct_size = @sizeOf(abi.DriverCaps);
-        caps.backend = @intFromEnum(abi.Backend.vulkan);
+        caps.backend = @backingInt(abi.Backend.vulkan);
         caps.max_image_size = max_image_size;
         caps.flags = abi.cap_needs_clearing_screen;
         if (supports_a8) caps.flags |= abi.cap_supports_a8;
         if (unified_memory) caps.flags |= abi.cap_unified_memory;
-        caps.shader_format = @intFromEnum(abi.ShaderFormat.spirv);
+        caps.shader_format = @backingInt(abi.ShaderFormat.spirv);
         caps.shader_version = 10;
         caps.color_space = opts.color_space;
         caps.frames_in_flight = frames_in_flight;

@@ -113,6 +113,64 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(unit_test).step);
     }
 
+    // Vulkan pure algorithm, OOM, reference-grid, and mock WSI failure-injection tests.
+    // Runs on every host (macOS/Linux/Windows) without requiring libvulkan.
+    // Shared leaf headers are projected into an isolated module so `vulkan_mod` can test
+    // `src/vulkan/*` directly without colliding with `src/backend.zig` in `src_mod`.
+    const vulkan_test_opts = b.addOptions();
+    vulkan_test_opts.addOption(bool, "null_backend", true);
+    vulkan_test_opts.addOption(usize, "alloc_trace_frames", alloc_trace_frames);
+    vulkan_test_opts.addOption(bool, "vulkan_standalone", true);
+
+    const vk_shared_wf = b.addWriteFiles();
+    _ = vk_shared_wf.addCopyFile(b.path("src/abi.zig"), "abi.zig");
+    _ = vk_shared_wf.addCopyFile(b.path("src/errors.zig"), "errors.zig");
+    _ = vk_shared_wf.addCopyFile(b.path("src/vertex_cache.zig"), "vertex_cache.zig");
+    _ = vk_shared_wf.addCopyFile(b.path("src/dynlib.zig"), "dynlib.zig");
+    _ = vk_shared_wf.addCopyFile(b.path("src/sync.zig"), "sync.zig");
+    _ = vk_shared_wf.addCopyFile(b.path("src/upload_arena.zig"), "upload_arena.zig");
+    const vk_shared_root = vk_shared_wf.add("shared.zig",
+        \\pub const abi = @import("abi.zig");
+        \\pub const errors = @import("errors.zig");
+        \\pub const vertex_cache = @import("vertex_cache.zig");
+        \\pub const dynlib = @import("dynlib.zig");
+        \\pub const sync = @import("sync.zig");
+        \\pub const upload_arena = @import("upload_arena.zig");
+        \\
+    );
+
+    const vk_shared_mod = b.createModule(.{
+        .root_source_file = vk_shared_root,
+        .target = target,
+        .optimize = optimize,
+        .link_libc = link_libc_host,
+    });
+
+    const vulkan_mod = b.createModule(.{
+        .root_source_file = b.path("src/vulkan/test_exports.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = link_libc_host,
+    });
+    vulkan_mod.addOptions("build_options", vulkan_test_opts);
+    vulkan_mod.addImport("ggfx", vk_shared_mod);
+
+    const vulkan_algo_mod = b.createModule(.{
+        .root_source_file = b.path("tests/vulkan_algo_test.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = link_libc_host,
+    });
+    vulkan_algo_mod.addOptions("build_options", vulkan_test_opts);
+    vulkan_algo_mod.addImport("ggfx", vk_shared_mod);
+    vulkan_algo_mod.addImport("vulkan", vulkan_mod);
+
+    const vulkan_algo_test = b.addTest(.{
+        .root_module = vulkan_algo_mod,
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(vulkan_algo_test).step);
+
     // C header _Static_assert verification via `zig cc`.
     const c_abi_check = b.addSystemCommand(&.{
         b.graph.zig_exe,

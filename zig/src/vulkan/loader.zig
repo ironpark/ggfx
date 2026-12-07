@@ -1,6 +1,7 @@
 const std = @import("std");
-const dynlib = @import("../dynlib.zig");
-const errors = @import("../errors.zig");
+const deps = @import("deps.zig");
+const dynlib = deps.dynlib;
+const errors = deps.errors;
 const vk = @import("vk.zig");
 const Diag = errors.Diag;
 const Error = errors.Error;
@@ -340,7 +341,7 @@ fn loadDevReq(
 
 pub fn check(res: vk.Result, diag: *Diag, ctx: []const u8) Error!void {
     if (res == .success) return;
-    diag.print("vulkan: {s} failed (VkResult={d})", .{ ctx, @intFromEnum(res) });
+    diag.print("vulkan: {s} failed (VkResult={d})", .{ ctx, @backingInt(res) });
     return switch (res) {
         .error_out_of_host_memory, .error_out_of_device_memory => error.OutOfMemory,
         .error_device_lost => error.DeviceLost,

@@ -1,5 +1,6 @@
 const std = @import("std");
-const errors = @import("../errors.zig");
+const deps = @import("deps.zig");
+const errors = deps.errors;
 const vk = @import("vk.zig");
 const loader_mod = @import("loader.zig");
 const device_mod = @import("device.zig");

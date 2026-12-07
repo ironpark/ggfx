@@ -1,7 +1,8 @@
 const std = @import("std");
-const abi = @import("../abi.zig");
-const errors = @import("../errors.zig");
-const vertex_cache = @import("../vertex_cache.zig");
+const deps = @import("deps.zig");
+const abi = deps.abi;
+const errors = deps.errors;
+const vertex_cache = deps.vertex_cache;
 const vk = @import("vk.zig");
 const loader_mod = @import("loader.zig");
 const device_mod = @import("device.zig");
@@ -13,8 +14,12 @@ const Error = errors.Error;
 const spirv_magic: u32 = 0x07230203;
 const vertex_stride_bytes: u32 = 48; // 12 * sizeof(f32)
 
+pub const ShaderPsoKey = struct {
+    blend: abi.Blend,
+    format: vk.Format,
+};
+
 pub const Shader = struct {
-    gen: u64,
     texture_count: u32,
     user_uniform_dwords: u32,
     flags: u32,
@@ -22,13 +27,24 @@ pub const Shader = struct {
     frag_module: vk.ShaderModule, // owned by Shader
     vert_entry: [:0]u8,
     frag_entry: [:0]u8,
-};
+    psos: std.AutoHashMapUnmanaged(ShaderPsoKey, vk.Pipeline) = .empty,
 
-pub const PipelineKey = struct {
-    shader_id: u32,
-    shader_gen: u64,
-    blend: abi.Blend,
-    format: vk.Format,
+    pub fn deinit(self: *Shader, gpa: Allocator, dev: *const device_mod.Device) void {
+        var pit = self.psos.valueIterator();
+        while (pit.next()) |pipe| {
+            if (pipe.* != .null_handle) {
+                dev.disp.vkDestroyPipeline(dev.handle, pipe.*, null);
+            }
+        }
+        self.psos.deinit(gpa);
+
+        if (self.frag_module != .null_handle) {
+            dev.disp.vkDestroyShaderModule(dev.handle, self.frag_module, null);
+            self.frag_module = .null_handle;
+        }
+        gpa.free(self.vert_entry);
+        gpa.free(self.frag_entry);
+    }
 };
 
 pub fn mapBlendFactor(f: u8) Error!vk.BlendFactor {
@@ -129,7 +145,7 @@ fn createShaderModule(
     var mod: vk.ShaderModule = .null_handle;
     const res = dev.disp.vkCreateShaderModule(dev.handle, &ci, null, &mod);
     if (res != .success) {
-        diag.print("vulkan: vkCreateShaderModule failed (VkResult={d})", .{@intFromEnum(res)});
+        diag.print("vulkan: vkCreateShaderModule failed (VkResult={d})", .{@backingInt(res)});
         return if (res == .error_out_of_host_memory or res == .error_out_of_device_memory)
             error.OutOfMemory
         else
@@ -147,7 +163,7 @@ fn destroyShaderModule(dev: *const device_mod.Device, mod: *vk.ShaderModule) voi
 pub const PipelineCache = struct {
     vk_cache: vk.PipelineCache = .null_handle,
     vertex_cache: vertex_cache.VertexStageCache(vk.ShaderModule) = .{},
-    pipelines: std.AutoHashMapUnmanaged(PipelineKey, vk.Pipeline) = .empty,
+    live_pipelines: u64 = 0,
 
     pub fn init(dev: *const device_mod.Device, diag: *Diag) Error!PipelineCache {
         const ci = vk.PipelineCacheCreateInfo{};
@@ -164,11 +180,10 @@ pub const PipelineCache = struct {
         self: *PipelineCache,
         gpa: Allocator,
         dev: *const device_mod.Device,
-        gen: u64,
         desc: *const abi.ShaderDesc,
         diag: *Diag,
     ) Error!Shader {
-        if (desc.format != @intFromEnum(abi.ShaderFormat.spirv)) {
+        if (desc.format != @backingInt(abi.ShaderFormat.spirv)) {
             diag.print("vulkan: unsupported shader format {d} (expected SPIR-V)", .{desc.format});
             return error.Unsupported;
         }
@@ -199,7 +214,6 @@ pub const PipelineCache = struct {
         errdefer gpa.free(frag_entry);
 
         return .{
-            .gen = gen,
             .texture_count = desc.texture_count,
             .user_uniform_dwords = desc.user_uniform_dwords,
             .flags = desc.flags,
@@ -216,19 +230,16 @@ pub const PipelineCache = struct {
         dev: *const device_mod.Device,
         pipeline_layout: vk.PipelineLayout,
         rp_cache: *renderpass_mod.RenderPassCache,
-        shader_id: u32,
-        shader: *const Shader,
+        shader: *Shader,
         blend: abi.Blend,
         color_format: vk.Format,
         diag: *Diag,
     ) Error!vk.Pipeline {
-        const key = PipelineKey{
-            .shader_id = shader_id,
-            .shader_gen = shader.gen,
+        const key = ShaderPsoKey{
             .blend = blend,
             .format = color_format,
         };
-        if (self.pipelines.get(key)) |pipe| return pipe;
+        if (shader.psos.get(key)) |pipe| return pipe;
 
         const src_rgb = mapBlendFactor(blend.src_rgb) catch {
             diag.print("vulkan: invalid blend src_rgb {d}", .{blend.src_rgb});
@@ -362,52 +373,29 @@ pub const PipelineCache = struct {
         );
         errdefer dev.disp.vkDestroyPipeline(dev.handle, pipe, null);
 
-        self.pipelines.put(gpa, key, pipe) catch return error.OutOfMemory;
+        shader.psos.put(gpa, key, pipe) catch return error.OutOfMemory;
+        self.live_pipelines += 1;
         return pipe;
     }
 
-    /// Removes all pipelines belonging to `shader_id` and appends them to `deferred` for safe destruction.
-    pub fn purgeShaderPipelines(
-        self: *PipelineCache,
-        gpa: Allocator,
-        shader_id: u32,
-        shader_gen: u64,
-        deferred: *std.ArrayList(vk.Pipeline),
-    ) void {
-        var to_remove: std.ArrayList(PipelineKey) = .empty;
-        defer to_remove.deinit(gpa);
-
-        var it = self.pipelines.iterator();
-        while (it.next()) |entry| {
-            if (entry.key_ptr.shader_id == shader_id and entry.key_ptr.shader_gen == shader_gen) {
-                to_remove.append(gpa, entry.key_ptr.*) catch break;
-            }
-        }
-        for (to_remove.items) |k| {
-            if (self.pipelines.fetchRemove(k)) |removed| {
-                deferred.append(gpa, removed.value) catch {};
-            }
-        }
+    /// Updates live pipeline accounting when a `Shader` is removed from the live table.
+    pub fn onShaderDisposed(self: *PipelineCache, shader: *const Shader) void {
+        const n: u64 = shader.psos.count();
+        std.debug.assert(self.live_pipelines >= n);
+        self.live_pipelines -= n;
     }
 
     pub fn liveCount(self: *const PipelineCache) u64 {
-        return self.pipelines.count();
+        return self.live_pipelines;
     }
 
     pub fn deinit(self: *PipelineCache, gpa: Allocator, dev: *const device_mod.Device) void {
-        var pit = self.pipelines.valueIterator();
-        while (pit.next()) |pipe| {
-            if (pipe.* != .null_handle) {
-                dev.disp.vkDestroyPipeline(dev.handle, pipe.*, null);
-            }
-        }
-        self.pipelines.deinit(gpa);
-
         self.vertex_cache.deinit(gpa, dev, destroyShaderModule);
 
         if (self.vk_cache != .null_handle) {
             dev.disp.vkDestroyPipelineCache(dev.handle, self.vk_cache, null);
             self.vk_cache = .null_handle;
         }
+        self.live_pipelines = 0;
     }
 };

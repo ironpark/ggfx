@@ -1,6 +1,7 @@
 const std = @import("std");
-const abi = @import("../abi.zig");
-const errors = @import("../errors.zig");
+const deps = @import("deps.zig");
+const abi = deps.abi;
+const errors = deps.errors;
 const vk = @import("vk.zig");
 const loader_mod = @import("loader.zig");
 const instance_mod = @import("instance.zig");
@@ -64,7 +65,7 @@ pub const Surface = struct {
         };
 
         var vk_surface: vk.SurfaceKHR = .null_handle;
-        const kind: abi.SurfaceKind = @enumFromInt(desc.kind);
+        const kind: abi.SurfaceKind = @fromBackingInt(@intCast(desc.kind));
         switch (kind) {
             .x11 => {
                 const create_xlib = inst.disp.vkCreateXlibSurfaceKHR orelse {
@@ -179,9 +180,9 @@ pub const Surface = struct {
             .struct_size = @sizeOf(abi.SurfaceCaps),
             .flags = 0, // No FLIPS_Y, no Readable, no Kept, no Damage.
             .native_format = if (chosen_fmt == .b8g8r8a8_unorm)
-                @intFromEnum(abi.NativeFormat.bgra8)
+                @backingInt(abi.NativeFormat.bgra8)
             else
-                @intFromEnum(abi.NativeFormat.rgba8),
+                @backingInt(abi.NativeFormat.rgba8),
             .reserved = 0,
         };
 
@@ -220,10 +221,6 @@ pub const Surface = struct {
         const destroy_sc = dev.disp.vkDestroySwapchainKHR orelse return error.Unsupported;
         const get_sc_images = dev.disp.vkGetSwapchainImagesKHR orelse return error.Unsupported;
 
-        if (self.swapchain != .null_handle) {
-            dev.waitIdle();
-        }
-
         var scaps: vk.SurfaceCapabilitiesKHR = undefined;
         try loader_mod.check(
             get_caps(dev.phys, self.vk_surface, &scaps),
@@ -234,10 +231,11 @@ pub const Surface = struct {
         // Wayland reports currentExtent = 0xFFFFFFFF; clamp requested dimensions to min..max.
         const extent: vk.Extent2D = if (scaps.currentExtent.width != 0xFFFF_FFFF and scaps.currentExtent.height != 0xFFFF_FFFF)
             scaps.currentExtent
-        else .{
-            .width = std.math.clamp(width, scaps.minImageExtent.width, scaps.maxImageExtent.width),
-            .height = std.math.clamp(height, scaps.minImageExtent.height, scaps.maxImageExtent.height),
-        };
+        else
+            .{
+                .width = std.math.clamp(width, scaps.minImageExtent.width, scaps.maxImageExtent.width),
+                .height = std.math.clamp(height, scaps.minImageExtent.height, scaps.maxImageExtent.height),
+            };
         if (extent.width == 0 or extent.height == 0) {
             return false;
         }
@@ -269,6 +267,10 @@ pub const Surface = struct {
             scaps.currentTransform;
 
         const old_sc = self.swapchain;
+        if (old_sc != .null_handle) {
+            try dev.waitIdleChecked(diag);
+        }
+
         const sc_ci = vk.SwapchainCreateInfoKHR{
             .surface = self.vk_surface,
             .minImageCount = min_img_count,
@@ -285,27 +287,50 @@ pub const Surface = struct {
             .oldSwapchain = old_sc,
         };
 
-        var new_sc: vk.SwapchainKHR = .null_handle;
-        try loader_mod.check(
-            create_sc(dev.handle, &sc_ci, null, &new_sc),
-            diag,
-            "vkCreateSwapchainKHR",
-        );
-
-        // Tear down old image views, framebuffers, render semaphores, and old swapchain.
-        self.destroySwapchainViewsAndSems(dev);
-        if (old_sc != .null_handle) {
-            destroy_sc(dev.handle, old_sc, null);
-        }
-        self.swapchain = new_sc;
-        self.format = fmt;
-        self.extent = extent;
+        // Per Vulkan VUID-01285, passing `old_sc` to vkCreateSwapchainKHR retires it
+        // unconditionally whether creation succeeds or fails. Detach it and its child
+        // resources from active state immediately so a retired handle is never re-acquired
+        // or passed as oldSwapchain a second time.
+        var old_images = self.images;
+        self.images = .empty;
+        var old_render_sems = self.render_sems;
+        self.render_sems = .empty;
+        self.swapchain = .null_handle;
+        self.extent = .{ .width = 0, .height = 0 };
+        self.needs_recreate = true;
+        self.suboptimal = false;
         self.acquired_index = null;
         self.acquire_wait_pending = false;
-        self.suboptimal = false;
-        self.needs_recreate = false;
         self.cleared = false;
         self.drawn = false;
+
+        var new_sc: vk.SwapchainKHR = .null_handle;
+        {
+            // Destroy old views/framebuffers/render semaphores and retired old_sc exactly
+            // once whether vkCreateSwapchainKHR succeeds or fails.
+            defer {
+                destroySwapchainResourceLists(gpa, dev, &old_images, &old_render_sems);
+                if (old_sc != .null_handle) {
+                    destroy_sc(dev.handle, old_sc, null);
+                }
+            }
+            try loader_mod.check(
+                create_sc(dev.handle, &sc_ci, null, &new_sc),
+                diag,
+                "vkCreateSwapchainKHR",
+            );
+        }
+
+        // Unified single-ownership staging errdefer: destroys all partially staged resources
+        // and `new_sc` exactly once if any subsequent query/allocation/creation fails.
+        var staged_images: std.ArrayList(SwapchainImage) = .empty;
+        var staged_sems: std.ArrayList(vk.Semaphore) = .empty;
+        errdefer {
+            destroySwapchainResourceLists(gpa, dev, &staged_images, &staged_sems);
+            if (new_sc != .null_handle) {
+                destroy_sc(dev.handle, new_sc, null);
+            }
+        }
 
         var img_count: u32 = 0;
         try loader_mod.check(
@@ -313,6 +338,10 @@ pub const Surface = struct {
             diag,
             "vkGetSwapchainImagesKHR(count)",
         );
+
+        staged_images.ensureTotalCapacity(gpa, img_count) catch return error.OutOfMemory;
+        staged_sems.ensureTotalCapacity(gpa, img_count) catch return error.OutOfMemory;
+
         const raw_imgs = gpa.alloc(vk.Image, img_count) catch return error.OutOfMemory;
         defer gpa.free(raw_imgs);
         if (img_count > 0) {
@@ -322,6 +351,7 @@ pub const Surface = struct {
                 "vkGetSwapchainImagesKHR",
             );
         }
+        const actual_count: usize = @min(@as(usize, img_count), raw_imgs.len);
 
         const compat_rp = try rp_cache.getOrCreate(gpa, dev, .{
             .format = fmt,
@@ -329,7 +359,7 @@ pub const Surface = struct {
         }, diag);
 
         const sem_ci = vk.SemaphoreCreateInfo{};
-        for (raw_imgs[0..img_count]) |vk_img| {
+        for (raw_imgs[0..actual_count]) |vk_img| {
             const view_ci = vk.ImageViewCreateInfo{
                 .image = vk_img,
                 .viewType = .@"2d",
@@ -349,10 +379,15 @@ pub const Surface = struct {
                 diag,
                 "vkCreateImageView(swapchain)",
             );
-            errdefer dev.disp.vkDestroyImageView(dev.handle, view, null);
+            staged_images.appendAssumeCapacity(.{
+                .image = vk_img,
+                .view = view,
+                .framebuffer = .null_handle,
+                .layout = .undefined,
+            });
 
             const fb = try renderpass_mod.createFramebuffer(dev, compat_rp, view, extent.width, extent.height, diag);
-            errdefer dev.disp.vkDestroyFramebuffer(dev.handle, fb, null);
+            staged_images.items[staged_images.items.len - 1].framebuffer = fb;
 
             var rsem: vk.Semaphore = .null_handle;
             try loader_mod.check(
@@ -360,17 +395,17 @@ pub const Surface = struct {
                 diag,
                 "vkCreateSemaphore(render_finished)",
             );
-            errdefer dev.disp.vkDestroySemaphore(dev.handle, rsem, null);
-
-            self.images.append(gpa, .{
-                .image = vk_img,
-                .view = view,
-                .framebuffer = fb,
-                .layout = .undefined,
-            }) catch return error.OutOfMemory;
-            self.render_sems.append(gpa, rsem) catch return error.OutOfMemory;
+            staged_sems.appendAssumeCapacity(rsem);
         }
 
+        // Atomically publish the fully constructed swapchain and staged resources.
+        self.swapchain = new_sc;
+        self.images = staged_images;
+        self.render_sems = staged_sems;
+        self.format = fmt;
+        self.extent = extent;
+        self.needs_recreate = false;
+        self.suboptimal = false;
         return true;
     }
 
@@ -463,7 +498,7 @@ pub const Surface = struct {
     /// recreation so acquired image slots are never exhausted.
     pub fn discardAcquired(self: *Surface, dev: *const device_mod.Device, diag: *Diag) Error!void {
         if (self.acquire_wait_pending) {
-            dev.waitIdle();
+            try dev.waitIdleChecked(diag);
             const slot = self.acquired_frame_slot;
             if (self.acquire_sems[slot] != .null_handle) {
                 dev.disp.vkDestroySemaphore(dev.handle, self.acquire_sems[slot], null);
@@ -483,23 +518,28 @@ pub const Surface = struct {
         self.needs_recreate = true;
     }
 
-    fn destroySwapchainViewsAndSems(self: *Surface, dev: *const device_mod.Device) void {
-        for (self.images.items) |img| {
+    fn destroySwapchainResourceLists(
+        gpa: Allocator,
+        dev: *const device_mod.Device,
+        images: *std.ArrayList(SwapchainImage),
+        render_sems: *std.ArrayList(vk.Semaphore),
+    ) void {
+        for (images.items) |img| {
             if (img.framebuffer != .null_handle) dev.disp.vkDestroyFramebuffer(dev.handle, img.framebuffer, null);
             if (img.view != .null_handle) dev.disp.vkDestroyImageView(dev.handle, img.view, null);
         }
-        self.images.clearRetainingCapacity();
+        images.deinit(gpa);
+        images.* = .empty;
 
-        for (self.render_sems.items) |sem| {
+        for (render_sems.items) |sem| {
             if (sem != .null_handle) dev.disp.vkDestroySemaphore(dev.handle, sem, null);
         }
-        self.render_sems.clearRetainingCapacity();
+        render_sems.deinit(gpa);
+        render_sems.* = .empty;
     }
 
     pub fn deinit(self: *Surface, gpa: Allocator, inst: *const instance_mod.Instance, dev: *const device_mod.Device) void {
-        self.destroySwapchainViewsAndSems(dev);
-        self.images.deinit(gpa);
-        self.render_sems.deinit(gpa);
+        destroySwapchainResourceLists(gpa, dev, &self.images, &self.render_sems);
 
         if (self.swapchain != .null_handle) {
             if (dev.disp.vkDestroySwapchainKHR) |destroy_sc| {

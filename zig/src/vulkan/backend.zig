@@ -1,12 +1,13 @@
 const std = @import("std");
-const abi = @import("../abi.zig");
-const errors = @import("../errors.zig");
-const handles = @import("../handles.zig");
-const state_cache = @import("../state_cache.zig");
-const sync = @import("../sync.zig");
-const replayer = @import("../replayer.zig");
-const upload_arena = @import("../upload_arena.zig");
-const pixel_regions = @import("../pixel_regions.zig");
+const deps = @import("deps.zig");
+const abi = deps.abi;
+const errors = deps.errors;
+const handles = deps.handles;
+const state_cache = deps.state_cache;
+const sync = deps.sync;
+const replayer = deps.replayer;
+const upload_arena = deps.upload_arena;
+const pixel_regions = deps.pixel_regions;
 const vk = @import("vk.zig");
 const loader_mod = @import("loader.zig");
 const instance_mod = @import("instance.zig");
@@ -17,6 +18,7 @@ const renderpass_mod = @import("renderpass.zig");
 const pipeline_mod = @import("pipeline.zig");
 const swapchain_mod = @import("swapchain.zig");
 const upload_mod = @import("upload.zig");
+const copy_batcher_mod = @import("copy_batcher.zig");
 const Allocator = std.mem.Allocator;
 const Diag = errors.Diag;
 const Error = errors.Error;
@@ -69,8 +71,7 @@ const FrameSlot = struct {
     desc_pool: descriptors_mod.DescriptorPoolRing = .{},
     desc_dirty: bool = false,
     deferred_images: std.ArrayList(DestroyedImage) = .empty,
-    deferred_shaders: std.ArrayList(vk.ShaderModule) = .empty,
-    deferred_pipelines: std.ArrayList(vk.Pipeline) = .empty,
+    deferred_shaders: std.ArrayList(pipeline_mod.Shader) = .empty,
 
     fn init(gpa: Allocator, dev: *const device_mod.Device, diag: *Diag) Error!FrameSlot {
         const pool_ci = vk.CommandPoolCreateInfo{
@@ -127,6 +128,7 @@ const FrameSlot = struct {
 
     fn waitAndReset(
         self: *FrameSlot,
+        gpa: Allocator,
         dev: *const device_mod.Device,
         mem: *memory_mod.MemoryAllocator,
         shared_pool: *upload_mod.SharedChunkPool,
@@ -158,24 +160,19 @@ const FrameSlot = struct {
             self.desc_dirty = false;
         }
         self.upload.reset(dev, mem, shared_pool);
-        self.drainDeferred(dev, mem);
+        self.drainDeferred(gpa, dev, mem);
     }
 
-    fn drainDeferred(self: *FrameSlot, dev: *const device_mod.Device, mem: *memory_mod.MemoryAllocator) void {
+    fn drainDeferred(self: *FrameSlot, gpa: Allocator, dev: *const device_mod.Device, mem: *memory_mod.MemoryAllocator) void {
         for (self.deferred_images.items) |img| {
             destroyImageResources(dev, mem, img);
         }
         self.deferred_images.clearRetainingCapacity();
 
-        for (self.deferred_shaders.items) |mod| {
-            if (mod != .null_handle) dev.disp.vkDestroyShaderModule(dev.handle, mod, null);
+        for (self.deferred_shaders.items) |*sh| {
+            sh.deinit(gpa, dev);
         }
         self.deferred_shaders.clearRetainingCapacity();
-
-        for (self.deferred_pipelines.items) |pipe| {
-            if (pipe != .null_handle) dev.disp.vkDestroyPipeline(dev.handle, pipe, null);
-        }
-        self.deferred_pipelines.clearRetainingCapacity();
     }
 
     /// What `deinit` releases a slot's GPU resources into.
@@ -187,7 +184,7 @@ const FrameSlot = struct {
     /// `owners` is null only when tearing down a slot that never held GPU resources.
     fn deinit(self: *FrameSlot, gpa: Allocator, dev: *const device_mod.Device, owners: ?Owners) void {
         if (owners) |o| {
-            self.drainDeferred(dev, o.mem);
+            self.drainDeferred(gpa, dev, o.mem);
             self.upload.deinit(gpa, dev, o.mem, o.shared_pool);
         }
         self.desc_pool.deinit(gpa, dev);
@@ -201,7 +198,6 @@ const FrameSlot = struct {
         }
         self.deferred_images.deinit(gpa);
         self.deferred_shaders.deinit(gpa);
-        self.deferred_pipelines.deinit(gpa);
     }
 };
 
@@ -330,13 +326,12 @@ pub const Backend = struct {
     img_layout_undo: std.ArrayList(ImgLayoutUndo) = .empty,
     submit_scratch: SubmitScratch = .{},
     present_scratch: PresentScratch = .{},
+    copy_batcher: copy_batcher_mod.CopyBatcher = .{},
 
     // Active GPU-mapped shared upload arena (zero-copy writePixels).
     shared_upload_chunk: ?upload_mod.Chunk = null,
     shared_pool: upload_mod.SharedChunkPool = .{},
     shared_arena_id: u32 = 0,
-
-    next_shader_gen: u64 = 1,
 
     submits: u64 = 0,
     draws: u64 = 0,
@@ -345,7 +340,7 @@ pub const Backend = struct {
     completed_frames: u64 = 0,
 
     pub fn init(gpa: Allocator, opts: *const abi.DeviceOptions, caps: *abi.DriverCaps, diag: *Diag) Error!*Backend {
-        const req_backend: abi.Backend = @enumFromInt(opts.backend);
+        const req_backend: abi.Backend = @fromBackingInt(@intCast(opts.backend));
         if (req_backend != .auto and req_backend != .vulkan) {
             diag.print("vulkan: requested backend {d} is not supported on Linux Vulkan driver", .{opts.backend});
             return error.Unsupported;
@@ -442,14 +437,10 @@ pub const Backend = struct {
         }
         self.images.deinit(gpa);
 
-        // Destroy all remaining live shaders.
+        // Destroy all remaining live shaders (including their owned PSOs).
         for (self.shaders.items.items) |*slot| {
-            if (slot.*) |sh| {
-                if (sh.frag_module != .null_handle) {
-                    self.dev.disp.vkDestroyShaderModule(self.dev.handle, sh.frag_module, null);
-                }
-                gpa.free(sh.vert_entry);
-                gpa.free(sh.frag_entry);
+            if (slot.*) |*sh| {
+                sh.deinit(gpa, &self.dev);
                 slot.* = null;
             }
         }
@@ -472,6 +463,7 @@ pub const Backend = struct {
         self.readback_offsets.deinit(gpa);
         self.submit_scratch.deinit(gpa);
         self.present_scratch.deinit(gpa);
+        self.copy_batcher.deinit(gpa);
         self.readback.deinit(&self.dev, &self.mem);
         if (self.shared_upload_chunk) |chunk| {
             upload_mod.destroyChunk(&self.dev, &self.mem, chunk);
@@ -580,9 +572,9 @@ pub const Backend = struct {
         self.current_dst_id = 0;
         self.current_dst_is_screen = false;
         self.current_dst_surface_id = 0;
-        self.cache.reset();
-        self.has_bound_desc = false;
-        self.bound_desc_set = .null_handle;
+        // Vulkan graphics pipeline and descriptor-set bindings remain valid across render
+        // passes within the same command buffer; invalidation is handled on CB begin/submit,
+        // abortBatch, and resource disposal.
     }
 
     fn submitActiveCommandBuffer(
@@ -898,7 +890,7 @@ pub const Backend = struct {
                     // Offscreen-only frame: rotate frame slot and wait only on the slot about to
                     // be reused, matching `.present` without touching WSI state.
                     self.frame_index = (self.frame_index + 1) % self.frames_in_flight;
-                    self.currentFrame().waitAndReset(&self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
+                    self.currentFrame().waitAndReset(self.gpa, &self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
                         self.markDeviceLost();
                         return err;
                     };
@@ -924,7 +916,7 @@ pub const Backend = struct {
                             }
                         }
                     }
-                    frame.waitAndReset(&self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
+                    frame.waitAndReset(self.gpa, &self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
                         self.markDeviceLost();
                         return err;
                     };
@@ -939,6 +931,7 @@ pub const Backend = struct {
                     }
                     self.drawn_surfaces.clearRetainingCapacity();
                 }
+                _ = self.mem.onFrameComplete();
                 self.resetFrameUploadCache();
                 self.current_vb = .null_handle;
                 self.current_ib = .null_handle;
@@ -1043,10 +1036,11 @@ pub const Backend = struct {
 
                 // Advance to next frame slot and wait on its fence before reuse.
                 self.frame_index = (self.frame_index + 1) % self.frames_in_flight;
-                self.currentFrame().waitAndReset(&self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
+                self.currentFrame().waitAndReset(self.gpa, &self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
                     self.markDeviceLost();
                     return err;
                 };
+                _ = self.mem.onFrameComplete();
                 self.resetFrameUploadCache();
                 self.current_vb = .null_handle;
                 self.current_ib = .null_handle;
@@ -1310,22 +1304,16 @@ pub const Backend = struct {
     }
 
     pub fn disposeShader(self: *Backend, id: u32) Error!void {
-        const sh_ptr = try self.shaders.get(id);
+        _ = try self.shaders.get(id);
         const frame = self.currentFrame();
-        if (sh_ptr.frag_module != .null_handle) {
-            // Reserve the deferred-destroy slot before removing ownership so an OOM leaves
-            // the shader handle intact and avoids an unchecked waitIdle fallback.
-            frame.deferred_shaders.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
-        }
+        // Reserve the deferred-destroy slot before removing ownership so an OOM leaves
+        // the shader handle intact and transfers the entire Shader (frag module + PSO map)
+        // without allocating or leaking VkPipeline handles.
+        frame.deferred_shaders.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         const sh = try self.shaders.remove(id);
         self.cache.pipeline = 0;
-
-        self.pipelines.purgeShaderPipelines(self.gpa, id, sh.gen, &frame.deferred_pipelines);
-        if (sh.frag_module != .null_handle) {
-            frame.deferred_shaders.appendAssumeCapacity(sh.frag_module);
-        }
-        self.gpa.free(sh.vert_entry);
-        self.gpa.free(sh.frag_entry);
+        self.pipelines.onShaderDisposed(&sh);
+        frame.deferred_shaders.appendAssumeCapacity(sh);
     }
 
     pub fn disposeSurface(self: *Backend, id: u32) Error!void {
@@ -1392,6 +1380,8 @@ pub const Backend = struct {
         );
         if (!summary.has_non_empty) return;
 
+        try self.copy_batcher.begin(self.gpa, regions.len);
+
         self.endRenderPass();
         const cb = try self.ensureRecording(diag);
 
@@ -1431,14 +1421,31 @@ pub const Backend = struct {
             }
         }
 
-        var emitted_copy = false;
+        const CopySink = struct {
+            backend: *Backend,
+            cb: vk.CommandBuffer,
+            vk_image: vk.Image,
+
+            pub fn emitCopy(sink: @This(), src_buf: vk.Buffer, copy_regions: []const vk.BufferImageCopy) void {
+                sink.backend.dev.disp.vkCmdCopyBufferToImage(
+                    sink.cb,
+                    src_buf,
+                    sink.vk_image,
+                    .transfer_dst_optimal,
+                    @intCast(copy_regions.len),
+                    copy_regions.ptr,
+                );
+            }
+
+            pub fn emitBarrier(sink: @This()) void {
+                sink.backend.cmdTransferWriteBarrier(sink.cb, sink.vk_image);
+            }
+        };
+        const sink = CopySink{ .backend = self, .cb = cb, .vk_image = img.vk_image };
+
         for (regions) |r| {
             const bounds = r.rect.validate(img.internal_width, img.internal_height).?;
             if (bounds.dx == 0 or bounds.dy == 0 or r.payload_len == 0) continue;
-
-            if (emitted_copy) {
-                self.cmdTransferWriteBarrier(cb, img.vk_image);
-            }
 
             const src_row_pitch = pixel_regions.rowPitch(bounds.dx, bpp, row_pitch_align);
             const row_bytes: u64 = @as(u64, bounds.dx) * bpp;
@@ -1449,6 +1456,13 @@ pub const Backend = struct {
             else
                 0;
             const can_copy_pitched = (src_row_pitch == row_bytes) or ((src_row_pitch % bpp) == 0);
+
+            const copy_rect = copy_batcher_mod.CopyRect{
+                .x0 = bounds.x0,
+                .y0 = bounds.y0,
+                .x1 = bounds.x0 + bounds.dx,
+                .y1 = bounds.y0 + bounds.dy,
+            };
 
             if (shared_buf != .null_handle and can_copy_pitched) {
                 const buf_off = shared_base_off + @as(u64, r.payload_offset);
@@ -1466,15 +1480,7 @@ pub const Backend = struct {
                         .imageOffset = .{ .x = @intCast(bounds.x0), .y = @intCast(bounds.y0), .z = 0 },
                         .imageExtent = .{ .width = bounds.dx, .height = bounds.dy, .depth = 1 },
                     };
-                    self.dev.disp.vkCmdCopyBufferToImage(
-                        cb,
-                        shared_buf,
-                        img.vk_image,
-                        .transfer_dst_optimal,
-                        1,
-                        @ptrCast(&copy_region),
-                    );
-                    emitted_copy = true;
+                    self.copy_batcher.push(shared_buf, copy_rect, copy_region, sink);
                     self.uploaded_bytes += r.payload_len;
                     continue;
                 }
@@ -1510,17 +1516,10 @@ pub const Backend = struct {
                 .imageOffset = .{ .x = @intCast(bounds.x0), .y = @intCast(bounds.y0), .z = 0 },
                 .imageExtent = .{ .width = bounds.dx, .height = bounds.dy, .depth = 1 },
             };
-            self.dev.disp.vkCmdCopyBufferToImage(
-                cb,
-                slice.buffer,
-                img.vk_image,
-                .transfer_dst_optimal,
-                1,
-                @ptrCast(&copy_region),
-            );
-            emitted_copy = true;
+            self.copy_batcher.push(slice.buffer, copy_rect, copy_region, sink);
             self.uploaded_bytes += r.payload_len;
         }
+        self.copy_batcher.flush(sink);
     }
 
     pub fn drawTriangles(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
@@ -1707,13 +1706,12 @@ pub const Backend = struct {
             &self.dev,
             self.descs.pipeline_layout,
             &self.rp_cache,
-            dc.shader,
             shader,
             dc.blend,
             dst.vk_format,
             diag,
         );
-        const pipe_handle: usize = @intCast(@intFromEnum(pipe));
+        const pipe_handle: usize = @intCast(@backingInt(pipe));
         if (self.cache.pipeline == pipe_handle) {
             self.binds_skipped += 1;
         } else {
@@ -1901,17 +1899,9 @@ pub const Backend = struct {
             diag.print("vulkan: duplicate shader id {d}", .{id});
             return error.DuplicateHandle;
         }
-        const gen = self.next_shader_gen;
-        self.next_shader_gen += 1;
 
-        const sh = try self.pipelines.createShader(self.gpa, &self.dev, gen, desc, diag);
-        errdefer {
-            if (sh.frag_module != .null_handle) {
-                self.dev.disp.vkDestroyShaderModule(self.dev.handle, sh.frag_module, null);
-            }
-            self.gpa.free(sh.vert_entry);
-            self.gpa.free(sh.frag_entry);
-        }
+        var sh = try self.pipelines.createShader(self.gpa, &self.dev, desc, diag);
+        errdefer sh.deinit(self.gpa, &self.dev);
 
         try self.shaders.put(self.gpa, id, sh);
     }

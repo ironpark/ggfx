@@ -1,6 +1,7 @@
 const std = @import("std");
-const abi = @import("../abi.zig");
-const errors = @import("../errors.zig");
+const deps = @import("deps.zig");
+const abi = deps.abi;
+const errors = deps.errors;
 const vk = @import("vk.zig");
 const loader_mod = @import("loader.zig");
 const device_mod = @import("device.zig");
@@ -353,13 +354,15 @@ pub const DescriptorManager = struct {
 
         var buf_req: vk.MemoryRequirements = undefined;
         dev.disp.vkGetBufferMemoryRequirements(dev.handle, dummy_ubo_buf, &buf_req);
+        // Dedicated allocation: avoids reserving an entire 64 MiB HOST_VISIBLE suballocation
+        // block exclusively for this 256-byte zeroed dummy UBO.
         const dummy_ubo_alloc = try mem.alloc(
             buf_req,
             vk.MemoryProperty.host_visible_bit | vk.MemoryProperty.host_coherent_bit,
             0,
             true,
             true,
-            false,
+            true,
             diag,
         );
         errdefer mem.free(dummy_ubo_alloc);
