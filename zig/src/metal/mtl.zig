@@ -580,6 +580,10 @@ pub const CommandBuffer = struct {
         return @fromBackingInt(@intCast(raw));
     }
 
+    pub inline fn hasError(self: CommandBuffer) bool {
+        return !self.isNull() and self.status() == .@"error";
+    }
+
     pub inline fn presentDrawable(self: CommandBuffer, drawable_id: Id) void {
         const rt = objc.get();
         objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.id, rt.sels.presentDrawable, drawable_id);

@@ -4,6 +4,7 @@ const build_options = @import("build_options");
 const abi = @import("abi.zig");
 const errors = @import("errors.zig");
 const replayer = @import("replayer.zig");
+const upload_arena = @import("upload_arena.zig");
 const Allocator = std.mem.Allocator;
 const Diag = errors.Diag;
 const E = errors.Error;
@@ -85,6 +86,11 @@ pub fn check(comptime Self: type) void {
     expectDecl(Self, "hasImage", fn (*const Self, u32) bool);
     expectDecl(Self, "hasShader", fn (*const Self, u32) bool);
     expectDecl(Self, "hasSurface", fn (*Self, u64) bool);
+    expectDecl(Self, "imageMeta", fn (*const Self, u32) ?replayer.ImageMeta);
+    expectDecl(Self, "activeSharedArenaInfo", fn (*const Self) upload_arena.SharedArenaInfo);
+    expectDecl(Self, "maxImageSize", fn (*const Self) u32);
+    expectDecl(Self, "surfaceScreenImageId", fn (*Self, u64) u32);
+    expectDecl(Self, "rollbackNewImage", fn (*Self, u32, u64, u32) E!void);
 }
 
 comptime {

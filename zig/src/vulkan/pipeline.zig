@@ -375,11 +375,12 @@ pub const PipelineCache = struct {
             .pScissors = null,
         };
 
-        // Vulkan uses FlipsY=false with positive viewport height (+X right, +Y down framebuffer):
+        // Vulkan uses FlipsY=false with positive viewport height (+X right, +Y down framebuffer),
+        // where Vulkan's signed area formula is a = -1/2 * sum(x_i * y_{i+1} - x_{i+1} * y_i):
         // - 2D shaders project Y-down pixel space directly into framebuffer coords, so CW in
-        //   destination coordinates has positive Vulkan signed area -> VK_FRONT_FACE_CLOCKWISE.
+        //   destination coordinates has negative signed area (a < 0) -> VK_FRONT_FACE_CLOCKWISE.
         // - 3D shaders negate clip.y (y_sign = -1 in Prelude3D), mapping Y-up CCW triangles to
-        //   CCW in framebuffer coords (negative Vulkan signed area) -> VK_FRONT_FACE_COUNTER_CLOCKWISE.
+        //   CCW in framebuffer coords with positive signed area (a > 0) -> VK_FRONT_FACE_COUNTER_CLOCKWISE.
         const front_face: vk.FrontFace = if (shader.is3D()) .counter_clockwise else .clockwise;
         const rasterization = vk.PipelineRasterizationStateCreateInfo{
             .polygonMode = .fill,

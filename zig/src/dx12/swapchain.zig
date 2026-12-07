@@ -309,7 +309,6 @@ pub const SwapChain = struct {
         }
         self.buffer_width = new_w;
         self.buffer_height = new_h;
-        self.shrink_requested = false;
 
         if (self.dcomp_device) |dc| {
             const com_hr = dc.commit();
@@ -322,6 +321,7 @@ pub const SwapChain = struct {
         try self.createBackBufferRtvs(device, diag);
         self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
         self.buffers_valid = true;
+        self.shrink_requested = false;
     }
 
     fn createBackBufferRtvs(self: *SwapChain, device: *d3d12.ID3D12Device, diag: *Diag) Error!void {

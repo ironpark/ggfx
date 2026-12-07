@@ -141,6 +141,9 @@ pub const Backend = struct {
 
     frames_in_flight: u32,
     frame_index: usize = 0,
+    batch_slot_index: usize = 0,
+    batch_new_images: usize = 0,
+    batch_had_submit: bool = false,
     /// Per-frame-in-flight resources. All operational paths MUST obtain the active slot via
     /// `readySlot(diag)` so deferred fence waits and slot reclamation are never bypassed.
     slots_unguarded: [max_frames]FrameSlot = @splat(.{}),
@@ -165,7 +168,9 @@ pub const Backend = struct {
     retired_shared: upload.SharedRetireList = .{},
     shared_pool: upload.SharedArenaPool = .{},
     shared_arena_id: u32 = 0,
+    next_arena_id: u32 = 0,
     readback: upload.ReadbackBuffer = .{},
+    inflight_one_off_readback: ?*d3d12.ID3D12Resource = null,
 
     // Resource state undo logs for rolling back uncommitted transitions on abortBatch.
     img_state_undo: std.ArrayList(ImgStateUndo) = .empty,
@@ -546,6 +551,7 @@ pub const Backend = struct {
         self.surf_state_undo.deinit(gpa);
         self.depth_clear_undo.deinit(gpa);
         self.readback.deinit();
+        com.safeRelease(&self.inflight_one_off_readback);
         if (self.shared_upload) |tracked| {
             upload.destroyMappedUploadBuffer(tracked.buf);
             self.shared_upload = null;
@@ -580,8 +586,10 @@ pub const Backend = struct {
     }
 
     pub fn beginBatch(self: *Backend, diag: *Diag) Error!void {
-        _ = self;
         _ = diag;
+        self.batch_slot_index = self.frame_index;
+        self.batch_new_images = 0;
+        self.batch_had_submit = false;
         // Command list is opened lazily on first GPU command so empty batches emit 0 D3D12 calls.
     }
 
@@ -610,6 +618,10 @@ pub const Backend = struct {
         self.active_buffers_valid = false;
         self.active_vbv = .{};
         self.active_ibv = .{};
+        const cur_slot = &self.slots_unguarded[self.frame_index];
+        if (cur_slot.ready) {
+            cur_slot.upload_ring.clearUniformCache();
+        }
 
         // Restore tracked resource/swapchain states and pending depth clears whose commands were discarded.
         var i: usize = self.img_state_undo.items.len;
@@ -671,6 +683,116 @@ pub const Backend = struct {
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
         return self.surfaces.contains(handle);
+    }
+
+    pub fn imageMeta(self: *const Backend, id: u32) ?replayer.ImageMeta {
+        if (id == 0 or id >= self.images.items.items.len) return null;
+        const img = self.images.items.items[id] orelse return null;
+        return .{
+            .internal_width = img.internal_width,
+            .internal_height = img.internal_height,
+            .format = img.format,
+            .is_screen = img.is_screen,
+            .surface_handle = img.surface_handle,
+        };
+    }
+
+    pub fn activeSharedArenaInfo(self: *const Backend) upload_arena.SharedArenaInfo {
+        const tracked = self.shared_upload orelse return .{};
+        if (self.shared_arena_id == 0) return .{};
+        const cap = std.math.cast(usize, tracked.buf.size) orelse return .{};
+        return .{
+            .arena_id = self.shared_arena_id,
+            .capacity = cap,
+            .vertex_alignment = upload_arena.default_vertex_alignment,
+        };
+    }
+
+    pub fn maxImageSize(self: *const Backend) u32 {
+        _ = self;
+        return d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
+    }
+
+    pub fn surfaceScreenImageId(self: *Backend, handle: u64) u32 {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        return if (self.surfaces.getOpt(handle)) |slot| slot.*.screen_image_id else 0;
+    }
+
+    pub fn rollbackNewImage(
+        self: *Backend,
+        id: u32,
+        surface_handle: u64,
+        prev_screen_image_id: u32,
+    ) Error!void {
+        const img = try self.images.remove(id);
+        if (img.is_screen) {
+            const target_surface = if (surface_handle != 0) surface_handle else img.surface_handle;
+            self.surfaces_lock.lock();
+            if (self.surfaces.getOpt(target_surface)) |surf_slot| {
+                const surf = surf_slot.*;
+                if (surf.screen_image_id == id) {
+                    if (prev_screen_image_id != 0) {
+                        if (self.images.getOpt(prev_screen_image_id)) |prev_img| {
+                            surf.screen_image_id = prev_screen_image_id;
+                            surf.screen_width = prev_img.width;
+                            surf.screen_height = prev_img.height;
+                        } else {
+                            surf.screen_image_id = 0;
+                        }
+                    } else {
+                        surf.screen_image_id = 0;
+                    }
+                }
+            }
+            self.surfaces_lock.unlock();
+            self.bound_rtv = 0;
+            self.bound_dsv = 0;
+            return;
+        }
+
+        if (img.cpu_rtv) |rtv| {
+            if (self.bound_rtv == rtv.handle.ptr) {
+                self.bound_rtv = 0;
+            }
+        }
+        if (img.cpu_dsv) |dsv| {
+            if (self.bound_dsv == dsv.handle.ptr) {
+                self.bound_dsv = 0;
+            }
+        }
+        if (img.cpu_srv) |srv| {
+            self.descriptors.invalidateSrcHandle(srv.handle.ptr);
+            self.bound_srv_table_gpu = 0;
+        }
+
+        if (self.batch_new_images > 0) {
+            self.batch_new_images -= 1;
+        }
+
+        // CpuDescriptorPool.free appends to a dynamic free list, so always route descriptor
+        // recycling through the pre-reserved deferred_images slot to keep rollback zero-allocation
+        // and wait-free. When no GPU work was submitted in this batch, COM textures can be
+        // released immediately without waiting for frame reclamation.
+        if (!self.batch_had_submit) {
+            if (img.depth_resource) |dres| _ = dres.release();
+            if (img.resource) |res| _ = res.release();
+            self.slots_unguarded[self.batch_slot_index].deferred_images.appendAssumeCapacity(.{
+                .resource = null,
+                .cpu_srv = img.cpu_srv,
+                .cpu_rtv = img.cpu_rtv,
+                .depth_resource = null,
+                .cpu_dsv = img.cpu_dsv,
+            });
+        } else {
+            self.slots_unguarded[self.batch_slot_index].deferred_images.appendAssumeCapacity(.{
+                .resource = img.resource,
+                .cpu_srv = img.cpu_srv,
+                .cpu_rtv = img.cpu_rtv,
+                .depth_resource = img.depth_resource,
+                .cpu_dsv = img.cpu_dsv,
+            });
+        }
     }
 
     inline fn markDeviceLost(self: *Backend) void {
@@ -851,6 +973,8 @@ pub const Backend = struct {
             },
         }
 
+        self.batch_new_images = 0;
+        self.batch_had_submit = false;
         res.completed_frames = self.completed_frames;
         if (self.occluded.load(.acquire)) {
             res.flags |= abi.result_occluded;
@@ -1041,6 +1165,11 @@ pub const Backend = struct {
             cpu_dsv = try self.descriptors.createImageDsv(self.gpa, self.device, depth_tex.?, diag);
         }
 
+        self.slots_unguarded[self.batch_slot_index].deferred_images.ensureUnusedCapacity(
+            self.gpa,
+            self.batch_new_images + 1,
+        ) catch return error.OutOfMemory;
+
         try self.images.put(self.gpa, id, .{
             .width = w,
             .height = h,
@@ -1058,6 +1187,7 @@ pub const Backend = struct {
             .pending_depth_clear = with_depth,
             .clear_depth_val = 1.0,
         });
+        self.batch_new_images += 1;
     }
 
     pub fn newScreenImage(
@@ -1100,9 +1230,6 @@ pub const Backend = struct {
                 diag,
             );
             surf.swapchain = sc;
-            surf.screen_image_id = id;
-            surf.screen_width = w;
-            surf.screen_height = h;
             surf.drawn = false;
         } else {
             const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
@@ -1113,9 +1240,6 @@ pub const Backend = struct {
             if (!surf.swapchain.?.canReuseBuffers(w, h)) {
                 try self.resizeSurfaceSwapChain(surf, w, h, diag);
             }
-            surf.screen_image_id = id;
-            surf.screen_width = w;
-            surf.screen_height = h;
         }
 
         try self.images.put(self.gpa, id, .{
@@ -1131,6 +1255,12 @@ pub const Backend = struct {
             .cpu_srv = null,
             .cpu_rtv = null,
         });
+
+        self.surfaces_lock.lock();
+        surf.screen_image_id = id;
+        surf.screen_width = w;
+        surf.screen_height = h;
+        self.surfaces_lock.unlock();
     }
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
@@ -1139,7 +1269,7 @@ pub const Backend = struct {
         if (!img_ptr.is_screen) {
             var dummy = Diag.none();
             const s = try self.readySlot(&dummy);
-            s.deferred_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            s.deferred_images.ensureUnusedCapacity(self.gpa, self.batch_new_images + 1) catch return error.OutOfMemory;
             slot = s;
         }
         const img = try self.images.remove(id);
@@ -1764,12 +1894,13 @@ pub const Backend = struct {
                 );
             }
         }
+        const clear_rects: []const win32.RECT = if (covers_full) &.{} else &d3d_rect;
         self.cmd_list.clearDepthStencilView(
             dsv,
             d3d12.D3D12_CLEAR_FLAG_DEPTH,
             depth,
             0,
-            &d3d_rect,
+            clear_rects,
         );
         self.cmd_list_has_work = true;
     }
@@ -1867,18 +1998,27 @@ pub const Backend = struct {
         self.cmd_list.copyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, &src_box);
         self.cmd_list_has_work = true;
 
-        // Submit copy and wait for GPU completion before mapping readback buffer.
-        // A failed post-submit wait leaves the readback buffer potentially in flight on the GPU,
-        // so latch device-lost and keep `readback_in_flight` set (and never release a one-off buffer
-        // while the GPU copy may still be in flight).
-        try self.closeAndExecuteCmdList(diag);
-        self.readback_in_flight = true;
-        self.waitForQueueIdle(diag) catch |err| {
+        // Transfer one-off readback ownership and mark readback_in_flight BEFORE calling
+        // closeAndExecuteCmdList: if CommandQueue::Signal fails after ExecuteCommandLists,
+        // the GPU copy may still be in flight, so the local defer must NOT release `readback`
+        // prematurely and Backend retains ownership until deinit confirms idle or DeviceLost.
+        if (rb_acq.one_off) {
+            std.debug.assert(self.inflight_one_off_readback == null);
+            self.inflight_one_off_readback = readback;
             release_one_off_on_exit = false;
+        }
+        self.readback_in_flight = true;
+
+        try self.closeAndExecuteCmdList(diag);
+        self.waitForQueueIdle(diag) catch |err| {
             self.markDeviceLost();
             return err;
         };
         self.readback_in_flight = false;
+        if (rb_acq.one_off) {
+            self.inflight_one_off_readback = null;
+            release_one_off_on_exit = true;
+        }
 
         var mapped_raw: ?*anyopaque = null;
         const read_range = d3d12.D3D12_RANGE{ .Begin = 0, .End = @intCast(total_bytes) };
@@ -2095,9 +2235,11 @@ pub const Backend = struct {
             .pending_in_cmd_list = false,
         };
 
+        self.shared_arena_id = upload_arena.nextId(&self.next_arena_id);
+
         out_arena.* = .{
             .struct_size = @sizeOf(abi.UploadArena),
-            .arena_id = upload_arena.nextId(&self.shared_arena_id),
+            .arena_id = self.shared_arena_id,
             .ptr = mapped.cpu_ptr,
             .capacity = mapped.size,
             .alignment = alignment,
@@ -2215,13 +2357,11 @@ pub const Backend = struct {
         };
         const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
         var need_resize = false;
-        if (!live_resizing) {
-            if (surf.swapchain) |*sc| {
-                if (surf.shrink_check_pending.swap(false, .acq_rel)) {
-                    sc.requestShrinkAfterNonLiveResize(w, h);
-                }
-                need_resize = sc.shrink_requested;
+        if (surf.swapchain) |*sc| {
+            if (!live_resizing and surf.shrink_check_pending.swap(false, .acq_rel)) {
+                sc.requestShrinkAfterNonLiveResize(w, h);
             }
+            need_resize = (!live_resizing and sc.shrink_requested) or !sc.buffers_valid;
         }
         self.surfaces_lock.unlock();
 
@@ -2326,6 +2466,7 @@ pub const Backend = struct {
         const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
         if (self.cmd_list_has_work) {
             self.cmd_queue.executeCommandLists(&.{self.cmd_list});
+            self.batch_had_submit = true;
             self.cmd_list_has_work = false;
             self.last_submitted_serial += 1;
             const serial = self.last_submitted_serial;

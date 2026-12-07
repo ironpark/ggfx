@@ -477,30 +477,30 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator) anyerror!void {
         user_u.len,
         .{},
         &.{
-            .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, .index_count = 6, .reserved = 0 },
-            .{ .rect = .{ .x0 = 32, .y0 = 32, .x1 = 64, .y1 = 64 }, .index_count = 6, .reserved = 0 },
+            .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 }, .index_count = 3, .reserved = 0 },
+            .{ .rect = .{ .x0 = 32, .y0 = 32, .x1 = 64, .y1 = 64 }, .index_count = 3, .reserved = 0 },
         },
     );
 
-    var vertices_valid = false;
+    var active_index_count: u32 = 0;
     var submit_res: abi.SubmitResult = undefined;
     const batch1 = b1.asBatch(1);
-    const v1 = try replayer.validateBatch(gpa, be, &batch1, vertices_valid, &diag);
+    const v1 = try replayer.validateBatch(gpa, be, &batch1, active_index_count, &diag);
     var undo1: replayer.HandleUndo = .{};
     defer undo1.deinit(gpa);
     try undo1.ensureCapacity(gpa, v1.new_image_count);
     try be.beginBatch(&diag);
-    replayer.executeBatch(be, &v1, &vertices_valid, &undo1, &diag) catch |err| {
+    replayer.executeBatch(be, &v1, &active_index_count, &undo1, &diag) catch |err| {
         _ = be.abortBatch();
-        undo1.rollback(be);
+        _ = undo1.rollback(be);
         return err;
     };
     be.endBatch(.present, &submit_res, &diag) catch |err| {
         _ = be.abortBatch();
-        undo1.rollback(be);
+        _ = undo1.rollback(be);
         return err;
     };
-    vertices_valid = false;
+    active_index_count = 0;
     try std.testing.expectEqual(@as(u32, 1), submit_res.presented_surfaces);
     try std.testing.expectEqual(@as(u64, 1), submit_res.completed_frames);
     try std.testing.expect(be.surfaceKept(sh2));
@@ -534,19 +534,19 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator) anyerror!void {
     b2.appendDisposeSurface(sh2);
 
     const batch2 = b2.asBatch(2);
-    const v2 = try replayer.validateBatch(gpa, be, &batch2, vertices_valid, &diag);
+    const v2 = try replayer.validateBatch(gpa, be, &batch2, active_index_count, &diag);
     var undo2: replayer.HandleUndo = .{};
     defer undo2.deinit(gpa);
     try undo2.ensureCapacity(gpa, v2.new_image_count);
     try be.beginBatch(&diag);
-    replayer.executeBatch(be, &v2, &vertices_valid, &undo2, &diag) catch |err| {
+    replayer.executeBatch(be, &v2, &active_index_count, &undo2, &diag) catch |err| {
         _ = be.abortBatch();
-        undo2.rollback(be);
+        _ = undo2.rollback(be);
         return err;
     };
     be.endBatch(.end_frame, &submit_res, &diag) catch |err| {
         _ = be.abortBatch();
-        undo2.rollback(be);
+        _ = undo2.rollback(be);
         return err;
     };
 
@@ -606,23 +606,23 @@ test "Pass 2 HandleUndo rolls back all newly created images on mid-batch OOM wit
         bb.appendNewImage(11, 4, 4, 8, 8, .a8, true);
         bb.appendNewImage(20, 8, 8, 16, 16, .rgba8, true);
         const oom_batch = bb.asBatch(1);
-        var vv = false;
+        var active_cnt: u32 = 0;
 
         const replay_res: errors.Error!void = blk: {
-            const validated = replayer.validateBatch(gpa, be, &oom_batch, vv, &diag) catch |e| break :blk e;
+            const validated = replayer.validateBatch(gpa, be, &oom_batch, active_cnt, &diag) catch |e| break :blk e;
             var undo: replayer.HandleUndo = .{};
             defer undo.deinit(gpa);
             undo.ensureCapacity(gpa, validated.new_image_count) catch |e| break :blk e;
             be.beginBatch(&diag) catch |e| break :blk e;
-            replayer.executeBatch(be, &validated, &vv, &undo, &diag) catch |e| {
+            replayer.executeBatch(be, &validated, &active_cnt, &undo, &diag) catch |e| {
                 _ = be.abortBatch();
-                undo.rollback(be);
+                _ = undo.rollback(be);
                 break :blk e;
             };
             var res: abi.SubmitResult = undefined;
             be.endBatch(.end_frame, &res, &diag) catch |e| {
                 _ = be.abortBatch();
-                undo.rollback(be);
+                _ = undo.rollback(be);
                 break :blk e;
             };
         };
@@ -643,7 +643,7 @@ test "Pass 2 HandleUndo rolls back all newly created images on mid-batch OOM wit
             dispose_bb.appendDisposeImage(20);
             const dispose_batch = dispose_bb.asBatch(2);
             try be.beginBatch(&diag);
-            try replayer.replayWithState(gpa, be, &dispose_batch, &vv, &diag);
+            try replayer.replayWithState(gpa, be, &dispose_batch, &active_cnt, &diag);
             var res: abi.SubmitResult = undefined;
             try be.endBatch(.end_frame, &res, &diag);
 
@@ -682,7 +682,7 @@ test "Pass 2 HandleUndo rolls back all newly created images on mid-batch OOM wit
             const retry_batch = retry_bb.asBatch(2);
             var res: abi.SubmitResult = undefined;
             try be.beginBatch(&diag);
-            try replayer.replayWithState(gpa, be, &retry_batch, &vv, &diag);
+            try replayer.replayWithState(gpa, be, &retry_batch, &active_cnt, &diag);
             try be.endBatch(.end_frame, &res, &diag);
 
             var st: abi.DebugStats = undefined;

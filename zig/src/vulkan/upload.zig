@@ -209,6 +209,7 @@ pub const SharedChunkTracker = struct {
     retired: std.ArrayList(TrackedSharedChunk) = .empty,
     pool: SharedChunkPool = .{},
     arena_id: u32 = 0,
+    next_arena_id: u32 = 0,
 
     pub fn activePtr(self: *SharedChunkTracker) ?*TrackedSharedChunk {
         if (self.active) |*c| return c;
@@ -302,7 +303,8 @@ pub const SharedChunkTracker = struct {
             .dirty_in_cb = false,
             .last_used_serial = 0,
         };
-        const id = upload_arena.nextId(&self.arena_id);
+        const id = upload_arena.nextId(&self.next_arena_id);
+        self.arena_id = id;
         return .{
             .chunk = new_chunk,
             .arena_id = id,
@@ -486,6 +488,8 @@ pub const ReadbackBuffer = struct {
     buffer: vk.Buffer = .null_handle,
     alloc: memory_mod.Allocation = .{},
     capacity: u64 = 0,
+    inflight_transient_buffer: vk.Buffer = .null_handle,
+    inflight_transient_alloc: memory_mod.Allocation = .{},
 
     pub const Acquired = struct {
         buf: ReadbackBuffer,
@@ -508,12 +512,20 @@ pub const ReadbackBuffer = struct {
             return .{ .buf = tmp, .transient = true };
         }
         try self.ensure(dev, mem, needed, diag);
-        return .{ .buf = self.*, .transient = false };
+        return .{
+            .buf = .{
+                .buffer = self.buffer,
+                .alloc = self.alloc,
+                .capacity = self.capacity,
+            },
+            .transient = false,
+        };
     }
 
     /// Releases an acquired readback handle. Transient spike buffers are destroyed immediately
-    /// unless GPU completion failed (`in_flight == true`), in which case destruction is deferred
-    /// or abandoned safely.
+    /// unless GPU completion failed (`in_flight == true`), in which case ownership is always
+    /// retained in `inflight_transient_*` so `deinit()` destroys them safely without leaking
+    /// even when a `<= 16 MiB` retained buffer is already allocated.
     pub fn release(
         self: *ReadbackBuffer,
         acquired: *Acquired,
@@ -524,10 +536,23 @@ pub const ReadbackBuffer = struct {
         if (!acquired.transient) return;
         if (!in_flight) {
             acquired.buf.deinit(dev, mem);
-        } else if (self.buffer == .null_handle) {
-            self.* = acquired.buf;
+            return;
+        }
+        if (self.inflight_transient_buffer == .null_handle) {
+            self.inflight_transient_buffer = acquired.buf.buffer;
+            self.inflight_transient_alloc = acquired.buf.alloc;
             acquired.buf = .{};
         }
+    }
+
+    fn destroyRetained(self: *ReadbackBuffer, dev: *const device_mod.Device, mem: *memory_mod.MemoryAllocator) void {
+        if (self.buffer != .null_handle) {
+            dev.disp.vkDestroyBuffer(dev.handle, self.buffer, null);
+            self.buffer = .null_handle;
+        }
+        mem.free(self.alloc);
+        self.alloc = .{};
+        self.capacity = 0;
     }
 
     pub fn ensure(
@@ -539,7 +564,7 @@ pub const ReadbackBuffer = struct {
     ) Error!void {
         if (self.buffer != .null_handle and self.capacity >= needed) return;
 
-        self.deinit(dev, mem);
+        self.destroyRetained(dev, mem);
 
         const cap = @max(needed, min_readback_size);
         const bci = vk.BufferCreateInfo{
@@ -602,12 +627,12 @@ pub const ReadbackBuffer = struct {
     }
 
     pub fn deinit(self: *ReadbackBuffer, dev: *const device_mod.Device, mem: *memory_mod.MemoryAllocator) void {
-        if (self.buffer != .null_handle) {
-            dev.disp.vkDestroyBuffer(dev.handle, self.buffer, null);
-            self.buffer = .null_handle;
+        self.destroyRetained(dev, mem);
+        if (self.inflight_transient_buffer != .null_handle) {
+            dev.disp.vkDestroyBuffer(dev.handle, self.inflight_transient_buffer, null);
+            self.inflight_transient_buffer = .null_handle;
         }
-        mem.free(self.alloc);
-        self.alloc = .{};
-        self.capacity = 0;
+        mem.free(self.inflight_transient_alloc);
+        self.inflight_transient_alloc = .{};
     }
 };

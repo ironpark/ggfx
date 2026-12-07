@@ -8,6 +8,7 @@ const Diag = errors.Diag;
 const Error = errors.Error;
 
 const legacy_golden_v1_bytes = @embedFile("golden/batch_v1.bin");
+const golden_v3_bytes = @embedFile("golden/batch_v3.bin");
 
 const Recorder = struct {
     set_vertices_calls: usize = 0,
@@ -1040,6 +1041,519 @@ test "legacy v1/v2 golden batch_v1.bin is rejected by ABI v3 Pass 1 with zero mu
     var fix = try NullDeviceFixture.create();
     errdefer fix.cleanupOnErr();
     try fix.expectSubmitMalformed(&batch, "invalid SET_VERTICES record size");
+    try fix.destroyExpectClean();
+}
+
+test "cross-language golden batch_v3.bin decodes byte-exact and replays on NullDeviceFixture" {
+    const gpa = std.testing.allocator;
+    try std.testing.expect(golden_v3_bytes.len >= 48);
+    try std.testing.expectEqualSlices(u8, "GGFXB3\x00\x00", golden_v3_bytes[0..8]);
+
+    const cmd_count = std.mem.readInt(u32, golden_v3_bytes[8..12], .little);
+    const cmds_len: usize = @intCast(std.mem.readInt(u64, golden_v3_bytes[16..24], .little));
+    const payload_len: usize = @intCast(std.mem.readInt(u64, golden_v3_bytes[24..32], .little));
+    const sequence = std.mem.readInt(u64, golden_v3_bytes[32..40], .little);
+    const cmds_aligned = (cmds_len + 15) & ~@as(usize, 15);
+    const pay_start = 48 + cmds_aligned;
+
+    try std.testing.expectEqual(@as(u32, 13), cmd_count);
+    try std.testing.expectEqual(@as(u64, 42), sequence);
+    try std.testing.expect(pay_start + payload_len <= golden_v3_bytes.len);
+
+    const cmds_buf = try gpa.alignedAlloc(u8, .@"16", cmds_len);
+    defer gpa.free(cmds_buf);
+    @memcpy(cmds_buf, golden_v3_bytes[48 .. 48 + cmds_len]);
+
+    const payload_buf = try gpa.alignedAlloc(u8, .@"16", payload_len);
+    defer gpa.free(payload_buf);
+    @memcpy(payload_buf, golden_v3_bytes[pay_start .. pay_start + payload_len]);
+
+    const raw_batch = abi.Batch{
+        .struct_size = @sizeOf(abi.Batch),
+        .cmd_count = cmd_count,
+        .cmds = cmds_buf.ptr,
+        .cmds_len = cmds_len,
+        .payload = payload_buf.ptr,
+        .payload_len = payload_len,
+        .sequence = sequence,
+    };
+
+    // 1. Byte-exact cross-language decode verification via Recorder on unmodified Go bytes.
+    var rec = Recorder{};
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    try replayer.replay(gpa, &rec, &raw_batch, &diag);
+
+    const expected_surf = handles.packSurfaceHandle(10, 1);
+    try std.testing.expectEqual(@as(usize, 1), rec.set_vertices_calls);
+    try std.testing.expectEqual(@as(usize, 1), rec.set_vertices_shared_calls);
+    try std.testing.expectEqual(@as(u32, 1), rec.last_shared_arena);
+    try std.testing.expectEqual(@as(u32, 0), rec.last_shared_v_off);
+    try std.testing.expectEqual(@as(u32, 48), rec.last_shared_v_bytes);
+    try std.testing.expectEqual(@as(u32, 48), rec.last_shared_i_off);
+    try std.testing.expectEqual(@as(u32, 12), rec.last_shared_i_bytes);
+
+    try std.testing.expectEqual(@as(usize, 2), rec.new_image_calls);
+    try std.testing.expectEqual(@as(u32, 1), rec.new_images[0].id);
+    try std.testing.expectEqual(abi.PixelFormat.rgba8, rec.new_images[0].fmt);
+    try std.testing.expect(rec.new_images[0].with_depth);
+    try std.testing.expectEqual(@as(u32, 2), rec.new_images[1].id);
+    try std.testing.expectEqual(abi.PixelFormat.a8, rec.new_images[1].fmt);
+    try std.testing.expect(!rec.new_images[1].with_depth);
+
+    try std.testing.expectEqual(@as(usize, 1), rec.new_screen_image_calls);
+    try std.testing.expectEqual(@as(u32, 3), rec.last_screen_img.id);
+    try std.testing.expectEqual(expected_surf, rec.last_screen_img.surface_handle);
+    try std.testing.expectEqual(@as(u32, 640), rec.last_screen_img.w);
+    try std.testing.expectEqual(@as(u32, 480), rec.last_screen_img.h);
+
+    try std.testing.expectEqual(@as(usize, 1), rec.clear_depth_calls);
+    try std.testing.expectEqual(@as(u32, 1), rec.cd_image_id);
+    try std.testing.expectEqual(@as(f32, 1.0), rec.cd_depth);
+
+    try std.testing.expectEqual(@as(usize, 1), rec.write_pixels_calls);
+    try std.testing.expectEqual(@as(u32, 1), rec.wp_image_id);
+    try std.testing.expectEqual(@as(usize, 2), rec.wp_region_count);
+    try std.testing.expectEqual(@as(u8, 0x10), rec.wp_r0_first);
+    try std.testing.expectEqual(@as(u8, 0x1f), rec.wp_r0_last);
+    try std.testing.expectEqual(@as(u8, 0x20), rec.wp_r1_first);
+    try std.testing.expectEqual(@as(u8, 0x27), rec.wp_r1_last);
+
+    try std.testing.expectEqual(@as(usize, 2), rec.set_damage_calls);
+    try std.testing.expectEqual(expected_surf, rec.dmg0_surface);
+    try std.testing.expectEqual(@as(usize, 2), rec.dmg0_count);
+    try std.testing.expect(rec.dmg1_is_null);
+
+    try std.testing.expectEqual(@as(usize, 1), rec.draw_calls);
+    try std.testing.expectEqual(@as(u32, 3), rec.dc_dst);
+    try std.testing.expectEqual(@as(u32, 7), rec.dc_shader);
+    try std.testing.expectEqual([4]u32{ 1, 2, 0, 0 }, rec.dc_srcs);
+    try std.testing.expectEqual(@as(u32, 6), rec.dc_index_offset);
+    try std.testing.expectEqual(@as(u8, @backingInt(abi.DepthFunc.less_equal)), rec.dc_render_state.depth_func);
+    try std.testing.expectEqual(@as(u8, 1), rec.dc_render_state.depth_write);
+    try std.testing.expectEqual(@as(u8, @backingInt(abi.CullMode.back)), rec.dc_render_state.cull_mode);
+    try std.testing.expectEqual(@as(u32, 2), rec.dispose_image_id);
+    try std.testing.expectEqual(@as(u32, 7), rec.dispose_shader_id);
+    try std.testing.expectEqual(expected_surf, rec.dispose_surface_handle);
+
+    // 2. Full C ABI replay on NullDeviceFixture (with 10 surfaces so slot 10 has handle (1<<32)|10,
+    //    shader 7, and upload arena 1).
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+    var last_surf: u64 = 0;
+    for (0..10) |_| {
+        last_surf = try fix.createSurface();
+    }
+    try std.testing.expectEqual(expected_surf, last_surf);
+    try std.testing.expectEqual(abi.Status.ok, fix.createShader(7));
+    var arena: abi.UploadArena = undefined;
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &arena, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u32, 1), arena.arena_id);
+
+    // Raw batch_v3.bin has SET_VERTICES index_count=3 vs DRAW_TRIANGLES running_index=24 (6+6+12),
+    // so Pass 1 rejects it cleanly with err_invalid_argument and zero backend mutations.
+    const before = fix.dev.?.impl.begin_batch_calls;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&raw_batch, .present));
+    try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+    try std.testing.expect(std.mem.indexOf(u8, fix.errSlice(), "exceeds active index count") != null);
+
+    // Patch ONLY cmd 1's index_count (3 -> 24) and i_bytes (12 -> 96) so the shared index range
+    // covers the draw's 24 indices, keeping all other golden bytes identical.
+    const sv1_off: usize = @sizeOf(abi.CmdSetVertices);
+    std.mem.writeInt(u32, cmds_buf[sv1_off + @offsetOf(abi.CmdSetVertices, "index_count") ..][0..4], 24, .little);
+    const i_bytes_off = sv1_off + @offsetOf(abi.CmdSetVertices, "data") + @offsetOf(abi.VerticesShared, "i_bytes");
+    std.mem.writeInt(u32, cmds_buf[i_bytes_off..][0..4], 24 * @sizeOf(u32), .little);
+
+    var res: abi.SubmitResult = undefined;
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_submit(fix.dev, &raw_batch, @backingInt(abi.FlushMode.present), &res, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u64, 1), res.completed_frames);
+    try std.testing.expectEqual(@as(u64, 1), fix.dev.?.impl.depth_clears);
+
+    var st: abi.DebugStats = undefined;
+    try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_debug_stats(fix.dev, &st));
+    try std.testing.expectEqual(@as(u64, 2), st.draws);
+    try std.testing.expectEqual(@as(u64, 2), st.live_images); // img 1 + screen img 3 (img 2 disposed)
+    try std.testing.expectEqual(@as(u64, 0), st.live_shaders); // shader 7 disposed
+    try std.testing.expectEqual(@as(u64, 9), st.live_surfaces); // surface 10 disposed
+
+    // Verify pixels uploaded by OP_WRITE_PIXELS in batch_v3.bin via readPixels.
+    var read0: [16]u8 = @splat(0);
+    var read1: [8]u8 = @splat(0);
+    const rregs = [_]abi.ReadRegion{
+        .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 }, .dst = &read0, .dst_len = read0.len },
+        .{ .rect = .{ .x0 = 2, .y0 = 1, .x1 = 4, .y1 = 2 }, .dst = &read1, .dst_len = read1.len },
+    };
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_read_pixels(fix.dev, 1, &rregs, rregs.len, &fix.err_buf, fix.err_buf.len),
+    );
+    for (read0, 0..) |b, i| try std.testing.expectEqual(@as(u8, @intCast(0x10 + i)), b);
+    for (read1, 0..) |b, i| try std.testing.expectEqual(@as(u8, @intCast(0x20 + i)), b);
+
+    try fix.destroyExpectClean();
+}
+
+test "Pass 1 hardening: HOST_PTR overflow, SHARED_ARENA bounds, Blend, dims, WRITE_PIXELS, DISPOSE_SURFACE, index bounds, and flags" {
+    const gpa = std.testing.allocator;
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+    const sh = try fix.createSurface();
+    try std.testing.expectEqual(abi.Status.ok, fix.createShader(7));
+
+    var bb = BatchBuilder.init(gpa);
+    defer bb.deinit();
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
+
+    // 1. HOST_PTR SET_VERTICES u32 byte-length overflow and usize addr + bytes overflow.
+    {
+        const RawSV = extern struct {
+            hdr: abi.CmdHeader,
+            vertex_float_count: u32,
+            index_count: u32,
+            vertices_addr: usize,
+            indices_addr: usize,
+            reserved: u64 = 0,
+        };
+        var ov_len: RawSV align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
+            .vertex_float_count = 0x4000_0001, // * 4 overflows u32
+            .index_count = 0,
+            .vertices_addr = @intFromPtr(&verts),
+            .indices_addr = 0,
+        };
+        const b1 = abi.Batch{
+            .struct_size = @sizeOf(abi.Batch),
+            .cmd_count = 1,
+            .cmds = @ptrCast(&ov_len),
+            .cmds_len = @sizeOf(abi.CmdSetVertices),
+            .payload = null,
+            .payload_len = 0,
+            .sequence = 1,
+        };
+        try fix.expectSubmitMalformed(&b1, "vertices byte length overflow");
+
+        var ov_addr: RawSV align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
+            .vertex_float_count = 4,
+            .index_count = 0,
+            .vertices_addr = std.math.maxInt(usize) - 3, // 4B aligned; + 16 overflows usize
+            .indices_addr = 0,
+        };
+        const b2 = abi.Batch{
+            .struct_size = @sizeOf(abi.Batch),
+            .cmd_count = 1,
+            .cmds = @ptrCast(&ov_addr),
+            .cmds_len = @sizeOf(abi.CmdSetVertices),
+            .payload = null,
+            .payload_len = 0,
+            .sequence = 2,
+        };
+        try fix.expectSubmitMalformed(&b2, "vertices pointer address overflow");
+    }
+
+    // 2. SHARED_ARENA SET_VERTICES Pass 1 checks (no arena, wrong id, misaligned v_offset, out-of-bounds).
+    {
+        bb.reset();
+        try bb.appendNewImage(10, 4, 4, 8, 8, .rgba8);
+        try bb.appendSetVerticesShared(1, 0, 8, 32, 6);
+        const b_no_arena = bb.asBatch(3);
+        const before = fix.dev.?.impl.begin_batch_calls;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_no_arena, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+        try std.testing.expect(!fix.dev.?.impl.hasImage(10));
+
+        var arena: abi.UploadArena = undefined;
+        try std.testing.expectEqual(
+            abi.Status.ok,
+            ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &arena, &fix.err_buf, fix.err_buf.len),
+        );
+
+        // Wrong arena_id
+        bb.reset();
+        try bb.appendNewImage(10, 4, 4, 8, 8, .rgba8);
+        try bb.appendSetVerticesShared(arena.arena_id + 1, 0, 8, 32, 6);
+        const b_bad_id = bb.asBatch(4);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_bad_id, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+
+        // Misaligned v_offset (4 is 4B-aligned, NOT 16B vertex-aligned)
+        bb.reset();
+        try bb.appendNewImage(10, 4, 4, 8, 8, .rgba8);
+        try bb.appendSetVerticesShared(arena.arena_id, 4, 8, 64, 6);
+        const b_misalign = bb.asBatch(5);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_misalign, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+
+        // Out-of-bounds i_offset + i_bytes > capacity
+        bb.reset();
+        try bb.appendNewImage(10, 4, 4, 8, 8, .rgba8);
+        try bb.appendSetVerticesShared(arena.arena_id, 0, 8, @intCast(arena.capacity - 4), 6);
+        const b_oob = bb.asBatch(6);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_oob, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+    }
+
+    // 3. Invalid Blend caught in Pass 1 with zero mutations.
+    {
+        bb.reset();
+        const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+        try bb.appendNewImage(10, 4, 4, 8, 8, .rgba8);
+        try bb.appendSetVertices(&verts, &indices);
+        var dcmd = defaultDrawCmd(10, 7, .{ 0, 0, 0, 0 }, ioff);
+        dcmd.blend.src_rgb = 11;
+        try bb.appendDrawTriangles(dcmd, &.{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 },
+            .index_count = 3,
+            .reserved = 0,
+        }});
+        const b = bb.asBatch(7);
+        try fix.expectSubmitMalformed(&b, "DRAW_TRIANGLES invalid blend");
+        try std.testing.expect(!fix.dev.?.impl.hasImage(10));
+    }
+
+    // 4. OP_NEW_IMAGE internal < logical and > max_image_size caught in Pass 1.
+    {
+        const before = fix.dev.?.impl.begin_batch_calls;
+        bb.reset();
+        try bb.appendNewImage(10, 16, 16, 8, 16, .rgba8);
+        const b_small_iw = bb.asBatch(8);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_small_iw, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+
+        bb.reset();
+        try bb.appendNewImage(10, 16, 16, 20000, 16, .rgba8);
+        const b_huge = bb.asBatch(9);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_huge, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+    }
+
+    // 5. OP_WRITE_PIXELS to screen image & mismatched payload_len caught in Pass 1.
+    {
+        const before = fix.dev.?.impl.begin_batch_calls;
+        const pix16: [16]u8 = @splat(0x42);
+
+        bb.reset();
+        const off = try bb.appendPayload(&pix16);
+        try bb.appendNewScreenImage(20, sh, 16, 16);
+        try bb.appendWritePixels(20, 0, &.{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
+            .payload_offset = off,
+            .payload_len = 16,
+        }});
+        const b_scr_wp = bb.asBatch(10);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_scr_wp, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+        try std.testing.expect(!fix.dev.?.impl.hasImage(20));
+
+        bb.reset();
+        const off2 = try bb.appendPayload(&pix16);
+        try bb.appendNewImage(21, 4, 4, 8, 8, .rgba8);
+        try bb.appendWritePixels(21, 0, &.{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
+            .payload_offset = off2,
+            .payload_len = 12, // want 16
+        }});
+        const b_bad_len = bb.asBatch(11);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_bad_len, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+        try std.testing.expect(!fix.dev.?.impl.hasImage(21));
+    }
+
+    // 6. OP_DISPOSE_SURFACE followed by DRAW_TRIANGLES targeting that surface's screen image caught in Pass 1!
+    {
+        const before = fix.dev.?.impl.begin_batch_calls;
+        bb.reset();
+        const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+        try bb.appendSetVertices(&verts, &indices);
+        try bb.appendNewScreenImage(22, sh, 16, 16);
+        try bb.appendDisposeSurface(sh);
+        try bb.appendDrawTriangles(defaultDrawCmd(22, 7, .{ 0, 0, 0, 0 }, ioff), &.{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 },
+            .index_count = 3,
+            .reserved = 0,
+        }});
+        const b = bb.asBatch(12);
+        try std.testing.expectEqual(abi.Status.err_unknown_handle, fix.submit(&b, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+        try std.testing.expect(fix.dev.?.impl.hasSurface(sh));
+    }
+
+    // 7. Cross-batch active_index_count boundary verified in Pass 1!
+    {
+        bb.reset();
+        try bb.appendNewImage(30, 8, 8, 8, 8, .rgba8);
+        try bb.appendSetVertices(&verts, &indices); // 6 indices
+        const b_setup = bb.asBatch(13);
+        try std.testing.expectEqual(abi.Status.ok, fix.submit(&b_setup, .intermediate));
+        try std.testing.expectEqual(@as(u32, 6), fix.dev.?.active_index_count);
+
+        const before = fix.dev.?.impl.begin_batch_calls;
+        bb.reset();
+        const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+        var dcmd = defaultDrawCmd(30, 7, .{ 0, 0, 0, 0 }, ioff);
+        dcmd.index_offset = 3;
+        try bb.appendDrawTriangles(dcmd, &.{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 },
+            .index_count = 4, // 3 + 4 = 7 > 6
+            .reserved = 0,
+        }});
+        const b_oob_idx = bb.asBatch(14);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b_oob_idx, .intermediate));
+        try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+    }
+
+    // 8. Non-zero hdr.flags on flagless opcodes rejected as MalformedBatch in Pass 1.
+    {
+        var d_img: abi.CmdDisposeImage align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.dispose_image), .flags = 1, .aux = 0, .size = @sizeOf(abi.CmdDisposeImage) },
+            .id = 30,
+            .reserved = 0,
+        };
+        const b_di = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 1, .cmds = @ptrCast(&d_img), .cmds_len = @sizeOf(abi.CmdDisposeImage), .payload = null, .payload_len = 0, .sequence = 15 };
+        try fix.expectSubmitMalformed(&b_di, "unknown DISPOSE_IMAGE flags");
+
+        var d_sh: abi.CmdDisposeShader align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.dispose_shader), .flags = 2, .aux = 0, .size = @sizeOf(abi.CmdDisposeShader) },
+            .id = 7,
+            .reserved = 0,
+        };
+        const b_ds = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 1, .cmds = @ptrCast(&d_sh), .cmds_len = @sizeOf(abi.CmdDisposeShader), .payload = null, .payload_len = 0, .sequence = 16 };
+        try fix.expectSubmitMalformed(&b_ds, "unknown DISPOSE_SHADER flags");
+
+        var d_sf: abi.CmdDisposeSurface align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.dispose_surface), .flags = 4, .aux = 0, .size = @sizeOf(abi.CmdDisposeSurface) },
+            .surface_handle = sh,
+        };
+        const b_dsf = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 1, .cmds = @ptrCast(&d_sf), .cmds_len = @sizeOf(abi.CmdDisposeSurface), .payload = null, .payload_len = 0, .sequence = 17 };
+        try fix.expectSubmitMalformed(&b_dsf, "unknown DISPOSE_SURFACE flags");
+
+        var wp: abi.CmdWritePixels align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.write_pixels), .flags = 1, .aux = 0, .size = @sizeOf(abi.CmdWritePixels) },
+            .image_id = 30,
+            .count = 0,
+        };
+        const b_wp = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 1, .cmds = @ptrCast(&wp), .cmds_len = @sizeOf(abi.CmdWritePixels), .payload = null, .payload_len = 0, .sequence = 18 };
+        try fix.expectSubmitMalformed(&b_wp, "unknown WRITE_PIXELS flags");
+
+        var dt = defaultDrawCmd(30, 7, .{ 0, 0, 0, 0 }, 0);
+        dt.hdr.flags = 1;
+        var pay: [abi.internal_uniform_bytes]u8 align(16) = @splat(0);
+        const b_dt = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 1, .cmds = @ptrCast(&dt), .cmds_len = @sizeOf(abi.CmdDrawTriangles), .payload = &pay, .payload_len = pay.len, .sequence = 19 };
+        try fix.expectSubmitMalformed(&b_dt, "unknown DRAW_TRIANGLES flags");
+
+        var dmg: abi.CmdSetDamage align(8) = .{
+            .hdr = .{ .op = @backingInt(abi.Op.set_damage), .flags = 1, .aux = 0, .size = @sizeOf(abi.CmdSetDamage) },
+            .surface_handle = sh,
+            .count = abi.damage_full,
+            .reserved = 0,
+        };
+        const b_dmg = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 1, .cmds = @ptrCast(&dmg), .cmds_len = @sizeOf(abi.CmdSetDamage), .payload = null, .payload_len = 0, .sequence = 20 };
+        try fix.expectSubmitMalformed(&b_dmg, "unknown SET_DAMAGE flags");
+    }
+
+    try fix.expectStillAlive();
+    try fix.destroyExpectClean();
+}
+
+test "HandleUndo restores prev_screen_image_id, rollback error latches device_lost, and null clears drawn on abort/end_frame" {
+    const gpa = std.testing.allocator;
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+    const sh = try fix.createSurface();
+    try std.testing.expectEqual(abi.Status.ok, fix.createShader(1));
+
+    var bb = BatchBuilder.init(gpa);
+    defer bb.deinit();
+    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const indices = [_]u32{ 0, 1, 2 };
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+
+    // 1. Establish live screen image 10 on surface `sh`.
+    try bb.appendNewScreenImage(10, sh, 32, 32);
+    var b = bb.asBatch(1);
+    try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .intermediate));
+    try std.testing.expectEqual(@as(u32, 10), fix.dev.?.impl.surfaceScreenImageId(sh));
+
+    // 2. Draw to screen image 10, then end_frame -> drawn must be cleared so subsequent present presents 0 surfaces.
+    bb.reset();
+    const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+    try bb.appendSetVertices(&verts, &indices);
+    try bb.appendDrawTriangles(defaultDrawCmd(10, 1, .{ 0, 0, 0, 0 }, ioff), &.{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 },
+        .index_count = 3,
+        .reserved = 0,
+    }});
+    b = bb.asBatch(2);
+    try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .end_frame));
+
+    var pres_res: abi.SubmitResult = undefined;
+    const empty = abi.Batch{ .struct_size = @sizeOf(abi.Batch), .cmd_count = 0, .cmds = null, .cmds_len = 0, .payload = null, .payload_len = 0, .sequence = 3 };
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_submit(fix.dev, &empty, @backingInt(abi.FlushMode.present), &pres_res, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u32, 0), pres_res.presented_surfaces);
+
+    // 3. Batch replaces screen image with 20, draws to it, then fails with recoverable SurfaceLost ->
+    //    HandleUndo removes 20, restores surf.screen_image_id to 10, and abortBatch clears drawn!
+    bb.reset();
+    const ioff2 = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+    try bb.appendNewScreenImage(20, sh, 64, 64);
+    try bb.appendSetVertices(&verts, &indices);
+    try bb.appendDrawTriangles(defaultDrawCmd(20, 1, .{ 0, 0, 0, 0 }, ioff2), &.{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 },
+        .index_count = 3,
+        .reserved = 0,
+    }});
+    b = bb.asBatch(4);
+    fix.dev.?.impl.fail_next_end_batch = .{ .err = error.SurfaceLost, .mark_lost = false };
+    try std.testing.expectEqual(abi.Status.err_surface_lost, fix.submit(&b, .present));
+    try std.testing.expect(!fix.dev.?.isLost());
+    try std.testing.expect(!fix.dev.?.impl.hasImage(20));
+    try std.testing.expect(fix.dev.?.impl.hasImage(10));
+    try std.testing.expectEqual(@as(u32, 10), fix.dev.?.impl.surfaceScreenImageId(sh));
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_submit(fix.dev, &empty, @backingInt(abi.FlushMode.present), &pres_res, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u32, 0), pres_res.presented_surfaces);
+
+    // 4. Trim preserves monotonic arena_id (no ABA re-issue of id 1).
+    var a1: abi.UploadArena = undefined;
+    try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &a1, &fix.err_buf, fix.err_buf.len));
+    try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_device_trim(fix.dev, &fix.err_buf, fix.err_buf.len));
+    var a2: abi.UploadArena = undefined;
+    try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &a2, &fix.err_buf, fix.err_buf.len));
+    try std.testing.expect(a2.arena_id > a1.arena_id);
+
+    // Stale arena_id from before trim is rejected by Pass 1 even after new arena allocation!
+    bb.reset();
+    try bb.appendSetVerticesShared(a1.arena_id, 0, 6, 32, 3);
+    b = bb.asBatch(5);
+    const before = fix.dev.?.impl.begin_batch_calls;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b, .intermediate));
+    try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+
+    // 5. Non-UnknownHandle error during HandleUndo.rollback immediately latches device-lost
+    //    and returns Status.err_device_lost on the triggering call (Astra C1 + M5).
+    bb.reset();
+    try bb.appendNewImage(30, 4, 4, 4, 4, .rgba8);
+    try bb.appendNewImage(31, 4, 4, 4, 4, .rgba8);
+    b = bb.asBatch(6);
+    fix.dev.?.impl.fail_nth_new_image = .{ .countdown = 1, .err = error.OutOfMemory };
+    fix.dev.?.impl.fail_next_rollback = error.Internal;
+    try std.testing.expectEqual(abi.Status.err_device_lost, fix.submit(&b, .intermediate));
+    try std.testing.expect(fix.dev.?.isLost());
+    try std.testing.expect(std.mem.indexOf(u8, fix.errSlice(), "newImage") != null);
+
     try fix.destroyExpectClean();
 }
 
@@ -2155,9 +2669,9 @@ test "deterministic mutation: inverted/negative GgfxRect, handle errors, and mis
         bb.reset();
         const ioff3 = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
         try bb.appendDrawTriangles(defaultDrawCmd(1, 7, .{ 0, 0, 0, 0 }, ioff3), &.{
-            .{ .rect = .{ .x0 = -10, .y0 = -10, .x1 = -1, .y1 = -1 }, .index_count = 6, .reserved = 0 },
-            .{ .rect = .{ .x0 = 8, .y0 = 8, .x1 = 2, .y1 = 2 }, .index_count = 6, .reserved = 0 },
-            .{ .rect = .{ .x0 = std.math.minInt(i32), .y0 = std.math.minInt(i32), .x1 = std.math.maxInt(i32), .y1 = std.math.maxInt(i32) }, .index_count = 6, .reserved = 0 },
+            .{ .rect = .{ .x0 = -10, .y0 = -10, .x1 = -1, .y1 = -1 }, .index_count = 2, .reserved = 0 },
+            .{ .rect = .{ .x0 = 8, .y0 = 8, .x1 = 2, .y1 = 2 }, .index_count = 2, .reserved = 0 },
+            .{ .rect = .{ .x0 = std.math.minInt(i32), .y0 = std.math.minInt(i32), .x1 = std.math.maxInt(i32), .y1 = std.math.maxInt(i32) }, .index_count = 2, .reserved = 0 },
         });
         b = bb.asBatch(43);
         try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .end_frame));
@@ -2273,10 +2787,10 @@ test "deterministic PRNG mutation campaign on ABI v3 seed leaves zero leaks" {
         };
 
         var noop = NoopBackend{};
-        var vv = false;
+        var active_cnt: u32 = 0;
         var err_buf: [256]u8 = undefined;
         var diag = Diag.init(&err_buf, err_buf.len);
-        _ = replayer.replayWithState(gpa, &noop, &batch, &vv, &diag) catch {};
+        _ = replayer.replayWithState(gpa, &noop, &batch, &active_cnt, &diag) catch {};
 
         @memcpy(cmds_dev[0..cmd_len], cmds_work[0..cmd_len]);
         clampNullBackendAllocs(cmds_dev[0..cmd_len]);
@@ -2398,10 +2912,10 @@ fn fuzzRawReplayerOne(_: void, smith: *std.testing.Smith) anyerror!void {
     };
 
     var noop = NoopBackend{};
-    var vv = smith.value(bool);
+    var active_cnt: u32 = if (smith.value(bool)) 6 else 0;
     var err_buf: [256]u8 = @splat(0);
     var diag = Diag.init(&err_buf, err_buf.len);
-    _ = replayer.replayWithState(gpa, &noop, &batch, &vv, &diag) catch {};
+    _ = replayer.replayWithState(gpa, &noop, &batch, &active_cnt, &diag) catch {};
 }
 
 fn fuzzStructuredDeviceOne(_: void, smith: *std.testing.Smith) anyerror!void {

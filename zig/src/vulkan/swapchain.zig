@@ -18,6 +18,12 @@ pub const SwapchainImage = struct {
     layout: vk.ImageLayout = .undefined,
 };
 
+pub const AcquireResult = enum {
+    skipped,
+    already_acquired,
+    newly_acquired,
+};
+
 pub const Surface = struct {
     vk_surface: vk.SurfaceKHR,
     transparent: bool,
@@ -201,6 +207,7 @@ pub const Surface = struct {
         rp_cache: *renderpass_mod.RenderPassCache,
         width: u32,
         height: u32,
+        deferred_sems: ?*std.ArrayList(vk.Semaphore),
         diag: *Diag,
     ) Error!bool {
         self.requested_width = width;
@@ -266,6 +273,12 @@ pub const Surface = struct {
         else
             scaps.currentTransform;
 
+        if (deferred_sems) |ds| {
+            if (self.render_sems.items.len > 0) {
+                ds.ensureUnusedCapacity(gpa, self.render_sems.items.len) catch return error.OutOfMemory;
+            }
+        }
+
         const old_sc = self.swapchain;
         if (old_sc != .null_handle or self.acquire_wait_pending) {
             try dev.waitIdleChecked(diag);
@@ -311,10 +324,19 @@ pub const Surface = struct {
 
         var new_sc: vk.SwapchainKHR = .null_handle;
         {
-            // Destroy old views/framebuffers/render semaphores and retired old_sc exactly
-            // once whether vkCreateSwapchainKHR succeeds or fails.
+            // Destroy old views/framebuffers and retired old_sc exactly once whether
+            // vkCreateSwapchainKHR succeeds or fails. When `deferred_sems` is provided,
+            // move `old_render_sems` to deferred destruction instead of destroying them
+            // immediately.
             defer {
-                destroySwapchainResourceLists(gpa, dev, &old_images, &old_render_sems);
+                if (deferred_sems) |ds| {
+                    destroySwapchainImages(gpa, dev, &old_images);
+                    ds.appendSliceAssumeCapacity(old_render_sems.items);
+                    old_render_sems.deinit(gpa);
+                    old_render_sems = .empty;
+                } else {
+                    destroySwapchainResourceLists(gpa, dev, &old_images, &old_render_sems);
+                }
                 if (old_sc != .null_handle) {
                     destroy_sc(dev.handle, old_sc, null);
                 }
@@ -414,8 +436,9 @@ pub const Surface = struct {
         return true;
     }
 
-    /// Lazily acquires the next swapchain image for drawing. Returns false when hidden,
-    /// zero-extent, or acquire times out / is not ready.
+    /// Lazily acquires the next swapchain image for drawing. Returns `.skipped` when hidden,
+    /// zero-extent, or acquire times out / is not ready; `.already_acquired` when an image
+    /// was already acquired; `.newly_acquired` when `vkAcquireNextImageKHR` succeeds.
     pub fn acquireNextImage(
         self: *Surface,
         gpa: Allocator,
@@ -423,16 +446,17 @@ pub const Surface = struct {
         dev: *const device_mod.Device,
         rp_cache: *renderpass_mod.RenderPassCache,
         frame_slot: u32,
+        deferred_sems: ?*std.ArrayList(vk.Semaphore),
         diag: *Diag,
-    ) Error!bool {
-        if (self.isHidden()) return false;
-        if (self.acquired_index != null) return true;
+    ) Error!AcquireResult {
+        if (self.isHidden()) return .skipped;
+        if (self.acquired_index != null) return .already_acquired;
 
         const w = if (self.requested_width > 0) self.requested_width else self.extent.width;
         const h = if (self.requested_height > 0) self.requested_height else self.extent.height;
         if (self.swapchain == .null_handle or self.needs_recreate or self.suboptimal) {
-            const ok = try self.ensureSwapchain(gpa, inst, dev, rp_cache, w, h, diag);
-            if (!ok) return false;
+            const ok = try self.ensureSwapchain(gpa, inst, dev, rp_cache, w, h, deferred_sems, diag);
+            if (!ok) return .skipped;
         }
 
         const acquire_fn = dev.disp.vkAcquireNextImageKHR orelse return error.Unsupported;
@@ -448,25 +472,25 @@ pub const Surface = struct {
                     self.acquired_index = img_idx;
                     self.acquired_frame_slot = frame_slot;
                     self.acquire_wait_pending = true;
-                    return true;
+                    return .newly_acquired;
                 },
                 .suboptimal_khr => {
                     self.acquired_index = img_idx;
                     self.acquired_frame_slot = frame_slot;
                     self.acquire_wait_pending = true;
                     self.suboptimal = true;
-                    return true;
+                    return .newly_acquired;
                 },
                 .timeout, .not_ready => {
                     // Per Vulkan VUID-07783, sem is not signaled on timeout/not_ready.
                     // Leave acquired_index and acquire_wait_pending untouched and skip drawing.
-                    return false;
+                    return .skipped;
                 },
                 .error_out_of_date_khr => {
                     if (attempt == 0) {
                         self.needs_recreate = true;
-                        const ok = try self.ensureSwapchain(gpa, inst, dev, rp_cache, w, h, diag);
-                        if (!ok) return false;
+                        const ok = try self.ensureSwapchain(gpa, inst, dev, rp_cache, w, h, deferred_sems, diag);
+                        if (!ok) return .skipped;
                         continue;
                     }
                     diag.set("vulkan: swapchain out of date after recreate retry");
@@ -529,11 +553,10 @@ pub const Surface = struct {
         self.cleared = false;
     }
 
-    fn destroySwapchainResourceLists(
+    fn destroySwapchainImages(
         gpa: Allocator,
         dev: *const device_mod.Device,
         images: *std.ArrayList(SwapchainImage),
-        render_sems: *std.ArrayList(vk.Semaphore),
     ) void {
         for (images.items) |img| {
             if (img.framebuffer != .null_handle) dev.disp.vkDestroyFramebuffer(dev.handle, img.framebuffer, null);
@@ -541,6 +564,15 @@ pub const Surface = struct {
         }
         images.deinit(gpa);
         images.* = .empty;
+    }
+
+    fn destroySwapchainResourceLists(
+        gpa: Allocator,
+        dev: *const device_mod.Device,
+        images: *std.ArrayList(SwapchainImage),
+        render_sems: *std.ArrayList(vk.Semaphore),
+    ) void {
+        destroySwapchainImages(gpa, dev, images);
 
         for (render_sems.items) |sem| {
             if (sem != .null_handle) dev.disp.vkDestroySemaphore(dev.handle, sem, null);

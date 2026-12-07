@@ -317,6 +317,8 @@ pub const ResourceRing = struct {
     }
 
     pub fn acquireBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
+        const rec = try self.currentFrame(gpa);
+        rec.buffers.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
         const req = if (length == 0) 16 else length;
         const buf: mtl.Buffer = self.unused_buffers.get(req) orelse blk: {
             const alloc_len = nextPowerOf2(req);
@@ -324,18 +326,14 @@ pub const ResourceRing = struct {
             if (b.isNull()) return error.OutOfMemory;
             break :blk b;
         };
-        const rec = try self.currentFrame(gpa);
-        rec.buffers.append(gpa, buf) catch {
-            buf.release();
-            return error.OutOfMemory;
-        };
+        rec.buffers.appendAssumeCapacity(buf);
         return buf;
     }
 
     /// Acquires a buffer with standalone ownership (not attached to FrameResources).
     /// Reclaims completed frames first so recently retired arenas can be reused immediately.
     pub fn acquireStandaloneBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
-        self.gc(gpa);
+        _ = self.gc(gpa);
         const req = if (length == 0) 16 else length;
         if (self.unused_buffers.get(req)) |b| {
             return b;
@@ -411,8 +409,9 @@ pub const ResourceRing = struct {
 
     /// Waits for all in-flight command buffers to complete and releases all transient
     /// frame resources and idle pooled buffers, leaving the ring ready for subsequent frames.
-    pub fn trim(self: *ResourceRing, gpa: Allocator) void {
-        self.waitAllInFlight();
+    /// Returns true if any in-flight command buffer completed with `.@"error"`.
+    pub fn trim(self: *ResourceRing, gpa: Allocator) bool {
+        const had_error = self.waitAllInFlightChecked();
         for (self.in_flight.items) |r| {
             r.deinit(gpa);
             gpa.destroy(r);
@@ -427,9 +426,11 @@ pub const ResourceRing = struct {
         self.upload_buffer = .{};
         self.upload_offset = 0;
         self.frame += 1;
+        return had_error;
     }
 
-    pub fn waitAllInFlight(self: *ResourceRing) void {
+    pub fn waitAllInFlightChecked(self: *ResourceRing) bool {
+        var had_error = false;
         for (self.in_flight.items) |r| {
             for (r.cbs.items) |cb| {
                 const st = cb.status();
@@ -440,48 +441,94 @@ pub const ResourceRing = struct {
                 {
                     cb.waitUntilCompleted();
                 }
-            }
-        }
-    }
-
-    /// Reclaims buffers from completed past frames and evicts old pooled buffers.
-    pub fn gc(self: *ResourceRing, gpa: Allocator) void {
-        var keep_idx: usize = 0;
-        for (self.in_flight.items) |r| {
-            if (r.frame == self.frame) {
-                self.in_flight.items[keep_idx] = r;
-                keep_idx += 1;
-                continue;
-            }
-            var all_done = true;
-            for (r.cbs.items) |cb| {
-                const raw = @backingInt(cb.status());
-                if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
-                    raw < @backingInt(mtl.CommandBufferStatus.completed))
-                {
-                    all_done = false;
-                    break;
+                if (cb.hasError()) {
+                    had_error = true;
                 }
             }
-            if (!all_done) {
-                self.in_flight.items[keep_idx] = r;
-                keep_idx += 1;
-                continue;
-            }
-            for (r.cbs.items) |cb| cb.release();
-            for (r.buffers.items) |b| {
-                self.unused_buffers.put(gpa, b, r.frame);
-            }
-            r.clearKeepingCapacity();
-            self.spare_frames.append(gpa, r) catch {
-                r.deinit(gpa);
-                gpa.destroy(r);
-            };
         }
-        self.in_flight.items.len = keep_idx;
-        self.unused_buffers.evict(self.frame);
+        return had_error;
+    }
+
+    pub fn waitAllInFlight(self: *ResourceRing) void {
+        _ = self.waitAllInFlightChecked();
+    }
+
+    /// Reclaims buffers from the completed FIFO prefix of past frames and evicts old pooled buffers.
+    /// Returns true if any reclaimed command buffer completed with `.@"error"`.
+    pub fn gc(self: *ResourceRing, gpa: Allocator) bool {
+        return reclaimCompletedPrefix(
+            FrameResources,
+            BufferPool,
+            gpa,
+            self.frame,
+            &self.in_flight,
+            &self.spare_frames,
+            &self.unused_buffers,
+        );
     }
 };
+
+/// Reclaims the longest completed FIFO prefix of past frames from `in_flight`, returning
+/// buffers to `unused_buffers` and moving emptied frame records to `spare_frames`.
+/// Stops at the first frame that belongs to `current_frame` or still has an incomplete
+/// command buffer so a later frame's retired shared buffer is never recycled while an
+/// earlier frame may still be reading it on the GPU.
+/// Returns true if any reclaimed command buffer completed with `.@"error"`.
+fn reclaimCompletedPrefix(
+    comptime FrameRec: type,
+    comptime Pool: type,
+    gpa: Allocator,
+    current_frame: u64,
+    in_flight: *std.ArrayList(*FrameRec),
+    spare_frames: *std.ArrayList(*FrameRec),
+    unused_buffers: *Pool,
+) bool {
+    var had_error = false;
+    var blocked = false;
+    var keep_idx: usize = 0;
+    for (in_flight.items) |r| {
+        if (blocked or r.frame == current_frame) {
+            blocked = true;
+            in_flight.items[keep_idx] = r;
+            keep_idx += 1;
+            continue;
+        }
+        var all_done = true;
+        var frame_error = false;
+        for (r.cbs.items) |cb| {
+            const st = cb.status();
+            const raw = @backingInt(st);
+            if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
+                raw < @backingInt(mtl.CommandBufferStatus.completed))
+            {
+                all_done = false;
+                break;
+            }
+            if (st == .@"error") {
+                frame_error = true;
+            }
+        }
+        if (!all_done) {
+            blocked = true;
+            in_flight.items[keep_idx] = r;
+            keep_idx += 1;
+            continue;
+        }
+        if (frame_error) had_error = true;
+        for (r.cbs.items) |cb| cb.release();
+        for (r.buffers.items) |b| {
+            unused_buffers.put(gpa, b, r.frame);
+        }
+        r.clearKeepingCapacity();
+        spare_frames.append(gpa, r) catch {
+            r.deinit(gpa);
+            gpa.destroy(r);
+        };
+    }
+    in_flight.items.len = keep_idx;
+    unused_buffers.evict(current_frame);
+    return had_error;
+}
 
 test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     const Tracker = struct {
@@ -596,4 +643,116 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     try std.testing.expectEqual(before_clear_rel + before_clear_count + 2, Tracker.released_count);
     pool.put(std.testing.allocator, .{ .id = 27, .length = 4096 }, 14);
     try std.testing.expectEqual(@as(usize, 27), pool.get(4096).?.id);
+}
+
+test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB errors" {
+    const gpa = std.testing.allocator;
+    const MockCBState = struct {
+        st: mtl.CommandBufferStatus,
+        released: usize = 0,
+    };
+    const MockCB = struct {
+        state: *MockCBState,
+
+        pub fn status(self: @This()) mtl.CommandBufferStatus {
+            return self.state.st;
+        }
+
+        pub fn release(self: @This()) void {
+            self.state.released += 1;
+        }
+    };
+    const MockBuf = struct {
+        id: usize = 0,
+        length: usize = 0,
+
+        pub fn isNull(self: @This()) bool {
+            return self.id == 0;
+        }
+
+        pub fn release(self: @This()) void {
+            _ = self;
+        }
+    };
+    const MockFrame = struct {
+        frame: u64 = 0,
+        cbs: std.ArrayList(MockCB) = .empty,
+        buffers: std.ArrayList(MockBuf) = .empty,
+
+        pub fn deinit(self: *@This(), alloc: Allocator) void {
+            self.cbs.deinit(alloc);
+            self.buffers.deinit(alloc);
+        }
+
+        pub fn clearKeepingCapacity(self: *@This()) void {
+            self.cbs.clearRetainingCapacity();
+            self.buffers.clearRetainingCapacity();
+        }
+    };
+    const MockPool = GenericBufferPool(MockBuf);
+
+    var in_flight: std.ArrayList(*MockFrame) = .empty;
+    defer {
+        for (in_flight.items) |r| {
+            r.deinit(gpa);
+            gpa.destroy(r);
+        }
+        in_flight.deinit(gpa);
+    }
+    var spare_frames: std.ArrayList(*MockFrame) = .empty;
+    defer {
+        for (spare_frames.items) |r| {
+            r.deinit(gpa);
+            gpa.destroy(r);
+        }
+        spare_frames.deinit(gpa);
+    }
+    var pool: MockPool = .{};
+    defer pool.deinit(gpa);
+
+    var cb0_state = MockCBState{ .st = .scheduled };
+    var cb1_state = MockCBState{ .st = .completed };
+    var cb2_state = MockCBState{ .st = .@"error" };
+
+    const f0 = try gpa.create(MockFrame);
+    f0.* = .{ .frame = 1 };
+    try in_flight.append(gpa, f0);
+    try f0.cbs.append(gpa, .{ .state = &cb0_state });
+    try f0.buffers.append(gpa, .{ .id = 100, .length = 4096 });
+
+    const f1 = try gpa.create(MockFrame);
+    f1.* = .{ .frame = 2 };
+    try in_flight.append(gpa, f1);
+    try f1.cbs.append(gpa, .{ .state = &cb1_state });
+    try f1.buffers.append(gpa, .{ .id = 101, .length = 8192 });
+
+    const f2 = try gpa.create(MockFrame);
+    f2.* = .{ .frame = 3 };
+    try in_flight.append(gpa, f2);
+    try f2.cbs.append(gpa, .{ .state = &cb2_state });
+    try f2.buffers.append(gpa, .{ .id = 102, .length = 16384 });
+
+    // F0 is still scheduled while F1 is completed: gc must retain BOTH F0 and F1 (and current F2)
+    // and must NOT recycle F1's buffer into `pool` prematurely.
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, &in_flight, &spare_frames, &pool));
+    try std.testing.expectEqual(@as(usize, 3), in_flight.items.len);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+    try std.testing.expectEqual(@as(usize, 0), cb0_state.released);
+    try std.testing.expectEqual(@as(usize, 0), cb1_state.released);
+
+    // Once F0 completes, gc reclaims both F0 and F1 while retaining current frame F2.
+    cb0_state.st = .completed;
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, &in_flight, &spare_frames, &pool));
+    try std.testing.expectEqual(@as(usize, 1), in_flight.items.len);
+    try std.testing.expectEqual(@as(u64, 3), in_flight.items[0].frame);
+    try std.testing.expectEqual(@as(usize, 2), pool.count);
+    try std.testing.expectEqual(@as(usize, 2), spare_frames.items.len);
+    try std.testing.expectEqual(@as(usize, 1), cb0_state.released);
+    try std.testing.expectEqual(@as(usize, 1), cb1_state.released);
+
+    // Once current_frame advances past F2, gc reclaims F2 and surfaces its `.@"error"` status.
+    try std.testing.expect(reclaimCompletedPrefix(MockFrame, MockPool, gpa, 4, &in_flight, &spare_frames, &pool));
+    try std.testing.expectEqual(@as(usize, 0), in_flight.items.len);
+    try std.testing.expectEqual(@as(usize, 3), pool.count);
+    try std.testing.expectEqual(@as(usize, 1), cb2_state.released);
 }

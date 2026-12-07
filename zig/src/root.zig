@@ -22,6 +22,7 @@ pub const Device = struct {
     impl: *backend.Impl,
     lost: std.atomic.Value(bool) = .init(false),
     vertices_valid: bool = false,
+    active_index_count: u32 = 0,
 
     pub fn isLost(self: *const Device) bool {
         return self.lost.load(.acquire);
@@ -61,7 +62,7 @@ fn runBatch(
     const gpa = dev.alloc_state.allocator();
 
     // Pass 1: zero-mutation full preflight validation before beginBatch.
-    const validated = try replayer.validateBatch(gpa, dev.impl, batch, dev.vertices_valid, diag);
+    const validated = try replayer.validateBatch(gpa, dev.impl, batch, dev.active_index_count, diag);
 
     // Pre-reserve HandleUndo log capacity before beginBatch so Pass 2 recording cannot OOM.
     var undo: replayer.HandleUndo = .{};
@@ -70,31 +71,39 @@ fn runBatch(
 
     // Pass 2: execute and commit.
     dev.impl.beginBatch(diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return error.DeviceLost;
+        }
         return err;
     };
-    replayer.executeBatch(dev.impl, &validated, &dev.vertices_valid, &undo, diag) catch |err| {
+    replayer.executeBatch(dev.impl, &validated, &dev.active_index_count, &undo, diag) catch |err| {
         dev.vertices_valid = false;
+        dev.active_index_count = 0;
         const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
         if (terminal) {
             dev.markLost();
-        } else {
-            undo.rollback(dev.impl);
+        } else if (!undo.rollback(dev.impl)) {
+            dev.markLost();
         }
-        return err;
+        return if (dev.isLost()) error.DeviceLost else err;
     };
     dev.impl.endBatch(mode, out_res, diag) catch |err| {
         dev.vertices_valid = false;
+        dev.active_index_count = 0;
         const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
         if (terminal) {
             dev.markLost();
-        } else {
-            undo.rollback(dev.impl);
+        } else if (!undo.rollback(dev.impl)) {
+            dev.markLost();
         }
-        return err;
+        return if (dev.isLost()) error.DeviceLost else err;
     };
     if (mode != .intermediate) {
         dev.vertices_valid = false;
+        dev.active_index_count = 0;
+    } else {
+        dev.vertices_valid = dev.active_index_count > 0;
     }
 }
 
@@ -176,6 +185,7 @@ pub export fn ggfx_device_create(
     dev.alloc_state = .init;
     dev.lost = .init(false);
     dev.vertices_valid = false;
+    dev.active_index_count = 0;
 
     out_caps.* = std.mem.zeroes(abi.DriverCaps);
     const impl = backend.Impl.init(dev.alloc_state.allocator(), opts, out_caps, &diag) catch |err| {
@@ -237,8 +247,12 @@ pub export fn ggfx_device_trim(
     };
     if (!checkNotLost(dev, &diag)) return .err_device_lost;
     dev.vertices_valid = false;
+    dev.active_index_count = 0;
     dev.impl.trim(&diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
         return errors.toStatus(err);
     };
     return .ok;
@@ -309,7 +323,10 @@ pub export fn ggfx_create_shader(
     }
 
     dev.impl.createShader(shader_id, desc, &diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
         return errors.toStatus(err);
     };
     return .ok;
@@ -344,8 +361,10 @@ pub export fn ggfx_read_pixels(
 
     dev.impl.readPixels(image_id, regions, &diag) catch |err| {
         dev.vertices_valid = false;
+        dev.active_index_count = 0;
         if (dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost()) {
             dev.markLost();
+            return .err_device_lost;
         }
         return errors.toStatus(err);
     };
@@ -367,7 +386,10 @@ pub export fn ggfx_finish_forced_frame(
     };
     if (!checkNotLost(dev, &diag)) return .err_device_lost;
     dev.impl.finishForcedFrame(&diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
         return errors.toStatus(err);
     };
     return .ok;
@@ -388,7 +410,10 @@ pub export fn ggfx_present_on_main_thread(
     };
     if (!checkNotLost(dev, &diag)) return .err_device_lost;
     dev.impl.presentOnMainThread(&diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
         return errors.toStatus(err);
     };
     return .ok;
@@ -440,7 +465,10 @@ pub export fn ggfx_surface_create(
     out_surface_handle.* = 0;
     out_caps.* = std.mem.zeroes(abi.SurfaceCaps);
     const handle = dev.impl.createSurface(desc, out_caps, &diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
         return errors.toStatus(err);
     };
     out_surface_handle.* = handle;
@@ -509,7 +537,10 @@ pub export fn ggfx_acquire_upload_arena(
     out_arena.* = std.mem.zeroes(abi.UploadArena);
 
     dev.impl.acquireUploadArena(min_bytes, out_arena, &diag) catch |err| {
-        if (err == error.DeviceLost or dev.impl.isDeviceLost()) dev.markLost();
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
         return errors.toStatus(err);
     };
     return .ok;
@@ -583,13 +614,14 @@ test "terminal device-lost state rejects all subsequent operations until destroy
         ggfx_submit(dev, &empty_batch, @backingInt(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
     );
 
-    // An uncertain submission failure latches terminal device-lost state so every subsequent
-    // status-returning call reports err_device_lost while stats and destroy still succeed.
+    // An uncertain submission failure latches terminal device-lost state and immediately returns
+    // err_device_lost on the triggering call while preserving the root cause in `err_buf`.
     dev.?.impl.fail_next_end_batch = .{ .err = error.OutOfMemory, .mark_lost = true };
     try std.testing.expectEqual(
-        abi.Status.err_out_of_memory,
+        abi.Status.err_device_lost,
         ggfx_submit(dev, &empty_batch, @backingInt(abi.FlushMode.end_frame), &res, &err_buf, err_buf.len),
     );
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "OutOfMemory") != null);
     try std.testing.expect(dev.?.isLost());
 
     // Every subsequent API entry point must report err_device_lost without mutating outputs.

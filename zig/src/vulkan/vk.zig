@@ -390,6 +390,7 @@ pub const FormatFeature = struct {
     pub const sampled_image_bit: Flags = 0x00000001;
     pub const color_attachment_bit: Flags = 0x00000080;
     pub const color_attachment_blend_bit: Flags = 0x00000100;
+    pub const depth_stencil_attachment_bit: Flags = 0x00000200;
     pub const transfer_src_bit: Flags = 0x00004000;
     pub const transfer_dst_bit: Flags = 0x00008000;
 };

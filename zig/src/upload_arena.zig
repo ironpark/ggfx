@@ -8,6 +8,13 @@ pub const max_size: u64 = 256 << 20; // 256 MiB
 /// Default vertex offset alignment (bytes) reported in GgfxDriverCaps.vertex_alignment.
 pub const default_vertex_alignment: u32 = 16;
 
+/// Read-only snapshot of a backend's active shared upload arena for Pass 1 validation.
+pub const SharedArenaInfo = struct {
+    arena_id: u32 = 0,
+    capacity: usize = 0,
+    vertex_alignment: u32 = default_vertex_alignment,
+};
+
 /// Validates that `[offset, offset + bytes)` does not overflow u32, meets `alignment`
 /// (when `alignment > 1`), and fits within `capacity`.
 pub fn validateSharedRange(offset: u32, bytes: u32, alignment: u32, capacity: usize) bool {

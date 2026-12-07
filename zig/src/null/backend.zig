@@ -38,6 +38,7 @@ const Surface = struct {
     flags: u32,
     handle1: u64,
     handle2: u64,
+    screen_image_id: u32 = 0,
     window_state: u32 = 0,
     drawn: bool = false,
     kept: bool = false,
@@ -67,10 +68,12 @@ pub const Backend = struct {
 
     shared_arena: []align(16) u8 = &.{},
     shared_arena_id: u32 = 0,
+    next_arena_id: u32 = 0,
     has_vertices: bool = false,
     device_lost: std.atomic.Value(bool) = .init(false),
     fail_next_end_batch: ?struct { err: Error, mark_lost: bool } = null,
     fail_nth_new_image: ?struct { countdown: u32, err: Error } = null,
+    fail_next_rollback: ?Error = null,
 
     pub fn init(gpa: Allocator, opts: *const abi.DeviceOptions, caps: *abi.DriverCaps, diag: *Diag) Error!*Backend {
         _ = diag;
@@ -141,6 +144,48 @@ pub const Backend = struct {
         return self.surfaces.contains(handle);
     }
 
+    pub fn imageMeta(self: *const Backend, id: u32) ?replayer.ImageMeta {
+        if (id == 0 or id >= self.images.items.items.len) return null;
+        const img = self.images.items.items[id] orelse return null;
+        return .{
+            .internal_width = img.internal_width,
+            .internal_height = img.internal_height,
+            .format = img.format,
+            .is_screen = img.is_screen,
+            .surface_handle = img.surface_handle,
+        };
+    }
+
+    pub fn activeSharedArenaInfo(self: *const Backend) upload_arena.SharedArenaInfo {
+        if (self.shared_arena.len == 0 or self.shared_arena_id == 0) return .{};
+        return .{
+            .arena_id = self.shared_arena_id,
+            .capacity = self.shared_arena.len,
+            .vertex_alignment = upload_arena.default_vertex_alignment,
+        };
+    }
+
+    pub fn maxImageSize(self: *const Backend) u32 {
+        _ = self;
+        return max_image_size;
+    }
+
+    pub fn surfaceScreenImageId(self: *Backend, handle: u64) u32 {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const surf = self.surfaces.getOpt(handle) orelse return 0;
+        return surf.screen_image_id;
+    }
+
+    fn clearAllSurfaceDrawn(self: *Backend) void {
+        self.surfaces_lock.lock();
+        var it = self.surfaces.iterator();
+        while (it.next()) |entry| {
+            entry.value.drawn = false;
+        }
+        self.surfaces_lock.unlock();
+    }
+
     pub fn beginBatch(self: *Backend, diag: *Diag) Error!void {
         _ = diag;
         self.begin_batch_calls += 1;
@@ -152,6 +197,7 @@ pub const Backend = struct {
         self.cache.reset();
         self.has_drawn = false;
         self.has_vertices = false;
+        self.clearAllSurfaceDrawn();
         return self.device_lost.load(.acquire);
     }
 
@@ -160,10 +206,10 @@ pub const Backend = struct {
     }
 
     pub fn endBatch(self: *Backend, mode: abi.FlushMode, res: *abi.SubmitResult, diag: *Diag) Error!void {
-        _ = diag;
         if (self.fail_next_end_batch) |f| {
             self.fail_next_end_batch = null;
             if (f.mark_lost) self.device_lost.store(true, .release);
+            diag.print("null: injected endBatch failure ({s})", .{@errorName(f.err)});
             return f.err;
         }
         self.submits += 1;
@@ -172,6 +218,7 @@ pub const Backend = struct {
         switch (mode) {
             .intermediate => {},
             .end_frame => {
+                self.clearAllSurfaceDrawn();
                 self.completed_frames += 1;
             },
             .present => {
@@ -326,10 +373,55 @@ pub const Backend = struct {
             .pixels = &.{},
             .depth_pixels = &.{},
         });
+        self.surfaces_lock.lock();
+        if (self.surfaces.getOpt(surface_handle)) |surf| {
+            surf.screen_image_id = id;
+        }
+        self.surfaces_lock.unlock();
     }
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
         const img = try self.images.remove(id);
+        if (img.is_screen) {
+            self.surfaces_lock.lock();
+            if (self.surfaces.getOpt(img.surface_handle)) |surf| {
+                if (surf.screen_image_id == id) {
+                    surf.screen_image_id = 0;
+                    surf.drawn = false;
+                }
+            }
+            self.surfaces_lock.unlock();
+        }
+        if (img.pixels.len > 0) self.gpa.free(img.pixels);
+        if (img.depth_pixels.len > 0) self.gpa.free(img.depth_pixels);
+        self.cache.reset();
+        self.has_drawn = false;
+    }
+
+    pub fn rollbackNewImage(
+        self: *Backend,
+        id: u32,
+        surface_handle: u64,
+        prev_screen_image_id: u32,
+    ) Error!void {
+        if (self.fail_next_rollback) |err| {
+            self.fail_next_rollback = null;
+            return err;
+        }
+        const img = try self.images.remove(id);
+        if (img.is_screen) {
+            const target_surf = if (surface_handle != 0) surface_handle else img.surface_handle;
+            self.surfaces_lock.lock();
+            if (self.surfaces.getOpt(target_surf)) |surf| {
+                if (surf.screen_image_id == id) {
+                    surf.screen_image_id = if (prev_screen_image_id != 0 and self.images.contains(prev_screen_image_id))
+                        prev_screen_image_id
+                    else
+                        0;
+                }
+            }
+            self.surfaces_lock.unlock();
+        }
         if (img.pixels.len > 0) self.gpa.free(img.pixels);
         if (img.depth_pixels.len > 0) self.gpa.free(img.depth_pixels);
         self.cache.reset();
@@ -402,8 +494,7 @@ pub const Backend = struct {
         }
         const img = try self.images.get(id);
         if (!img.with_depth or img.depth_pixels.len == 0) {
-            diag.print("null: clearDepth called on image {d} without depth buffer", .{id});
-            return error.InvalidArgument;
+            return;
         }
         const bounds = rect.validate(img.internal_width, img.internal_height) orelse {
             diag.set("null: clearDepth rect out of image bounds");
@@ -429,10 +520,11 @@ pub const Backend = struct {
             diag.print("drawTriangles: unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
         };
-        if ((dc.render_state.depth_func != @backingInt(abi.DepthFunc.none) or dc.render_state.depth_write != 0) and !dst.with_depth) {
-            diag.print("null: depth test/write requires image {d} with GGFX_IMAGE_FLAG_DEPTH", .{dc.dst});
-            return error.InvalidArgument;
-        }
+        const eff_render_state = abi.RenderState{
+            .depth_func = if (dst.with_depth) dc.render_state.depth_func else @backingInt(abi.DepthFunc.none),
+            .depth_write = if (dst.with_depth) dc.render_state.depth_write else 0,
+            .cull_mode = dc.render_state.cull_mode,
+        };
         for (dc.srcs) |src_id| {
             if (src_id == 0) continue;
             if (src_id == dc.dst) {
@@ -470,7 +562,7 @@ pub const Backend = struct {
         }
 
         // Track bind cache hits to exercise and verify state caching behavior.
-        const pipe_key = packPipelineKey(dc.shader, dc.blend, dc.render_state);
+        const pipe_key = packPipelineKey(dc.shader, dc.blend, eff_render_state);
         if (self.cache.pipeline == pipe_key) {
             self.binds_skipped += 1;
         } else {
@@ -714,9 +806,10 @@ pub const Backend = struct {
             if (self.shared_arena.len > 0) self.gpa.free(self.shared_arena);
             self.shared_arena = next;
         }
+        self.shared_arena_id = upload_arena.nextId(&self.next_arena_id);
         out_arena.* = .{
             .struct_size = @sizeOf(abi.UploadArena),
-            .arena_id = upload_arena.nextId(&self.shared_arena_id),
+            .arena_id = self.shared_arena_id,
             .ptr = self.shared_arena.ptr,
             .capacity = self.shared_arena.len,
             .alignment = 16,
@@ -1045,10 +1138,9 @@ test "null backend ABI v3 depth image, clearDepth, RenderState, shared arena ver
     try std.testing.expectEqual(@as(f32, 0.5), img1.depth_pixels[2 * 8 + 2]);
     try std.testing.expectEqual(@as(f32, 1.0), img1.depth_pixels[3 * 8 + 3]);
 
-    try std.testing.expectError(
-        error.InvalidArgument,
-        be.clearDepth(2, 1.0, .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 }, &diag),
-    );
+    // clearDepth on non-depth image is a no-op (matches Metal/DX12/Vulkan).
+    try be.clearDepth(2, 1.0, .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 }, &diag);
+    try std.testing.expectEqual(@as(u64, 1), be.depth_clears);
 
     // Acquire shared arena and bind vertices from it.
     var arena: abi.UploadArena = undefined;
@@ -1102,9 +1194,9 @@ test "null backend ABI v3 depth image, clearDepth, RenderState, shared arena ver
     try be.beginBatch(&diag);
     try be.drawTriangles(&dc, &diag);
 
-    // Depth-enabled draw onto non-depth image 2 must fail.
+    // Depth-enabled RenderState onto non-depth image 2 is normalized (ignored), matching Metal/Vulkan/DX12.
     dc.dst = 2;
-    try std.testing.expectError(error.InvalidArgument, be.drawTriangles(&dc, &diag));
+    try be.drawTriangles(&dc, &diag);
 
     // Surface kept -> present -> surfaceResetKept + stale handle rejection.
     const surf_desc = abi.SurfaceDesc{
@@ -1142,12 +1234,21 @@ test "null backend ABI v3 depth image, clearDepth, RenderState, shared arena ver
     try std.testing.expect(!be.hasSurface(h1));
     try std.testing.expect(be.hasSurface(h2));
 
-    // Trim frees shared upload arena and invalidates old arena_id.
+    // Trim frees shared upload arena, invalidates old arena_id, and keeps next_arena_id monotonic.
+    const old_arena_id = arena.arena_id;
     try be.trim(&diag);
     try std.testing.expectEqual(@as(u64, 1), be.trims);
     try std.testing.expectEqual(@as(usize, 0), be.shared_arena.len);
     try std.testing.expectError(
         error.InvalidArgument,
-        be.setVerticesShared(arena.arena_id, 0, 32, 32, 24, &diag),
+        be.setVerticesShared(old_arena_id, 0, 32, 32, 24, &diag),
+    );
+    var arena2: abi.UploadArena = undefined;
+    try be.acquireUploadArena(4096, &arena2, &diag);
+    try std.testing.expect(arena2.arena_id != old_arena_id);
+    try std.testing.expectEqual(old_arena_id + 1, arena2.arena_id);
+    try std.testing.expectError(
+        error.InvalidArgument,
+        be.setVerticesShared(old_arena_id, 0, 32, 32, 24, &diag),
     );
 }

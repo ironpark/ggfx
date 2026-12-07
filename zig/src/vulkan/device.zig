@@ -101,6 +101,7 @@ pub const Device = struct {
     mem_props: vk.PhysicalDeviceMemoryProperties,
     has_swapchain: bool,
     supports_a8: bool,
+    supports_3d: bool = false,
     unified_memory: bool,
     max_image_size: u32,
 
@@ -209,6 +210,11 @@ pub const Device = struct {
         inst.disp.vkGetPhysicalDeviceFormatProperties(best_phys, .r8_unorm, &r8_fmt_props);
         const supports_a8 = (r8_fmt_props.optimalTilingFeatures & required_a8_features) == required_a8_features;
 
+        // Query 3D depth attachment (D32_SFLOAT) capability.
+        var d32_fmt_props: vk.FormatProperties = undefined;
+        inst.disp.vkGetPhysicalDeviceFormatProperties(best_phys, .d32_sfloat, &d32_fmt_props);
+        const supports_3d = (d32_fmt_props.optimalTilingFeatures & vk.FormatFeature.depth_stencil_attachment_bit) != 0;
+
         // Detect unified memory (device-local + host-visible memory type).
         var unified_memory = false;
         const mt_count = @min(mem_props.memoryTypeCount, vk.MAX_MEMORY_TYPES);
@@ -231,6 +237,7 @@ pub const Device = struct {
         caps.max_image_size = max_image_size;
         caps.flags = abi.cap_needs_clearing_screen;
         if (supports_a8) caps.flags |= abi.cap_supports_a8;
+        if (supports_3d) caps.flags |= abi.cap_supports_3d;
         if (unified_memory) caps.flags |= abi.cap_unified_memory;
         caps.shader_format = @backingInt(abi.ShaderFormat.spirv);
         caps.shader_version = 10;
@@ -252,6 +259,7 @@ pub const Device = struct {
             .mem_props = mem_props,
             .has_swapchain = has_swapchain and dev_disp.vkCreateSwapchainKHR != null,
             .supports_a8 = supports_a8,
+            .supports_3d = supports_3d,
             .unified_memory = unified_memory,
             .max_image_size = max_image_size,
         };

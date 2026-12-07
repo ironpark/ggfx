@@ -16,7 +16,7 @@ const Diag = errors.Diag;
 
 /// Deferred present work item queued when `live_resizing && main_thread_mode == DEFERRED`.
 pub const MainPresentItem = struct {
-    surface_id: u32,
+    surface_handle: u64,
     cb: mtl.CommandBuffer,
     kind: union(enum) {
         swap_chain: struct {
@@ -26,8 +26,9 @@ pub const MainPresentItem = struct {
         metal_drawable: ca.MetalDrawable,
     },
 
-    pub fn execute(self: *MainPresentItem) void {
+    pub fn execute(self: *MainPresentItem) bool {
         self.cb.waitUntilCompleted();
+        const failed = self.cb.hasError();
         self.cb.release();
         switch (self.kind) {
             .swap_chain => |s| s.sc.finishShow(s.tok),
@@ -37,6 +38,7 @@ pub const MainPresentItem = struct {
                 d.release();
             },
         }
+        return failed;
     }
 
     pub fn cancel(self: *MainPresentItem) void {
@@ -63,7 +65,7 @@ pub const DrawableState = enum {
 /// Presentation target bound to an NSView.
 /// Always heap-allocated and pinned in memory (CVDisplayLink holds `&self.display_link.fence`).
 pub const Surface = struct {
-    id: u32,
+    handle: u64,
     swap_chain: ?swapchain.SwapChain = null,
     layer_surf: ?layer_surface.LayerSurface = null,
     display_link: cvdisplaylink.DisplayLink = .{},
@@ -104,7 +106,7 @@ pub const Surface = struct {
 
     pub fn init(
         self: *Surface,
-        id: u32,
+        handle: u64,
         device: mtl.Device,
         color_space: u32,
         ns_view: objc.Id,
@@ -112,7 +114,7 @@ pub const Surface = struct {
         no_iosurface: bool,
         diag: *Diag,
     ) Error!void {
-        self.* = .{ .id = id };
+        self.* = .{ .handle = handle };
 
         if (!no_iosurface) {
             if (swapchain.SwapChain.create(device, color_space, transparent)) |sc| {
@@ -218,7 +220,7 @@ pub const Surface = struct {
     pub fn prepareScreenImage(self: *Surface, w: u32, h: u32, backend_ctx: anytype) void {
         const resized = self.drawable_width != w or self.drawable_height != h;
         if (resized) {
-            backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
+            backend_ctx.onDiscardSurfaceTexture(self.handle, self.drawable_tex);
             self.discardPending();
         }
         self.mu.lock();
@@ -236,7 +238,7 @@ pub const Surface = struct {
     /// Retires any pending drawable and invalidates `last` when a screen image is disposed.
     pub fn onScreenImageDisposed(self: *Surface, backend_ctx: anytype) void {
         self.screen_image_id = 0;
-        backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
+        backend_ctx.onDiscardSurfaceTexture(self.handle, self.drawable_tex);
         self.discardPending();
         self.mu.lock();
         self.forgetLastLocked();
@@ -491,7 +493,7 @@ pub const Surface = struct {
         if (!self.drawable_tex.isNull() and
             (self.drawable_tex.width() != self.drawable_width or self.drawable_tex.height() != self.drawable_height))
         {
-            backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
+            backend_ctx.onDiscardSurfaceTexture(self.handle, self.drawable_tex);
             self.discardPending();
             if (self.layer_surf) |*ls| {
                 ls.markDrawableSizeDirty();
@@ -567,7 +569,7 @@ pub const Surface = struct {
 };
 
 test "Surface CB commit promotion, abortBatch rollback, and DrawableState transitions" {
-    var surf = Surface{ .id = 1 };
+    var surf = Surface{ .handle = 1 };
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);
@@ -636,7 +638,7 @@ test "Surface CB commit promotion, abortBatch rollback, and DrawableState transi
 }
 
 test "Surface cb_gen prevents rollover/target-switch commit from promoting newly acquired surface" {
-    var surf = Surface{ .id = 2 };
+    var surf = Surface{ .handle = 2 };
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);

@@ -225,6 +225,9 @@ pub const Rect = extern struct {
 };
 
 pub const Blend = extern struct {
+    pub const max_factor: u8 = 10;
+    pub const max_op: u8 = 4;
+
     src_rgb: u8,
     src_a: u8,
     dst_rgb: u8,
@@ -239,6 +242,15 @@ pub const Blend = extern struct {
             a.dst_a == b.dst_a and
             a.op_rgb == b.op_rgb and
             a.op_a == b.op_a;
+    }
+
+    pub fn isValid(self: Blend) bool {
+        return self.src_rgb <= max_factor and
+            self.src_a <= max_factor and
+            self.dst_rgb <= max_factor and
+            self.dst_a <= max_factor and
+            self.op_rgb <= max_op and
+            self.op_a <= max_op;
     }
 };
 
@@ -741,4 +753,12 @@ test "abi version and status constants" {
     try std.testing.expect(!(RenderState{ .depth_func = 7 }).isValid());
     try std.testing.expect(!(RenderState{ .depth_write = 2 }).isValid());
     try std.testing.expect(!(RenderState{ .cull_mode = 3 }).isValid());
+
+    try std.testing.expect((Blend{ .src_rgb = 0, .src_a = 10, .dst_rgb = 5, .dst_a = 1, .op_rgb = 0, .op_a = 4 }).isValid());
+    try std.testing.expect(!(Blend{ .src_rgb = 11, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 }).isValid());
+    try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 11, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 }).isValid());
+    try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 11, .dst_a = 0, .op_rgb = 0, .op_a = 0 }).isValid());
+    try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 11, .op_rgb = 0, .op_a = 0 }).isValid());
+    try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 5, .op_a = 0 }).isValid());
+    try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 5 }).isValid());
 }

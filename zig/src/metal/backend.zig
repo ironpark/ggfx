@@ -167,6 +167,7 @@ pub const Backend = struct {
     shared_upload_buf: mtl.Buffer = .{},
     shared_upload_ptr: ?[*]u8 = null,
     shared_arena_id: u32 = 0,
+    next_arena_id: u32 = 0,
 
     ring: buffers.ResourceRing,
     vertex_cache: pipeline.VertexStageCache = .{},
@@ -197,6 +198,7 @@ pub const Backend = struct {
 
     main_thread_mode: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     occluded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    device_lost: std.atomic.Value(bool) = .init(false),
 
     // DebugStats counters.
     live_pipelines: u64 = 0,
@@ -444,11 +446,12 @@ pub const Backend = struct {
     }
 
     pub fn beginBatch(self: *Backend, diag: *Diag) Error!void {
-        _ = diag;
-
         // Safety net: if caller did not call presentOnMainThread for previously queued presents,
         // drain them inline so no frames/buffers stay pinned.
-        self.drainMainPresents();
+        if (self.drainMainPresents()) {
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
 
         const mode = self.main_thread_mode.load(.acquire);
         var snapshot: SurfaceSnapshot = .{};
@@ -497,12 +500,15 @@ pub const Backend = struct {
         self.ib_offset = 0;
         self.last_dst_id = 0;
         self.last_dst_surface_handle = 0;
-        return false;
+        return self.isDeviceLost();
+    }
+
+    fn markDeviceLost(self: *Backend) void {
+        self.device_lost.store(true, .release);
     }
 
     pub fn isDeviceLost(self: *const Backend) bool {
-        _ = self;
-        return false;
+        return self.device_lost.load(.acquire);
     }
 
     pub fn hasImage(self: *const Backend, id: u32) bool {
@@ -519,12 +525,77 @@ pub const Backend = struct {
         return self.surfaces.contains(handle);
     }
 
+    pub fn imageMeta(self: *const Backend, id: u32) ?replayer.ImageMeta {
+        if (id == 0 or id >= self.images.items.items.len) return null;
+        const img = self.images.items.items[id] orelse return null;
+        return .{
+            .internal_width = img.internal_width,
+            .internal_height = img.internal_height,
+            .format = img.format,
+            .is_screen = img.is_screen,
+            .surface_handle = img.surface_handle,
+        };
+    }
+
+    pub fn activeSharedArenaInfo(self: *const Backend) upload_arena.SharedArenaInfo {
+        if (self.shared_upload_buf.isNull() or self.shared_arena_id == 0) return .{};
+        return .{
+            .arena_id = self.shared_arena_id,
+            .capacity = self.shared_upload_buf.length,
+            .vertex_alignment = upload_arena.default_vertex_alignment,
+        };
+    }
+
+    pub fn maxImageSize(self: *const Backend) u32 {
+        return self.max_image_size;
+    }
+
+    pub fn surfaceScreenImageId(self: *Backend, handle: u64) u32 {
+        return if (self.getSurfacePtr(handle)) |surf| surf.screen_image_id else 0;
+    }
+
+    pub fn rollbackNewImage(self: *Backend, id: u32, surface_handle: u64, prev_screen_image_id: u32) Error!void {
+        const img = try self.images.remove(id);
+        if (self.last_dst_id == id) {
+            self.flushRenderCommandEncoderIfNeeded();
+        }
+        if (img.is_screen) {
+            const target_handle = if (surface_handle != 0) surface_handle else img.surface_handle;
+            if (self.getSurfacePtr(target_handle)) |surf| {
+                if (surf.screen_image_id == id) {
+                    surf.screen_image_id = if (prev_screen_image_id != 0 and self.images.contains(prev_screen_image_id))
+                        prev_screen_image_id
+                    else
+                        0;
+                }
+            }
+            return;
+        }
+        if (!img.depth_texture.isNull()) {
+            self.reusable_rpd.clearTextureIfMatches(img.depth_texture);
+        }
+        if (!img.texture.isNull()) {
+            self.reusable_rpd.clearTextureIfMatches(img.texture);
+            self.cache.invalidateTexture(@intFromPtr(img.texture.id));
+        }
+        if (!img.sampled.isNull()) {
+            self.cache.invalidateTexture(@intFromPtr(img.sampled.id));
+        }
+        if (!img.depth_texture.isNull()) img.depth_texture.release();
+        if (!img.sampled.isNull()) img.sampled.release();
+        if (!img.texture.isNull()) img.texture.release();
+    }
+
     pub fn endBatch(self: *Backend, mode: abi.FlushMode, res: *abi.SubmitResult, diag: *Diag) Error!void {
-        _ = diag;
         self.submits += 1;
         res.* = std.mem.zeroes(abi.SubmitResult);
 
-        try self.flushCommandBufferIfNeeded(mode == .present, res);
+        self.flushCommandBufferIfNeeded(mode == .present, res) catch |err| {
+            if (err == error.DeviceLost) {
+                diag.set("metal: command buffer execution failed");
+            }
+            return err;
+        };
 
         if (mode != .intermediate) {
             var snapshot: SurfaceSnapshot = .{};
@@ -551,6 +622,10 @@ pub const Backend = struct {
             self.completed_frames += 1;
         }
         self.gcBuffers();
+        if (self.isDeviceLost()) {
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
 
         res.completed_frames = self.completed_frames;
         if (self.occluded.load(.acquire)) {
@@ -814,9 +889,10 @@ pub const Backend = struct {
 
     pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
         if (!self.hasSurface(handle)) return error.UnknownHandle;
-        const slot_id = handles.surfaceSlotId(handle);
         if (self.last_dst_surface_handle == handle) {
             self.flushCommandBufferIfNeeded(false, null) catch {};
+            self.last_dst_surface_handle = 0;
+            self.last_dst_id = 0;
         }
 
         // Serialize with any in-flight drainMainPresents item.execute() so `surf` cannot be freed
@@ -828,7 +904,7 @@ pub const Backend = struct {
         self.main_present_lock.lock();
         var i: usize = 0;
         while (i < self.main_presents.items.len) {
-            if (self.main_presents.items[i].surface_id == slot_id) {
+            if (self.main_presents.items[i].surface_handle == handle) {
                 var item = self.main_presents.orderedRemove(i);
                 item.cancel();
             } else {
@@ -1309,9 +1385,7 @@ pub const Backend = struct {
         const y1 = @min(rect.y1, ih);
         if (x1 <= x0 or y1 <= y0) return;
 
-        const img_w: i32 = @intCast(img.width);
-        const img_h: i32 = @intCast(img.height);
-        const is_full_clear = x0 == 0 and y0 == 0 and x1 >= img_w and y1 >= img_h;
+        const is_full_clear = x0 == 0 and y0 == 0 and x1 == iw and y1 == ih;
 
         self.flushBlitCommandEncoderIfNeeded();
         if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
@@ -1517,9 +1591,10 @@ pub const Backend = struct {
         self.flushBlitCommandEncoderIfNeeded();
         try self.flushCommandBufferIfNeeded(false, null);
 
+        var had_err = false;
         if (self.device.has_unified_memory) {
             // Shared storage on Apple Silicon / unified memory: just wait for in-flight CBs.
-            self.ring.waitAllInFlight();
+            had_err = self.ring.waitAllInFlightChecked();
         } else {
             // Discrete GPU with Managed storage: synchronize texture GPU -> CPU via blit encoder.
             const cb = self.cq.commandBuffer();
@@ -1532,6 +1607,12 @@ pub const Backend = struct {
             bce.endEncoding();
             cb.commit();
             cb.waitUntilCompleted();
+            had_err = cb.hasError() or self.ring.waitAllInFlightChecked();
+        }
+        if (had_err or self.isDeviceLost()) {
+            self.markDeviceLost();
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
         }
 
         for (regions) |r| {
@@ -1551,15 +1632,21 @@ pub const Backend = struct {
     }
 
     pub fn finishForcedFrame(self: *Backend, diag: *Diag) Error!void {
-        _ = diag;
         try self.flushCommandBufferIfNeeded(false, null);
-        self.ring.waitAllInFlight();
+        const had_err = self.ring.waitAllInFlightChecked();
         self.gcBuffers();
+        if (had_err or self.isDeviceLost()) {
+            self.markDeviceLost();
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
     }
 
     pub fn presentOnMainThread(self: *Backend, diag: *Diag) Error!void {
-        _ = diag;
-        self.drainMainPresents();
+        if (self.drainMainPresents()) {
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
     }
 
     pub fn createSurface(
@@ -1590,7 +1677,7 @@ pub const Backend = struct {
             self.surfaces_lock.unlock();
             return err;
         };
-        surf.id = handles.surfaceSlotId(handle);
+        surf.handle = handle;
         self.surfaces_lock.unlock();
 
         caps.* = .{
@@ -1639,20 +1726,24 @@ pub const Backend = struct {
     }
 
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
-        _ = diag;
         try self.flushCommandBufferIfNeeded(false, null);
-        self.ring.trim(self.gpa);
+        const had_err = self.ring.trim(self.gpa);
         if (!self.shared_upload_buf.isNull()) {
             self.shared_upload_buf.release();
             self.shared_upload_buf = .{};
             self.shared_upload_ptr = null;
-            self.shared_arena_id = 0;
         }
+        self.shared_arena_id = 0;
         self.vb = .{};
         self.vb_offset = 0;
         self.ib = .{};
         self.ib_offset = 0;
         self.bound_vb_offset = 0;
+        if (had_err or self.isDeviceLost()) {
+            self.markDeviceLost();
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
     }
 
     pub fn setMainThreadMode(self: *Backend, mode: u32) void {
@@ -1696,6 +1787,7 @@ pub const Backend = struct {
 
         // Allocate and map the replacement buffer before retiring the previous one so a
         // failed rotation never leaves Go holding a mapping to an already-retired buffer.
+        self.gcBuffers();
         const req: usize = @intCast(@max(min_bytes, upload_arena.default_size));
         const buf = self.ring.acquireStandaloneBuffer(self.gpa, req) catch {
             diag.print("metal: allocating shared upload arena ({d} bytes) failed", .{req});
@@ -1712,10 +1804,11 @@ pub const Backend = struct {
         }
         self.shared_upload_buf = buf;
         self.shared_upload_ptr = ptr;
+        self.shared_arena_id = upload_arena.nextId(&self.next_arena_id);
 
         out_arena.* = .{
             .struct_size = @sizeOf(abi.UploadArena),
-            .arena_id = upload_arena.nextId(&self.shared_arena_id),
+            .arena_id = self.shared_arena_id,
             .ptr = ptr,
             .capacity = buf.length,
             .alignment = buffers.upload_alignment,
@@ -1804,7 +1897,7 @@ pub const Backend = struct {
             return;
         }
         if (self.sharedPayloadOffset(user_bytes)) |off| {
-            if (self.device.has_unified_memory or (off % buffers.uniform_buffer_alignment) == 0) {
+            if ((off % buffers.uniform_buffer_alignment) == 0) {
                 if (!self.device.has_unified_memory) {
                     self.shared_upload_buf.didModifyRange(off, user_bytes.len);
                 }
@@ -1854,7 +1947,9 @@ pub const Backend = struct {
     }
 
     pub fn gcBuffers(self: *Backend) void {
-        self.ring.gc(self.gpa);
+        if (self.ring.gc(self.gpa)) {
+            self.markDeviceLost();
+        }
     }
 
     fn ensureCommandBuffer(self: *Backend) Error!void {
@@ -1882,9 +1977,11 @@ pub const Backend = struct {
         return self.cb;
     }
 
-    pub fn onDiscardSurfaceTexture(self: *Backend, surface_slot_id: u32, tex: mtl.Texture) void {
-        if (handles.surfaceSlotId(self.last_dst_surface_handle) == surface_slot_id) {
+    pub fn onDiscardSurfaceTexture(self: *Backend, surface_handle: u64, tex: mtl.Texture) void {
+        if (self.last_dst_surface_handle == surface_handle) {
             self.flushRenderCommandEncoderIfNeeded();
+            self.last_dst_surface_handle = 0;
+            self.last_dst_id = 0;
         }
         if (!tex.isNull()) {
             self.reusable_rpd.clearTextureIfMatches(tex);
@@ -1927,38 +2024,46 @@ pub const Backend = struct {
         sc: *swapchain.SwapChain,
         cb: mtl.CommandBuffer,
         tok: swapchain.PresentToken,
+        failed: bool = false,
     };
 
     fn dispatchSwapShow(raw: ?*anyopaque) callconv(.c) void {
         const ctx: *DispatchSwapCtx = @ptrCast(@alignCast(raw.?));
         ctx.cb.waitUntilCompleted();
+        ctx.failed = ctx.cb.hasError();
         ctx.sc.finishShow(ctx.tok);
     }
 
     const DispatchDrawableCtx = struct {
         cb: mtl.CommandBuffer,
         drawable: ca.MetalDrawable,
+        failed: bool = false,
     };
 
     fn dispatchDrawableShow(raw: ?*anyopaque) callconv(.c) void {
         const ctx: *DispatchDrawableCtx = @ptrCast(@alignCast(raw.?));
         ctx.cb.waitUntilCompleted();
+        ctx.failed = ctx.cb.hasError();
         ctx.drawable.present();
         ca.Transaction.flush();
     }
 
-    fn drainMainPresents(self: *Backend) void {
+    fn drainMainPresents(self: *Backend) bool {
+        var had_err = false;
         while (true) {
             self.present_exec_lock.lock();
             self.main_present_lock.lock();
             if (self.main_presents.items.len == 0) {
                 self.main_present_lock.unlock();
                 self.present_exec_lock.unlock();
-                return;
+                return had_err;
             }
             var item = self.main_presents.orderedRemove(0);
             self.main_present_lock.unlock();
-            item.execute();
+            if (item.execute()) {
+                self.markDeviceLost();
+                had_err = true;
+            }
             self.present_exec_lock.unlock();
         }
     }
@@ -2027,6 +2132,7 @@ pub const Backend = struct {
         const cb = self.commitActiveCommandBuffer();
 
         var presented_count: u32 = 0;
+        var cb_failed = false;
         for (surfs) |s| {
             if (s.chained) {
                 const sc = &(s.swap_chain.?);
@@ -2048,7 +2154,7 @@ pub const Backend = struct {
                         cb.retain();
                         self.main_present_lock.lock();
                         const push_err = self.main_presents.append(self.gpa, .{
-                            .surface_id = s.id,
+                            .surface_handle = s.handle,
                             .cb = cb,
                             .kind = .{ .swap_chain = .{ .sc = sc, .tok = tok } },
                         });
@@ -2058,14 +2164,17 @@ pub const Backend = struct {
                         } else |_| {
                             // OOM fallback: show inline so we never leak cb/tok.
                             cb.waitUntilCompleted();
+                            if (cb.hasError()) cb_failed = true;
                             cb.release();
                             sc.finishShow(tok);
                         }
                     } else if (live_resizing and mode == @backingInt(abi.MainThreadMode.dispatch)) {
                         var ctx = DispatchSwapCtx{ .sc = sc, .cb = cb, .tok = tok };
                         objc.dispatchSyncMain(&ctx, dispatchSwapShow);
+                        if (ctx.failed) cb_failed = true;
                     } else {
                         cb.waitUntilScheduled();
+                        if (cb.hasError()) cb_failed = true;
                         sc.finishShow(tok);
                     }
                 }
@@ -2095,7 +2204,7 @@ pub const Backend = struct {
                         cb.retain();
                         self.main_present_lock.lock();
                         const push_err = self.main_presents.append(self.gpa, .{
-                            .surface_id = s.id,
+                            .surface_handle = s.handle,
                             .cb = cb,
                             .kind = .{ .metal_drawable = d },
                         });
@@ -2104,6 +2213,7 @@ pub const Backend = struct {
                             if (out_res) |r| r.flags |= abi.result_needs_main_thread_present;
                         } else |_| {
                             cb.waitUntilCompleted();
+                            if (cb.hasError()) cb_failed = true;
                             cb.release();
                             d.present();
                             ca.Transaction.flush();
@@ -2112,9 +2222,11 @@ pub const Backend = struct {
                     } else if (live_resizing and mode == @backingInt(abi.MainThreadMode.dispatch)) {
                         var ctx = DispatchDrawableCtx{ .cb = cb, .drawable = d };
                         objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
+                        if (ctx.failed) cb_failed = true;
                         d.release();
                     } else {
                         cb.waitUntilScheduled();
+                        if (cb.hasError()) cb_failed = true;
                         d.present();
                         ca.Transaction.flush();
                         d.release();
@@ -2128,6 +2240,10 @@ pub const Backend = struct {
         }
         if (out_res) |r| {
             r.presented_surfaces = presented_count;
+        }
+        if (cb_failed or cb.hasError()) {
+            self.markDeviceLost();
+            return error.DeviceLost;
         }
     }
 };

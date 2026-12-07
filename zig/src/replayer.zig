@@ -1,9 +1,20 @@
 const std = @import("std");
 const abi = @import("abi.zig");
 const errors = @import("errors.zig");
+const upload_arena = @import("upload_arena.zig");
+const pixel_regions = @import("pixel_regions.zig");
 const Allocator = std.mem.Allocator;
 const Diag = errors.Diag;
 const Error = errors.Error;
+
+/// Read-only image metadata queried by Pass 1 preflight validation.
+pub const ImageMeta = struct {
+    internal_width: u32,
+    internal_height: u32,
+    format: abi.PixelFormat,
+    is_screen: bool,
+    surface_handle: u64 = 0,
+};
 
 pub const DrawCall = struct {
     dst: u32,
@@ -56,15 +67,21 @@ pub const ValidatedBatch = struct {
     new_image_count: usize,
 };
 
+pub const HandleUndoEntry = struct {
+    id: u32,
+    surface_handle: u64 = 0,
+    prev_screen_image_id: u32 = 0,
+};
+
 /// Pre-reserved undo log for image handles created during Pass 2 (`executeBatch`).
 ///
 /// Typical batches create <= 16 images and stay entirely on the stack without heap
 /// allocation; larger batches pre-reserve heap capacity before `beginBatch` so Pass 2
 /// recording is infallible and mid-batch rollback cannot fail with OOM.
 pub const HandleUndo = struct {
-    inline_buf: [16]u32 = undefined,
+    inline_buf: [16]HandleUndoEntry = undefined,
     inline_len: usize = 0,
-    heap: std.ArrayList(u32) = .empty,
+    heap: std.ArrayList(HandleUndoEntry) = .empty,
     using_heap: bool = false,
 
     pub fn ensureCapacity(self: *HandleUndo, gpa: Allocator, count: usize) Error!void {
@@ -78,30 +95,66 @@ pub const HandleUndo = struct {
         }
     }
 
-    pub fn recordNewImageAssumeCapacity(self: *HandleUndo, id: u32) void {
+    fn recordEntryAssumeCapacity(self: *HandleUndo, entry: HandleUndoEntry) void {
         if (self.using_heap) {
-            self.heap.appendAssumeCapacity(id);
+            self.heap.appendAssumeCapacity(entry);
         } else {
             std.debug.assert(self.inline_len < self.inline_buf.len);
-            self.inline_buf[self.inline_len] = id;
+            self.inline_buf[self.inline_len] = entry;
             self.inline_len += 1;
         }
     }
 
-    pub fn items(self: *const HandleUndo) []const u32 {
+    pub fn recordNewImageAssumeCapacity(self: *HandleUndo, id: u32) void {
+        self.recordEntryAssumeCapacity(.{ .id = id });
+    }
+
+    pub fn recordNewScreenImageAssumeCapacity(
+        self: *HandleUndo,
+        id: u32,
+        surface_handle: u64,
+        prev_screen_image_id: u32,
+    ) void {
+        self.recordEntryAssumeCapacity(.{
+            .id = id,
+            .surface_handle = surface_handle,
+            .prev_screen_image_id = prev_screen_image_id,
+        });
+    }
+
+    pub fn items(self: *const HandleUndo) []const HandleUndoEntry {
         return if (self.using_heap) self.heap.items else self.inline_buf[0..self.inline_len];
     }
 
-    /// Disposes all image handles created in this batch in reverse creation order.
+    /// Rolls back all image handles created in this batch in reverse creation order.
     /// Must be called after `abortBatch()` so no active encoder references the images.
-    pub fn rollback(self: *HandleUndo, be: anytype) void {
+    /// Returns `false` if any non-`UnknownHandle` error occurred or the backend reports
+    /// `isDeviceLost()`, signaling that the caller must latch terminal device-lost state.
+    pub fn rollback(self: *HandleUndo, be: anytype) bool {
+        const Be = @typeInfo(@TypeOf(be)).pointer.child;
+        const has_rollback = comptime @hasDecl(Be, "rollbackNewImage");
+        const has_is_lost = comptime @hasDecl(Be, "isDeviceLost");
+        var ok = true;
         const list = self.items();
         var i: usize = list.len;
         while (i > 0) {
             i -= 1;
-            be.disposeImage(list[i]) catch {};
+            const entry = list[i];
+            const res: Error!void = if (has_rollback)
+                be.rollbackNewImage(entry.id, entry.surface_handle, entry.prev_screen_image_id)
+            else
+                be.disposeImage(entry.id);
+            res catch |err| {
+                if (err != error.UnknownHandle) {
+                    ok = false;
+                }
+            };
         }
         self.clear();
+        if (has_is_lost and be.isDeviceLost()) {
+            ok = false;
+        }
+        return ok;
     }
 
     pub fn clear(self: *HandleUndo) void {
@@ -171,7 +224,10 @@ fn SmallDeltaMap(comptime K: type, comptime V: type, comptime inline_cap: usize)
     };
 }
 
-const ImageDelta = enum { created, disposed };
+const ImageDelta = union(enum) {
+    created: ImageMeta,
+    disposed: void,
+};
 
 fn hasHandleQueries(comptime BePtr: type) bool {
     const info = @typeInfo(BePtr);
@@ -180,12 +236,44 @@ fn hasHandleQueries(comptime BePtr: type) bool {
     return @hasDecl(Be, "hasImage") and @hasDecl(Be, "hasShader") and @hasDecl(Be, "hasSurface");
 }
 
+fn hasImageMeta(comptime BePtr: type) bool {
+    const info = @typeInfo(BePtr);
+    if (info != .pointer) return false;
+    return @hasDecl(info.pointer.child, "imageMeta");
+}
+
+fn hasSharedArenaQuery(comptime BePtr: type) bool {
+    const info = @typeInfo(BePtr);
+    if (info != .pointer) return false;
+    return @hasDecl(info.pointer.child, "activeSharedArenaInfo");
+}
+
+fn hasMaxImageSize(comptime BePtr: type) bool {
+    const info = @typeInfo(BePtr);
+    if (info != .pointer) return false;
+    return @hasDecl(info.pointer.child, "maxImageSize");
+}
+
 fn isImageLive(be: anytype, delta: *const SmallDeltaMap(u32, ImageDelta, 16), id: u32) bool {
     if (id == 0) return false;
     if (delta.get(id)) |st| {
         return st == .created;
     }
     return be.hasImage(id);
+}
+
+fn getLiveImageMeta(be: anytype, delta: *const SmallDeltaMap(u32, ImageDelta, 16), id: u32) ?ImageMeta {
+    if (id == 0) return null;
+    if (delta.get(id)) |st| {
+        return switch (st) {
+            .created => |meta| meta,
+            .disposed => null,
+        };
+    }
+    if (comptime hasImageMeta(@TypeOf(be))) {
+        return be.imageMeta(id);
+    }
+    return null;
 }
 
 fn isShaderLive(be: anytype, disposed: *const SmallDeltaMap(u32, void, 8), id: u32) bool {
@@ -220,7 +308,7 @@ pub fn validateBatch(
     gpa: Allocator,
     be: anytype,
     batch: *const abi.Batch,
-    vertices_valid_in: ?bool,
+    active_index_count_in: ?u32,
     diag: *Diag,
 ) Error!ValidatedBatch {
     if (batch.struct_size != @sizeOf(abi.Batch)) {
@@ -282,6 +370,8 @@ pub fn validateBatch(
     const cmds: []align(8) const u8 = @alignCast(cmds_ptr[0..cmds_len]);
 
     const check_handles = comptime hasHandleQueries(@TypeOf(be));
+    const check_shared_arena = comptime hasSharedArenaQuery(@TypeOf(be));
+    const check_max_image = comptime hasMaxImageSize(@TypeOf(be));
     var image_delta: SmallDeltaMap(u32, ImageDelta, 16) = .{};
     defer image_delta.deinit(gpa);
     var shader_disposed: SmallDeltaMap(u32, void, 8) = .{};
@@ -289,7 +379,7 @@ pub fn validateBatch(
     var surface_disposed: SmallDeltaMap(u64, void, 8) = .{};
     defer surface_disposed.deinit(gpa);
 
-    var sim_vertices_valid = vertices_valid_in;
+    var sim_index_count = active_index_count_in;
     var offset: usize = 0;
     var cmd_idx: u32 = 0;
     var new_image_count: usize = 0;
@@ -332,8 +422,11 @@ pub fn validateBatch(
                         if (cmd.data.host.vertices_addr % @alignOf(f32) != 0) {
                             return fail(diag, cmd_idx, op_name, offset, "unaligned vertices pointer");
                         }
-                        _ = std.math.mul(usize, cmd.vertex_float_count, @sizeOf(f32)) catch {
+                        const v_bytes = std.math.mul(u32, cmd.vertex_float_count, @sizeOf(f32)) catch {
                             return fail(diag, cmd_idx, op_name, offset, "vertices byte length overflow");
+                        };
+                        _ = std.math.add(usize, cmd.data.host.vertices_addr, v_bytes) catch {
+                            return fail(diag, cmd_idx, op_name, offset, "vertices pointer address overflow");
                         };
                     }
                     if (cmd.index_count > 0) {
@@ -343,8 +436,11 @@ pub fn validateBatch(
                         if (cmd.data.host.indices_addr % @alignOf(u32) != 0) {
                             return fail(diag, cmd_idx, op_name, offset, "unaligned indices pointer");
                         }
-                        _ = std.math.mul(usize, cmd.index_count, @sizeOf(u32)) catch {
+                        const i_bytes = std.math.mul(u32, cmd.index_count, @sizeOf(u32)) catch {
                             return fail(diag, cmd_idx, op_name, offset, "indices byte length overflow");
+                        };
+                        _ = std.math.add(usize, cmd.data.host.indices_addr, i_bytes) catch {
+                            return fail(diag, cmd_idx, op_name, offset, "indices pointer address overflow");
                         };
                     }
                 } else {
@@ -372,9 +468,25 @@ pub fn validateBatch(
                     if ((cmd.vertex_float_count > 0 or cmd.index_count > 0) and sh.arena_id == 0) {
                         return fail(diag, cmd_idx, op_name, offset, "SET_VERTICES shared arena_id must not be 0");
                     }
+                    if (check_shared_arena and sh.v_bytes > 0 and sh.i_bytes > 0) {
+                        const arena = be.activeSharedArenaInfo();
+                        if (arena.arena_id == 0 or arena.capacity == 0 or sh.arena_id != arena.arena_id) {
+                            diag.print("SET_VERTICES: invalid or stale shared upload arena_id {d}", .{sh.arena_id});
+                            return error.InvalidArgument;
+                        }
+                        const v_align = @max(upload_arena.default_vertex_alignment, arena.vertex_alignment);
+                        if (!upload_arena.validateSharedRange(sh.v_offset, sh.v_bytes, v_align, arena.capacity)) {
+                            diag.set("SET_VERTICES: shared vertex slice misaligned or out of arena bounds");
+                            return error.InvalidArgument;
+                        }
+                        if (!upload_arena.validateSharedRange(sh.i_offset, sh.i_bytes, @alignOf(u32), arena.capacity)) {
+                            diag.set("SET_VERTICES: shared index slice misaligned or out of arena bounds");
+                            return error.InvalidArgument;
+                        }
+                    }
                 }
                 if (cmd.vertex_float_count > 0 and cmd.index_count > 0) {
-                    if (sim_vertices_valid != null) sim_vertices_valid = true;
+                    if (sim_index_count != null) sim_index_count = cmd.index_count;
                 }
             },
             .new_image => {
@@ -384,10 +496,11 @@ pub fn validateBatch(
                 if ((hdr.flags & ~abi.image_flag_depth) != 0) {
                     return fail(diag, cmd_idx, op_name, offset, "unknown NEW_IMAGE flags");
                 }
-                switch (hdr.aux) {
-                    @backingInt(abi.PixelFormat.rgba8), @backingInt(abi.PixelFormat.a8) => {},
+                const fmt: abi.PixelFormat = switch (hdr.aux) {
+                    @backingInt(abi.PixelFormat.rgba8) => .rgba8,
+                    @backingInt(abi.PixelFormat.a8) => .a8,
                     else => return fail(diag, cmd_idx, op_name, offset, "unknown pixel format"),
-                }
+                };
                 const cmd: *const abi.CmdNewImage = @ptrCast(rec_ptr);
                 if (cmd.id == 0) {
                     diag.set("NEW_IMAGE: image id must not be 0");
@@ -397,12 +510,35 @@ pub fn validateBatch(
                     diag.print("NEW_IMAGE: invalid dimensions {d}x{d}", .{ cmd.width, cmd.height });
                     return error.InvalidArgument;
                 }
+                const eff_iw = if (cmd.internal_width > 0) cmd.internal_width else cmd.width;
+                const eff_ih = if (cmd.internal_height > 0) cmd.internal_height else cmd.height;
+                if (eff_iw < cmd.width or eff_ih < cmd.height) {
+                    diag.print("NEW_IMAGE: internal dimensions {d}x{d} smaller than logical {d}x{d}", .{
+                        eff_iw, eff_ih, cmd.width, cmd.height,
+                    });
+                    return error.InvalidArgument;
+                }
+                if (check_max_image) {
+                    const max_dim = be.maxImageSize();
+                    if (cmd.width > max_dim or cmd.height > max_dim or eff_iw > max_dim or eff_ih > max_dim) {
+                        diag.print("NEW_IMAGE: dimensions {d}x{d} (internal {d}x{d}) exceed max {d}", .{
+                            cmd.width, cmd.height, eff_iw, eff_ih, max_dim,
+                        });
+                        return error.InvalidArgument;
+                    }
+                }
                 if (check_handles) {
                     if (isImageLive(be, &image_delta, cmd.id)) {
                         diag.print("NEW_IMAGE: duplicate image id {d}", .{cmd.id});
                         return error.DuplicateHandle;
                     }
-                    try image_delta.put(gpa, cmd.id, .created);
+                    try image_delta.put(gpa, cmd.id, .{ .created = .{
+                        .internal_width = eff_iw,
+                        .internal_height = eff_ih,
+                        .format = fmt,
+                        .is_screen = false,
+                        .surface_handle = 0,
+                    } });
                 }
                 new_image_count += 1;
             },
@@ -422,6 +558,15 @@ pub fn validateBatch(
                     diag.print("NEW_SCREEN_IMAGE: invalid dimensions {d}x{d}", .{ cmd.width, cmd.height });
                     return error.InvalidArgument;
                 }
+                if (check_max_image) {
+                    const max_dim = be.maxImageSize();
+                    if (cmd.width > max_dim or cmd.height > max_dim) {
+                        diag.print("NEW_SCREEN_IMAGE: dimensions {d}x{d} exceed max {d}", .{
+                            cmd.width, cmd.height, max_dim,
+                        });
+                        return error.InvalidArgument;
+                    }
+                }
                 if (check_handles) {
                     if (!isSurfaceLive(be, &surface_disposed, cmd.surface_handle)) {
                         diag.print("NEW_SCREEN_IMAGE: unknown surface handle 0x{x}", .{cmd.surface_handle});
@@ -431,13 +576,22 @@ pub fn validateBatch(
                         diag.print("NEW_SCREEN_IMAGE: duplicate image id {d}", .{cmd.id});
                         return error.DuplicateHandle;
                     }
-                    try image_delta.put(gpa, cmd.id, .created);
+                    try image_delta.put(gpa, cmd.id, .{ .created = .{
+                        .internal_width = cmd.width,
+                        .internal_height = cmd.height,
+                        .format = .rgba8,
+                        .is_screen = true,
+                        .surface_handle = cmd.surface_handle,
+                    } });
                 }
                 new_image_count += 1;
             },
             .dispose_image => {
                 if (hdr.size != @sizeOf(abi.CmdDisposeImage)) {
                     return fail(diag, cmd_idx, op_name, offset, "invalid DISPOSE_IMAGE record size");
+                }
+                if (hdr.flags != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown DISPOSE_IMAGE flags");
                 }
                 const cmd: *const abi.CmdDisposeImage = @ptrCast(rec_ptr);
                 if (check_handles and cmd.id != 0) {
@@ -448,6 +602,9 @@ pub fn validateBatch(
                 if (hdr.size != @sizeOf(abi.CmdDisposeShader)) {
                     return fail(diag, cmd_idx, op_name, offset, "invalid DISPOSE_SHADER record size");
                 }
+                if (hdr.flags != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown DISPOSE_SHADER flags");
+                }
                 const cmd: *const abi.CmdDisposeShader = @ptrCast(rec_ptr);
                 if (check_handles and cmd.id != 0) {
                     try shader_disposed.put(gpa, cmd.id, {});
@@ -457,6 +614,9 @@ pub fn validateBatch(
                 if (hdr.size != @sizeOf(abi.CmdDisposeSurface)) {
                     return fail(diag, cmd_idx, op_name, offset, "invalid DISPOSE_SURFACE record size");
                 }
+                if (hdr.flags != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown DISPOSE_SURFACE flags");
+                }
                 const cmd: *const abi.CmdDisposeSurface = @ptrCast(rec_ptr);
                 if (check_handles and cmd.surface_handle != 0) {
                     try surface_disposed.put(gpa, cmd.surface_handle, {});
@@ -465,6 +625,9 @@ pub fn validateBatch(
             .write_pixels => {
                 if (hdr.size < @sizeOf(abi.CmdWritePixels)) {
                     return fail(diag, cmd_idx, op_name, offset, "truncated WRITE_PIXELS record");
+                }
+                if (hdr.flags != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown WRITE_PIXELS flags");
                 }
                 const cmd: *const abi.CmdWritePixels = @ptrCast(rec_ptr);
                 const expected: u64 = @sizeOf(abi.CmdWritePixels) +
@@ -499,11 +662,29 @@ pub fn validateBatch(
                         diag.print("WRITE_PIXELS: unknown image id {d}", .{cmd.image_id});
                         return error.UnknownHandle;
                     }
+                    if (getLiveImageMeta(be, &image_delta, cmd.image_id)) |meta| {
+                        if (meta.is_screen) {
+                            diag.set("WRITE_PIXELS: cannot write pixels to a screen image");
+                            return error.InvalidArgument;
+                        }
+                        _ = try pixel_regions.validateWriteRegions(
+                            regions,
+                            meta.internal_width,
+                            meta.internal_height,
+                            meta.format.bytesPerPixel(),
+                            hdr.aux,
+                            "replayer",
+                            diag,
+                        );
+                    }
                 }
             },
             .draw_triangles => {
                 if (hdr.size < @sizeOf(abi.CmdDrawTriangles)) {
                     return fail(diag, cmd_idx, op_name, offset, "truncated DRAW_TRIANGLES record");
+                }
+                if (hdr.flags != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown DRAW_TRIANGLES flags");
                 }
                 const cmd: *const abi.CmdDrawTriangles = @ptrCast(rec_ptr);
                 const expected: u64 = @sizeOf(abi.CmdDrawTriangles) +
@@ -541,6 +722,9 @@ pub fn validateBatch(
                         return fail(diag, cmd_idx, op_name, offset, "user uniform block out of payload bounds");
                     }
                 }
+                if (!cmd.blend.isValid()) {
+                    return fail(diag, cmd_idx, op_name, offset, "DRAW_TRIANGLES invalid blend");
+                }
                 if (!cmd.render_state.isValid()) {
                     return fail(diag, cmd_idx, op_name, offset, "DRAW_TRIANGLES invalid render_state");
                 }
@@ -557,10 +741,19 @@ pub fn validateBatch(
                     };
                     if (r.index_count > 0) has_indexed_draw = true;
                 }
-                if (sim_vertices_valid) |sv| {
-                    if (!sv and has_indexed_draw) {
-                        diag.set("drawTriangles: no active vertices/indices set");
-                        return error.InvalidArgument;
+                if (sim_index_count) |active_count| {
+                    if (has_indexed_draw) {
+                        if (active_count == 0) {
+                            diag.set("drawTriangles: no active vertices/indices set");
+                            return error.InvalidArgument;
+                        }
+                        if (running_index > active_count) {
+                            diag.print("drawTriangles: index range {d} exceeds active index count {d}", .{
+                                running_index,
+                                active_count,
+                            });
+                            return error.InvalidArgument;
+                        }
                     }
                 }
                 for (cmd.src_ids) |src_id| {
@@ -574,14 +767,33 @@ pub fn validateBatch(
                         diag.print("drawTriangles: unknown dst image {d}", .{cmd.dst_id});
                         return error.UnknownHandle;
                     }
+                    if (getLiveImageMeta(be, &image_delta, cmd.dst_id)) |dst_meta| {
+                        if (dst_meta.is_screen and !isSurfaceLive(be, &surface_disposed, dst_meta.surface_handle)) {
+                            diag.print("drawTriangles: dst screen image {d} references disposed surface 0x{x}", .{
+                                cmd.dst_id,
+                                dst_meta.surface_handle,
+                            });
+                            return error.UnknownHandle;
+                        }
+                    }
                     if (!isShaderLive(be, &shader_disposed, cmd.shader_id)) {
                         diag.print("drawTriangles: unknown shader {d}", .{cmd.shader_id});
                         return error.UnknownHandle;
                     }
                     for (cmd.src_ids) |src_id| {
-                        if (src_id != 0 and !isImageLive(be, &image_delta, src_id)) {
+                        if (src_id == 0) continue;
+                        if (!isImageLive(be, &image_delta, src_id)) {
                             diag.print("drawTriangles: unknown src image {d}", .{src_id});
                             return error.UnknownHandle;
+                        }
+                        if (getLiveImageMeta(be, &image_delta, src_id)) |src_meta| {
+                            if (src_meta.is_screen and !isSurfaceLive(be, &surface_disposed, src_meta.surface_handle)) {
+                                diag.print("drawTriangles: src screen image {d} references disposed surface 0x{x}", .{
+                                    src_id,
+                                    src_meta.surface_handle,
+                                });
+                                return error.UnknownHandle;
+                            }
                         }
                     }
                 }
@@ -589,6 +801,9 @@ pub fn validateBatch(
             .set_damage => {
                 if (hdr.size < @sizeOf(abi.CmdSetDamage)) {
                     return fail(diag, cmd_idx, op_name, offset, "truncated SET_DAMAGE record");
+                }
+                if (hdr.flags != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown SET_DAMAGE flags");
                 }
                 const cmd: *const abi.CmdSetDamage = @ptrCast(rec_ptr);
                 if (cmd.count == abi.damage_full) {
@@ -672,10 +887,12 @@ pub fn validateBatch(
 pub fn executeBatch(
     be: anytype,
     validated: *const ValidatedBatch,
-    vertices_valid: ?*bool,
+    active_index_count: ?*u32,
     undo: ?*HandleUndo,
     diag: *Diag,
 ) Error!void {
+    const Be = @typeInfo(@TypeOf(be)).pointer.child;
+    const has_surface_screen_id = comptime @hasDecl(Be, "surfaceScreenImageId");
     const cmds = validated.cmds;
     const payload = validated.payload;
     var offset: usize = 0;
@@ -703,13 +920,13 @@ pub fn executeBatch(
                     };
                     try be.setVertices(verts, idxs, diag);
                     if (verts.len > 0 and idxs.len > 0) {
-                        if (vertices_valid) |vv| vv.* = true;
+                        if (active_index_count) |cnt| cnt.* = cmd.index_count;
                     }
                 } else {
                     const sh = cmd.data.shared;
                     try be.setVerticesShared(sh.arena_id, sh.v_offset, sh.v_bytes, sh.i_offset, sh.i_bytes, diag);
                     if (sh.v_bytes > 0 and sh.i_bytes > 0) {
-                        if (vertices_valid) |vv| vv.* = true;
+                        if (active_index_count) |cnt| cnt.* = cmd.index_count;
                     }
                 }
             },
@@ -726,8 +943,12 @@ pub fn executeBatch(
             },
             .new_screen_image => {
                 const cmd: *const abi.CmdNewScreenImage = @ptrCast(rec_ptr);
+                const prev_screen_id: u32 = if (has_surface_screen_id)
+                    be.surfaceScreenImageId(cmd.surface_handle)
+                else
+                    0;
                 try be.newScreenImage(cmd.id, cmd.surface_handle, cmd.width, cmd.height, diag);
-                if (undo) |u| u.recordNewImageAssumeCapacity(cmd.id);
+                if (undo) |u| u.recordNewScreenImageAssumeCapacity(cmd.id, cmd.surface_handle, prev_screen_id);
             },
             .dispose_image => {
                 const cmd: *const abi.CmdDisposeImage = @ptrCast(rec_ptr);
@@ -806,23 +1027,23 @@ pub fn replay(gpa: Allocator, be: anytype, batch: *const abi.Batch, diag: *Diag)
     return replayWithState(gpa, be, batch, null, diag);
 }
 
-/// Validates (Pass 1) and replays (Pass 2) `batch` into `be`, tracking `vertices_valid` and
+/// Validates (Pass 1) and replays (Pass 2) `batch` into `be`, tracking `active_index_count` and
 /// rolling back newly created image handles if Pass 2 fails.
 pub fn replayWithState(
     gpa: Allocator,
     be: anytype,
     batch: *const abi.Batch,
-    vertices_valid: ?*bool,
+    active_index_count: ?*u32,
     diag: *Diag,
 ) Error!void {
-    const vv_in: ?bool = if (vertices_valid) |vv| vv.* else null;
-    const validated = try validateBatch(gpa, be, batch, vv_in, diag);
+    const cnt_in: ?u32 = if (active_index_count) |cnt| cnt.* else null;
+    const validated = try validateBatch(gpa, be, batch, cnt_in, diag);
     var undo: HandleUndo = .{};
     defer undo.deinit(gpa);
     try undo.ensureCapacity(gpa, validated.new_image_count);
-    executeBatch(be, &validated, vertices_valid, &undo, diag) catch |err| {
-        if (vertices_valid) |vv| vv.* = false;
-        undo.rollback(be);
+    executeBatch(be, &validated, active_index_count, &undo, diag) catch |err| {
+        if (active_index_count) |cnt| cnt.* = 0;
+        _ = undo.rollback(be);
         return err;
     };
 }
