@@ -135,6 +135,20 @@ func (f *fillPathsState) FlushPending(dst *ggfx.Image) {
 	theFillPathsStatesPool.Put(f)
 }
 
+// DiscardPending cancels the paths pending for dst without rendering them, returning f to the pool
+// if it is still dst's.
+func (f *fillPathsState) DiscardPending(dst *ggfx.Image) {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+
+	if p := imageHooks.Pending(dst); p == nil || p.(*fillPathsState) != f {
+		return
+	}
+	imageHooks.ClearPending(dst)
+	f.reset()
+	theFillPathsStatesPool.Put(f)
+}
+
 // imageHooks are what vector needs of ggfx.Image that ggfx does not export.
 var imageHooks = bridge.Image[*ggfx.Image]()
 
@@ -347,8 +361,8 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 	f.hasQuads = slices.Grow(f.hasQuads[:0], len(f.paths))[:len(f.paths)]
 	for i, path := range f.paths {
 		s := &f.slots[i]
-		f.hasQuads[i] = s.draw && path.hasQuadTo()
-		if s.draw && f.batchable(i) && !slices.Contains(images, s.img) {
+		f.hasQuads[i] = (s.draw || s.tiled) && path.hasQuadTo()
+		if s.draw && !slices.Contains(images, s.img) {
 			images = append(images, s.img)
 		}
 	}
@@ -356,13 +370,14 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 		clear(images)
 		theStencilImages = images[:0]
 	}()
-	for _, bezier := range []bool{false, true} {
-		shader := fillShader
-		if bezier {
-			shader = bezierShader
-		}
-
-		for _, img := range images {
+	// Render per target stencil image first (fill pass, then bezier pass) to minimize GPU render
+	// target switches across multiple stencil images and clipped sub-images.
+	for _, img := range images {
+		for _, bezier := range []bool{false, true} {
+			shader := fillShader
+			if bezier {
+				shader = bezierShader
+			}
 			vs, is = vs[:0], is[:0]
 			for i, path := range f.paths {
 				s := &f.slots[i]
@@ -391,7 +406,7 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 		// The samples of a stencil buffer are in its channels, so they are drawn in one call.
 		for i, path := range f.paths {
 			s := &f.slots[i]
-			if !s.draw || f.batchable(i) || bezier && !f.hasQuads[i] {
+			if !s.draw || s.img != img || f.batchable(i) {
 				continue
 			}
 			pp := theRenderingBounds[i].Min
@@ -404,24 +419,38 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 			}
 			for k := range stencilBuffers {
 				b := s.buffer(aa, k)
-				vs, is = vs[:0], is[:0]
-				for _, oac := range oacs {
-					if oac.imageIndex == k {
-						vs, is = appendStencilTriangles(vs, is, path, oac, pp, b.Min, bezier)
+				var stencilBufferImage *ggfx.Image
+				for _, bezier := range []bool{false, true} {
+					if bezier && !f.hasQuads[i] {
+						continue
 					}
+					shader := fillShader
+					if bezier {
+						shader = bezierShader
+					}
+					vs, is = vs[:0], is[:0]
+					for _, oac := range oacs {
+						if oac.imageIndex == k {
+							vs, is = appendStencilTriangles(vs, is, path, oac, pp, b.Min, bezier)
+						}
+					}
+					if len(is) == 0 {
+						continue
+					}
+					if len(vs) > maxVs {
+						maxVs = len(vs)
+					}
+					if len(is) > maxIs {
+						maxIs = len(is)
+					}
+					if stencilBufferImage == nil {
+						stencilBufferImage = s.img.RecyclableSubImage(b)
+					}
+					f.drawTrianglesShader(stencilBufferImage, vs, is, shader, stencilOp)
 				}
-				if len(is) == 0 {
-					continue
+				if stencilBufferImage != nil {
+					stencilBufferImage.Recycle()
 				}
-				if len(vs) > maxVs {
-					maxVs = len(vs)
-				}
-				if len(is) > maxIs {
-					maxIs = len(is)
-				}
-				stencilBufferImage := s.img.RecyclableSubImage(b)
-				f.drawTrianglesShader(stencilBufferImage, vs, is, shader, stencilOp)
-				stencilBufferImage.Recycle()
 			}
 		}
 	}
@@ -445,6 +474,25 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 	vs, is = vs[:0], is[:0]
 	for i := range f.paths {
 		s := &f.slots[i]
+		if s.tiled {
+			// Flush accumulated cover quads before rendering the tiled path to preserve exact
+			// blend ordering between paths.
+			if len(is) > 0 {
+				if len(vs) > maxVs {
+					maxVs = len(vs)
+				}
+				if len(is) > maxIs {
+					maxIs = len(is)
+				}
+				f.drawTrianglesShader(dst, vs, is, coverShader, coverOp)
+				vs, is = vs[:0], is[:0]
+				coverOp.Images = [len(coverOp.Images)]*ggfx.Image{}
+				sources = 0
+			}
+			vs, is, maxVs, maxIs = f.fillTiledPath(dst, i, fillShader, bezierShader, coverShader, stencilOp, vs, is, maxVs, maxIs)
+			vs, is = vs[:0], is[:0]
+			continue
+		}
 		atlasImage := s.img
 		if atlasImage == nil {
 			continue
@@ -502,17 +550,39 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 	theRenderTarget = nil
 }
 
+func needsTiling(rb image.Rectangle, aa bool, limit int) bool {
+	if rb.Empty() {
+		return false
+	}
+	w := rb.Dx()
+	if aa {
+		w *= 2
+	}
+	return w > limit || rb.Dy() > limit
+}
+
 // placeStencilBuffers places the stencil buffers of the paths: in the stencil cache, and on
 // theAtlas for the paths the cache cannot hold, or for all of them while testing without the cache.
+// Paths whose stencil buffers exceed maxStencilImageSize are marked tiled and rendered tile-by-tile
+// through a transient stencil image during the cover phase.
 func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 	now := render.Tick()
 	n := len(f.paths)
+	limit := maxStencilImageSize()
 	theRenderingBounds, theContained = setRenderingBounds(theRenderingBounds, theContained, dstBounds, f.paths, f.bounds)
 	f.slots = slices.Grow(f.slots[:0], n)[:n]
 	clear(f.slots)
+	for i := range f.slots {
+		if needsTiling(theRenderingBounds[i], f.antialias[i], limit) {
+			f.slots[i].tiled = true
+			theContained[i] = false
+		}
+	}
 	if disableStencilCacheForTesting {
 		for i := range f.slots {
-			f.slots[i].transient = true
+			if !f.slots[i].tiled {
+				f.slots[i].transient = true
+			}
 		}
 	} else {
 		theStencilCache.place(now, f.paths, theRenderingBounds, f.antialias, f.slots)
@@ -529,6 +599,130 @@ func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 		}
 		s.img, s.region, s.draw = img, b, true
 	}
+}
+
+// fillTiledPath renders path i over half-open integer tiles that each fit within
+// maxStencilImageSize, using a single transient stencil image reused across tiles.
+//
+// Winding invariance: the original path's fan and quadratic curve triangles are NEVER clipped or
+// re-closed at tile boundaries; they are translated into each tile's coordinate space with their
+// original anchors, winding directions, and AA sample phases intact, and hardware-scissored to
+// each stencil buffer half.
+func (f *fillPathsState) fillTiledPath(
+	dst *ggfx.Image,
+	i int,
+	fillShader, bezierShader, coverShader *ggfx.Shader,
+	stencilOp *ggfx.DrawTrianglesShaderOptions,
+	vs []ggfx.Vertex,
+	is []uint32,
+	maxVs, maxIs int,
+) ([]ggfx.Vertex, []uint32, int, int) {
+	path := f.paths[i]
+	visBounds := path.Bounds().Intersect(f.bounds[i]).Intersect(dst.Bounds())
+	if visBounds.Empty() {
+		return vs, is, maxVs, maxIs
+	}
+	limit := maxStencilImageSize()
+	aa := f.antialias[i]
+	tileW := limit
+	if aa {
+		tileW = max(1, limit/2)
+	}
+	tileH := max(1, limit)
+
+	maxW := min(tileW, visBounds.Dx())
+	maxH := min(tileH, visBounds.Dy())
+	stencilW := maxW
+	if aa {
+		stencilW *= 2
+	}
+	tileImg := ggfx.NewImageWithOptions(image.Rectangle{Max: image.Pt(stencilW, maxH)}, &ggfx.NewImageOptions{Unmanaged: true})
+	defer tileImg.Deallocate()
+
+	oacs := offsetAndColorsNonAA
+	stencilBuffers := 1
+	if aa {
+		oacs = offsetAndColorsAA
+		stencilBuffers = 2
+	}
+	coverOp := &ggfx.DrawTrianglesShaderOptions{}
+	coverOp.Blend = f.blend
+	coverOp.Images[0] = tileImg
+
+	hasQuads := f.hasQuads[i]
+	firstTile := true
+	for y := visBounds.Min.Y; y < visBounds.Max.Y; y += tileH {
+		y1 := min(y+tileH, visBounds.Max.Y)
+		bufH := y1 - y
+		for x := visBounds.Min.X; x < visBounds.Max.X; x += tileW {
+			x1 := min(x+tileW, visBounds.Max.X)
+			bufW := x1 - x
+			tile := image.Rect(x, y, x1, y1)
+
+			regionW := bufW
+			if aa {
+				regionW *= 2
+			}
+			region := image.Rect(0, 0, regionW, bufH)
+			if !firstTile {
+				clearSub := tileImg.RecyclableSubImage(region)
+				clearStencilImage(clearSub)
+				clearSub.Recycle()
+			}
+			firstTile = false
+
+			for k := range stencilBuffers {
+				b := stencilBuffer(region, aa, k)
+				var stencilBufferImage *ggfx.Image
+				for _, bezier := range []bool{false, true} {
+					if bezier && !hasQuads {
+						continue
+					}
+					shader := fillShader
+					if bezier {
+						shader = bezierShader
+					}
+					vs, is = vs[:0], is[:0]
+					for _, oac := range oacs {
+						if oac.imageIndex == k {
+							vs, is = appendStencilTrianglesForTile(vs, is, path, oac, tile.Min, b.Min, tile, bezier)
+						}
+					}
+					if len(is) == 0 {
+						continue
+					}
+					if len(vs) > maxVs {
+						maxVs = len(vs)
+					}
+					if len(is) > maxIs {
+						maxIs = len(is)
+					}
+					if stencilBufferImage == nil {
+						stencilBufferImage = tileImg.RecyclableSubImage(b)
+					}
+					f.drawTrianglesShader(stencilBufferImage, vs, is, shader, stencilOp)
+				}
+				if stencilBufferImage != nil {
+					stencilBufferImage.Recycle()
+				}
+			}
+
+			srcRegion := stencilBuffer(region, aa, 0)
+			var offsetX float32
+			if aa {
+				offsetX = float32(bufW)
+			}
+			vs, is = f.appendCoverQuadForRect(vs[:0], is[:0], i, tile, srcRegion, offsetX, 0, 0)
+			if len(vs) > maxVs {
+				maxVs = len(vs)
+			}
+			if len(is) > maxIs {
+				maxIs = len(is)
+			}
+			f.drawTrianglesShader(dst, vs, is, coverShader, coverOp)
+		}
+	}
+	return vs, is, maxVs, maxIs
 }
 
 // theVertices and theIndices are the buffers fillPaths reuses. A batch holds the triangles of all the
@@ -688,6 +882,82 @@ func appendStencilTriangles(vs []ggfx.Vertex, is []uint32, path *Path, oac offse
 	return vs, is
 }
 
+// triMayOverlapTile reports whether the triangle (a, b, c), conservatively expanded by 1px to
+// account for AA sample offsets (at most 7/16 px) and float rounding, overlaps tile.
+func triMayOverlapTile(a, b, c point, tile image.Rectangle) bool {
+	minX := float64(min(a.x, b.x, c.x))
+	maxX := float64(max(a.x, b.x, c.x))
+	minY := float64(min(a.y, b.y, c.y))
+	maxY := float64(max(a.y, b.y, c.y))
+	return maxX >= float64(tile.Min.X)-1 &&
+		minX <= float64(tile.Max.X)+1 &&
+		maxY >= float64(tile.Min.Y)-1 &&
+		minY <= float64(tile.Max.Y)+1
+}
+
+// appendStencilTrianglesForTile appends the original fan or quadratic curve triangles of path for
+// sample oac, translated from tile origin pp to stencil buffer origin, preserving original anchors
+// and winding directions. Triangles whose sample-expanded AABB is disjoint from tile are skipped.
+func appendStencilTrianglesForTile(vs []ggfx.Vertex, is []uint32, path *Path, oac offsetAndColor, pp, origin image.Point, tile image.Rectangle, bezier bool) ([]ggfx.Vertex, []uint32) {
+	px, py := float32(pp.X), float32(pp.Y)
+	ox, oy := float32(origin.X), float32(origin.Y)
+	vertex := func(p point) ggfx.Vertex {
+		return ggfx.Vertex{
+			DstX:   (p.x - px) + oac.offsetX + ox,
+			DstY:   (p.y - py) + oac.offsetY + oy,
+			ColorR: oac.colorR,
+			ColorG: oac.colorG,
+			ColorB: oac.colorB,
+			ColorA: oac.colorA,
+		}
+	}
+
+	for i := range path.subPaths {
+		subPath := &path.subPaths[i]
+		if !subPath.isValid() {
+			continue
+		}
+
+		cur := subPath.start
+		if bezier {
+			for _, op := range subPath.ops {
+				switch op.typ {
+				case opTypeLineTo:
+					cur = op.p1
+				case opTypeQuadTo:
+					if triMayOverlapTile(cur, op.p1, op.p2, tile) {
+						idx := uint32(len(vs))
+						v0, v1, v2 := vertex(cur), vertex(op.p1), vertex(op.p2)
+						v1.Custom0 = 0.5
+						v2.Custom0, v2.Custom1 = 1, 1
+						vs = append(vs, v0, v1, v2)
+						is = append(is, idx, idx+1, idx+2)
+					}
+					cur = op.p2
+				}
+			}
+			continue
+		}
+
+		if len(subPath.ops) < 2 {
+			continue
+		}
+		anchor := subPath.start
+		prev := subPath.endAtOp(0)
+		for k := 1; k < len(subPath.ops); k++ {
+			next := subPath.endAtOp(k)
+			if triMayOverlapTile(prev, anchor, next, tile) {
+				idx := uint32(len(vs))
+				// Same winding order (prev, anchor, next) as appendStencilTriangles.
+				vs = append(vs, vertex(prev), vertex(anchor), vertex(next))
+				is = append(is, idx, idx+1, idx+2)
+			}
+			prev = next
+		}
+	}
+	return vs, is
+}
+
 // appendCoverQuad appends the quad that renders the stencil buffer of path i, at srcRegion on its
 // stencil image, to dst with the path's color, cut to clip. (offsetX, offsetY) is the offset to the
 // second stencil buffer for antialiasing, and source the index of the stencil image in the draw's
@@ -704,6 +974,10 @@ func (f *fillPathsState) appendCoverQuad(vs []ggfx.Vertex, is []uint32, dst *ggf
 	}
 	// The source moves with the cut edges, so that every pixel samples what it did.
 	s := image.Rectangle{Min: srcRegion.Min.Add(c.Min.Sub(d.Min)), Max: srcRegion.Max.Sub(d.Max.Sub(c.Max))}
+	return f.appendCoverQuadForRect(vs, is, i, c, s, offsetX, offsetY, source)
+}
+
+func (f *fillPathsState) appendCoverQuadForRect(vs []ggfx.Vertex, is []uint32, i int, c, s image.Rectangle, offsetX, offsetY float32, source int) ([]ggfx.Vertex, []uint32) {
 	clr := f.colors[i]
 	var mode float32
 	if f.fillRules[i] == FillRuleEvenOdd {

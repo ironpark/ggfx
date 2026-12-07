@@ -123,7 +123,9 @@ type stencilCache struct {
 	seen [1 << stencilSeenBits]stencilSeen
 	// flush counts the flushes placing paths in the cache.
 	flush uint64
-	bytes atomic.Int64
+	// pinnedBytes is the total backing size in bytes of pages referenced by the current flush.
+	pinnedBytes int64
+	bytes       atomic.Int64
 	// key is the key of the path being placed, reused so that a lookup allocates nothing.
 	key     []uint32
 	keyPeak recent.Peak
@@ -142,6 +144,12 @@ type stencilSlot struct {
 	draw bool
 	// transient reports whether the path is on theAtlas, for this flush only.
 	transient bool
+	// tiled reports whether the path exceeds the stencil image size limit and is rendered tile by tile.
+	tiled bool
+}
+
+func pageBytes(size image.Point) int64 {
+	return 4 * int64(size.X) * int64(size.Y)
 }
 
 // buffer returns the k-th stencil buffer of the slot.
@@ -170,9 +178,15 @@ func stencilBuffer(region image.Rectangle, antialias bool, k int) image.Rectangl
 // hold is marked transient.
 func (c *stencilCache) place(now int64, paths []*Path, rbs []image.Rectangle, antialias []bool, slots []stencilSlot) {
 	c.flush++
+	c.pinnedBytes = 0
 	c.expire(now)
+	limit := maxStencilImageSize()
+	maxRegionSize := min(stencilMaxRegionSize, limit)
 	var maxKeyLen int
 	for i, p := range paths {
+		if slots[i].tiled {
+			continue
+		}
 		rb := rbs[i]
 		if rb.Empty() {
 			continue
@@ -183,7 +197,7 @@ func (c *stencilCache) place(now int64, paths []*Path, rbs []image.Rectangle, an
 			s.X *= 2
 		}
 		slot := &slots[i]
-		if s.X > stencilMaxRegionSize || s.Y > stencilMaxRegionSize || 4*int64(s.X)*int64(s.Y) > stencilMaxRegionBytes {
+		if s.X > maxRegionSize || s.Y > maxRegionSize || pageBytes(s) > stencilMaxRegionBytes {
 			slot.transient = true
 			continue
 		}
@@ -220,13 +234,21 @@ func (c *stencilCache) place(now int64, paths []*Path, rbs []image.Rectangle, an
 			slot.draw = true
 		}
 		// A page used by this flush is never evicted by it.
-		e.page.flush, e.page.frame = c.flush, now
+		c.pinPage(e.page, now)
 		slot.img, slot.region = e.page.img, e.region
 	}
 	if maxKeyLen > 0 {
 		c.keyPeak.Observe(maxKeyLen)
 	}
 	c.oversizedKey.Store(cap(c.key) > maxRetainedStencilKeyCap)
+}
+
+func (c *stencilCache) pinPage(pg *stencilPage, now int64) {
+	if pg.flush != c.flush {
+		pg.flush = c.flush
+		c.pinnedBytes += pageBytes(pg.size)
+	}
+	pg.frame = now
 }
 
 // admit reports whether a key missed with hash h at time now was missed in this frame or the last.
@@ -257,6 +279,29 @@ func (c *stencilCache) lookup(h uint64, key []uint32) *stencilEntry {
 	return nil
 }
 
+func canReuseStencilPage(pg *stencilPage, s image.Point) bool {
+	if s.X > pg.size.X || s.Y > pg.size.Y {
+		return false
+	}
+	// Avoid reusing an oversized dedicated page (> stencilPageMaxSize) for a much smaller path,
+	// which would otherwise pin a large GPU texture for small paths.
+	if pg.size.X > stencilPageMaxSize || pg.size.Y > stencilPageMaxSize {
+		return (s.X > stencilPageMaxSize || s.Y > stencilPageMaxSize) &&
+			int64(pg.size.X)*int64(pg.size.Y) <= recent.ShrinkFactor*int64(s.X)*int64(s.Y)
+	}
+	return true
+}
+
+func minNewPageSize(s image.Point, limit int) image.Point {
+	maxPage := min(stencilPageMaxSize, limit)
+	if s.X <= maxPage && s.Y <= maxPage {
+		minPage := min(stencilPageMinSize, maxPage)
+		fit := min(maxPage, max(minPage, recent.NextPowerOf2(max(s.X, s.Y))))
+		return image.Pt(fit, fit)
+	}
+	return s
+}
+
 // alloc allocates a region of size s at time now, evicting pages if needed. It returns nil if
 // only the pages this flush uses could make room.
 func (c *stencilCache) alloc(now int64, s image.Point) *stencilEntry {
@@ -264,6 +309,31 @@ func (c *stencilCache) alloc(now int64, s image.Point) *stencilEntry {
 		if r, ok := pg.alloc(s); ok {
 			return c.newEntry(pg, r)
 		}
+	}
+	limit := maxStencilImageSize()
+	if s.X > limit || s.Y > limit {
+		return nil
+	}
+	newActualPageBytes := pageBytes(minNewPageSize(s, limit))
+	if c.pinnedBytes+newActualPageBytes > stencilCacheMaxBytes {
+		// Even evicting every unpinned page could not make room for a newly allocated page.
+		// Only a single reusable unpinned victim can satisfy this allocation; otherwise bail out
+		// immediately without churn-evicting unpinned cache pages.
+		victim := c.leastRecentlyUsed(func(pg *stencilPage) bool {
+			return pg.frame < now-1 && canReuseStencilPage(pg, s)
+		})
+		if victim == nil {
+			victim = c.leastRecentlyUsed(func(pg *stencilPage) bool {
+				return pg.flush != c.flush && canReuseStencilPage(pg, s)
+			})
+		}
+		if victim == nil {
+			return nil
+		}
+		c.evict(victim)
+		clearStencilImage(victim.img)
+		r, _ := victim.alloc(s)
+		return c.newEntry(victim, r)
 	}
 	for {
 		// A page no flush of this or the last frame used goes first: its paths are likely gone,
@@ -281,14 +351,7 @@ func (c *stencilCache) alloc(now int64, s image.Point) *stencilEntry {
 				return nil
 			}
 		}
-		// Reuse the victim page in place if s fits, unless the victim is an oversized dedicated
-		// page (> stencilPageMaxSize) and s is much smaller, which would otherwise pin a large GPU
-		// texture for small paths.
-		victimOversized := victim.size.X > stencilPageMaxSize || victim.size.Y > stencilPageMaxSize
-		canReuse := s.X <= victim.size.X && s.Y <= victim.size.Y &&
-			(!victimOversized || ((s.X > stencilPageMaxSize || s.Y > stencilPageMaxSize) &&
-				int64(victim.size.X)*int64(victim.size.Y) <= recent.ShrinkFactor*int64(s.X)*int64(s.Y)))
-		if canReuse {
+		if canReuseStencilPage(victim, s) {
 			c.evict(victim)
 			clearStencilImage(victim.img)
 			r, _ := victim.alloc(s)
@@ -311,13 +374,18 @@ func (c *stencilCache) leastRecentlyUsed(ok func(pg *stencilPage) bool) *stencil
 // newPage allocates a page that can hold a region of size s, or returns nil if the cache has no
 // room for it.
 func (c *stencilCache) newPage(s image.Point) *stencilPage {
+	limit := maxStencilImageSize()
+	if s.X > limit || s.Y > limit {
+		return nil
+	}
 	size := s
-	if s.X <= stencilPageMaxSize && s.Y <= stencilPageMaxSize {
-		fit := max(stencilPageMinSize, recent.NextPowerOf2(max(s.X, s.Y)))
+	maxPage := min(stencilPageMaxSize, limit)
+	if s.X <= maxPage && s.Y <= maxPage {
+		fit := minNewPageSize(s, limit).X
 		n := fit
 		for _, pg := range c.pages {
-			if pg.size.X <= stencilPageMaxSize && pg.size.X == pg.size.Y {
-				n = max(n, min(stencilPageMaxSize, 2*pg.size.X))
+			if pg.size.X <= maxPage && pg.size.X == pg.size.Y {
+				n = max(n, min(maxPage, 2*pg.size.X))
 			}
 		}
 		// A smaller page than the growth wants may still fit in.
@@ -326,7 +394,7 @@ func (c *stencilCache) newPage(s image.Point) *stencilPage {
 		}
 		size = image.Pt(n, n)
 	}
-	bytes := 4 * int64(size.X) * int64(size.Y)
+	bytes := pageBytes(size)
 	if c.bytes.Load()+bytes > stencilCacheMaxBytes {
 		return nil
 	}
@@ -397,7 +465,7 @@ func (c *stencilCache) unlink(e *stencilEntry) {
 func (c *stencilCache) remove(pg *stencilPage) {
 	c.evict(pg)
 	pg.img.Deallocate()
-	c.bytes.Add(-4 * int64(pg.size.X) * int64(pg.size.Y))
+	c.bytes.Add(-pageBytes(pg.size))
 	i := slices.Index(c.pages, pg)
 	c.pages = slices.Delete(c.pages, i, i+1)
 }
@@ -454,6 +522,7 @@ func (c *stencilCache) dispose() {
 	}
 	c.free = nil
 	c.entries = nil
+	c.pinnedBytes = 0
 	c.key = nil
 	c.keyPeak = recent.Peak{}
 	c.oversizedKey.Store(false)

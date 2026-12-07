@@ -172,9 +172,18 @@ func (i *Image) Deallocate() {
 	if i.isSubImage() {
 		return
 	}
-	i.flushPending()
+	i.discardPending()
 	i.image.Deallocate()
 	i.clearPending()
+}
+
+// discardPending cancels the image's pending work, if any, without running it. The work empties
+// the slot itself under its own lock so that pooled state is safely returned.
+func (i *Image) discardPending() {
+	i = originalImage(i)
+	if p := i.pendingWork(); p != nil {
+		p.DiscardPending(i)
+	}
 }
 
 // MaxImageSize returns the device-dependent maximum width and height of an image in pixels.
@@ -264,11 +273,12 @@ func init() {
 			i.addr = i
 			return i
 		},
-		Original:     originalImage,
-		SetPending:   (*Image).setPending,
-		Pending:      (*Image).pendingWork,
-		ClearPending: (*Image).clearPending,
-		Render:       func(i *Image) *render.Image { return originalImage(i).image },
+		Original:       originalImage,
+		SetPending:     (*Image).setPending,
+		Pending:        (*Image).pendingWork,
+		ClearPending:   (*Image).clearPending,
+		DiscardPending: (*Image).discardPending,
+		Render:         func(i *Image) *render.Image { return originalImage(i).image },
 	})
 }
 

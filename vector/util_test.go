@@ -113,9 +113,14 @@ func TestCircleVertexCount(t *testing.T) {
 			name: "zero",
 		},
 		{
+			name:   "tiny positive",
+			radius: 1e-6,
+			want:   4,
+		},
+		{
 			name:   "small",
 			radius: 0.5,
-			want:   2,
+			want:   4,
 		},
 		{
 			name:   "ordinary",
@@ -290,5 +295,88 @@ func TestStrokePathNilAndDegenerateUtils(t *testing.T) {
 				t.Fatalf("StrokeRect negative mismatch at (%d,%d): got %v, want %v", x, y, dstNeg.At(x, y), dstPos.At(x, y))
 			}
 		}
+	}
+}
+
+func TestNonAANumericalStabilityAndTinyCircles(t *testing.T) {
+	nan := float32(math.NaN())
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+	big := float32(3e38) // big + big overflows float32 to +Inf
+
+	dst := ggfx.NewImage(32, 32)
+	defer dst.Deallocate()
+
+	// All non-finite and float32-overflowing non-AA calls must safely draw nothing without panic.
+	badVals := []float32{nan, posInf, negInf}
+	for _, bad := range badVals {
+		vector.StrokeLine(dst, bad, 4, 28, 4, 2, color.White, false)
+		vector.StrokeLine(dst, 4, bad, 28, 4, 2, color.White, false)
+		vector.StrokeLine(dst, 4, 4, bad, 4, 2, color.White, false)
+		vector.StrokeLine(dst, 4, 4, 28, bad, 2, color.White, false)
+		vector.StrokeLine(dst, 4, 4, 28, 4, bad, color.White, false)
+
+		vector.FillRect(dst, bad, 4, 10, 10, color.White, false)
+		vector.FillRect(dst, 4, bad, 10, 10, color.White, false)
+		vector.FillRect(dst, 4, 4, bad, 10, color.White, false)
+		vector.FillRect(dst, 4, 4, 10, bad, color.White, false)
+
+		vector.StrokeRect(dst, bad, 4, 10, 10, 2, color.White, false)
+		vector.StrokeRect(dst, 4, bad, 10, 10, 2, color.White, false)
+		vector.StrokeRect(dst, 4, 4, bad, 10, 2, color.White, false)
+		vector.StrokeRect(dst, 4, 4, 10, bad, 2, color.White, false)
+		vector.StrokeRect(dst, 4, 4, 10, 10, bad, color.White, false)
+
+		vector.FillCircle(dst, bad, 16, 8, color.White, false)
+		vector.FillCircle(dst, 16, bad, 8, color.White, false)
+		vector.FillCircle(dst, 16, 16, bad, color.White, false)
+
+		vector.StrokeCircle(dst, bad, 16, 8, 2, color.White, false)
+		vector.StrokeCircle(dst, 16, bad, 8, 2, color.White, false)
+		vector.StrokeCircle(dst, 16, 16, bad, 2, color.White, false)
+		vector.StrokeCircle(dst, 16, 16, 8, bad, color.White, false)
+	}
+
+	// Intermediate float32 overflow cases: x+width, cx±r, r+strokeWidth/2, x1-x0.
+	vector.StrokeLine(dst, -big, 16, big, 16, 4, color.White, false)
+	vector.StrokeLine(dst, 16, -big, 16, big, 4, color.White, false)
+	vector.FillRect(dst, big, 0, big, 10, color.White, false)
+	vector.FillRect(dst, 0, big, 10, big, color.White, false)
+	vector.FillRect(dst, 4, 4, 0, 10, color.White, false)
+	vector.FillRect(dst, 4, 4, 10, 0, color.White, false)
+	vector.StrokeRect(dst, big, 0, big, 10, 4, color.White, false)
+	vector.StrokeRect(dst, -big, 0, -big, 10, 4, color.White, false)
+	vector.StrokeRect(dst, 0, 0, big, 10, big, color.White, false)
+	vector.FillCircle(dst, big, 16, big, color.White, false)
+	vector.FillCircle(dst, -big, 16, big, color.White, false)
+	vector.FillCircle(dst, 16, big, big, color.White, false)
+	vector.StrokeCircle(dst, 16, 16, big, big, color.White, false)
+	vector.StrokeCircle(dst, big, 16, big/2, big, color.White, false)
+
+	for y := range 32 {
+		for x := range 32 {
+			if got := dst.At(x, y).(color.RGBA); got != (color.RGBA{}) {
+				t.Fatalf("non-finite/overflow non-AA call drew pixel at (%d,%d): %v", x, y, got)
+			}
+		}
+	}
+
+	// Tiny positive circles must have >= 4 vertices and draw cleanly (r=0.8 covers center pixel).
+	if got := vector.CircleVertexCount(math.SmallestNonzeroFloat32); got != 4 {
+		t.Errorf("CircleVertexCount(SmallestNonzeroFloat32) = %d, want 4", got)
+	}
+	if got := vector.CircleVertexCount(0.5); got != 4 {
+		t.Errorf("CircleVertexCount(0.5) = %d, want 4", got)
+	}
+	vector.FillCircle(dst, 16.5, 16.5, 0.8, color.White, false)
+	if got, want := dst.At(16, 16), (color.RGBA{0xff, 0xff, 0xff, 0xff}); got != want {
+		t.Errorf("tiny non-AA FillCircle center pixel = %v, want %v", got, want)
+	}
+
+	dst2 := ggfx.NewImage(32, 32)
+	defer dst2.Deallocate()
+	vector.StrokeCircle(dst2, 16.5, 16.5, 0.4, 1.0, color.White, false)
+	if got, want := dst2.At(16, 16), (color.RGBA{0xff, 0xff, 0xff, 0xff}); got != want {
+		t.Errorf("tiny non-AA StrokeCircle center pixel = %v, want %v", got, want)
 	}
 }

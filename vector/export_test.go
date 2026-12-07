@@ -19,6 +19,7 @@ import (
 	"image"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/internal/recent"
@@ -75,6 +76,66 @@ func HasPendingPaths(dst *ggfx.Image) bool {
 	theFillPathM.Lock()
 	defer theFillPathM.Unlock()
 	return imageHooks.Pending(dst) != nil
+}
+
+// PendingStateAddr returns the address of the pending fillPathsState on dst, or 0 if none.
+func PendingStateAddr(dst *ggfx.Image) uintptr {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	p := imageHooks.Pending(dst)
+	if p == nil {
+		return 0
+	}
+	return uintptr(unsafe.Pointer(p.(*fillPathsState)))
+}
+
+// DiscardPendingForTesting invokes the bridge DiscardPending hook on dst.
+func DiscardPendingForTesting(dst *ggfx.Image) {
+	imageHooks.DiscardPending(dst)
+}
+
+// SetMaxStencilImageSizeForTesting overrides the maximum stencil image dimension (width and
+// height) in tests. Pass 0 to restore the default (ggfx.MaxImageSize() or 4093 fallback).
+func SetMaxStencilImageSizeForTesting(limit int) {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	maxStencilImageSizeForTesting = limit
+}
+
+// StencilCachePinnedBytes returns the byte count of stencil cache pages pinned by the last flush.
+func StencilCachePinnedBytes() int64 {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return theStencilCache.pinnedBytes
+}
+
+// StencilAtlasImageSizes returns the sizes of the shared transient stencil atlas images currently kept.
+func StencilAtlasImageSizes() []image.Point {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	var sizes []image.Point
+	for _, img := range theAtlas.images {
+		if img != nil {
+			sizes = append(sizes, img.Bounds().Size())
+		}
+	}
+	return sizes
+}
+
+// ResetStencilAtlas deallocates all images held by the shared transient stencil atlas.
+func ResetStencilAtlas() {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	theAtlas.dispose()
+}
+
+// AASampleOffsets returns the 8 antialiasing sample offsets used by stencil rendering.
+func AASampleOffsets() [][2]float64 {
+	out := make([][2]float64, len(offsetAndColorsAA))
+	for i, oac := range offsetAndColorsAA {
+		out[i] = [2]float64{float64(oac.offsetX), float64(oac.offsetY)}
+	}
+	return out
 }
 
 func CircleVertexCount(radius float32) int {

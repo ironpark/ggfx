@@ -77,6 +77,25 @@ func (p *sizePeak) peak() image.Point {
 	return image.Pt(p.x.Max(), p.y.Max())
 }
 
+// defaultMaxStencilImageSize is the conservative upper bound used for stencil images before the
+// graphics driver reports a non-zero ggfx.MaxImageSize.
+const defaultMaxStencilImageSize = 4093
+
+// maxStencilImageSizeForTesting overrides the maximum stencil image size in tests when > 0.
+// Protected by theFillPathM.
+var maxStencilImageSizeForTesting int
+
+// maxStencilImageSize returns the maximum width and height allowed for stencil images.
+func maxStencilImageSize() int {
+	if maxStencilImageSizeForTesting > 0 {
+		return maxStencilImageSizeForTesting
+	}
+	if limit := ggfx.MaxImageSize(); limit > 0 {
+		return limit
+	}
+	return defaultMaxStencilImageSize
+}
+
 // roundUpAtlasSize returns the smallest power of 1.5 not less than size, rounded up, and 16 at least.
 func roundUpAtlasSize(size int) int {
 	if size < 16 {
@@ -147,13 +166,14 @@ func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectang
 		}
 	}
 
+	limit := maxStencilImageSize()
 	w, h := roundUp16(dstBounds.Dx()), roundUp16(dstBounds.Dy())
 	// For antialiasing, doubled regions in the X direction are used.
 	if hasAA {
 		w *= 2
 	}
-	// Use 2^n - 1, as a region in internal/atlas has 1px padding.
-	maxImageSize := max(4093, w, h)
+	// Use 2^n - 1, as a region in internal/atlas has 1px padding, capped by the device limit.
+	maxImageSize := min(limit, max(defaultMaxStencilImageSize, w, h))
 
 	if !found {
 		// No image is needed, but the images kept still age.
@@ -258,6 +278,8 @@ func (a *atlas) ensureImages(now int64, count int, maxImageSize int) {
 		if img != nil {
 			cur := img.Bounds().Size()
 			switch {
+			case cur.X > maxImageSize || cur.Y > maxImageSize:
+				// Exceeds the current image size limit.
 			case cur.X < s.X || cur.Y < s.Y:
 				// Too small. Keep a larger dimension, so that sizes alternating between wide
 				// and tall ones settle on an image fitting both.

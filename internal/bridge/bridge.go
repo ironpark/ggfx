@@ -39,6 +39,9 @@ type ImageHooks[I any] struct {
 	// ClearPending empties the pending slot of img.
 	ClearPending func(img I)
 
+	// DiscardPending cancels the pending work of img without running it.
+	DiscardPending func(img I)
+
 	// Render returns the renderer's image of img's original image, for ggfx/remote, whose replay
 	// draws to an image of the viewer's with the driver directly.
 	Render func(img I) *render.Image
@@ -51,6 +54,11 @@ type Pending[I any] interface {
 	// FlushPending does, before it uses img, as the use would run it again. It may find the
 	// slot holding something else, or nothing, when another use of img flushed it first.
 	FlushPending(img I)
+
+	// DiscardPending cancels the pending work on img, the original image, without running it.
+	// The image does not empty its slot: DiscardPending does under its own lock, if it is still
+	// img's, and returns any pooled state.
+	DiscardPending(img I)
 }
 
 // hooks is the *ImageHooks[*ggfx.Image] ggfx set.

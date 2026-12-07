@@ -57,9 +57,12 @@ func useCachedVerticesAndIndicesForUtil(fn func([]ggfx.Vertex, []uint32) (vs []g
 }
 
 func circleVertexCount(r float32) int {
-	const maxCircleVertexCount = 8192
+	const (
+		minCircleVertexCount = 4
+		maxCircleVertexCount = 8192
+	)
 
-	if !(r > 0) || math.IsInf(float64(r), 0) {
+	if !isRegularF32(r) || r <= 0 {
 		return 0
 	}
 
@@ -68,7 +71,17 @@ func circleVertexCount(r float32) int {
 	if float64(r) >= maxCircleVertexCount/math.Pi {
 		return maxCircleVertexCount
 	}
-	return int(math.Ceil(math.Pi * float64(r)))
+	return max(minCircleVertexCount, int(math.Ceil(math.Pi*float64(r))))
+}
+
+func isFiniteGeoMUnitSquare(g *ggfx.GeoM) bool {
+	for _, pt := range [4][2]float64{{0, 0}, {1, 0}, {0, 1}, {1, 1}} {
+		x, y := g.Apply(pt[0], pt[1])
+		if !isRegularF32(float32(x)) || !isRegularF32(float32(y)) {
+			return false
+		}
+	}
+	return true
 }
 
 var (
@@ -98,16 +111,30 @@ func StrokeLine(dst *ggfx.Image, x0, y0, x1, y1 float32, strokeWidth float32, cl
 		return
 	}
 
+	if !isRegularF32(x0) || !isRegularF32(y0) || !isRegularF32(x1) || !isRegularF32(y1) || !isRegularF32(strokeWidth) {
+		return
+	}
 	if strokeWidth <= 0 || (x0 == x1 && y0 == y1) {
+		return
+	}
+	dx, dy := x1-x0, y1-y0
+	if !isRegularF32(dx) || !isRegularF32(dy) {
+		return
+	}
+	length := math.Hypot(float64(dx), float64(dy))
+	if !isRegularF32(float32(length)) || length == 0 {
 		return
 	}
 
 	// Use a regular DrawImage for batching.
 	op := &ggfx.DrawImageOptions{}
-	op.GeoM.Scale(math.Hypot(float64(x1-x0), float64(y1-y0)), float64(strokeWidth))
+	op.GeoM.Scale(length, float64(strokeWidth))
 	op.GeoM.Translate(0, -float64(strokeWidth)/2)
-	op.GeoM.Rotate(math.Atan2(float64(y1-y0), float64(x1-x0)))
+	op.GeoM.Rotate(math.Atan2(float64(dy), float64(dx)))
 	op.GeoM.Translate(float64(x0), float64(y0))
+	if !isFiniteGeoMUnitSquare(&op.GeoM) {
+		return
+	}
 	op.ColorScale.ScaleWithColor(clr)
 	dst.DrawImage(whiteSubImage, op)
 }
@@ -128,6 +155,16 @@ func FillRect(dst *ggfx.Image, x, y, width, height float32, clr color.Color, ant
 		drawOp.AntiAlias = true
 		drawOp.ColorScale.ScaleWithColor(clr)
 		FillPath(dst, path, nil, drawOp)
+		return
+	}
+
+	if !isRegularF32(x) || !isRegularF32(y) || !isRegularF32(width) || !isRegularF32(height) {
+		return
+	}
+	if width == 0 || height == 0 {
+		return
+	}
+	if !isRegularF32(x+width) || !isRegularF32(y+height) {
 		return
 	}
 
@@ -162,7 +199,13 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		return
 	}
 
+	if !isRegularF32(x) || !isRegularF32(y) || !isRegularF32(width) || !isRegularF32(height) || !isRegularF32(strokeWidth) {
+		return
+	}
 	if strokeWidth <= 0 || (width == 0 && height == 0) {
+		return
+	}
+	if !isRegularF32(x+width) || !isRegularF32(y+height) {
 		return
 	}
 	if width < 0 {
@@ -174,8 +217,20 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		height = -height
 	}
 
+	half := strokeWidth / 2
+	left := x - half
+	top := y - half
+	outerW := width + strokeWidth
+	outerH := height + strokeWidth
+	if !isRegularF32(left) || !isRegularF32(top) || !isRegularF32(outerW) || !isRegularF32(outerH) ||
+		!isRegularF32(left+outerW) || !isRegularF32(top+outerH) ||
+		!isRegularF32(x+width+half) || !isRegularF32(y+height+half) ||
+		!isRegularF32(x+width-half) || !isRegularF32(y+height-half) || !isRegularF32(y+half) {
+		return
+	}
+
 	if strokeWidth >= width || strokeWidth >= height {
-		FillRect(dst, x-strokeWidth/2, y-strokeWidth/2, width+strokeWidth, height+strokeWidth, clr, false)
+		FillRect(dst, left, top, outerW, outerH, clr, false)
 		return
 	}
 
@@ -183,8 +238,8 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 	{
 		// Render the top side.
 		op := &ggfx.DrawImageOptions{}
-		op.GeoM.Scale(float64(width+strokeWidth), float64(strokeWidth))
-		op.GeoM.Translate(float64(x-strokeWidth/2), float64(y-strokeWidth/2))
+		op.GeoM.Scale(float64(outerW), float64(strokeWidth))
+		op.GeoM.Translate(float64(left), float64(top))
 		op.ColorScale.ScaleWithColor(clr)
 		dst.DrawImage(whiteSubImage, op)
 	}
@@ -192,7 +247,7 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		// Render the left side.
 		op := &ggfx.DrawImageOptions{}
 		op.GeoM.Scale(float64(strokeWidth), float64(height-strokeWidth))
-		op.GeoM.Translate(float64(x-strokeWidth/2), float64(y+strokeWidth/2))
+		op.GeoM.Translate(float64(left), float64(y+half))
 		op.ColorScale.ScaleWithColor(clr)
 		dst.DrawImage(whiteSubImage, op)
 	}
@@ -200,15 +255,15 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		// Render the right side.
 		op := &ggfx.DrawImageOptions{}
 		op.GeoM.Scale(float64(strokeWidth), float64(height-strokeWidth))
-		op.GeoM.Translate(float64(x+width-strokeWidth/2), float64(y+strokeWidth/2))
+		op.GeoM.Translate(float64(x+width-half), float64(y+half))
 		op.ColorScale.ScaleWithColor(clr)
 		dst.DrawImage(whiteSubImage, op)
 	}
 	{
 		// Render the bottom side.
 		op := &ggfx.DrawImageOptions{}
-		op.GeoM.Scale(float64(width+strokeWidth), float64(strokeWidth))
-		op.GeoM.Translate(float64(x-strokeWidth/2), float64(y+height-strokeWidth/2))
+		op.GeoM.Scale(float64(outerW), float64(strokeWidth))
+		op.GeoM.Translate(float64(left), float64(y+height-half))
 		op.ColorScale.ScaleWithColor(clr)
 		dst.DrawImage(whiteSubImage, op)
 	}
@@ -230,6 +285,12 @@ func FillCircle(dst *ggfx.Image, cx, cy, r float32, clr color.Color, antialias b
 		return
 	}
 
+	if !isRegularF32(cx) || !isRegularF32(cy) || !isRegularF32(r) {
+		return
+	}
+	if !isRegularF32(cx+r) || !isRegularF32(cx-r) || !isRegularF32(cy+r) || !isRegularF32(cy-r) {
+		return
+	}
 	count := circleVertexCount(r)
 	if count == 0 {
 		return
@@ -289,16 +350,26 @@ func StrokeCircle(dst *ggfx.Image, cx, cy, r float32, strokeWidth float32, clr c
 		return
 	}
 
-	if strokeWidth <= 0 || !(r > 0) || math.IsInf(float64(r), 0) {
+	if !isRegularF32(cx) || !isRegularF32(cy) || !isRegularF32(r) || !isRegularF32(strokeWidth) {
+		return
+	}
+	if strokeWidth <= 0 || r <= 0 {
+		return
+	}
+	half := strokeWidth / 2
+	outerR := r + half
+	if !isRegularF32(outerR) ||
+		!isRegularF32(cx+outerR) || !isRegularF32(cx-outerR) ||
+		!isRegularF32(cy+outerR) || !isRegularF32(cy-outerR) {
 		return
 	}
 
-	if strokeWidth >= 2*r {
-		FillCircle(dst, cx, cy, r+strokeWidth/2, clr, false)
+	if half >= r {
+		FillCircle(dst, cx, cy, outerR, clr, false)
 		return
 	}
 
-	count := circleVertexCount(r + strokeWidth/2)
+	count := circleVertexCount(outerR)
 	if count == 0 {
 		return
 	}

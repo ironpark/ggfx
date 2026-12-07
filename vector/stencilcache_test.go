@@ -374,3 +374,118 @@ func TestStencilCacheKeyRetainedWhileChangingAndReleasedWhenIdle(t *testing.T) {
 		t.Errorf("after idle frames: key cap is %d, want 0", got)
 	}
 }
+
+// TestStencilCachePinnedBudgetPreservesUnpinnedPages verifies that when pages already pinned by
+// the current flush plus a newly requested page exceed stencilCacheMaxBytes, and no single
+// unpinned victim page can be reused for the new size, existing unpinned pages are NOT churn-
+// evicted before falling back to the transient atlas.
+func TestStencilCachePinnedBudgetPreservesUnpinnedPages(t *testing.T) {
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+
+	dst := ggfx.NewImage(1024, 1600)
+	defer dst.Deallocate()
+
+	makeRect := func(x0, y0, x1, y1 float32) *vector.Path {
+		var p vector.Path
+		p.MoveTo(x0, y0)
+		p.LineTo(x1, y0)
+		p.LineTo(x1, y1)
+		p.LineTo(x0, y1)
+		p.Close()
+		return &p
+	}
+
+	// Small unpinned path U: 32x32 AA -> 64x32 -> cached on a 256x256 page (0.25 MiB).
+	pathU := makeRect(8, 8, 40, 40)
+	// Two large pinned paths P1, P2: 1024x1600 AA -> 2048x1600 dedicated pages (~12.5 MiB each).
+	// Make them distinct via slight horizontal inset so they get separate cache entries/pages.
+	pathP1 := makeRect(0, 0, 1024, 1600)
+	pathP2 := makeRect(0, 0, 1023.5, 1600)
+	// Third large path P3: 1024x1400 AA -> 2048x1400 (~10.9 MiB).
+	// Pinned (25.0 MiB) + P3 (10.9 MiB) = 35.9 MiB > 32 MiB, and U's 256x256 page cannot be reused.
+	pathP3 := makeRect(0, 0, 1024, 1400)
+
+	// Warm up U, P1, P2 twice so all three are cached (total ~25.25 MiB <= 32 MiB).
+	for range 2 {
+		fillPath(dst, pathU, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		fillPath(dst, pathP1, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		fillPath(dst, pathP2, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		dst.At(0, 0)
+	}
+	// Miss P3 once so it is admitted on its next fill.
+	fillPath(dst, pathP3, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	dst.At(0, 0)
+
+	pagesBefore := vector.StencilCachePageSizes()
+	if len(pagesBefore) != 3 {
+		t.Fatalf("expected 3 cached pages (U, P1, P2), got %v", pagesBefore)
+	}
+
+	// Flush P1 + P2 (pinning ~25 MiB) + P3 (admitted, needs ~10.9 MiB -> exceeds 32 MiB budget).
+	dst.Clear()
+	fillPath(dst, pathP1, color.RGBA{0x10, 0, 0, 0xff}, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	fillPath(dst, pathP2, color.RGBA{0, 0x20, 0, 0xff}, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	fillPath(dst, pathP3, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	if got, want := dst.At(512, 700), (color.RGBA{0xff, 0xff, 0xff, 0xff}); got != want {
+		t.Fatalf("P3 transient fallback pixel = %v, want %v", got, want)
+	}
+
+	// Verify pinnedBytes tracked P1 and P2 accurately.
+	wantPinned := int64(2) * 4 * 2048 * 1600
+	if got := vector.StencilCachePinnedBytes(); got != wantPinned {
+		t.Errorf("StencilCachePinnedBytes = %d, want %d", got, wantPinned)
+	}
+
+	// Verify U's unpinned 256x256 page was NOT evicted.
+	pagesAfter := vector.StencilCachePageSizes()
+	if len(pagesAfter) != 3 {
+		t.Fatalf("unpinned page was evicted on pinned-budget overflow: before=%v after=%v", pagesBefore, pagesAfter)
+	}
+
+	// Filling U again must be a steady-state cache hit (1 draw call, 0 render target switches).
+	d0, s0 := vector.DrawCallCount(), vector.RenderTargetSwitchCount()
+	fillPath(dst, pathU, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	dst.At(0, 0)
+	if d, s := vector.DrawCallCount()-d0, vector.RenderTargetSwitchCount()-s0; d != 1 || s != 0 {
+		t.Errorf("U after pinned-budget overflow: got %d draws and %d switches, want 1 and 0 (cache hit)", d, s)
+	}
+}
+
+// TestStencilCacheRespectsMaxImageSize verifies that stencil cache page backing sizes never
+// exceed the active maxStencilImageSize limit, including non-power-of-two limits.
+func TestStencilCacheRespectsMaxImageSize(t *testing.T) {
+	for _, limit := range []int{192, 300} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			vector.ResetStencilCache()
+			vector.ResetStencilAtlas()
+			vector.SetMaxStencilImageSizeForTesting(limit)
+			defer vector.SetMaxStencilImageSizeForTesting(0)
+
+			dst := ggfx.NewImage(400, 400)
+			defer dst.Deallocate()
+
+			var p vector.Path
+			p.MoveTo(10, 10)
+			p.LineTo(90, 10)
+			p.LineTo(90, 90)
+			p.LineTo(10, 90)
+			p.Close()
+
+			// Fill twice to admit and allocate a stencil cache page.
+			for range 2 {
+				fillPath(dst, &p, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+				dst.At(50, 50)
+			}
+			pages := vector.StencilCachePageSizes()
+			if len(pages) == 0 {
+				t.Fatalf("expected at least one cached page for small path")
+			}
+			for _, sz := range pages {
+				if sz.X > limit || sz.Y > limit {
+					t.Errorf("cached page size %v exceeds limit %d", sz, limit)
+				}
+			}
+		})
+	}
+}
