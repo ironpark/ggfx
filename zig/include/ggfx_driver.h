@@ -1,8 +1,77 @@
-/* ggfx_driver.h — C ABI contract for the ggfx Zig graphics driver (v1).
+/* ggfx_driver.h — C ABI contract for the ggfx Zig graphics driver (ABI v2).
  *
  * 64-bit little-endian only (amd64 / arm64).
  * All exported functions use pointer and scalar arguments only (purego compatible).
  * The driver never retains Go/caller pointers after an API call returns.
+ *
+ * =============================================================================
+ * Threading Contract
+ * =============================================================================
+ * Every exported entry point belongs to exactly one of three thread-affinity
+ * categories. Violating these rules is undefined behavior.
+ *
+ * 1. Main / host thread only (platform UI / windowing thread):
+ *    - ggfx_device_create
+ *    - ggfx_device_destroy          (must be called only after the render thread
+ *                                    has drained all pending work and exited;
+ *                                    no other API calls may be in flight)
+ *    - ggfx_surface_create
+ *    - ggfx_present_on_main_thread
+ *
+ * 2. Any-thread safe (internally synchronized via atomics or mutexes):
+ *    - ggfx_abi_version             (pure constant query; lock-free)
+ *    - ggfx_device_set_main_thread_mode
+ *    - ggfx_device_is_occluded
+ *    - ggfx_surface_set_window_state
+ *    - ggfx_surface_kept
+ *    - ggfx_debug_stats
+ *
+ * 3. Render thread single-serialized only (caller must serialize all calls
+ *    onto the single render thread):
+ *    - ggfx_submit
+ *    - ggfx_acquire_upload_arena
+ *    - ggfx_create_shader
+ *    - ggfx_read_pixels
+ *    - ggfx_finish_forced_frame
+ *
+ *    Surface resize (GGFX_OP_NEW_SCREEN_IMAGE) and surface disposal
+ *    (GGFX_OP_DISPOSE_SURFACE) are NEVER executed via direct host-thread calls;
+ *    they execute exclusively in FIFO order inside the render thread's
+ *    ggfx_submit command stream.
+ *
+ * =============================================================================
+ * Failure Taxonomy & State Invariants
+ * =============================================================================
+ * Driver errors fall into two strictly separated classes:
+ *
+ * 1. Terminal (Device-Lost — GGFX_ERR_DEVICE_LOST):
+ *    - Triggered by physical GPU removal (e.g. DXGI_ERROR_DEVICE_REMOVED /
+ *      VK_ERROR_DEVICE_LOST), post-submission GPU fence/idle wait failure, or
+ *      any commit error where partial GPU execution is uncertain.
+ *    - The driver permanently latches the device into an atomic lost state.
+ *    - Once latched, every subsequent status-returning entry point (except
+ *      ggfx_device_destroy and ggfx_debug_stats) immediately returns
+ *      GGFX_ERR_DEVICE_LOST with no side effects and without mutating output
+ *      structs; void/query functions become no-ops or return 0.
+ *    - Only ggfx_device_destroy is valid for teardown.
+ *
+ * 2. Recoverable (Non-Terminal):
+ *    - Includes GGFX_ERR_OUT_OF_MEMORY, GGFX_ERR_SURFACE_LOST,
+ *      GGFX_ERR_MALFORMED_BATCH, GGFX_ERR_INVALID_ARGUMENT,
+ *      GGFX_ERR_UNKNOWN_HANDLE, GGFX_ERR_DUPLICATE_HANDLE,
+ *      GGFX_ERR_SHADER_COMPILE, and GGFX_ERR_UNSUPPORTED.
+ *    - Does NOT latch device-lost; the device remains usable for subsequent
+ *      calls and frames.
+ *    - On batch failure, uncommitted GPU command buffers and active vertex
+ *      bindings are aborted. Callers must treat handles created in the failed
+ *      batch as failed/unusable and must preserve and re-queue any unexecuted
+ *      GGFX_OP_DISPOSE_* commands (disposal of an unknown handle is idempotent
+ *      in the replayer) to prevent live-device resource leaks.
+ *    - GGFX_ERR_SURFACE_LOST indicates a transient swapchain/drawable loss
+ *      recoverable by recreating/resizing the screen image on a later frame.
+ *    - GGFX_ERR_LEAK_DETECTED is returned exclusively by ggfx_device_destroy
+ *      (in Debug/ReleaseSafe builds) when driver-owned heap allocations remain
+ *      unfreed at device teardown.
  */
 #ifndef GGFX_DRIVER_H
 #define GGFX_DRIVER_H
@@ -16,7 +85,31 @@ extern "C" {
 
 #define GGFX_DRIVER_ABI_VERSION 2u
 
-/* Status codes */
+/* Status codes
+ *
+ * Terminal:
+ *   GGFX_ERR_DEVICE_LOST         — Permanently latches device-lost state; only
+ *                                  ggfx_device_destroy (and ggfx_debug_stats)
+ *                                  remain valid afterward.
+ *
+ * Recoverable (device stays alive; uncommitted batch state is aborted):
+ *   GGFX_ERR_INVALID_ARGUMENT    — Null/bad arguments or out-of-range parameters.
+ *   GGFX_ERR_ABI_MISMATCH        — Caller ABI version != GGFX_DRIVER_ABI_VERSION.
+ *   GGFX_ERR_BACKEND_UNAVAILABLE — Requested backend could not be initialized.
+ *   GGFX_ERR_OUT_OF_MEMORY       — Host or GPU allocation failure (may also latch
+ *                                  device-lost if raised after uncertain submit).
+ *   GGFX_ERR_UNKNOWN_HANDLE      — Referenced image/shader/surface ID not live.
+ *   GGFX_ERR_DUPLICATE_HANDLE    — Created image/shader/surface ID already live.
+ *   GGFX_ERR_SHADER_COMPILE      — Backend shader compilation / pipeline error.
+ *   GGFX_ERR_UNSUPPORTED         — Operation unsupported by active backend/target.
+ *   GGFX_ERR_MALFORMED_BATCH     — Invalid batch header, alignment, size, or bounds.
+ *   GGFX_ERR_SURFACE_LOST        — Swapchain/drawable lost; recreate on next frame.
+ *   GGFX_ERR_INTERNAL            — Unexpected internal driver error.
+ *
+ * Teardown diagnostic:
+ *   GGFX_ERR_LEAK_DETECTED       — Returned only by ggfx_device_destroy in
+ *                                  Debug/ReleaseSafe builds if allocations leaked.
+ */
 typedef int32_t GgfxStatus;
 enum {
     GGFX_OK                      = 0,
@@ -373,22 +466,65 @@ typedef struct GgfxCmdSetDamage {
     /* Followed by GgfxRect[count] (0 if count == GGFX_DAMAGE_FULL) */
 } GgfxCmdSetDamage;
 
-/* Exported functions (15) */
+/* Exported functions (15)
+ *
+ * Thread affinity tags on each declaration below:
+ *   [any-thread]    Safe to call concurrently from any thread.
+ *   [main-thread]   Must be called on the main / host UI thread.
+ *   [render-thread] Must be called on the single serialized render thread.
+ */
+
+/* [any-thread] Returns GGFX_DRIVER_ABI_VERSION. Lock-free. */
 uint32_t   ggfx_abi_version(void);
+
+/* [main-thread] Creates a driver device; validates ABI version before writing outputs. */
 GgfxStatus ggfx_device_create(const GgfxDeviceOptions* opts, GgfxDevice** out_dev, GgfxDriverCaps* out_caps, char* err, size_t cap);
+
+/* [main-thread] Destroys a device after the render thread has drained and exited.
+ * Valid even after GGFX_ERR_DEVICE_LOST; returns GGFX_ERR_LEAK_DETECTED on leaks. */
 GgfxStatus ggfx_device_destroy(GgfxDevice* dev, char* err, size_t cap);
+
+/* [any-thread] Configures main-thread presentation mode (atomic/synchronized). No-op if lost. */
 void       ggfx_device_set_main_thread_mode(GgfxDevice* dev, uint32_t mode);
+
+/* [render-thread] Validates and replays a command batch, then flushes per flush_mode.
+ * Surface resize (GGFX_OP_NEW_SCREEN_IMAGE) and disposal (GGFX_OP_DISPOSE_SURFACE)
+ * execute strictly through this render-thread stream.
+ * Recoverable errors abort uncommitted batch state without latching device-lost;
+ * terminal errors latch GGFX_ERR_DEVICE_LOST. */
 GgfxStatus ggfx_submit(GgfxDevice* dev, const GgfxBatch* batch, uint32_t flush_mode, GgfxSubmitResult* out_res, char* err, size_t cap);
+
+/* [render-thread] Compiles and registers a shader under shader_id.
+ * Recoverable errors (e.g. GGFX_ERR_SHADER_COMPILE, GGFX_ERR_OUT_OF_MEMORY) leave device alive. */
 GgfxStatus ggfx_create_shader(GgfxDevice* dev, uint32_t shader_id, const GgfxShaderDesc* desc, char* err, size_t cap);
+
+/* [render-thread] Optionally submits pending (intermediate) and reads image pixels into regions. */
 GgfxStatus ggfx_read_pixels(GgfxDevice* dev, const GgfxBatch* pending, uint32_t image_id,
                             const GgfxReadRegion* regions, uint32_t region_count, char* err, size_t cap);
+
+/* [render-thread] Completes a forced/synchronous frame (e.g. live-resize presentation barrier). */
 GgfxStatus ggfx_finish_forced_frame(GgfxDevice* dev, char* err, size_t cap);
+
+/* [main-thread] Performs deferred presentation on the main/host thread when requested by submit. */
 GgfxStatus ggfx_present_on_main_thread(GgfxDevice* dev, char* err, size_t cap);
+
+/* [any-thread] Returns 1 if the device/window is currently occluded, 0 otherwise (or if lost). */
 uint32_t   ggfx_device_is_occluded(GgfxDevice* dev);
+
+/* [main-thread] Registers a native window surface under surface_id.
+ * Subsequent resize/dispose of this surface occurs via ggfx_submit on the render thread. */
 GgfxStatus ggfx_surface_create(GgfxDevice* dev, uint32_t surface_id, const GgfxSurfaceDesc* desc, GgfxSurfaceCaps* out_caps, char* err, size_t cap);
+
+/* [any-thread] Updates host window state flags (GGFX_WINDOW_*) for surface_id. No-op if lost. */
 void       ggfx_surface_set_window_state(GgfxDevice* dev, uint32_t surface_id, uint32_t state_flags);
+
+/* [any-thread] Returns 1 if surface_id's last presented backbuffer contents were preserved, 0 otherwise. */
 uint32_t   ggfx_surface_kept(GgfxDevice* dev, uint32_t surface_id);
+
+/* [any-thread] Snapshots diagnostic counters into out. Remains safe to call after device-lost. */
 GgfxStatus ggfx_debug_stats(GgfxDevice* dev, GgfxDebugStats* out);
+
+/* [render-thread] Acquires or grows the shared upload arena for the current render-thread frame. */
 GgfxStatus ggfx_acquire_upload_arena(GgfxDevice* dev, uint64_t min_bytes, GgfxUploadArena* out_arena, char* err, size_t cap);
 
 #ifdef __cplusplus
