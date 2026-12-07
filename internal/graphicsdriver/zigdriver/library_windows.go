@@ -17,14 +17,13 @@
 package zigdriver
 
 import (
-	"fmt"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows"
 )
 
-func openLibrary(path string) (*library, error) {
+func openLibraryHandle(path string) (string, uintptr, error) {
 	var flags uintptr
 	loadPath := path
 	if strings.ContainsAny(path, `\/`) {
@@ -39,21 +38,13 @@ func openLibrary(path string) (*library, error) {
 
 	h, err := windows.LoadLibraryEx(loadPath, 0, flags)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
-	lib := &library{
-		path:   loadPath,
-		handle: uintptr(h),
-	}
-	for _, sym := range lib.symbols() {
-		addr, err := windows.GetProcAddress(h, sym.name)
-		if err != nil {
-			_ = windows.FreeLibrary(h)
-			return nil, fmt.Errorf("missing symbol %s: %w", sym.name, err)
-		}
-		*sym.dst = addr
-	}
-	return lib, nil
+	return loadPath, uintptr(h), nil
+}
+
+func lookupLibrarySymbol(handle uintptr, name string) (uintptr, error) {
+	return windows.GetProcAddress(windows.Handle(handle), name)
 }
 
 func closeLibrary(handle uintptr) {

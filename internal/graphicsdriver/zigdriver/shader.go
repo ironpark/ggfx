@@ -73,8 +73,8 @@ func (g *Graphics) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdri
 	if desc == nil || desc.Source == nil {
 		return nil, fmt.Errorf("%w: nil shader descriptor or source", ErrInvalidArgument)
 	}
-	if desc.Is3D {
-		return nil, fmt.Errorf("%w: 3D shaders are not supported by zigdriver", ErrUnsupported)
+	if (desc.Is3D || desc.VertexReadsUserUniforms) && !g.Supports3D() {
+		return nil, fmt.Errorf("%w: 3D shaders require 3D support", ErrUnsupported)
 	}
 	if desc.TextureCount < 0 || desc.TextureCount > MaxSrcImages {
 		return nil, fmt.Errorf("%w: texture count %d out of range [0,%d]", ErrInvalidArgument, desc.TextureCount, MaxSrcImages)
@@ -105,6 +105,12 @@ func (g *Graphics) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdri
 	var flags uint32
 	if desc.FragmentReadsInternalUniforms {
 		flags |= ShaderFlagFragmentReadsInternal
+	}
+	if desc.Is3D {
+		flags |= ShaderFlagIs3D
+	}
+	if desc.VertexReadsUserUniforms {
+		flags |= ShaderFlagVertexReadsUser
 	}
 
 	var pinner runtime.Pinner

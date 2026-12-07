@@ -18,7 +18,9 @@ package zigdriver
 
 import (
 	"bytes"
+	"encoding/binary"
 	"image"
+	"math"
 	"testing"
 	"unsafe"
 
@@ -54,7 +56,7 @@ func TestSlotAlignmentAndGrowth(t *testing.T) {
 
 	// Grow cmds past minCmdBytes.
 	for i := range 2000 {
-		s.encodeNewImage(uint32(i+1), 16, 16, 16, 16, uint16(PixelFormatRGBA8))
+		s.encodeNewImage(uint32(i+1), 16, 16, 16, 16, uint16(PixelFormatRGBA8), 0)
 	}
 	if s.cmdLen <= minCmdBytes {
 		t.Fatalf("expected cmdLen > %d, got %d", minCmdBytes, s.cmdLen)
@@ -92,8 +94,9 @@ func TestSlotUniformDeduplication(t *testing.T) {
 	}
 	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}
 	v1 := graphicsdriver.UniformVersions{Internal: 10, User: 20}
+	rs := RenderState{DepthFunc: DepthFuncLessEqual, DepthWrite: 1, CullMode: CullBack}
 
-	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 0, Blend{}, regions, uniforms, v1, 4) {
+	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 0, Blend{}, rs, regions, uniforms, v1, 4) {
 		t.Fatal("first encodeDrawTriangles failed")
 	}
 	payAfterFirst := s.payLen
@@ -102,14 +105,14 @@ func TestSlotUniformDeduplication(t *testing.T) {
 	}
 
 	// Same internal and user versions: payload must not grow.
-	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 6, Blend{}, regions, uniforms, v1, 4) {
+	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 6, Blend{}, rs, regions, uniforms, v1, 4) {
 		t.Fatal("second encodeDrawTriangles failed")
 	}
 	if s.payLen != payAfterFirst {
 		t.Fatalf("payLen grew on duplicate versions: got %d, want %d", s.payLen, payAfterFirst)
 	}
 
-	// Verify both recorded CmdDrawTriangles reference identical offsets.
+	// Verify both recorded CmdDrawTriangles reference identical offsets and preserve RenderState.
 	cmdBytes := s.cmdBytes()
 	const recSz = int(unsafe.Sizeof(CmdDrawTriangles{}) + unsafe.Sizeof(DrawRegion{}))
 	c0 := (*CmdDrawTriangles)(unsafe.Pointer(&cmdBytes[0]))
@@ -118,10 +121,13 @@ func TestSlotUniformDeduplication(t *testing.T) {
 		t.Fatalf("deduplicated offsets differ: c0=(%d,%d) c1=(%d,%d)",
 			c0.InternalOffset, c0.UserOffset, c1.InternalOffset, c1.UserOffset)
 	}
+	if c0.RenderState != rs || c1.RenderState != rs {
+		t.Fatalf("RenderState mismatch: c0=%+v c1=%+v want=%+v", c0.RenderState, c1.RenderState, rs)
+	}
 
 	// Change only user version: internal stays deduplicated, user appends 16B.
 	v2 := graphicsdriver.UniformVersions{Internal: 10, User: 21}
-	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 12, Blend{}, regions, uniforms, v2, 4) {
+	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 12, Blend{}, RenderState{}, regions, uniforms, v2, 4) {
 		t.Fatal("third encodeDrawTriangles failed")
 	}
 	c2 := (*CmdDrawTriangles)(unsafe.Pointer(&cmdBytes[2*recSz]))
@@ -137,7 +143,7 @@ func TestSlotUniformDeduplication(t *testing.T) {
 
 	// After reset(), dedup state is cleared so same version writes again at offset 0.
 	s.reset()
-	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 0, Blend{}, regions, uniforms, v1, 4) {
+	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 0, Blend{}, RenderState{}, regions, uniforms, v1, 4) {
 		t.Fatal("encodeDrawTriangles after reset failed")
 	}
 	c3 := (*CmdDrawTriangles)(unsafe.Pointer(&s.cmdBytes()[0]))
@@ -153,13 +159,17 @@ func TestSlotPinsAndReset(t *testing.T) {
 
 	vs := []float32{1, 2, 3, 4}
 	is := []uint32{0, 1, 2}
-	s.encodeSetVertices(vs, is)
+	s.encodeSetVerticesHost(vs, is)
 
 	if s.pinCount != 2 {
 		t.Fatalf("expected 2 pinned vertex/index slices, got %d", s.pinCount)
 	}
 	cmd := (*CmdSetVertices)(unsafe.Pointer(&s.cmdBytes()[0]))
-	if cmd.Vertices != uintptr(unsafe.Pointer(&vs[0])) || cmd.Indices != uintptr(unsafe.Pointer(&is[0])) {
+	if cmd.Hdr.Flags != 0 || cmd.VertexFloatCount != 4 || cmd.IndexCount != 3 {
+		t.Fatalf("unexpected HOST_PTR CmdSetVertices header: %+v", *cmd)
+	}
+	host := cmd.Host()
+	if host.Vertices != uintptr(unsafe.Pointer(&vs[0])) || host.Indices != uintptr(unsafe.Pointer(&is[0])) {
 		t.Fatalf("SetVertices raw pointers mismatch")
 	}
 
@@ -173,6 +183,100 @@ func TestSlotPinsAndReset(t *testing.T) {
 	}
 	if s.seq != prevSeq+1 {
 		t.Fatalf("seq did not increment on reset: got %d, want %d", s.seq, prevSeq+1)
+	}
+}
+
+func TestSlotSharedSetVerticesZeroPinner(t *testing.T) {
+	_, backing := allocAligned16(512)
+	var sh sharedUploadArena
+	if !sh.set(UploadArena{
+		StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+		ArenaID:    7,
+		Ptr:        uintptr(unsafe.Pointer(&backing[0])),
+		Capacity:   uint64(len(backing)),
+		Alignment:  16,
+		Flags:      ArenaFlagGPUMapped | ArenaFlagCoherent,
+	}) {
+		t.Fatal("sharedUploadArena.set failed")
+	}
+
+	var s slot
+	s.init()
+	s.shared = &sh
+	defer s.reset()
+
+	// Odd cursor offset (4) tests alignment up to vAlign (64).
+	sh.cursor = 4
+	vs := []float32{1.5, 2.5, 3.5, 4.5, 5.5} // 20 B
+	is := []uint32{0, 1, 2}                  // 12 B
+	if !s.encodeSetVerticesShared(vs, is, 64) {
+		t.Fatal("encodeSetVerticesShared failed")
+	}
+	if s.pinCount != 0 {
+		t.Fatalf("shared SetVertices pinned %d slices, want 0", s.pinCount)
+	}
+	if !s.usingShared {
+		t.Fatal("expected s.usingShared == true")
+	}
+	cmd := (*CmdSetVertices)(unsafe.Pointer(&s.cmdBytes()[0]))
+	if cmd.Hdr.Op != OpSetVertices || cmd.Hdr.Flags != VerticesFlagSharedArena || cmd.Hdr.Size != 40 {
+		t.Fatalf("unexpected shared CmdSetVertices header: %+v", cmd.Hdr)
+	}
+	sv := cmd.Shared()
+	// vOff = alignUp(4, 64) = 64, vEnd = 84, iOff = alignUp(84, 64) = 128, iEnd = 140.
+	if sv.ArenaID != 7 || sv.VOffset != 64 || sv.VBytes != 20 || sv.IOffset != 128 || sv.IBytes != 12 {
+		t.Fatalf("unexpected VerticesShared = %+v", *sv)
+	}
+	if sh.cursor != 140 {
+		t.Fatalf("sh.cursor = %d, want 140", sh.cursor)
+	}
+	for i, want := range vs {
+		gotBits := binary.LittleEndian.Uint32(sh.buf[int(sv.VOffset)+i*4:])
+		if gotBits != math.Float32bits(want) {
+			t.Fatalf("vertex[%d] = %v, want %v", i, math.Float32frombits(gotBits), want)
+		}
+	}
+	for i, want := range is {
+		got := binary.LittleEndian.Uint32(sh.buf[int(sv.IOffset)+i*4:])
+		if got != want {
+			t.Fatalf("index[%d] = %d, want %d", i, got, want)
+		}
+	}
+
+	// Pre-flight overflow check: vertex+index exceeding remaining arena bytes must not mutate slot/cursor.
+	savedCmdLen, savedCmdCount, savedCursor := s.cmdLen, s.cmdCount, sh.cursor
+	bigVerts := make([]float32, 100) // 400 B > remaining 372 B
+	if s.encodeSetVerticesShared(bigVerts, is, 16) {
+		t.Fatal("expected oversized shared SetVertices to return false")
+	}
+	if s.cmdLen != savedCmdLen || s.cmdCount != savedCmdCount || sh.cursor != savedCursor {
+		t.Fatalf("slot mutated on shared SetVertices overflow")
+	}
+
+	// With forceHeap set on a clean slot, shared SetVertices refuses and leaves shared untouched.
+	sh.advanceBatch()
+	s.reset()
+	cursorBefore := sh.cursor
+	s.forceHeap = true
+	if s.encodeSetVerticesShared(vs, is, 16) {
+		t.Fatal("expected forceHeap slot to reject encodeSetVerticesShared")
+	}
+	if sh.cursor != cursorBefore || s.pinCount != 0 {
+		t.Fatalf("forceHeap rejection mutated state")
+	}
+}
+
+func TestSlotClearDepthEncoding(t *testing.T) {
+	var s slot
+	s.init()
+
+	s.encodeClearDepth(9, 0.75, image.Rect(1, 2, 10, 20))
+	cmd := (*CmdClearDepth)(unsafe.Pointer(&s.cmdBytes()[0]))
+	if cmd.Hdr.Op != OpClearDepth || cmd.Hdr.Size != 32 || cmd.Hdr.Flags != 0 {
+		t.Fatalf("unexpected ClearDepth header: %+v", cmd.Hdr)
+	}
+	if cmd.ImageID != 9 || cmd.Depth != 0.75 || cmd.Rect != (Rect{X0: 1, Y0: 2, X1: 10, Y1: 20}) {
+		t.Fatalf("unexpected ClearDepth record: %+v", *cmd)
 	}
 }
 
@@ -204,26 +308,28 @@ func TestSlotSetDamageEncoding(t *testing.T) {
 	var s slot
 	s.init()
 
+	const surfHandle uint64 = (uint64(3) << 32) | 7
+
 	// Full damage (nil).
-	s.encodeSetDamage(7, nil)
+	s.encodeSetDamage(surfHandle, nil)
 	cFull := (*CmdSetDamage)(unsafe.Pointer(&s.cmdBytes()[0]))
-	if cFull.Hdr.Op != OpSetDamage || cFull.Hdr.Size != 16 || cFull.SurfaceID != 7 || cFull.Count != DamageFull {
+	if cFull.Hdr.Op != OpSetDamage || cFull.Hdr.Size != 24 || cFull.SurfaceHandle != surfHandle || cFull.Count != DamageFull {
 		t.Fatalf("unexpected full damage record: %+v", *cFull)
 	}
 
 	// Explicit rects.
 	off := s.cmdLen
-	s.encodeSetDamage(7, []image.Rectangle{image.Rect(1, 2, 3, 4), image.Rect(5, 6, 7, 8)})
+	s.encodeSetDamage(surfHandle, []image.Rectangle{image.Rect(1, 2, 3, 4), image.Rect(5, 6, 7, 8)})
 	cRects := (*CmdSetDamage)(unsafe.Pointer(&s.cmdBytes()[off]))
-	if cRects.Hdr.Size != 16+2*16 || cRects.Count != 2 {
+	if cRects.Hdr.Size != 24+2*16 || cRects.SurfaceHandle != surfHandle || cRects.Count != 2 {
 		t.Fatalf("unexpected explicit damage record: %+v", *cRects)
 	}
 
 	// Empty (non-nil) damage.
 	off2 := s.cmdLen
-	s.encodeSetDamage(7, []image.Rectangle{})
+	s.encodeSetDamage(surfHandle, []image.Rectangle{})
 	cEmpty := (*CmdSetDamage)(unsafe.Pointer(&s.cmdBytes()[off2]))
-	if cEmpty.Hdr.Size != 16 || cEmpty.Count != 0 {
+	if cEmpty.Hdr.Size != 24 || cEmpty.SurfaceHandle != surfHandle || cEmpty.Count != 0 {
 		t.Fatalf("unexpected empty damage record: %+v", *cEmpty)
 	}
 }
@@ -263,7 +369,7 @@ func TestRingSlotsAndShrink(t *testing.T) {
 		t.Fatal("appendPayload 1 MiB failed")
 	}
 	for i := range 4000 {
-		s.encodeNewImage(uint32(i+1), 8, 8, 16, 16, uint16(PixelFormatRGBA8))
+		s.encodeNewImage(uint32(i+1), 8, 8, 16, 16, uint16(PixelFormatRGBA8), 0)
 	}
 	grownCmdCap := s.cmdCapBytes()
 	grownPayCap := len(s.payload)
@@ -355,11 +461,11 @@ func TestSlotSharedUploadArena(t *testing.T) {
 	}
 	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}
 	v1 := graphicsdriver.UniformVersions{Internal: 1, User: 2}
-	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 0, Blend{}, regions, uniforms, v1, 4) {
+	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 0, Blend{}, RenderState{}, regions, uniforms, v1, 4) {
 		t.Fatal("first shared DrawTriangles failed")
 	}
 	cursorAfterFirst := sh.cursor
-	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 6, Blend{}, regions, uniforms, v1, 4) {
+	if !s.encodeDrawTriangles(1, 2, [MaxSrcImages]uint32{3}, 6, Blend{}, RenderState{}, regions, uniforms, v1, 4) {
 		t.Fatal("second deduplicated shared DrawTriangles failed")
 	}
 	if sh.cursor != cursorAfterFirst {

@@ -35,16 +35,20 @@ type Image struct {
 	internalWidth  int
 	internalHeight int
 	format         graphicsdriver.PixelFormat
+	withDepth      bool
 	screen         bool
 	disposed       bool
+	createFailed   bool
 }
 
 var _ graphicsdriver.Image = (*Image)(nil)
 
-// NewImage implements graphicsdriver.Graphics.
-func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
 	if g.closed.Load() {
 		return nil, ErrClosed
+	}
+	if withDepth && !g.Supports3D() {
+		return nil, fmt.Errorf("%w: depth images require 3D support", ErrUnsupported)
 	}
 
 	var abiFmt uint16
@@ -65,8 +69,13 @@ func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat
 	iw := graphics.InternalImageSize(width)
 	ih := graphics.InternalImageSize(height)
 	id := g.imageIDs.alloc()
-	g.ring.cur().encodeNewImage(id, uint32(width), uint32(height), uint32(iw), uint32(ih), abiFmt)
-	return &Image{
+	var flags uint8
+	if withDepth {
+		flags |= ImageFlagDepth
+	}
+	cur := g.ring.cur()
+	cur.encodeNewImage(id, uint32(width), uint32(height), uint32(iw), uint32(ih), abiFmt, flags)
+	img := &Image{
 		g:              g,
 		id:             id,
 		width:          width,
@@ -74,25 +83,56 @@ func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat
 		internalWidth:  iw,
 		internalHeight: ih,
 		format:         format,
-	}, nil
+		withDepth:      withDepth,
+	}
+	cur.createdImages = append(cur.createdImages, img)
+	return img, nil
+}
+
+// NewImage implements graphicsdriver.Graphics.
+func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
+	return g.newImage(width, height, format, false)
 }
 
 // NewDepthImage implements graphicsdriver.Graphics.
 func (g *Graphics) NewDepthImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
-	return nil, fmt.Errorf("%w: depth images are not supported by zigdriver", ErrUnsupported)
+	return g.newImage(width, height, format, true)
 }
 
 // ClearDepth implements graphicsdriver.Image.
 func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
+	if i.g.closed.Load() {
+		return ErrClosed
+	}
+	if i.disposed || i.createFailed {
+		return ErrUnknownHandle
+	}
+	if !i.withDepth {
+		return nil
+	}
+	if !i.g.Supports3D() {
+		return fmt.Errorf("%w: ClearDepth requires 3D support", ErrUnsupported)
+	}
+	if !(depth >= 0 && depth <= 1) {
+		return fmt.Errorf("%w: ClearDepth depth %v must be finite in [0, 1]", ErrInvalidArgument, depth)
+	}
+	region = region.Intersect(image.Rect(0, 0, i.internalWidth, i.internalHeight))
+	if region.Empty() {
+		return nil
+	}
+	i.g.ring.cur().encodeClearDepth(i.id, depth, region)
 	return nil
 }
 
 // Dispose implements graphicsdriver.Image.
 func (i *Image) Dispose() {
-	if i.disposed || i.g.closed.Load() {
+	if i.disposed {
 		return
 	}
 	i.disposed = true
+	if i.createFailed || i.id == 0 || i.g.closed.Load() {
+		return
+	}
 	i.g.queueDisposeImage(i.id)
 }
 
@@ -112,7 +152,7 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	if i.g.closed.Load() {
 		return ErrClosed
 	}
-	if i.disposed {
+	if i.disposed || i.createFailed {
 		return ErrUnknownHandle
 	}
 	if i.screen {
@@ -193,7 +233,7 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.g.closed.Load() {
 		return ErrClosed
 	}
-	if i.disposed {
+	if i.disposed || i.createFailed {
 		return ErrUnknownHandle
 	}
 	if i.screen {
@@ -203,15 +243,26 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		return nil
 	}
 
-	var pinner runtime.Pinner
-	defer pinner.Unpin()
-
 	bpp := i.format.BytesPerPixel()
-	i.g.readRegions = i.g.readRegions[:0]
 	for _, a := range args {
 		if err := validatePixelRegion(a.Region, i.internalWidth, i.internalHeight, bpp, len(a.Pixels), "ReadPixels"); err != nil {
 			return err
 		}
+	}
+
+	// ABI v3 separates batch submission from readback: commit any queued
+	// commands via FlushIntermediate before invoking ggfx_read_pixels.
+	if i.g.ring.cur().cmdCount > 0 {
+		if err := i.g.submitCurrent(FlushIntermediate); err != nil {
+			return err
+		}
+	}
+
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+
+	i.g.readRegions = i.g.readRegions[:0]
+	for _, a := range args {
 		var dstPtr uintptr
 		if len(a.Pixels) > 0 {
 			pinner.Pin(&a.Pixels[0])
@@ -229,19 +280,9 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		})
 	}
 
-	// Commands still queued must run before the readback, so they ride along.
-	cur := i.g.ring.cur()
-	var pendingPtr *Batch
-	var use batchUse
-	if cur.cmdCount > 0 {
-		use = i.g.stageBatch(cur)
-		pendingPtr = &i.g.batch
-	}
-
 	i.g.errBuf[0] = 0
 	st := i.g.lib.readPixels(
 		i.g.dev,
-		pendingPtr,
 		i.id,
 		&i.g.readRegions[0],
 		uint32(len(i.g.readRegions)),
@@ -249,16 +290,7 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		uintptr(len(i.g.errBuf)),
 	)
 	runtime.KeepAlive(args)
-	runtime.KeepAlive(cur)
-	runtime.KeepAlive(&i.g.batch)
 	runtime.KeepAlive(i.g.readRegions)
-
-	if pendingPtr != nil {
-		i.g.retireBatch(cur, use, st)
-		if st != StatusOK && st != StatusErrDeviceLost && !i.g.closed.Load() {
-			i.g.requeuePendingDisposals()
-		}
-	}
 
 	return statusToError("read_pixels", st, i.g.errBuf[:])
 }

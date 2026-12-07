@@ -40,6 +40,30 @@ func align16Up(n int) int {
 	return alignUp(n, 16)
 }
 
+func alignUpU64(n, align uint64) (uint64, bool) {
+	if align <= 1 {
+		return n, true
+	}
+	rem := align - 1
+	if n > math.MaxUint64-rem {
+		return 0, false
+	}
+	return (n + rem) &^ rem, true
+}
+
+// sharedVerticesNeed computes the total aligned shared-arena bytes required for
+// a vertex + index upload starting from an aligned offset.
+func sharedVerticesNeed(vBytes, iBytes uint64, vAlign int) (uint64, bool) {
+	if vAlign < 16 {
+		vAlign = 16
+	}
+	iOff, ok := alignUpU64(vBytes, uint64(vAlign))
+	if !ok || iOff > math.MaxUint64-iBytes {
+		return 0, false
+	}
+	return iOff + iBytes, true
+}
+
 func nativeBytes(ptr uintptr, n int) []byte {
 	base := *(*unsafe.Pointer)(unsafe.Pointer(&ptr))
 	return unsafe.Slice((*byte)(base), n)
@@ -241,15 +265,20 @@ type slot struct {
 	cmdCount uint32
 
 	shared      *sharedUploadArena
-	usingShared bool // true while current batch's payload resides in shared.buf
+	usingShared bool // true while current batch has written into shared.buf
 	forceHeap   bool // true while current batch falls back to Go heap payload
 
 	payRaw  []byte // cap + 15 raw backing allocation (lazily allocated)
 	payload []byte // 16B-aligned view into payRaw
 	payLen  int
 
-	pinner   runtime.Pinner // pins borrowed vertex/index slices across the native submit call
+	pinner   runtime.Pinner // pins borrowed HOST_PTR vertex/index slices across the native submit call
 	pinCount int            // number of pinned vertex/index slices in this batch
+
+	// createdImages tracks uncommitted *Image objects encoded in this slot's
+	// OP_NEW_IMAGE / OP_NEW_SCREEN_IMAGE records so a failed batch can
+	// invalidate them in lockstep with the Zig replayer's HandleUndo rollback.
+	createdImages []*Image
 
 	lastInternalVer uint64
 	lastUserVer     uint64
@@ -426,6 +455,10 @@ func (s *slot) reset() {
 		s.pinner.Unpin()
 		s.pinCount = 0
 	}
+	if len(s.createdImages) > 0 {
+		clear(s.createdImages)
+		s.createdImages = s.createdImages[:0]
+	}
 	s.lastInternalVer = 0
 	s.lastUserVer = 0
 	s.lastInternalOff = 0
@@ -482,7 +515,85 @@ func (s *slot) fillBatch(dst *Batch) {
 	}
 }
 
-func (s *slot) encodeSetVertices(vertices []float32, indices []uint32) {
+// encodeSetVerticesShared copies vertices and indices directly into the active
+// shared upload arena with zero runtime.Pinner calls and emits OP_SET_VERTICES
+// with VerticesFlagSharedArena. Both vertex and index bounds/alignments are
+// pre-checked before any mutation; returns false without mutating the slot if
+// the shared arena is unavailable or cannot fit both slices.
+func (s *slot) encodeSetVerticesShared(vertices []float32, indices []uint32, vAlign int) bool {
+	if !s.useShared() {
+		return false
+	}
+	if len(vertices) == 0 || len(indices) == 0 {
+		return true
+	}
+	vBytesU64 := uint64(len(vertices)) * 4
+	iBytesU64 := uint64(len(indices)) * 4
+	if vBytesU64 > math.MaxUint32 || iBytesU64 > math.MaxUint32 {
+		return false
+	}
+	vBytes := int(vBytesU64)
+	iBytes := int(iBytesU64)
+	if vAlign < 16 {
+		vAlign = 16
+	}
+
+	sh := s.shared
+	vOff := alignUp(sh.cursor, vAlign)
+	if vOff < sh.cursor || vOff > len(sh.buf) || vBytes > len(sh.buf)-vOff {
+		return false
+	}
+	vEnd := vOff + vBytes
+	iOff := alignUp(vEnd, vAlign)
+	if iOff < vEnd || iOff > len(sh.buf) || iBytes > len(sh.buf)-iOff {
+		return false
+	}
+	iEnd := iOff + iBytes
+	if iEnd-sh.batchStart > s.payloadLimit() || uint64(iEnd) > math.MaxUint32 {
+		return false
+	}
+
+	if vOff > sh.cursor {
+		clear(sh.buf[sh.cursor:vOff])
+	}
+	vSrc := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(vertices))), vBytes)
+	copy(sh.buf[vOff:vEnd], vSrc)
+	if iOff > vEnd {
+		clear(sh.buf[vEnd:iOff])
+	}
+	iSrc := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(indices))), iBytes)
+	copy(sh.buf[iOff:iEnd], iSrc)
+
+	sh.cursor = iEnd
+	s.usingShared = true
+	s.payLen = iEnd - sh.batchStart
+
+	const sz = int(unsafe.Sizeof(CmdSetVertices{}))
+	buf := s.appendCmd(sz)
+	cmd := (*CmdSetVertices)(unsafe.Pointer(&buf[0]))
+	*cmd = CmdSetVertices{
+		Hdr: CmdHeader{
+			Op:    OpSetVertices,
+			Flags: VerticesFlagSharedArena,
+			Size:  uint32(sz),
+		},
+		VertexFloatCount: uint32(len(vertices)),
+		IndexCount:       uint32(len(indices)),
+	}
+	*cmd.Shared() = VerticesShared{
+		ArenaID: sh.arenaID,
+		VOffset: uint32(vOff),
+		VBytes:  uint32(vBytes),
+		IOffset: uint32(iOff),
+		IBytes:  uint32(iBytes),
+	}
+	return true
+}
+
+// encodeSetVerticesHost pins vertices and indices and emits OP_SET_VERTICES in
+// HOST_PTR mode so the native driver copies them directly once without an extra
+// Go-heap intermediate copy.
+func (s *slot) encodeSetVerticesHost(vertices []float32, indices []uint32) {
 	var vPtr, iPtr uintptr
 	if len(vertices) > 0 {
 		s.pinner.Pin(&vertices[0])
@@ -496,26 +607,30 @@ func (s *slot) encodeSetVertices(vertices []float32, indices []uint32) {
 	}
 	const sz = int(unsafe.Sizeof(CmdSetVertices{}))
 	buf := s.appendCmd(sz)
-	*(*CmdSetVertices)(unsafe.Pointer(&buf[0])) = CmdSetVertices{
+	cmd := (*CmdSetVertices)(unsafe.Pointer(&buf[0]))
+	*cmd = CmdSetVertices{
 		Hdr: CmdHeader{
 			Op:   OpSetVertices,
 			Size: uint32(sz),
 		},
-		Vertices:         vPtr,
-		Indices:          iPtr,
 		VertexFloatCount: uint32(len(vertices)),
 		IndexCount:       uint32(len(indices)),
 	}
+	*cmd.Host() = VerticesHost{
+		Vertices: vPtr,
+		Indices:  iPtr,
+	}
 }
 
-func (s *slot) encodeNewImage(id, width, height, internalW, internalH uint32, format uint16) {
+func (s *slot) encodeNewImage(id, width, height, internalW, internalH uint32, format uint16, flags uint8) {
 	const sz = int(unsafe.Sizeof(CmdNewImage{}))
 	buf := s.appendCmd(sz)
 	*(*CmdNewImage)(unsafe.Pointer(&buf[0])) = CmdNewImage{
 		Hdr: CmdHeader{
-			Op:   OpNewImage,
-			Aux:  format,
-			Size: uint32(sz),
+			Op:    OpNewImage,
+			Flags: flags,
+			Aux:   format,
+			Size:  uint32(sz),
 		},
 		ID:             id,
 		Width:          width,
@@ -525,7 +640,7 @@ func (s *slot) encodeNewImage(id, width, height, internalW, internalH uint32, fo
 	}
 }
 
-func (s *slot) encodeNewScreenImage(id, surfaceID, width, height uint32) {
+func (s *slot) encodeNewScreenImage(id uint32, surfaceHandle uint64, width, height uint32) {
 	const sz = int(unsafe.Sizeof(CmdNewScreenImage{}))
 	buf := s.appendCmd(sz)
 	*(*CmdNewScreenImage)(unsafe.Pointer(&buf[0])) = CmdNewScreenImage{
@@ -533,10 +648,10 @@ func (s *slot) encodeNewScreenImage(id, surfaceID, width, height uint32) {
 			Op:   OpNewScreenImage,
 			Size: uint32(sz),
 		},
-		ID:        id,
-		SurfaceID: surfaceID,
-		Width:     width,
-		Height:    height,
+		SurfaceHandle: surfaceHandle,
+		ID:            id,
+		Width:         width,
+		Height:        height,
 	}
 }
 
@@ -564,7 +679,7 @@ func (s *slot) encodeDisposeShader(id uint32) {
 	}
 }
 
-func (s *slot) encodeDisposeSurface(surfaceID uint32) {
+func (s *slot) encodeDisposeSurface(surfaceHandle uint64) {
 	const sz = int(unsafe.Sizeof(CmdDisposeSurface{}))
 	buf := s.appendCmd(sz)
 	*(*CmdDisposeSurface)(unsafe.Pointer(&buf[0])) = CmdDisposeSurface{
@@ -572,7 +687,7 @@ func (s *slot) encodeDisposeSurface(surfaceID uint32) {
 			Op:   OpDisposeSurface,
 			Size: uint32(sz),
 		},
-		SurfaceID: surfaceID,
+		SurfaceHandle: surfaceHandle,
 	}
 }
 
@@ -647,6 +762,7 @@ func (s *slot) encodeDrawTriangles(
 	srcIDs [MaxSrcImages]uint32,
 	indexOffset uint32,
 	blend Blend,
+	renderState RenderState,
 	regions []graphicsdriver.DstRegion,
 	uniforms []uint32,
 	versions graphicsdriver.UniformVersions,
@@ -712,6 +828,7 @@ func (s *slot) encodeDrawTriangles(
 		InternalOffset:  internalOff,
 		UserOffset:      userOff,
 		UserDwords:      userDwords,
+		RenderState:     renderState,
 	}
 	if len(regions) > 0 {
 		regs := unsafe.Slice((*DrawRegion)(unsafe.Pointer(&buf[hdrSz])), len(regions))
@@ -730,7 +847,7 @@ func (s *slot) encodeDrawTriangles(
 	return true
 }
 
-func (s *slot) encodeSetDamage(surfaceID uint32, rects []image.Rectangle) {
+func (s *slot) encodeSetDamage(surfaceHandle uint64, rects []image.Rectangle) {
 	const hdrSz = int(unsafe.Sizeof(CmdSetDamage{}))
 	if rects == nil {
 		buf := s.appendCmd(hdrSz)
@@ -739,8 +856,8 @@ func (s *slot) encodeSetDamage(surfaceID uint32, rects []image.Rectangle) {
 				Op:   OpSetDamage,
 				Size: uint32(hdrSz),
 			},
-			SurfaceID: surfaceID,
-			Count:     DamageFull,
+			SurfaceHandle: surfaceHandle,
+			Count:         DamageFull,
 		}
 		return
 	}
@@ -753,8 +870,8 @@ func (s *slot) encodeSetDamage(surfaceID uint32, rects []image.Rectangle) {
 			Op:   OpSetDamage,
 			Size: uint32(totalSz),
 		},
-		SurfaceID: surfaceID,
-		Count:     uint32(len(rects)),
+		SurfaceHandle: surfaceHandle,
+		Count:         uint32(len(rects)),
 	}
 	if len(rects) > 0 {
 		dst := unsafe.Slice((*Rect)(unsafe.Pointer(&buf[hdrSz])), len(rects))
@@ -766,6 +883,25 @@ func (s *slot) encodeSetDamage(surfaceID uint32, rects []image.Rectangle) {
 				Y1: int32(r.Max.Y),
 			}
 		}
+	}
+}
+
+func (s *slot) encodeClearDepth(imageID uint32, depth float32, r image.Rectangle) {
+	const sz = int(unsafe.Sizeof(CmdClearDepth{}))
+	buf := s.appendCmd(sz)
+	*(*CmdClearDepth)(unsafe.Pointer(&buf[0])) = CmdClearDepth{
+		Hdr: CmdHeader{
+			Op:   OpClearDepth,
+			Size: uint32(sz),
+		},
+		ImageID: imageID,
+		Depth:   depth,
+		Rect: Rect{
+			X0: int32(r.Min.X),
+			Y0: int32(r.Min.Y),
+			X1: int32(r.Max.X),
+			Y1: int32(r.Max.Y),
+		},
 	}
 }
 

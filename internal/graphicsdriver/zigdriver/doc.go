@@ -65,20 +65,24 @@
 //  4. System library search path (libggfx_driver.dylib on macOS,
 //     libggfx_driver.so on Linux, ggfx_driver.dll on Windows).
 //
-// Immediately after loading, ggfx_abi_version() is checked against
-// [DriverABIVersion]. Any mismatch fails with [ErrABIMismatch].
+// Immediately after loading, ggfx_abi_version() is resolved and checked
+// against [DriverABIVersion] before looking up any other symbol. Any mismatch
+// closes the library and fails with [ErrABIMismatch].
 //
 // # Threading Contract
 //
 //   - Device creation (NewGraphics) runs on the OS main thread; Close runs
 //     after the render thread has drained and exited.
-//   - Begin, End, SetVertices, NewImage, NewShader, DrawTriangles,
-//     Image.WritePixels, Image.ReadPixels, Dispose, FinishForcedFrame, and
-//     DebugStats are serialized on the render thread.
+//   - Begin, End, SetVertices, NewImage, NewDepthImage, NewShader,
+//     DrawTriangles, Image.WritePixels, Image.ReadPixels, Image.ClearDepth,
+//     Dispose, Trim, FinishForcedFrame, and DebugStats are serialized on the
+//     render thread.
 //   - NewSurface is called on the main thread and may overlap render-thread
-//     commands; the native library guards its surface table internally.
-//   - Surface.SetDamage, Surface.Kept, and Surface.SetWindowState may be called
-//     from the frame goroutine; damage state is synchronized with a mutex and
-//     flushed at the head of the next Begin batch.
+//     commands; the native library guards its generational surface table
+//     internally.
+//   - Surface.SetDamage, Surface.Kept, Surface.ResetKept, and
+//     Surface.SetWindowState may be called from the frame goroutine; damage
+//     state is synchronized with a mutex and flushed at the head of the next
+//     Begin batch.
 //   - IsOccluded and SetMainThreadRunner are safe for concurrent calls.
 package zigdriver

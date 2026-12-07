@@ -28,11 +28,11 @@ import (
 )
 
 // Surface implements graphicsdriver.Surface and optional surface capabilities
-// (KeptSurface, DamagedSurface, WindowStateSurface, ReadableSurface), honoring
-// the SurfaceCaps flags reported by the active native backend.
+// (KeptSurface, KeptResetter, DamagedSurface, WindowStateSurface, ReadableSurface),
+// honoring the SurfaceCaps flags reported by the active native backend.
 type Surface struct {
 	g        *Graphics
-	id       uint32
+	id       uint64
 	caps     SurfaceCaps
 	disposed atomic.Bool
 
@@ -46,6 +46,7 @@ type Surface struct {
 var (
 	_ graphicsdriver.Surface            = (*Surface)(nil)
 	_ graphicsdriver.KeptSurface        = (*Surface)(nil)
+	_ graphicsdriver.KeptResetter       = (*Surface)(nil)
 	_ graphicsdriver.DamagedSurface     = (*Surface)(nil)
 	_ graphicsdriver.WindowStateSurface = (*Surface)(nil)
 	_ graphicsdriver.ReadableSurface    = (*Surface)(nil)
@@ -115,7 +116,7 @@ func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdr
 		return nil, err
 	}
 
-	id := g.nextSurfaceID.Add(1)
+	var handle uint64
 	var scaps SurfaceCaps
 
 	g.devMu.RLock()
@@ -126,18 +127,22 @@ func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdr
 
 	g.mainErrMu.Lock()
 	g.mainErrBuf[0] = 0
-	st := g.lib.surfaceCreate(g.dev, id, &sd, &scaps, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
+	st := g.lib.surfaceCreate(g.dev, &sd, &handle, &scaps, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
 	runtime.KeepAlive(&sd)
+	runtime.KeepAlive(&handle)
 	runtime.KeepAlive(&scaps)
 	err = statusToError("surface_create", st, g.mainErrBuf[:])
 	g.mainErrMu.Unlock()
 	if err != nil {
 		return nil, err
 	}
+	if handle == 0 {
+		return nil, fmt.Errorf("%w: surface_create returned null surface handle", ErrInternal)
+	}
 
 	s := &Surface{
 		g:    g,
-		id:   id,
+		id:   handle,
 		caps: scaps,
 	}
 	g.surfacesMu.Lock()
@@ -157,8 +162,9 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	graphicsdriver.CheckSize("zigdriver", width, height, s.g.MaxImageSize())
 
 	id := s.g.imageIDs.alloc()
-	s.g.ring.cur().encodeNewScreenImage(id, s.id, uint32(width), uint32(height))
-	return &Image{
+	cur := s.g.ring.cur()
+	cur.encodeNewScreenImage(id, s.id, uint32(width), uint32(height))
+	img := &Image{
 		g:              s.g,
 		id:             id,
 		width:          width,
@@ -167,7 +173,9 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 		internalHeight: height,
 		format:         graphicsdriver.PixelFormatRGBA8,
 		screen:         true,
-	}, nil
+	}
+	cur.createdImages = append(cur.createdImages, img)
+	return img, nil
 }
 
 // FlipsY implements graphicsdriver.Surface.
@@ -191,6 +199,19 @@ func (s *Surface) Kept() bool {
 		return false
 	}
 	return s.g.lib.surfaceKept(s.g.dev, s.id) != 0
+}
+
+// ResetKept implements graphicsdriver.KeptResetter.
+func (s *Surface) ResetKept() {
+	if s.caps.Flags&SurfaceCapFlagKept == 0 || s.disposed.Load() {
+		return
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return
+	}
+	s.g.lib.surfaceResetKept(s.g.dev, s.id)
 }
 
 // SetDamage implements graphicsdriver.DamagedSurface.

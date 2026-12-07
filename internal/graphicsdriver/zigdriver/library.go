@@ -29,7 +29,7 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const maxSyscallArgs = 7
+const maxSyscallArgs = 6
 
 // syscallArgsPool holds argument buffers for purego.SyscallN. purego.SyscallN
 // lets its variadic slice escape, so pooling the fixed-size array keeps every
@@ -42,42 +42,42 @@ func call0(fn uintptr) uintptr {
 }
 
 //go:uintptrescapes
+func call1(fn, a1 uintptr) uintptr {
+	return callN(fn, 1, a1, 0, 0, 0, 0, 0)
+}
+
+//go:uintptrescapes
 func call2(fn, a1, a2 uintptr) uintptr {
-	return callN(fn, 2, a1, a2, 0, 0, 0, 0, 0)
+	return callN(fn, 2, a1, a2, 0, 0, 0, 0)
 }
 
 //go:uintptrescapes
 func call3(fn, a1, a2, a3 uintptr) uintptr {
-	return callN(fn, 3, a1, a2, a3, 0, 0, 0, 0)
+	return callN(fn, 3, a1, a2, a3, 0, 0, 0)
 }
 
 //go:uintptrescapes
 func call5(fn, a1, a2, a3, a4, a5 uintptr) uintptr {
-	return callN(fn, 5, a1, a2, a3, a4, a5, 0, 0)
+	return callN(fn, 5, a1, a2, a3, a4, a5, 0)
 }
 
 //go:uintptrescapes
 func call6(fn, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
-	return callN(fn, 6, a1, a2, a3, a4, a5, a6, 0)
+	return callN(fn, 6, a1, a2, a3, a4, a5, a6)
 }
 
-//go:uintptrescapes
-func call7(fn, a1, a2, a3, a4, a5, a6, a7 uintptr) uintptr {
-	return callN(fn, 7, a1, a2, a3, a4, a5, a6, a7)
-}
-
-func callN(fn uintptr, n int, a1, a2, a3, a4, a5, a6, a7 uintptr) uintptr {
+func callN(fn uintptr, n int, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
 	buf := syscallArgsPool.Get().(*[maxSyscallArgs]uintptr)
-	buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6] = a1, a2, a3, a4, a5, a6, a7
+	buf[0], buf[1], buf[2], buf[3], buf[4], buf[5] = a1, a2, a3, a4, a5, a6
 	r, _, _ := purego.SyscallN(fn, buf[:n]...)
 	syscallArgsPool.Put(buf)
 	return r
 }
 
-// library holds resolved symbol addresses for the 15 exported C ABI functions.
+// library holds resolved symbol addresses for the 17 exported C ABI v3 functions.
 // Methods invoke each symbol directly via purego.SyscallN to avoid per-call
 // reflection boxing allocations. Every parameter is strictly a pointer or
-// integer scalar.
+// 64-bit integer scalar (zigdriver targets amd64/arm64 only).
 type library struct {
 	path   string
 	handle uintptr
@@ -86,6 +86,7 @@ type library struct {
 	fnDeviceCreate          uintptr
 	fnDeviceDestroy         uintptr
 	fnSetMainThreadMode     uintptr
+	fnDeviceTrim            uintptr
 	fnSubmit                uintptr
 	fnCreateShader          uintptr
 	fnReadPixels            uintptr
@@ -95,10 +96,9 @@ type library struct {
 	fnSurfaceCreate         uintptr
 	fnSurfaceSetWindowState uintptr
 	fnSurfaceKept           uintptr
+	fnSurfaceResetKept      uintptr
 	fnDebugStats            uintptr
 	fnAcquireUploadArena    uintptr
-
-	abiVersionOverride func() uint32 // test hook for loader mismatch tests
 }
 
 type libSymbol struct {
@@ -106,12 +106,14 @@ type libSymbol struct {
 	dst  *uintptr
 }
 
-func (l *library) symbols() []libSymbol {
+// remainingSymbols returns the 16 non-version C ABI v3 symbols resolved only
+// after ggfx_abi_version() has been verified against DriverABIVersion.
+func (l *library) remainingSymbols() []libSymbol {
 	return []libSymbol{
-		{"ggfx_abi_version", &l.fnABIVersion},
 		{"ggfx_device_create", &l.fnDeviceCreate},
 		{"ggfx_device_destroy", &l.fnDeviceDestroy},
 		{"ggfx_device_set_main_thread_mode", &l.fnSetMainThreadMode},
+		{"ggfx_device_trim", &l.fnDeviceTrim},
 		{"ggfx_submit", &l.fnSubmit},
 		{"ggfx_create_shader", &l.fnCreateShader},
 		{"ggfx_read_pixels", &l.fnReadPixels},
@@ -121,15 +123,13 @@ func (l *library) symbols() []libSymbol {
 		{"ggfx_surface_create", &l.fnSurfaceCreate},
 		{"ggfx_surface_set_window_state", &l.fnSurfaceSetWindowState},
 		{"ggfx_surface_kept", &l.fnSurfaceKept},
+		{"ggfx_surface_reset_kept", &l.fnSurfaceResetKept},
 		{"ggfx_debug_stats", &l.fnDebugStats},
 		{"ggfx_acquire_upload_arena", &l.fnAcquireUploadArena},
 	}
 }
 
 func (l *library) abiVersion() uint32 {
-	if l.abiVersionOverride != nil {
-		return l.abiVersionOverride()
-	}
 	return uint32(call0(l.fnABIVersion))
 }
 
@@ -162,6 +162,16 @@ func (l *library) setMainThreadMode(dev uintptr, mode uint32) {
 	call2(l.fnSetMainThreadMode, dev, uintptr(mode))
 }
 
+func (l *library) deviceTrim(dev uintptr, errBuf *byte, errCap uintptr) int32 {
+	r := call3(l.fnDeviceTrim,
+		dev,
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
 func (l *library) submit(dev uintptr, batch *Batch, flushMode uint32, outRes *SubmitResult, errBuf *byte, errCap uintptr) int32 {
 	r := call6(l.fnSubmit,
 		dev,
@@ -190,17 +200,15 @@ func (l *library) createShader(dev uintptr, shaderID uint32, desc *ShaderDesc, e
 	return int32(r)
 }
 
-func (l *library) readPixels(dev uintptr, pending *Batch, imageID uint32, regions *ReadRegion, regionCount uint32, errBuf *byte, errCap uintptr) int32 {
-	r := call7(l.fnReadPixels,
+func (l *library) readPixels(dev uintptr, imageID uint32, regions *ReadRegion, regionCount uint32, errBuf *byte, errCap uintptr) int32 {
+	r := call6(l.fnReadPixels,
 		dev,
-		uintptr(unsafe.Pointer(pending)),
 		uintptr(imageID),
 		uintptr(unsafe.Pointer(regions)),
 		uintptr(regionCount),
 		uintptr(unsafe.Pointer(errBuf)),
 		errCap,
 	)
-	runtime.KeepAlive(pending)
 	runtime.KeepAlive(regions)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
@@ -226,27 +234,36 @@ func (l *library) presentOnMainThread(dev uintptr, errBuf *byte, errCap uintptr)
 	return int32(r)
 }
 
-func (l *library) surfaceCreate(dev uintptr, surfaceID uint32, desc *SurfaceDesc, outCaps *SurfaceCaps, errBuf *byte, errCap uintptr) int32 {
+func (l *library) isOccluded(dev uintptr) uint32 {
+	return uint32(call1(l.fnIsOccluded, dev))
+}
+
+func (l *library) surfaceCreate(dev uintptr, desc *SurfaceDesc, outHandle *uint64, outCaps *SurfaceCaps, errBuf *byte, errCap uintptr) int32 {
 	r := call6(l.fnSurfaceCreate,
 		dev,
-		uintptr(surfaceID),
 		uintptr(unsafe.Pointer(desc)),
+		uintptr(unsafe.Pointer(outHandle)),
 		uintptr(unsafe.Pointer(outCaps)),
 		uintptr(unsafe.Pointer(errBuf)),
 		errCap,
 	)
 	runtime.KeepAlive(desc)
+	runtime.KeepAlive(outHandle)
 	runtime.KeepAlive(outCaps)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
 }
 
-func (l *library) surfaceSetWindowState(dev uintptr, surfaceID uint32, stateFlags uint32) {
-	call3(l.fnSurfaceSetWindowState, dev, uintptr(surfaceID), uintptr(stateFlags))
+func (l *library) surfaceSetWindowState(dev uintptr, surfaceHandle uint64, stateFlags uint32) {
+	call3(l.fnSurfaceSetWindowState, dev, uintptr(surfaceHandle), uintptr(stateFlags))
 }
 
-func (l *library) surfaceKept(dev uintptr, surfaceID uint32) uint32 {
-	return uint32(call2(l.fnSurfaceKept, dev, uintptr(surfaceID)))
+func (l *library) surfaceKept(dev uintptr, surfaceHandle uint64) uint32 {
+	return uint32(call2(l.fnSurfaceKept, dev, uintptr(surfaceHandle)))
+}
+
+func (l *library) surfaceResetKept(dev uintptr, surfaceHandle uint64) {
+	call2(l.fnSurfaceResetKept, dev, uintptr(surfaceHandle))
 }
 
 func (l *library) debugStats(dev uintptr, out *DebugStats) int32 {
@@ -394,18 +411,43 @@ func loadDefaultLibrary() (*library, error) {
 }
 
 var (
-	openLibraryFn  = openLibrary
-	closeLibraryFn = closeLibrary
+	openLibraryHandleFn   = openLibraryHandle
+	lookupLibrarySymbolFn = lookupLibrarySymbol
+	closeLibraryFn        = closeLibrary
+	callABIVersionFn      = func(fn uintptr) uint32 { return uint32(call0(fn)) }
 )
 
+// openAndVerifyLibrary opens the dynamic library, checks ggfx_abi_version FIRST
+// before resolving any other symbol so older/newer libraries with different
+// export sets always report ErrABIMismatch rather than a misleading missing-symbol
+// ErrBackendUnavailable, and then resolves the remaining 16 ABI v3 symbols.
 func openAndVerifyLibrary(path string) (*library, error) {
-	lib, err := openLibraryFn(path)
+	resolvedPath, h, err := openLibraryHandleFn(path)
 	if err != nil {
 		return nil, fmt.Errorf("%w: open %q: %v", ErrBackendUnavailable, path, err)
 	}
-	if ver := lib.abiVersion(); ver != DriverABIVersion {
-		closeLibraryFn(lib.handle)
+	abiFn, err := lookupLibrarySymbolFn(h, "ggfx_abi_version")
+	if err != nil {
+		closeLibraryFn(h)
+		return nil, fmt.Errorf("%w: open %q: missing symbol ggfx_abi_version: %v", ErrBackendUnavailable, path, err)
+	}
+	if ver := callABIVersionFn(abiFn); ver != DriverABIVersion {
+		closeLibraryFn(h)
 		return nil, fmt.Errorf("%w: library %q reports ABI version %d, want %d", ErrABIMismatch, path, ver, DriverABIVersion)
+	}
+
+	lib := &library{
+		path:         resolvedPath,
+		handle:       h,
+		fnABIVersion: abiFn,
+	}
+	for _, sym := range lib.remainingSymbols() {
+		addr, err := lookupLibrarySymbolFn(h, sym.name)
+		if err != nil {
+			closeLibraryFn(h)
+			return nil, fmt.Errorf("%w: open %q: missing symbol %s: %v", ErrBackendUnavailable, path, sym.name, err)
+		}
+		*sym.dst = addr
 	}
 	return lib, nil
 }

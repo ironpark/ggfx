@@ -16,30 +16,18 @@
 
 package zigdriver
 
-import (
-	"fmt"
+import "github.com/ebitengine/purego"
 
-	"github.com/ebitengine/purego"
-)
-
-func openLibrary(path string) (*library, error) {
+func openLibraryHandle(path string) (string, uintptr, error) {
 	h, err := purego.Dlopen(path, purego.RTLD_NOW|purego.RTLD_LOCAL)
 	if err != nil {
-		return nil, err
+		return "", 0, err
 	}
-	lib := &library{
-		path:   path,
-		handle: h,
-	}
-	for _, sym := range lib.symbols() {
-		addr, err := purego.Dlsym(h, sym.name)
-		if err != nil {
-			_ = purego.Dlclose(h)
-			return nil, fmt.Errorf("missing symbol %s: %w", sym.name, err)
-		}
-		*sym.dst = addr
-	}
-	return lib, nil
+	return path, h, nil
+}
+
+func lookupLibrarySymbol(handle uintptr, name string) (uintptr, error) {
+	return purego.Dlsym(handle, name)
 }
 
 func closeLibrary(handle uintptr) {

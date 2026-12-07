@@ -12,11 +12,26 @@ import (
 	"unsafe"
 )
 
-var updateGolden = flag.Bool("update", false, "regenerate zig/tests/golden/batch_v1.bin")
+var updateGolden = flag.Bool("update", false, "regenerate zig/tests/golden/batch_v3.bin")
 
 func TestABILayout(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Fatalf("expected 64-bit pointer size, got %d", unsafe.Sizeof(uintptr(0)))
+	}
+	if DriverABIVersion != 3 {
+		t.Fatalf("DriverABIVersion = %d, want 3", DriverABIVersion)
+	}
+	if OpClearDepth != 10 {
+		t.Fatalf("OpClearDepth = %d, want 10", OpClearDepth)
+	}
+	if CapFlagSupports3D != (1 << 8) {
+		t.Fatalf("CapFlagSupports3D = %#x, want %#x", CapFlagSupports3D, 1<<8)
+	}
+	if ShaderFlagIs3D != (1<<1) || ShaderFlagVertexReadsUser != (1<<2) {
+		t.Fatalf("unexpected 3D shader flags: is3d=%#x vtxUser=%#x", ShaderFlagIs3D, ShaderFlagVertexReadsUser)
+	}
+	if ImageFlagDepth != (1<<0) || VerticesFlagSharedArena != (1<<0) {
+		t.Fatalf("unexpected command flags: depth=%#x sharedVerts=%#x", ImageFlagDepth, VerticesFlagSharedArena)
 	}
 
 	type fieldCheck struct {
@@ -42,6 +57,13 @@ func TestABILayout(t *testing.T) {
 		{"Blend.OpRGB", unsafe.Offsetof(Blend{}.OpRGB), 4},
 		{"Blend.OpA", unsafe.Offsetof(Blend{}.OpA), 5},
 
+		// RenderState (4 B)
+		{"sizeof(RenderState)", unsafe.Sizeof(RenderState{}), 4},
+		{"RenderState.DepthFunc", unsafe.Offsetof(RenderState{}.DepthFunc), 0},
+		{"RenderState.DepthWrite", unsafe.Offsetof(RenderState{}.DepthWrite), 1},
+		{"RenderState.CullMode", unsafe.Offsetof(RenderState{}.CullMode), 2},
+		{"RenderState.Reserved", unsafe.Offsetof(RenderState{}.Reserved), 3},
+
 		// DeviceOptions (48 B)
 		{"sizeof(DeviceOptions)", unsafe.Sizeof(DeviceOptions{}), 48},
 		{"DeviceOptions.StructSize", unsafe.Offsetof(DeviceOptions{}.StructSize), 0},
@@ -54,8 +76,8 @@ func TestABILayout(t *testing.T) {
 		{"DeviceOptions.MainThreadMode", unsafe.Offsetof(DeviceOptions{}.MainThreadMode), 28},
 		{"DeviceOptions.Reserved", unsafe.Offsetof(DeviceOptions{}.Reserved), 32},
 
-		// DriverCaps (96 B)
-		{"sizeof(DriverCaps)", unsafe.Sizeof(DriverCaps{}), 96},
+		// DriverCaps (112 B)
+		{"sizeof(DriverCaps)", unsafe.Sizeof(DriverCaps{}), 112},
 		{"DriverCaps.StructSize", unsafe.Offsetof(DriverCaps{}.StructSize), 0},
 		{"DriverCaps.Backend", unsafe.Offsetof(DriverCaps{}.Backend), 4},
 		{"DriverCaps.MaxImageSize", unsafe.Offsetof(DriverCaps{}.MaxImageSize), 8},
@@ -65,6 +87,9 @@ func TestABILayout(t *testing.T) {
 		{"DriverCaps.ColorSpace", unsafe.Offsetof(DriverCaps{}.ColorSpace), 24},
 		{"DriverCaps.FramesInFlight", unsafe.Offsetof(DriverCaps{}.FramesInFlight), 28},
 		{"DriverCaps.DeviceName", unsafe.Offsetof(DriverCaps{}.DeviceName), 32},
+		{"DriverCaps.MaxUploadArenaBytes", unsafe.Offsetof(DriverCaps{}.MaxUploadArenaBytes), 96},
+		{"DriverCaps.VertexAlignment", unsafe.Offsetof(DriverCaps{}.VertexAlignment), 104},
+		{"DriverCaps.Reserved0", unsafe.Offsetof(DriverCaps{}.Reserved0), 108},
 
 		// CmdHeader (8 B)
 		{"sizeof(CmdHeader)", unsafe.Sizeof(CmdHeader{}), 8},
@@ -155,13 +180,26 @@ func TestABILayout(t *testing.T) {
 		{"UploadArena.RowPitchAlignment", unsafe.Offsetof(UploadArena{}.RowPitchAlignment), 32},
 		{"UploadArena.Reserved", unsafe.Offsetof(UploadArena{}.Reserved), 36},
 
+		// VerticesHost (24 B) & VerticesShared (24 B)
+		{"sizeof(VerticesHost)", unsafe.Sizeof(VerticesHost{}), 24},
+		{"VerticesHost.Vertices", unsafe.Offsetof(VerticesHost{}.Vertices), 0},
+		{"VerticesHost.Indices", unsafe.Offsetof(VerticesHost{}.Indices), 8},
+		{"VerticesHost.Reserved", unsafe.Offsetof(VerticesHost{}.Reserved), 16},
+
+		{"sizeof(VerticesShared)", unsafe.Sizeof(VerticesShared{}), 24},
+		{"VerticesShared.ArenaID", unsafe.Offsetof(VerticesShared{}.ArenaID), 0},
+		{"VerticesShared.VOffset", unsafe.Offsetof(VerticesShared{}.VOffset), 4},
+		{"VerticesShared.VBytes", unsafe.Offsetof(VerticesShared{}.VBytes), 8},
+		{"VerticesShared.IOffset", unsafe.Offsetof(VerticesShared{}.IOffset), 12},
+		{"VerticesShared.IBytes", unsafe.Offsetof(VerticesShared{}.IBytes), 16},
+		{"VerticesShared.Reserved", unsafe.Offsetof(VerticesShared{}.Reserved), 20},
+
 		// Command records
-		{"sizeof(CmdSetVertices)", unsafe.Sizeof(CmdSetVertices{}), 32},
+		{"sizeof(CmdSetVertices)", unsafe.Sizeof(CmdSetVertices{}), 40},
 		{"CmdSetVertices.Hdr", unsafe.Offsetof(CmdSetVertices{}.Hdr), 0},
-		{"CmdSetVertices.Vertices", unsafe.Offsetof(CmdSetVertices{}.Vertices), 8},
-		{"CmdSetVertices.Indices", unsafe.Offsetof(CmdSetVertices{}.Indices), 16},
-		{"CmdSetVertices.VertexFloatCount", unsafe.Offsetof(CmdSetVertices{}.VertexFloatCount), 24},
-		{"CmdSetVertices.IndexCount", unsafe.Offsetof(CmdSetVertices{}.IndexCount), 28},
+		{"CmdSetVertices.VertexFloatCount", unsafe.Offsetof(CmdSetVertices{}.VertexFloatCount), 8},
+		{"CmdSetVertices.IndexCount", unsafe.Offsetof(CmdSetVertices{}.IndexCount), 12},
+		{"CmdSetVertices.Data", unsafe.Offsetof(CmdSetVertices{}.Data), 16},
 
 		{"sizeof(CmdNewImage)", unsafe.Sizeof(CmdNewImage{}), 32},
 		{"CmdNewImage.Hdr", unsafe.Offsetof(CmdNewImage{}.Hdr), 0},
@@ -172,12 +210,13 @@ func TestABILayout(t *testing.T) {
 		{"CmdNewImage.InternalHeight", unsafe.Offsetof(CmdNewImage{}.InternalHeight), 24},
 		{"CmdNewImage.Reserved", unsafe.Offsetof(CmdNewImage{}.Reserved), 28},
 
-		{"sizeof(CmdNewScreenImage)", unsafe.Sizeof(CmdNewScreenImage{}), 24},
+		{"sizeof(CmdNewScreenImage)", unsafe.Sizeof(CmdNewScreenImage{}), 32},
 		{"CmdNewScreenImage.Hdr", unsafe.Offsetof(CmdNewScreenImage{}.Hdr), 0},
-		{"CmdNewScreenImage.ID", unsafe.Offsetof(CmdNewScreenImage{}.ID), 8},
-		{"CmdNewScreenImage.SurfaceID", unsafe.Offsetof(CmdNewScreenImage{}.SurfaceID), 12},
-		{"CmdNewScreenImage.Width", unsafe.Offsetof(CmdNewScreenImage{}.Width), 16},
-		{"CmdNewScreenImage.Height", unsafe.Offsetof(CmdNewScreenImage{}.Height), 20},
+		{"CmdNewScreenImage.SurfaceHandle", unsafe.Offsetof(CmdNewScreenImage{}.SurfaceHandle), 8},
+		{"CmdNewScreenImage.ID", unsafe.Offsetof(CmdNewScreenImage{}.ID), 16},
+		{"CmdNewScreenImage.Width", unsafe.Offsetof(CmdNewScreenImage{}.Width), 20},
+		{"CmdNewScreenImage.Height", unsafe.Offsetof(CmdNewScreenImage{}.Height), 24},
+		{"CmdNewScreenImage.Reserved", unsafe.Offsetof(CmdNewScreenImage{}.Reserved), 28},
 
 		{"sizeof(CmdDisposeImage)", unsafe.Sizeof(CmdDisposeImage{}), 16},
 		{"CmdDisposeImage.Hdr", unsafe.Offsetof(CmdDisposeImage{}.Hdr), 0},
@@ -191,8 +230,7 @@ func TestABILayout(t *testing.T) {
 
 		{"sizeof(CmdDisposeSurface)", unsafe.Sizeof(CmdDisposeSurface{}), 16},
 		{"CmdDisposeSurface.Hdr", unsafe.Offsetof(CmdDisposeSurface{}.Hdr), 0},
-		{"CmdDisposeSurface.SurfaceID", unsafe.Offsetof(CmdDisposeSurface{}.SurfaceID), 8},
-		{"CmdDisposeSurface.Reserved", unsafe.Offsetof(CmdDisposeSurface{}.Reserved), 12},
+		{"CmdDisposeSurface.SurfaceHandle", unsafe.Offsetof(CmdDisposeSurface{}.SurfaceHandle), 8},
 
 		{"sizeof(PixelsRegion)", unsafe.Sizeof(PixelsRegion{}), 24},
 		{"PixelsRegion.Rect", unsafe.Offsetof(PixelsRegion{}.Rect), 0},
@@ -223,12 +261,19 @@ func TestABILayout(t *testing.T) {
 		{"CmdDrawTriangles.InternalOffset", unsafe.Offsetof(CmdDrawTriangles{}.InternalOffset), 64},
 		{"CmdDrawTriangles.UserOffset", unsafe.Offsetof(CmdDrawTriangles{}.UserOffset), 68},
 		{"CmdDrawTriangles.UserDwords", unsafe.Offsetof(CmdDrawTriangles{}.UserDwords), 72},
-		{"CmdDrawTriangles.Reserved1", unsafe.Offsetof(CmdDrawTriangles{}.Reserved1), 76},
+		{"CmdDrawTriangles.RenderState", unsafe.Offsetof(CmdDrawTriangles{}.RenderState), 76},
 
-		{"sizeof(CmdSetDamage)", unsafe.Sizeof(CmdSetDamage{}), 16},
+		{"sizeof(CmdSetDamage)", unsafe.Sizeof(CmdSetDamage{}), 24},
 		{"CmdSetDamage.Hdr", unsafe.Offsetof(CmdSetDamage{}.Hdr), 0},
-		{"CmdSetDamage.SurfaceID", unsafe.Offsetof(CmdSetDamage{}.SurfaceID), 8},
-		{"CmdSetDamage.Count", unsafe.Offsetof(CmdSetDamage{}.Count), 12},
+		{"CmdSetDamage.SurfaceHandle", unsafe.Offsetof(CmdSetDamage{}.SurfaceHandle), 8},
+		{"CmdSetDamage.Count", unsafe.Offsetof(CmdSetDamage{}.Count), 16},
+		{"CmdSetDamage.Reserved", unsafe.Offsetof(CmdSetDamage{}.Reserved), 20},
+
+		{"sizeof(CmdClearDepth)", unsafe.Sizeof(CmdClearDepth{}), 32},
+		{"CmdClearDepth.Hdr", unsafe.Offsetof(CmdClearDepth{}.Hdr), 0},
+		{"CmdClearDepth.ImageID", unsafe.Offsetof(CmdClearDepth{}.ImageID), 8},
+		{"CmdClearDepth.Depth", unsafe.Offsetof(CmdClearDepth{}.Depth), 12},
+		{"CmdClearDepth.Rect", unsafe.Offsetof(CmdClearDepth{}.Rect), 16},
 	}
 
 	for _, c := range checks {
@@ -238,10 +283,10 @@ func TestABILayout(t *testing.T) {
 	}
 }
 
-// goldenBatchFileHeader is the 48-byte (16-byte aligned) header of zig/tests/golden/batch_v1.bin.
+// goldenBatchV3Header is the 48-byte (16-byte aligned) header of zig/tests/golden/batch_v3.bin.
 // Layout:
 //
-//	[0..8]   magic "GGFXB1\x00\x00"
+//	[0..8]   magic "GGFXB3\x00\x00"
 //	[8..12]  cmd_count (uint32 LE)
 //	[12..16] reserved (uint32 LE = 0)
 //	[16..24] cmds_len (uint64 LE)
@@ -250,14 +295,14 @@ func TestABILayout(t *testing.T) {
 //	[40..48] reserved2 (uint64 LE = 0)
 //	[48 .. 48+align16(cmds_len)] cmds bytes (zero-padded to 16B)
 //	[48+align16(cmds_len) ..]    payload bytes
-var goldenBatchMagic = [8]byte{'G', 'G', 'F', 'X', 'B', '1', 0, 0}
+var goldenBatchV3Magic = [8]byte{'G', 'G', 'F', 'X', 'B', '3', 0, 0}
 
 func appendStruct[T any](buf *bytes.Buffer, v T) {
 	p := unsafe.Slice((*byte)(unsafe.Pointer(&v)), unsafe.Sizeof(v))
 	buf.Write(p)
 }
 
-func buildGoldenBatchV1() []byte {
+func buildGoldenBatchV3() []byte {
 	var cmds bytes.Buffer
 	var payload bytes.Buffer
 
@@ -271,9 +316,10 @@ func buildGoldenBatchV1() []byte {
 		return off
 	}
 
+	const surfHandle uint64 = (uint64(1) << 32) | 10
 	var cmdCount uint32
 
-	// 1. OP_SET_VERTICES (empty/zero pointers for deterministic cross-process golden file)
+	// 1. OP_SET_VERTICES (HOST_PTR, empty/zero pointers for deterministic golden file)
 	appendStruct(&cmds, CmdSetVertices{
 		Hdr: CmdHeader{
 			Op:   OpSetVertices,
@@ -282,12 +328,33 @@ func buildGoldenBatchV1() []byte {
 	})
 	cmdCount++
 
-	// 2. OP_NEW_IMAGE (RGBA8)
+	// 2. OP_SET_VERTICES (SHARED_ARENA)
+	svShared := CmdSetVertices{
+		Hdr: CmdHeader{
+			Op:    OpSetVertices,
+			Flags: VerticesFlagSharedArena,
+			Size:  uint32(unsafe.Sizeof(CmdSetVertices{})),
+		},
+		VertexFloatCount: 12,
+		IndexCount:       3,
+	}
+	*svShared.Shared() = VerticesShared{
+		ArenaID: 1,
+		VOffset: 0,
+		VBytes:  12 * 4,
+		IOffset: 48,
+		IBytes:  3 * 4,
+	}
+	appendStruct(&cmds, svShared)
+	cmdCount++
+
+	// 3. OP_NEW_IMAGE (RGBA8 + depth)
 	appendStruct(&cmds, CmdNewImage{
 		Hdr: CmdHeader{
-			Op:   OpNewImage,
-			Aux:  uint16(PixelFormatRGBA8),
-			Size: uint32(unsafe.Sizeof(CmdNewImage{})),
+			Op:    OpNewImage,
+			Flags: ImageFlagDepth,
+			Aux:   uint16(PixelFormatRGBA8),
+			Size:  uint32(unsafe.Sizeof(CmdNewImage{})),
 		},
 		ID:             1,
 		Width:          8,
@@ -297,7 +364,7 @@ func buildGoldenBatchV1() []byte {
 	})
 	cmdCount++
 
-	// 3. OP_NEW_IMAGE (A8)
+	// 4. OP_NEW_IMAGE (A8)
 	appendStruct(&cmds, CmdNewImage{
 		Hdr: CmdHeader{
 			Op:   OpNewImage,
@@ -312,20 +379,32 @@ func buildGoldenBatchV1() []byte {
 	})
 	cmdCount++
 
-	// 4. OP_NEW_SCREEN_IMAGE
+	// 5. OP_NEW_SCREEN_IMAGE (64-bit generational surface handle)
 	appendStruct(&cmds, CmdNewScreenImage{
 		Hdr: CmdHeader{
 			Op:   OpNewScreenImage,
 			Size: uint32(unsafe.Sizeof(CmdNewScreenImage{})),
 		},
-		ID:        3,
-		SurfaceID: 10,
-		Width:     640,
-		Height:    480,
+		SurfaceHandle: surfHandle,
+		ID:            3,
+		Width:         640,
+		Height:        480,
 	})
 	cmdCount++
 
-	// 5. OP_WRITE_PIXELS (2 regions to RGBA8 image 1)
+	// 6. OP_CLEAR_DEPTH
+	appendStruct(&cmds, CmdClearDepth{
+		Hdr: CmdHeader{
+			Op:   OpClearDepth,
+			Size: uint32(unsafe.Sizeof(CmdClearDepth{})),
+		},
+		ImageID: 1,
+		Depth:   1.0,
+		Rect:    Rect{X0: 0, Y0: 0, X1: 8, Y1: 4},
+	})
+	cmdCount++
+
+	// 7. OP_WRITE_PIXELS (2 regions to RGBA8 image 1)
 	pix0 := make([]byte, 16) // 2x2 RGBA8
 	for i := range pix0 {
 		pix0[i] = byte(0x10 + i)
@@ -362,7 +441,7 @@ func buildGoldenBatchV1() []byte {
 	}
 	cmdCount++
 
-	// 6. OP_SET_DAMAGE (2 explicit rects)
+	// 8. OP_SET_DAMAGE (2 explicit rects)
 	dmgRects := []Rect{
 		{X0: 10, Y0: 20, X1: 110, Y1: 120},
 		{X0: 200, Y0: 50, X1: 300, Y1: 150},
@@ -372,26 +451,26 @@ func buildGoldenBatchV1() []byte {
 			Op:   OpSetDamage,
 			Size: uint32(unsafe.Sizeof(CmdSetDamage{}) + uintptr(len(dmgRects))*unsafe.Sizeof(Rect{})),
 		},
-		SurfaceID: 10,
-		Count:     uint32(len(dmgRects)),
+		SurfaceHandle: surfHandle,
+		Count:         uint32(len(dmgRects)),
 	})
 	for _, r := range dmgRects {
 		appendStruct(&cmds, r)
 	}
 	cmdCount++
 
-	// 7. OP_SET_DAMAGE (full damage)
+	// 9. OP_SET_DAMAGE (full damage)
 	appendStruct(&cmds, CmdSetDamage{
 		Hdr: CmdHeader{
 			Op:   OpSetDamage,
 			Size: uint32(unsafe.Sizeof(CmdSetDamage{})),
 		},
-		SurfaceID: 10,
-		Count:     DamageFull,
+		SurfaceHandle: surfHandle,
+		Count:         DamageFull,
 	})
 	cmdCount++
 
-	// 8. OP_DRAW_TRIANGLES (internal + 4 user uniform dwords, 2 draw regions)
+	// 10. OP_DRAW_TRIANGLES (internal + 4 user uniform dwords, RenderState, 2 draw regions)
 	internalBytes := make([]byte, InternalUniformBytes)
 	for i := uint32(0); i < InternalUniformDwords; i++ {
 		binary.LittleEndian.PutUint32(internalBytes[i*4:], 0x10000000+i)
@@ -423,13 +502,14 @@ func buildGoldenBatchV1() []byte {
 		InternalOffset:  internalOff,
 		UserOffset:      userOff,
 		UserDwords:      4,
+		RenderState:     RenderState{DepthFunc: DepthFuncLessEqual, DepthWrite: 1, CullMode: CullBack},
 	})
 	for _, r := range drawRegions {
 		appendStruct(&cmds, r)
 	}
 	cmdCount++
 
-	// 9. OP_DISPOSE_IMAGE
+	// 11. OP_DISPOSE_IMAGE
 	appendStruct(&cmds, CmdDisposeImage{
 		Hdr: CmdHeader{
 			Op:   OpDisposeImage,
@@ -439,7 +519,7 @@ func buildGoldenBatchV1() []byte {
 	})
 	cmdCount++
 
-	// 10. OP_DISPOSE_SHADER
+	// 12. OP_DISPOSE_SHADER
 	appendStruct(&cmds, CmdDisposeShader{
 		Hdr: CmdHeader{
 			Op:   OpDisposeShader,
@@ -449,13 +529,13 @@ func buildGoldenBatchV1() []byte {
 	})
 	cmdCount++
 
-	// 11. OP_DISPOSE_SURFACE
+	// 13. OP_DISPOSE_SURFACE
 	appendStruct(&cmds, CmdDisposeSurface{
 		Hdr: CmdHeader{
 			Op:   OpDisposeSurface,
 			Size: uint32(unsafe.Sizeof(CmdDisposeSurface{})),
 		},
-		SurfaceID: 10,
+		SurfaceHandle: surfHandle,
 	})
 	cmdCount++
 
@@ -465,7 +545,7 @@ func buildGoldenBatchV1() []byte {
 	}
 
 	var out bytes.Buffer
-	out.Write(goldenBatchMagic[:])
+	out.Write(goldenBatchV3Magic[:])
 	_ = binary.Write(&out, binary.LittleEndian, cmdCount)
 	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
 	_ = binary.Write(&out, binary.LittleEndian, uint64(cmds.Len()))
@@ -480,9 +560,9 @@ func buildGoldenBatchV1() []byte {
 	return out.Bytes()
 }
 
-func TestGoldenBatchV1(t *testing.T) {
-	want := buildGoldenBatchV1()
-	goldenPath := filepath.Join("..", "..", "..", "zig", "tests", "golden", "batch_v1.bin")
+func TestGoldenBatchV3(t *testing.T) {
+	want := buildGoldenBatchV3()
+	goldenPath := filepath.Join("..", "..", "..", "zig", "tests", "golden", "batch_v3.bin")
 
 	if *updateGolden {
 		if err := os.MkdirAll(filepath.Dir(goldenPath), 0o755); err != nil {

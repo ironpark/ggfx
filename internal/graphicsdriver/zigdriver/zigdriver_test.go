@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"math"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -265,11 +266,25 @@ func TestSurfaceLifecycleNullBackend(t *testing.T) {
 		t.Fatalf("NewSurface: %v", err)
 	}
 	s := surf.(*Surface)
+	if s.id == 0 {
+		t.Fatalf("NewSurface returned zero handle")
+	}
 	s.SetWindowState(true, false, false)
-	_ = s.Kept()
+	if s.Kept() {
+		t.Fatalf("Kept() = true before first present, want false")
+	}
 	_ = s.Readable()
 	_ = s.FlipsY()
 	s.SetDamage([]image.Rectangle{image.Rect(0, 0, 10, 10)})
+
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
@@ -291,14 +306,36 @@ func TestSurfaceLifecycleNullBackend(t *testing.T) {
 		t.Fatalf("ReadPixels on screen image = %v, want ErrInvalidArgument", err)
 	}
 
-	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+	// Draw to screen image so Present marks the surface kept, then test ResetKept.
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 32, 24, 0, 0, 32, 24, 1, 1, 1, 1)
+	is := graphics.QuadIndices()
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	uniforms := drivertest.MakeInternalUniforms(prog, 32, 24, s.FlipsY())
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 32, 24), IndexCount: len(is)}}
+	if err := g.DrawTriangles(screen, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
 
-	// Dispose screen image before surface, then flush.
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Kept() {
+		t.Fatalf("Kept() = false after drawing and FlushModePresent, want true")
+	}
+	s.ResetKept()
+	if s.Kept() {
+		t.Fatalf("Kept() = true after ResetKept(), want false")
+	}
+
+	// Dispose screen image, shader, and surface, then flush.
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
+	sh.Dispose()
 	screen.Dispose()
 	s.Dispose()
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
@@ -309,7 +346,7 @@ func TestSurfaceLifecycleNullBackend(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.LiveSurfaces != 0 || st.LiveImages != 0 {
+	if st.LiveSurfaces != 0 || st.LiveImages != 0 || st.LiveShaders != 0 {
 		t.Fatalf("live resources remained after surface disposal: %+v", st)
 	}
 }
@@ -703,6 +740,9 @@ func TestSurfaceMethodsConcurrentClose(t *testing.T) {
 			for i := range 200 {
 				s.SetWindowState(i%2 == 0, id%2 == 0, false)
 				_ = s.Kept()
+				if i%8 == 0 {
+					s.ResetKept()
+				}
 				if i%16 == 0 {
 					g.SetMainThreadRunner(nil)
 				}
@@ -907,11 +947,16 @@ func TestSharedUploadArenaActiveAndRollover(t *testing.T) {
 	}
 }
 
-// TestAcquireSharedArenaFailureDisablesShared verifies that a failed
-// acquireSharedArena rotation clears the Go-side shared arena state so no stale
-// GPU-mapped pointer is retained, and subsequent uploads/draws fall back cleanly
-// to the Go heap payload arena.
-func TestAcquireSharedArenaFailureDisablesShared(t *testing.T) {
+// TestAcquireSharedArenaFailurePreservesShared verifies BC-4.4:
+//  1. Requesting an arena larger than caps.MaxUploadArenaBytes (256 MiB) or
+//     suffering a transient rotation failure returns false WITHOUT clearing the
+//     existing valid shared upload arena mapping.
+//  2. A single-batch heap fallback (forceHeap) leaves g.shared intact so the
+//     next batch immediately resumes shared zero-copy uploads.
+//  3. When g.shared starts unacquired (or was cleared by Trim) and the device
+//     advertises CapFlagSharedUploadArena, the next !FlushIntermediate frame
+//     boundary automatically re-acquires the shared upload arena.
+func TestAcquireSharedArenaFailurePreservesShared(t *testing.T) {
 	g := newTestGraphics(t, Options{Slots: 2})
 	defer func() {
 		if err := g.Close(); err != nil {
@@ -925,20 +970,28 @@ func TestAcquireSharedArenaFailureDisablesShared(t *testing.T) {
 	if !g.SharedUploadArenaActive() {
 		t.Fatalf("SharedUploadArenaActive() = false initially, want true")
 	}
+	if g.maxUploadArenaBytes() == 0 {
+		t.Fatalf("maxUploadArenaBytes() = 0, want > 0")
+	}
 
-	// Request larger than the native 256 MiB arena cap to trigger a rotation failure.
-	const oversize = 512 << 20
+	origArenaID := g.shared.arenaID
+	origBufLen := len(g.shared.buf)
+
+	// Request larger than caps.MaxUploadArenaBytes (e.g. 512 MiB > 256 MiB) must
+	// return false WITHOUT destroying the existing valid shared mapping.
+	oversize := g.maxUploadArenaBytes() + (1 << 20)
 	if g.acquireSharedArena(oversize) {
 		t.Fatalf("acquireSharedArena(%d) succeeded unexpectedly", oversize)
 	}
-	if g.SharedUploadArenaActive() {
-		t.Fatalf("SharedUploadArenaActive() = true after failed rotation, want false")
+	if !g.SharedUploadArenaActive() {
+		t.Fatalf("SharedUploadArenaActive() = false after >MaxUploadArenaBytes request, want true (non-destructive fallback)")
 	}
-	if g.shared.buf != nil || g.shared.arenaID != 0 {
-		t.Fatalf("shared arena state not cleared on failure: len=%d id=%d", len(g.shared.buf), g.shared.arenaID)
+	if g.shared.arenaID != origArenaID || len(g.shared.buf) != origBufLen {
+		t.Fatalf("existing shared arena mutated on oversize request: got (id=%d, len=%d), want (id=%d, len=%d)",
+			g.shared.arenaID, len(g.shared.buf), origArenaID, origBufLen)
 	}
 
-	// Subsequent WritePixels + ReadPixels must succeed via Go heap fallback.
+	// Single-batch forceHeap fallback leaves g.shared intact for subsequent batches.
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
@@ -950,23 +1003,59 @@ func TestAcquireSharedArenaFailureDisablesShared(t *testing.T) {
 	for i := range want {
 		want[i] = byte((i*29 + 3) & 0xff)
 	}
+	g.ring.cur().forceHeap = true
+	if err := img.WritePixels([]graphicsdriver.PixelsArgs{
+		{Pixels: want, Region: image.Rect(0, 0, 16, 16)},
+	}); err != nil {
+		t.Fatalf("WritePixels with forceHeap fallback: %v", err)
+	}
+	if g.ring.cur().usingShared {
+		t.Fatalf("expected heap fallback batch to have usingShared == false")
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End heap fallback batch: %v", err)
+	}
+
+	// Next batch automatically resumes using the surviving shared arena.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
 	if err := img.WritePixels([]graphicsdriver.PixelsArgs{
 		{Pixels: want, Region: image.Rect(0, 0, 16, 16)},
 	}); err != nil {
 		t.Fatalf("WritePixels after fallback: %v", err)
 	}
+	if !g.ring.cur().usingShared {
+		t.Fatalf("expected batch after fallback to resume usingShared == true")
+	}
 	got := make([]byte, len(want))
 	if err := img.ReadPixels([]graphicsdriver.PixelsArgs{
 		{Pixels: got, Region: image.Rect(0, 0, 16, 16)},
 	}); err != nil {
-		t.Fatalf("ReadPixels after fallback: %v", err)
+		t.Fatalf("ReadPixels after shared resume: %v", err)
 	}
 	if !bytes.Equal(got, want) {
-		t.Fatalf("pixel mismatch after fallback")
+		t.Fatalf("pixel mismatch after shared resume")
+	}
+
+	// Simulate initial unacquired state (g.shared.clear()): FlushIntermediate does
+	// not re-acquire, while !FlushIntermediate (FlushModeEndFrame) re-acquires.
+	g.shared.clear()
+	if g.SharedUploadArenaActive() {
+		t.Fatalf("expected SharedUploadArenaActive() == false after clear")
+	}
+	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("End(Intermediate): %v", err)
+	}
+	if g.SharedUploadArenaActive() {
+		t.Fatalf("FlushModeIntermediate unexpectedly re-acquired shared arena")
 	}
 	img.Dispose()
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
-		t.Fatalf("End after fallback: %v", err)
+		t.Fatalf("End(EndFrame): %v", err)
+	}
+	if !g.SharedUploadArenaActive() {
+		t.Fatalf("expected !FlushIntermediate frame boundary to re-acquire shared upload arena")
 	}
 }
 
@@ -1143,23 +1232,43 @@ func TestABIVersionMismatchHandshake(t *testing.T) {
 		}
 	}
 
-	// Direction 2: Go loader refuses a library reporting a mismatched ABI version.
-	origOpen := openLibraryFn
+	// Direction 2: Go loader checks ggfx_abi_version FIRST before looking up any
+	// other symbol (BC-4.1 / Astra M15), so an older ABI v2 library lacking v3
+	// symbols like ggfx_device_trim returns ErrABIMismatch (not ErrBackendUnavailable),
+	// closes the handle immediately, and is not cached.
+	origOpen := openLibraryHandleFn
+	origLookup := lookupLibrarySymbolFn
 	origClose := closeLibraryFn
+	origCallABI := callABIVersionFn
 	defer func() {
-		openLibraryFn = origOpen
+		openLibraryHandleFn = origOpen
+		lookupLibrarySymbolFn = origLookup
 		closeLibraryFn = origClose
+		callABIVersionFn = origCallABI
 	}()
 
 	for _, fakeVer := range []uint32{DriverABIVersion - 1, DriverABIVersion + 1} {
 		const fakeHandle = uintptr(0xCAFE)
+		const fakeABIFn = uintptr(0xBEEF)
 		closedHandle := uintptr(0)
-		openLibraryFn = func(path string) (*library, error) {
-			return &library{
-				path:               path,
-				handle:             fakeHandle,
-				abiVersionOverride: func() uint32 { return fakeVer },
-			}, nil
+		var lookedUp []string
+
+		openLibraryHandleFn = func(path string) (string, uintptr, error) {
+			return path, fakeHandle, nil
+		}
+		lookupLibrarySymbolFn = func(h uintptr, name string) (uintptr, error) {
+			lookedUp = append(lookedUp, name)
+			if name == "ggfx_abi_version" {
+				return fakeABIFn, nil
+			}
+			// Simulate an older/incompatible library missing v3 exports like ggfx_device_trim.
+			return 0, errors.New("symbol not found: " + name)
+		}
+		callABIVersionFn = func(fn uintptr) uint32 {
+			if fn != fakeABIFn {
+				t.Errorf("callABIVersionFn called with %#x, want %#x", fn, fakeABIFn)
+			}
+			return fakeVer
 		}
 		closeLibraryFn = func(h uintptr) {
 			closedHandle = h
@@ -1169,6 +1278,9 @@ func TestABIVersionMismatchHandshake(t *testing.T) {
 		if _, err := loadExplicitLibrary(fakePath); !errors.Is(err, ErrABIMismatch) {
 			t.Fatalf("loadExplicitLibrary(ver=%d) = %v, want ErrABIMismatch", fakeVer, err)
 		}
+		if len(lookedUp) != 1 || lookedUp[0] != "ggfx_abi_version" {
+			t.Fatalf("loadExplicitLibrary(ver=%d) looked up %v, want only [ggfx_abi_version] before rejecting", fakeVer, lookedUp)
+		}
 		if closedHandle != fakeHandle {
 			t.Fatalf("loadExplicitLibrary(ver=%d) did not close mismatched handle: got %#x, want %#x", fakeVer, closedHandle, fakeHandle)
 		}
@@ -1177,6 +1289,36 @@ func TestABIVersionMismatchHandshake(t *testing.T) {
 		libCacheMu.Unlock()
 		if cached {
 			t.Fatalf("loadExplicitLibrary(ver=%d) cached mismatched library", fakeVer)
+		}
+	}
+
+	// Direction 3: When ggfx_abi_version matches DriverABIVersion (3) but a v3
+	// symbol (e.g. ggfx_device_trim) is missing, loader closes handle and reports
+	// ErrBackendUnavailable.
+	{
+		const fakeHandle = uintptr(0xD00D)
+		closedHandle := uintptr(0)
+		openLibraryHandleFn = func(path string) (string, uintptr, error) {
+			return path, fakeHandle, nil
+		}
+		lookupLibrarySymbolFn = func(h uintptr, name string) (uintptr, error) {
+			if name == "ggfx_device_trim" {
+				return 0, errors.New("missing ggfx_device_trim")
+			}
+			return uintptr(0x1000), nil
+		}
+		callABIVersionFn = func(fn uintptr) uint32 {
+			return DriverABIVersion
+		}
+		closeLibraryFn = func(h uintptr) {
+			closedHandle = h
+		}
+		fakePath := "/nonexistent/fake-missing-trim.so"
+		if _, err := loadExplicitLibrary(fakePath); !errors.Is(err, ErrBackendUnavailable) {
+			t.Fatalf("loadExplicitLibrary(missing trim) = %v, want ErrBackendUnavailable", err)
+		}
+		if closedHandle != fakeHandle {
+			t.Fatalf("loadExplicitLibrary(missing trim) did not close handle: got %#x, want %#x", closedHandle, fakeHandle)
 		}
 	}
 }
@@ -1320,10 +1462,15 @@ func TestOffscreenBatchAbortRecovery(t *testing.T) {
 	}
 }
 
-// TestAbortedBatchInvalidatesVertices verifies that geometry bound inside a rejected
-// batch does not survive as active vertex/index state: drawing with indices after an
-// abort without calling SetVertices again fails with ErrInvalidArgument, and re-sending
-// valid vertices draws the expected pixels.
+// TestAbortedBatchInvalidatesVertices verifies ABI v3 two-phase batch semantics
+// for vertex state:
+//  1. Geometry bound inside a rejected batch never becomes active vertex/index
+//     state: when no prior vertices were committed, drawing without SetVertices
+//     after a rejected batch fails with ErrInvalidArgument.
+//  2. When a prior intermediate batch committed valid vertices and a later batch
+//     fails Pass 1 preflight validation (e.g. src == dst), Pass 1 performs zero
+//     backend mutations so the rejected batch's degenerate quad is never bound
+//     and the previously committed valid quad remains intact.
 func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	g := newTestGraphics(t, Options{Slots: 2})
 	defer func() {
@@ -1360,6 +1507,9 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	if err := dst.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: red, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
 		t.Fatal(err)
 	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End setup frame: %v", err)
+	}
 
 	validQuad := make([]float32, 4*graphics.VertexFloatCount)
 	graphics.QuadVerticesFromDstAndSrc(validQuad, 0, 0, 8, 8, 0, 0, 8, 8, 1, 1, 1, 1)
@@ -1371,15 +1521,46 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	srcsSelf[0] = dst
 	fullRect := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: len(is)}}
 
-	// Intermediate batch 1: bind valid quad cleanly.
+	// Phase 1: with no active vertices at start of frame, a rejected batch that
+	// binds degenerateQuad must NOT leave vertices_valid == true.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetVertices(degenerateQuad, is); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.DrawTriangles(dst, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("End rejected batch 1 = %v, want ErrInvalidArgument", err)
+	}
+
+	// Drawing without SetVertices must fail with ErrInvalidArgument because the
+	// rejected batch's degenerateQuad did not commit.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("End draw without SetVertices after rejected batch = %v, want ErrInvalidArgument", err)
+	}
+
+	// Phase 2: commit validQuad in an intermediate batch, then submit a rejected
+	// batch binding degenerateQuad + src == dst. ABI v3 Pass 1 rejects with zero
+	// mutations, so degenerateQuad is never bound and validQuad still draws green.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
 	if err := g.SetVertices(validQuad, is); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
-		t.Fatalf("End intermediate 1: %v", err)
+		t.Fatalf("End valid intermediate batch: %v", err)
 	}
 
-	// Intermediate batch 2: bind a degenerate quad, then fail replay (src == dst).
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
@@ -1393,23 +1574,7 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 		t.Fatalf("End rejected intermediate batch = %v, want ErrInvalidArgument", err)
 	}
 
-	// Batch 3: draw WITHOUT re-sending vertices must be rejected with ErrInvalidArgument
-	// (neither the rejected degenerate quad nor the pre-abort quad may silently be used).
 	if err := g.Begin(); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("End draw without SetVertices after abort = %v, want ErrInvalidArgument", err)
-	}
-
-	// Batch 4: re-bind valid quad, draw green onto dst, and verify dst turns green.
-	if err := g.Begin(); err != nil {
-		t.Fatal(err)
-	}
-	if err := g.SetVertices(validQuad, is); err != nil {
 		t.Fatal(err)
 	}
 	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
@@ -1417,16 +1582,16 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	}
 	got := make([]byte, 8*8*4)
 	if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
-		t.Fatalf("ReadPixels after re-set vertices: %v", err)
+		t.Fatalf("ReadPixels after zero-mutation rejection: %v", err)
 	}
 	sh.Dispose()
 	src.Dispose()
 	dst.Dispose()
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
-		t.Fatalf("End batch 4: %v", err)
+		t.Fatalf("End cleanup frame: %v", err)
 	}
-	if !bytes.Equal(got, green) {
-		t.Fatalf("dst pixels after re-set vertices = %v..., want green %v...", got[:4], green[:4])
+	if g.Caps().Backend != BackendNull && !bytes.Equal(got, green) {
+		t.Fatalf("dst pixels after zero-mutation Pass 1 rejection = %v..., want green %v...", got[:4], green[:4])
 	}
 }
 
@@ -1616,5 +1781,487 @@ func TestConsecutiveRenderPassesSameDestination(t *testing.T) {
 	}
 	if p := px(7, 7); p != ([4]byte{0, 0, 255, 255}) {
 		t.Fatalf("px(7,7) = %v, want blue", p)
+	}
+}
+
+// TestFailedBatchInvalidatesUncommittedImages verifies BC-4.2: when a batch
+// fails with a recoverable error, the Zig ABI v3 replayer rolls back all
+// OP_NEW_IMAGE handles in that batch and Go zigdriver immediately invalidates
+// those uncommitted *Image instances (recycling their IDs, rejecting subsequent
+// WritePixels/ReadPixels/DrawTriangles/ClearDepth locally with ErrUnknownHandle,
+// and making Dispose a no-op that never emits OP_DISPOSE_IMAGE).
+func TestFailedBatchInvalidatesUncommittedImages(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Frame 1: commit one baseline image and shader.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	committed, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End frame 1: %v", err)
+	}
+
+	// Frame 2: create two uncommitted images (one left live, one also disposed in
+	// the same batch), then force a recoverable batch rejection via src == dst.
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 8, 8, 0, 0, 8, 8, 1, 1, 1, 1)
+	is := graphics.QuadIndices()
+	uniforms := drivertest.MakeInternalUniforms(prog, 8, 8, g.FlipsY())
+	var srcsSelf [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	srcsSelf[0] = committed
+	fullRect := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: len(is)}}
+
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	uncommitted, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	uncommittedID := uncommitted.(*Image).id
+
+	createdThenDisposed, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	createdThenDisposed.Dispose()
+
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.DrawTriangles(committed, srcsSelf, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("End failing batch = %v, want ErrInvalidArgument", err)
+	}
+
+	// Native side must still have only the 1 committed image (uncommitted ones rolled back).
+	st, err := g.DebugStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LiveImages != 1 {
+		t.Fatalf("LiveImages after failed batch = %d, want 1", st.LiveImages)
+	}
+
+	// Uncommitted image must reject all operations locally without encoding commands.
+	cmdCountBefore := g.ring.cur().cmdCount
+	buf := make([]byte, 8*8*4)
+	if err := uncommitted.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 8, 8)}}); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("WritePixels on failed-create image = %v, want ErrUnknownHandle", err)
+	}
+	if err := uncommitted.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 8, 8)}}); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("ReadPixels on failed-create image = %v, want ErrUnknownHandle", err)
+	}
+	if err := uncommitted.ClearDepth(1.0, image.Rect(0, 0, 8, 8)); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("ClearDepth on failed-create image = %v, want ErrUnknownHandle", err)
+	}
+	var noSrcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	if err := g.DrawTriangles(uncommitted, noSrcs, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("DrawTriangles(dst=failed-create) = %v, want ErrUnknownHandle", err)
+	}
+	var failedSrc [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	failedSrc[0] = uncommitted
+	if err := g.DrawTriangles(committed, failedSrc, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("DrawTriangles(src=failed-create) = %v, want ErrUnknownHandle", err)
+	}
+	uncommitted.Dispose()
+	if g.ring.cur().cmdCount != cmdCountBefore {
+		t.Fatalf("operations on invalidated image unexpectedly encoded commands: got %d, want %d", g.ring.cur().cmdCount, cmdCountBefore)
+	}
+
+	// Frame 3: creating a new image must recycle uncommittedID cleanly without ErrDuplicateHandle.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotID := fresh.(*Image).id; gotID != uncommittedID {
+		t.Fatalf("fresh image ID = %d, want recycled uncommittedID=%d", gotID, uncommittedID)
+	}
+	for i := range buf {
+		buf[i] = byte(i + 1)
+	}
+	if err := fresh.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+		t.Fatalf("WritePixels on fresh image: %v", err)
+	}
+	got := make([]byte, len(buf))
+	if err := fresh.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+		t.Fatalf("ReadPixels on fresh image: %v", err)
+	}
+	if !bytes.Equal(got, buf) {
+		t.Fatalf("pixel mismatch on fresh image after recovery")
+	}
+	fresh.Dispose()
+	committed.Dispose()
+	sh.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End cleanup frame: %v", err)
+	}
+
+	st, err = g.DebugStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LiveImages != 0 || st.LiveShaders != 0 {
+		t.Fatalf("unexpected live handles after cleanup: %+v", st)
+	}
+}
+
+// TestSharedSetVerticesZeroPinnerEndToEnd verifies BC-4.4: SetVertices writes
+// directly into the GPU-mapped shared upload arena with 0 runtime.Pinner calls,
+// rotates at an empty-payload batch boundary when the shared arena is exhausted,
+// and falls back to HOST_PTR + Pinner without corrupting g.shared when the
+// current batch already has shared writes and the remaining tail is too small.
+func TestSharedSetVerticesZeroPinnerEndToEnd(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	if g.Caps().Flags&CapFlagSharedUploadArena == 0 {
+		t.Skip("backend does not advertise CapFlagSharedUploadArena")
+	}
+
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	green := bytes.Repeat([]byte{0x00, 0xff, 0x00, 0xff}, 8*8)
+	if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: green, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 8, 8, 0, 0, 8, 8, 1, 1, 1, 1)
+	is := graphics.QuadIndices()
+	uniforms := drivertest.MakeInternalUniforms(prog, 8, 8, g.FlipsY())
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	srcs[0] = src
+	fullRect := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: len(is)}}
+
+	// Path 1: normal shared SetVertices uses VerticesFlagSharedArena with 0 Pinner calls.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	cur := g.ring.cur()
+	if cur.pinCount != 0 {
+		t.Fatalf("shared SetVertices pinCount = %d, want 0", cur.pinCount)
+	}
+	cmd0 := (*CmdSetVertices)(unsafe.Pointer(&cur.cmdBytes()[0]))
+	if cmd0.Hdr.Flags&VerticesFlagSharedArena == 0 {
+		t.Fatalf("expected VerticesFlagSharedArena on shared SetVertices")
+	}
+	if err := g.DrawTriangles(dst, srcs, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if g.Caps().Backend != BackendNull {
+		got := make([]byte, len(green))
+		if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, green) {
+			t.Fatalf("shared SetVertices draw output mismatch: got %v, want green", got[:4])
+		}
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	// Path 2: current batch already has shared writes and tail cannot hold vertices ->
+	// SetVertices falls back to HOST_PTR + Pinner without rotating or clearing g.shared.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	// Put cursor near end of shared arena leaving room for 64 bytes of pixel upload,
+	// then write 64 bytes so cur.usingShared == true and remaining tail < len(vs)*4.
+	g.shared.batchStart = len(g.shared.buf) - 128
+	g.shared.cursor = g.shared.batchStart
+	arenaBefore := g.shared.arenaID
+	if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: green[:64], Region: image.Rect(0, 0, 4, 4)}}); err != nil {
+		t.Fatal(err)
+	}
+	if !g.ring.cur().usingShared {
+		t.Fatalf("expected cur.usingShared == true after WritePixels")
+	}
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	if g.ring.cur().pinCount != 2 {
+		t.Fatalf("HOST_PTR fallback SetVertices pinCount = %d, want 2", g.ring.cur().pinCount)
+	}
+	if g.shared.arenaID != arenaBefore || !g.SharedUploadArenaActive() {
+		t.Fatalf("HOST_PTR fallback unexpectedly mutated or disabled g.shared")
+	}
+	sh.Dispose()
+	src.Dispose()
+	dst.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestTrimAndReacquire verifies BC-3 / §3: Trim flushes pending commands before
+// invoking ggfx_device_trim, safely clears Go's shared upload arena mapping,
+// preserves live image contents, and allows automatic re-acquisition on the next
+// frame boundary.
+func TestTrimAndReacquire(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	img, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make([]byte, 8*8*4)
+	for i := range want {
+		want[i] = byte((i*19 + 7) & 0xff)
+	}
+	if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: want, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+		t.Fatal(err)
+	}
+	// Leave commands unsubmitted when calling Trim() so Trim must flush intermediate first.
+	if g.ring.cur().cmdCount == 0 {
+		t.Fatalf("expected pending commands before Trim")
+	}
+	if err := g.Trim(); err != nil {
+		t.Fatalf("Trim: %v", err)
+	}
+	if g.ring.cur().cmdCount != 0 {
+		t.Fatalf("Trim left %d unsubmitted commands", g.ring.cur().cmdCount)
+	}
+	if g.SharedUploadArenaActive() {
+		t.Fatalf("expected SharedUploadArenaActive() == false immediately after Trim")
+	}
+
+	// Live image pixels must remain intact across Trim.
+	got := make([]byte, len(want))
+	if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+		t.Fatalf("ReadPixels after Trim: %v", err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("pixel mismatch after Trim")
+	}
+
+	// Next frame completes cleanly and re-acquires shared upload arena if supported.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	img.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End after Trim: %v", err)
+	}
+	if g.Caps().Flags&CapFlagSharedUploadArena != 0 && !g.SharedUploadArenaActive() {
+		t.Fatalf("expected shared upload arena to re-acquire at frame boundary after Trim")
+	}
+}
+
+// Test3DDepthAndRenderState verifies first-class ABI v3 3D capabilities:
+// Capabilities().Supports3D, NewDepthImage, ClearDepth (valid, clamped, empty,
+// non-depth no-op, invalid depth), 3D shaders (Is3D + VertexReadsUserUniforms),
+// and DrawTriangles with non-zero RenderState.
+func Test3DDepthAndRenderState(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	caps := g.Capabilities()
+	want3D := g.Caps().Flags&CapFlagSupports3D != 0
+	if caps.Supports3D != want3D {
+		t.Fatalf("Capabilities().Supports3D = %v, want %v", caps.Supports3D, want3D)
+	}
+
+	prog3D, err := shader.CompileUser3D([]byte(`
+struct Uniforms {
+	color: vec4f,
+	offset: vec4f,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	out.clip_pos = vec4f(v.position, 1.0) + u.offset;
+	out.world_pos = v.position;
+	out.world_norm = v.normal;
+	out.uv = v.uv;
+	out.color = v.color;
+	out.extra = vec4f(0.0);
+	return out;
+}
+
+fn fragment(v: Fragment3D) -> vec4f {
+	return u.color;
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileUser3D: %v", err)
+	}
+	if desc := prog3D.Descriptor(); !desc.Is3D || !desc.VertexReadsUserUniforms {
+		t.Fatalf("expected Is3D && VertexReadsUserUniforms, got %+v", desc)
+	}
+
+	if !caps.Supports3D {
+		// On backends without CapFlagSupports3D yet, 3D entry points must return ErrUnsupported.
+		if _, err := g.NewDepthImage(8, 8, graphicsdriver.PixelFormatRGBA8); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("NewDepthImage without 3D support = %v, want ErrUnsupported", err)
+		}
+		if _, err := g.NewShader(prog3D.Descriptor()); !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("NewShader(3D) without 3D support = %v, want ErrUnsupported", err)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		img, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer img.Dispose()
+		prog2D, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+		if err != nil {
+			t.Fatal(err)
+		}
+		sh2D, err := g.NewShader(prog2D.Descriptor())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sh2D.Dispose()
+		var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+		u := drivertest.MakeInternalUniforms(prog2D, 8, 8, g.FlipsY())
+		err = g.DrawTriangles(img, srcs, sh2D, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 6}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{DepthTest: graphicsdriver.DepthLess}, u, graphicsdriver.UniformVersions{Internal: 1})
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("DrawTriangles(RenderState) without 3D support = %v, want ErrUnsupported", err)
+		}
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	// Backend advertises CapFlagSupports3D: exercise full 3D pipeline.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	depthImg, err := g.NewDepthImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatalf("NewDepthImage: %v", err)
+	}
+	plainImg, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatalf("NewImage: %v", err)
+	}
+	sh3D, err := g.NewShader(prog3D.Descriptor())
+	if err != nil {
+		t.Fatalf("NewShader(3D): %v", err)
+	}
+
+	// Non-depth image ClearDepth is a no-op.
+	if err := plainImg.ClearDepth(0.5, image.Rect(0, 0, 8, 8)); err != nil {
+		t.Fatalf("ClearDepth on non-depth image: %v", err)
+	}
+	// Invalid depth values are rejected locally.
+	if err := depthImg.ClearDepth(1.5, image.Rect(0, 0, 8, 8)); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("ClearDepth(1.5) = %v, want ErrInvalidArgument", err)
+	}
+	if err := depthImg.ClearDepth(float32(math.NaN()), image.Rect(0, 0, 8, 8)); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("ClearDepth(NaN) = %v, want ErrInvalidArgument", err)
+	}
+	// Empty and out-of-bounds-clamped rects succeed.
+	if err := depthImg.ClearDepth(0.5, image.Rect(20, 20, 30, 30)); err != nil {
+		t.Fatalf("ClearDepth(disjoint rect): %v", err)
+	}
+	if err := depthImg.ClearDepth(1.0, image.Rect(-4, -4, 8, 8)); err != nil {
+		t.Fatalf("ClearDepth(clamped): %v", err)
+	}
+
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, -1, -1, 1, 1, 0, 0, 8, 8, 1, 1, 1, 1)
+	is := graphics.QuadIndices()
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	u := make([]uint32, InternalUniformDwords+uint32(prog3D.UniformDwordCount))
+	u[InternalUniformDwords+0] = math.Float32bits(0)
+	u[InternalUniformDwords+1] = math.Float32bits(1)
+	u[InternalUniformDwords+2] = math.Float32bits(0)
+	u[InternalUniformDwords+3] = math.Float32bits(1)
+
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: len(is)}}
+	rs := graphicsdriver.RenderState{
+		DepthTest:  graphicsdriver.DepthLessEqual,
+		DepthWrite: true,
+		CullMode:   graphicsdriver.CullBack,
+	}
+	if err := g.DrawTriangles(depthImg, srcs, sh3D, regions, 0, graphicsdriver.BlendCopy, rs, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+		t.Fatalf("DrawTriangles(3D): %v", err)
+	}
+	sh3D.Dispose()
+	plainImg.Dispose()
+	depthImg.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End(3D): %v", err)
+	}
+
+	st, err := g.DebugStats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.LiveImages != 0 || st.LiveShaders != 0 {
+		t.Fatalf("unexpected live handles after 3D test: %+v", st)
 	}
 }

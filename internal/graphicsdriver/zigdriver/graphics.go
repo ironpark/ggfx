@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"os"
 	"runtime"
 	"strconv"
@@ -32,7 +33,10 @@ import (
 	"github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 )
+
+const defaultMaxUploadArenaBytes uint64 = 256 << 20
 
 // Options configures a native Zig graphics driver device. NewGraphics also
 // reads the environment variables listed in the package documentation: their
@@ -77,10 +81,7 @@ type Graphics struct {
 	shaderIDs              idAllocator
 	pendingDisposeImages   []uint32
 	pendingDisposeShaders  []uint32
-	pendingDisposeSurfaces []uint32
-
-	// Main-thread surface handle allocator (never reused).
-	nextSurfaceID atomic.Uint32
+	pendingDisposeSurfaces []uint64
 
 	// Active surfaces tracked for damage flushing at Begin().
 	surfacesMu sync.Mutex
@@ -240,19 +241,48 @@ func NewGraphics(o Options) (*Graphics, error) {
 	return g, nil
 }
 
+func (g *Graphics) maxUploadArenaBytes() uint64 {
+	if g.caps.MaxUploadArenaBytes > 0 {
+		return g.caps.MaxUploadArenaBytes
+	}
+	return defaultMaxUploadArenaBytes
+}
+
+func (g *Graphics) vertexAlignment() int {
+	a := int(g.caps.VertexAlignment)
+	if a < 16 {
+		a = 16
+	}
+	if a&(a-1) != 0 {
+		a = recent.NextPowerOf2(a)
+	}
+	return a
+}
+
+// acquireSharedArena requests a new or rotated shared upload arena from the
+// native driver. Requests exceeding caps.MaxUploadArenaBytes or transient
+// allocation failures return false WITHOUT clearing an already-valid g.shared
+// mapping (the native driver keeps the previous arena alive on rotation failure),
+// allowing callers to fall back to heap payload / HOST_PTR for the current batch
+// only while preserving shared-arena zero-copy for subsequent batches.
 func (g *Graphics) acquireSharedArena(minBytes uint64) bool {
 	if g.dev == 0 || g.caps.Flags&CapFlagSharedUploadArena == 0 {
-		g.shared.clear()
+		return false
+	}
+	if minBytes > g.maxUploadArenaBytes() {
 		return false
 	}
 	g.errBuf[0] = 0
 	g.uploadArena = UploadArena{}
 	st := g.lib.acquireUploadArena(g.dev, minBytes, &g.uploadArena, &g.errBuf[0], uintptr(len(g.errBuf)))
-	if st != StatusOK || !g.shared.set(g.uploadArena) {
+	if st == StatusErrDeviceLost {
 		g.shared.clear()
 		return false
 	}
-	return true
+	if st != StatusOK {
+		return false
+	}
+	return g.shared.set(g.uploadArena)
 }
 
 // SharedUploadArenaActive reports whether the device is currently writing batch
@@ -316,8 +346,13 @@ func (g *Graphics) ClipSpaceDepthZeroToOne() bool {
 	return true
 }
 
+// Supports3D reports whether the active native backend advertises first-class
+// 3D depth-buffer, cull-mode, and 3D shader support.
+func (g *Graphics) Supports3D() bool {
+	return g.caps.Flags&CapFlagSupports3D != 0
+}
+
 // Capabilities implements graphicsdriver.Graphics.
-// Wave 3B wires Supports3D from ABI v3 capability flags.
 func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
 	return graphicsdriver.DriverCapabilities{
 		MaxImageSize:            g.MaxImageSize(),
@@ -325,17 +360,38 @@ func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
 		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
 		NeedsClearingScreen:     g.NeedsClearingScreen(),
 		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
-		Supports3D:              false,
+		Supports3D:              g.Supports3D(),
 	}
 }
 
-// Trim implements graphicsdriver.Graphics.
-// Wave 3B wires this to ABI v3 ggfx_device_trim.
+// Trim implements graphicsdriver.Graphics. It flushes any pending commands via
+// FlushIntermediate so no shared upload slice remains unsubmitted, clears the
+// Go-side shared upload arena view (native trim releases the mapped arena),
+// shrinks idle Go-side slot scratch buffers, and invokes ggfx_device_trim.
+// The shared upload arena is lazily re-acquired at the next frame boundary.
 func (g *Graphics) Trim() error {
 	if g.closed.Load() {
 		return ErrClosed
 	}
-	return nil
+	if g.ring.cur().cmdCount > 0 {
+		if err := g.submitCurrent(FlushIntermediate); err != nil {
+			return err
+		}
+	}
+	g.shared.clear()
+	for i := range g.ring.n {
+		s := &g.ring.slots[i]
+		if s.cmdCount == 0 && s.payLen == 0 {
+			s.payRaw = nil
+			s.payload = nil
+			if s.cmdCapBytes() > minCmdBytes {
+				s.cmds = make([]uint64, minCmdBytes/8)
+			}
+		}
+	}
+	g.errBuf[0] = 0
+	st := g.lib.deviceTrim(g.dev, &g.errBuf[0], uintptr(len(g.errBuf)))
+	return statusToError("device_trim", st, g.errBuf[:])
 }
 
 // SupportsDirectComposition implements graphicsdriver.DirectCompositionReporter.
@@ -429,7 +485,7 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 // batchUse is how much of a slot one batch consumed.
 type batchUse struct {
 	cmd, pay int  // bytes of commands and of heap payload
-	shared   bool // payload went to the shared upload arena instead
+	shared   bool // payload/vertices went to the shared upload arena
 }
 
 // stageBatch stamps cur with the next sequence number and describes it in
@@ -458,9 +514,9 @@ func (g *Graphics) queueDisposeShader(id uint32) {
 	g.shaderIDs.deferRelease(id)
 }
 
-func (g *Graphics) queueDisposeSurface(id uint32) {
-	g.pendingDisposeSurfaces = append(g.pendingDisposeSurfaces, id)
-	g.ring.cur().encodeDisposeSurface(id)
+func (g *Graphics) queueDisposeSurface(handle uint64) {
+	g.pendingDisposeSurfaces = append(g.pendingDisposeSurfaces, handle)
+	g.ring.cur().encodeDisposeSurface(handle)
 }
 
 // requeuePendingDisposals encodes any disposals from a rejected batch at the front
@@ -473,17 +529,34 @@ func (g *Graphics) requeuePendingDisposals() {
 	for _, id := range g.pendingDisposeShaders {
 		cur.encodeDisposeShader(id)
 	}
-	for _, id := range g.pendingDisposeSurfaces {
-		cur.encodeDisposeSurface(id)
+	for _, handle := range g.pendingDisposeSurfaces {
+		cur.encodeDisposeSurface(handle)
 	}
 }
 
 // retireBatch empties cur once the native driver has consumed or rejected the
-// staged batch (st is its status), settles the IDs disposed in that batch, and
-// folds the batch's size into the frame's peak usage.
+// staged batch (st is its status), invalidates uncommitted created images when
+// the batch failed (matching the ABI v3 replayer's HandleUndo rollback),
+// settles disposed IDs, and folds the batch's size into the frame's peak usage.
 func (g *Graphics) retireBatch(cur *slot, use batchUse, st int32) {
 	if use.shared {
 		g.shared.advanceBatch()
+	}
+	if st != StatusOK {
+		for _, img := range cur.createdImages {
+			img.createFailed = true
+			id := img.id
+			img.id = 0
+			// If img was NOT also disposed in this same batch, its ID was never
+			// placed in imageIDs.pending and the native replayer rolled it back,
+			// so recycle it immediately (unless the device itself is lost).
+			// If img WAS disposed in this same batch, its ID is already tracked
+			// in imageIDs.pending / pendingDisposeImages and will be released once
+			// the re-queued idempotent dispose commits.
+			if st != StatusErrDeviceLost && !img.disposed && id != 0 {
+				g.imageIDs.release(id)
+			}
+		}
 	}
 	cur.reset()
 	if st == StatusOK {
@@ -523,6 +596,12 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 		return statusToError("submit", st, g.errBuf[:])
 	}
 
+	// Re-acquire the shared upload arena at frame boundaries if initial
+	// acquisition failed transiently or Trim() reclaimed the previous mapping.
+	if flushMode != FlushIntermediate && !g.shared.enabled && g.caps.Flags&CapFlagSharedUploadArena != 0 && !g.closed.Load() {
+		_ = g.acquireSharedArena(0)
+	}
+
 	g.occluded.Store(g.submitRes.Flags&ResultFlagOccluded != 0)
 
 	if g.submitRes.Flags&ResultFlagNeedsMainThreadPresent != 0 {
@@ -551,6 +630,12 @@ func (g *Graphics) presentOnMainThread() {
 }
 
 // SetVertices implements graphicsdriver.Graphics.
+// When the shared upload arena is active and can accept both vertices and
+// indices (respecting caps.VertexAlignment and caps.MaxUploadArenaBytes), the
+// geometry is copied directly into the GPU-mapped shared arena with zero
+// runtime.Pinner calls. On overflow inside a batch that already wrote to the
+// shared arena, on oversized uploads, or when the arena is unavailable, it
+// falls back to HOST_PTR + Pinner so the native driver performs a single copy.
 func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	if g.closed.Load() {
 		return ErrClosed
@@ -558,7 +643,28 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	if len(vertices) == 0 || len(indices) == 0 {
 		return nil
 	}
-	g.ring.cur().encodeSetVertices(vertices, indices)
+
+	cur := g.ring.cur()
+	vAlign := g.vertexAlignment()
+	if cur.encodeSetVerticesShared(vertices, indices, vAlign) {
+		return nil
+	}
+
+	// Only rotate the shared arena at an empty-payload batch boundary so we
+	// never invalidate earlier shared records in the current batch.
+	if !cur.usingShared && cur.payLen == 0 && !cur.forceHeap && g.shared.enabled {
+		vBytes := uint64(len(vertices)) * 4
+		iBytes := uint64(len(indices)) * 4
+		if vBytes <= math.MaxUint32 && iBytes <= math.MaxUint32 {
+			if need, ok := sharedVerticesNeed(vBytes, iBytes, vAlign); ok && need <= g.maxUploadArenaBytes() && need <= uint64(cur.payloadLimit()) {
+				if g.acquireSharedArena(need) && cur.encodeSetVerticesShared(vertices, indices, vAlign) {
+					return nil
+				}
+			}
+		}
+	}
+
+	cur.encodeSetVerticesHost(vertices, indices)
 	return nil
 }
 
@@ -577,17 +683,38 @@ func (g *Graphics) DrawTriangles(
 	if g.closed.Load() {
 		return ErrClosed
 	}
+	var abiRenderState RenderState
 	if renderState != (graphicsdriver.RenderState{}) {
-		return fmt.Errorf("%w: 3D depth/cull render state is not supported by zigdriver", ErrUnsupported)
+		if !g.Supports3D() {
+			return fmt.Errorf("%w: 3D depth/cull render state requires 3D support", ErrUnsupported)
+		}
+		if renderState.DepthTest > graphicsdriver.DepthAlways || renderState.CullMode > graphicsdriver.CullFront {
+			return fmt.Errorf("%w: invalid render state %+v", ErrInvalidArgument, renderState)
+		}
+		var depthWrite uint8
+		if renderState.DepthWrite {
+			depthWrite = 1
+		}
+		abiRenderState = RenderState{
+			DepthFunc:  uint8(renderState.DepthTest),
+			DepthWrite: depthWrite,
+			CullMode:   uint8(renderState.CullMode),
+		}
 	}
 
 	dstImg, ok := dst.(*Image)
-	if !ok || dstImg == nil || dstImg.g != g || dstImg.disposed {
+	if !ok || dstImg == nil || dstImg.g != g {
 		return fmt.Errorf("%w: invalid destination image", ErrInvalidArgument)
 	}
+	if dstImg.disposed || dstImg.createFailed {
+		return fmt.Errorf("%w: destination image is not live", ErrUnknownHandle)
+	}
 	sh, ok := shader.(*Shader)
-	if !ok || sh == nil || sh.g != g || sh.disposed {
+	if !ok || sh == nil || sh.g != g {
 		return fmt.Errorf("%w: invalid shader", ErrInvalidArgument)
+	}
+	if sh.disposed {
+		return fmt.Errorf("%w: shader is disposed", ErrUnknownHandle)
 	}
 
 	wantUniforms := int(InternalUniformDwords) + int(sh.userUniformDwords)
@@ -613,8 +740,11 @@ func (g *Graphics) DrawTriangles(
 			continue
 		}
 		srcImg, ok := src.(*Image)
-		if !ok || srcImg.g != g || srcImg.disposed {
+		if !ok || srcImg.g != g {
 			return fmt.Errorf("%w: invalid source image at slot %d", ErrInvalidArgument, i)
+		}
+		if srcImg.disposed || srcImg.createFailed {
+			return fmt.Errorf("%w: source image at slot %d is not live", ErrUnknownHandle, i)
 		}
 		srcIDs[i] = srcImg.id
 	}
@@ -630,7 +760,7 @@ func (g *Graphics) DrawTriangles(
 
 	encode := func(s *slot) bool {
 		return s.encodeDrawTriangles(
-			dstImg.id, sh.id, srcIDs, uint32(indexOffset), abiBlend,
+			dstImg.id, sh.id, srcIDs, uint32(indexOffset), abiBlend, abiRenderState,
 			dstRegions, uniforms, versions, sh.userUniformDwords,
 		)
 	}
@@ -722,7 +852,7 @@ func (a *idAllocator) alloc() uint32 {
 }
 
 // release makes id available again at once. Use it only for an ID the native
-// driver never learned about.
+// driver never persisted (e.g. failed synchronous create or rolled-back batch).
 func (a *idAllocator) release(id uint32) {
 	if id != 0 {
 		a.free = append(a.free, id)
