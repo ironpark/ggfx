@@ -622,9 +622,10 @@ func (s *swapChain) resize(width, height int) error {
 	}
 	s.bufferWidth = bufferWidth
 	s.bufferHeight = bufferHeight
-	s.shrinkRequested = false
 
 	// Let the DirectComposition visual pick up the resized swap chain.
+	// Callers clear shrinkRequested only after resize (including Commit) and
+	// back-buffer / RTV recreation have all succeeded.
 	if s.dcompDevice != nil {
 		if err := s.dcompDevice.Commit(); err != nil {
 			return err

@@ -19,10 +19,14 @@ package zigdriver
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
+	"fmt"
 	"image"
 	"math"
 	"testing"
 	"unsafe"
+
+	"github.com/ebitengine/purego"
 
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
@@ -159,7 +163,9 @@ func TestSlotPinsAndReset(t *testing.T) {
 
 	vs := []float32{1, 2, 3, 4}
 	is := []uint32{0, 1, 2}
-	s.encodeSetVerticesHost(vs, is)
+	if err := s.encodeSetVerticesHost(vs, is); err != nil {
+		t.Fatalf("encodeSetVerticesHost: %v", err)
+	}
 
 	if s.pinCount != 2 {
 		t.Fatalf("expected 2 pinned vertex/index slices, got %d", s.pinCount)
@@ -615,5 +621,167 @@ func TestSlotSharedUploadArenaPitchedWritePixels(t *testing.T) {
 	heapReg := (*PixelsRegion)(unsafe.Pointer(&s.cmdBytes()[unsafe.Sizeof(CmdWritePixels{})]))
 	if heapReg.PayloadLen != uint32(len(pix)) {
 		t.Fatalf("heap fallback PayloadLen = %d, want %d", heapReg.PayloadLen, len(pix))
+	}
+}
+
+func TestStatusErrorAndSentinelIsDeviceLost(t *testing.T) {
+	type deviceLostChecker interface {
+		IsDeviceLost() bool
+	}
+
+	lostErr := statusToError("submit", StatusErrDeviceLost, []byte("gpu reset\x00"))
+	dl, ok := lostErr.(deviceLostChecker)
+	if !ok || !dl.IsDeviceLost() {
+		t.Fatalf("statusToError(StatusErrDeviceLost): IsDeviceLost = (%v, %v), want (true, true)", ok, dl != nil && dl.IsDeviceLost())
+	}
+	if !errors.Is(lostErr, ErrDeviceLost) {
+		t.Fatalf("errors.Is(lostErr, ErrDeviceLost) = false, want true")
+	}
+
+	// Sentinel ErrDeviceLost itself (and wrapped forms) must also report IsDeviceLost() == true.
+	dlSentinel, ok := ErrDeviceLost.(deviceLostChecker)
+	if !ok || !dlSentinel.IsDeviceLost() {
+		t.Fatalf("ErrDeviceLost: IsDeviceLost = (%v, %v), want (true, true)", ok, dlSentinel != nil && dlSentinel.IsDeviceLost())
+	}
+	wrapped := fmt.Errorf("outer: %w", ErrDeviceLost)
+	if !errors.Is(wrapped, ErrDeviceLost) {
+		t.Fatalf("errors.Is(wrapped, ErrDeviceLost) = false, want true")
+	}
+
+	// Non-device-lost status errors must return IsDeviceLost() == false.
+	for _, code := range []int32{
+		StatusErrInvalidArgument,
+		StatusErrOutOfMemory,
+		StatusErrUnknownHandle,
+		StatusErrSurfaceLost,
+		StatusErrInternal,
+	} {
+		err := statusToError("op", code, nil)
+		c, ok := err.(deviceLostChecker)
+		if !ok {
+			t.Fatalf("status %d: expected IsDeviceLost method", code)
+		}
+		if c.IsDeviceLost() {
+			t.Fatalf("status %d: IsDeviceLost() = true, want false", code)
+		}
+	}
+}
+
+func TestSharedUploadArenaRejectsZeroArenaIDAndClearsOnInvalidDescriptor(t *testing.T) {
+	_, backing := allocAligned16(1024)
+	var sh sharedUploadArena
+
+	if sh.set(UploadArena{
+		StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+		ArenaID:    0,
+		Ptr:        uintptr(unsafe.Pointer(&backing[0])),
+		Capacity:   uint64(len(backing)),
+		Alignment:  16,
+	}) {
+		t.Fatalf("sharedUploadArena.set accepted ArenaID == 0, want false")
+	}
+	if sh.enabled {
+		t.Fatalf("sharedUploadArena.enabled = true after rejected set")
+	}
+
+	// Seed a valid arena, then simulate native acquireUploadArena returning StatusOK
+	// with a malformed UploadArena (ArenaID == 0): acquireSharedArena must clear the stale arena.
+	if !sh.set(UploadArena{
+		StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+		ArenaID:    42,
+		Ptr:        uintptr(unsafe.Pointer(&backing[0])),
+		Capacity:   uint64(len(backing)),
+		Alignment:  16,
+	}) {
+		t.Fatalf("valid sharedUploadArena.set failed")
+	}
+	backingPtr := uintptr(unsafe.Pointer(&backing[0]))
+	backingCap := uint64(len(backing))
+	fnAcquire := purego.NewCallback(func(dev uintptr, minBytes uint64, out *UploadArena, errBuf *byte, errLen uintptr) int32 {
+		*out = UploadArena{
+			StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+			ArenaID:    0, // malformed despite StatusOK
+			Ptr:        backingPtr,
+			Capacity:   backingCap,
+			Alignment:  16,
+		}
+		return StatusOK
+	})
+	g := &Graphics{
+		dev: 1,
+		caps: DriverCaps{
+			Flags:               CapFlagSharedUploadArena,
+			MaxUploadArenaBytes: 1 << 20,
+		},
+		shared: sh,
+		lib: &library{
+			fnAcquireUploadArena: fnAcquire,
+		},
+	}
+	if g.acquireSharedArena(64) {
+		t.Fatalf("acquireSharedArena succeeded with ArenaID == 0, want false")
+	}
+	if g.shared.enabled || g.shared.arenaID != 0 || g.shared.buf != nil {
+		t.Fatalf("acquireSharedArena did not clear stale shared arena after StatusOK + invalid descriptor: %+v", g.shared)
+	}
+}
+
+func TestSetVerticesRejectsUint32ByteLengthOverflow(t *testing.T) {
+	const maxValidCount = math.MaxUint32 / 4 // 1073741823 * 4 == 4294967292 <= MaxUint32
+	if err := validateSetVerticesLen(maxValidCount, maxValidCount); err != nil {
+		t.Fatalf("validateSetVerticesLen(maxValidCount) = %v, want nil", err)
+	}
+	if err := validateSetVerticesLen(maxValidCount+1, 3); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("validateSetVerticesLen(overflow vertices) = %v, want ErrInvalidArgument", err)
+	}
+	if err := validateSetVerticesLen(3, maxValidCount+1); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("validateSetVerticesLen(overflow indices) = %v, want ErrInvalidArgument", err)
+	}
+	if err := validateSetVerticesLen(-1, 3); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("validateSetVerticesLen(negative vertices) = %v, want ErrInvalidArgument", err)
+	}
+}
+
+func TestSurfaceSetDamageCanonClampAndFilter(t *testing.T) {
+	g := &Graphics{}
+	s := &Surface{
+		g:    g,
+		id:   1,
+		caps: SurfaceCaps{Flags: SurfaceCapFlagDamage},
+	}
+
+	// Inverted rect, partially negative rect, fully negative rect, zero-area rect, and valid rect.
+	s.SetDamage([]image.Rectangle{
+		{Min: image.Pt(20, 30), Max: image.Pt(10, 5)},   // inverted -> (10,5)-(20,30)
+		{Min: image.Pt(-5, -10), Max: image.Pt(15, 8)},  // clamped -> (0,0)-(15,8)
+		{Min: image.Pt(-20, -10), Max: image.Pt(-1, 5)}, // clamped Min.X=0 >= Max.X=-1 -> empty, filtered
+		{Min: image.Pt(4, 4), Max: image.Pt(4, 10)},     // zero-width -> filtered
+		{Min: image.Pt(2, 3), Max: image.Pt(6, 9)},      // preserved
+	})
+
+	want := []image.Rectangle{
+		image.Rect(10, 5, 20, 30),
+		image.Rect(0, 0, 15, 8),
+		image.Rect(2, 3, 6, 9),
+	}
+	if s.damageFull {
+		t.Fatalf("damageFull = true for non-nil rects, want false")
+	}
+	if !s.damageDirty {
+		t.Fatalf("damageDirty = false after SetDamage, want true")
+	}
+	if len(s.damageRects) != len(want) {
+		t.Fatalf("damageRects = %v, want %v", s.damageRects, want)
+	}
+	for i := range want {
+		if s.damageRects[i] != want[i] {
+			t.Fatalf("damageRects[%d] = %v, want %v", i, s.damageRects[i], want[i])
+		}
+	}
+
+	// nil sets damageFull=true and clears rects.
+	s.SetDamage(nil)
+	if !s.damageFull || len(s.damageRects) != 0 {
+		t.Fatalf("SetDamage(nil): damageFull=%v len=%d, want true, 0", s.damageFull, len(s.damageRects))
 	}
 }

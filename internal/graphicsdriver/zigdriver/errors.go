@@ -22,22 +22,29 @@ import (
 	"fmt"
 )
 
+type deviceLostSentinelError struct {
+	msg string
+}
+
+func (e deviceLostSentinelError) Error() string      { return e.msg }
+func (e deviceLostSentinelError) IsDeviceLost() bool { return true }
+
 // Sentinel errors corresponding to native C ABI status codes and Go driver lifecycle states.
 var (
-	ErrInvalidArgument    = errors.New("zigdriver: invalid argument")
-	ErrABIMismatch        = errors.New("zigdriver: ABI version mismatch")
-	ErrBackendUnavailable = errors.New("zigdriver: backend unavailable")
-	ErrOutOfMemory        = errors.New("zigdriver: out of memory")
-	ErrDeviceLost         = errors.New("zigdriver: device lost")
-	ErrUnknownHandle      = errors.New("zigdriver: unknown handle")
-	ErrDuplicateHandle    = errors.New("zigdriver: duplicate handle")
-	ErrShaderCompile      = errors.New("zigdriver: shader compile failed")
-	ErrUnsupported        = errors.New("zigdriver: unsupported")
-	ErrMalformedBatch     = errors.New("zigdriver: malformed batch")
-	ErrSurfaceLost        = errors.New("zigdriver: surface lost")
-	ErrInternal           = errors.New("zigdriver: internal error")
-	ErrLeakDetected       = errors.New("zigdriver: memory leak detected")
-	ErrClosed             = errors.New("zigdriver: graphics device is closed")
+	ErrInvalidArgument          = errors.New("zigdriver: invalid argument")
+	ErrABIMismatch              = errors.New("zigdriver: ABI version mismatch")
+	ErrBackendUnavailable       = errors.New("zigdriver: backend unavailable")
+	ErrOutOfMemory              = errors.New("zigdriver: out of memory")
+	ErrDeviceLost         error = deviceLostSentinelError{msg: "zigdriver: device lost"}
+	ErrUnknownHandle            = errors.New("zigdriver: unknown handle")
+	ErrDuplicateHandle          = errors.New("zigdriver: duplicate handle")
+	ErrShaderCompile            = errors.New("zigdriver: shader compile failed")
+	ErrUnsupported              = errors.New("zigdriver: unsupported")
+	ErrMalformedBatch           = errors.New("zigdriver: malformed batch")
+	ErrSurfaceLost              = errors.New("zigdriver: surface lost")
+	ErrInternal                 = errors.New("zigdriver: internal error")
+	ErrLeakDetected             = errors.New("zigdriver: memory leak detected")
+	ErrClosed                   = errors.New("zigdriver: graphics device is closed")
 )
 
 type statusError struct {
@@ -58,6 +65,12 @@ func (e *statusError) Error() string {
 
 func (e *statusError) Unwrap() error {
 	return statusSentinel(e.code)
+}
+
+// IsDeviceLost reports whether this status error represents a terminal native
+// GGFX_ERR_DEVICE_LOST failure so graphicscommand latches terminalErr immediately.
+func (e *statusError) IsDeviceLost() bool {
+	return e.code == StatusErrDeviceLost
 }
 
 func statusSentinel(code int32) error {

@@ -1259,3 +1259,66 @@ func TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestCommandBufferStatusErrorPropagated verifies Astra M10: when a committed Metal command
+// buffer finishes with mtl.CommandBufferStatusError, flushCommandBufferIfNeeded, End, Trim,
+// and ReadPixels all surface an error instead of silently reporting success.
+func TestCommandBufferStatusErrorPropagated(t *testing.T) {
+	g := newTestGraphics(t)
+
+	img, err := g.NewImage(4, 4, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Dispose()
+
+	pix := make([]byte, 4*4*4)
+	forceErr := func(mtl.CommandBuffer) mtl.CommandBufferStatus {
+		return mtl.CommandBufferStatusError
+	}
+
+	// 1. flushCommandBufferIfNeeded / End returns error on CommandBufferStatusError.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 4, 4)}}); err != nil {
+		t.Fatal(err)
+	}
+	g.cbStatusFn = forceErr
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err == nil {
+		t.Fatalf("End() with CommandBufferStatusError = nil, want non-nil error")
+	}
+	g.cbStatusFn = nil
+
+	// 2. Trim() returns error when an in-flight command buffer finishes with CommandBufferStatusError.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 4, 4)}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatal(err)
+	}
+	g.cbStatusFn = forceErr
+	if err := g.Trim(); err == nil {
+		t.Fatalf("Trim() with CommandBufferStatusError = nil, want non-nil error")
+	}
+	g.cbStatusFn = nil
+
+	// 3. ReadPixels() returns error when syncing a command buffer with CommandBufferStatusError.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 4, 4)}}); err != nil {
+		t.Fatal(err)
+	}
+	g.cbStatusFn = forceErr
+	if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 4, 4)}}); err == nil {
+		t.Fatalf("ReadPixels() with CommandBufferStatusError = nil, want non-nil error")
+	}
+	g.cbStatusFn = nil
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -560,7 +560,13 @@ func (g *graphics12) Close() error {
 	}
 	if g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
 		if err := g.waitForCommandQueue(); err != nil {
-			errs = append(errs, g.withDeviceRemovedReason(err))
+			waitErr := g.withDeviceRemovedReason(err)
+			errs = append(errs, waitErr)
+			if !g.isDeviceRemoved(err) {
+				// GPU work may still be executing; releasing COM resources before the GPU
+				// is idle risks a use-after-free. Return the wait error instead.
+				return errors.Join(errs...)
+			}
 		}
 	}
 
@@ -900,9 +906,9 @@ func (g *graphics12) updateSwapChainImpl(s *surface12, width, height int) error 
 		return nil
 	}
 
-	// If the buffers already cover the window, leave the swap chain unchanged; the screen renders
-	// into the top-left window-sized region.
-	if s.swapChain.canReuseBuffers(width, height) {
+	// If the buffers already cover the window and all back-buffer RTVs are intact, leave the
+	// swap chain unchanged; the screen renders into the top-left window-sized region.
+	if s.swapChain.canReuseBuffers(width, height) && s.hasRenderTargets() {
 		return nil
 	}
 
@@ -940,6 +946,7 @@ func (g *graphics12) initSwapChainDesktop(s *surface12, width, height int) (ferr
 	}
 	s.backBufferIndex = idx
 	s.states = [frameCount]_D3D12_RESOURCE_STATES{}
+	s.swapChain.shrinkRequested = false
 
 	return nil
 }
@@ -993,6 +1000,7 @@ func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) err
 	}
 	s.backBufferIndex = idx
 	s.states = [frameCount]_D3D12_RESOURCE_STATES{}
+	s.swapChain.shrinkRequested = false
 
 	// Re-open the command list so the rest of the frame can keep recording. The GPU is already idle,
 	// so resetting the allocator is safe.
@@ -1006,6 +1014,15 @@ func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) err
 	g.drawListState = drawListState12{}
 
 	return nil
+}
+
+func (s *surface12) hasRenderTargets() bool {
+	for _, r := range s.renderTargets {
+		if r == nil {
+			return false
+		}
+	}
+	return true
 }
 
 // releaseRenderTargets releases the current render targets. The caller must make sure that the GPU
@@ -1073,7 +1090,10 @@ func (g *graphics12) Begin() error {
 		g.drawListState = drawListState12{}
 	}
 	for _, s := range g.surfaces {
-		if s.swapChain == nil || !s.swapChain.shrinkRequested || s.screenImage == nil {
+		if s.swapChain == nil || s.screenImage == nil {
+			continue
+		}
+		if !s.swapChain.shrinkRequested && s.hasRenderTargets() {
 			continue
 		}
 		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {

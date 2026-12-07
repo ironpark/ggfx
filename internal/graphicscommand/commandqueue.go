@@ -657,7 +657,29 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 
 	disposalExecIdx := 0
 	cmdExecIdx := 0
+	var pendingCallbacks []*callbackCommand
 	defer func() {
+		if err == nil {
+			// End(mode) succeeded without error: commit collected callbacks in command order.
+			for _, cb := range pendingCallbacks {
+				if !cb.done {
+					cb.done = true
+					cb.f(false)
+				}
+			}
+		} else {
+			// If End(mode) (or an earlier step) failed, demote any executed newImageCommand
+			// whose deferred driver image reports CreateFailed() == true; images already
+			// committed by an earlier FlushIntermediate report CreateFailed() == false and stay live.
+			for _, c := range q.commands[:cmdExecIdx] {
+				if nic, ok := c.(*newImageCommand); ok && nic.result != nil && nic.result.state == proxyLive && nic.result.image != nil {
+					if u, ok := nic.result.image.(graphicsdriver.UncommittedImage); ok && u.CreateFailed() {
+						nic.result.image = nil
+						nic.result.state = proxyFailed
+					}
+				}
+			}
+		}
 		var unexecDisposals []command
 		if disposalExecIdx < len(pending) {
 			unexecDisposals = pending[disposalExecIdx:]
@@ -730,6 +752,9 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 			if err = c.Exec(q, graphicsDriver, indexOffset); err != nil {
 				cmdExecIdx = baseIdx + i + 1
 				return err
+			}
+			if cb, ok := c.(*callbackCommand); ok {
+				pendingCallbacks = append(pendingCallbacks, cb)
 			}
 			cmdExecIdx = baseIdx + i + 1
 			if debug.IsDebug {

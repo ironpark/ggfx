@@ -17,7 +17,9 @@ package directx
 import (
 	"fmt"
 	"image"
+	"runtime"
 	"slices"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -267,11 +269,49 @@ func (g *graphics11) Capabilities() graphicsdriver.DriverCapabilities {
 	}
 }
 
-// Trim releases idle dynamic buffers and schedules oversized DirectComposition swap chains to
-// shrink on the next render frame. Must be called on the render thread outside a frame.
+// waitForGPUIdle inserts a D3D11_QUERY_EVENT marker, flushes the immediate context, and waits
+// until the GPU signals completion of all previously submitted commands.
+func (g *graphics11) waitForGPUIdle() error {
+	if g.device == nil || g.deviceContext == nil {
+		return nil
+	}
+	q, err := g.device.CreateQuery(&_D3D11_QUERY_DESC{
+		Query: _D3D11_QUERY_EVENT,
+	})
+	if err != nil {
+		return err
+	}
+	defer q.Release()
+
+	g.deviceContext.End(unsafe.Pointer(q))
+	g.deviceContext.Flush()
+
+	var done uint32
+	for spin := 0; ; spin++ {
+		ready, err := g.deviceContext.GetData(unsafe.Pointer(q), unsafe.Pointer(&done), uint32(unsafe.Sizeof(done)), 0)
+		if err != nil {
+			return err
+		}
+		if ready && done != 0 {
+			return nil
+		}
+		if spin < 8 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+// Trim waits for GPU work to complete, releases idle dynamic buffers, and schedules oversized
+// DirectComposition swap chains to shrink on the next render frame. Must be called on the render
+// thread outside a frame.
 func (g *graphics11) Trim() error {
 	if g.closed || g.device == nil {
 		return nil
+	}
+	if err := g.waitForGPUIdle(); err != nil {
+		return err
 	}
 	if g.vertexBuffer != nil {
 		g.vertexBuffer.Release()
@@ -291,9 +331,6 @@ func (g *graphics11) Trim() error {
 		if s.swapChain != nil && s.screenImage != nil {
 			s.swapChain.requestShrinkIfOversized(s.screenImage.width, s.screenImage.height)
 		}
-	}
-	if g.deviceContext != nil {
-		g.deviceContext.Flush()
 	}
 	return nil
 }
@@ -400,7 +437,10 @@ func (g *graphics11) ColorSpace() color.ColorSpace {
 
 func (g *graphics11) Begin() error {
 	for _, s := range g.surfaces {
-		if s.swapChain == nil || !s.swapChain.shrinkRequested || s.screenImage == nil {
+		if s.swapChain == nil || s.screenImage == nil {
+			continue
+		}
+		if !s.swapChain.shrinkRequested && s.screenImage.texture != nil {
 			continue
 		}
 		w, h := s.screenImage.width, s.screenImage.height
@@ -415,6 +455,7 @@ func (g *graphics11) Begin() error {
 			return err
 		}
 		s.screenImage.texture = (*_ID3D11Texture2D)(t)
+		s.swapChain.shrinkRequested = false
 	}
 	return nil
 }
@@ -687,6 +728,7 @@ func (g *graphics11) newScreenImage(s *surface11, width, height int) (graphicsdr
 	if err != nil {
 		return nil, err
 	}
+	s.swapChain.shrinkRequested = false
 
 	i := &image11{
 		graphics: g,

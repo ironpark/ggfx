@@ -210,6 +210,18 @@ const (
 	_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST _D3D11_PRIMITIVE_TOPOLOGY = 4
 )
 
+type _D3D11_QUERY int32
+
+const (
+	_D3D11_QUERY_EVENT _D3D11_QUERY = 0
+)
+
+type _D3D11_QUERY_DESC struct {
+	_         structs.HostLayout
+	Query     _D3D11_QUERY
+	MiscFlags uint32
+}
+
 type _D3D11_RTV_DIMENSION int32
 
 const (
@@ -849,6 +861,17 @@ func (i *_ID3D11Device) CreateTexture2D(pDesc *_D3D11_TEXTURE2D_DESC, pInitialDa
 	return texture, nil
 }
 
+func (i *_ID3D11Device) CreateQuery(pQueryDesc *_D3D11_QUERY_DESC) (*_ID3D11Query, error) {
+	var query *_ID3D11Query
+	r, _, _ := syscall.Syscall(i.vtbl.CreateQuery, 3, uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(pQueryDesc)), uintptr(unsafe.Pointer(&query)))
+	runtime.KeepAlive(pQueryDesc)
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: ID3D11Device::CreateQuery failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return query, nil
+}
+
 func (i *_ID3D11Device) CreateVertexShader(pShaderBytecode unsafe.Pointer, bytecodeLength uintptr, pClassLinkage *_ID3D11ClassLinkage) (*_ID3D11VertexShader, error) {
 	var vertexShader *_ID3D11VertexShader
 	r, _, _ := syscall.Syscall6(i.vtbl.CreateVertexShader, 5, uintptr(unsafe.Pointer(i)),
@@ -1005,6 +1028,27 @@ type _ID3D11DeviceContext_Vtbl struct {
 func (i *_ID3D11DeviceContext) ClearState() {
 	_, _, _ = syscall.Syscall(i.vtbl.ClearState, 1, uintptr(unsafe.Pointer(i)),
 		0, 0)
+}
+
+func (i *_ID3D11DeviceContext) End(pAsync unsafe.Pointer) {
+	_, _, _ = syscall.Syscall(i.vtbl.End, 2, uintptr(unsafe.Pointer(i)), uintptr(pAsync), 0)
+	runtime.KeepAlive(pAsync)
+}
+
+func (i *_ID3D11DeviceContext) GetData(pAsync unsafe.Pointer, pData unsafe.Pointer, dataSize uint32, getDataFlags uint32) (bool, error) {
+	r, _, _ := syscall.Syscall6(i.vtbl.GetData, 5, uintptr(unsafe.Pointer(i)),
+		uintptr(pAsync), uintptr(pData), uintptr(dataSize), uintptr(getDataFlags), 0)
+	runtime.KeepAlive(pAsync)
+	runtime.KeepAlive(pData)
+	const sFalse = 1
+	switch uint32(r) {
+	case uint32(windows.S_OK):
+		return true, nil
+	case sFalse:
+		return false, nil
+	default:
+		return false, fmt.Errorf("directx: ID3D11DeviceContext::GetData failed: %w", handleError(windows.Handle(uint32(r))))
+	}
 }
 
 func (i *_ID3D11DeviceContext) Flush() {
@@ -1435,6 +1479,35 @@ type _ID3D11VertexShader_Vtbl struct {
 }
 
 func (i *_ID3D11VertexShader) Release() uint32 {
+	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	return uint32(r)
+}
+
+type _ID3D11Query struct {
+	_    structs.HostLayout
+	vtbl *_ID3D11Query_Vtbl
+}
+
+type _ID3D11Query_Vtbl struct {
+	_              structs.HostLayout
+	QueryInterface uintptr
+	AddRef         uintptr
+	Release        uintptr
+
+	// ID3D11DeviceChild
+	GetDevice               uintptr
+	GetPrivateData          uintptr
+	SetPrivateData          uintptr
+	SetPrivateDataInterface uintptr
+
+	// ID3D11Asynchronous
+	GetDataSize uintptr
+
+	// ID3D11Query
+	GetDesc uintptr
+}
+
+func (i *_ID3D11Query) Release() uint32 {
 	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	return uint32(r)
 }

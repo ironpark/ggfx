@@ -68,6 +68,14 @@ type FramebufferSizer interface {
 	ScreenFramebufferSize() (width, height int)
 }
 
+// ContextCloser is an optional capability for drivers whose GPU/API context is
+// thread-affine to the render thread (such as OpenGL) and must release context-bound
+// resources on the render thread before the render thread stops and Graphics.Close
+// runs on the caller (main) thread.
+type ContextCloser interface {
+	CloseContext() error
+}
+
 // Optional capabilities implemented by Surface instances.
 
 // KeptSurface is an optional capability for a surface that can preserve the previously
@@ -104,6 +112,16 @@ type WindowStateSurface interface {
 // sampled as a rendering source within the same frame.
 type ReadableSurface interface {
 	Readable() bool
+}
+
+// Optional capabilities implemented by Image instances.
+
+// UncommittedImage is an optional capability for a graphicsdriver.Image whose native
+// creation is deferred into a command batch and committed at Graphics.End(mode).
+// When End(mode) fails and rolls back the batch, CreateFailed reports true so the
+// command queue can demote the image proxy from live to failed.
+type UncommittedImage interface {
+	CreateFailed() bool
 }
 
 // Compile-time assertions pinning the POD layout of the preserved internal uniform block

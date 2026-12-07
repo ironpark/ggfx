@@ -136,8 +136,10 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 	}
 	s.kept = false
 	reusedAfterMinimize := false
+	created := false
 	if s.screen == nil {
 		s.screen = NewScreenImage(width, height, s.surface)
+		created = true
 	} else if wasMinimized {
 		reusedAfterMinimize = true
 	} else if s.disposedGen.Load() >= s.resizeGen {
@@ -167,6 +169,12 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 				if s.disposedGen.CompareAndSwap(cur, gen) {
 					break
 				}
+			}
+		})
+	} else if created {
+		atlas.EnqueueCallback(func(aborted bool) {
+			if aborted {
+				s.recreateScreen.Store(true)
 			}
 		})
 	}

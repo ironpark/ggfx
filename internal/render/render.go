@@ -178,7 +178,7 @@ func Terminate() error {
 		if err := atlas.DrainDisposals(driver); err != nil {
 			errs = append(errs, err)
 		}
-		if err := graphicscommand.CloseDriver(driver); err != nil {
+		if err := graphicscommand.PrepareCloseDriver(driver); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -188,6 +188,11 @@ func Terminate() error {
 		<-renderThreadDone
 		stopRenderThread = nil
 		renderThreadDone = nil
+	}
+	if driver != nil {
+		if err := driver.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	atlas.TerminateDeferred()
 	driver = nil

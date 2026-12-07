@@ -418,10 +418,18 @@ type faultImage struct {
 	mu           sync.Mutex
 	pixels       []byte
 	disposed     atomic.Bool
+	createFailed atomic.Bool
 	disposeCalls atomic.Int64
 }
 
-var _ graphicsdriver.Image = (*faultImage)(nil)
+var (
+	_ graphicsdriver.Image            = (*faultImage)(nil)
+	_ graphicsdriver.UncommittedImage = (*faultImage)(nil)
+)
+
+func (i *faultImage) CreateFailed() bool {
+	return i.createFailed.Load()
+}
 
 func (i *faultImage) Dispose() {
 	i.disposeCalls.Add(1)
@@ -930,8 +938,9 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 	// Block deterministically until the render goroutine is paused inside End().
 	waitForSignal(t, enterEndCh, "render goroutine entering End()")
 
-	if !cbRan.Load() || cbAborted.Load() {
-		t.Fatalf("callback before End() barrier: ran=%v aborted=%v, want true, false", cbRan.Load(), cbAborted.Load())
+	// Callbacks must NOT fire before End() completes successfully.
+	if cbRan.Load() {
+		t.Fatalf("callback ran prematurely before End() completed: ran=%v aborted=%v", cbRan.Load(), cbAborted.Load())
 	}
 	if err := DrainAsyncErr(); err != nil {
 		t.Fatalf("asyncErr latched prematurely before End() released: %v", err)
@@ -942,6 +951,10 @@ func TestFaultDriverAsyncEndBarrierSynchronization(t *testing.T) {
 	// Calling releaseEnd a second time must be a safe no-op (sync.Once).
 	releaseEnd()
 	Sync()
+
+	if !cbRan.Load() || !cbAborted.Load() {
+		t.Fatalf("callback after failing End(): ran=%v aborted=%v, want true, true", cbRan.Load(), cbAborted.Load())
+	}
 
 	if err := DrainAsyncErr(); !errors.Is(err, wantErr) {
 		t.Fatalf("DrainAsyncErr() = %v, want %v", err, wantErr)
@@ -1900,8 +1913,8 @@ func TestTerminalErrPermanentLatch(t *testing.T) {
 	if got := drv.beginCalls.Load() - beginBefore; got != 1 {
 		t.Fatalf("driver.Begin() calls across Flush 1 + queued Flush 2 = %d, want 1 (Flush 2 must not invoke dead driver)", got)
 	}
-	if cb1Aborted.Load() {
-		t.Errorf("Flush 1 callback reported aborted=true even though it ran before End() failed")
+	if !cb1Aborted.Load() {
+		t.Errorf("Flush 1 callback reported aborted=false even though End() failed with terminal error")
 	}
 	if !cb2Ran.Load() || !cb2Aborted.Load() {
 		t.Errorf("Flush 2 callback: ran=%v aborted=%v, want true, true", cb2Ran.Load(), cb2Aborted.Load())
@@ -2110,5 +2123,166 @@ func TestCloseDriverRunsOnRenderThreadAndPropagatesError(t *testing.T) {
 	}
 	if err := CloseDriver(nil); err != nil {
 		t.Fatalf("CloseDriver(nil) = %v, want nil", err)
+	}
+}
+
+// TestEndFailureDemotesUncommittedImagesAndAbortsCallbacks verifies Neon CRITICAL-1 / Astra M4:
+//   - Callbacks run with aborted=false ONLY after End(mode) succeeds without error.
+//   - When End(mode) fails with a recoverable error, collected callbacks receive aborted=true.
+//   - Any newImageCommand executed in the failing batch whose driver image reports
+//     UncommittedImage.CreateFailed() == true is demoted to proxyFailed (image == nil), while
+//     images committed earlier (CreateFailed() == false, e.g. via an earlier FlushIntermediate)
+//     remain proxyLive.
+func TestEndFailureDemotesUncommittedImagesAndAbortsCallbacks(t *testing.T) {
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	// First create and commit imgCommitted in a successful FlushIntermediate.
+	imgCommitted := NewImage(8, 8, nil, "committed")
+	var cb0Ran, cb0Aborted atomic.Bool
+	EnqueueCallback(func(aborted bool) {
+		cb0Ran.Store(true)
+		cb0Aborted.Store(aborted)
+	})
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("initial FlushIntermediate: %v", err)
+	}
+	if !cb0Ran.Load() || cb0Aborted.Load() {
+		t.Fatalf("successful flush callback: ran=%v aborted=%v, want true, false", cb0Ran.Load(), cb0Aborted.Load())
+	}
+	if imgCommitted.state != proxyLive || imgCommitted.image == nil {
+		t.Fatalf("imgCommitted state=%v image=%v, want proxyLive non-nil", imgCommitted.state, imgCommitted.image)
+	}
+
+	// Next batch creates two images: imgEarly (simulating an image committed mid-batch by an
+	// internal FlushIntermediate -> CreateFailed()==false) and imgDeferred (rolled back by End()
+	// -> CreateFailed()==true). End() fails with a recoverable error.
+	imgEarly := NewImage(8, 8, nil, "early-committed")
+	imgDeferred := NewImage(8, 8, nil, "deferred-rolled-back")
+	var cb1Ran, cb1Aborted atomic.Bool
+	EnqueueCallback(func(aborted bool) {
+		cb1Ran.Store(true)
+		cb1Aborted.Store(aborted)
+	})
+
+	endErr := errors.New("recoverable End batch rollback")
+	drv.setHooks(faultHooks{
+		End: func(mode graphicsdriver.FlushMode) error {
+			// Simulate zigdriver marking only the uncommitted batch's image as createFailed.
+			if fi, ok := imgDeferred.image.(*faultImage); ok && fi != nil {
+				fi.createFailed.Store(true)
+				// Also simulate rollback of native resource count.
+				drv.liveImages.Add(-1)
+			}
+			return endErr
+		},
+	})
+
+	err := FlushCommands(drv, graphicsdriver.FlushModePresent)
+	if !errors.Is(err, endErr) {
+		t.Fatalf("FlushCommands with failing End() = %v, want %v", err, endErr)
+	}
+	if !cb1Ran.Load() || !cb1Aborted.Load() {
+		t.Fatalf("callback on failing End(): ran=%v aborted=%v, want true, true", cb1Ran.Load(), cb1Aborted.Load())
+	}
+	if imgDeferred.state != proxyFailed || imgDeferred.image != nil {
+		t.Fatalf("uncommitted rolled-back image: state=%v image=%v, want proxyFailed nil", imgDeferred.state, imgDeferred.image)
+	}
+	if imgEarly.state != proxyLive || imgEarly.image == nil {
+		t.Fatalf("mid-batch committed image: state=%v image=%v, want proxyLive non-nil", imgEarly.state, imgEarly.image)
+	}
+	if imgCommitted.state != proxyLive || imgCommitted.image == nil {
+		t.Fatalf("earlier committed image: state=%v image=%v, want proxyLive non-nil", imgCommitted.state, imgCommitted.image)
+	}
+
+	// Subsequent loop error (after callback encountered, before End) must also abort callbacks.
+	drv.setHooks(faultHooks{})
+	var cb2Ran, cb2Aborted atomic.Bool
+	EnqueueCallback(func(aborted bool) {
+		cb2Ran.Store(true)
+		cb2Aborted.Store(aborted)
+	})
+	loopErr := errors.New("recoverable WritePixels error")
+	drv.setHooks(faultHooks{
+		WritePixels: func(img *faultImage, args []graphicsdriver.PixelsArgs) error {
+			return loopErr
+		},
+	})
+	mb := makeFilledManagedBytes(4*2*2, 0xaa)
+	imgCommitted.WritePixels(mb, image.Rect(0, 0, 2, 2))
+	imgCommitted.flushBufferedWritePixels()
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, loopErr) {
+		t.Fatalf("FlushCommands with loop error = %v, want %v", err, loopErr)
+	}
+	if !cb2Ran.Load() || !cb2Aborted.Load() {
+		t.Fatalf("callback before loop error: ran=%v aborted=%v, want true, true", cb2Ran.Load(), cb2Aborted.Load())
+	}
+
+	// Clean up live images.
+	drv.setHooks(faultHooks{})
+	imgCommitted.Dispose()
+	imgEarly.Dispose()
+	imgDeferred.Dispose() // no-op on proxyFailed
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("cleanup flush: %v", err)
+	}
+	if got := drv.liveImages.Load(); got != 0 {
+		t.Fatalf("liveImages after cleanup = %d, want 0", got)
+	}
+}
+
+type contextCloserWrapper struct {
+	*faultDriver
+	closeContextFn func() error
+}
+
+func (w *contextCloserWrapper) CloseContext() error {
+	if w.closeContextFn != nil {
+		return w.closeContextFn()
+	}
+	return nil
+}
+
+// TestPrepareCloseDriverSeparatesContextAndMainThreadClose verifies Astra M11:
+//   - PrepareCloseDriver invokes ContextCloser.CloseContext() on the render thread without
+//     calling driver.Close().
+//   - Errors from CloseContext() are propagated to the caller.
+//   - Drivers that do not implement ContextCloser still synchronize on the render thread and
+//     leave Close() to run on the caller (main) thread after the render thread exits.
+func TestPrepareCloseDriverSeparatesContextAndMainThreadClose(t *testing.T) {
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	// 1. Non-ContextCloser driver: PrepareCloseDriver does not call Close().
+	if err := PrepareCloseDriver(drv); err != nil {
+		t.Fatalf("PrepareCloseDriver(non-ContextCloser) = %v, want nil", err)
+	}
+	if got := drv.closeCalls.Load(); got != 0 {
+		t.Fatalf("drv.Close called during PrepareCloseDriver: got %d, want 0", got)
+	}
+
+	// 2. ContextCloser driver: CloseContext runs on the render thread (different goroutine
+	// from the caller) and its error is propagated without calling Close().
+	var ctxClosed atomic.Bool
+	ctxErr := errors.New("gl context close failure")
+	wrapped := &contextCloserWrapper{
+		faultDriver: drv,
+		closeContextFn: func() error {
+			ctxClosed.Store(true)
+			return ctxErr
+		},
+	}
+	if err := PrepareCloseDriver(wrapped); !errors.Is(err, ctxErr) {
+		t.Fatalf("PrepareCloseDriver(ContextCloser) = %v, want %v", err, ctxErr)
+	}
+	if !ctxClosed.Load() {
+		t.Fatalf("CloseContext was not called")
+	}
+	if got := drv.closeCalls.Load(); got != 0 {
+		t.Fatalf("drv.Close called during PrepareCloseDriver(ContextCloser): got %d, want 0", got)
+	}
+
+	if err := PrepareCloseDriver(nil); err != nil {
+		t.Fatalf("PrepareCloseDriver(nil) = %v, want nil", err)
 	}
 }

@@ -763,3 +763,170 @@ func TestSurfaceScreenContractPanics(t *testing.T) {
 		})
 	}
 }
+
+type deferredUncommittedImage struct {
+	graphicsdriver.Image
+	createFailed atomic.Bool
+}
+
+var _ graphicsdriver.UncommittedImage = (*deferredUncommittedImage)(nil)
+
+func (i *deferredUncommittedImage) CreateFailed() bool {
+	return i.createFailed.Load()
+}
+
+type deferredEndFailSurface struct {
+	mu      sync.Mutex
+	created []*deferredUncommittedImage
+	calls   []image.Point
+}
+
+func (s *deferredEndFailSurface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
+	base, err := driver.NewImage(width, height, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		return nil, err
+	}
+	img := &deferredUncommittedImage{Image: base}
+	s.mu.Lock()
+	s.created = append(s.created, img)
+	s.calls = append(s.calls, image.Pt(width, height))
+	s.mu.Unlock()
+	return img, nil
+}
+
+func (s *deferredEndFailSurface) FlipsY() bool   { return false }
+func (s *deferredEndFailSurface) Readable() bool { return true }
+func (s *deferredEndFailSurface) Dispose()       {}
+
+func (s *deferredEndFailSurface) failLastCreated() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if n := len(s.created); n > 0 {
+		last := s.created[n-1]
+		last.createFailed.Store(true)
+		last.Image.Dispose()
+	}
+}
+
+type failOnceEndDriver struct {
+	graphicsdriver.Graphics
+	failNext atomic.Bool
+	onFail   func()
+}
+
+func unwrapDeferredImage(img graphicsdriver.Image) graphicsdriver.Image {
+	if d, ok := img.(*deferredUncommittedImage); ok {
+		return d.Image
+	}
+	return img
+}
+
+func (g *failOnceEndDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	for i, src := range srcs {
+		srcs[i] = unwrapDeferredImage(src)
+	}
+	return g.Graphics.DrawTriangles(unwrapDeferredImage(dst), srcs, shader, dstRegions, indexOffset, blend, renderState, uniforms, versions)
+}
+
+func (g *failOnceEndDriver) End(mode graphicsdriver.FlushMode) error {
+	if g.failNext.Swap(false) {
+		if g.onFail != nil {
+			g.onFail()
+		}
+		// Keep the underlying real driver's Begin/End balanced.
+		_ = g.Graphics.End(mode)
+		return errors.New("injected recoverable End failure")
+	}
+	return g.Graphics.End(mode)
+}
+
+// TestSurfaceEndFailureSameSizeRecovery verifies Neon CRITICAL-1 / Astra M4:
+// when a driver defers NewScreenImage creation into the batch and End(mode) fails with a
+// recoverable error (marking CreateFailed() == true), commandQueue demotes the screen proxy to
+// proxyFailed and aborts the resize/create callback so Surface.Screen(w, h) at the exact same
+// size recreates the screen image cleanly on the next frame.
+func TestSurfaceEndFailureSameSizeRecovery(t *testing.T) {
+	realDriver := driver
+	defer func() { driver = realDriver }()
+
+	surf := &deferredEndFailSurface{}
+	s := &Surface{surface: surf}
+	defer s.Dispose()
+
+	failDrv := &failOnceEndDriver{
+		Graphics: realDriver,
+		onFail:   surf.failLastCreated,
+	}
+	driver = failDrv
+
+	// 1. Initial creation fails at End(mode) with CreateFailed() == true.
+	failDrv.failNext.Store(true)
+
+	failedInit := mustScreen(t, s, 48, 48)
+	failedInit.Fill(1, 0, 0, 1, image.Rect(0, 0, 48, 48))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame initial failing End: %v", err)
+	}
+	if err := Flush(true); err == nil {
+		t.Fatalf("expected injected End failure on initial Screen(48,48), got nil")
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame after initial End failure: %v", err)
+	}
+
+	// Same size 48x48 must recreate the demoted screen image and render cleanly.
+	recoveredInit := mustScreen(t, s, 48, 48)
+	if recoveredInit == failedInit {
+		t.Fatalf("same-size recovery after initial End failure returned stale failed screen")
+	}
+	recoveredInit.Fill(0, 1, 0, 1, image.Rect(0, 0, 48, 48))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame recovery 48x48: %v", err)
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush recovery 48x48: %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame post-initial recovery: %v", err)
+	}
+	if got, want := recoveredInit.ReadPixel(8, 8), [4]byte{0, 0xff, 0, 0xff}; got != want {
+		t.Fatalf("recovered initial screen pixel = %v, want %v", got, want)
+	}
+
+	// 2. Resize to 80x80 fails at End(mode) with CreateFailed() == true.
+	failDrv.failNext.Store(true)
+
+	failedResize := mustScreen(t, s, 80, 80)
+	failedResize.Fill(1, 0, 0, 1, image.Rect(0, 0, 80, 80))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame resize failing End: %v", err)
+	}
+	if err := Flush(true); err == nil {
+		t.Fatalf("expected injected End failure on resize Screen(80,80), got nil")
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame after resize End failure: %v", err)
+	}
+
+	// Same size 80x80 must recreate the demoted screen image with Kept() == false and succeed.
+	recoveredResize := mustScreen(t, s, 80, 80)
+	if recoveredResize == failedResize {
+		t.Fatalf("same-size recovery after resize End failure returned stale failed screen")
+	}
+	if s.Kept() {
+		t.Fatalf("Kept() on resize End-failure recovery frame = true, want false")
+	}
+	recoveredResize.Fill(0, 0, 1, 1, image.Rect(0, 0, 80, 80))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame recovery 80x80: %v", err)
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush recovery 80x80: %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame post-resize recovery: %v", err)
+	}
+	if got, want := recoveredResize.ReadPixel(12, 12), [4]byte{0, 0, 0xff, 0xff}; got != want {
+		t.Fatalf("recovered resized screen pixel = %v, want %v", got, want)
+	}
+}

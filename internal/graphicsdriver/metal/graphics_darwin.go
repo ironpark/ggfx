@@ -15,6 +15,7 @@
 package metal
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"slices"
@@ -103,6 +104,13 @@ type Graphics struct {
 	reusableRenderPass mtl.ReusableRenderPassDescriptor
 
 	pool cocoa.NSAutoreleasePool
+
+	// cbErr latches command buffer execution errors observed during internal flushes or buffer GC
+	// until the next error-returning entry point (End, Trim, ReadPixels, or Close) reports them.
+	cbErr error
+
+	// cbStatusFn overrides cb.Status() in unit tests to inject CommandBufferStatusError.
+	cbStatusFn func(mtl.CommandBuffer) mtl.CommandBufferStatus
 
 	closed bool
 }
@@ -557,7 +565,9 @@ func (s *Surface) texture() mtl.Texture {
 			}
 			s.chained, s.drawableTex = true, tex
 			s.cleared = s.startFrom(tex, previous)
-			s.graphics.gcBuffers()
+			if err := s.graphics.gcBuffers(); err != nil {
+				s.graphics.cbErr = errors.Join(s.graphics.cbErr, err)
+			}
 		}
 		return s.drawableTex
 	}
@@ -578,7 +588,9 @@ func (s *Surface) texture() mtl.Texture {
 		// A frame that starts from the last is not cleared.
 		s.cleared = s.startFrom(s.drawableTex, false)
 		// After nextDrawable, it is expected some command buffers are completed.
-		s.graphics.gcBuffers()
+		if err := s.graphics.gcBuffers(); err != nil {
+			s.graphics.cbErr = errors.Join(s.graphics.cbErr, err)
+		}
 	}
 	return s.drawableTex
 }
@@ -607,9 +619,28 @@ func (g *Graphics) Begin() error {
 	return nil
 }
 
+func (g *Graphics) commandBufferStatus(cb mtl.CommandBuffer) mtl.CommandBufferStatus {
+	if g.cbStatusFn != nil {
+		return g.cbStatusFn(cb)
+	}
+	return cb.Status()
+}
+
+func (g *Graphics) commandBufferError(cb mtl.CommandBuffer) error {
+	if cb == (mtl.CommandBuffer{}) || g.commandBufferStatus(cb) != mtl.CommandBufferStatusError {
+		return nil
+	}
+	if err := cb.Error(); err != nil {
+		return fmt.Errorf("metal: command buffer execution failed: %w", err)
+	}
+	return errors.New("metal: command buffer execution failed")
+}
+
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 	surfaces := g.snapshotSurfaces()
-	g.flushCommandBufferIfNeeded(mode == graphicsdriver.FlushModePresent)
+	priorErr := g.cbErr
+	g.cbErr = nil
+	flushErr := g.flushCommandBufferIfNeeded(mode == graphicsdriver.FlushModePresent)
 	endOfFrame := mode != graphicsdriver.FlushModeIntermediate
 	if endOfFrame {
 		for _, s := range surfaces {
@@ -630,8 +661,8 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 	g.uploadOffset = 0
 	g.gen++
 	// Reclaim the resources for completed generations here, as a drawable is not always obtained.
-	g.gcBuffers()
-	return nil
+	gcErr := g.gcBuffers()
+	return errors.Join(priorErr, flushErr, gcErr)
 }
 
 // SetMainThreadRunner sets a function that runs the given function on the main thread synchronously.
@@ -670,7 +701,8 @@ func (g *Graphics) currentFrameResources() *frameResources {
 	return r
 }
 
-func (g *Graphics) gcBuffers() {
+func (g *Graphics) gcBuffers() error {
+	var errs []error
 	kept := g.inFlight[:0]
 loop:
 	for _, r := range g.inFlight {
@@ -681,12 +713,15 @@ loop:
 
 		// Check if all command buffers for the generation have finished (completed or errored).
 		for _, cb := range r.cbs {
-			if cb.Status() < mtl.CommandBufferStatusCompleted {
+			if g.commandBufferStatus(cb) < mtl.CommandBufferStatusCompleted {
 				kept = append(kept, r)
 				continue loop
 			}
 		}
 		for i, cb := range r.cbs {
+			if err := g.commandBufferError(cb); err != nil {
+				errs = append(errs, err)
+			}
 			cb.Release()
 			r.cbs[i] = mtl.CommandBuffer{}
 		}
@@ -703,6 +738,7 @@ loop:
 	g.inFlight = kept
 
 	g.unusedBuffers.evict(g.gen, mtl.Buffer.Release)
+	return errors.Join(errs...)
 }
 
 func (g *Graphics) ensureCommandBuffer() {
@@ -726,7 +762,9 @@ const maxEncodersPerCommandBuffer = 512
 // current one first if it has begun maxEncodersPerCommandBuffer. No encoder may be open.
 func (g *Graphics) encoderCommandBuffer() mtl.CommandBuffer {
 	if g.cb != (mtl.CommandBuffer{}) && g.encoders >= maxEncodersPerCommandBuffer {
-		g.flushCommandBufferIfNeeded(false)
+		if err := g.flushCommandBufferIfNeeded(false); err != nil {
+			g.cbErr = errors.Join(g.cbErr, err)
+		}
 	}
 	g.ensureCommandBuffer()
 	g.encoders++
@@ -791,14 +829,14 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	return nil
 }
 
-func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
+func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	surfaces := g.snapshotSurfaces()
 	if g.cb == (mtl.CommandBuffer{}) {
 		if g.rce != (mtl.RenderCommandEncoder{}) {
 			panic("metal: render command encoder must be empty if command buffer is empty")
 		}
 		if !present {
-			return
+			return nil
 		}
 		var hasPending bool
 		for _, s := range surfaces {
@@ -808,7 +846,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 			}
 		}
 		if !hasPending {
-			return
+			return nil
 		}
 		// An intermediate flush (e.g. ReadPixels) already committed the draws to the screen;
 		// create a command buffer so the pending drawable/swap-buffer is still presented.
@@ -817,6 +855,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 
 	g.flushRenderCommandEncoderIfNeeded()
 
+	cb := g.cb
 	var presented []*Surface
 	var withTransaction []*Surface
 	var chained []*Surface
@@ -833,16 +872,16 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 				// The drawable must be presented after the command buffer is committed and scheduled.
 				withTransaction = append(withTransaction, s)
 			} else {
-				s.view.presentDrawable(g.cb, s.drawable)
+				s.view.presentDrawable(cb, s.drawable)
 			}
 			presented = append(presented, s)
 		}
 	}
 
-	g.cb.Commit()
+	cb.Commit()
 
 	for _, s := range withTransaction {
-		s.view.presentDrawableWithTransaction(g.cb, s.drawable)
+		s.view.presentDrawableWithTransaction(cb, s.drawable)
 	}
 
 	for _, s := range chained {
@@ -850,7 +889,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 		if s.view.liveResizing.Load() {
 			onMainThread = s.view.runOnMainThread
 		}
-		s.view.chain.present(g.cb, onMainThread)
+		s.view.chain.present(cb, onMainThread)
 		s.presented(s.drawableTex)
 		s.chained, s.drawableTex = false, mtl.Texture{}
 		s.view.clearPendingDrawable()
@@ -864,6 +903,8 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 		s.drawable, s.drawableTex = ca.MetalDrawable{}, mtl.Texture{}
 		s.view.clearPendingDrawable()
 	}
+
+	return g.commandBufferError(cb)
 }
 
 // SupportsPixelFormat reports PixelFormatA8 where a texture can have a swizzle: an R8Unorm texture
@@ -1085,7 +1126,9 @@ func (g *Graphics) clearDepthRegion(dst *Image, depth float32, region image.Rect
 		lastSurface = g.lastDst.surface
 	}
 	if lastSurface != dst.surface {
-		g.flushCommandBufferIfNeeded(false)
+		if err := g.flushCommandBufferIfNeeded(false); err != nil {
+			return err
+		}
 	}
 	if g.lastDst != dst {
 		g.flushRenderCommandEncoderIfNeeded()
@@ -1211,10 +1254,17 @@ func (g *Graphics) Initialize() error {
 }
 
 // waitAndDrainInFlight flushes any open encoder/command buffer, waits for all in-flight command
-// buffers to complete on the GPU, and releases them along with their transient buffers.
-// Must run on the render thread inside an autorelease pool.
-func (g *Graphics) waitAndDrainInFlight() {
-	g.flushCommandBufferIfNeeded(false)
+// buffers to complete on the GPU, checks for execution errors, and releases them along with their
+// transient buffers. Must run on the render thread inside an autorelease pool.
+func (g *Graphics) waitAndDrainInFlight() error {
+	var errs []error
+	if g.cbErr != nil {
+		errs = append(errs, g.cbErr)
+		g.cbErr = nil
+	}
+	if err := g.flushCommandBufferIfNeeded(false); err != nil {
+		errs = append(errs, err)
+	}
 	g.vb = mtl.Buffer{}
 	g.ib = mtl.Buffer{}
 	g.uploadBuffer = mtl.Buffer{}
@@ -1223,8 +1273,11 @@ func (g *Graphics) waitAndDrainInFlight() {
 
 	for i, r := range g.inFlight {
 		for j, cb := range r.cbs {
-			if cb.Status() < mtl.CommandBufferStatusCompleted {
+			if g.commandBufferStatus(cb) < mtl.CommandBufferStatusCompleted {
 				cb.WaitUntilCompleted()
+			}
+			if err := g.commandBufferError(cb); err != nil {
+				errs = append(errs, err)
 			}
 			cb.Release()
 			r.cbs[j] = mtl.CommandBuffer{}
@@ -1240,6 +1293,7 @@ func (g *Graphics) waitAndDrainInFlight() {
 	g.inFlight = nil
 	clear(g.spareFrames)
 	g.spareFrames = nil
+	return errors.Join(errs...)
 }
 
 // Trim waits for in-flight command buffers to complete and releases all idle pooled buffers.
@@ -1252,14 +1306,13 @@ func (g *Graphics) Trim() error {
 		pool := cocoa.NSAutoreleasePool_new()
 		defer pool.Release()
 	}
-	g.waitAndDrainInFlight()
+	drainErr := g.waitAndDrainInFlight()
 	g.unusedBuffers.clear(mtl.Buffer.Release)
-	return nil
+	return drainErr
 }
 
 // Close flushes any open encoder/command buffer, waits for GPU completion, and releases all
-// driver-owned Metal resources (except the process-wide default MTLDevice). Close is idempotent
-// and runs on the render thread.
+// driver-owned Metal resources (except the process-wide default MTLDevice). Close is idempotent.
 func (g *Graphics) Close() error {
 	if g.closed {
 		return nil
@@ -1275,7 +1328,7 @@ func (g *Graphics) Close() error {
 		}()
 	}
 
-	g.waitAndDrainInFlight()
+	drainErr := g.waitAndDrainInFlight()
 	g.unusedBuffers.clear(mtl.Buffer.Release)
 
 	for _, s := range g.snapshotSurfaces() {
@@ -1328,7 +1381,7 @@ func (g *Graphics) Close() error {
 		g.cq.Release()
 		g.cq = mtl.CommandQueue{}
 	}
-	return nil
+	return drainErr
 }
 
 func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
@@ -1443,7 +1496,9 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		lastSurface = g.lastDst.surface
 	}
 	if lastSurface != dst.surface {
-		g.flushCommandBufferIfNeeded(false)
+		if err := g.flushCommandBufferIfNeeded(false); err != nil {
+			return err
+		}
 	}
 
 	// A render pass has one destination.
@@ -1818,9 +1873,16 @@ func (i *Image) Dispose() {
 	i.pendingDepthClear = false
 }
 
-func (i *Image) syncTexture() {
+func (i *Image) syncTexture() error {
 	g := i.graphics
-	g.flushCommandBufferIfNeeded(false)
+	var errs []error
+	if g.cbErr != nil {
+		errs = append(errs, g.cbErr)
+		g.cbErr = nil
+	}
+	if err := g.flushCommandBufferIfNeeded(false); err != nil {
+		errs = append(errs, err)
+	}
 
 	if g.cb != (mtl.CommandBuffer{}) {
 		panic("metal: command buffer must be empty at syncTexture")
@@ -1831,12 +1893,15 @@ func (i *Image) syncTexture() {
 		// synchronization is needed; wait for any in-flight GPU work to finish.
 		for _, r := range g.inFlight {
 			for _, cb := range r.cbs {
-				if cb.Status() < mtl.CommandBufferStatusCompleted {
+				if g.commandBufferStatus(cb) < mtl.CommandBufferStatusCompleted {
 					cb.WaitUntilCompleted()
+				}
+				if err := g.commandBufferError(cb); err != nil {
+					errs = append(errs, err)
 				}
 			}
 		}
-		return
+		return errors.Join(errs...)
 	}
 
 	// Calling SynchronizeTexture is ignored on iOS (see mtl.m), but it looks like committing BlitCommandEncoder
@@ -1849,6 +1914,10 @@ func (i *Image) syncTexture() {
 	cb.Commit()
 	// TODO: Are fences available here?
 	cb.WaitUntilCompleted()
+	if err := g.commandBufferError(cb); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
 }
 
 func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
@@ -1858,7 +1927,9 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.texture == (mtl.Texture{}) {
 		return fmt.Errorf("metal: ReadPixels on a disposed image")
 	}
-	i.syncTexture()
+	if err := i.syncTexture(); err != nil {
+		return err
+	}
 
 	bpp := i.format.BytesPerPixel()
 	for _, arg := range args {

@@ -17,6 +17,7 @@
 package zigdriver
 
 import (
+	"fmt"
 	"image"
 	"math"
 	"runtime"
@@ -96,7 +97,7 @@ type sharedUploadArena struct {
 }
 
 func (a *sharedUploadArena) set(ua UploadArena) bool {
-	if ua.Ptr == 0 || ua.Capacity == 0 || ua.Ptr%16 != 0 {
+	if ua.Ptr == 0 || ua.Capacity == 0 || ua.Ptr%16 != 0 || ua.ArenaID == 0 {
 		return false
 	}
 	align := int(ua.Alignment)
@@ -590,10 +591,20 @@ func (s *slot) encodeSetVerticesShared(vertices []float32, indices []uint32, vAl
 	return true
 }
 
+func validateSetVerticesLen(vertexFloats, indexCount int) error {
+	if vertexFloats < 0 || indexCount < 0 || uint64(vertexFloats)*4 > math.MaxUint32 || uint64(indexCount)*4 > math.MaxUint32 {
+		return fmt.Errorf("%w: SetVertices byte length exceeds uint32 limit (vertices=%d floats, indices=%d)", ErrInvalidArgument, vertexFloats, indexCount)
+	}
+	return nil
+}
+
 // encodeSetVerticesHost pins vertices and indices and emits OP_SET_VERTICES in
 // HOST_PTR mode so the native driver copies them directly once without an extra
 // Go-heap intermediate copy.
-func (s *slot) encodeSetVerticesHost(vertices []float32, indices []uint32) {
+func (s *slot) encodeSetVerticesHost(vertices []float32, indices []uint32) error {
+	if err := validateSetVerticesLen(len(vertices), len(indices)); err != nil {
+		return err
+	}
 	var vPtr, iPtr uintptr
 	if len(vertices) > 0 {
 		s.pinner.Pin(&vertices[0])
@@ -620,6 +631,7 @@ func (s *slot) encodeSetVerticesHost(vertices []float32, indices []uint32) {
 		Vertices: vPtr,
 		Indices:  iPtr,
 	}
+	return nil
 }
 
 func (s *slot) encodeNewImage(id, width, height, internalW, internalH uint32, format uint16, flags uint8) {

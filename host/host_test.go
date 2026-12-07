@@ -1204,15 +1204,19 @@ func currentGoroutineHeader() string {
 
 type trimAndCloseProbeDriver struct {
 	*fakedriver.Graphics
-	mu                sync.Mutex
-	events            []string
-	trimErr           error
-	closeErr          error
-	initGoroutine     string
-	trimGoroutine     string
-	closeGoroutine    string
-	closeCalls        int
-	liveImagesAtClose int
+	mu                       sync.Mutex
+	events                   []string
+	trimErr                  error
+	closeContextErr          error
+	closeErr                 error
+	initGoroutine            string
+	trimGoroutine            string
+	closeContextGoroutine    string
+	closeGoroutine           string
+	closeContextCalls        int
+	closeCalls               int
+	liveImagesAtCloseContext int
+	liveImagesAtClose        int
 }
 
 func (d *trimAndCloseProbeDriver) Initialize() error {
@@ -1233,6 +1237,17 @@ func (d *trimAndCloseProbeDriver) Trim() error {
 	return err
 }
 
+func (d *trimAndCloseProbeDriver) CloseContext() error {
+	d.mu.Lock()
+	d.closeContextCalls++
+	d.closeContextGoroutine = currentGoroutineHeader()
+	d.liveImagesAtCloseContext, _ = d.Graphics.Live()
+	d.events = append(d.events, "CloseContext")
+	err := d.closeContextErr
+	d.mu.Unlock()
+	return err
+}
+
 func (d *trimAndCloseProbeDriver) Close() error {
 	d.mu.Lock()
 	d.closeCalls++
@@ -1245,11 +1260,12 @@ func (d *trimAndCloseProbeDriver) Close() error {
 	return err
 }
 
-// TestTrimAndTerminateEndToEndPropagation verifies BC-3 and §3 end-to-end through host.Trim and
-// host.Terminate using a probe driver injected via render.SetDriver:
+// TestTrimAndTerminateEndToEndPropagation verifies BC-3, §3, and Astra M11 end-to-end through
+// host.Trim and host.Terminate using a probe driver injected via render.SetDriver:
 //   - host.Trim invokes driver.Trim on the render thread and propagates errors to the caller.
-//   - host.Terminate drains disposals before invoking driver.Close on the render thread, propagates
-//     Close errors, and is idempotent on subsequent calls.
+//   - host.Terminate drains disposals, runs ContextCloser.CloseContext on the render thread,
+//     stops the render thread, and then invokes driver.Close on the caller (main) thread,
+//     propagating errors from both and remaining idempotent on subsequent calls.
 func TestTrimAndTerminateEndToEndPropagation(t *testing.T) {
 	if os.Getenv(subprocessEnv) != "" {
 		t.Skip("already inside subprocess")
@@ -1304,23 +1320,31 @@ func TestTrimAndTerminateEndToEndPropagationSubprocess(t *testing.T) {
 		t.Fatalf("BeginFrame after Trim error = %v, want %v", err, wantTrimErr)
 	}
 
-	// 2. Deallocate img and verify Terminate drains disposals BEFORE driver.Close and propagates Close error.
+	// 2. Deallocate img and verify Terminate drains disposals, runs CloseContext on the render
+	// thread, stops the render thread, runs driver.Close on the caller (main) thread, and
+	// propagates errors from both.
 	img.Deallocate()
+	wantCloseCtxErr := errors.New("injected driver close-context error")
 	wantCloseErr := errors.New("injected driver close error")
 	probe.mu.Lock()
+	probe.closeContextErr = wantCloseCtxErr
 	probe.closeErr = wantCloseErr
 	probe.mu.Unlock()
 
-	if err := host.Terminate(); !errors.Is(err, wantCloseErr) {
-		t.Fatalf("host.Terminate() err = %v, want %v", err, wantCloseErr)
+	termErr := host.Terminate()
+	if !errors.Is(termErr, wantCloseCtxErr) || !errors.Is(termErr, wantCloseErr) {
+		t.Fatalf("host.Terminate() err = %v, want both %v and %v", termErr, wantCloseCtxErr, wantCloseErr)
 	}
-	// Repeated Terminate is idempotent and does not call Close again.
+	// Repeated Terminate is idempotent and does not call CloseContext or Close again.
 	if err := host.Terminate(); err != nil {
 		t.Fatalf("second host.Terminate() err = %v, want nil", err)
 	}
 
 	probe.mu.Lock()
 	defer probe.mu.Unlock()
+	if probe.closeContextCalls != 1 {
+		t.Fatalf("driver.CloseContext calls = %d, want 1", probe.closeContextCalls)
+	}
 	if probe.closeCalls != 1 {
 		t.Fatalf("driver.Close calls = %d, want 1", probe.closeCalls)
 	}
@@ -1331,14 +1355,21 @@ func TestTrimAndTerminateEndToEndPropagationSubprocess(t *testing.T) {
 	if probe.trimGoroutine != probe.initGoroutine {
 		t.Fatalf("driver.Trim ran on %q, want render thread %q", probe.trimGoroutine, probe.initGoroutine)
 	}
-	if probe.closeGoroutine != probe.initGoroutine {
-		t.Fatalf("driver.Close ran on %q, want render thread %q", probe.closeGoroutine, probe.initGoroutine)
+	if probe.closeContextGoroutine != probe.initGoroutine {
+		t.Fatalf("driver.CloseContext ran on %q, want render thread %q", probe.closeContextGoroutine, probe.initGoroutine)
+	}
+	if probe.closeGoroutine != callerG {
+		t.Fatalf("driver.Close ran on %q, want caller (main) thread %q", probe.closeGoroutine, callerG)
+	}
+	if probe.liveImagesAtCloseContext != liveBeforeDispose-1 {
+		t.Fatalf("live driver images at driver.CloseContext = %d (before dispose %d), want %d (DrainDisposals must run before CloseContext)",
+			probe.liveImagesAtCloseContext, liveBeforeDispose, liveBeforeDispose-1)
 	}
 	if probe.liveImagesAtClose != liveBeforeDispose-1 {
 		t.Fatalf("live driver images at driver.Close = %d (before dispose %d), want %d (DrainDisposals must run before Close)",
 			probe.liveImagesAtClose, liveBeforeDispose, liveBeforeDispose-1)
 	}
-	wantEvents := []string{"Initialize", "Trim", "Close"}
+	wantEvents := []string{"Initialize", "Trim", "CloseContext", "Close"}
 	if len(probe.events) != len(wantEvents) {
 		t.Fatalf("driver events = %v, want %v", probe.events, wantEvents)
 	}

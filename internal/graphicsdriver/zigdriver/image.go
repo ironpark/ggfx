@@ -41,7 +41,15 @@ type Image struct {
 	createFailed   bool
 }
 
-var _ graphicsdriver.Image = (*Image)(nil)
+var (
+	_ graphicsdriver.Image            = (*Image)(nil)
+	_ graphicsdriver.UncommittedImage = (*Image)(nil)
+)
+
+// CreateFailed implements graphicsdriver.UncommittedImage.
+func (i *Image) CreateFailed() bool {
+	return i.createFailed
+}
 
 func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
 	if g.closed.Load() {

@@ -453,8 +453,9 @@ func (c *callbackCommand) String() string {
 }
 
 func (c *callbackCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
-	c.done = true
-	c.f(false)
+	// Do not invoke c.f(false) here; commandQueue.flushWithBorrowed commits collected
+	// callbacks only after graphicsDriver.End(mode) succeeds without error, and aborts
+	// them with c.f(true) via resetCommands if the loop or End(mode) fails.
 	return nil
 }
 
@@ -555,6 +556,25 @@ func InitializeGraphicsDriverState(graphicsDriver graphicsdriver.Graphics) error
 	var err error
 	if threadErr := runOnRenderThread(func() {
 		err = graphicsDriver.Initialize()
+	}, true); threadErr != nil {
+		return threadErr
+	}
+	return err
+}
+
+// PrepareCloseDriver executes any render-thread-affine cleanup (ContextCloser.CloseContext)
+// on the render thread while the thread and its drawing context are still alive, and drains
+// previously queued render-thread tasks. Callers stop the render thread after PrepareCloseDriver
+// and then invoke graphicsDriver.Close() on the caller (main) thread.
+func PrepareCloseDriver(graphicsDriver graphicsdriver.Graphics) error {
+	if graphicsDriver == nil {
+		return nil
+	}
+	var err error
+	if threadErr := runOnRenderThread(func() {
+		if cc, ok := graphicsDriver.(graphicsdriver.ContextCloser); ok {
+			err = cc.CloseContext()
+		}
 	}, true); threadErr != nil {
 		return threadErr
 	}

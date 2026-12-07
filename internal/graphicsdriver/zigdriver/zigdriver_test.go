@@ -2265,3 +2265,115 @@ fn fragment(v: Fragment3D) -> vec4f {
 		t.Fatalf("unexpected live handles after 3D test: %+v", st)
 	}
 }
+
+// TestTrimReacquiresSharedArenaOnFirstBeginAndIntermediateLoop verifies Neon MAJOR-5:
+// after Trim() clears g.shared, the very next Begin() lazily re-acquires the shared upload
+// arena so both the first post-Trim frame and headless FlushIntermediate / ReadPixels loops
+// immediately regain zero-copy shared arena uploads.
+func TestTrimReacquiresSharedArenaOnFirstBeginAndIntermediateLoop(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	if err := g.Trim(); err != nil {
+		t.Fatalf("Trim: %v", err)
+	}
+	if g.SharedUploadArenaActive() {
+		t.Fatalf("SharedUploadArenaActive() = true immediately after Trim, want false")
+	}
+
+	// First Begin() after Trim must immediately re-acquire the shared arena before any End().
+	if err := g.Begin(); err != nil {
+		t.Fatalf("Begin after Trim: %v", err)
+	}
+	wantShared := g.Caps().Flags&CapFlagSharedUploadArena != 0
+	if got := g.SharedUploadArenaActive(); got != wantShared {
+		t.Fatalf("SharedUploadArenaActive() immediately after first Begin() = %v, want %v", got, wantShared)
+	}
+
+	// Headless FlushIntermediate + ReadPixels loop (never calling FlushModeEndFrame / Present)
+	// must keep the shared arena active after a second Trim().
+	img, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := g.Trim(); err != nil {
+		t.Fatalf("second Trim: %v", err)
+	}
+	if g.SharedUploadArenaActive() {
+		t.Fatalf("SharedUploadArenaActive() = true immediately after second Trim, want false")
+	}
+
+	pix := make([]byte, 8*8*4)
+	got := make([]byte, len(pix))
+	for iter := range 3 {
+		for i := range pix {
+			pix[i] = byte((iter*31 + i) & 0xff)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatalf("iter %d Begin: %v", iter, err)
+		}
+		if active := g.SharedUploadArenaActive(); active != wantShared {
+			t.Fatalf("iter %d SharedUploadArenaActive() after Begin = %v, want %v", iter, active, wantShared)
+		}
+		if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+			t.Fatalf("iter %d WritePixels: %v", iter, err)
+		}
+		if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, 8, 8)}}); err != nil {
+			t.Fatalf("iter %d ReadPixels: %v", iter, err)
+		}
+		if !bytes.Equal(got, pix) {
+			t.Fatalf("iter %d ReadPixels mismatch", iter)
+		}
+		if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatalf("iter %d End(FlushModeIntermediate): %v", iter, err)
+		}
+	}
+
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	img.Dispose()
+	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestDebugStatsConcurrentClose verifies Neon MINOR-1: concurrent DebugStats() and Close()
+// synchronize via devMu without data races or UAF.
+func TestDebugStatsConcurrentClose(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for range 64 {
+				_, err := g.DebugStats()
+				if err != nil && !errors.Is(err, ErrClosed) {
+					t.Errorf("unexpected DebugStats error during Close: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	close(start)
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+
+	if _, err := g.DebugStats(); !errors.Is(err, ErrClosed) {
+		t.Fatalf("DebugStats after Close = %v, want ErrClosed", err)
+	}
+}

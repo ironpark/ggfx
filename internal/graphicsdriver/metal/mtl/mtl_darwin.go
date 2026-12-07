@@ -661,6 +661,7 @@ var (
 	sel_newTextureWithDescriptor_iosurface_plane                                                                                      = objc.RegisterName("newTextureWithDescriptor:iosurface:plane:")
 	sel_commandBuffer                                                                                                                 = objc.RegisterName("commandBuffer")
 	sel_status                                                                                                                        = objc.RegisterName("status")
+	sel_error                                                                                                                         = objc.RegisterName("error")
 	sel_presentDrawable                                                                                                               = objc.RegisterName("presentDrawable:")
 	sel_commit                                                                                                                        = objc.RegisterName("commit")
 	sel_waitUntilCompleted                                                                                                            = objc.RegisterName("waitUntilCompleted")
@@ -1011,6 +1012,20 @@ func (cb CommandBuffer) Release() {
 // Reference: https://developer.apple.com/documentation/metal/mtlcommandbuffer/1443048-status?language=objc.
 func (cb CommandBuffer) Status() CommandBufferStatus {
 	return CommandBufferStatus(cocoa.MsgSend0(cb.commandBuffer, sel_status))
+}
+
+// Error returns the error that caused the command buffer to abort execution, or nil if none.
+//
+// Reference: https://developer.apple.com/documentation/metal/mtlcommandbuffer/1443001-error?language=objc.
+func (cb CommandBuffer) Error() error {
+	if cb.commandBuffer == 0 {
+		return nil
+	}
+	errID := objc.ID(cocoa.MsgSend0(cb.commandBuffer, sel_error))
+	if errID == 0 {
+		return nil
+	}
+	return errors.New(cocoa.NSString{ID: errID.Send(sel_localizedDescription)}.String())
 }
 
 // PresentDrawable registers a drawable presentation to occur as soon as possible.

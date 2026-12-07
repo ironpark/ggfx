@@ -221,7 +221,20 @@ func (s *Surface) SetDamage(rects []image.Rectangle) {
 	}
 	s.g.surfacesMu.Lock()
 	s.damageFull = rects == nil
-	s.damageRects = append(s.damageRects[:0], rects...)
+	s.damageRects = s.damageRects[:0]
+	for _, r := range rects {
+		r = r.Canon()
+		if r.Min.X < 0 {
+			r.Min.X = 0
+		}
+		if r.Min.Y < 0 {
+			r.Min.Y = 0
+		}
+		if r.Empty() {
+			continue
+		}
+		s.damageRects = append(s.damageRects, r)
+	}
 	s.damageDirty = true
 	s.g.surfacesMu.Unlock()
 }

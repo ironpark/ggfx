@@ -68,7 +68,10 @@ type Graphics struct {
 	closed bool
 }
 
-var _ graphicsdriver.Graphics = (*Graphics)(nil)
+var (
+	_ graphicsdriver.Graphics      = (*Graphics)(nil)
+	_ graphicsdriver.ContextCloser = (*Graphics)(nil)
+)
 
 type glContextTrimmer interface {
 	Trim()
@@ -430,9 +433,10 @@ func (g *Graphics) Initialize() error {
 	return nil
 }
 
-// Close releases cached GL programs/shaders, VAO, VBO, IBO, UBO, and CPU/WebGL scratch buffers
-// on the current drawing context. Close is idempotent and runs on the render thread.
-func (g *Graphics) Close() error {
+// CloseContext implements graphicsdriver.ContextCloser. It releases cached GL programs/shaders,
+// VAO, VBO, IBO, UBO, and CPU/WebGL scratch buffers on the render thread while the drawing
+// context is still alive. CloseContext is idempotent.
+func (g *Graphics) CloseContext() error {
 	if g.closed {
 		return nil
 	}
@@ -451,6 +455,13 @@ func (g *Graphics) Close() error {
 	}
 	g.state.close(&g.context)
 	return nil
+}
+
+// Close implements graphicsdriver.Graphics. When render.Terminate has already executed
+// CloseContext on the render thread, Close is a no-op on the main thread; direct callers
+// without CloseContext still release all GL resources cleanly.
+func (g *Graphics) Close() error {
+	return g.CloseContext()
 }
 
 // Trim waits for pending GL work and releases idle dynamic buffers (VBO/IBO/UBO) and scratch

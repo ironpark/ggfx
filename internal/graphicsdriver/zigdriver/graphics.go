@@ -282,7 +282,11 @@ func (g *Graphics) acquireSharedArena(minBytes uint64) bool {
 	if st != StatusOK {
 		return false
 	}
-	return g.shared.set(g.uploadArena)
+	if !g.shared.set(g.uploadArena) {
+		g.shared.clear()
+		return false
+	}
+	return true
 }
 
 // SharedUploadArenaActive reports whether the device is currently writing batch
@@ -434,7 +438,9 @@ func (g *Graphics) FinishForcedFrame() error {
 
 // DebugStats queries live resource and batch execution statistics from the native driver.
 func (g *Graphics) DebugStats() (DebugStats, error) {
-	if g.closed.Load() {
+	g.devMu.RLock()
+	defer g.devMu.RUnlock()
+	if g.closed.Load() || g.dev == 0 {
 		return DebugStats{}, ErrClosed
 	}
 	var out DebugStats
@@ -450,6 +456,12 @@ func (g *Graphics) Begin() error {
 	if g.closed.Load() {
 		return ErrClosed
 	}
+	cur := g.ring.cur()
+	// Lazily re-acquire the shared upload arena if Trim() cleared it or an earlier
+	// acquisition failed transiently, including for headless FlushIntermediate workloads.
+	if cur.cmdCount == 0 && !g.shared.enabled && g.caps.Flags&CapFlagSharedUploadArena != 0 {
+		_ = g.acquireSharedArena(0)
+	}
 	// Emit OP_SET_DAMAGE for dirty surfaces at the head of the batch.
 	g.surfacesMu.Lock()
 	for _, s := range g.surfaces {
@@ -464,7 +476,7 @@ func (g *Graphics) Begin() error {
 		} else if rects == nil {
 			rects = []image.Rectangle{}
 		}
-		g.ring.cur().encodeSetDamage(s.id, rects)
+		cur.encodeSetDamage(s.id, rects)
 	}
 	g.surfacesMu.Unlock()
 	return nil
@@ -643,6 +655,9 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	if len(vertices) == 0 || len(indices) == 0 {
 		return nil
 	}
+	if err := validateSetVerticesLen(len(vertices), len(indices)); err != nil {
+		return err
+	}
 
 	cur := g.ring.cur()
 	vAlign := g.vertexAlignment()
@@ -664,8 +679,7 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 		}
 	}
 
-	cur.encodeSetVerticesHost(vertices, indices)
-	return nil
+	return cur.encodeSetVerticesHost(vertices, indices)
 }
 
 // DrawTriangles implements graphicsdriver.Graphics.
