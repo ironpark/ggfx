@@ -19,6 +19,7 @@ const descriptors_mod = vulkan.descriptors;
 const renderpass_mod = vulkan.renderpass;
 const pipeline_mod = vulkan.pipeline;
 const swapchain_mod = vulkan.swapchain;
+const upload_mod = vulkan.upload;
 const copy_batcher_mod = vulkan.copy_batcher;
 
 // =============================================================================
@@ -589,6 +590,7 @@ const MockVk = struct {
     // Per-handle state tables.
     memories: std.AutoHashMapUnmanaged(u64, MemRecord) = .empty,
     buffers: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    buffer_sizes: std.AutoHashMapUnmanaged(u64, u64) = .empty,
     images: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     views: std.AutoHashMapUnmanaged(u64, ViewRecord) = .empty,
     framebuffers: std.AutoHashMapUnmanaged(u64, FbRecord) = .empty,
@@ -602,8 +604,24 @@ const MockVk = struct {
     desc_set_layouts: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     pipeline_layouts: std.AutoHashMapUnmanaged(u64, bool) = .empty,
 
-    // Stats.
+    // Stats & captured Vulkan create-info state for assertions.
+    create_buffer_calls: usize = 0,
+    last_buffer_usage: vk.Flags = 0,
+    last_buffer_size: u64 = 0,
+    last_dsl_bindings: [8]vk.DescriptorSetLayoutBinding = undefined,
+    last_dsl_binding_count: u32 = 0,
+    last_rp_attachment_count: u32 = 0,
+    last_rp_has_depth_ref: bool = false,
+    last_rp_depth_format: vk.Format = .undefined,
+    last_rp_depth_load_op: vk.AttachmentLoadOp = .dont_care,
+    last_fb_attachment_count: u32 = 0,
     create_pipeline_calls: usize = 0,
+    last_pipe_cull_mode: vk.Flags = 0,
+    last_pipe_front_face: vk.FrontFace = .counter_clockwise,
+    last_pipe_has_depth_stencil: bool = false,
+    last_pipe_depth_test_enable: vk.Bool32 = vk.FALSE,
+    last_pipe_depth_write_enable: vk.Bool32 = vk.FALSE,
+    last_pipe_depth_compare_op: vk.CompareOp = .never,
     host_visible_alloc_sizes: std.ArrayList(u64) = .empty,
 
     // Scratch memory returned by vkMapMemory.
@@ -616,6 +634,7 @@ const MockVk = struct {
     fn deinit(self: *MockVk) void {
         self.memories.deinit(self.gpa);
         self.buffers.deinit(self.gpa);
+        self.buffer_sizes.deinit(self.gpa);
         self.images.deinit(self.gpa);
         self.views.deinit(self.gpa);
         self.framebuffers.deinit(self.gpa);
@@ -926,6 +945,7 @@ const MockVk = struct {
     ) callconv(.c) vk.Result {
         const self = fromDev(d);
         if (self.maybeFail()) |err| return err;
+        self.last_fb_attachment_count = ci.attachmentCount;
         const id = self.allocId();
         var owner: vk.SwapchainKHR = .null_handle;
         if (ci.attachmentCount > 0) {
@@ -990,12 +1010,21 @@ const MockVk = struct {
 
     fn vkCreateRenderPass(
         d: vk.Device,
-        _: *const vk.RenderPassCreateInfo,
+        ci: *const vk.RenderPassCreateInfo,
         _: ?*const vk.AllocationCallbacks,
         out: *vk.RenderPass,
     ) callconv(.c) vk.Result {
         const self = fromDev(d);
         if (self.maybeFail()) |err| return err;
+        self.last_rp_attachment_count = ci.attachmentCount;
+        self.last_rp_has_depth_ref = ci.subpassCount > 0 and ci.pSubpasses != null and ci.pSubpasses.?[0].pDepthStencilAttachment != null;
+        if (ci.attachmentCount >= 2 and ci.pAttachments != null) {
+            self.last_rp_depth_format = ci.pAttachments.?[1].format;
+            self.last_rp_depth_load_op = ci.pAttachments.?[1].loadOp;
+        } else {
+            self.last_rp_depth_format = .undefined;
+            self.last_rp_depth_load_op = .dont_care;
+        }
         const id = self.allocId();
         self.render_passes.put(self.gpa, id, true) catch @panic("test OOM");
         out.* = @fromBackingInt(@intCast(id));
@@ -1074,11 +1103,15 @@ const MockVk = struct {
         }
     }
 
-    fn vkCreateBuffer(d: vk.Device, _: *const vk.BufferCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.Buffer) callconv(.c) vk.Result {
+    fn vkCreateBuffer(d: vk.Device, ci: *const vk.BufferCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.Buffer) callconv(.c) vk.Result {
         const self = fromDev(d);
         if (self.maybeFail()) |err| return err;
+        self.create_buffer_calls += 1;
+        self.last_buffer_usage = ci.usage;
+        self.last_buffer_size = ci.size;
         const id = self.allocId();
         self.buffers.put(self.gpa, id, true) catch @panic("test OOM");
+        self.buffer_sizes.put(self.gpa, id, ci.size) catch @panic("test OOM");
         out.* = @fromBackingInt(@intCast(id));
         return .success;
     }
@@ -1093,8 +1126,10 @@ const MockVk = struct {
         ptr.* = false;
     }
 
-    fn vkGetBufferMemoryRequirements(_: vk.Device, _: vk.Buffer, req: *vk.MemoryRequirements) callconv(.c) void {
-        req.* = .{ .size = 256, .alignment = 256, .memoryTypeBits = 0b11 };
+    fn vkGetBufferMemoryRequirements(d: vk.Device, b: vk.Buffer, req: *vk.MemoryRequirements) callconv(.c) void {
+        const self = fromDev(d);
+        const sz = self.buffer_sizes.get(@backingInt(b)) orelse 256;
+        req.* = .{ .size = sz, .alignment = 256, .memoryTypeBits = 0b11 };
     }
 
     fn vkBindBufferMemory(_: vk.Device, _: vk.Buffer, _: vk.DeviceMemory, _: vk.DeviceSize) callconv(.c) vk.Result {
@@ -1128,9 +1163,16 @@ const MockVk = struct {
         return .success;
     }
 
-    fn vkCreateDescriptorSetLayout(d: vk.Device, _: *const vk.DescriptorSetLayoutCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.DescriptorSetLayout) callconv(.c) vk.Result {
+    fn vkCreateDescriptorSetLayout(d: vk.Device, ci: *const vk.DescriptorSetLayoutCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.DescriptorSetLayout) callconv(.c) vk.Result {
         const self = fromDev(d);
         if (self.maybeFail()) |err| return err;
+        const n = @min(ci.bindingCount, @as(u32, self.last_dsl_bindings.len));
+        self.last_dsl_binding_count = ci.bindingCount;
+        if (ci.pBindings) |bindings| {
+            for (0..n) |i| {
+                self.last_dsl_bindings[i] = bindings[i];
+            }
+        }
         const id = self.allocId();
         self.desc_set_layouts.put(self.gpa, id, true) catch @panic("test OOM");
         out.* = @fromBackingInt(@intCast(id));
@@ -1208,13 +1250,31 @@ const MockVk = struct {
         d: vk.Device,
         _: vk.PipelineCache,
         count: u32,
-        _: [*]const vk.GraphicsPipelineCreateInfo,
+        infos: [*]const vk.GraphicsPipelineCreateInfo,
         _: ?*const vk.AllocationCallbacks,
         out: [*]vk.Pipeline,
     ) callconv(.c) vk.Result {
         const self = fromDev(d);
         self.create_pipeline_calls += 1;
         if (self.maybeFail()) |err| return err;
+        if (count > 0) {
+            const info = infos[0];
+            if (info.pRasterizationState) |rs| {
+                self.last_pipe_cull_mode = rs.cullMode;
+                self.last_pipe_front_face = rs.frontFace;
+            }
+            if (info.pDepthStencilState) |ds| {
+                self.last_pipe_has_depth_stencil = true;
+                self.last_pipe_depth_test_enable = ds.depthTestEnable;
+                self.last_pipe_depth_write_enable = ds.depthWriteEnable;
+                self.last_pipe_depth_compare_op = ds.depthCompareOp;
+            } else {
+                self.last_pipe_has_depth_stencil = false;
+                self.last_pipe_depth_test_enable = vk.FALSE;
+                self.last_pipe_depth_write_enable = vk.FALSE;
+                self.last_pipe_depth_compare_op = .never;
+            }
+        }
         for (0..count) |i| {
             const id = self.allocId();
             self.pipelines.put(self.gpa, id, true) catch @panic("test OOM");
@@ -1619,13 +1679,14 @@ test "Per-shader PSO cache ownership tracks live_pipelines and destroys cleanly 
     const blend_copy = abi.Blend{ .src_rgb = 1, .dst_rgb = 0, .op_rgb = 0, .src_a = 1, .dst_a = 0, .op_a = 0 };
     const pl: vk.PipelineLayout = @fromBackingInt(@intCast(1));
 
-    const p1a = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh1, blend_src_over, .r8g8b8a8_unorm, &diag);
-    const p1a_hit = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh1, blend_src_over, .r8g8b8a8_unorm, &diag);
+    const default_rs = abi.RenderState{};
+    const p1a = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh1, blend_src_over, .r8g8b8a8_unorm, false, default_rs, &diag);
+    const p1a_hit = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh1, blend_src_over, .r8g8b8a8_unorm, false, default_rs, &diag);
     try std.testing.expectEqual(p1a, p1a_hit);
     try std.testing.expectEqual(@as(usize, 1), mock.create_pipeline_calls);
 
-    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh1, blend_copy, .b8g8r8a8_unorm, &diag);
-    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh2, blend_src_over, .r8g8b8a8_unorm, &diag);
+    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh1, blend_copy, .b8g8r8a8_unorm, false, default_rs, &diag);
+    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh2, blend_src_over, .r8g8b8a8_unorm, false, default_rs, &diag);
 
     try std.testing.expectEqual(@as(u64, 3), pcache.liveCount());
     try std.testing.expectEqual(@as(usize, 2), sh1.psos.count());
@@ -1794,8 +1855,9 @@ test "PipelineCache and Shader handle host OOM cleanly with exact liveCount" {
             const b2 = abi.Blend{ .src_rgb = 1, .dst_rgb = 0, .op_rgb = 0, .src_a = 1, .dst_a = 0, .op_a = 0 };
             const pl: vk.PipelineLayout = @fromBackingInt(@intCast(1));
 
-            _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, b1, .r8g8b8a8_unorm, &diag);
-            _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, b2, .b8g8r8a8_unorm, &diag);
+            const default_rs = abi.RenderState{};
+            _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, b1, .r8g8b8a8_unorm, false, default_rs, &diag);
+            _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, b2, .b8g8r8a8_unorm, false, default_rs, &diag);
             std.debug.assert(pcache.liveCount() == 2);
         }
     }.run;
@@ -1862,5 +1924,396 @@ test "MemoryAllocator.free ignores stale double-free against a reused tombstone 
     mem.free(new_alloc);
     try std.testing.expectEqual(@as(usize, 0), mem.liveBlockCount());
     try std.testing.expectEqual(@as(usize, 0), mock.liveMemoryCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
+}
+
+// =============================================================================
+// 4. Wave 3B Tests: submission_serial Chunk Retention, Readback High-Water Cap,
+//    trim() Empty Block Reclamation, and 3D Depth / Cull / Winding / Custom VS
+// =============================================================================
+
+test "SharedChunkTracker preserves in-flight and bound VB/IB chunks across empty frame rotations" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var mem = memory_mod.MemoryAllocator.init(gpa, &dev);
+    defer mem.deinit();
+
+    var diag = Diag.none();
+    var tracker: upload_mod.SharedChunkTracker = .{};
+    defer tracker.deinit(gpa, &dev, &mem);
+
+    // 1. Acquire initial shared arena (C1) and verify VB | IB | UBO | TRANSFER_SRC usage flags.
+    const r1 = try tracker.rotate(gpa, &dev, &mem, 4 * 1024 * 1024, &diag);
+    try std.testing.expectEqual(@as(u32, 1), r1.arena_id);
+    try std.testing.expect(!r1.rotated_old);
+    const expected_usage = vk.BufferUsage.transfer_src_bit |
+        vk.BufferUsage.uniform_buffer_bit |
+        vk.BufferUsage.vertex_buffer_bit |
+        vk.BufferUsage.index_buffer_bit;
+    try std.testing.expectEqual(expected_usage, mock.last_buffer_usage);
+    const c1_buf = r1.chunk.buffer;
+
+    // 2. Frame 0 (slot 0) uses C1 in a CB and submits serial = 1.
+    tracker.markBufferUsedInCb(c1_buf);
+    tracker.onSubmit(1);
+    try std.testing.expectEqual(@as(u64, 1), tracker.activePtr().?.last_used_serial);
+    try std.testing.expect(!tracker.activePtr().?.dirty_in_cb);
+
+    // 3. Rotate arena to C2 while serial 1 is STILL in flight on slot 0 (last_completed_serial = 0).
+    const r2 = try tracker.rotate(gpa, &dev, &mem, 4 * 1024 * 1024, &diag);
+    try std.testing.expectEqual(@as(u32, 2), r2.arena_id);
+    try std.testing.expect(r2.rotated_old);
+    try std.testing.expectEqual(@as(usize, 1), tracker.retired.items.len);
+    try std.testing.expectEqual(@as(u64, 1), tracker.retired.items[0].last_used_serial);
+
+    // 4. Simulate empty Frame 1 (slot 1) and empty Frame 2 (slot 2) rotations:
+    //    slot 0's fence has NOT completed, so min_in_flight = 1 => last_completed_serial = 0.
+    //    C1 MUST NOT be reclaimed to pool (prevents GPU UAF on empty frame rotations!).
+    for (0..4) |_| {
+        const rep = tracker.reclaimCompleted(0, &.{}, &dev, &mem);
+        try std.testing.expectEqual(@as(usize, 0), rep.reclaimed);
+        try std.testing.expectEqual(@as(usize, 1), tracker.retired.items.len);
+        try std.testing.expectEqual(@as(usize, 0), tracker.pool.len);
+    }
+
+    // 5. Even after serial 1 completes, if C1 is still bound as active VB/IB across an
+    //    `.intermediate` batch, C1 MUST remain detached from the pool.
+    {
+        const bound = [_]vk.Buffer{c1_buf};
+        const rep = tracker.reclaimCompleted(1, &bound, &dev, &mem);
+        try std.testing.expectEqual(@as(usize, 0), rep.reclaimed);
+        try std.testing.expectEqual(@as(usize, 1), tracker.retired.items.len);
+        try std.testing.expectEqual(@as(usize, 0), tracker.pool.len);
+    }
+
+    // 6. A subsequent `.intermediate` draw reads the still-bound C1 VB/IB and submits serial = 2.
+    //    An aborted CB must clear dirty_in_cb without touching last_used_serial.
+    tracker.markBufferUsedInCb(c1_buf);
+    try std.testing.expect(tracker.retired.items[0].dirty_in_cb);
+    tracker.onAbort();
+    try std.testing.expect(!tracker.retired.items[0].dirty_in_cb);
+    try std.testing.expectEqual(@as(u64, 1), tracker.retired.items[0].last_used_serial);
+
+    tracker.markBufferUsedInCb(c1_buf);
+    tracker.onSubmit(2);
+    try std.testing.expectEqual(@as(u64, 2), tracker.retired.items[0].last_used_serial);
+
+    // 7. Detach VB/IB, but serial 2 is still in flight (last_completed_serial = 1 < 2): still held!
+    {
+        const rep = tracker.reclaimCompleted(1, &.{}, &dev, &mem);
+        try std.testing.expectEqual(@as(usize, 0), rep.reclaimed);
+        try std.testing.expectEqual(@as(usize, 1), tracker.retired.items.len);
+    }
+
+    // 8. Once serial 2 completes AND C1 is detached, C1 returns to `pool` for zero-alloc reuse.
+    {
+        const rep = tracker.reclaimCompleted(2, &.{}, &dev, &mem);
+        try std.testing.expectEqual(@as(usize, 1), rep.reclaimed);
+        try std.testing.expectEqual(@as(usize, 0), tracker.retired.items.len);
+        try std.testing.expectEqual(@as(usize, 1), tracker.pool.len);
+    }
+
+    // 9. Next rotate reuses C1 straight from `pool` without creating a 3rd VkBuffer.
+    const creates_before = mock.create_buffer_calls;
+    const r3 = try tracker.rotate(gpa, &dev, &mem, 4 * 1024 * 1024, &diag);
+    try std.testing.expectEqual(creates_before, mock.create_buffer_calls);
+    try std.testing.expectEqual(c1_buf, r3.chunk.buffer);
+    try std.testing.expectEqual(@as(usize, 0), tracker.pool.len);
+
+    // 10. trim() releases active, retired, and pooled chunks completely.
+    try std.testing.expect(tracker.trim(&dev, &mem));
+    try std.testing.expectEqual(@as(?upload_mod.Chunk, null), tracker.activeChunk());
+    try std.testing.expectEqual(@as(u32, 0), tracker.arena_id);
+    try std.testing.expectEqual(@as(usize, 0), tracker.retired.items.len);
+    try std.testing.expectEqual(@as(usize, 0), tracker.pool.len);
+    try std.testing.expectEqual(@as(usize, 0), MockVk.countAliveBool(&mock.buffers));
+    try std.testing.expectEqual(@as(usize, 0), mock.liveMemoryCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
+}
+
+test "ReadbackBuffer retains <= 16 MiB, releases > 16 MiB spikes immediately, and frees on trim" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var mem = memory_mod.MemoryAllocator.init(gpa, &dev);
+    defer mem.deinit();
+
+    var diag = Diag.none();
+    var rb: upload_mod.ReadbackBuffer = .{};
+    defer rb.deinit(&dev, &mem);
+
+    // 1. Small readback (1 MiB <= 16 MiB) is retained and reused.
+    var a1 = try rb.acquire(&dev, &mem, 1 * 1024 * 1024, &diag);
+    try std.testing.expect(!a1.transient);
+    const retained_buf = a1.buf.buffer;
+    rb.release(&a1, &dev, &mem, false);
+    try std.testing.expectEqual(retained_buf, rb.buffer);
+    try std.testing.expectEqual(@as(usize, 1), MockVk.countAliveBool(&mock.buffers));
+
+    // Reuse without reallocating when <= current retained capacity.
+    const creates_before = mock.create_buffer_calls;
+    var a2 = try rb.acquire(&dev, &mem, 512 * 1024, &diag);
+    try std.testing.expect(!a2.transient);
+    try std.testing.expectEqual(retained_buf, a2.buf.buffer);
+    try std.testing.expectEqual(creates_before, mock.create_buffer_calls);
+    rb.release(&a2, &dev, &mem, false);
+
+    // 2. Spike readback (20 MiB > 16 MiB) allocates a transient one-shot buffer and frees it
+    //    immediately on release while leaving the 1 MiB retained buffer intact.
+    var spike = try rb.acquire(&dev, &mem, 20 * 1024 * 1024, &diag);
+    try std.testing.expect(spike.transient);
+    try std.testing.expect(spike.buf.buffer != retained_buf);
+    try std.testing.expectEqual(@as(usize, 2), MockVk.countAliveBool(&mock.buffers));
+    try std.testing.expectEqual(@as(usize, 2), mock.liveMemoryCount());
+
+    rb.release(&spike, &dev, &mem, false);
+    try std.testing.expectEqual(@as(usize, 1), MockVk.countAliveBool(&mock.buffers));
+    try std.testing.expectEqual(@as(usize, 1), mock.liveMemoryCount());
+    try std.testing.expectEqual(retained_buf, rb.buffer);
+    try std.testing.expectEqual(@as(u64, 1 * 1024 * 1024), rb.capacity);
+
+    // 3. Exact 16 MiB boundary is still retained, then freed by trim (`rb.deinit`).
+    var boundary = try rb.acquire(&dev, &mem, upload_mod.max_retained_readback_size, &diag);
+    try std.testing.expect(!boundary.transient);
+    rb.release(&boundary, &dev, &mem, false);
+    try std.testing.expectEqual(upload_mod.max_retained_readback_size, rb.capacity);
+
+    rb.deinit(&dev, &mem);
+    try std.testing.expectEqual(vk.Buffer.null_handle, rb.buffer);
+    try std.testing.expectEqual(@as(u64, 0), rb.capacity);
+    try std.testing.expectEqual(@as(usize, 0), MockVk.countAliveBool(&mock.buffers));
+    try std.testing.expectEqual(@as(usize, 0), mock.liveMemoryCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
+}
+
+test "trim sequence reclaims all empty 64 MiB blocks, upload rings, readback, and shared chunks" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var mem = memory_mod.MemoryAllocator.init(gpa, &dev);
+    defer mem.deinit();
+
+    var diag = Diag.none();
+    const dev_flags = vk.MemoryProperty.device_local_bit;
+    const host_flags = vk.MemoryProperty.host_visible_bit | vk.MemoryProperty.host_coherent_bit;
+
+    // Allocate 3 device-local non-dedicated 64 MiB blocks (1 live image in block 0, transient
+    // images in blocks 1 & 2) + 1 host-visible non-dedicated block + upload ring + readback + shared chunks.
+    const live_img = try mem.alloc(.{ .size = 4096, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    const tmp1 = try mem.alloc(.{ .size = 24 * 1024 * 1024, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    const tmp2 = try mem.alloc(.{ .size = 24 * 1024 * 1024, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    const tmp3 = try mem.alloc(.{ .size = 24 * 1024 * 1024, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    const tmp4 = try mem.alloc(.{ .size = 24 * 1024 * 1024, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    const tmp5 = try mem.alloc(.{ .size = 24 * 1024 * 1024, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    const host_sub = try mem.alloc(.{ .size = 4096, .alignment = 256, .memoryTypeBits = 0b11 }, host_flags, 0, true, true, false, &diag);
+
+    var upload_ring: upload_mod.UploadRing = .{};
+    defer upload_ring.deinit(gpa, &dev, &mem);
+    _ = try upload_ring.alloc(gpa, &dev, &mem, 1024, 16, &diag);
+
+    var rb: upload_mod.ReadbackBuffer = .{};
+    defer rb.deinit(&dev, &mem);
+    try rb.ensure(&dev, &mem, 128 * 1024, &diag);
+
+    var shared: upload_mod.SharedChunkTracker = .{};
+    defer shared.deinit(gpa, &dev, &mem);
+    _ = try shared.rotate(gpa, &dev, &mem, 4 * 1024 * 1024, &diag);
+    _ = try shared.rotate(gpa, &dev, &mem, 4 * 1024 * 1024, &diag);
+    _ = shared.reclaimCompleted(0, &.{}, &dev, &mem); // moves first chunk to idle pool
+
+    // Free transient images (blocks 1, 2 and host suballoc block become empty, still within grace period).
+    mem.free(tmp1);
+    mem.free(tmp2);
+    mem.free(tmp3);
+    mem.free(tmp4);
+    mem.free(tmp5);
+    mem.free(host_sub);
+
+    // Execute trim reclamation pipeline (without waiting 120 frames).
+    upload_ring.trim(&dev, &mem);
+    _ = shared.trim(&dev, &mem);
+    rb.deinit(&dev, &mem);
+    const reclaimed_with_live = mem.reclaimAllEmptyBlocks();
+    try std.testing.expectEqual(@as(usize, 3), reclaimed_with_live);
+    // Only block 0 holding `live_img` remains live!
+    try std.testing.expectEqual(@as(usize, 1), mem.liveBlockCount());
+    try std.testing.expectEqual(@as(usize, 1), mock.liveMemoryCount());
+    try std.testing.expectEqual(@as(usize, 0), MockVk.countAliveBool(&mock.buffers));
+
+    // Freeing the last live image and trimming reclaims block 0 as well.
+    mem.free(live_img);
+    try std.testing.expectEqual(@as(usize, 1), mem.reclaimAllEmptyBlocks());
+    try std.testing.expectEqual(@as(usize, 0), mem.liveBlockCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.liveMemoryCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
+}
+
+test "3D descriptors, D32_SFLOAT renderpass/framebuffer, depth/cull/winding PSOs, and custom VS ownership" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var mem = memory_mod.MemoryAllocator.init(gpa, &dev);
+    defer mem.deinit();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+
+    var diag = Diag.none();
+
+    // 1. DescriptorManager binding 5 (user uniforms) must be visible to VERTEX | FRAGMENT.
+    var descs = try descriptors_mod.DescriptorManager.init(&dev, &mem, &diag);
+    defer descs.deinit(&dev, &mem);
+    var found_user_binding = false;
+    for (mock.last_dsl_bindings[0..mock.last_dsl_binding_count]) |b| {
+        if (b.binding == descriptors_mod.user_uniform_binding) {
+            found_user_binding = true;
+            try std.testing.expectEqual(
+                vk.ShaderStage.vertex_bit | vk.ShaderStage.fragment_bit,
+                b.stageFlags,
+            );
+        }
+    }
+    try std.testing.expect(found_user_binding);
+
+    // 2. RenderPassCache & createFramebuffer support both color-only and color+D32_SFLOAT depth.
+    const rp_color = try rp_cache.getOrCreate(gpa, &dev, .{
+        .format = .r8g8b8a8_unorm,
+        .load_op = .load,
+        .has_depth = false,
+    }, &diag);
+    try std.testing.expectEqual(@as(u32, 1), mock.last_rp_attachment_count);
+    try std.testing.expect(!mock.last_rp_has_depth_ref);
+
+    const rp_depth = try rp_cache.getOrCreate(gpa, &dev, .{
+        .format = .r8g8b8a8_unorm,
+        .load_op = .load,
+        .has_depth = true,
+        .depth_load_op = .clear,
+    }, &diag);
+    try std.testing.expect(rp_depth != rp_color);
+    try std.testing.expectEqual(@as(u32, 2), mock.last_rp_attachment_count);
+    try std.testing.expect(mock.last_rp_has_depth_ref);
+    try std.testing.expectEqual(vk.Format.d32_sfloat, mock.last_rp_depth_format);
+    try std.testing.expectEqual(vk.AttachmentLoadOp.clear, mock.last_rp_depth_load_op);
+
+    const dummy_color_view: vk.ImageView = @fromBackingInt(@intCast(100));
+    const dummy_depth_view: vk.ImageView = @fromBackingInt(@intCast(101));
+    const fb_depth = try renderpass_mod.createFramebuffer(&dev, rp_depth, dummy_color_view, dummy_depth_view, 64, 64, &diag);
+    defer dev.disp.vkDestroyFramebuffer(dev.handle, fb_depth, null);
+    try std.testing.expectEqual(@as(u32, 2), mock.last_fb_attachment_count);
+
+    // 3. PipelineCache: 2D shared VS vs 3D shader-owned custom VS, winding, cull, and depth state.
+    var pcache = try pipeline_mod.PipelineCache.init(&dev, &diag);
+    defer pcache.deinit(gpa, &dev);
+
+    const vs2d_words = [_]u32{ 0x07230203, 0x00010000, 10, 1, 0 };
+    const vs3d_words = [_]u32{ 0x07230203, 0x00010000, 11, 1, 0 };
+    const fs_words = [_]u32{ 0x07230203, 0x00010000, 12, 1, 0 };
+    const desc2d = abi.ShaderDesc{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.spirv),
+        .texture_count = 1,
+        .user_uniform_dwords = 0,
+        .flags = 0,
+        .reserved = 0,
+        .vertex = .{ .code = std.mem.sliceAsBytes(&vs2d_words).ptr, .code_len = 20, .entry = "main", .entry_len = 4, .reserved = 0 },
+        .fragment = .{ .code = std.mem.sliceAsBytes(&fs_words).ptr, .code_len = 20, .entry = "main", .entry_len = 4, .reserved = 0 },
+    };
+    const desc3d = abi.ShaderDesc{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.spirv),
+        .texture_count = 1,
+        .user_uniform_dwords = 16,
+        .flags = abi.shader_is_3d | abi.shader_vertex_reads_user,
+        .reserved = 0,
+        .vertex = .{ .code = std.mem.sliceAsBytes(&vs3d_words).ptr, .code_len = 20, .entry = "main", .entry_len = 4, .reserved = 0 },
+        .fragment = .{ .code = std.mem.sliceAsBytes(&fs_words).ptr, .code_len = 20, .entry = "main", .entry_len = 4, .reserved = 0 },
+    };
+
+    var sh2d = try pcache.createShader(gpa, &dev, &desc2d, &diag);
+    defer {
+        pcache.onShaderDisposed(&sh2d);
+        sh2d.deinit(gpa, &dev);
+    }
+    var sh3d_a = try pcache.createShader(gpa, &dev, &desc3d, &diag);
+    var sh3d_a_alive = true;
+    defer if (sh3d_a_alive) {
+        pcache.onShaderDisposed(&sh3d_a);
+        sh3d_a.deinit(gpa, &dev);
+    };
+    var sh3d_b = try pcache.createShader(gpa, &dev, &desc3d, &diag);
+    defer {
+        pcache.onShaderDisposed(&sh3d_b);
+        sh3d_b.deinit(gpa, &dev);
+    }
+
+    try std.testing.expect(!sh2d.owns_vert_module);
+    try std.testing.expect(sh3d_a.owns_vert_module);
+    try std.testing.expect(sh3d_b.owns_vert_module);
+    // Each 3D shader owns a distinct custom VS module (not inserted into shared vertex_cache).
+    try std.testing.expect(sh3d_a.vert_module != sh3d_b.vert_module);
+    // 2D shared VS (1) + sh2d FS (1) + sh3d_a VS+FS (2) + sh3d_b VS+FS (2) = 6 live shader modules.
+    try std.testing.expectEqual(@as(usize, 6), MockVk.countAliveBool(&mock.shader_modules));
+
+    const blend = abi.Blend{ .src_rgb = 1, .dst_rgb = 0, .op_rgb = 0, .src_a = 1, .dst_a = 0, .op_a = 0 };
+
+    // 2D on color-only target: frontFace == clockwise, depth stencil == null even if render_state sets depth.
+    const p2d_a = try pcache.getOrCreatePipeline(gpa, &dev, descs.pipeline_layout, &rp_cache, &sh2d, blend, .r8g8b8a8_unorm, false, .{
+        .depth_func = @backingInt(abi.DepthFunc.less),
+        .depth_write = 1,
+        .cull_mode = @backingInt(abi.CullMode.back),
+    }, &diag);
+    try std.testing.expectEqual(vk.FrontFace.clockwise, mock.last_pipe_front_face);
+    try std.testing.expectEqual(vk.CullMode.back_bit, mock.last_pipe_cull_mode);
+    try std.testing.expect(!mock.last_pipe_has_depth_stencil);
+
+    // Same 2D target with depth_func=none, depth_write=0 must hit the normalized PSO cache!
+    const p2d_b = try pcache.getOrCreatePipeline(gpa, &dev, descs.pipeline_layout, &rp_cache, &sh2d, blend, .r8g8b8a8_unorm, false, .{
+        .depth_func = @backingInt(abi.DepthFunc.none),
+        .depth_write = 0,
+        .cull_mode = @backingInt(abi.CullMode.back),
+    }, &diag);
+    try std.testing.expectEqual(p2d_a, p2d_b);
+
+    // 3D on depth target: frontFace == counter_clockwise, DepthLess + DepthWrite=0 + CullFront.
+    const p3d_less = try pcache.getOrCreatePipeline(gpa, &dev, descs.pipeline_layout, &rp_cache, &sh3d_a, blend, .r8g8b8a8_unorm, true, .{
+        .depth_func = @backingInt(abi.DepthFunc.less),
+        .depth_write = 0,
+        .cull_mode = @backingInt(abi.CullMode.front),
+    }, &diag);
+    try std.testing.expectEqual(vk.FrontFace.counter_clockwise, mock.last_pipe_front_face);
+    try std.testing.expectEqual(vk.CullMode.front_bit, mock.last_pipe_cull_mode);
+    try std.testing.expect(mock.last_pipe_has_depth_stencil);
+    try std.testing.expectEqual(vk.TRUE, mock.last_pipe_depth_test_enable);
+    try std.testing.expectEqual(vk.FALSE, mock.last_pipe_depth_write_enable);
+    try std.testing.expectEqual(vk.CompareOp.less, mock.last_pipe_depth_compare_op);
+
+    // 3D on depth target: DepthNone + DepthWrite=1 MUST enable depthTestEnable=TRUE with CompareOp.always.
+    const p3d_write_only = try pcache.getOrCreatePipeline(gpa, &dev, descs.pipeline_layout, &rp_cache, &sh3d_a, blend, .r8g8b8a8_unorm, true, .{
+        .depth_func = @backingInt(abi.DepthFunc.none),
+        .depth_write = 1,
+        .cull_mode = @backingInt(abi.CullMode.none),
+    }, &diag);
+    try std.testing.expect(p3d_write_only != p3d_less);
+    try std.testing.expect(mock.last_pipe_has_depth_stencil);
+    try std.testing.expectEqual(vk.TRUE, mock.last_pipe_depth_test_enable);
+    try std.testing.expectEqual(vk.TRUE, mock.last_pipe_depth_write_enable);
+    try std.testing.expectEqual(vk.CompareOp.always, mock.last_pipe_depth_compare_op);
+    try std.testing.expectEqual(vk.CullMode.none, mock.last_pipe_cull_mode);
+
+    // Disposing sh3d_a destroys BOTH its custom vert_module and frag_module plus its 2 PSOs.
+    pcache.onShaderDisposed(&sh3d_a);
+    sh3d_a.deinit(gpa, &dev);
+    sh3d_a_alive = false;
+    try std.testing.expectEqual(@as(usize, 4), MockVk.countAliveBool(&mock.shader_modules));
+    try std.testing.expectEqual(@as(u64, 1), pcache.liveCount());
     try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
 }

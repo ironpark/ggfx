@@ -162,6 +162,7 @@ pub const Format = enum(i32) {
     b8g8r8a8_unorm = 44,
     r32g32_sfloat = 103,
     r32g32b32a32_sfloat = 109,
+    d32_sfloat = 126,
     _,
 };
 
@@ -297,6 +298,17 @@ pub const CompareOp = enum(u32) {
     always = 7,
 };
 
+pub const StencilOp = enum(u32) {
+    keep = 0,
+    zero = 1,
+    replace = 2,
+    increment_and_clamp = 3,
+    decrement_and_clamp = 4,
+    invert = 5,
+    increment_and_wrap = 6,
+    decrement_and_wrap = 7,
+};
+
 pub const LogicOp = enum(u32) {
     clear = 0,
     @"and" = 1,
@@ -402,10 +414,12 @@ pub const ImageUsage = struct {
     pub const transfer_dst_bit: Flags = 0x00000002;
     pub const sampled_bit: Flags = 0x00000004;
     pub const color_attachment_bit: Flags = 0x00000010;
+    pub const depth_stencil_attachment_bit: Flags = 0x00000020;
 };
 
 pub const ImageAspect = struct {
     pub const color_bit: Flags = 0x00000001;
+    pub const depth_bit: Flags = 0x00000002;
 };
 
 pub const SampleCount = struct {
@@ -438,6 +452,8 @@ pub const PipelineStage = struct {
     pub const vertex_input_bit: Flags = 0x00000004;
     pub const vertex_shader_bit: Flags = 0x00000008;
     pub const fragment_shader_bit: Flags = 0x00000080;
+    pub const early_fragment_tests_bit: Flags = 0x00000100;
+    pub const late_fragment_tests_bit: Flags = 0x00000200;
     pub const color_attachment_output_bit: Flags = 0x00000400;
     pub const transfer_bit: Flags = 0x00001000;
     pub const bottom_of_pipe_bit: Flags = 0x00002000;
@@ -450,6 +466,8 @@ pub const Access = struct {
     pub const shader_read_bit: Flags = 0x00000020;
     pub const color_attachment_read_bit: Flags = 0x00000080;
     pub const color_attachment_write_bit: Flags = 0x00000100;
+    pub const depth_stencil_attachment_read_bit: Flags = 0x00000200;
+    pub const depth_stencil_attachment_write_bit: Flags = 0x00000400;
     pub const transfer_read_bit: Flags = 0x00000800;
     pub const transfer_write_bit: Flags = 0x00001000;
     pub const host_read_bit: Flags = 0x00002000;
@@ -999,6 +1017,31 @@ pub const PipelineMultisampleStateCreateInfo = extern struct {
     alphaToOneEnable: Bool32 = FALSE,
 };
 
+pub const StencilOpState = extern struct {
+    failOp: StencilOp = .keep,
+    passOp: StencilOp = .keep,
+    depthFailOp: StencilOp = .keep,
+    compareOp: CompareOp = .never,
+    compareMask: u32 = 0,
+    writeMask: u32 = 0,
+    reference: u32 = 0,
+};
+
+pub const PipelineDepthStencilStateCreateInfo = extern struct {
+    sType: StructureType = .pipeline_depth_stencil_state_create_info,
+    pNext: ?*const anyopaque = null,
+    flags: Flags = 0,
+    depthTestEnable: Bool32 = FALSE,
+    depthWriteEnable: Bool32 = FALSE,
+    depthCompareOp: CompareOp = .always,
+    depthBoundsTestEnable: Bool32 = FALSE,
+    stencilTestEnable: Bool32 = FALSE,
+    front: StencilOpState = .{},
+    back: StencilOpState = .{},
+    minDepthBounds: f32 = 0.0,
+    maxDepthBounds: f32 = 1.0,
+};
+
 pub const PipelineColorBlendAttachmentState = extern struct {
     blendEnable: Bool32 = FALSE,
     srcColorBlendFactor: BlendFactor = .one,
@@ -1041,7 +1084,7 @@ pub const GraphicsPipelineCreateInfo = extern struct {
     pViewportState: ?*const PipelineViewportStateCreateInfo = null,
     pRasterizationState: ?*const PipelineRasterizationStateCreateInfo = null,
     pMultisampleState: ?*const PipelineMultisampleStateCreateInfo = null,
-    pDepthStencilState: ?*const anyopaque = null,
+    pDepthStencilState: ?*const PipelineDepthStencilStateCreateInfo = null,
     pColorBlendState: ?*const PipelineColorBlendStateCreateInfo = null,
     pDynamicState: ?*const PipelineDynamicStateCreateInfo = null,
     layout: PipelineLayout = .null_handle,
@@ -1129,6 +1172,18 @@ pub const ClearDepthStencilValue = extern struct {
 pub const ClearValue = extern union {
     color: ClearColorValue,
     depthStencil: ClearDepthStencilValue,
+};
+
+pub const ClearAttachment = extern struct {
+    aspectMask: Flags = ImageAspect.color_bit,
+    colorAttachment: u32 = 0,
+    clearValue: ClearValue = .{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } },
+};
+
+pub const ClearRect = extern struct {
+    rect: Rect2D = .{},
+    baseArrayLayer: u32 = 0,
+    layerCount: u32 = 1,
 };
 
 pub const RenderPassBeginInfo = extern struct {
@@ -1433,6 +1488,7 @@ pub const PFN_vkCmdPipelineBarrier = *const fn (CommandBuffer, Flags, Flags, Fla
 pub const PFN_vkCmdCopyBufferToImage = *const fn (CommandBuffer, Buffer, Image, ImageLayout, u32, [*]const BufferImageCopy) callconv(.c) void;
 pub const PFN_vkCmdCopyImageToBuffer = *const fn (CommandBuffer, Image, ImageLayout, Buffer, u32, [*]const BufferImageCopy) callconv(.c) void;
 pub const PFN_vkCmdClearColorImage = *const fn (CommandBuffer, Image, ImageLayout, *const ClearColorValue, u32, [*]const ImageSubresourceRange) callconv(.c) void;
+pub const PFN_vkCmdClearAttachments = *const fn (CommandBuffer, u32, [*]const ClearAttachment, u32, [*]const ClearRect) callconv(.c) void;
 
 // Swapchain device commands.
 pub const PFN_vkCreateSwapchainKHR = *const fn (Device, *const SwapchainCreateInfoKHR, ?*const AllocationCallbacks, *SwapchainKHR) callconv(.c) Result;
@@ -1504,12 +1560,16 @@ comptime {
     assertSize(DescriptorImageInfo, 24);
     assertSize(DescriptorBufferInfo, 24);
     assertSize(GraphicsPipelineCreateInfo, 144);
+    assertSize(StencilOpState, 28);
+    assertSize(PipelineDepthStencilStateCreateInfo, 104);
     assertSize(AttachmentDescription, 36);
     assertSize(SubpassDescription, 72);
     assertSize(SubpassDependency, 28);
     assertSize(FramebufferCreateInfo, 64);
     assertSize(RenderPassBeginInfo, 64);
     assertSize(ClearValue, 16);
+    assertSize(ClearAttachment, 24);
+    assertSize(ClearRect, 24);
     assertSize(SubmitInfo, 72);
     assertSize(ImageMemoryBarrier, 72);
     assertSize(BufferImageCopy, 56);

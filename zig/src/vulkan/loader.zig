@@ -119,6 +119,7 @@ pub const DeviceDispatch = struct {
     vkCmdCopyBufferToImage: vk.PFN_vkCmdCopyBufferToImage,
     vkCmdCopyImageToBuffer: vk.PFN_vkCmdCopyImageToBuffer,
     vkCmdClearColorImage: vk.PFN_vkCmdClearColorImage,
+    vkCmdClearAttachments: vk.PFN_vkCmdClearAttachments,
 
     // Optional KHR swapchain functions.
     vkCreateSwapchainKHR: ?vk.PFN_vkCreateSwapchainKHR = null,
@@ -278,6 +279,7 @@ pub const Loader = struct {
             .vkCmdCopyBufferToImage = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkCmdCopyBufferToImage, "vkCmdCopyBufferToImage", diag),
             .vkCmdCopyImageToBuffer = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkCmdCopyImageToBuffer, "vkCmdCopyImageToBuffer", diag),
             .vkCmdClearColorImage = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkCmdClearColorImage, "vkCmdClearColorImage", diag),
+            .vkCmdClearAttachments = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkCmdClearAttachments, "vkCmdClearAttachments", diag),
 
             .vkCreateSwapchainKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkCreateSwapchainKHR, "vkCreateSwapchainKHR"),
             .vkDestroySwapchainKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkDestroySwapchainKHR, "vkDestroySwapchainKHR"),

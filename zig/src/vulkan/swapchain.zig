@@ -391,7 +391,7 @@ pub const Surface = struct {
                 .layout = .undefined,
             });
 
-            const fb = try renderpass_mod.createFramebuffer(dev, compat_rp, view, extent.width, extent.height, diag);
+            const fb = try renderpass_mod.createFramebuffer(dev, compat_rp, view, .null_handle, extent.width, extent.height, diag);
             staged_images.items[staged_images.items.len - 1].framebuffer = fb;
 
             var rsem: vk.Semaphore = .null_handle;

@@ -17,17 +17,26 @@ const vertex_stride_bytes: u32 = 48; // 12 * sizeof(f32)
 pub const ShaderPsoKey = struct {
     blend: abi.Blend,
     format: vk.Format,
+    has_depth: bool = false,
+    depth_func: u8 = @backingInt(abi.DepthFunc.none),
+    depth_write: bool = false,
+    cull_mode: u8 = @backingInt(abi.CullMode.none),
 };
 
 pub const Shader = struct {
     texture_count: u32,
     user_uniform_dwords: u32,
     flags: u32,
-    vert_module: vk.ShaderModule, // owned by PipelineCache.vertex_cache
+    owns_vert_module: bool, // true for 3D shaders (custom VS); false when shared via PipelineCache.vertex_cache
+    vert_module: vk.ShaderModule,
     frag_module: vk.ShaderModule, // owned by Shader
     vert_entry: [:0]u8,
     frag_entry: [:0]u8,
     psos: std.AutoHashMapUnmanaged(ShaderPsoKey, vk.Pipeline) = .empty,
+
+    pub fn is3D(self: *const Shader) bool {
+        return (self.flags & abi.shader_is_3d) != 0;
+    }
 
     pub fn deinit(self: *Shader, gpa: Allocator, dev: *const device_mod.Device) void {
         var pit = self.psos.valueIterator();
@@ -38,6 +47,10 @@ pub const Shader = struct {
         }
         self.psos.deinit(gpa);
 
+        if (self.owns_vert_module and self.vert_module != .null_handle) {
+            dev.disp.vkDestroyShaderModule(dev.handle, self.vert_module, null);
+            self.vert_module = .null_handle;
+        }
         if (self.frag_module != .null_handle) {
             dev.disp.vkDestroyShaderModule(dev.handle, self.frag_module, null);
             self.frag_module = .null_handle;
@@ -73,6 +86,27 @@ pub fn mapBlendOp(op: u8) Error!vk.BlendOp {
         2 => .reverse_subtract,
         3 => .min,
         4 => .max,
+        else => error.InvalidArgument,
+    };
+}
+
+pub fn mapDepthFunc(f: u8) Error!vk.CompareOp {
+    return switch (f) {
+        @backingInt(abi.DepthFunc.none), @backingInt(abi.DepthFunc.always) => .always,
+        @backingInt(abi.DepthFunc.less) => .less,
+        @backingInt(abi.DepthFunc.less_equal) => .less_or_equal,
+        @backingInt(abi.DepthFunc.greater) => .greater,
+        @backingInt(abi.DepthFunc.greater_equal) => .greater_or_equal,
+        @backingInt(abi.DepthFunc.equal) => .equal,
+        else => error.InvalidArgument,
+    };
+}
+
+pub fn mapCullMode(c: u8) Error!vk.Flags {
+    return switch (c) {
+        @backingInt(abi.CullMode.none) => vk.CullMode.none,
+        @backingInt(abi.CullMode.back) => vk.CullMode.back_bit,
+        @backingInt(abi.CullMode.front) => vk.CullMode.front_bit,
         else => error.InvalidArgument,
     };
 }
@@ -195,8 +229,14 @@ pub const PipelineCache = struct {
         const vs = try validateSpirv("vertex", desc.vertex, diag);
         const fs = try validateSpirv("fragment", desc.fragment, diag);
 
-        // Cache vertex shader modules by exact SPIR-V bytes.
-        const vert_mod: vk.ShaderModule = if (self.vertex_cache.get(vs.code, "", 0)) |cached|
+        const is_3d = (desc.flags & abi.shader_is_3d) != 0;
+
+        // 3D shaders carry user-defined vertex programs: let each Shader own its custom
+        // VkShaderModule so disposing the shader destroys it cleanly rather than growing
+        // the shared cache unboundedly. 2D shaders share the small fixed prelude VS set.
+        const vert_mod: vk.ShaderModule = if (is_3d)
+            try createShaderModule(gpa, dev, vs.code, diag)
+        else if (self.vertex_cache.get(vs.code, "", 0)) |cached|
             cached
         else blk: {
             const created = try createShaderModule(gpa, dev, vs.code, diag);
@@ -204,6 +244,7 @@ pub const PipelineCache = struct {
             try self.vertex_cache.put(gpa, vs.code, "", 0, created);
             break :blk created;
         };
+        errdefer if (is_3d) dev.disp.vkDestroyShaderModule(dev.handle, vert_mod, null);
 
         const frag_mod = try createShaderModule(gpa, dev, fs.code, diag);
         errdefer dev.disp.vkDestroyShaderModule(dev.handle, frag_mod, null);
@@ -217,6 +258,7 @@ pub const PipelineCache = struct {
             .texture_count = desc.texture_count,
             .user_uniform_dwords = desc.user_uniform_dwords,
             .flags = desc.flags,
+            .owns_vert_module = is_3d,
             .vert_module = vert_mod,
             .frag_module = frag_mod,
             .vert_entry = vert_entry,
@@ -233,11 +275,19 @@ pub const PipelineCache = struct {
         shader: *Shader,
         blend: abi.Blend,
         color_format: vk.Format,
+        has_depth: bool,
+        render_state: abi.RenderState,
         diag: *Diag,
     ) Error!vk.Pipeline {
+        const eff_depth_func: u8 = if (has_depth) render_state.depth_func else @backingInt(abi.DepthFunc.none);
+        const eff_depth_write: bool = has_depth and render_state.depth_write != 0;
         const key = ShaderPsoKey{
             .blend = blend,
             .format = color_format,
+            .has_depth = has_depth,
+            .depth_func = eff_depth_func,
+            .depth_write = eff_depth_write,
+            .cull_mode = render_state.cull_mode,
         };
         if (shader.psos.get(key)) |pipe| return pipe;
 
@@ -265,11 +315,21 @@ pub const PipelineCache = struct {
             diag.print("vulkan: invalid blend op_a {d}", .{blend.op_a});
             return error.InvalidArgument;
         };
+        const cull_mode = mapCullMode(render_state.cull_mode) catch {
+            diag.print("vulkan: invalid cull_mode {d}", .{render_state.cull_mode});
+            return error.InvalidArgument;
+        };
+        const depth_compare_op = mapDepthFunc(eff_depth_func) catch {
+            diag.print("vulkan: invalid depth_func {d}", .{eff_depth_func});
+            return error.InvalidArgument;
+        };
 
         // Compatible render pass (loadOp does not affect render pass compatibility).
         const compat_rp = try rp_cache.getOrCreate(gpa, dev, .{
             .format = color_format,
             .load_op = .load,
+            .has_depth = has_depth,
+            .depth_load_op = .load,
         }, diag);
 
         const stages = [_]vk.PipelineShaderStageCreateInfo{
@@ -315,16 +375,36 @@ pub const PipelineCache = struct {
             .pScissors = null,
         };
 
+        // Vulkan uses FlipsY=false with positive viewport height (+X right, +Y down framebuffer):
+        // - 2D shaders project Y-down pixel space directly into framebuffer coords, so CW in
+        //   destination coordinates has positive Vulkan signed area -> VK_FRONT_FACE_CLOCKWISE.
+        // - 3D shaders negate clip.y (y_sign = -1 in Prelude3D), mapping Y-up CCW triangles to
+        //   CCW in framebuffer coords (negative Vulkan signed area) -> VK_FRONT_FACE_COUNTER_CLOCKWISE.
+        const front_face: vk.FrontFace = if (shader.is3D()) .counter_clockwise else .clockwise;
         const rasterization = vk.PipelineRasterizationStateCreateInfo{
             .polygonMode = .fill,
-            .cullMode = vk.CullMode.none,
-            .frontFace = .counter_clockwise,
+            .cullMode = cull_mode,
+            .frontFace = front_face,
             .lineWidth = 1.0,
         };
 
         const multisample = vk.PipelineMultisampleStateCreateInfo{
             .rasterizationSamples = vk.SampleCount.@"1_bit",
             .sampleShadingEnable = vk.FALSE,
+        };
+
+        // Vulkan requires depthTestEnable = TRUE whenever depthWriteEnable = TRUE (otherwise
+        // depth writes are suppressed). DepthFunc.none maps to CompareOp.always so DepthNone +
+        // DepthWrite=true passes all fragments and writes depth, matching OpenGL/Metal/D3D12.
+        const depth_test_enable = eff_depth_func != @backingInt(abi.DepthFunc.none) or eff_depth_write;
+        const depth_stencil = vk.PipelineDepthStencilStateCreateInfo{
+            .depthTestEnable = if (depth_test_enable) vk.TRUE else vk.FALSE,
+            .depthWriteEnable = if (eff_depth_write) vk.TRUE else vk.FALSE,
+            .depthCompareOp = depth_compare_op,
+            .depthBoundsTestEnable = vk.FALSE,
+            .stencilTestEnable = vk.FALSE,
+            .minDepthBounds = 0.0,
+            .maxDepthBounds = 1.0,
         };
 
         const color_blend_att = vk.PipelineColorBlendAttachmentState{
@@ -357,7 +437,7 @@ pub const PipelineCache = struct {
             .pViewportState = &viewport_state,
             .pRasterizationState = &rasterization,
             .pMultisampleState = &multisample,
-            .pDepthStencilState = null,
+            .pDepthStencilState = if (has_depth) &depth_stencil else null,
             .pColorBlendState = &color_blend,
             .pDynamicState = &dynamic_state,
             .layout = pipeline_layout,

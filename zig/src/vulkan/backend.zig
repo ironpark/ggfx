@@ -32,14 +32,19 @@ const Image = struct {
     internal_height: u32,
     format: abi.PixelFormat,
     vk_format: vk.Format,
+    has_depth: bool = false,
     is_screen: bool,
     surface_handle: u64,
     vk_image: vk.Image = .null_handle,
     alloc: memory_mod.Allocation = .{},
     sample_view: vk.ImageView = .null_handle,
     rt_view: vk.ImageView = .null_handle, // always identity swizzle; equals sample_view for RGBA8
+    depth_image: vk.Image = .null_handle,
+    depth_alloc: memory_mod.Allocation = .{},
+    depth_view: vk.ImageView = .null_handle,
     framebuffer: vk.Framebuffer = .null_handle,
     layout: vk.ImageLayout = .undefined,
+    depth_layout: vk.ImageLayout = .undefined,
 };
 
 const DestroyedImage = struct {
@@ -47,18 +52,23 @@ const DestroyedImage = struct {
     alloc: memory_mod.Allocation,
     sample_view: vk.ImageView,
     rt_view: vk.ImageView,
+    depth_image: vk.Image = .null_handle,
+    depth_alloc: memory_mod.Allocation = .{},
+    depth_view: vk.ImageView = .null_handle,
     framebuffer: vk.Framebuffer,
 };
 
 const ImgLayoutUndo = struct {
     id: u32,
     old_layout: vk.ImageLayout,
+    is_depth: bool = false,
 };
 
 const CmdEntry = struct {
     cb: vk.CommandBuffer,
     fence: vk.Fence,
     submitted: bool = false,
+    submission_serial: u64 = 0,
 };
 
 const max_cached_descriptor_sets: usize = 2048;
@@ -131,7 +141,6 @@ const FrameSlot = struct {
         gpa: Allocator,
         dev: *const device_mod.Device,
         mem: *memory_mod.MemoryAllocator,
-        shared_pool: *upload_mod.SharedChunkPool,
         diag: *Diag,
     ) Error!void {
         // Wait for every submitted command buffer in this frame slot.
@@ -143,6 +152,7 @@ const FrameSlot = struct {
                     "vkWaitForFences",
                 );
                 entry.submitted = false;
+                entry.submission_serial = 0;
             }
         }
         if (self.cmd_used > 0) {
@@ -159,7 +169,7 @@ const FrameSlot = struct {
             self.desc_pool.reset(dev);
             self.desc_dirty = false;
         }
-        self.upload.reset(dev, mem, shared_pool);
+        self.upload.reset(dev, mem);
         self.drainDeferred(gpa, dev, mem);
     }
 
@@ -175,17 +185,11 @@ const FrameSlot = struct {
         self.deferred_shaders.clearRetainingCapacity();
     }
 
-    /// What `deinit` releases a slot's GPU resources into.
-    const Owners = struct {
-        mem: *memory_mod.MemoryAllocator,
-        shared_pool: *upload_mod.SharedChunkPool,
-    };
-
-    /// `owners` is null only when tearing down a slot that never held GPU resources.
-    fn deinit(self: *FrameSlot, gpa: Allocator, dev: *const device_mod.Device, owners: ?Owners) void {
-        if (owners) |o| {
-            self.drainDeferred(gpa, dev, o.mem);
-            self.upload.deinit(gpa, dev, o.mem, o.shared_pool);
+    /// `mem` is null only when tearing down a slot that never held GPU resources.
+    fn deinit(self: *FrameSlot, gpa: Allocator, dev: *const device_mod.Device, mem: ?*memory_mod.MemoryAllocator) void {
+        if (mem) |m| {
+            self.drainDeferred(gpa, dev, m);
+            self.upload.deinit(gpa, dev, m);
         }
         self.desc_pool.deinit(gpa, dev);
         for (self.cmd_entries.items) |entry| {
@@ -203,6 +207,9 @@ const FrameSlot = struct {
 
 fn destroyImageResources(dev: *const device_mod.Device, mem: *memory_mod.MemoryAllocator, img: DestroyedImage) void {
     if (img.framebuffer != .null_handle) dev.disp.vkDestroyFramebuffer(dev.handle, img.framebuffer, null);
+    if (img.depth_view != .null_handle) dev.disp.vkDestroyImageView(dev.handle, img.depth_view, null);
+    if (img.depth_image != .null_handle) dev.disp.vkDestroyImage(dev.handle, img.depth_image, null);
+    if (img.depth_alloc.memory != .null_handle) mem.free(img.depth_alloc);
     if (img.rt_view != .null_handle and img.rt_view != img.sample_view) {
         dev.disp.vkDestroyImageView(dev.handle, img.rt_view, null);
     }
@@ -272,7 +279,11 @@ pub const Backend = struct {
 
     frames_in_flight: u32,
     frame_index: u32 = 0,
-    frames: [max_frames_in_flight]FrameSlot = @splat(.{}),
+    // Private frame-slot storage: every render-thread slot access MUST go through `readySlot(diag)`.
+    slot_store: [max_frames_in_flight]FrameSlot = @splat(.{}),
+    slot_ready: [max_frames_in_flight]bool = @splat(true),
+    last_submitted_serial: u64 = 0,
+    last_completed_serial: u64 = 0,
 
     // Active command recording & render pass state.
     active_cb: vk.CommandBuffer = null,
@@ -328,10 +339,8 @@ pub const Backend = struct {
     present_scratch: PresentScratch = .{},
     copy_batcher: copy_batcher_mod.CopyBatcher = .{},
 
-    // Active GPU-mapped shared upload arena (zero-copy writePixels).
-    shared_upload_chunk: ?upload_mod.Chunk = null,
-    shared_pool: upload_mod.SharedChunkPool = .{},
-    shared_arena_id: u32 = 0,
+    // Device-global GPU-mapped shared upload arena tracker (serial-gated retirement).
+    shared: upload_mod.SharedChunkTracker = .{},
 
     submits: u64 = 0,
     draws: u64 = 0,
@@ -383,25 +392,26 @@ pub const Backend = struct {
 
         var inited_frames: usize = 0;
         errdefer {
-            for (self.frames[0..inited_frames]) |*f| {
-                f.deinit(gpa, &self.dev, .{ .mem = &self.mem, .shared_pool = &self.shared_pool });
+            for (self.slot_store[0..inited_frames]) |*f| {
+                f.deinit(gpa, &self.dev, &self.mem);
             }
-            self.shared_pool.deinit(.{ .dev = &self.dev, .mem = &self.mem });
+            self.shared.deinit(gpa, &self.dev, &self.mem);
         }
         for (0..frames_in_flight) |i| {
-            self.frames[i] = try FrameSlot.init(gpa, &self.dev, diag);
+            self.slot_store[i] = try FrameSlot.init(gpa, &self.dev, diag);
+            self.slot_ready[i] = true;
             inited_frames += 1;
         }
 
         // Transition 1x1 dummy texture to SHADER_READ_ONLY_OPTIMAL once at startup.
-        try self.descs.initDummyImageLayout(&self.dev, self.frames[0].cmd_pool, diag);
+        try self.descs.initDummyImageLayout(&self.dev, self.slot_store[0].cmd_pool, diag);
         try loader_mod.check(
-            self.dev.disp.vkResetCommandPool(self.dev.handle, self.frames[0].cmd_pool, 0),
+            self.dev.disp.vkResetCommandPool(self.dev.handle, self.slot_store[0].cmd_pool, 0),
             diag,
             "vkResetCommandPool(init)",
         );
 
-        caps.flags |= abi.cap_shared_upload_arena;
+        caps.flags |= abi.cap_shared_upload_arena | abi.cap_supports_3d;
         caps.max_upload_arena_bytes = upload_arena.max_size;
         caps.vertex_alignment = upload_arena.default_vertex_alignment;
         caps.reserved0 = 0;
@@ -432,6 +442,9 @@ pub const Backend = struct {
                         .alloc = img.alloc,
                         .sample_view = img.sample_view,
                         .rt_view = img.rt_view,
+                        .depth_image = img.depth_image,
+                        .depth_alloc = img.depth_alloc,
+                        .depth_view = img.depth_view,
                         .framebuffer = img.framebuffer,
                     });
                 }
@@ -466,15 +479,11 @@ pub const Backend = struct {
         self.present_scratch.deinit(gpa);
         self.copy_batcher.deinit(gpa);
         self.readback.deinit(&self.dev, &self.mem);
-        if (self.shared_upload_chunk) |chunk| {
-            upload_mod.destroyChunk(&self.dev, &self.mem, chunk);
-            self.shared_upload_chunk = null;
-        }
+        self.shared.deinit(gpa, &self.dev, &self.mem);
 
         for (0..self.frames_in_flight) |i| {
-            self.frames[i].deinit(gpa, &self.dev, .{ .mem = &self.mem, .shared_pool = &self.shared_pool });
+            self.slot_store[i].deinit(gpa, &self.dev, &self.mem);
         }
-        self.shared_pool.deinit(.{ .dev = &self.dev, .mem = &self.mem });
 
         self.pipelines.deinit(gpa, &self.dev);
         self.rp_cache.deinit(gpa, &self.dev);
@@ -490,25 +499,111 @@ pub const Backend = struct {
         self.device_lost.store(true, .release);
     }
 
-    inline fn currentFrame(self: *Backend) *FrameSlot {
-        return &self.frames[self.frame_index];
+    /// Single guarded accessor for the active frame slot.
+    /// When `slot_ready[frame_index]` is false (first touch after frame rotation), waits on
+    /// that slot's fences, updates monotonic `last_completed_serial`, resets command/descriptor/
+    /// upload pools, drains deferred destructions, reclaims completed retired shared chunks, and
+    /// resets per-frame upload/VB/IB caches exactly once (never on `.intermediate` batches).
+    fn readySlot(self: *Backend, diag: *Diag) Error!*FrameSlot {
+        const idx = self.frame_index;
+        if (!self.slot_ready[idx]) {
+            self.resetFrameBindings();
+            try self.waitAndResetSlot(idx, diag);
+        }
+        return &self.slot_store[idx];
+    }
+
+    fn waitAndResetSlot(self: *Backend, idx: u32, diag: *Diag) Error!void {
+        self.slot_store[idx].waitAndReset(self.gpa, &self.dev, &self.mem, diag) catch |err| {
+            self.markDeviceLost();
+            return err;
+        };
+        self.slot_ready[idx] = true;
+        self.refreshCompletedSerial();
+        self.reclaimCompletedSharedChunks();
+    }
+
+    /// Recomputes monotonic `last_completed_serial` as `min(in_flight_serial) - 1`, or
+    /// `last_submitted_serial` when no submitted command buffers remain in flight.
+    fn refreshCompletedSerial(self: *Backend) void {
+        var min_in_flight: ?u64 = null;
+        for (self.slot_store[0..self.frames_in_flight]) |*slot| {
+            for (slot.cmd_entries.items) |entry| {
+                if (entry.submitted and entry.submission_serial != 0) {
+                    min_in_flight = if (min_in_flight) |cur|
+                        @min(cur, entry.submission_serial)
+                    else
+                        entry.submission_serial;
+                }
+            }
+        }
+        const completed: u64 = if (min_in_flight) |m| m - 1 else self.last_submitted_serial;
+        if (completed > self.last_completed_serial) {
+            self.last_completed_serial = completed;
+        }
+    }
+
+    /// Called only after `vkDeviceWaitIdle` or `vkQueueWaitIdle` confirms all submitted GPU work completed.
+    fn markAllSubmissionsCompleted(self: *Backend) void {
+        for (self.slot_store[0..self.frames_in_flight]) |*slot| {
+            for (slot.cmd_entries.items) |*entry| {
+                entry.submitted = false;
+                entry.submission_serial = 0;
+            }
+        }
+        self.last_completed_serial = self.last_submitted_serial;
+    }
+
+    fn activeBoundBuffers(self: *const Backend) [6]vk.Buffer {
+        return .{
+            self.current_vb,
+            self.current_ib,
+            self.last_uploaded_internal_buf,
+            self.last_uploaded_user_buf,
+            self.bound_internal_buf,
+            self.bound_user_buf,
+        };
+    }
+
+    fn reclaimCompletedSharedChunks(self: *Backend) void {
+        const bound = self.activeBoundBuffers();
+        const report = self.shared.reclaimCompleted(
+            self.last_completed_serial,
+            &bound,
+            &self.dev,
+            &self.mem,
+        );
+        if (report.anyDestroyed()) {
+            self.markAllDescsDirty();
+            if (report.destroyed_overflow) {
+                self.slot_store[self.frame_index].desc_pool.cache.clearRetainingCapacity();
+            } else {
+                for (report.destroyed_buffers[0..report.destroyed_len]) |buf| {
+                    self.slot_store[self.frame_index].desc_pool.evictBuffer(buf);
+                }
+            }
+        }
     }
 
     fn markAllDescsDirty(self: *Backend) void {
         for (0..self.frames_in_flight) |i| {
-            self.frames[i].desc_dirty = true;
+            self.slot_store[i].desc_dirty = true;
         }
     }
 
-    fn recordImgLayoutUndo(self: *Backend, id: u32, old_layout: vk.ImageLayout) Error!void {
-        self.img_layout_undo.append(self.gpa, .{ .id = id, .old_layout = old_layout }) catch return error.OutOfMemory;
+    fn recordImgLayoutUndo(self: *Backend, id: u32, old_layout: vk.ImageLayout, is_depth: bool) Error!void {
+        self.img_layout_undo.append(self.gpa, .{
+            .id = id,
+            .old_layout = old_layout,
+            .is_depth = is_depth,
+        }) catch return error.OutOfMemory;
     }
 
     fn sharedUniformOffset(self: *const Backend, slice: []const u8, ubo_align: u64) ?struct {
         buf: vk.Buffer,
         off: u32,
     } {
-        const chunk = self.shared_upload_chunk orelse return null;
+        const chunk = self.shared.activeChunk() orelse return null;
         const off = upload_arena.offsetWithin(chunk.alloc.mapped, @intCast(chunk.capacity), slice) orelse return null;
         if ((off % ubo_align) != 0) return null;
         const off_u32 = std.math.cast(u32, off) orelse return null;
@@ -538,9 +633,18 @@ pub const Backend = struct {
         self.last_uploaded_user_range = 0;
     }
 
+    fn resetFrameBindings(self: *Backend) void {
+        self.resetFrameUploadCache();
+        self.current_vb = .null_handle;
+        self.current_vb_offset = 0;
+        self.current_ib = .null_handle;
+        self.current_ib_offset = 0;
+        self.vb_bound = false;
+    }
+
     fn ensureRecording(self: *Backend, diag: *Diag) Error!vk.CommandBuffer {
         if (self.active_cb != null) return self.active_cb;
-        const frame = self.currentFrame();
+        const frame = try self.readySlot(diag);
         const entry = try frame.acquireCmdEntry(self.gpa, &self.dev, diag);
         const entry_idx = frame.cmd_used;
 
@@ -611,7 +715,8 @@ pub const Backend = struct {
         const wait_sems = scratch.wait_sems.items;
         const wait_stages = scratch.wait_stages.items;
 
-        const frame = self.currentFrame();
+        std.debug.assert(self.slot_ready[self.frame_index]);
+        const frame = &self.slot_store[self.frame_index];
         const entry = &frame.cmd_entries.items[self.active_entry_idx];
         try loader_mod.check(
             self.dev.disp.vkResetFences(self.dev.handle, 1, @ptrCast(&entry.fence)),
@@ -640,8 +745,12 @@ pub const Backend = struct {
             surf.acquire_wait_pending = false;
         }
 
+        self.last_submitted_serial += 1;
+        const serial = self.last_submitted_serial;
         entry.submitted = true;
+        entry.submission_serial = serial;
         frame.cmd_used = @max(frame.cmd_used, self.active_entry_idx + 1);
+        self.shared.onSubmit(serial);
         self.active_cb = null;
         self.acquired_in_batch = false;
         self.img_layout_undo.clearRetainingCapacity();
@@ -776,8 +885,44 @@ pub const Backend = struct {
         );
     }
 
+    fn cmdTransitionDepthImage(
+        self: *Backend,
+        cb: vk.CommandBuffer,
+        vk_img: vk.Image,
+        old_layout: vk.ImageLayout,
+        new_layout: vk.ImageLayout,
+    ) void {
+        if (old_layout == new_layout) return;
+        const barrier = vk.ImageMemoryBarrier{
+            .srcAccessMask = 0,
+            .dstAccessMask = vk.Access.depth_stencil_attachment_read_bit | vk.Access.depth_stencil_attachment_write_bit,
+            .oldLayout = old_layout,
+            .newLayout = new_layout,
+            .image = vk_img,
+            .subresourceRange = .{
+                .aspectMask = vk.ImageAspect.depth_bit,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        self.dev.disp.vkCmdPipelineBarrier(
+            cb,
+            vk.PipelineStage.top_of_pipe_bit,
+            vk.PipelineStage.early_fragment_tests_bit | vk.PipelineStage.late_fragment_tests_bit,
+            0,
+            0,
+            null,
+            0,
+            null,
+            1,
+            @ptrCast(&barrier),
+        );
+    }
+
     fn cmdClearUndefinedImage(self: *Backend, cb: vk.CommandBuffer, img_id: u32, img: *Image) Error!void {
-        try self.recordImgLayoutUndo(img_id, img.layout);
+        try self.recordImgLayoutUndo(img_id, img.layout, false);
         self.cmdTransitionImage(cb, img.vk_image, .undefined, .transfer_dst_optimal, false);
         const zero = vk.ClearColorValue{ .float32 = .{ 0, 0, 0, 0 } };
         const range = vk.ImageSubresourceRange{
@@ -789,6 +934,84 @@ pub const Backend = struct {
         };
         self.dev.disp.vkCmdClearColorImage(cb, img.vk_image, .transfer_dst_optimal, &zero, 1, @ptrCast(&range));
         img.layout = .transfer_dst_optimal;
+    }
+
+    /// Transitions an offscreen image (and its optional D32_SFLOAT depth attachment) and begins
+    /// a graphics render pass targeting it, setting the full-extent dynamic viewport.
+    fn beginOffscreenRenderPass(
+        self: *Backend,
+        cb: vk.CommandBuffer,
+        dst_id: u32,
+        dst: *Image,
+        diag: *Diag,
+    ) Error!void {
+        var color_load_op: vk.AttachmentLoadOp = .load;
+        if (dst.layout == .undefined) {
+            try self.recordImgLayoutUndo(dst_id, dst.layout, false);
+            self.cmdTransitionImage(cb, dst.vk_image, .undefined, .color_attachment_optimal, false);
+            dst.layout = .color_attachment_optimal;
+            color_load_op = .clear;
+        } else if (dst.layout != .color_attachment_optimal) {
+            try self.recordImgLayoutUndo(dst_id, dst.layout, false);
+            self.cmdTransitionImage(cb, dst.vk_image, dst.layout, .color_attachment_optimal, false);
+            dst.layout = .color_attachment_optimal;
+        }
+
+        var depth_load_op: vk.AttachmentLoadOp = .load;
+        if (dst.has_depth and dst.depth_layout == .undefined) {
+            try self.recordImgLayoutUndo(dst_id, dst.depth_layout, true);
+            self.cmdTransitionDepthImage(cb, dst.depth_image, .undefined, .depth_stencil_attachment_optimal);
+            dst.depth_layout = .depth_stencil_attachment_optimal;
+            depth_load_op = .clear;
+        }
+
+        const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
+            .format = dst.vk_format,
+            .load_op = color_load_op,
+            .has_depth = dst.has_depth,
+            .depth_load_op = depth_load_op,
+        }, diag);
+
+        const clear_vals = [_]vk.ClearValue{
+            .{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } },
+            .{ .depthStencil = .{ .depth = 1.0, .stencil = 0 } },
+        };
+        const clear_count: u32 = if (dst.has_depth and depth_load_op == .clear)
+            2
+        else if (color_load_op == .clear)
+            1
+        else
+            0;
+
+        const rp_extent = vk.Extent2D{ .width = dst.internal_width, .height = dst.internal_height };
+        const rp_begin = vk.RenderPassBeginInfo{
+            .renderPass = rp,
+            .framebuffer = dst.framebuffer,
+            .renderArea = .{
+                .offset = .{ .x = 0, .y = 0 },
+                .extent = rp_extent,
+            },
+            .clearValueCount = clear_count,
+            .pClearValues = if (clear_count > 0) &clear_vals else null,
+        };
+        self.dev.disp.vkCmdBeginRenderPass(cb, &rp_begin, .@"inline");
+
+        const vp = vk.Viewport{
+            .x = 0,
+            .y = 0,
+            .width = @floatFromInt(rp_extent.width),
+            .height = @floatFromInt(rp_extent.height),
+            .minDepth = 0,
+            .maxDepth = 1,
+        };
+        self.dev.disp.vkCmdSetViewport(cb, 0, 1, @ptrCast(&vp));
+
+        self.in_render_pass = true;
+        self.current_dst_id = dst_id;
+        self.current_dst_is_screen = false;
+        self.current_dst_surface_handle = 0;
+        self.current_dst_extent = rp_extent;
+        self.cache.scissor_valid = false;
     }
 
     fn addDrawnSurface(self: *Backend, surface_handle: u64) Error!void {
@@ -824,7 +1047,7 @@ pub const Backend = struct {
     // -------------------------------------------------------------------------
 
     pub fn beginBatch(self: *Backend, diag: *Diag) Error!void {
-        _ = diag;
+        _ = try self.readySlot(diag);
         self.acquired_in_batch = false;
         self.resetBindState();
     }
@@ -853,20 +1076,23 @@ pub const Backend = struct {
             },
         }
 
-        // Invalidate active vertex/index geometry so geometry from a rejected batch cannot
-        // survive into a later draw; callers must issue OP_SET_VERTICES again.
-        self.current_vb = .null_handle;
-        self.current_vb_offset = 0;
-        self.current_ib = .null_handle;
-        self.current_ib_offset = 0;
+        // Invalidate active vertex/index geometry and per-frame uniform upload cache so state
+        // from a rejected batch cannot survive into a later draw.
+        self.resetFrameBindings();
+        self.shared.onAbort();
 
-        // Roll back tracked offscreen image layouts whose uncommitted commands were discarded.
+        // Roll back tracked offscreen image (color and depth) layouts whose uncommitted commands
+        // were discarded.
         var i: usize = self.img_layout_undo.items.len;
         while (i > 0) {
             i -= 1;
             const u = self.img_layout_undo.items[i];
             if (self.images.getOpt(u.id)) |img| {
-                img.layout = u.old_layout;
+                if (u.is_depth) {
+                    img.depth_layout = u.old_layout;
+                } else {
+                    img.layout = u.old_layout;
+                }
             }
         }
         self.img_layout_undo.clearRetainingCapacity();
@@ -893,7 +1119,8 @@ pub const Backend = struct {
 
         switch (mode) {
             .intermediate => {
-                // End active pass and submit current CB; keep frame slot active for subsequent CBs.
+                // End active pass and submit current CB; keep frame slot active (and VB/IB/upload
+                // caches intact) for subsequent `.intermediate` batches in this frame.
                 if (self.active_cb != null) {
                     try self.submitActiveCommandBuffer(&.{}, diag);
                 }
@@ -902,40 +1129,17 @@ pub const Backend = struct {
                 if (self.active_cb != null) {
                     try self.submitActiveCommandBuffer(&.{}, diag);
                 }
+                self.resetFrameBindings();
                 if (self.drawn_surfaces.items.len == 0) {
-                    // Offscreen-only frame: rotate frame slot and wait only on the slot about to
-                    // be reused, matching `.present` without touching WSI state.
+                    // Offscreen-only frame: advance to next slot and defer fence wait until that
+                    // slot is next touched via `readySlot(diag)` (non-blocking frame rotation).
                     self.frame_index = (self.frame_index + 1) % self.frames_in_flight;
-                    self.currentFrame().waitAndReset(self.gpa, &self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
-                        self.markDeviceLost();
-                        return err;
-                    };
+                    self.slot_ready[self.frame_index] = false;
+                    self.reclaimCompletedSharedChunks();
                 } else {
-                    // Preserve HEAD's wait + discard semantics when swapchain images were drawn
-                    // without presenting.
-                    const frame = self.currentFrame();
-                    if (frame.upload.hasRetired()) {
-                        for (0..self.frames_in_flight) |i| {
-                            if (i == self.frame_index) continue;
-                            for (self.frames[i].cmd_entries.items) |*entry| {
-                                if (entry.submitted) {
-                                    loader_mod.check(
-                                        self.dev.disp.vkWaitForFences(self.dev.handle, 1, @ptrCast(&entry.fence), vk.TRUE, std.math.maxInt(u64)),
-                                        diag,
-                                        "vkWaitForFences(retired)",
-                                    ) catch |err| {
-                                        self.markDeviceLost();
-                                        return err;
-                                    };
-                                    entry.submitted = false;
-                                }
-                            }
-                        }
-                    }
-                    frame.waitAndReset(self.gpa, &self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
-                        self.markDeviceLost();
-                        return err;
-                    };
+                    // Drawn to swapchain images without presenting: preserve WSI semaphore
+                    // lifetime contract by waiting on the current slot before `discardAcquired`.
+                    try self.waitAndResetSlot(self.frame_index, diag);
                     for (self.drawn_surfaces.items) |sid| {
                         const surf = self.lookupSurface(sid) orelse continue;
                         if (surf.acquired_index != null) {
@@ -948,9 +1152,6 @@ pub const Backend = struct {
                     self.drawn_surfaces.clearRetainingCapacity();
                 }
                 _ = self.mem.onFrameComplete();
-                self.resetFrameUploadCache();
-                self.current_vb = .null_handle;
-                self.current_ib = .null_handle;
                 self.completed_frames += 1;
             },
             .present => {
@@ -1050,16 +1251,13 @@ pub const Backend = struct {
                 }
                 self.drawn_surfaces.clearRetainingCapacity();
 
-                // Advance to next frame slot and wait on its fence before reuse.
+                // Detach active frame bindings and advance to the next slot without blocking;
+                // `readySlot(diag)` will wait on the next slot's fence when it is first accessed.
+                self.resetFrameBindings();
                 self.frame_index = (self.frame_index + 1) % self.frames_in_flight;
-                self.currentFrame().waitAndReset(self.gpa, &self.dev, &self.mem, &self.shared_pool, diag) catch |err| {
-                    self.markDeviceLost();
-                    return err;
-                };
+                self.slot_ready[self.frame_index] = false;
+                self.reclaimCompletedSharedChunks();
                 _ = self.mem.onFrameComplete();
-                self.resetFrameUploadCache();
-                self.current_vb = .null_handle;
-                self.current_ib = .null_handle;
 
                 self.completed_frames += 1;
                 res.presented_surfaces = presented;
@@ -1072,7 +1270,7 @@ pub const Backend = struct {
     pub fn setVertices(self: *Backend, vertices: []const f32, indices: []const u32, diag: *Diag) Error!void {
         if (vertices.len == 0 or indices.len == 0) return;
 
-        const frame = self.currentFrame();
+        const frame = try self.readySlot(diag);
 
         if (vertices.len > 0) {
             const vbytes: u64 = @as(u64, vertices.len) * @sizeOf(f32);
@@ -1104,13 +1302,36 @@ pub const Backend = struct {
         i_bytes: u32,
         diag: *Diag,
     ) Error!void {
-        _ = self;
-        _ = arena_id;
-        _ = v_offset;
-        _ = i_offset;
         if (v_bytes == 0 or i_bytes == 0) return;
-        diag.set("vulkan: shared-arena vertex binding is not yet implemented");
-        return error.Unsupported;
+        _ = try self.readySlot(diag);
+
+        const active = self.shared.activePtr() orelse {
+            diag.print("vulkan: no active shared upload arena for arena_id {d}", .{arena_id});
+            return error.InvalidArgument;
+        };
+        if (arena_id == 0 or arena_id != self.shared.arena_id) {
+            diag.print("vulkan: invalid or stale shared upload arena_id {d} (active={d})", .{
+                arena_id,
+                self.shared.arena_id,
+            });
+            return error.InvalidArgument;
+        }
+        const cap: usize = std.math.cast(usize, active.chunk.capacity) orelse return error.InvalidArgument;
+        if (!upload_arena.validateSharedRange(v_offset, v_bytes, upload_arena.default_vertex_alignment, cap)) {
+            diag.set("vulkan: shared vertex slice misaligned or out of arena bounds");
+            return error.InvalidArgument;
+        }
+        if (!upload_arena.validateSharedRange(i_offset, i_bytes, @alignOf(u32), cap)) {
+            diag.set("vulkan: shared index slice misaligned or out of arena bounds");
+            return error.InvalidArgument;
+        }
+
+        self.current_vb = active.chunk.buffer;
+        self.current_vb_offset = v_offset;
+        self.current_ib = active.chunk.buffer;
+        self.current_ib_offset = i_offset;
+        self.vb_bound = false;
+        self.uploaded_bytes += @as(u64, v_bytes) + @as(u64, i_bytes);
     }
 
     pub fn newImage(
@@ -1124,10 +1345,6 @@ pub const Backend = struct {
         with_depth: bool,
         diag: *Diag,
     ) Error!void {
-        if (with_depth) {
-            diag.set("vulkan: depth images are not yet implemented");
-            return error.Unsupported;
-        }
         if (w == 0 or h == 0 or w > self.dev.max_image_size or h > self.dev.max_image_size) {
             diag.print("vulkan: invalid image dimensions {d}x{d}", .{ w, h });
             return error.InvalidArgument;
@@ -1240,11 +1457,77 @@ pub const Backend = struct {
         }
         errdefer if (rt_view != sample_view) self.dev.disp.vkDestroyImageView(self.dev.handle, rt_view, null);
 
+        var depth_image: vk.Image = .null_handle;
+        var depth_alloc: memory_mod.Allocation = .{};
+        var depth_view: vk.ImageView = .null_handle;
+        errdefer {
+            if (depth_view != .null_handle) self.dev.disp.vkDestroyImageView(self.dev.handle, depth_view, null);
+            if (depth_image != .null_handle) self.dev.disp.vkDestroyImage(self.dev.handle, depth_image, null);
+            if (depth_alloc.memory != .null_handle) self.mem.free(depth_alloc);
+        }
+        if (with_depth) {
+            const depth_ci = vk.ImageCreateInfo{
+                .imageType = .@"2d",
+                .format = .d32_sfloat,
+                .extent = .{ .width = actual_iw, .height = actual_ih, .depth = 1 },
+                .mipLevels = 1,
+                .arrayLayers = 1,
+                .samples = vk.SampleCount.@"1_bit",
+                .tiling = .optimal,
+                .usage = vk.ImageUsage.depth_stencil_attachment_bit,
+                .sharingMode = .exclusive,
+                .initialLayout = .undefined,
+            };
+            try loader_mod.check(
+                self.dev.disp.vkCreateImage(self.dev.handle, &depth_ci, null, &depth_image),
+                diag,
+                "vkCreateImage(depth)",
+            );
+
+            var depth_req: vk.MemoryRequirements = undefined;
+            self.dev.disp.vkGetImageMemoryRequirements(self.dev.handle, depth_image, &depth_req);
+            depth_alloc = try self.mem.alloc(
+                depth_req,
+                vk.MemoryProperty.device_local_bit,
+                0,
+                false,
+                false,
+                false,
+                diag,
+            );
+            try loader_mod.check(
+                self.dev.disp.vkBindImageMemory(self.dev.handle, depth_image, depth_alloc.memory, depth_alloc.offset),
+                diag,
+                "vkBindImageMemory(depth)",
+            );
+
+            const depth_view_ci = vk.ImageViewCreateInfo{
+                .image = depth_image,
+                .viewType = .@"2d",
+                .format = .d32_sfloat,
+                .components = .{},
+                .subresourceRange = .{
+                    .aspectMask = vk.ImageAspect.depth_bit,
+                    .baseMipLevel = 0,
+                    .levelCount = 1,
+                    .baseArrayLayer = 0,
+                    .layerCount = 1,
+                },
+            };
+            try loader_mod.check(
+                self.dev.disp.vkCreateImageView(self.dev.handle, &depth_view_ci, null, &depth_view),
+                diag,
+                "vkCreateImageView(depth)",
+            );
+        }
+
         const compat_rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
             .format = vk_fmt,
             .load_op = .load,
+            .has_depth = with_depth,
+            .depth_load_op = .load,
         }, diag);
-        const fb = try renderpass_mod.createFramebuffer(&self.dev, compat_rp, rt_view, actual_iw, actual_ih, diag);
+        const fb = try renderpass_mod.createFramebuffer(&self.dev, compat_rp, rt_view, depth_view, actual_iw, actual_ih, diag);
         errdefer self.dev.disp.vkDestroyFramebuffer(self.dev.handle, fb, null);
 
         try self.images.put(self.gpa, id, .{
@@ -1254,14 +1537,19 @@ pub const Backend = struct {
             .internal_height = actual_ih,
             .format = fmt,
             .vk_format = vk_fmt,
+            .has_depth = with_depth,
             .is_screen = false,
             .surface_handle = 0,
             .vk_image = vk_img,
             .alloc = allocation,
             .sample_view = sample_view,
             .rt_view = rt_view,
+            .depth_image = depth_image,
+            .depth_alloc = depth_alloc,
+            .depth_view = depth_view,
             .framebuffer = fb,
             .layout = .undefined,
+            .depth_layout = .undefined,
         });
     }
 
@@ -1281,6 +1569,8 @@ pub const Backend = struct {
             diag.print("vulkan: unknown surface_handle 0x{x}", .{surface_handle});
             return error.UnknownHandle;
         };
+
+        _ = try self.readySlot(diag);
 
         // End any open render pass and flush active CB if resizing an existing swapchain.
         if (self.in_render_pass and self.current_dst_is_screen and self.current_dst_surface_handle == surface_handle) {
@@ -1314,10 +1604,12 @@ pub const Backend = struct {
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
         const img_ptr = try self.images.get(id);
+        var none_diag = Diag.none();
+        const frame = try self.readySlot(&none_diag);
         if (!img_ptr.is_screen) {
             // Reserve the deferred-destroy slot before removing ownership so an OOM leaves
             // the image handle intact and never resets descriptor pools used by an open CB.
-            self.currentFrame().deferred_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            frame.deferred_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         }
         if (self.in_render_pass and self.current_dst_id == id) {
             self.endRenderPass();
@@ -1332,11 +1624,14 @@ pub const Backend = struct {
                 }
             }
             self.markAllDescsDirty();
-            self.currentFrame().deferred_images.appendAssumeCapacity(.{
+            frame.deferred_images.appendAssumeCapacity(.{
                 .vk_image = img.vk_image,
                 .alloc = img.alloc,
                 .sample_view = img.sample_view,
                 .rt_view = img.rt_view,
+                .depth_image = img.depth_image,
+                .depth_alloc = img.depth_alloc,
+                .depth_view = img.depth_view,
                 .framebuffer = img.framebuffer,
             });
         }
@@ -1344,9 +1639,10 @@ pub const Backend = struct {
 
     pub fn disposeShader(self: *Backend, id: u32) Error!void {
         _ = try self.shaders.get(id);
-        const frame = self.currentFrame();
+        var none_diag = Diag.none();
+        const frame = try self.readySlot(&none_diag);
         // Reserve the deferred-destroy slot before removing ownership so an OOM leaves
-        // the shader handle intact and transfers the entire Shader (frag module + PSO map)
+        // the shader handle intact and transfers the entire Shader (frag module + custom 3D VS + PSO map)
         // without allocating or leaking VkPipeline handles.
         frame.deferred_shaders.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         const sh = try self.shaders.remove(id);
@@ -1364,6 +1660,7 @@ pub const Backend = struct {
         // Flush any recorded command buffer and wait for the device to become idle while `handle`
         // is still registered; if either fails, keep ownership registered and mark device lost.
         var none_diag = Diag.none();
+        _ = try self.readySlot(&none_diag);
         if (self.active_cb != null) {
             try self.submitActiveCommandBuffer(&.{}, &none_diag);
         }
@@ -1371,6 +1668,8 @@ pub const Backend = struct {
             self.markDeviceLost();
             return err;
         };
+        self.markAllSubmissionsCompleted();
+        self.reclaimCompletedSharedChunks();
 
         self.surfaces_lock.lock();
         const surf = self.surfaces.remove(handle) catch |err| {
@@ -1423,11 +1722,12 @@ pub const Backend = struct {
         errdefer self.copy_batcher.reset();
 
         self.endRenderPass();
+        const frame = try self.readySlot(diag);
         const cb = try self.ensureRecording(diag);
 
         if (img.layout == .undefined) {
             if (summary.covers_full_internal) {
-                try self.recordImgLayoutUndo(id, img.layout);
+                try self.recordImgLayoutUndo(id, img.layout, false);
                 self.cmdTransitionImage(cb, img.vk_image, .undefined, .transfer_dst_optimal, false);
                 img.layout = .transfer_dst_optimal;
             } else {
@@ -1435,7 +1735,7 @@ pub const Backend = struct {
                 self.cmdTransferWriteBarrier(cb, img.vk_image);
             }
         } else if (img.layout != .transfer_dst_optimal) {
-            try self.recordImgLayoutUndo(id, img.layout);
+            try self.recordImgLayoutUndo(id, img.layout, false);
             self.cmdTransitionImage(cb, img.vk_image, img.layout, .transfer_dst_optimal, false);
             img.layout = .transfer_dst_optimal;
         } else {
@@ -1445,13 +1745,12 @@ pub const Backend = struct {
         }
 
         const copy_align = @max(@max(self.dev.props.limits.optimalBufferCopyOffsetAlignment, bpp), 4);
-        const frame = self.currentFrame();
 
         // Check if payload resides inside the active GPU-mapped shared upload arena for zero-copy transfer.
         var shared_buf: vk.Buffer = .null_handle;
         var shared_base_off: u64 = 0;
         var shared_cap: u64 = 0;
-        if (self.shared_upload_chunk) |chunk| {
+        if (self.shared.activeChunk()) |chunk| {
             if (payload.len > 0) {
                 if (upload_arena.offsetWithin(chunk.alloc.mapped, @intCast(chunk.capacity), payload)) |off| {
                     shared_buf = chunk.buffer;
@@ -1521,6 +1820,7 @@ pub const Backend = struct {
                         .imageExtent = .{ .width = bounds.dx, .height = bounds.dy, .depth = 1 },
                     };
                     self.copy_batcher.push(shared_buf, copy_rect, copy_region, sink);
+                    self.shared.markActiveUsedInCb();
                     self.uploaded_bytes += r.payload_len;
                     continue;
                 }
@@ -1617,6 +1917,10 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
 
+        // Ensure the active frame slot's previous GPU work (including its acquire semaphore)
+        // has completed before acquiring a swapchain image or allocating upload memory.
+        const frame = try self.readySlot(diag);
+
         // Resolve destination target (if screen, lazily acquire swapchain image).
         var target_surf: ?*swapchain_mod.Surface = null;
         if (dst.is_screen) {
@@ -1646,8 +1950,9 @@ pub const Backend = struct {
             self.endRenderPass();
         }
 
-        // Reserve undo-log slots up front before transitioning any source or destination layouts.
-        self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 1) catch return error.OutOfMemory;
+        // Reserve undo-log slots up front before transitioning any source or destination layouts
+        // (up to 2 per source image + 1 destination color + 1 destination depth).
+        self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 2) catch return error.OutOfMemory;
 
         const cb = try self.ensureRecording(diag);
 
@@ -1660,7 +1965,7 @@ pub const Backend = struct {
                     try self.cmdClearUndefinedImage(cb, src_id, s);
                 }
                 if (s.layout != .shader_read_only_optimal) {
-                    try self.recordImgLayoutUndo(src_id, s.layout);
+                    try self.recordImgLayoutUndo(src_id, s.layout, false);
                     self.cmdTransitionImage(cb, s.vk_image, s.layout, .shader_read_only_optimal, false);
                     s.layout = .shader_read_only_optimal;
                 }
@@ -1669,16 +1974,12 @@ pub const Backend = struct {
 
         // Begin render pass if not already active on `dst`.
         if (!self.in_render_pass) {
-            var rp_format: vk.Format = dst.vk_format;
-            var rp_fb: vk.Framebuffer = dst.framebuffer;
-            var rp_extent = vk.Extent2D{ .width = dst.internal_width, .height = dst.internal_height };
-            var load_op: vk.AttachmentLoadOp = .load;
-
             if (target_surf) |surf| {
                 const sc_img = surf.currentSwapchainImage() orelse return;
-                rp_format = surf.format;
-                rp_fb = sc_img.framebuffer;
-                rp_extent = surf.extent;
+                const rp_format = surf.format;
+                const rp_fb = sc_img.framebuffer;
+                const rp_extent = surf.extent;
+                var load_op: vk.AttachmentLoadOp = .load;
                 if (sc_img.layout != .color_attachment_optimal) {
                     const is_acquire = (sc_img.layout == .undefined);
                     self.cmdTransitionImage(cb, sc_img.image, sc_img.layout, .color_attachment_optimal, is_acquire);
@@ -1690,54 +1991,45 @@ pub const Backend = struct {
                 }
                 surf.drawn = true;
                 try self.addDrawnSurface(dst.surface_handle);
+
+                const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
+                    .format = rp_format,
+                    .load_op = load_op,
+                }, diag);
+
+                const clear_val = vk.ClearValue{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } };
+                const rp_begin = vk.RenderPassBeginInfo{
+                    .renderPass = rp,
+                    .framebuffer = rp_fb,
+                    .renderArea = .{
+                        .offset = .{ .x = 0, .y = 0 },
+                        .extent = rp_extent,
+                    },
+                    .clearValueCount = if (load_op == .clear) 1 else 0,
+                    .pClearValues = if (load_op == .clear) @ptrCast(&clear_val) else null,
+                };
+                self.dev.disp.vkCmdBeginRenderPass(cb, &rp_begin, .@"inline");
+
+                // Dynamic viewport with positive height (Vulkan FlipsY=false).
+                const vp = vk.Viewport{
+                    .x = 0,
+                    .y = 0,
+                    .width = @floatFromInt(rp_extent.width),
+                    .height = @floatFromInt(rp_extent.height),
+                    .minDepth = 0,
+                    .maxDepth = 1,
+                };
+                self.dev.disp.vkCmdSetViewport(cb, 0, 1, @ptrCast(&vp));
+
+                self.in_render_pass = true;
+                self.current_dst_id = dc.dst;
+                self.current_dst_is_screen = true;
+                self.current_dst_surface_handle = dst.surface_handle;
+                self.current_dst_extent = rp_extent;
+                self.cache.scissor_valid = false;
             } else {
-                if (dst.layout == .undefined) {
-                    try self.recordImgLayoutUndo(dc.dst, dst.layout);
-                    self.cmdTransitionImage(cb, dst.vk_image, .undefined, .color_attachment_optimal, false);
-                    dst.layout = .color_attachment_optimal;
-                    load_op = .clear;
-                } else if (dst.layout != .color_attachment_optimal) {
-                    try self.recordImgLayoutUndo(dc.dst, dst.layout);
-                    self.cmdTransitionImage(cb, dst.vk_image, dst.layout, .color_attachment_optimal, false);
-                    dst.layout = .color_attachment_optimal;
-                }
+                try self.beginOffscreenRenderPass(cb, dc.dst, dst, diag);
             }
-
-            const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
-                .format = rp_format,
-                .load_op = load_op,
-            }, diag);
-
-            const clear_val = vk.ClearValue{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } };
-            const rp_begin = vk.RenderPassBeginInfo{
-                .renderPass = rp,
-                .framebuffer = rp_fb,
-                .renderArea = .{
-                    .offset = .{ .x = 0, .y = 0 },
-                    .extent = rp_extent,
-                },
-                .clearValueCount = if (load_op == .clear) 1 else 0,
-                .pClearValues = if (load_op == .clear) @ptrCast(&clear_val) else null,
-            };
-            self.dev.disp.vkCmdBeginRenderPass(cb, &rp_begin, .@"inline");
-
-            // Dynamic viewport with positive height (Vulkan FlipsY=false).
-            const vp = vk.Viewport{
-                .x = 0,
-                .y = 0,
-                .width = @floatFromInt(rp_extent.width),
-                .height = @floatFromInt(rp_extent.height),
-                .minDepth = 0,
-                .maxDepth = 1,
-            };
-            self.dev.disp.vkCmdSetViewport(cb, 0, 1, @ptrCast(&vp));
-
-            self.in_render_pass = true;
-            self.current_dst_id = dc.dst;
-            self.current_dst_is_screen = dst.is_screen;
-            self.current_dst_surface_handle = dst.surface_handle;
-            self.current_dst_extent = rp_extent;
-            self.cache.scissor_valid = false;
         }
 
         // Bind graphics pipeline (skip if unchanged).
@@ -1749,6 +2041,8 @@ pub const Backend = struct {
             shader,
             dc.blend,
             dst.vk_format,
+            dst.has_depth,
+            dc.render_state,
             diag,
         );
         const pipe_handle: usize = @intCast(@backingInt(pipe));
@@ -1771,11 +2065,14 @@ pub const Backend = struct {
             self.dev.disp.vkCmdBindIndexBuffer(cb, self.current_ib, self.current_ib_offset, .uint32);
             self.vb_bound = true;
         }
+        self.shared.markBufferUsedInCb(self.current_vb);
+        if (self.current_ib != self.current_vb) {
+            self.shared.markBufferUsedInCb(self.current_ib);
+        }
 
         // Upload internal & user uniforms only when their versions change; bind straight
         // from the GPU-mapped shared upload arena when the payload already resides there.
         const ubo_align = @max(self.dev.props.limits.minUniformBufferOffsetAlignment, 16);
-        const frame = self.currentFrame();
 
         var internal_buf: vk.Buffer = undefined;
         var internal_off: u32 = undefined;
@@ -1891,6 +2188,10 @@ pub const Backend = struct {
             self.bound_src_views = src_views;
             self.has_bound_desc = true;
         }
+        self.shared.markBufferUsedInCb(internal_buf);
+        if (user_buf != internal_buf and user_buf != self.descs.dummy_ubo_buf) {
+            self.shared.markBufferUsedInCb(user_buf);
+        }
 
         // Emit indexed draws per scissor region.
         const max_w: i32 = @intCast(self.current_dst_extent.width);
@@ -1926,12 +2227,55 @@ pub const Backend = struct {
     }
 
     pub fn clearDepth(self: *Backend, id: u32, depth: f32, rect: abi.Rect, diag: *Diag) Error!void {
-        _ = self;
-        _ = id;
-        _ = depth;
-        _ = rect;
-        diag.set("vulkan: clearDepth is not yet implemented");
-        return error.Unsupported;
+        if (!(depth >= 0.0 and depth <= 1.0)) {
+            diag.set("vulkan: clearDepth depth must be finite in [0, 1]");
+            return error.InvalidArgument;
+        }
+        const img = self.images.get(id) catch {
+            diag.print("vulkan: clearDepth unknown image {d}", .{id});
+            return error.UnknownHandle;
+        };
+        if (!img.has_depth or img.is_screen) {
+            diag.print("vulkan: clearDepth called on image {d} without depth buffer", .{id});
+            return error.InvalidArgument;
+        }
+
+        const max_w: i32 = @intCast(img.internal_width);
+        const max_h: i32 = @intCast(img.internal_height);
+        const x0 = @max(rect.x0, 0);
+        const y0 = @max(rect.y0, 0);
+        const x1 = @min(rect.x1, max_w);
+        const y1 = @min(rect.y1, max_h);
+        if (x1 <= x0 or y1 <= y0) return;
+
+        _ = try self.readySlot(diag);
+
+        if (self.in_render_pass and self.current_dst_id != id) {
+            self.endRenderPass();
+        }
+
+        // Reserve undo slots for initial color/depth layout transitions before recording.
+        self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2) catch return error.OutOfMemory;
+
+        const cb = try self.ensureRecording(diag);
+        if (!self.in_render_pass) {
+            try self.beginOffscreenRenderPass(cb, id, img, diag);
+        }
+
+        const clear_att = vk.ClearAttachment{
+            .aspectMask = vk.ImageAspect.depth_bit,
+            .colorAttachment = 0,
+            .clearValue = .{ .depthStencil = .{ .depth = depth, .stencil = 0 } },
+        };
+        const clear_rect = vk.ClearRect{
+            .rect = .{
+                .offset = .{ .x = x0, .y = y0 },
+                .extent = .{ .width = @intCast(x1 - x0), .height = @intCast(y1 - y0) },
+            },
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        };
+        self.dev.disp.vkCmdClearAttachments(cb, 1, @ptrCast(&clear_att), 1, @ptrCast(&clear_rect));
     }
 
     pub fn setDamage(self: *Backend, surface_handle: u64, rects: ?[]align(4) const abi.Rect) Error!void {
@@ -1987,14 +2331,17 @@ pub const Backend = struct {
         }
 
         self.endRenderPass();
-        try self.readback.ensure(&self.dev, &self.mem, total_bytes, diag);
+        const frame = try self.readySlot(diag);
+
+        var rb = try self.readback.acquire(&self.dev, &self.mem, total_bytes, diag);
+        defer self.readback.release(&rb, &self.dev, &self.mem, self.readback_in_flight);
 
         const cb = try self.ensureRecording(diag);
         if (img.layout == .undefined) {
             try self.cmdClearUndefinedImage(cb, id, img);
         }
         if (img.layout != .transfer_src_optimal) {
-            try self.recordImgLayoutUndo(id, img.layout);
+            try self.recordImgLayoutUndo(id, img.layout, false);
             self.cmdTransitionImage(cb, img.vk_image, img.layout, .transfer_src_optimal, false);
             img.layout = .transfer_src_optimal;
         }
@@ -2029,7 +2376,7 @@ pub const Backend = struct {
                 cb,
                 img.vk_image,
                 .transfer_src_optimal,
-                self.readback.buffer,
+                rb.buf.buffer,
                 1,
                 @ptrCast(&copy_region),
             );
@@ -2040,7 +2387,7 @@ pub const Backend = struct {
         const readback_barrier = vk.BufferMemoryBarrier{
             .srcAccessMask = vk.Access.transfer_write_bit,
             .dstAccessMask = vk.Access.host_read_bit,
-            .buffer = self.readback.buffer,
+            .buffer = rb.buf.buffer,
             .offset = 0,
             .size = vk.WHOLE_SIZE,
         };
@@ -2063,7 +2410,6 @@ pub const Backend = struct {
         // Wait for all submitted work in the current frame slot to finish before reading back.
         // A failed post-submit wait leaves the readback buffer potentially in flight on the GPU,
         // so latch device-lost and keep `readback_in_flight` set for safe teardown.
-        const frame = self.currentFrame();
         for (frame.cmd_entries.items) |*entry| {
             if (entry.submitted) {
                 loader_mod.check(
@@ -2075,12 +2421,15 @@ pub const Backend = struct {
                     return err;
                 };
                 entry.submitted = false;
+                entry.submission_serial = 0;
             }
         }
         self.readback_in_flight = false;
+        self.refreshCompletedSerial();
+        self.reclaimCompletedSharedChunks();
 
-        try self.readback.invalidate(&self.dev, total_bytes, diag);
-        const mapped = self.readback.alloc.mapped orelse return error.Internal;
+        try rb.buf.invalidate(&self.dev, total_bytes, diag);
+        const mapped = rb.buf.alloc.mapped orelse return error.Internal;
 
         for (regions, 0..) |r, i| {
             if (r.dst_len == 0) continue;
@@ -2092,6 +2441,7 @@ pub const Backend = struct {
     }
 
     pub fn finishForcedFrame(self: *Backend, diag: *Diag) Error!void {
+        _ = try self.readySlot(diag);
         if (self.active_cb != null) {
             try self.submitActiveCommandBuffer(&.{}, diag);
         }
@@ -2103,6 +2453,8 @@ pub const Backend = struct {
             self.markDeviceLost();
             return err;
         };
+        self.markAllSubmissionsCompleted();
+        self.reclaimCompletedSharedChunks();
     }
 
     pub fn presentOnMainThread(self: *Backend, diag: *Diag) Error!void {
@@ -2144,6 +2496,7 @@ pub const Backend = struct {
     }
 
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
+        _ = try self.readySlot(diag);
         if (self.active_cb != null) {
             try self.submitActiveCommandBuffer(&.{}, diag);
         }
@@ -2151,23 +2504,32 @@ pub const Backend = struct {
             self.markDeviceLost();
             return err;
         };
-        for (self.frames[0..self.frames_in_flight]) |*f| {
+        self.markAllSubmissionsCompleted();
+        self.resetFrameBindings();
+        self.resetBindState();
+
+        for (0..self.frames_in_flight) |i| {
+            const f = &self.slot_store[i];
+            if (f.cmd_used > 0) {
+                loader_mod.check(
+                    self.dev.disp.vkResetCommandPool(self.dev.handle, f.cmd_pool, 0),
+                    diag,
+                    "vkResetCommandPool(trim)",
+                ) catch |err| {
+                    self.markDeviceLost();
+                    return err;
+                };
+                f.cmd_used = 0;
+            }
+            f.desc_pool.reset(&self.dev);
+            f.desc_dirty = false;
+            f.upload.trim(&self.dev, &self.mem);
             f.drainDeferred(self.gpa, &self.dev, &self.mem);
-            f.upload.reset(&self.dev, &self.mem, &self.shared_pool);
+            self.slot_ready[i] = true;
         }
-        self.shared_pool.deinit(.{ .dev = &self.dev, .mem = &self.mem });
-        if (self.shared_upload_chunk) |chunk| {
-            upload_mod.destroyChunk(&self.dev, &self.mem, chunk);
-            self.shared_upload_chunk = null;
-            self.shared_arena_id = 0;
-            self.markAllDescsDirty();
-        }
+
+        _ = self.shared.trim(&self.dev, &self.mem);
         self.readback.deinit(&self.dev, &self.mem);
-        self.current_vb = .null_handle;
-        self.current_vb_offset = 0;
-        self.current_ib = .null_handle;
-        self.current_ib_offset = 0;
-        self.vb_bound = false;
         _ = self.mem.reclaimAllEmptyBlocks();
     }
 
@@ -2195,6 +2557,9 @@ pub const Backend = struct {
             return error.OutOfMemory;
         }
 
+        _ = try self.readySlot(diag);
+        self.reclaimCompletedSharedChunks();
+
         const min_align = @max(
             self.dev.props.limits.optimalBufferCopyOffsetAlignment,
             self.dev.props.limits.minUniformBufferOffsetAlignment,
@@ -2203,27 +2568,16 @@ pub const Backend = struct {
         const alignment: u32 = std.math.ceilPowerOfTwoAssert(u32, @max(@as(u32, 16), raw_align));
         const capacity: u64 = memory_mod.alignUp(@max(min_bytes, upload_arena.default_size), 16);
 
-        const new_chunk = self.shared_pool.take(capacity) orelse
-            try upload_mod.createSharedChunk(&self.dev, &self.mem, capacity, diag);
-        errdefer upload_mod.destroyChunk(&self.dev, &self.mem, new_chunk);
-
-        const mapped_ptr = new_chunk.alloc.mapped orelse {
-            diag.set("vulkan: shared upload arena memory is not mapped");
-            return error.Internal;
-        };
-
-        if (self.shared_upload_chunk) |old_chunk| {
-            try self.currentFrame().upload.retireSharedChunk(self.gpa, old_chunk);
+        const res = try self.shared.rotate(self.gpa, &self.dev, &self.mem, capacity, diag);
+        if (res.rotated_old) {
             self.markAllDescsDirty();
         }
 
-        self.shared_upload_chunk = new_chunk;
-
         out_arena.* = .{
             .struct_size = @sizeOf(abi.UploadArena),
-            .arena_id = upload_arena.nextId(&self.shared_arena_id),
-            .ptr = mapped_ptr,
-            .capacity = new_chunk.capacity,
+            .arena_id = res.arena_id,
+            .ptr = res.chunk.alloc.mapped.?,
+            .capacity = res.chunk.capacity,
             .alignment = alignment,
             .flags = abi.arena_flag_gpu_mapped | abi.arena_flag_coherent,
             .row_pitch_alignment = 0,

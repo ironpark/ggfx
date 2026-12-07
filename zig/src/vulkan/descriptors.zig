@@ -13,7 +13,7 @@ const Error = errors.Error;
 // Matches internal/graphicsdriver/shaderlayout.go:
 //   set 0, binding 0:    UNIFORM_BUFFER_DYNAMIC (VERTEX | FRAGMENT) - 288B internal uniform
 //   set 0, binding 1..4: SAMPLED_IMAGE          (FRAGMENT)          - 4 source textures
-//   set 0, binding 5:    UNIFORM_BUFFER_DYNAMIC (FRAGMENT)          - user uniform
+//   set 0, binding 5:    UNIFORM_BUFFER_DYNAMIC (VERTEX | FRAGMENT) - user uniform
 pub const descriptor_set_index: u32 = 0;
 pub const internal_uniform_binding: u32 = 0;
 pub const texture_binding_base: u32 = 1;
@@ -190,6 +190,18 @@ pub const DescriptorPoolRing = struct {
         self.cache.clearRetainingCapacity();
     }
 
+    /// Removes any cached descriptor-set entries referencing `buf` without resetting
+    /// the underlying descriptor pools (safe when `buf` is destroyed mid-frame).
+    pub fn evictBuffer(self: *DescriptorPoolRing, buf: vk.Buffer) void {
+        if (buf == .null_handle or self.cache.count() == 0) return;
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            if (entry.key_ptr.internal_buf == buf or entry.key_ptr.user_buf == buf) {
+                self.cache.removeByPtr(entry.key_ptr);
+            }
+        }
+    }
+
     pub fn deinit(self: *DescriptorPoolRing, gpa: Allocator, dev: *const device_mod.Device) void {
         for (self.pools.items) |pool| {
             if (pool != .null_handle) {
@@ -249,7 +261,7 @@ pub const DescriptorManager = struct {
                 .binding = user_uniform_binding,
                 .descriptorType = .uniform_buffer_dynamic,
                 .descriptorCount = 1,
-                .stageFlags = vk.ShaderStage.fragment_bit,
+                .stageFlags = vk.ShaderStage.vertex_bit | vk.ShaderStage.fragment_bit,
             },
         };
 
