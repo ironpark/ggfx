@@ -26,8 +26,8 @@ import (
 
 // Limits of the resource table. Each value is an inclusive bound.
 const (
-	maxResources   = 65536     // resources of one connection
-	maxTotalBytes  = 1 << 30   // bytes of all resources of one connection
+	maxResources   = 65536     // resources of one family
+	maxTotalBytes  = 1 << 30   // bytes of all resources of one family
 	maxBufferBytes = 256 << 20 // largest buffer, in bytes
 	maxTextureSide = 8192      // largest texture width and height
 )
@@ -48,9 +48,11 @@ type resource struct {
 	data []byte       // the bytes of a buffer
 	buf  gpu3d.Buffer // nil before the first use
 	tex  gpu3d.Texture
+
+	holders int // decoders of the family that have the resource attached
 }
 
-// resourceTable holds the resources of one connection and the device that creates their GPU objects.
+// resourceTable holds the resources of one family and the device that creates their GPU objects.
 type resourceTable struct {
 	dev   gpu3d.Device
 	items map[uint32]*resource
@@ -62,16 +64,19 @@ func newResourceTable(dev gpu3d.Device) *resourceTable {
 	return &resourceTable{dev: dev, items: make(map[uint32]*resource)}
 }
 
+// errZeroHandle is the error for the handle 0 in RESOURCE_CREATE.
+var errZeroHandle = errors.New("virgl: resource 0: handle 0 is not allowed")
+
 // create adds the resource of a RESOURCE_CREATE message. It changes nothing when it returns an error.
 func (t *resourceTable) create(a vtest.ResourceArgs) error {
 	if a.Handle == 0 {
-		return errors.New("virgl: resource 0: handle 0 is not allowed")
+		return errZeroHandle
 	}
 	if _, ok := t.items[a.Handle]; ok {
 		return fmt.Errorf("virgl: resource %d: handle is already in use", a.Handle)
 	}
 	if len(t.items) >= maxResources {
-		return fmt.Errorf("virgl: resource %d: the connection holds %d resources, the limit is %d", a.Handle, len(t.items), maxResources)
+		return fmt.Errorf("virgl: resource %d: the family holds %d resources, the limit is %d", a.Handle, len(t.items), maxResources)
 	}
 	kind, err := validateArgs(a)
 	if err != nil {
@@ -146,9 +151,15 @@ func (t *resourceTable) get(x vtest.Transfer) ([]byte, error) {
 func (t *resourceTable) lookup(handle uint32) (*resource, error) {
 	r, ok := t.items[handle]
 	if !ok {
-		return nil, fmt.Errorf("virgl: resource %d: unknown handle", handle)
+		return nil, errUnknownResource(handle)
 	}
 	return r, nil
+}
+
+// errUnknownResource is the error for a handle that names no resource that the caller may use.
+// A decoder returns it for a resource of the family that is not attached to it, too.
+func errUnknownResource(handle uint32) error {
+	return fmt.Errorf("virgl: resource %d: unknown handle", handle)
 }
 
 // gpuBuffer returns the GPU buffer of a buffer resource. The first call creates the buffer and uploads the bytes.
@@ -220,12 +231,21 @@ func (t *resourceTable) transferRecord(x vtest.Transfer) (*resource, error) {
 	return r, nil
 }
 
-// size returns the bytes that the record counts against the total of its connection.
-func (r *resource) size() int64 {
-	if r.kind == kindBuffer {
-		return int64(r.args.Width)
+// texelBytes is the number of bytes that a color or depth record counts for each texel.
+const texelBytes = 4
+
+// sizeOf returns the bytes of a resource of the given kind and size. The table counts these bytes
+// against its total, and the layout of the resource reports them as the layer stride.
+func sizeOf(kind resourceKind, width, height uint32) int64 {
+	if kind == kindBuffer {
+		return int64(width)
 	}
-	return int64(r.args.Width) * int64(r.args.Height) * 4
+	return int64(width) * int64(height) * texelBytes
+}
+
+// size returns the bytes that the record counts against the total of its family.
+func (r *resource) size() int64 {
+	return sizeOf(r.kind, r.args.Width, r.args.Height)
 }
 
 // closeGPU closes the GPU objects of r and clears the references to them.

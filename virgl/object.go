@@ -25,19 +25,27 @@ import (
 	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
-// Limits of the object tables. Each value is an inclusive bound.
+// Limits of the object tables of one decoder. Each value is an inclusive bound.
 const (
-	maxSubContexts    = 64       // sub-contexts of one connection, sub-context 0 included
+	maxSubContexts    = 64       // sub-contexts of one decoder, sub-context 0 included
 	maxObjects        = 4096     // objects of one sub-context
-	maxConnObjects    = 8192     // objects of one connection
-	maxConnShaders    = 1024     // shader objects of one connection, complete or not
-	maxConnShaderText = 16 << 20 // announced bytes of the incomplete shaders of one connection
+	maxConnObjects    = 8192     // objects of one decoder
+	maxConnShaders    = 1024     // shader objects of one decoder, complete or not
+	maxConnShaderText = 16 << 20 // announced bytes of the incomplete shaders of one decoder
 	maxShaderText     = 1 << 20  // bytes of one shader text, zero byte included
 	maxShaderStage    = 5        // largest stage of BIND_SHADER
 	maxVertexElements = 16       // elements of one VERTEX_ELEMENTS object
 	maxVertexBuffer   = 15       // largest vertex buffer index
 	maxVertexOffset   = 2047     // largest element offset, in bytes
 	shaderContinue    = 1 << 31  // bit of the offset word that marks a continuation part
+)
+
+// Limits of the object tables of one family. Each value is an inclusive bound. A limit holds for the
+// sum of all decoders of the family, in addition to the limits of each decoder.
+const (
+	maxFamilyObjects    = 32768    // objects of one family
+	maxFamilyShaders    = 4096     // shader objects of one family, complete or not
+	maxFamilyShaderText = 64 << 20 // announced bytes of the incomplete shaders of one family
 )
 
 // Word counts of the objects, handle included. Each count comes from the header.
@@ -94,25 +102,47 @@ type samplerViewObject struct{}
 // samplerStateObject is a SAMPLER_STATE object. The decoder keeps none of its state.
 type samplerStateObject struct{}
 
-// objectCounts holds the share of the connection limits that the stored objects use.
+// objectCounts holds the share of the decoder limits that the stored objects use. The counts of a
+// decoder also add to the counts of its family, which hold the family limits.
 type objectCounts struct {
 	objects int // stored objects, shaders included
 	shaders int // shader objects, complete or not
 	text    int // announced lengths of the incomplete shaders, in bytes
+
+	family *objectCounts // the counts of the family, or nil
 }
 
 // add changes the counts by the share of one stored object. Pass +1 when the object is
 // stored and -1 when it is removed.
 func (k *objectCounts) add(v any, sign int) {
-	k.objects += sign
-	sh, ok := v.(*shaderObject)
-	if !ok {
-		return
+	sh, isShader := v.(*shaderObject)
+	for c := k; c != nil; c = c.family {
+		c.objects += sign
+		if !isShader {
+			continue
+		}
+		c.shaders += sign
+		if sh.shader == nil {
+			c.text += sign * sh.want
+		}
 	}
-	k.shaders += sign
-	if sh.shader == nil {
-		k.text += sign * sh.want
+}
+
+// addText changes the announced bytes of the incomplete shaders by n.
+func (k *objectCounts) addText(n int) {
+	for c := k; c != nil; c = c.family {
+		c.text += n
 	}
+}
+
+// release gives the whole share of the decoder back to its family and sets the counts to zero.
+func (k *objectCounts) release() {
+	if k.family != nil {
+		k.family.objects -= k.objects
+		k.family.shaders -= k.shaders
+		k.family.text -= k.text
+	}
+	k.objects, k.shaders, k.text = 0, 0, 0
 }
 
 // removeAll gives back the share of each object in objects.
@@ -125,7 +155,7 @@ func (k *objectCounts) removeAll(objects map[uint32]any) {
 // subContext holds the objects, the bound objects, and the render state of one sub-context.
 type subContext struct {
 	objects                                map[uint32]any
-	counts                                 *objectCounts                 // the connection totals
+	counts                                 *objectCounts                 // the totals of the decoder
 	blend, rasterizer, dsa, vertexElements uint32                        // bound handles, 0 is none
 	shaders                                [6]uint32                     // bound shader handles by stage
 	framebuffer                            struct{ color, depth uint32 } // surface handles, 0 is none
@@ -139,7 +169,7 @@ type subContext struct {
 	sampleMask                             uint32                // SET_SAMPLE_MASK, all ones until it is set
 }
 
-// contextTable holds the sub-contexts of one connection, the current one, and the connection totals.
+// contextTable holds the sub-contexts of one decoder, the current one, and the totals of the decoder.
 type contextTable struct {
 	subs    map[uint32]*subContext
 	current uint32
@@ -242,7 +272,7 @@ func countError(name string, args []uint32, want int) error {
 	return fmt.Errorf("virgl: %s handle %d: got %d words, want %d", name, args[0], len(args), want)
 }
 
-// verifyRoom fails when the current sub-context or the connection holds the most objects.
+// verifyRoom fails when the current sub-context, the decoder, or the family holds the most objects.
 func (c *subContext) verifyRoom(name string, handle uint32) error {
 	if len(c.objects) >= maxObjects {
 		return fmt.Errorf("virgl: %s handle %d: the sub-context holds %d objects, the limit is %d",
@@ -252,10 +282,14 @@ func (c *subContext) verifyRoom(name string, handle uint32) error {
 		return fmt.Errorf("virgl: %s handle %d: the connection holds %d objects, the limit is %d",
 			name, handle, c.counts.objects, maxConnObjects)
 	}
+	if f := c.counts.family; f != nil && f.objects >= maxFamilyObjects {
+		return fmt.Errorf("virgl: %s handle %d: the family holds %d objects, the limit is %d",
+			name, handle, f.objects, maxFamilyObjects)
+	}
 	return nil
 }
 
-// verifyShaderRoom fails when one more shader of length bytes would pass a connection limit.
+// verifyShaderRoom fails when one more shader of length bytes would pass a limit of the decoder or the family.
 func (c *subContext) verifyShaderRoom(handle uint32, length int) error {
 	if c.counts.shaders >= maxConnShaders {
 		return fmt.Errorf("virgl: SHADER handle %d: the connection holds %d shaders, the limit is %d",
@@ -264,6 +298,18 @@ func (c *subContext) verifyShaderRoom(handle uint32, length int) error {
 	if c.counts.text+length > maxConnShaderText {
 		return fmt.Errorf("virgl: SHADER handle %d: the incomplete shaders would announce %d bytes, the limit is %d",
 			handle, c.counts.text+length, maxConnShaderText)
+	}
+	f := c.counts.family
+	if f == nil {
+		return nil
+	}
+	if f.shaders >= maxFamilyShaders {
+		return fmt.Errorf("virgl: SHADER handle %d: the family holds %d shaders, the limit is %d",
+			handle, f.shaders, maxFamilyShaders)
+	}
+	if f.text+length > maxFamilyShaderText {
+		return fmt.Errorf("virgl: SHADER handle %d: the incomplete shaders of the family would announce %d bytes, the limit is %d",
+			handle, f.text+length, maxFamilyShaderText)
 	}
 	return nil
 }
@@ -514,7 +560,7 @@ func (c *subContext) finishShader(handle uint32, sh *shaderObject) error {
 		delete(c.objects, handle)
 		return fmt.Errorf("virgl: SHADER handle %d: %w", handle, err)
 	}
-	c.counts.text -= sh.want
+	c.counts.addText(-sh.want)
 	sh.shader = s
 	sh.text = nil
 	return nil

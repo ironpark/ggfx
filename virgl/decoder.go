@@ -35,6 +35,12 @@ const (
 	scissorWords     = 2  // minx | miny<<16 and maxx | maxy<<16 of one scissor
 )
 
+// Limits of one family. Each value is an inclusive bound.
+const (
+	defaultMaxDecoders = 64   // open decoders of one family when the caller sets no limit, the root included
+	maxFamilyPipelines = 1024 // cached pipelines of all decoders of one family
+)
+
 // anyWords is the upper bound of a wordRule that accepts any count above its lower bound.
 const anyWords = -1
 
@@ -65,11 +71,28 @@ var (
 	errNotSupported = errors.New("virgl: not supported")
 )
 
-// Decoder runs the requests of one connection on one device. Only the goroutine that calls
-// vtest.Serve may use it. Close does not close the device.
+// Decoder runs the requests of one guest context on one device.
+//
+// Each decoder belongs to a family. NewDecoder and NewDeviceDecoder return the root of a new family.
+// NewSibling adds a decoder for one more guest context. The decoders of a family share the device and
+// the table of resources. Each decoder has its own objects, sub-contexts, bound state, and pipelines.
+//
+// Attachment: a decoder reaches only the resources that are attached to it, as in virtio GPU.
+// CreateResource attaches the new resource to its decoder. Attach and Detach serve the import of a
+// resource by another context. A command, Put, Get, and UnrefResource give the error for an unknown
+// handle when the resource is not attached. UnrefResource removes the resource for the whole family.
+//
+// Limits: the limits of resources hold for the whole family. The limits of objects, shader text, and
+// pipelines hold for each decoder and for the whole family.
+//
+// Concurrency rule: one goroutine serves the whole family. The methods of every decoder of a family,
+// and the methods of their device, must run one at a time on that goroutine. Lock the goroutine to its
+// OS thread, because the Direct3D 11 device requires it. No decoder takes a lock, so two calls that
+// overlap corrupt the shared table. The goroutine that calls vtest.Serve is the goroutine of the family.
 type Decoder struct {
 	dev       gpu3d.Device
-	res       *resourceTable
+	res       *resourceView // the resources attached to this decoder
+	fam       *family       // shared by the family
 	ctx       *contextTable
 	v1, v2    []byte
 	pipelines map[pipelineKey]pipelineEntry // cached pipelines, closed by Close
@@ -78,19 +101,81 @@ type Decoder struct {
 	closed                   bool
 }
 
+// family is the state that a root decoder shares with its siblings.
+type family struct {
+	table       *resourceTable             // every resource of the family
+	views       map[*resourceView]struct{} // the attached resources of each open decoder
+	maxDecoders int                        // limit on the open decoders
+	closeDev    func()                     // closes the device after the resources, or nil when the caller owns the device
+	counts      objectCounts               // objects, shaders, and shader text of all decoders
+	pipelines   int                        // cached pipelines of all decoders
+	decoders    map[*Decoder]struct{}      // the open decoders, for the eviction of pipeline caches
+}
+
 var _ vtest.Backend = (*Decoder)(nil)
 
-// NewDecoder returns a decoder for one connection on dev. The capability sets come from the adapter name.
+// NewDecoder returns the root decoder of a new family on dev. The capability sets come from the adapter name.
+// The caller owns dev. Close does not close it. The family holds at most 64 open decoders.
 func NewDecoder(dev gpu3d.Device) *Decoder {
+	return newRoot(dev, nil, defaultMaxDecoders)
+}
+
+// familyLimit returns the limit on the open decoders of a family for an option value.
+// The value 0 selects the default.
+func familyLimit(maxDecoders int) (int, error) {
+	switch {
+	case maxDecoders < 0:
+		return 0, fmt.Errorf("virgl: the limit on decoders is %d, want 0 or more", maxDecoders)
+	case maxDecoders == 0:
+		return defaultMaxDecoders, nil
+	}
+	return maxDecoders, nil
+}
+
+// newRoot returns the root decoder of a new family on dev. The family holds at most maxDecoders
+// open decoders, and maxDecoders is at least 1. When closeDev is not nil, the last Close of the
+// family calls it after the resources are closed.
+func newRoot(dev gpu3d.Device, closeDev func(), maxDecoders int) *Decoder {
 	v1, v2 := Caps(dev.AdapterName())
-	return &Decoder{
+	f := &family{
+		table:       newResourceTable(dev),
+		views:       make(map[*resourceView]struct{}),
+		decoders:    make(map[*Decoder]struct{}),
+		maxDecoders: maxDecoders,
+		closeDev:    closeDev,
+	}
+	return f.newDecoder(dev, v1, v2)
+}
+
+// newDecoder returns a new open decoder of the family. It has no attached resource.
+func (f *family) newDecoder(dev gpu3d.Device, v1, v2 []byte) *Decoder {
+	ctx := newContextTable()
+	ctx.counts.family = &f.counts
+	d := &Decoder{
 		dev:       dev,
-		res:       newResourceTable(dev),
-		ctx:       newContextTable(),
+		res:       newResourceView(f),
+		fam:       f,
+		ctx:       ctx,
 		v1:        v1,
 		v2:        v2,
 		pipelines: make(map[pipelineKey]pipelineEntry),
 	}
+	f.decoders[d] = struct{}{}
+	return d
+}
+
+// NewSibling returns a decoder for one more guest context of the family of d.
+// The sibling shares the device and the table of resources of the family. It has its own objects,
+// sub-contexts, and pipelines, and it starts with no bound state and no attached resource.
+// The family has a limit on its open decoders. NewSibling fails after Close.
+func (d *Decoder) NewSibling() (*Decoder, error) {
+	if d.closed {
+		return nil, errClosed
+	}
+	if n := len(d.fam.views); n >= d.fam.maxDecoders {
+		return nil, fmt.Errorf("virgl: the family has %d open decoders, the limit is %d", n, d.fam.maxDecoders)
+	}
+	return d.fam.newDecoder(d.dev, d.v1, d.v2), nil
 }
 
 // Caps returns fresh copies of the capability sets.
@@ -98,7 +183,7 @@ func (d *Decoder) Caps() (v1, v2 []byte) {
 	return slices.Clone(d.v1), slices.Clone(d.v2)
 }
 
-// CreateResource adds a resource. It fails after Close.
+// CreateResource adds a resource and attaches it to d. It fails after Close.
 func (d *Decoder) CreateResource(r vtest.ResourceArgs) error {
 	if d.closed {
 		return errClosed
@@ -106,7 +191,10 @@ func (d *Decoder) CreateResource(r vtest.ResourceArgs) error {
 	return d.res.create(r)
 }
 
-// UnrefResource removes a resource and closes its GPU objects. It fails after Close.
+// UnrefResource removes a resource that is attached to d, for the whole family, and closes its GPU
+// objects. A resource that is not attached to d is an unknown handle. It fails after Close.
+// A worker calls it on a decoder that holds the resource. A resource that only importers hold
+// stays until they detach or close.
 func (d *Decoder) UnrefResource(handle uint32) error {
 	if d.closed {
 		return errClosed
@@ -114,7 +202,28 @@ func (d *Decoder) UnrefResource(handle uint32) error {
 	return d.res.unref(handle)
 }
 
-// Put writes data to a transfer. It fails after Close.
+// Attach attaches a resource of the family to d, as the import of the resource by another context.
+// The host program calls it for an import that the sandbox allows. A guest command cannot call it.
+// Attach of a resource that is already attached does nothing. A handle that names no resource gives
+// the error for an unknown handle. It fails after Close.
+func (d *Decoder) Attach(handle uint32) error {
+	if d.closed {
+		return errClosed
+	}
+	return d.res.attach(handle)
+}
+
+// Detach detaches a resource from d. The resource stays for the decoders that have it attached.
+// The last Detach of a resource removes it, as UnrefResource does. A resource that is not attached to
+// d is an unknown handle. It fails after Close.
+func (d *Decoder) Detach(handle uint32) error {
+	if d.closed {
+		return errClosed
+	}
+	return d.res.detach(handle)
+}
+
+// Put writes data to a transfer. The resource must be attached to d. It fails after Close.
 func (d *Decoder) Put(t vtest.Transfer, data []byte) error {
 	if d.closed {
 		return errClosed
@@ -122,7 +231,7 @@ func (d *Decoder) Put(t vtest.Transfer, data []byte) error {
 	return d.res.put(t, data)
 }
 
-// Get returns the bytes of a transfer. It fails after Close.
+// Get returns the bytes of a transfer. The resource must be attached to d. It fails after Close.
 func (d *Decoder) Get(t vtest.Transfer) ([]byte, error) {
 	if d.closed {
 		return nil, errClosed
@@ -130,14 +239,26 @@ func (d *Decoder) Get(t vtest.Transfer) ([]byte, error) {
 	return d.res.get(t)
 }
 
-// Close closes the pipelines and then the resources of the connection. A second call does nothing.
+// Close closes the pipelines of the decoder, gives back its share of the family limits, and detaches
+// its resources. A resource that no other decoder has attached is removed. The last open decoder of a
+// family also closes the device that NewDeviceDecoder made. A second call does nothing.
 func (d *Decoder) Close() {
 	if d.closed {
 		return
 	}
 	d.closed = true
 	d.closePipelines()
-	d.res.close()
+	delete(d.fam.decoders, d)
+	d.ctx.counts.release()
+	d.res.release()
+	if len(d.fam.views) > 0 {
+		return
+	}
+	d.fam.table.close()
+	if d.fam.closeDev != nil {
+		d.fam.closeDev()
+		d.fam.closeDev = nil
+	}
 }
 
 // Submit runs the commands of one SUBMIT_CMD message in order. It stops at the first error
