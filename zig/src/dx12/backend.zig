@@ -146,8 +146,9 @@ pub const Backend = struct {
     // Resource handle tables
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(pipeline.Shader) = .{},
-    surfaces: handles.HandleTable(Surface) = .{},
+    surfaces: handles.HandleTable(*Surface) = .{},
     surfaces_lock: sync.Mutex = .{},
+    present_snapshot: std.ArrayList(*Surface) = .empty,
 
     // Deferred disposal queues (reclaimed once corresponding frame fence completes)
     deferred_images: [max_frames]std.ArrayList(DeferredImage) = @splat(.empty),
@@ -408,7 +409,7 @@ pub const Backend = struct {
 
         caps.* = std.mem.zeroes(abi.DriverCaps);
         caps.struct_size = @sizeOf(abi.DriverCaps);
-        caps.backend = @intFromEnum(abi.Backend.dx12);
+        caps.backend = @backingInt(abi.Backend.dx12);
         caps.max_image_size = d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION;
         caps.flags = abi.cap_flips_y |
             abi.cap_needs_clearing_screen |
@@ -417,7 +418,7 @@ pub const Backend = struct {
         if (supports_dcomp) {
             caps.flags |= abi.cap_direct_composition;
         }
-        caps.shader_format = @intFromEnum(abi.ShaderFormat.hlsl);
+        caps.shader_format = @backingInt(abi.ShaderFormat.hlsl);
         caps.shader_version = 50;
         caps.color_space = if (opts.color_space != 0) opts.color_space else 1;
         caps.frames_in_flight = frames_in_flight;
@@ -494,14 +495,16 @@ pub const Backend = struct {
         // Release remaining live surfaces & swapchains.
         self.surfaces_lock.lock();
         for (self.surfaces.items.items) |*slot| {
-            if (slot.*) |*surf| {
+            if (slot.*) |surf| {
                 surf.deinit();
+                gpa.destroy(surf);
                 slot.* = null;
             }
         }
         self.surfaces.deinit(gpa);
         self.surfaces_lock.unlock();
         self.surfaces_lock.deinit();
+        self.present_snapshot.deinit(gpa);
 
         // Release shared upload arena, upload rings, readback buffer, dummy CBV, pipelines, descriptors.
         self.img_state_undo.deinit(gpa);
@@ -584,7 +587,8 @@ pub const Backend = struct {
             while (j > 0) {
                 j -= 1;
                 const u = self.surf_state_undo.items[j];
-                if (self.surfaces.getOpt(u.id)) |surf| {
+                if (self.surfaces.getOpt(u.id)) |slot| {
+                    const surf = slot.*;
                     surf.drawn = u.old_drawn;
                     if (surf.swapchain) |*sc| {
                         if (u.buf_idx < sc.buffer_count) {
@@ -639,53 +643,72 @@ pub const Backend = struct {
                 self.completed_frames += 1;
             },
             .present => {
-                // 1. Open the command list before mutating any tracked swapchain state so a
-                // failed reset cannot leave tracked states ahead of the GPU.
+                // 1. Pre-reserve snapshot capacity before executing the command list so
+                // Present() can run without holding surfaces_lock and cannot OOM post-submit.
+                var drawn_count: usize = 0;
+                self.surfaces_lock.lock();
+                for (self.surfaces.items.items) |slot| {
+                    if (slot) |surf| {
+                        if (surf.drawn) drawn_count += 1;
+                    }
+                }
+                self.surfaces_lock.unlock();
+
+                self.present_snapshot.ensureTotalCapacity(self.gpa, drawn_count) catch return error.OutOfMemory;
+                self.present_snapshot.clearRetainingCapacity();
+
                 var needs_present_barrier = false;
                 self.surfaces_lock.lock();
-                for (self.surfaces.items.items) |*slot| {
-                    if (slot.*) |*surf| {
+                for (self.surfaces.items.items) |slot| {
+                    if (slot) |surf| {
                         if (!surf.drawn) continue;
+                        self.present_snapshot.appendAssumeCapacity(surf);
                         if (surf.swapchain) |*sc| {
                             if (sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
                                 needs_present_barrier = true;
-                                break;
                             }
                         }
                     }
                 }
                 self.surfaces_lock.unlock();
 
+                // Open the command list before mutating any tracked swapchain state so a
+                // failed reset cannot leave tracked states ahead of the GPU.
                 if (needs_present_barrier) {
+                    // Validate every target back buffer before mutating any tracked state.
+                    for (self.present_snapshot.items) |surf| {
+                        if (surf.swapchain) |*sc| {
+                            if (sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
+                                _ = try sc.currentResource();
+                            }
+                        }
+                    }
+
                     try self.ensureCmdListOpen(diag);
 
                     var barriers: [16]d3d12.D3D12_RESOURCE_BARRIER = undefined;
                     var barrier_count: usize = 0;
 
-                    self.surfaces_lock.lock();
-                    for (self.surfaces.items.items) |*slot| {
-                        if (slot.*) |*surf| {
-                            if (!surf.drawn) continue;
-                            if (surf.swapchain) |*sc| {
-                                const cur_state = sc.currentState();
-                                if (cur_state != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
-                                    if (barrier_count == barriers.len) {
-                                        self.cmd_list.resourceBarrier(barriers[0..barrier_count]);
-                                        self.cmd_list_has_work = true;
-                                        barrier_count = 0;
-                                    }
-                                    barriers[barrier_count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
-                                        sc.currentResource(),
-                                        cur_state,
-                                        d3d12.D3D12_RESOURCE_STATE_PRESENT,
-                                    );
-                                    sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_PRESENT);
-                                    barrier_count += 1;
+                    for (self.present_snapshot.items) |surf| {
+                        if (surf.swapchain) |*sc| {
+                            const cur_state = sc.currentState();
+                            if (cur_state != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
+                                const res_ptr = try sc.currentResource();
+                                if (barrier_count == barriers.len) {
+                                    self.cmd_list.resourceBarrier(barriers[0..barrier_count]);
+                                    self.cmd_list_has_work = true;
+                                    barrier_count = 0;
                                 }
+                                barriers[barrier_count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
+                                    res_ptr,
+                                    cur_state,
+                                    d3d12.D3D12_RESOURCE_STATE_PRESENT,
+                                );
+                                sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_PRESENT);
+                                barrier_count += 1;
                             }
                         }
                     }
-                    self.surfaces_lock.unlock();
 
                     if (barrier_count > 0) {
                         self.cmd_list.resourceBarrier(barriers[0..barrier_count]);
@@ -698,23 +721,21 @@ pub const Backend = struct {
                     try self.closeAndExecuteCmdList(diag);
                 }
 
-                // 3. Present drawn swapchains (first visible waits for vsync; occluded ones run DXGI_PRESENT_TEST).
+                // 3. Present drawn swapchains with surfaces_lock completely released so blocking
+                // DXGI Present() cannot deadlock against window-thread message handling.
+                // Continue across remaining windows even if one Present fails.
                 var presented: u32 = 0;
                 var all_occluded = true;
                 var waited = false;
+                var first_present_err: ?Error = null;
+                var scratch_diag = Diag.none();
 
-                self.surfaces_lock.lock();
-                var present_err: ?Error = null;
-                for (self.surfaces.items.items) |*slot| {
-                    if (slot.*) |*surf| {
-                        if (!surf.drawn) continue;
-                        surf.drawn = false;
-                        if (surf.swapchain) |*sc| {
-                            const was_occluded = sc.occluded;
-                            const visible = sc.present(!waited, diag) catch |err| {
-                                present_err = err;
-                                break;
-                            };
+                for (self.present_snapshot.items) |surf| {
+                    surf.drawn = false;
+                    if (surf.swapchain) |*sc| {
+                        const was_occluded = sc.occluded;
+                        const target_diag = if (first_present_err == null) diag else &scratch_diag;
+                        if (sc.present(!waited, target_diag)) |visible| {
                             if (visible) {
                                 all_occluded = false;
                             }
@@ -722,13 +743,12 @@ pub const Backend = struct {
                                 waited = true;
                             }
                             presented += 1;
+                        } else |err| {
+                            if (first_present_err == null) {
+                                first_present_err = err;
+                            }
                         }
                     }
-                }
-                self.surfaces_lock.unlock();
-
-                if (present_err) |err| {
-                    return self.checkDeviceRemovedOr(err, "Present", diag);
                 }
 
                 if (presented > 0) {
@@ -738,9 +758,22 @@ pub const Backend = struct {
                 }
                 res.presented_surfaces = presented;
 
-                // 4. Signal current frame fence, advance frame_index, wait for next frame's fence.
-                try self.advanceFrameSlot(diag);
-                self.completed_frames += 1;
+                // 4. Always signal current frame fence and advance frame slot for the already
+                // executed command list, even if one of multiple windows failed Present().
+                const adv_diag = if (first_present_err == null) diag else &scratch_diag;
+                const adv_res = self.advanceFrameSlot(adv_diag);
+                if (adv_res) |_| {
+                    self.completed_frames += 1;
+                } else |adv_err| {
+                    if (first_present_err) |p_err| {
+                        return self.checkDeviceRemovedOr(p_err, "Present", diag);
+                    }
+                    return adv_err;
+                }
+
+                if (first_present_err) |p_err| {
+                    return self.checkDeviceRemovedOr(p_err, "Present", diag);
+                }
             },
         }
 
@@ -873,27 +906,25 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
 
-        // Inspect surface state under surfaces_lock.
+        // Look up the heap-pinned *Surface under surfaces_lock, then release the lock before
+        // invoking DXGI CreateSwapChain / ResizeBuffers (which may dispatch Win32 messages).
         self.surfaces_lock.lock();
-        const surf_check = self.surfaces.getOpt(surface_id);
-        if (surf_check == null) {
+        const surf_opt = self.surfaces.getOpt(surface_id);
+        const surf: *Surface = if (surf_opt) |slot| slot.* else {
             self.surfaces_lock.unlock();
             diag.print("directx: unknown surface_id {d}", .{surface_id});
             return error.UnknownHandle;
-        }
-        const hwnd = surf_check.?.hwnd;
-        const has_sc = surf_check.?.swapchain != null;
-        const can_reuse = if (surf_check.?.swapchain) |*sc| sc.canReuseBuffers(w, h) else false;
+        };
         self.surfaces_lock.unlock();
 
-        if (!has_sc) {
+        if (surf.swapchain == null) {
             const sc = try swapchain_mod.SwapChain.create(
                 self.device,
                 self.factory4,
                 self.cmd_queue,
                 &self.dcomp_lib,
                 &self.user32_lib,
-                hwnd,
+                surf.hwnd,
                 w,
                 h,
                 self.frames_in_flight,
@@ -901,19 +932,10 @@ pub const Backend = struct {
                 self.descriptors.rtv_size,
                 diag,
             );
-            self.surfaces_lock.lock();
-            if (self.surfaces.getOpt(surface_id)) |surf| {
-                surf.swapchain = sc;
-                surf.screen_image_id = id;
-                surf.drawn = false;
-            } else {
-                self.surfaces_lock.unlock();
-                var tmp = sc;
-                tmp.deinit();
-                return error.UnknownHandle;
-            }
-            self.surfaces_lock.unlock();
-        } else if (!can_reuse) {
+            surf.swapchain = sc;
+            surf.screen_image_id = id;
+            surf.drawn = false;
+        } else if (!surf.swapchain.?.canReuseBuffers(w, h)) {
             // Resize requires GPU idle and all references to back buffers released.
             if (self.cmd_list_open) {
                 try self.closeAndExecuteCmdList(diag);
@@ -924,29 +946,13 @@ pub const Backend = struct {
             self.allocator_needs_reset[self.frame_index] = true;
             self.bound_rtv = 0;
 
-            self.surfaces_lock.lock();
-            const resize_res: Error!void = if (self.surfaces.getOpt(surface_id)) |surf| blk: {
-                if (surf.swapchain) |*sc| {
-                    break :blk sc.resize(self.device, w, h, diag);
-                }
-                break :blk error.Internal;
-            } else error.UnknownHandle;
-            if (resize_res) |_| {
-                if (self.surfaces.getOpt(surface_id)) |surf| {
-                    surf.screen_image_id = id;
-                    surf.drawn = false;
-                }
-            } else |err| {
-                self.surfaces_lock.unlock();
-                return err;
-            }
-            self.surfaces_lock.unlock();
+            surf.swapchain.?.resize(self.device, w, h, diag) catch |err| {
+                return self.checkDeviceRemovedOr(err, "ResizeBuffers", diag);
+            };
+            surf.screen_image_id = id;
+            surf.drawn = false;
         } else {
-            self.surfaces_lock.lock();
-            if (self.surfaces.getOpt(surface_id)) |surf| {
-                surf.screen_image_id = id;
-            }
-            self.surfaces_lock.unlock();
+            surf.screen_image_id = id;
         }
 
         try self.images.put(self.gpa, id, .{
@@ -972,7 +978,8 @@ pub const Backend = struct {
         const img = try self.images.remove(id);
         if (img.is_screen) {
             self.surfaces_lock.lock();
-            if (self.surfaces.getOpt(img.surface_id)) |surf| {
+            if (self.surfaces.getOpt(img.surface_id)) |slot| {
+                const surf = slot.*;
                 if (surf.screen_image_id == id) {
                     surf.screen_image_id = 0;
                     surf.drawn = false;
@@ -1026,13 +1033,14 @@ pub const Backend = struct {
         };
 
         self.surfaces_lock.lock();
-        var surf = self.surfaces.remove(id) catch |err| {
+        const surf = self.surfaces.remove(id) catch |err| {
             self.surfaces_lock.unlock();
             return err;
         };
         self.surfaces_lock.unlock();
 
         surf.deinit();
+        self.gpa.destroy(surf);
         self.bound_rtv = 0;
     }
 
@@ -1249,13 +1257,18 @@ pub const Backend = struct {
         if (dst.is_screen) {
             self.surfaces_lock.lock();
             const surf_opt = self.surfaces.getOpt(dst.surface_id);
-            if (surf_opt == null or surf_opt.?.swapchain == null) {
+            if (surf_opt == null or surf_opt.?.*.swapchain == null) {
                 self.surfaces_lock.unlock();
                 diag.print("directx: screen image surface {d} has no swapchain", .{dst.surface_id});
                 return error.SurfaceLost;
             }
-            const surf = surf_opt.?;
+            const surf = surf_opt.?.*;
             const sc = &surf.swapchain.?;
+            dst_res = sc.currentResource() catch |err| {
+                self.surfaces_lock.unlock();
+                diag.print("directx: screen image surface {d} has no valid back buffer", .{dst.surface_id});
+                return err;
+            };
             const cur_state = sc.currentState();
             const old_drawn = surf.drawn;
             const buf_idx = sc.back_buffer_index;
@@ -1268,7 +1281,6 @@ pub const Backend = struct {
                 });
             }
             surf.drawn = true;
-            dst_res = sc.currentResource();
             dst_rtv = sc.currentRtvHandle();
             if (cur_state != d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 barriers[barrier_count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
@@ -1640,7 +1652,7 @@ pub const Backend = struct {
             diag.set("directx: a transparent surface is not supported");
             return error.Unsupported;
         }
-        const kind: abi.SurfaceKind = @enumFromInt(desc.kind);
+        const kind: abi.SurfaceKind = @fromBackingInt(@intCast(desc.kind));
         if (kind != .hwnd) {
             diag.print("directx: NewSurface needs SurfaceKindHWND, got {d}", .{desc.kind});
             return error.InvalidArgument;
@@ -1651,16 +1663,18 @@ pub const Backend = struct {
         }
         const hwnd: win32.HWND = @ptrFromInt(@as(usize, @intCast(desc.handle1)));
 
+        const surf = self.gpa.create(Surface) catch return error.OutOfMemory;
+        errdefer self.gpa.destroy(surf);
+        surf.* = .{ .hwnd = hwnd };
+
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
-        try self.surfaces.put(self.gpa, id, .{
-            .hwnd = hwnd,
-        });
+        try self.surfaces.put(self.gpa, id, surf);
 
         caps.* = .{
             .struct_size = @sizeOf(abi.SurfaceCaps),
             .flags = abi.surface_cap_flips_y,
-            .native_format = @intFromEnum(abi.NativeFormat.bgra8),
+            .native_format = @backingInt(abi.NativeFormat.bgra8),
             .reserved = 0,
         };
     }
@@ -1914,6 +1928,7 @@ pub const Backend = struct {
     }
 
     fn formatDeviceRemoved(self: *Backend, reason: win32.HRESULT, op_name: []const u8, diag: *Diag) Error {
+        self.markDeviceLost();
         if (self.dred_enabled) {
             if (com.queryInterface(d3d12.ID3D12DeviceRemovedExtendedData, self.device, &d3d12.IID_ID3D12DeviceRemovedExtendedData)) |dred| {
                 defer _ = dred.release();

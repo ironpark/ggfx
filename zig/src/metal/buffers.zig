@@ -34,90 +34,170 @@ pub inline fn nextPowerOf2(n: usize) usize {
     return std.math.ceilPowerOfTwo(usize, n) catch n;
 }
 
-pub const PooledBuffer = struct {
-    buf: mtl.Buffer,
-    frame: u64,
-};
+/// Number of power-of-two size buckets tracked via a `u64` occupancy bitmask.
+pub const num_buckets: usize = 64;
 
-/// Power-of-two Metal buffer pool matching Go `bufferpool_darwin.go`.
-pub const BufferPool = struct {
-    bufs: std.ArrayList(PooledBuffer) = .empty,
-    bytes: usize = 0,
+pub inline fn bucketForLength(length: usize) u6 {
+    const n: usize = @max(length, 1);
+    return @intCast(std.math.log2_int(usize, n));
+}
 
-    pub fn deinit(self: *BufferPool, gpa: Allocator) void {
-        for (self.bufs.items) |entry| {
-            entry.buf.release();
-        }
-        self.bufs.deinit(gpa);
-        self.bytes = 0;
-    }
+pub inline fn bitRangeMask(lo: u6, hi: u6) u64 {
+    if (lo > hi) return 0;
+    const hi_mask: u64 = if (hi == 63) std.math.maxInt(u64) else (@as(u64, 1) << (hi + 1)) - 1;
+    const lo_mask: u64 = (@as(u64, 1) << lo) - 1;
+    return hi_mask & ~lo_mask;
+}
 
-    pub fn put(self: *BufferPool, gpa: Allocator, buf: mtl.Buffer, frame: u64) void {
-        if (buf.isNull()) return;
-        self.bufs.append(gpa, .{ .buf = buf, .frame = frame }) catch {
-            // OOM while pooling: release immediately rather than leaking the Metal buffer.
-            buf.release();
-            return;
+pub fn GenericBufferPool(comptime Buf: type) type {
+    return struct {
+        const Self = @This();
+
+        pub const Entry = struct {
+            buf: Buf,
+            frame: u64,
         };
-        self.bytes += buf.length;
-    }
 
-    pub fn get(self: *BufferPool, length: usize) ?mtl.Buffer {
-        const pow2 = nextPowerOf2(length);
-        const scaled = std.math.mul(usize, pow2, max_buffer_waste) catch std.math.maxInt(usize);
-        const limit = @max(scaled, min_reused_buffer_bytes);
+        buckets: [num_buckets]std.ArrayList(Entry) = @splat(.empty),
+        non_empty_mask: u64 = 0,
+        count: usize = 0,
+        bytes: usize = 0,
 
-        var best: ?usize = null;
-        for (self.bufs.items, 0..) |b, i| {
-            if (b.buf.length < length or b.buf.length > limit) continue;
-            if (best == null or b.buf.length < self.bufs.items[best.?].buf.length) {
-                best = i;
-            }
-        }
-        const idx = best orelse return null;
-        const chosen = self.bufs.items[idx].buf;
-        self.removeSwap(idx);
-        return chosen;
-    }
-
-    pub fn evict(self: *BufferPool, frame: u64) void {
-        var newest: u64 = 0;
-        var i: usize = 0;
-        while (i < self.bufs.items.len) {
-            const b = self.bufs.items[i];
-            if (frame > b.frame and (frame - b.frame) > max_idle_buffer_frames) {
-                b.buf.release();
-                self.removeSwap(i);
-                continue;
-            }
-            if (b.frame > newest) newest = b.frame;
-            i += 1;
-        }
-
-        while (self.bytes > max_pooled_buffer_bytes or self.bufs.items.len > max_pooled_buffers) {
-            var victim: ?usize = null;
-            for (self.bufs.items, 0..) |b, idx| {
-                if (b.frame == newest) continue;
-                if (victim == null) {
-                    victim = idx;
-                    continue;
+        pub fn deinit(self: *Self, gpa: Allocator) void {
+            for (&self.buckets) |*bucket| {
+                for (bucket.items) |entry| {
+                    entry.buf.release();
                 }
-                const v = self.bufs.items[victim.?];
-                if (b.frame < v.frame or (b.frame == v.frame and b.buf.length > v.buf.length)) {
-                    victim = idx;
+                bucket.deinit(gpa);
+            }
+            self.non_empty_mask = 0;
+            self.count = 0;
+            self.bytes = 0;
+        }
+
+        pub fn put(self: *Self, gpa: Allocator, buf: Buf, frame: u64) void {
+            if (buf.isNull() or buf.length == 0) return;
+            const b = bucketForLength(buf.length);
+            self.buckets[b].append(gpa, .{ .buf = buf, .frame = frame }) catch {
+                // OOM while pooling: release immediately rather than leaking the Metal buffer.
+                buf.release();
+                return;
+            };
+            self.non_empty_mask |= (@as(u64, 1) << b);
+            self.count += 1;
+            self.bytes += buf.length;
+        }
+
+        /// O(1) best-fit lookup across 64 power-of-two size buckets using `u64` bitmask + `@ctz`.
+        pub fn get(self: *Self, length: usize) ?Buf {
+            if (self.non_empty_mask == 0) return null;
+            const req = @max(length, 1);
+            const pow2 = nextPowerOf2(req);
+            if (pow2 < req) {
+                return self.popMatchingFromBucket(63, req, std.math.maxInt(usize));
+            }
+            const scaled = std.math.mul(usize, pow2, max_buffer_waste) catch std.math.maxInt(usize);
+            const limit = @max(scaled, min_reused_buffer_bytes);
+
+            const min_b = bucketForLength(pow2);
+            const max_b = bucketForLength(limit);
+            var candidates = self.non_empty_mask & bitRangeMask(min_b, max_b);
+            while (candidates != 0) {
+                const b: u6 = @intCast(@ctz(candidates));
+                if (self.popMatchingFromBucket(b, req, limit)) |chosen| {
+                    return chosen;
+                }
+                candidates &= candidates - 1;
+            }
+            return null;
+        }
+
+        pub fn evict(self: *Self, frame: u64) void {
+            var newest: u64 = 0;
+            var mask = self.non_empty_mask;
+            while (mask != 0) : (mask &= mask - 1) {
+                const b: u6 = @intCast(@ctz(mask));
+                const list = &self.buckets[b];
+                var i: usize = 0;
+                while (i < list.items.len) {
+                    const entry = list.items[i];
+                    if (frame > entry.frame and (frame - entry.frame) > max_idle_buffer_frames) {
+                        entry.buf.release();
+                        self.removeSwapInBucket(b, i);
+                        continue;
+                    }
+                    if (entry.frame > newest) newest = entry.frame;
+                    i += 1;
                 }
             }
-            const vi = victim orelse break;
-            self.bufs.items[vi].buf.release();
-            self.removeSwap(vi);
-        }
-    }
 
-    fn removeSwap(self: *BufferPool, idx: usize) void {
-        self.bytes -= self.bufs.items[idx].buf.length;
-        _ = self.bufs.swapRemove(idx);
-    }
-};
+            while (self.bytes > max_pooled_buffer_bytes or self.count > max_pooled_buffers) {
+                var victim_bucket: ?u6 = null;
+                var victim_idx: usize = 0;
+                var victim_frame: u64 = 0;
+                var victim_len: usize = 0;
+
+                var m = self.non_empty_mask;
+                while (m != 0) : (m &= m - 1) {
+                    const b: u6 = @intCast(@ctz(m));
+                    for (self.buckets[b].items, 0..) |entry, idx| {
+                        if (entry.frame == newest) continue;
+                        if (victim_bucket == null or
+                            entry.frame < victim_frame or
+                            (entry.frame == victim_frame and entry.buf.length > victim_len))
+                        {
+                            victim_bucket = b;
+                            victim_idx = idx;
+                            victim_frame = entry.frame;
+                            victim_len = entry.buf.length;
+                        }
+                    }
+                }
+                const vb = victim_bucket orelse break;
+                self.buckets[vb].items[victim_idx].buf.release();
+                self.removeSwapInBucket(vb, victim_idx);
+            }
+        }
+
+        fn popMatchingFromBucket(self: *Self, b: u6, min_len: usize, max_len: usize) ?Buf {
+            const list = &self.buckets[b];
+            if (list.items.len == 0) return null;
+            // Fast path: power-of-two buffers in bucket `b` all share exact length `1 << b`.
+            const last_idx = list.items.len - 1;
+            const last = list.items[last_idx].buf;
+            if (last.length >= min_len and last.length <= max_len) {
+                self.removeSwapInBucket(b, last_idx);
+                return last;
+            }
+            // Fallback for non-power-of-two buffers: pick smallest valid entry in this bucket.
+            var best: ?usize = null;
+            for (list.items, 0..) |entry, i| {
+                if (entry.buf.length < min_len or entry.buf.length > max_len) continue;
+                if (best == null or entry.buf.length < list.items[best.?].buf.length) {
+                    best = i;
+                }
+            }
+            const idx = best orelse return null;
+            const chosen = list.items[idx].buf;
+            self.removeSwapInBucket(b, idx);
+            return chosen;
+        }
+
+        fn removeSwapInBucket(self: *Self, b: u6, idx: usize) void {
+            const list = &self.buckets[b];
+            self.bytes -= list.items[idx].buf.length;
+            self.count -= 1;
+            _ = list.swapRemove(idx);
+            if (list.items.len == 0) {
+                self.non_empty_mask &= ~(@as(u64, 1) << b);
+            }
+        }
+    };
+}
+
+/// 64-bucket bitmask power-of-two Metal buffer pool matching Go `bufferpool_darwin.go`.
+pub const BufferPool = GenericBufferPool(mtl.Buffer);
+pub const PooledBuffer = BufferPool.Entry;
 
 /// Command buffers and transient GPU buffers owned by a single in-flight frame.
 pub const FrameResources = struct {
@@ -295,10 +375,10 @@ pub const ResourceRing = struct {
         for (self.in_flight.items) |r| {
             for (r.cbs.items) |cb| {
                 const st = cb.status();
-                const raw = @intFromEnum(st);
+                const raw = @backingInt(st);
                 // Only wait if committed/scheduled (not_enqueued would hang forever).
-                if (raw >= @intFromEnum(mtl.CommandBufferStatus.committed) and
-                    raw < @intFromEnum(mtl.CommandBufferStatus.completed))
+                if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
+                    raw < @backingInt(mtl.CommandBufferStatus.completed))
                 {
                     cb.waitUntilCompleted();
                 }
@@ -317,9 +397,9 @@ pub const ResourceRing = struct {
             }
             var all_done = true;
             for (r.cbs.items) |cb| {
-                const raw = @intFromEnum(cb.status());
-                if (raw >= @intFromEnum(mtl.CommandBufferStatus.committed) and
-                    raw < @intFromEnum(mtl.CommandBufferStatus.completed))
+                const raw = @backingInt(cb.status());
+                if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
+                    raw < @backingInt(mtl.CommandBufferStatus.completed))
                 {
                     all_done = false;
                     break;
@@ -344,3 +424,78 @@ pub const ResourceRing = struct {
         self.unused_buffers.evict(self.frame);
     }
 };
+
+test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
+    const Tracker = struct {
+        var released_count: usize = 0;
+        var released_bytes: usize = 0;
+    };
+    const MockBuf = struct {
+        id: usize = 0,
+        length: usize = 0,
+
+        pub fn isNull(self: @This()) bool {
+            return self.id == 0;
+        }
+
+        pub fn release(self: @This()) void {
+            Tracker.released_count += 1;
+            Tracker.released_bytes += self.length;
+        }
+    };
+    Tracker.released_count = 0;
+    Tracker.released_bytes = 0;
+
+    // Bitmask & bucket index helpers.
+    try std.testing.expectEqual(@as(u6, 0), bucketForLength(1));
+    try std.testing.expectEqual(@as(u6, 4), bucketForLength(16));
+    try std.testing.expectEqual(@as(u6, 16), bucketForLength(64 << 10));
+    try std.testing.expectEqual(@as(u64, 0), bitRangeMask(10, 9));
+    try std.testing.expectEqual(@as(u64, @as(u64, 1) << 63), bitRangeMask(63, 63));
+    try std.testing.expectEqual(std.math.maxInt(u64), bitRangeMask(0, 63));
+
+    const TestPool = GenericBufferPool(MockBuf);
+    var pool: TestPool = .{};
+    defer pool.deinit(std.testing.allocator);
+
+    // Populate several power-of-two buckets.
+    pool.put(std.testing.allocator, .{ .id = 1, .length = 4 << 10 }, 1);
+    pool.put(std.testing.allocator, .{ .id = 2, .length = 64 << 10 }, 1);
+    pool.put(std.testing.allocator, .{ .id = 3, .length = 128 << 10 }, 1);
+    pool.put(std.testing.allocator, .{ .id = 4, .length = 512 << 10 }, 1);
+    pool.put(std.testing.allocator, .{ .id = 5, .length = 2 << 20 }, 1);
+    try std.testing.expectEqual(@as(usize, 5), pool.count);
+
+    // Small request prefers smallest fitting bucket (4 KiB), then falls back up to 64 KiB floor.
+    const b1 = pool.get(3000).?;
+    try std.testing.expectEqual(@as(usize, 1), b1.id);
+    const b2 = pool.get(3000).?;
+    try std.testing.expectEqual(@as(usize, 2), b2.id);
+    // 128 KiB exceeds min_reused_buffer_bytes (64 KiB) and 4*4KiB waste limit -> must NOT match.
+    try std.testing.expect(pool.get(3000) == null);
+
+    // 128 KiB request can reuse 128 KiB, then 512 KiB (4x waste), but NOT 2 MiB (16x waste).
+    const b3 = pool.get(128 << 10).?;
+    try std.testing.expectEqual(@as(usize, 3), b3.id);
+    const b4 = pool.get(128 << 10).?;
+    try std.testing.expectEqual(@as(usize, 4), b4.id);
+    try std.testing.expect(pool.get(128 << 10) == null);
+
+    // Idle eviction after max_idle_buffer_frames (frame 1 -> evict at frame 122).
+    pool.evict(1 + max_idle_buffer_frames);
+    try std.testing.expectEqual(@as(usize, 1), pool.count); // still retained at exact boundary
+    pool.evict(1 + max_idle_buffer_frames + 1);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+    try std.testing.expectEqual(@as(u64, 0), pool.non_empty_mask);
+    try std.testing.expectEqual(@as(usize, 1), Tracker.released_count);
+    try std.testing.expectEqual(@as(usize, 2 << 20), Tracker.released_bytes);
+
+    // Budget eviction: exceed 64 MiB across older frame 10 vs newest frame 11.
+    pool.put(std.testing.allocator, .{ .id = 10, .length = 32 << 20 }, 10);
+    pool.put(std.testing.allocator, .{ .id = 11, .length = 16 << 20 }, 10);
+    pool.put(std.testing.allocator, .{ .id = 12, .length = 32 << 20 }, 11);
+    pool.evict(12);
+    // Largest buffer from oldest frame (32 MiB @ frame 10) should be evicted first, leaving 48 MiB <= 64 MiB.
+    try std.testing.expectEqual(@as(usize, 48 << 20), pool.bytes);
+    try std.testing.expectEqual(@as(usize, 2), pool.count);
+}

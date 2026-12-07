@@ -41,6 +41,10 @@ pub const LayerSurface = struct {
         self.drawable_size_dirty = true;
     }
 
+    pub fn markDrawableSizeDirty(self: *LayerSurface) void {
+        self.drawable_size_dirty = true;
+    }
+
     pub fn dropDrawables(self: *LayerSurface) void {
         self.ml.setDrawableSize(1, 1);
         self.drawables_dropped.store(true, .release);
@@ -70,7 +74,7 @@ pub const LayerSurface = struct {
             ring.waitAllInFlight();
         }
 
-        if (main_thread_mode == @intFromEnum(abi.MainThreadMode.dispatch)) {
+        if (main_thread_mode == @backingInt(abi.MainThreadMode.dispatch)) {
             var ctx = SetTxCtx{ .ml = self.ml, .enabled = want };
             objc.dispatchSyncMain(&ctx, setTxOnMain);
         } else {
@@ -98,7 +102,7 @@ pub const LayerSurface = struct {
 
         if (self.drawable_width == 0 or self.drawable_height == 0) return;
 
-        if (live_resizing and main_thread_mode == @intFromEnum(abi.MainThreadMode.dispatch)) {
+        if (live_resizing and main_thread_mode == @backingInt(abi.MainThreadMode.dispatch)) {
             var ctx = SetSizeCtx{
                 .ml = self.ml,
                 .w = self.drawable_width,

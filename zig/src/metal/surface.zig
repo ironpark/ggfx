@@ -48,6 +48,18 @@ pub const MainPresentItem = struct {
     }
 };
 
+/// Tracks how the currently pending drawable was initialized relative to `last`,
+/// matching Go Metal's 3-state `drawableState` machine (`graphics_darwin.go`).
+pub const DrawableState = enum {
+    /// Drawable started fresh (not kept) or spanned a non-presenting frame boundary.
+    fresh,
+    /// Drawable started from `last` (copied or covered by full damage) in a single frame.
+    from_last,
+    /// `Kept()` told the caller it started from `last`, but `startFrom` could not copy `last`
+    /// (window hidden or size mismatch); must never be recorded as `last` on present.
+    incomplete,
+};
+
 /// Presentation target bound to an NSView.
 /// Always heap-allocated and pinned in memory (CVDisplayLink holds `&self.display_link.fence`).
 pub const Surface = struct {
@@ -70,11 +82,16 @@ pub const Surface = struct {
     drawable_tex: mtl.Texture = .{},
     chained: bool = false,
     cleared: bool = false,
+    /// `cleared` state already committed to the GPU via `cb.commit()`.
+    committed_cleared: bool = false,
+    /// True while the pending drawable/chained slot was acquired in the current uncommitted CB.
+    batch_acquired: bool = false,
 
     // Kept / damage state protected by `mu` (accessed from frame goroutine and render thread).
     mu: sync.Mutex = .{},
     last: mtl.Texture = .{},
     keep: bool = false,
+    pending_state: DrawableState = .fresh,
     damage: std.ArrayList(abi.Rect) = .empty,
     damaged: bool = false,
     last_damage: std.ArrayList(abi.Rect) = .empty,
@@ -116,19 +133,16 @@ pub const Surface = struct {
     }
 
     pub fn deinit(self: *Surface, gpa: Allocator) void {
+        self.discardPending();
+
         self.mu.lock();
         self.forgetLastLocked();
+        self.keep = false;
+        self.pending_state = .fresh;
         self.damage.deinit(gpa);
         self.last_damage.deinit(gpa);
         self.mu.unlock();
         self.mu.deinit();
-
-        if (!self.drawable.isNull()) {
-            self.drawable.release();
-            self.drawable = .{};
-            self.drawable_tex = .{};
-        }
-        self.chained = false;
 
         if (self.swap_chain) |*sc| {
             sc.release();
@@ -139,6 +153,93 @@ pub const Surface = struct {
             ls.release();
             self.layer_surf = null;
         }
+    }
+
+    /// Drops any acquired-but-unpresented drawable or swap-chain slot (including resetting `sc.drawing`).
+    /// Must run on the rendering thread; callers flush any active render encoder targeting this surface first.
+    pub fn discardPending(self: *Surface) void {
+        if (self.chained) {
+            if (self.swap_chain) |*sc| {
+                sc.discardDrawing();
+            }
+            self.chained = false;
+            self.drawable_tex = .{};
+        }
+        if (!self.drawable.isNull()) {
+            self.drawable.release();
+            self.drawable = .{};
+            self.drawable_tex = .{};
+        }
+        self.cleared = false;
+        self.committed_cleared = false;
+        self.batch_acquired = false;
+    }
+
+    /// Promotes uncommitted per-CB surface state once the active command buffer is committed.
+    /// Render-thread only; does not acquire `self.mu`.
+    pub fn onCommandBufferCommitted(self: *Surface) void {
+        self.committed_cleared = self.cleared;
+        self.batch_acquired = false;
+    }
+
+    /// Rolls back mutations from an aborted uncommitted command buffer.
+    /// Discards drawables acquired only in the aborted CB; preserves already-committed
+    /// drawables and restores `cleared` to `committed_cleared`.
+    pub fn rollbackUncommitted(self: *Surface) void {
+        if (self.batch_acquired) {
+            self.discardPending();
+            self.mu.lock();
+            self.pending_state = .fresh;
+            self.mu.unlock();
+        } else {
+            self.cleared = self.committed_cleared;
+        }
+    }
+
+    /// Prepares the surface for a new screen image of size `w x h`.
+    /// On resize, immediately discards any pending drawable/swapchain slot and forgets `last`.
+    pub fn prepareScreenImage(self: *Surface, w: u32, h: u32, backend_ctx: anytype) void {
+        const resized = self.drawable_width != w or self.drawable_height != h;
+        if (resized) {
+            backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
+            self.discardPending();
+        }
+        self.mu.lock();
+        if (resized) {
+            self.forgetLastLocked();
+            self.pending_state = .fresh;
+            self.damage.clearRetainingCapacity();
+            self.damaged = false;
+        }
+        self.keep = false;
+        self.mu.unlock();
+        self.setDrawableSize(w, h);
+    }
+
+    /// Retires any pending drawable and invalidates `last` when a screen image is disposed.
+    pub fn onScreenImageDisposed(self: *Surface, backend_ctx: anytype) void {
+        backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
+        self.discardPending();
+        self.mu.lock();
+        self.forgetLastLocked();
+        self.keep = false;
+        self.pending_state = .fresh;
+        self.damage.clearRetainingCapacity();
+        self.damaged = false;
+        self.mu.unlock();
+    }
+
+    /// Retires damage for any surface that did not present at a final frame end (`.end_frame`,
+    /// or `.present` when no drawable was acquired). Downgrades `.from_last` to `.fresh` if a
+    /// drawable stays pending across frames so present leaves `has_last_damage = false`.
+    pub fn endFrameWithoutPresent(self: *Surface) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if ((self.chained or !self.drawable.isNull()) and self.pending_state == .from_last) {
+            self.pending_state = .fresh;
+        }
+        self.damage.clearRetainingCapacity();
+        self.damaged = false;
     }
 
     pub fn setDrawableSize(self: *Surface, w: u32, h: u32) void {
@@ -219,39 +320,73 @@ pub const Surface = struct {
 
     /// Copies the last presented texture (or only `last_damage` when `previous` is true) into `tex`.
     /// Returns true if `tex` now holds valid kept contents and does NOT need clearing.
+    /// Releases `self.mu` before encoding Metal commands to preserve lock order (`surfaces_lock -> mu`).
     pub fn startFrom(self: *Surface, tex: mtl.Texture, previous: bool, backend_ctx: anytype) Error!bool {
-        self.mu.lock();
-        defer self.mu.unlock();
+        var stack_copies: [16]abi.Rect = undefined;
+        var heap_copies: std.ArrayList(abi.Rect) = .empty;
+        defer heap_copies.deinit(backend_ctx.gpa);
+        var copies_len: usize = 0;
 
-        if (!self.keep or self.last.isNull()) return false;
+        var src_last: mtl.Texture = .{};
+        var tex_w: u32 = 0;
+        var tex_h: u32 = 0;
+        {
+            self.mu.lock();
+            defer self.mu.unlock();
 
-        const w = tex.width();
-        const h = tex.height();
-        if (self.last.width() != w or self.last.height() != h) {
-            self.forgetLastLocked();
-            return false;
+            if (!self.keep) {
+                self.pending_state = .fresh;
+                return false;
+            }
+            if (self.last.isNull()) {
+                self.pending_state = .incomplete;
+                return false;
+            }
+
+            tex_w = tex.width();
+            tex_h = tex.height();
+            if (self.last.width() != tex_w or self.last.height() != tex_h) {
+                self.forgetLastLocked();
+                self.pending_state = .incomplete;
+                return false;
+            }
+            if (self.coversLocked(tex_w, tex_h)) {
+                self.pending_state = .from_last;
+                return true;
+            }
+
+            src_last = self.last;
+            src_last.retain();
+
+            if (previous and self.has_last_damage) {
+                const src_rects = self.last_damage.items;
+                if (src_rects.len <= stack_copies.len) {
+                    @memcpy(stack_copies[0..src_rects.len], src_rects);
+                    copies_len = src_rects.len;
+                } else {
+                    heap_copies.appendSlice(backend_ctx.gpa, src_rects) catch {
+                        stack_copies[0] = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(tex_w), .y1 = @intCast(tex_h) };
+                        copies_len = 1;
+                    };
+                }
+            } else {
+                stack_copies[0] = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(tex_w), .y1 = @intCast(tex_h) };
+                copies_len = 1;
+            }
         }
-        if (self.coversLocked(w, h)) {
-            return true;
-        }
+        defer src_last.release();
 
-        const full_rect = [1]abi.Rect{.{
-            .x0 = 0,
-            .y0 = 0,
-            .x1 = @intCast(w),
-            .y1 = @intCast(h),
-        }};
-        const copies: []const abi.Rect = if (previous and self.has_last_damage)
-            self.last_damage.items
+        const copies: []const abi.Rect = if (heap_copies.items.len > 0)
+            heap_copies.items
         else
-            &full_rect;
+            stack_copies[0..copies_len];
 
         if (copies.len > 0) {
             backend_ctx.flushRenderCommandEncoderIfNeeded();
             const cb = try backend_ctx.encoderCommandBuffer();
             const bce = cb.blitCommandEncoder();
-            const wi: i32 = @intCast(w);
-            const hi: i32 = @intCast(h);
+            const wi: i32 = @intCast(tex_w);
+            const hi: i32 = @intCast(tex_h);
             for (copies) |raw| {
                 const x0 = @max(raw.x0, 0);
                 const y0 = @max(raw.y0, 0);
@@ -268,16 +403,33 @@ pub const Surface = struct {
                     .height = @intCast(y1 - y0),
                     .depth = 1,
                 };
-                bce.copyFromTexture(self.last, 0, 0, origin, size, tex, 0, 0, origin);
+                bce.copyFromTexture(src_last, 0, 0, origin, size, tex, 0, 0, origin);
             }
             bce.endEncoding();
         }
+
+        self.mu.lock();
+        self.pending_state = .from_last;
+        self.mu.unlock();
         return true;
     }
 
     pub fn presented(self: *Surface, gpa: Allocator, tex: mtl.Texture) void {
         self.mu.lock();
         defer self.mu.unlock();
+        const state = self.pending_state;
+        self.pending_state = .fresh;
+        self.keep = false;
+        if (state == .incomplete) {
+            // Drawable was told it started from `last` but could not copy it, so `tex` may hold
+            // only partial damage over a cleared buffer. Forget `last` so the next frame redraws whole.
+            self.forgetLastLocked();
+            self.damage.clearRetainingCapacity();
+            self.damaged = false;
+            return;
+        }
+
+        const valid_diff = state == .from_last and !self.last.isNull();
         tex.retain();
         if (!self.last.isNull()) {
             self.last.release();
@@ -286,7 +438,7 @@ pub const Surface = struct {
 
         const w = tex.width();
         const h = tex.height();
-        if (self.damaged and self.damage.items.len > 0 and !self.coversLocked(w, h)) {
+        if (valid_diff and self.damaged and self.damage.items.len > 0 and !self.coversLocked(w, h)) {
             self.last_damage.clearRetainingCapacity();
             self.last_damage.appendSlice(gpa, self.damage.items) catch {
                 self.has_last_damage = false;
@@ -313,6 +465,19 @@ pub const Surface = struct {
     }
 
     pub fn acquireTexture(self: *Surface, main_thread_mode: u32, backend_ctx: anytype) Error!mtl.Texture {
+        if (!self.drawable_tex.isNull() and
+            (self.drawable_tex.width() != self.drawable_width or self.drawable_tex.height() != self.drawable_height))
+        {
+            backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
+            self.discardPending();
+            if (self.layer_surf) |*ls| {
+                ls.markDrawableSizeDirty();
+            }
+            self.mu.lock();
+            self.forgetLastLocked();
+            self.pending_state = .fresh;
+            self.mu.unlock();
+        }
         if (self.swap_chain) |*sc| {
             if (!self.chained) {
                 self.display_link.waitForRefresh();
@@ -321,7 +486,16 @@ pub const Surface = struct {
                 if (acq.tex.isNull()) return .{};
                 self.chained = true;
                 self.drawable_tex = acq.tex;
+                self.cleared = false;
+                self.committed_cleared = false;
+                errdefer {
+                    self.discardPending();
+                    self.mu.lock();
+                    self.pending_state = .fresh;
+                    self.mu.unlock();
+                }
                 self.cleared = try self.startFrom(acq.tex, acq.previous, backend_ctx);
+                self.batch_acquired = true;
                 backend_ctx.gcBuffers();
             }
             return self.drawable_tex;
@@ -337,7 +511,16 @@ pub const Surface = struct {
                 d.retain();
                 self.drawable = d;
                 self.drawable_tex = d.texture();
+                self.cleared = false;
+                self.committed_cleared = false;
+                errdefer {
+                    self.discardPending();
+                    self.mu.lock();
+                    self.pending_state = .fresh;
+                    self.mu.unlock();
+                }
                 self.cleared = try self.startFrom(self.drawable_tex, false, backend_ctx);
+                self.batch_acquired = true;
                 backend_ctx.gcBuffers();
             }
             return self.drawable_tex;
@@ -355,3 +538,63 @@ pub const Surface = struct {
         return pending;
     }
 };
+
+test "Surface CB commit promotion, abortBatch rollback, and DrawableState transitions" {
+    var surf = Surface{ .id = 1 };
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+
+    // 1. Acquire in uncommitted CB, clear, then abort -> must discard pending drawable & reset state.
+    surf.swap_chain = .{
+        .layer = .{},
+        .device = .{},
+        .color_space = 1,
+        .drawing = 0,
+    };
+    defer surf.swap_chain.?.mu.deinit();
+    surf.chained = true;
+    surf.cleared = true;
+    surf.committed_cleared = false;
+    surf.batch_acquired = true;
+    surf.pending_state = .from_last;
+
+    surf.rollbackUncommitted();
+    try std.testing.expect(!surf.chained);
+    try std.testing.expect(!surf.cleared);
+    try std.testing.expect(!surf.committed_cleared);
+    try std.testing.expect(!surf.batch_acquired);
+    try std.testing.expectEqual(DrawableState.fresh, surf.pending_state);
+    try std.testing.expectEqual(@as(i32, -1), surf.swap_chain.?.drawing);
+
+    // 2. Acquire, clear, commit mid-batch CB, then abort a later uncommitted CB ->
+    //    must KEEP the already-committed drawable and preserve committed_cleared = true.
+    surf.swap_chain.?.drawing = 1;
+    surf.chained = true;
+    surf.cleared = true;
+    surf.committed_cleared = false;
+    surf.batch_acquired = true;
+    surf.pending_state = .from_last;
+
+    surf.onCommandBufferCommitted();
+    try std.testing.expect(surf.committed_cleared);
+    try std.testing.expect(!surf.batch_acquired);
+
+    surf.rollbackUncommitted();
+    try std.testing.expect(surf.chained);
+    try std.testing.expect(surf.cleared);
+    try std.testing.expectEqual(@as(i32, 1), surf.swap_chain.?.drawing);
+
+    // 3. endFrameWithoutPresent downgrades .from_last -> .fresh when pending, clears damage,
+    //    and leaves .incomplete intact.
+    try surf.setDamage(std.testing.allocator, &.{.{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 }});
+    try std.testing.expect(surf.damaged);
+    surf.endFrameWithoutPresent();
+    try std.testing.expectEqual(DrawableState.fresh, surf.pending_state);
+    try std.testing.expect(!surf.damaged);
+    try std.testing.expectEqual(@as(usize, 0), surf.damage.items.len);
+
+    surf.pending_state = .incomplete;
+    surf.endFrameWithoutPresent();
+    try std.testing.expectEqual(DrawableState.incomplete, surf.pending_state);
+}

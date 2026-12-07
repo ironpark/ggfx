@@ -71,6 +71,7 @@ pub const SwapChain = struct {
     buffer_width: u32,
     buffer_height: u32,
     allow_tearing: bool,
+    buffers_valid: bool = false,
     occluded: bool = false,
 
     pub fn create(
@@ -229,6 +230,7 @@ pub const SwapChain = struct {
         errdefer self.releaseBackBuffers();
         try self.createBackBufferRtvs(device, diag);
         self.back_buffer_index = sc3.getCurrentBackBufferIndex();
+        self.buffers_valid = true;
         return self;
     }
 
@@ -242,12 +244,13 @@ pub const SwapChain = struct {
     }
 
     pub fn canReuseBuffers(self: *const SwapChain, width: u32, height: u32) bool {
-        return self.dcomp_device != null and width <= self.buffer_width and height <= self.buffer_height;
+        return self.buffers_valid and self.dcomp_device != null and width <= self.buffer_width and height <= self.buffer_height;
     }
 
     /// Resizes swapchain back buffers. Caller MUST ensure GPU is completely idle beforehand.
     pub fn resize(self: *SwapChain, device: *d3d12.ID3D12Device, width: u32, height: u32, diag: *Diag) Error!void {
         self.releaseBackBuffers();
+        errdefer self.releaseBackBuffers();
 
         const new_w = if (self.dcomp_device != null)
             alignSwapChainBufferSize(@max(width, self.buffer_width))
@@ -287,6 +290,7 @@ pub const SwapChain = struct {
 
         try self.createBackBufferRtvs(device, diag);
         self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
+        self.buffers_valid = true;
     }
 
     fn createBackBufferRtvs(self: *SwapChain, device: *d3d12.ID3D12Device, diag: *Diag) Error!void {
@@ -307,14 +311,18 @@ pub const SwapChain = struct {
     }
 
     pub fn releaseBackBuffers(self: *SwapChain) void {
+        self.buffers_valid = false;
         for (&self.back_buffers, &self.states) |*slot, *st| {
             com.safeRelease(slot);
             st.* = d3d12.D3D12_RESOURCE_STATE_PRESENT;
         }
     }
 
-    pub inline fn currentResource(self: *const SwapChain) *d3d12.ID3D12Resource {
-        return self.back_buffers[self.back_buffer_index].?;
+    pub inline fn currentResource(self: *const SwapChain) Error!*d3d12.ID3D12Resource {
+        if (!self.buffers_valid or self.back_buffer_index >= self.buffer_count) {
+            return error.SurfaceLost;
+        }
+        return self.back_buffers[self.back_buffer_index] orelse error.SurfaceLost;
     }
 
     pub inline fn currentRtvHandle(self: *const SwapChain) d3d12.D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -331,6 +339,10 @@ pub const SwapChain = struct {
 
     /// Presents the swapchain; returns true if visible (not occluded).
     pub fn present(self: *SwapChain, wait_for_vsync: bool, diag: *Diag) Error!bool {
+        if (!self.buffers_valid) {
+            diag.set("directx: IDXGISwapChain::Present called without valid back buffers");
+            return error.SurfaceLost;
+        }
         var sync_interval: u32 = 0;
         var flags: u32 = 0;
         if (self.occluded) {
@@ -353,3 +365,39 @@ pub const SwapChain = struct {
         return true;
     }
 };
+
+test "SwapChain buffers_valid guards reuse and currentResource" {
+    var dummy_sc: dxgi.IDXGISwapChain3 = undefined;
+    var dummy_heap: d3d12.ID3D12DescriptorHeap = undefined;
+    var dummy_dcomp: dcomp.IDCompositionDevice = undefined;
+    var dummy_res: d3d12.ID3D12Resource = undefined;
+
+    var sc = SwapChain{
+        .swapchain = &dummy_sc,
+        .dcomp_device = &dummy_dcomp,
+        .rtv_heap = &dummy_heap,
+        .rtv_start = .{ .ptr = 0 },
+        .rtv_stride = 32,
+        .buffer_count = 2,
+        .buffer_width = 1024,
+        .buffer_height = 1024,
+        .allow_tearing = false,
+        .buffers_valid = false,
+    };
+
+    // Invalid buffers must refuse reuse and return error.SurfaceLost rather than UB.
+    try std.testing.expect(!sc.canReuseBuffers(800, 600));
+    try std.testing.expectError(error.SurfaceLost, sc.currentResource());
+
+    // Valid buffers with populated slot succeed; out-of-range index or null slot returns SurfaceLost.
+    sc.back_buffers[0] = &dummy_res;
+    sc.buffers_valid = true;
+    try std.testing.expect(sc.canReuseBuffers(800, 600));
+    try std.testing.expect(!sc.canReuseBuffers(1025, 600));
+    try std.testing.expectEqual(&dummy_res, try sc.currentResource());
+
+    sc.back_buffer_index = 1;
+    try std.testing.expectError(error.SurfaceLost, sc.currentResource());
+    sc.back_buffer_index = 2;
+    try std.testing.expectError(error.SurfaceLost, sc.currentResource());
+}

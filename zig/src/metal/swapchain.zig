@@ -148,6 +148,15 @@ pub const SwapChain = struct {
         return .{ .tex = tex, .previous = previous };
     }
 
+    /// Cancels an acquired-but-unpresented drawing buffer (e.g., on resize, screen disposal,
+    /// or uncommitted batch abort) so a subsequent acquire takes a fresh buffer and `drop()`
+    /// is not blocked by a stale `drawing` slot.
+    pub fn discardDrawing(self: *SwapChain) void {
+        self.mu.lock();
+        self.drawing = -1;
+        self.mu.unlock();
+    }
+
     /// Commits buffer ownership transition from `drawing` to `front` and returns a retained token
     /// for showing via CATransaction (either immediately, via dispatch, or deferred to main thread).
     pub fn beginPresent(self: *SwapChain) ?PresentToken {

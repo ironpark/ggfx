@@ -7,6 +7,64 @@ pub const TimedWaitResult = enum {
 };
 
 const is_windows = builtin.os.tag == .windows;
+const is_macos = builtin.os.tag == .macos;
+
+/// Maximum relative seconds passed to macOS `pthread_cond_timedwait_relative_np`.
+/// Capping at `maxInt(i32)` (~68 years) prevents signed 64-bit nanosecond overflow inside
+/// Darwin libpthread/XNU when converting `sec * NSEC_PER_SEC + nsec` to a Mach deadline.
+const max_relative_sec: u64 = std.math.maxInt(i32);
+
+const macos = if (is_macos) struct {
+    extern "c" fn pthread_cond_timedwait_relative_np(
+        cond: *std.c.pthread_cond_t,
+        mutex: *std.c.pthread_mutex_t,
+        reltime: *const std.c.timespec,
+    ) c_int;
+} else struct {};
+
+fn timeoutMsWindows(timeout_ns: u64) u32 {
+    if (timeout_ns == 0) return 0;
+    const ms_u64 = (timeout_ns - 1) / std.time.ns_per_ms + 1;
+    // Clamp strictly below INFINITE (0xFFFF_FFFF) so finite waits never become infinite.
+    return @intCast(@min(ms_u64, 0xFFFF_FFFE));
+}
+
+fn relativeTimespec(timeout_ns: u64) std.c.timespec {
+    const sec_u64 = timeout_ns / std.time.ns_per_s;
+    if (sec_u64 >= max_relative_sec) {
+        return .{
+            .sec = @intCast(max_relative_sec),
+            .nsec = 0,
+        };
+    }
+    return .{
+        .sec = @intCast(sec_u64),
+        .nsec = @intCast(timeout_ns % std.time.ns_per_s),
+    };
+}
+
+fn absoluteTimespec(now: std.c.timespec, timeout_ns: u64) std.c.timespec {
+    const add_sec = timeout_ns / std.time.ns_per_s;
+    const add_nsec = timeout_ns % std.time.ns_per_s;
+
+    const cur_nsec: u64 = if (now.nsec > 0) @intCast(now.nsec) else 0;
+    var total_nsec: u64 = cur_nsec + add_nsec;
+    const carry = total_nsec / std.time.ns_per_s;
+    total_nsec %= std.time.ns_per_s;
+
+    const SecT = @TypeOf(now.sec);
+    const max_sec: SecT = std.math.maxInt(SecT);
+    const delta_sec: SecT = std.math.cast(SecT, add_sec + carry) orelse {
+        return .{ .sec = max_sec, .nsec = std.time.ns_per_s - 1 };
+    };
+    const res_sec = std.math.add(SecT, now.sec, delta_sec) catch {
+        return .{ .sec = max_sec, .nsec = std.time.ns_per_s - 1 };
+    };
+    return .{
+        .sec = res_sec,
+        .nsec = @intCast(total_nsec),
+    };
+}
 
 const win = if (is_windows) struct {
     const SRWLOCK = extern struct {
@@ -123,34 +181,21 @@ pub const Condition = struct {
 
     pub fn timedWaitNs(self: *Condition, mutex: *Mutex, timeout_ns: u64) TimedWaitResult {
         if (is_windows) {
-            const ms_u64 = if (timeout_ns == 0)
-                0
-            else
-                (timeout_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms;
-            const ms: u32 = @intCast(@min(ms_u64, win.INFINITE - 1));
+            const ms = timeoutMsWindows(timeout_ns);
             const ok = win.SleepConditionVariableSRW(&self.raw, &mutex.raw, ms, 0);
             if (ok != 0) return .signaled;
             if (win.GetLastError() == win.ERROR_TIMEOUT) return .timed_out;
+            return .signaled;
+        } else if (is_macos) {
+            const rel = relativeTimespec(timeout_ns);
+            const rc = macos.pthread_cond_timedwait_relative_np(&self.raw, &mutex.raw, &rel);
+            if (rc == @backingInt(std.c.E.TIMEDOUT)) return .timed_out;
             return .signaled;
         } else {
             var now: std.c.timespec = undefined;
             _ = std.c.clock_gettime(std.c.CLOCK.REALTIME, &now);
 
-            const add_sec = timeout_ns / std.time.ns_per_s;
-            const add_nsec = timeout_ns % std.time.ns_per_s;
-
-            var total_nsec: u64 = @as(u64, @intCast(now.nsec)) + add_nsec;
-            const carry = total_nsec / std.time.ns_per_s;
-            total_nsec %= std.time.ns_per_s;
-
-            const max_sec: i64 = std.math.maxInt(i64);
-            const cur_sec: i64 = @intCast(now.sec);
-            const delta_sec: i64 = @intCast(@min(add_sec + carry, @as(u64, @intCast(max_sec - cur_sec))));
-
-            const abs = std.c.timespec{
-                .sec = @intCast(cur_sec + delta_sec),
-                .nsec = @intCast(total_nsec),
-            };
+            const abs = absoluteTimespec(now, timeout_ns);
             const rc = std.c.pthread_cond_timedwait(&self.raw, &mutex.raw, &abs);
             if (rc == .TIMEDOUT) return .timed_out;
             return .signaled;
@@ -191,10 +236,90 @@ test "mutex and condition timedWaitNs" {
     try std.testing.expect(mu.tryLock());
     mu.unlock();
 
+    // Zero timeout expires immediately.
+    mu.lock();
+    const res0 = cv.timedWaitNs(&mu, 0);
+    mu.unlock();
+    try std.testing.expectEqual(TimedWaitResult.timed_out, res0);
+
+    // Short positive timeout expires cleanly.
     mu.lock();
     const res = cv.timedWaitNs(&mu, 2 * std.time.ns_per_ms);
     mu.unlock();
     try std.testing.expectEqual(TimedWaitResult.timed_out, res);
+}
+
+test "condition timedWaitNs wakes on signal even with maxInt(u64) timeout" {
+    const Ctx = struct {
+        mu: Mutex = .{},
+        cv: Condition = .{},
+        ready: bool = false,
+        signaled: bool = false,
+
+        fn worker(self: *@This()) void {
+            self.mu.lock();
+            while (!self.ready) {
+                self.cv.wait(&self.mu);
+            }
+            self.signaled = true;
+            self.cv.signal();
+            self.mu.unlock();
+        }
+    };
+
+    var ctx: Ctx = .{};
+    defer ctx.cv.deinit();
+    defer ctx.mu.deinit();
+
+    const th = try std.Thread.spawn(.{}, Ctx.worker, .{&ctx});
+    defer th.join();
+
+    ctx.mu.lock();
+    ctx.ready = true;
+    ctx.cv.signal();
+    while (!ctx.signaled) {
+        const res = ctx.cv.timedWaitNs(&ctx.mu, std.math.maxInt(u64));
+        try std.testing.expectEqual(TimedWaitResult.signaled, res);
+    }
+    ctx.mu.unlock();
+}
+
+test "timedWaitNs arithmetic overflow defense" {
+    // Windows ms rounding without u64 overflow.
+    try std.testing.expectEqual(@as(u32, 0), timeoutMsWindows(0));
+    try std.testing.expectEqual(@as(u32, 1), timeoutMsWindows(1));
+    try std.testing.expectEqual(@as(u32, 1), timeoutMsWindows(std.time.ns_per_ms));
+    try std.testing.expectEqual(@as(u32, 2), timeoutMsWindows(std.time.ns_per_ms + 1));
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFE), timeoutMsWindows(std.math.maxInt(u64)));
+
+    if (!is_windows) {
+        // Relative timespec (macOS path).
+        const r0 = relativeTimespec(0);
+        try std.testing.expectEqual(@as(@TypeOf(r0.sec), 0), r0.sec);
+        try std.testing.expectEqual(@as(@TypeOf(r0.nsec), 0), r0.nsec);
+
+        const r1 = relativeTimespec(2 * std.time.ns_per_s + 123_456_789);
+        try std.testing.expectEqual(@as(@TypeOf(r1.sec), 2), r1.sec);
+        try std.testing.expectEqual(@as(@TypeOf(r1.nsec), 123_456_789), r1.nsec);
+
+        const r_max = relativeTimespec(std.math.maxInt(u64));
+        try std.testing.expectEqual(@as(@TypeOf(r_max.sec), @intCast(max_relative_sec)), r_max.sec);
+        try std.testing.expectEqual(@as(@TypeOf(r_max.nsec), 0), r_max.nsec);
+
+        // Absolute timespec (Linux/POSIX fallback path): carry, negative sec, and maxInt saturation.
+        const a_carry = absoluteTimespec(.{ .sec = 10, .nsec = std.time.ns_per_s - 500 }, 1500);
+        try std.testing.expectEqual(@as(@TypeOf(a_carry.sec), 11), a_carry.sec);
+        try std.testing.expectEqual(@as(@TypeOf(a_carry.nsec), 1000), a_carry.nsec);
+
+        const a_neg = absoluteTimespec(.{ .sec = -5, .nsec = 0 }, 2 * std.time.ns_per_s);
+        try std.testing.expectEqual(@as(@TypeOf(a_neg.sec), -3), a_neg.sec);
+        try std.testing.expectEqual(@as(@TypeOf(a_neg.nsec), 0), a_neg.nsec);
+
+        const max_sec = std.math.maxInt(@TypeOf(a_carry.sec));
+        const a_sat = absoluteTimespec(.{ .sec = max_sec - 1, .nsec = std.time.ns_per_s - 1 }, std.math.maxInt(u64));
+        try std.testing.expectEqual(max_sec, a_sat.sec);
+        try std.testing.expectEqual(@as(@TypeOf(a_sat.nsec), std.time.ns_per_s - 1), a_sat.nsec);
+    }
 }
 
 test "LazyOnce loads once and remembers failure" {

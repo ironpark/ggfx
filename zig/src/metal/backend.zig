@@ -109,9 +109,12 @@ pub const Backend = struct {
     last_dst_id: u32 = 0,
     last_dst_surface_id: u32 = 0,
 
-    // Current vertex & index buffers (owned by ring's current FrameResources).
+    // Current vertex & index buffer sub-allocations (owned by ring's current FrameResources).
     vb: mtl.Buffer = .{},
+    vb_offset: usize = 0,
     ib: mtl.Buffer = .{},
+    ib_offset: usize = 0,
+    bound_vb_offset: usize = 0,
 
     // Standalone GPU-mapped shared upload arena (exclusively owned by Backend until retired).
     shared_upload_buf: mtl.Buffer = .{},
@@ -204,7 +207,7 @@ pub const Backend = struct {
 
         caps.* = std.mem.zeroes(abi.DriverCaps);
         caps.struct_size = @sizeOf(abi.DriverCaps);
-        caps.backend = @intFromEnum(abi.Backend.metal);
+        caps.backend = @backingInt(abi.Backend.metal);
         caps.max_image_size = max_img_size;
         caps.flags = abi.cap_flips_y |
             (if (supports_a8) abi.cap_supports_a8 else 0) |
@@ -212,7 +215,7 @@ pub const Backend = struct {
             abi.cap_damage_surfaces |
             abi.cap_shared_upload_arena |
             (if (dev.has_unified_memory) abi.cap_unified_memory else 0);
-        caps.shader_format = @intFromEnum(abi.ShaderFormat.msl);
+        caps.shader_format = @backingInt(abi.ShaderFormat.msl);
         caps.shader_version = 0;
         caps.color_space = color_space;
         caps.frames_in_flight = frames_in_flight;
@@ -245,8 +248,7 @@ pub const Backend = struct {
         self.flushBlitCommandEncoderIfNeeded();
         self.reusable_rpd.deinit();
         if (!self.cb.isNull()) {
-            self.cb.commit();
-            self.cb = .{};
+            _ = self.commitActiveCommandBuffer();
         }
 
         // 3. Cancel/drain any pending main-thread presents before waiting/destroying surfaces.
@@ -380,15 +382,37 @@ pub const Backend = struct {
     pub fn abortBatch(self: *Backend) bool {
         self.flushRenderCommandEncoderIfNeeded();
         self.flushBlitCommandEncoderIfNeeded();
+        self.reusable_rpd.clearTexture();
         if (!self.cb.isNull()) {
             // Discard uncommitted command buffer cleanly so partial commands are never sent to GPU.
             self.ring.untrackCommandBuffer(self.cb);
             self.cb = .{};
             self.encoders = 0;
         }
+
+        // Roll back uncommitted surface state: discard drawables acquired only in the aborted
+        // uncommitted CB, and restore `cleared` to `committed_cleared` so already-committed
+        // mid-batch command buffers are preserved.
+        var snapshot: SurfaceSnapshot = .{};
+        defer snapshot.deinit(self.gpa);
+        if (snapshot.take(self)) |_| {
+            for (snapshot.items()) |s| {
+                s.rollbackUncommitted();
+            }
+        } else |_| {
+            self.surfaces_lock.lock();
+            for (self.surfaces.items.items) |slot| {
+                if (slot) |s| s.rollbackUncommitted();
+            }
+            self.surfaces_lock.unlock();
+        }
+
         self.cache.reset();
         self.vb = .{};
+        self.vb_offset = 0;
         self.ib = .{};
+        self.ib_offset = 0;
+        self.bound_vb_offset = 0;
         self.last_dst_id = 0;
         self.last_dst_surface_id = 0;
         return false;
@@ -407,6 +431,25 @@ pub const Backend = struct {
         try self.flushCommandBufferIfNeeded(mode == .present, res);
 
         if (mode != .intermediate) {
+            var snapshot: SurfaceSnapshot = .{};
+            defer snapshot.deinit(self.gpa);
+            if (snapshot.take(self)) |_| {
+                for (snapshot.items()) |s| {
+                    s.endFrameWithoutPresent();
+                }
+            } else |_| {
+                self.surfaces_lock.lock();
+                for (self.surfaces.items.items) |slot| {
+                    if (slot) |s| s.endFrameWithoutPresent();
+                }
+                self.surfaces_lock.unlock();
+            }
+
+            self.vb = .{};
+            self.vb_offset = 0;
+            self.ib = .{};
+            self.ib_offset = 0;
+            self.bound_vb_offset = 0;
             self.ring.frame += 1;
             self.completed_frames += 1;
         }
@@ -425,20 +468,28 @@ pub const Backend = struct {
 
         const v_bytes = std.mem.sliceAsBytes(vertices);
         const i_bytes = std.mem.sliceAsBytes(indices);
-
-        const vb = self.ring.acquireBuffer(self.gpa, v_bytes.len) catch {
-            diag.print("metal: allocating vertex buffer ({d} bytes) failed", .{v_bytes.len});
+        const v_aligned = buffers.alignUploadOffset(v_bytes.len);
+        const total_bytes = std.math.add(usize, v_aligned, i_bytes.len) catch {
+            diag.set("metal: vertex + index buffer size overflow");
             return error.OutOfMemory;
         };
-        vb.copyFromSlice(v_bytes);
-        self.vb = vb;
 
-        const ib = self.ring.acquireBuffer(self.gpa, i_bytes.len) catch {
-            diag.print("metal: allocating index buffer ({d} bytes) failed", .{i_bytes.len});
+        const alloc = self.ring.uploadSpace(self.gpa, total_bytes) catch {
+            diag.print("metal: allocating vertex/index upload space ({d} bytes) failed", .{total_bytes});
             return error.OutOfMemory;
         };
-        ib.copyFromSlice(i_bytes);
-        self.ib = ib;
+        const base = alloc.buf.contents() orelse {
+            diag.set("metal: upload buffer contents() returned null");
+            return error.Internal;
+        };
+        @memcpy(base[alloc.offset .. alloc.offset + v_bytes.len], v_bytes);
+        @memcpy(base[alloc.offset + v_aligned .. alloc.offset + v_aligned + i_bytes.len], i_bytes);
+        alloc.buf.didModifyRange(alloc.offset, total_bytes);
+
+        self.vb = alloc.buf;
+        self.vb_offset = alloc.offset;
+        self.ib = alloc.buf;
+        self.ib_offset = alloc.offset + v_aligned;
 
         self.uploaded_bytes += v_bytes.len + i_bytes.len;
     }
@@ -525,17 +576,11 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
 
-        self.surfaces_lock.lock();
-        const surf_opt = self.surfaces.getOpt(surface_id);
-        if (surf_opt) |surf_ptr| {
-            surf_ptr.*.setDrawableSize(w, h);
-        }
-        self.surfaces_lock.unlock();
-
-        if (surf_opt == null) {
+        const surf = self.getSurfacePtr(surface_id) orelse {
             diag.print("metal: unknown surface_id {d}", .{surface_id});
             return error.UnknownHandle;
-        }
+        };
+        surf.prepareScreenImage(w, h, self);
 
         try self.images.put(self.gpa, id, .{
             .width = w,
@@ -552,6 +597,12 @@ pub const Backend = struct {
         const img = try self.images.remove(id);
         if (self.last_dst_id == id) {
             self.flushRenderCommandEncoderIfNeeded();
+        }
+        if (img.is_screen) {
+            if (self.getSurfacePtr(img.surface_id)) |surf| {
+                surf.onScreenImageDisposed(self);
+            }
+            return;
         }
         if (!img.texture.isNull()) {
             self.reusable_rpd.clearTextureIfMatches(img.texture);
@@ -723,7 +774,7 @@ pub const Backend = struct {
             buf,
             offset,
             bpr,
-            bpr * @as(usize, dy),
+            0, // Apple Metal 2D texture spec: sourceBytesPerImage must be 0.
             .{ .width = dx, .height = dy, .depth = 1 },
             texture,
             0,
@@ -817,6 +868,7 @@ pub const Backend = struct {
             self.rce = rce;
             self.encoder_has_drawn = false;
             self.cache.reset();
+            self.bound_vb_offset = 0;
         }
 
         // 1. Viewport (internal size for offscreen, actual size for screen).
@@ -829,7 +881,7 @@ pub const Backend = struct {
                 .origin_y = 0,
                 .width = @floatFromInt(vp[0]),
                 .height = @floatFromInt(vp[1]),
-                .znear = -1.0,
+                .znear = 0.0,
                 .zfar = 1.0,
             });
             self.cache.viewport = vp;
@@ -841,11 +893,12 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
         const vb_handle = @intFromPtr(self.vb.id);
-        if (self.cache.vertex_buffer == vb_handle) {
+        if (self.cache.vertex_buffer == vb_handle and self.bound_vb_offset == self.vb_offset) {
             self.binds_skipped += 1;
         } else {
-            self.rce.setVertexBuffer(self.vb, 0, metal_vertex_buffer_index);
+            self.rce.setVertexBuffer(self.vb, self.vb_offset, metal_vertex_buffer_index);
             self.cache.vertex_buffer = vb_handle;
+            self.bound_vb_offset = self.vb_offset;
         }
 
         // 3. Internal uniform block (288 bytes): vertex only reads projection [56..72].
@@ -953,7 +1006,7 @@ pub const Backend = struct {
                     r.index_count,
                     .uint32,
                     self.ib,
-                    idx_off * @sizeOf(u32),
+                    self.ib_offset + idx_off * @sizeOf(u32),
                 );
                 self.draws += 1;
                 self.encoder_has_drawn = true;
@@ -968,7 +1021,7 @@ pub const Backend = struct {
     }
 
     pub fn createShader(self: *Backend, id: u32, desc: *const abi.ShaderDesc, diag: *Diag) Error!void {
-        if (desc.format != @intFromEnum(abi.ShaderFormat.msl)) {
+        if (desc.format != @backingInt(abi.ShaderFormat.msl)) {
             diag.print("metal: unsupported shader format {d} (expected MSL=1)", .{desc.format});
             return error.Unsupported;
         }
@@ -1097,7 +1150,7 @@ pub const Backend = struct {
         caps: *abi.SurfaceCaps,
         diag: *Diag,
     ) Error!void {
-        if (desc.kind != @intFromEnum(abi.SurfaceKind.nsview)) {
+        if (desc.kind != @backingInt(abi.SurfaceKind.nsview)) {
             diag.print("metal: createSurface requires NSView kind (1), got {d}", .{desc.kind});
             return error.InvalidArgument;
         }
@@ -1128,7 +1181,7 @@ pub const Backend = struct {
                 abi.surface_cap_kept |
                 abi.surface_cap_damage |
                 abi.surface_cap_window_state,
-            .native_format = @intFromEnum(abi.NativeFormat.bgra8),
+            .native_format = @backingInt(abi.NativeFormat.bgra8),
             .reserved = 0,
         };
     }
@@ -1280,12 +1333,23 @@ pub const Backend = struct {
         return self.cb;
     }
 
+    pub fn onDiscardSurfaceTexture(self: *Backend, surface_id: u32, tex: mtl.Texture) void {
+        if (self.last_dst_surface_id == surface_id) {
+            self.flushRenderCommandEncoderIfNeeded();
+        }
+        if (!tex.isNull()) {
+            self.reusable_rpd.clearTextureIfMatches(tex);
+            self.cache.invalidateTexture(@intFromPtr(tex.id));
+        }
+    }
+
     pub fn flushRenderCommandEncoderIfNeeded(self: *Backend) void {
         if (self.rce.isNull()) return;
         self.rce.endEncoding();
         self.rce = .{};
         self.encoder_has_drawn = false;
         self.cache.reset();
+        self.bound_vb_offset = 0;
         self.last_dst_id = 0;
         self.last_dst_surface_id = 0;
     }
@@ -1351,6 +1415,25 @@ pub const Backend = struct {
         }
     }
 
+    /// Single commit boundary for `self.cb`: commits the command buffer and promotes
+    /// `committed_cleared` / clears `batch_acquired` on every live surface so mid-batch
+    /// commits (target switches, readPixels, encoder cap, arena rotation) stay consistent
+    /// with `abortBatch()` rollback.
+    fn commitActiveCommandBuffer(self: *Backend) mtl.CommandBuffer {
+        const cb = self.cb;
+        std.debug.assert(!cb.isNull());
+        cb.commit();
+        self.cb = .{};
+        self.encoders = 0;
+
+        self.surfaces_lock.lock();
+        for (self.surfaces.items.items) |slot| {
+            if (slot) |s| s.onCommandBufferCommitted();
+        }
+        self.surfaces_lock.unlock();
+        return cb;
+    }
+
     fn flushCommandBufferIfNeeded(self: *Backend, present: bool, out_res: ?*abi.SubmitResult) Error!void {
         self.flushBlitCommandEncoderIfNeeded();
         self.flushRenderCommandEncoderIfNeeded();
@@ -1358,10 +1441,7 @@ pub const Backend = struct {
 
         if (!present) {
             if (self.cb.isNull()) return;
-            const cb = self.cb;
-            cb.commit();
-            self.cb = .{};
-            self.encoders = 0;
+            _ = self.commitActiveCommandBuffer();
             return;
         }
 
@@ -1382,26 +1462,19 @@ pub const Backend = struct {
             try self.ensureCommandBuffer();
         }
 
-        const cb = self.cb;
         const mode = self.main_thread_mode.load(.acquire);
 
         // Pre-commit: enqueue non-transaction CAMetalLayer drawables via presentDrawable:.
-        if (present) {
-            for (surfs) |s| {
-                if (s.chained or s.drawable.isNull()) continue;
-                if (s.layer_surf) |*ls| {
-                    if (!ls.shouldPresentWithTransaction()) {
-                        cb.presentDrawable(s.drawable.id);
-                    }
+        for (surfs) |s| {
+            if (s.chained or s.drawable.isNull()) continue;
+            if (s.layer_surf) |*ls| {
+                if (!ls.shouldPresentWithTransaction()) {
+                    self.cb.presentDrawable(s.drawable.id);
                 }
             }
         }
 
-        cb.commit();
-        self.cb = .{};
-        self.encoders = 0;
-
-        if (!present) return;
+        const cb = self.commitActiveCommandBuffer();
 
         var presented_count: u32 = 0;
         for (surfs) |s| {
@@ -1410,13 +1483,16 @@ pub const Backend = struct {
                 const tex = s.drawable_tex;
                 s.chained = false;
                 s.drawable_tex = .{};
+                s.cleared = false;
+                s.committed_cleared = false;
+                s.batch_acquired = false;
 
                 if (sc.beginPresent()) |tok| {
                     s.presented(self.gpa, tex);
                     presented_count += 1;
 
                     const live_resizing = s.live_resizing.load(.acquire);
-                    if (live_resizing and mode == @intFromEnum(abi.MainThreadMode.deferred)) {
+                    if (live_resizing and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
                         const push_err = self.main_presents.append(self.gpa, .{
@@ -1433,7 +1509,7 @@ pub const Backend = struct {
                             cb.release();
                             sc.finishShow(tok);
                         }
-                    } else if (live_resizing and mode == @intFromEnum(abi.MainThreadMode.dispatch)) {
+                    } else if (live_resizing and mode == @backingInt(abi.MainThreadMode.dispatch)) {
                         var ctx = DispatchSwapCtx{ .sc = sc, .cb = cb, .tok = tok };
                         objc.dispatchSyncMain(&ctx, dispatchSwapShow);
                     } else {
@@ -1449,6 +1525,9 @@ pub const Backend = struct {
                 const tex = s.drawable_tex;
                 s.drawable = .{};
                 s.drawable_tex = .{};
+                s.cleared = false;
+                s.committed_cleared = false;
+                s.batch_acquired = false;
                 s.presented(self.gpa, tex);
                 presented_count += 1;
 
@@ -1458,7 +1537,7 @@ pub const Backend = struct {
                     d.release();
                 } else {
                     const live_resizing = s.live_resizing.load(.acquire);
-                    if (live_resizing and mode == @intFromEnum(abi.MainThreadMode.deferred)) {
+                    if (live_resizing and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
                         const push_err = self.main_presents.append(self.gpa, .{
@@ -1476,7 +1555,7 @@ pub const Backend = struct {
                             ca.Transaction.flush();
                             d.release();
                         }
-                    } else if (live_resizing and mode == @intFromEnum(abi.MainThreadMode.dispatch)) {
+                    } else if (live_resizing and mode == @backingInt(abi.MainThreadMode.dispatch)) {
                         var ctx = DispatchDrawableCtx{ .cb = cb, .drawable = d };
                         objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
                         d.release();
