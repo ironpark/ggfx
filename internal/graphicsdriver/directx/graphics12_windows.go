@@ -205,8 +205,9 @@ type graphics12 struct {
 	// surfaces are the surfaces that have render targets, in creation order.
 	surfaces []*surface12
 
-	// tmpSwapChains is a temporary slice of the swap chains to present.
-	tmpSwapChains []*swapChain
+	// tmpSwapChains and tmpPresentSurfaces are temporary slices of the swap chains and surfaces to present.
+	tmpSwapChains      []*swapChain
+	tmpPresentSurfaces []*surface12
 
 	// frameIndex is the index of the frame resources: the vertex buffers, the command allocators, and
 	// the fences. frameIndex cycles through frameCount frames independently of the swap chains' back
@@ -989,21 +990,27 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 	// An intermediate flush does not wait for the GPU, so the frame's uniform ring, upload arena,
 	// and descriptors stay taken until the frame completes below or a flush waits for the GPU.
 
+	var presentErr error
 	if mode == graphicsdriver.FlushModePresent {
-		if err := g.presentDesktop(); err != nil {
-			return err
+		presentErr = g.presentDesktop()
+		if presentErr != nil && g.isDeviceRemoved(presentErr) {
+			return g.withDeviceRemovedReason(presentErr)
 		}
 	}
 
 	if mode != graphicsdriver.FlushModeIntermediate {
+		// Even if presentDesktop failed on one or more windows (without device removal),
+		// ExecuteCommandLists may already have submitted work for this frame slot, so we must
+		// still signal the slot's fence and advance to the next slot to avoid resetting an
+		// in-flight command allocator on the next Begin.
 		if mode == graphicsdriver.FlushModePresent {
 			if err := g.moveToNextFrame(); err != nil {
-				return err
+				return errors.Join(presentErr, g.withDeviceRemovedReason(err))
 			}
 		} else {
 			// The back buffer stays current, so wait before reusing its frame resources.
 			if err := g.waitForCommandQueue(); err != nil {
-				return err
+				return g.withDeviceRemovedReason(err)
 			}
 		}
 		// Reset the command allocator when the next frame begins, even if the back buffer did not change.
@@ -1017,7 +1024,7 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 		g.trimReadbackBuffer()
 	}
 
-	return nil
+	return presentErr
 }
 
 // shouldPresent reports whether the surface is presented at the present in this frame.
@@ -1031,31 +1038,36 @@ func (g *graphics12) shouldPresent(s *surface12) bool {
 
 func (g *graphics12) presentDesktop() error {
 	swapChains := g.tmpSwapChains[:0]
+	surfaces := g.tmpPresentSurfaces[:0]
 	for _, s := range g.surfaces {
 		if !g.shouldPresent(s) {
 			continue
 		}
 		swapChains = append(swapChains, s.swapChain)
+		surfaces = append(surfaces, s)
 	}
-	err := g.graphicsInfra.present(swapChains)
-	clear(swapChains)
-	g.tmpSwapChains = swapChains[:0]
-	if err != nil {
-		return err
-	}
-
-	for _, s := range g.surfaces {
-		if !g.shouldPresent(s) {
-			continue
-		}
+	err := g.graphicsInfra.present(swapChains, func(i int) error {
+		s := surfaces[i]
 		s.drawn = false
 		idx, err := s.swapChain.currentBackBufferIndex()
 		if err != nil {
 			return err
 		}
 		s.backBufferIndex = idx
+		return nil
+	})
+	clear(swapChains)
+	g.tmpSwapChains = swapChains[:0]
+	clear(surfaces)
+	g.tmpPresentSurfaces = surfaces[:0]
+	return err
+}
+
+func (g *graphics12) isDeviceRemoved(err error) bool {
+	if errors.Is(err, _DXGI_ERROR_DEVICE_REMOVED) || errors.Is(err, _DXGI_ERROR_DEVICE_HUNG) || errors.Is(err, _DXGI_ERROR_DEVICE_RESET) {
+		return true
 	}
-	return nil
+	return g.device != nil && g.device.GetDeviceRemovedReason() != nil
 }
 
 // FinishForcedFrame waits for a frame forced while the game loop is blocked (e.g. during a window

@@ -67,6 +67,7 @@ func (s *shader11) Dispose() {
 		if s.vertexStage.inputLayout != nil {
 			s.vertexStage.inputLayout.Release()
 		}
+		s.ownsVertexStage = false
 	}
 	s.vertexStage = nil
 }

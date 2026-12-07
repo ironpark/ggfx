@@ -26,8 +26,6 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/mtl"
 )
 
-const kCVReturnSuccess = 0
-
 // setNSView makes the layer the layer of nsView, which renders it and nothing else. It is called
 // once, on the main thread.
 func (v *view) setNSView(nsView uintptr) {
@@ -59,8 +57,12 @@ func (v *view) initializeOS() error {
 
 // release releases the resources created at initialize.
 func (v *view) release() {
+	if !v.beginRelease() {
+		return
+	}
 	if v.chain != nil {
 		v.chain.release()
+		v.chain = nil
 	}
 	v.releaseDisplayLink()
 	if v.presentedHandler != 0 {
@@ -76,52 +78,29 @@ func (v *view) release() {
 	}
 }
 
-// linkIdle is how long the display link runs with no frame waiting for it before it stops: a
-// display link that runs calls in at every refresh, 120 times a second, for nothing.
-const linkIdle = 500 * time.Millisecond
-
 func (v *view) waitForDisplayLinkOutputCallback() {
-	v.linkMu.Lock()
-	if v.caDisplayLink == 0 {
-		v.linkMu.Unlock()
+	if v.pacer == nil {
 		return
 	}
-	if v.linkStopped {
-		cvDisplayLinkStart(v.caDisplayLink)
-		v.linkStopped = false
-	}
-	if v.linkIdleTimer == nil {
-		v.linkIdleTimer = time.AfterFunc(linkIdle, v.stopIdleDisplayLink)
-	} else {
-		v.linkIdleTimer.Reset(linkIdle)
-	}
-	v.linkMu.Unlock()
-	v.fence.wait()
-}
-
-// stopIdleDisplayLink stops the display link no frame waited for within linkIdle; the next frame
-// starts it again, and waits for its next refresh.
-func (v *view) stopIdleDisplayLink() {
-	v.linkMu.Lock()
-	defer v.linkMu.Unlock()
-	if v.caDisplayLink != 0 && !v.linkStopped {
-		cvDisplayLinkStop(v.caDisplayLink)
-		v.linkStopped = true
-	}
+	v.pacer.wait()
 }
 
 // dropDrawables makes the layer let go of the drawables it keeps, the one on the screen too,
 // for a window no longer shown: a layer lets go of its drawables when its drawable size changes,
 // and allocates new ones of the size the next frame gives it again. What the window showed is
-// gone, and the next frame draws it whole (see Surface.SetWindowState). It is called on the main
-// thread, between frames.
+// gone, and the next frame draws it whole (see Surface.SetWindowState). Callers must serialize
+// this via view.stateMu (dropping == true) so it never races with an active frame or release.
 func (v *view) dropDrawables() {
+	if v.dropHook != nil {
+		v.dropHook()
+	}
 	if v.chain != nil {
 		v.chain.drop()
 		return
 	}
-	v.ml.SetDrawableSize(1, 1)
-	v.drawablesDropped.Store(true)
+	if v.ml != (ca.MetalLayer{}) {
+		v.ml.SetDrawableSize(1, 1)
+	}
 }
 
 // setDrawableSize records the new drawable size. The size is applied to the layer at the next
@@ -131,21 +110,29 @@ func (v *view) dropDrawables() {
 // screen before the next drawable is presented, showing the window background for a moment.
 // Applying the size right before the drawable acquisition minimizes that period (#3478).
 func (v *view) setDrawableSize(width, height int) {
+	v.stateMu.Lock()
 	if v.drawableWidth == width && v.drawableHeight == height {
+		v.stateMu.Unlock()
 		return
 	}
 	v.drawableWidth = width
 	v.drawableHeight = height
 	v.drawableSizeDirty = true
+	v.stateMu.Unlock()
 }
 
 // applyDrawableSizeIfNeeded applies the drawable size recorded at setDrawableSize to the layer.
 func (v *view) applyDrawableSizeIfNeeded() {
-	if !v.drawablesDropped.Swap(false) && !v.drawableSizeDirty {
+	v.stateMu.Lock()
+	v.waitNotDroppingLocked()
+	if (!v.drawablesDropped && !v.drawableSizeDirty) || v.released {
+		v.stateMu.Unlock()
 		return
 	}
-
+	v.drawablesDropped = false
 	v.drawableSizeDirty = false
+	w, h := v.drawableWidth, v.drawableHeight
+	v.stateMu.Unlock()
 
 	// While the window is being resized by the user, update the property on the main thread, so
 	// that the visual side effects of the property change are applied in the same Core Animation
@@ -153,7 +140,7 @@ func (v *view) applyDrawableSizeIfNeeded() {
 	// on the rendering thread belongs to that thread's implicit transaction, which is committed
 	// at an undefined time and can blank the layer for a moment (#3478).
 	set := func() {
-		v.ml.SetDrawableSize(v.drawableWidth, v.drawableHeight)
+		v.ml.SetDrawableSize(w, h)
 	}
 	if v.runOnMainThread != nil && v.liveResizing.Load() {
 		v.runOnMainThread(set)

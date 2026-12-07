@@ -62,6 +62,7 @@ func newTestGraphics(t *testing.T) *Graphics {
 			vs.lib.Release()
 		}
 		g.vertexStages = nil
+		g.reusableRenderPass.Release()
 		if g.cq != (mtl.CommandQueue{}) {
 			g.cq.Release()
 			g.cq = mtl.CommandQueue{}
@@ -980,4 +981,172 @@ func TestIntermediateFlushesBoundLiveBuffers(t *testing.T) {
 	if g.unusedBuffers.len() > maxPooledBuffers {
 		t.Errorf("final pooled buffers = %d, want <= %d", g.unusedBuffers.len(), maxPooledBuffers)
 	}
+}
+
+// TestReusableRenderPassDepthToColorNoStaleAttachment verifies that reusing g.reusableRenderPass
+// from a depth-enabled pass (and ClearDepth sub-region pass) into a non-depth color pass clears
+// all depth/stencil attachment references so no stale depth texture leaks across passes.
+func TestReusableRenderPassDepthToColorNoStaleAttachment(t *testing.T) {
+	g := newTestGraphics(t)
+
+	prog, err := shader.CompileUser([]byte(`
+struct Uniforms {
+	Color: vec4f,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+fn fragment(v: Vertex) -> vec4f { return u.Color; }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Dispose()
+
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defer g.End(graphicsdriver.FlushModeEndFrame)
+
+	const w, h = 16, 16
+	depthImg, err := g.NewDepthImage(w, h, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer depthImg.Dispose()
+
+	colorImg, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer colorImg.Dispose()
+
+	// Exercise the sub-region ClearDepth render pass path on depthImg.
+	if err := depthImg.ClearDepth(0.5, image.Rect(0, 0, 8, 8)); err != nil {
+		t.Fatal(err)
+	}
+
+	vs, is := fullQuadVertices(w, h)
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+
+	u := makeInternalUniforms(prog, w, h)
+	u[graphics.PreservedUniformDwordCount+0] = math.Float32bits(0)
+	u[graphics.PreservedUniformDwordCount+1] = math.Float32bits(1)
+	u[graphics.PreservedUniformDwordCount+2] = math.Float32bits(0)
+	u[graphics.PreservedUniformDwordCount+3] = math.Float32bits(1)
+
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	// Draw to depthImg (attaches depthTexture to reusableRenderPass).
+	if err := g.DrawTriangles(depthImg, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, w, h), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{DepthTest: graphicsdriver.DepthLessEqual, DepthWrite: true}, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+		t.Fatal(err)
+	}
+	// Now draw to non-depth colorImg: reusableRenderPass must reset depth/stencil attachments to 0.
+	if err := g.DrawTriangles(colorImg, srcs, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, w, h), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	pix := make([]byte, 4*w*h)
+	if err := colorImg.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, w, h)}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := [4]byte(pix[:4]), [4]byte{0, 255, 0, 255}; got != want {
+		t.Fatalf("colorImg pixel = %v, want %v", got, want)
+	}
+}
+
+// TestShaderAndImageDisposeIdempotentAndInvalidatesRCEState checks that Shader.Dispose() and
+// Image.Dispose() are fully idempotent and immediately invalidate cached bindings in g.rceState.
+func TestShaderAndImageDisposeIdempotentAndInvalidatesRCEState(t *testing.T) {
+	g := newTestGraphics(t)
+
+	prog, err := shader.CompileUser([]byte(`
+struct Uniforms {
+	Color: vec4f,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+fn fragment(v: Vertex) -> vec4f { return u.Color; }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defer g.End(graphicsdriver.FlushModeEndFrame)
+
+	const w, h = 16, 16
+	dst, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	depthImg, err := g.NewDepthImage(w, h, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sh1, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vs, is := fullQuadVertices(w, h)
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	u := makeInternalUniforms(prog, w, h)
+	u[graphics.PreservedUniformDwordCount+0] = math.Float32bits(1)
+	u[graphics.PreservedUniformDwordCount+3] = math.Float32bits(1)
+
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	if err := g.DrawTriangles(dst, srcs, sh1, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, w, h), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, graphicsdriver.UniformVersions{Internal: 10, User: 10}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pipeline and shader ID must be cached in g.rceState right after draw.
+	if g.rceState.pipeline == (mtl.RenderPipelineState{}) {
+		t.Fatal("expected g.rceState.pipeline to be set after draw")
+	}
+
+	// First Dispose must immediately clear g.rceState.pipeline and shader ID caches.
+	sh1.Dispose()
+	if g.rceState.pipeline != (mtl.RenderPipelineState{}) {
+		t.Fatal("g.rceState.pipeline was not invalidated on Shader.Dispose()")
+	}
+	if g.rceState.userShader != 0 {
+		t.Fatalf("g.rceState.userShader = %d, want 0 after Shader.Dispose()", g.rceState.userShader)
+	}
+	// Second Dispose must be a safe no-op.
+	sh1.Dispose()
+
+	// New shader drawing in the same render pass must work cleanly after sh1 was disposed.
+	sh2, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	u[graphics.PreservedUniformDwordCount+0] = math.Float32bits(0)
+	u[graphics.PreservedUniformDwordCount+2] = math.Float32bits(1)
+	if err := g.DrawTriangles(dst, srcs, sh2, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, w, h), IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u, graphicsdriver.UniformVersions{Internal: 10, User: 11}); err != nil {
+		t.Fatal(err)
+	}
+	sh2.Dispose()
+	sh2.Dispose()
+
+	pix := make([]byte, 4*w*h)
+	if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, w, h)}}); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := [4]byte(pix[:4]), [4]byte{0, 0, 255, 255}; got != want {
+		t.Fatalf("dst pixel after sh2 draw = %v, want %v", got, want)
+	}
+
+	// Double Dispose on regular and depth images must be idempotent.
+	dst.Dispose()
+	dst.Dispose()
+	depthImg.Dispose()
+	depthImg.Dispose()
 }

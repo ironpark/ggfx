@@ -66,7 +66,13 @@ func newShader(graphics *Graphics, desc *graphicsdriver.ShaderDescriptor) (*Shad
 func (s *Shader) Dispose() {
 	s.deleteFragmentShader()
 	s.deleteOwnedVertexShader()
-	s.graphics.deleteProgram(s.p)
+	if s.p != 0 {
+		s.graphics.deleteProgram(s.p)
+		s.p = 0
+	}
+	s.vertex = nil
+	s.ownsVertex = false
+	s.linked = false
 }
 
 // vertexShader is a vertex shader object shared by every program of a texture count: the prelude

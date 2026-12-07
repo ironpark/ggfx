@@ -21,7 +21,6 @@ import (
 	"fmt"
 	"image"
 	"runtime"
-	"sync"
 
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl/gl"
@@ -121,9 +120,9 @@ type context struct {
 	lastScissor               [4]int32
 	lastScissorValid          bool
 	maxTextureSize            int
-	maxTextureSizeOnce        sync.Once
-	initOnce                  sync.Once
-	parallelShaderCompileOnce sync.Once
+	loaded                    bool
+	loadErr                   error
+	parallelShaderCompileDone bool
 
 	// tmpPixels is scratch for reading an A8 framebuffer as RGBA on OpenGL ES.
 	tmpPixels []byte
@@ -177,25 +176,28 @@ func (c *context) newScreenFramebuffer(width, height int) *framebuffer {
 }
 
 func (c *context) getMaxTextureSize() int {
-	c.maxTextureSizeOnce.Do(func() {
+	if !c.loaded {
+		return 0
+	}
+	if c.maxTextureSize == 0 {
 		c.maxTextureSize = c.ctx.GetInteger(gl.MAX_TEXTURE_SIZE)
-	})
+	}
 	return c.maxTextureSize
 }
 
 func (c *context) reset() error {
-	var err error
-	c.initOnce.Do(func() {
+	if !c.loaded {
 		// Load OpenGL functions after WGL is initialized especially for Windows (#2452).
-		if contextErr := c.ctx.LoadFunctions(); contextErr != nil {
-			err = contextErr
-			return
+		if err := c.ctx.LoadFunctions(); err != nil {
+			c.loadErr = err
+			return err
 		}
-	})
-	if err != nil {
-		return err
+		c.loaded = true
+		c.loadErr = nil
 	}
 
+	c.maxTextureSize = 0
+	c.parallelShaderCompileDone = false
 	c.lastTexture = 0
 	c.lastFramebuffer = invalidFramebuffer
 	c.lastViewportWidth = 0
@@ -556,10 +558,12 @@ func shouldCheckFramebufferStatus() bool {
 // enableParallelShaderCompile enables KHR_parallel_shader_compile in a browser, where getting a
 // WebGL extension is what turns it on.
 func (c *context) enableParallelShaderCompile() {
-	c.parallelShaderCompileOnce.Do(func() {
-		if runtime.GOOS != "js" {
-			return
-		}
-		c.ctx.GetExtension("KHR_parallel_shader_compile")
-	})
+	if !c.loaded || c.parallelShaderCompileDone {
+		return
+	}
+	c.parallelShaderCompileDone = true
+	if runtime.GOOS != "js" {
+		return
+	}
+	c.ctx.GetExtension("KHR_parallel_shader_compile")
 }

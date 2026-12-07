@@ -38,9 +38,14 @@ type shader12 struct {
 	pixelShader      *_ID3DBlob
 
 	pipelineStates map[pipelineStateKey]*_ID3D12PipelineState
+	disposed       bool
 }
 
 func (s *shader12) Dispose() {
+	if s.disposed {
+		return
+	}
+	s.disposed = true
 	s.graphics.removeShader(s)
 }
 

@@ -653,21 +653,30 @@ func (s *swapChain) getBuffer(buffer uint32, riid *windows.GUID) (unsafe.Pointer
 }
 
 // present presents the given swap chains, those of the surfaces drawn since the previous present, and
-// updates occluded.
+// updates occluded. If onPresented is non-nil, it is called immediately after each swap chain
+// succeeds so per-surface state (such as drawn and backBufferIndex) stays synchronized even if a
+// later swap chain fails. Errors across swap chains are combined with errors.Join.
 //
 // Only the first visible swap chain is presented with the sync interval 1, and the rest with 0. Each
 // present with the sync interval 1 blocks until a vertical blank, so presenting every window that way
 // would wait for one vertical blank per window and divide the frame rate by the number of windows.
 // A flip model swap chain presented with the sync interval 0 still does not tear without
 // DXGI_PRESENT_ALLOW_TEARING: the compositor shows its latest frame at the next vertical blank.
-func (g *graphicsInfra) present(swapChains []*swapChain) error {
+func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int) error) error {
 	occluded := true
 	var waited bool
-	for _, s := range swapChains {
+	var errs []error
+	for i, s := range swapChains {
 		wasOccluded := s.occluded
 		visible, err := s.present(!waited)
 		if err != nil {
-			return err
+			errs = append(errs, err)
+			continue
+		}
+		if onPresented != nil {
+			if err := onPresented(i); err != nil {
+				errs = append(errs, err)
+			}
 		}
 		if visible {
 			occluded = false
@@ -678,5 +687,5 @@ func (g *graphicsInfra) present(swapChains []*swapChain) error {
 		}
 	}
 	g.occluded.Store(occluded)
-	return nil
+	return errors.Join(errs...)
 }

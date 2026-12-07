@@ -35,20 +35,32 @@ import (
 const maximumDrawableCount = 2
 
 type view struct {
-	// windowLiveResizing and windowFullscreen are what the window system last told of the view's
-	// window: whether the user is resizing it, and whether it is in the fullscreen mode. They are
-	// written on the window system's goroutine and taken at updatePresentationState.
+	// windowLiveResizing, windowFullscreen, and windowHidden are what the window system last told
+	// of the view's window. They are written on the window system's goroutine and read on the
+	// rendering thread.
 	windowLiveResizing atomic.Bool
 	windowFullscreen   atomic.Bool
 	windowHidden       atomic.Bool
 
-	// drawablesDropped reports whether the layer let go of its drawables while its window was
-	// hidden, and must be given its drawable size again before the next drawable.
-	drawablesDropped atomic.Bool
-
 	// liveResizing reports whether the window is being resized by the user on macOS, as of the
 	// current frame.
 	liveResizing atomic.Bool
+
+	// stateMu serializes frame activity, pending drawable ownership, hidden-window drawable
+	// reclamation, and view release so SetWindowState never races with an async intermediate flush
+	// or live-resize transaction. Never held across runOnMainThread or blocking Metal waits.
+	stateMu          sync.Mutex
+	stateCond        *sync.Cond
+	inFrame          bool
+	hasPending       bool
+	dropping         bool
+	released         bool
+	hideGen          uint64
+	droppedGen       uint64
+	drawablesDropped bool
+
+	// dropHook, when non-nil in tests, is invoked by dropDrawablesNow in place of/alongside layer drop.
+	dropHook func()
 
 	device mtl.Device
 	ml     ca.MetalLayer
@@ -60,8 +72,6 @@ type view struct {
 	// pixelFormat is the layer's pixel format, which the view sets once. A draw to the screen
 	// asks for it, and asking the layer is a message to it, allocating each time.
 	pixelFormat mtl.PixelFormat
-
-	caDisplayLink uintptr
 
 	// queuedPresents is the number of drawables that are queued for presentation and not presented yet.
 	// This is used to wait for all the queued presentations before switching to transaction-synced
@@ -94,25 +104,133 @@ type view struct {
 	// This is set at most once at the initialization on macOS, and nil on iOS.
 	runOnMainThread func(f func())
 
-	// The following members are used with CVDisplayLink.
-	handleToSelf viewHandle
-	fence        *fence
-	// linkStopped is whether the display link stopped for want of frames (see
-	// waitForDisplayLinkOutputCallback), and linkIdleTimer stops it; linkMu guards them and
-	// caDisplayLink, used on the rendering thread and the timer's.
-	linkMu        sync.Mutex
-	linkStopped   bool
-	linkIdleTimer *time.Timer
+	// pacer paces frame acquisition to CVDisplayLink callbacks on macOS.
+	// Set once during initializeOS and immutable thereafter.
+	pacer *displayPacer
 }
 
-// setWindowState records what the view's window is doing, for the next frame to take. A window
-// just hidden makes the layer let go of its drawables.
+func (v *view) waitNotDroppingLocked() {
+	for v.dropping {
+		if v.stateCond == nil {
+			v.stateCond = sync.NewCond(&v.stateMu)
+		}
+		v.stateCond.Wait()
+	}
+}
+
+func (v *view) beginFrame() {
+	v.stateMu.Lock()
+	v.waitNotDroppingLocked()
+	v.inFrame = true
+	v.stateMu.Unlock()
+}
+
+func (v *view) beginPendingDrawable() bool {
+	v.stateMu.Lock()
+	v.waitNotDroppingLocked()
+	if v.released {
+		v.stateMu.Unlock()
+		return false
+	}
+	v.hasPending = true
+	v.stateMu.Unlock()
+	return true
+}
+
+func (v *view) clearPendingDrawable() {
+	v.stateMu.Lock()
+	v.hasPending = false
+	v.stateMu.Unlock()
+}
+
+func (v *view) beginRelease() bool {
+	v.stateMu.Lock()
+	v.waitNotDroppingLocked()
+	if v.released {
+		v.stateMu.Unlock()
+		return false
+	}
+	v.released = true
+	v.inFrame = false
+	v.hasPending = false
+	v.stateMu.Unlock()
+	return true
+}
+
+// endFrameAndDropIfHidden marks the end of a render batch on the rendering thread and, if the
+// window is hidden with no unpresented drawable remaining, reclaims drawables and calls onDrop.
+func (v *view) endFrameAndDropIfHidden(onDrop func()) {
+	v.stateMu.Lock()
+	v.inFrame = false
+	v.dropIfHiddenLocked(onDrop)
+}
+
+// dropIfHidden reclaims drawables on the rendering thread when no render batch or unpresented
+// drawable is active and a hide transition is still pending.
+func (v *view) dropIfHidden(onDrop func()) {
+	v.stateMu.Lock()
+	v.dropIfHiddenLocked(onDrop)
+}
+
+func (v *view) dropIfHiddenLocked(onDrop func()) {
+	if v.released || v.inFrame || v.hasPending || v.dropping || !v.windowHidden.Load() || v.hideGen <= v.droppedGen {
+		v.stateMu.Unlock()
+		return
+	}
+	gen := v.hideGen
+	v.dropping = true
+	v.stateMu.Unlock()
+
+	if onDrop != nil {
+		onDrop()
+	}
+	v.dropDrawables()
+
+	v.stateMu.Lock()
+	if gen > v.droppedGen {
+		v.droppedGen = gen
+	}
+	v.drawablesDropped = true
+	v.dropping = false
+	if v.stateCond != nil {
+		v.stateCond.Broadcast()
+	}
+	v.stateMu.Unlock()
+}
+
+// setWindowState records what the view's window is doing, for the next frame to take. When a
+// window transitions to hidden while quiescent (no active render batch or unpresented drawable),
+// drawables are reclaimed immediately so memory is freed even if Begin is never called again;
+// otherwise reclamation is deferred to the rendering thread's safe frame boundary.
 func (v *view) setWindowState(liveResizing, fullscreen, hidden bool) {
 	v.windowLiveResizing.Store(liveResizing)
 	v.windowFullscreen.Store(fullscreen)
-	if v.windowHidden.Swap(hidden) != hidden && hidden {
-		v.dropDrawables()
+	wasHidden := v.windowHidden.Swap(hidden)
+	if !hidden || wasHidden {
+		return
 	}
+	v.stateMu.Lock()
+	v.hideGen++
+	gen := v.hideGen
+	if v.released || v.inFrame || v.hasPending || v.dropping {
+		v.stateMu.Unlock()
+		return
+	}
+	v.dropping = true
+	v.stateMu.Unlock()
+
+	v.dropDrawables()
+
+	v.stateMu.Lock()
+	if gen > v.droppedGen {
+		v.droppedGen = gen
+	}
+	v.drawablesDropped = true
+	v.dropping = false
+	if v.stateCond != nil {
+		v.stateCond.Broadcast()
+	}
+	v.stateMu.Unlock()
 }
 
 func (v *view) colorPixelFormat() mtl.PixelFormat {
@@ -162,60 +280,251 @@ func (v *view) initialize(device mtl.Device, colorSpace color.ColorSpace) error 
 	return nil
 }
 
-// viewHandle is a cgo-free replacement for cgo.Handle to pass *view through C callbacks.
+// viewHandle is a cgo-free replacement for cgo.Handle to pass *displayPacer through C callbacks.
+// Value() performs a lock-free atomic snapshot read so CVDisplayLinkOutputCallback never acquires a mutex.
 type viewHandle uintptr
 
 var (
 	viewHandleMu      sync.Mutex
-	viewHandleMap     = map[viewHandle]*view{}
+	viewHandleTable   atomic.Pointer[map[viewHandle]*displayPacer]
 	viewHandleCounter viewHandle
 )
 
-func newViewHandle(v *view) viewHandle {
+func newViewHandle(p *displayPacer) viewHandle {
 	viewHandleMu.Lock()
 	defer viewHandleMu.Unlock()
 	viewHandleCounter++
 	h := viewHandleCounter
-	viewHandleMap[h] = v
+	old := viewHandleTable.Load()
+	n := 1
+	if old != nil {
+		n = len(*old) + 1
+	}
+	next := make(map[viewHandle]*displayPacer, n)
+	if old != nil {
+		for k, v := range *old {
+			next[k] = v
+		}
+	}
+	next[h] = p
+	viewHandleTable.Store(&next)
 	return h
 }
 
 func deleteViewHandle(h viewHandle) {
+	if h == 0 {
+		return
+	}
 	viewHandleMu.Lock()
 	defer viewHandleMu.Unlock()
-	delete(viewHandleMap, h)
+	old := viewHandleTable.Load()
+	if old == nil {
+		return
+	}
+	if _, ok := (*old)[h]; !ok {
+		return
+	}
+	next := make(map[viewHandle]*displayPacer, len(*old)-1)
+	for k, v := range *old {
+		if k != h {
+			next[k] = v
+		}
+	}
+	viewHandleTable.Store(&next)
 }
 
-func (h viewHandle) Value() *view {
-	viewHandleMu.Lock()
-	defer viewHandleMu.Unlock()
-	return viewHandleMap[h]
+func (h viewHandle) Value() *displayPacer {
+	m := viewHandleTable.Load()
+	if m == nil {
+		return nil
+	}
+	return (*m)[h]
 }
 
-type fence struct {
-	value     uint64
-	lastValue uint64
-	cond      *sync.Cond
+const (
+	kCVReturnSuccess = 0
+
+	// linkIdle is how long the display link runs with no frame waiting for it before it stops: a
+	// display link that runs calls in at every refresh, 120 times a second, for nothing.
+	linkIdle = 500 * time.Millisecond
+
+	// linkWaitTimeout bounds how long displayPacer.wait blocks when the display link delivers no
+	// callback (e.g. display sleep), preventing rendering from stalling indefinitely.
+	linkWaitTimeout = 500 * time.Millisecond
+)
+
+// displayPacer paces frame rendering to CVDisplayLink output callbacks without acquiring any mutex
+// inside the callback. CVDisplayLinkStop blocks until any in-flight callback returns, so keeping
+// onCallback lock-free guarantees stopIdle and release can never deadlock with it.
+type displayPacer struct {
+	tick   chan struct{}
+	closed chan struct{}
+
+	startFn   func() int32
+	stopFn    func() int32
+	releaseFn func()
+
+	idleTimeout time.Duration
+	waitTimeout time.Duration
+	nowFn       func() time.Time
+
+	// mu serializes Start/Stop/Release, waiter tracking, and idle timer state.
+	// onCallback NEVER acquires mu.
+	mu         sync.Mutex
+	started    bool
+	released   bool
+	waiters    int
+	lastActive time.Time
+	timerEpoch uint64
+	idleTimer  *time.Timer
+	waitTimer  *time.Timer
 }
 
-func newFence() *fence {
-	return &fence{
-		cond: sync.NewCond(&sync.Mutex{}),
+func newDisplayPacer(startFn, stopFn func() int32, releaseFn func()) *displayPacer {
+	return &displayPacer{
+		tick:        make(chan struct{}, 1),
+		closed:      make(chan struct{}),
+		startFn:     startFn,
+		stopFn:      stopFn,
+		releaseFn:   releaseFn,
+		idleTimeout: linkIdle,
+		waitTimeout: linkWaitTimeout,
+		nowFn:       time.Now,
 	}
 }
 
-func (f *fence) wait() {
-	f.cond.L.Lock()
-	defer f.cond.L.Unlock()
-	for f.lastValue >= f.value {
-		f.cond.Wait()
+func (p *displayPacer) now() time.Time {
+	if p.nowFn != nil {
+		return p.nowFn()
 	}
-	f.lastValue = f.value
+	return time.Now()
 }
 
-func (f *fence) advance() {
-	f.cond.L.Lock()
-	defer f.cond.L.Unlock()
-	f.value++
-	f.cond.Broadcast()
+// onCallback delivers a display refresh tick from the CoreVideo callback thread without locking.
+func (p *displayPacer) onCallback() {
+	select {
+	case p.tick <- struct{}{}:
+	default:
+	}
+}
+
+func (p *displayPacer) takeWaitTimerLocked() *time.Timer {
+	if t := p.waitTimer; t != nil {
+		p.waitTimer = nil
+		t.Reset(p.waitTimeout)
+		return t
+	}
+	return time.NewTimer(p.waitTimeout)
+}
+
+func (p *displayPacer) putWaitTimerLocked(t *time.Timer) {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	if p.waitTimer == nil && !p.released {
+		p.waitTimer = t
+	}
+}
+
+func (p *displayPacer) scheduleIdleStopLocked(d time.Duration) {
+	p.timerEpoch++
+	epoch := p.timerEpoch
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+	}
+	p.idleTimer = time.AfterFunc(d, func() {
+		p.stopIdle(epoch)
+	})
+}
+
+func (p *displayPacer) wait() {
+	p.mu.Lock()
+	if p.released {
+		p.mu.Unlock()
+		return
+	}
+	if !p.started {
+		// Drain any leftover tick from before the display link stopped.
+		select {
+		case <-p.tick:
+		default:
+		}
+		if p.startFn != nil && p.startFn() != kCVReturnSuccess {
+			p.mu.Unlock()
+			return
+		}
+		p.started = true
+	}
+	p.waiters++
+	p.lastActive = p.now()
+	t := p.takeWaitTimerLocked()
+	p.mu.Unlock()
+
+	defer func() {
+		p.mu.Lock()
+		p.waiters--
+		p.lastActive = p.now()
+		if p.waiters == 0 && p.started && !p.released && p.idleTimer == nil {
+			p.scheduleIdleStopLocked(p.idleTimeout)
+		}
+		p.putWaitTimerLocked(t)
+		p.mu.Unlock()
+	}()
+
+	select {
+	case <-p.tick:
+	case <-t.C:
+	case <-p.closed:
+	}
+}
+
+func (p *displayPacer) stopIdle(epoch uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.released || !p.started || epoch != p.timerEpoch {
+		return
+	}
+	if p.waiters > 0 {
+		// A waiter is active; clear idleTimer so the last waiter's exit arms a fresh timer.
+		p.idleTimer = nil
+		return
+	}
+	if elapsed := p.now().Sub(p.lastActive); elapsed < p.idleTimeout {
+		p.scheduleIdleStopLocked(p.idleTimeout - elapsed)
+		return
+	}
+	p.idleTimer = nil
+	if p.stopFn != nil {
+		p.stopFn()
+	}
+	p.started = false
+}
+
+func (p *displayPacer) release() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.released {
+		return
+	}
+	p.released = true
+	p.timerEpoch++
+	if p.idleTimer != nil {
+		p.idleTimer.Stop()
+		p.idleTimer = nil
+	}
+	if p.waitTimer != nil {
+		p.waitTimer.Stop()
+		p.waitTimer = nil
+	}
+	close(p.closed)
+	p.started = false
+	if p.stopFn != nil {
+		p.stopFn()
+	}
+	if p.releaseFn != nil {
+		p.releaseFn()
+	}
 }

@@ -17,6 +17,7 @@
 package opengl
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -40,18 +41,47 @@ type recordingGLContext struct {
 
 	nextBuffer uint32
 	calls      []glCall
+
+	loadErr       error
+	loadCalls     int
+	enableCalls   int
+	maxTexSizeVal int
 }
 
-func (r *recordingGLContext) LoadFunctions() error { return nil }
-func (r *recordingGLContext) IsES() bool           { return false }
-func (r *recordingGLContext) GetError() uint32     { return gl.NO_ERROR }
+func (r *recordingGLContext) LoadFunctions() error {
+	r.loadCalls++
+	return r.loadErr
+}
+func (r *recordingGLContext) IsES() bool       { return false }
+func (r *recordingGLContext) GetError() uint32 { return gl.NO_ERROR }
 
-func (r *recordingGLContext) Enable(uint32)                                    {}
+func (r *recordingGLContext) Enable(uint32)                                    { r.enableCalls++ }
 func (r *recordingGLContext) Disable(uint32)                                   {}
 func (r *recordingGLContext) DepthMask(bool)                                   {}
 func (r *recordingGLContext) BlendFuncSeparate(uint32, uint32, uint32, uint32) {}
 func (r *recordingGLContext) BlendEquationSeparate(uint32, uint32)             {}
-func (r *recordingGLContext) GetInteger(uint32) int                            { return 0 }
+func (r *recordingGLContext) GetInteger(pname uint32) int {
+	if pname == gl.MAX_TEXTURE_SIZE {
+		return r.maxTexSizeVal
+	}
+	return 0
+}
+
+func (r *recordingGLContext) DeleteFramebuffer(f uint32) {
+	r.calls = append(r.calls, glCall{op: "DeleteFramebuffer", u0: f})
+}
+
+func (r *recordingGLContext) DeleteTexture(t uint32) {
+	r.calls = append(r.calls, glCall{op: "DeleteTexture", u0: t})
+}
+
+func (r *recordingGLContext) DeleteProgram(p uint32) {
+	r.calls = append(r.calls, glCall{op: "DeleteProgram", u0: p})
+}
+
+func (r *recordingGLContext) DeleteShader(s uint32) {
+	r.calls = append(r.calls, glCall{op: "DeleteShader", u0: s})
+}
 
 func (r *recordingGLContext) CreateBuffer() uint32 {
 	r.nextBuffer++
@@ -269,5 +299,118 @@ func TestUseProgramPreservesTextureBindings(t *testing.T) {
 	}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("switch back from multi-texture: got %v, want %v", rec.calls, want)
+	}
+}
+
+// TestContextResetLoadFunctionsFailureAndRetry verifies that a failed LoadFunctions() is never
+// swallowed by sync.Once, blocks GL calls while unloaded, and succeeds cleanly upon retry.
+func TestContextResetLoadFunctionsFailureAndRetry(t *testing.T) {
+	errNoCtx := errors.New("no current GL context")
+	rec := &recordingGLContext{
+		loadErr:       errNoCtx,
+		maxTexSizeVal: 4096,
+	}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+
+	// First attempt fails: no GL calls may execute.
+	if err := g.Initialize(); !errors.Is(err, errNoCtx) {
+		t.Fatalf("first Initialize() err = %v, want %v", err, errNoCtx)
+	}
+	if rec.enableCalls != 0 {
+		t.Fatalf("GL Enable called %d times after failed LoadFunctions", rec.enableCalls)
+	}
+	if g.context.loaded || g.initialized {
+		t.Fatalf("expected loaded=false initialized=false after failure, got loaded=%v initialized=%v", g.context.loaded, g.initialized)
+	}
+	if got := g.MaxImageSize(); got != 0 {
+		t.Fatalf("MaxImageSize() while unloaded = %d, want 0", got)
+	}
+
+	// Second attempt with LoadFunctions still failing must STILL return error and not issue GL calls.
+	if err := g.Initialize(); !errors.Is(err, errNoCtx) {
+		t.Fatalf("second Initialize() err = %v, want %v", err, errNoCtx)
+	}
+	if rec.enableCalls != 0 {
+		t.Fatalf("GL Enable called %d times after second failed LoadFunctions", rec.enableCalls)
+	}
+	if rec.loadCalls != 2 {
+		t.Fatalf("loadCalls = %d, want 2", rec.loadCalls)
+	}
+
+	// Context becomes valid: third attempt succeeds.
+	rec.loadErr = nil
+	if err := g.Initialize(); err != nil {
+		t.Fatalf("third Initialize() failed: %v", err)
+	}
+	if !g.context.loaded || !g.initialized || g.context.loadErr != nil {
+		t.Fatalf("expected loaded=true initialized=true loadErr=nil, got loaded=%v initialized=%v loadErr=%v", g.context.loaded, g.initialized, g.context.loadErr)
+	}
+	if rec.enableCalls == 0 {
+		t.Fatal("expected GL Enable to be called after successful LoadFunctions")
+	}
+	if got := g.MaxImageSize(); got != 4096 {
+		t.Fatalf("MaxImageSize() = %d, want 4096", got)
+	}
+
+	// Subsequent Reset() reuses loaded functions and refreshes cached maxTextureSize.
+	rec.maxTexSizeVal = 8192
+	if err := g.Reset(); err != nil {
+		t.Fatalf("Reset() failed: %v", err)
+	}
+	if rec.loadCalls != 3 {
+		t.Fatalf("loadCalls after Reset() = %d, want 3 (already loaded)", rec.loadCalls)
+	}
+	if got := g.MaxImageSize(); got != 8192 {
+		t.Fatalf("MaxImageSize() after Reset() = %d, want 8192", got)
+	}
+}
+
+// TestImageAndShaderDisposeIdempotent verifies that double Dispose() on Image and Shader
+// deletes each underlying GL resource at most once and zeroes all handles.
+func TestImageAndShaderDisposeIdempotent(t *testing.T) {
+	rec := &recordingGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	rec.resetCalls()
+
+	img := &Image{
+		graphics:     g,
+		texture:      11,
+		depthTexture: 12,
+		framebuffer:  &framebuffer{native: 13},
+		hasDepth:     true,
+	}
+	img.Dispose()
+	img.Dispose()
+
+	wantImg := []glCall{
+		{op: "DeleteFramebuffer", u0: 13},
+		{op: "DeleteTexture", u0: 12},
+		{op: "DeleteTexture", u0: 11},
+	}
+	if !slices.Equal(rec.calls, wantImg) {
+		t.Fatalf("double Image.Dispose() calls = %v, want %v", rec.calls, wantImg)
+	}
+
+	rec.resetCalls()
+	sh := &Shader{
+		graphics:   g,
+		p:          21,
+		fs:         22,
+		vertex:     &vertexShader{shader: 23},
+		ownsVertex: true,
+	}
+	sh.Dispose()
+	sh.Dispose()
+
+	wantSh := []glCall{
+		{op: "DeleteShader", u0: 22},
+		{op: "DeleteShader", u0: 23},
+		{op: "DeleteProgram", u0: 21},
+	}
+	if !slices.Equal(rec.calls, wantSh) {
+		t.Fatalf("double Shader.Dispose() calls = %v, want %v", rec.calls, wantSh)
 	}
 }

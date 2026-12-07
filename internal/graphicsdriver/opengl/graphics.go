@@ -207,6 +207,9 @@ type glProcAddressSetter interface {
 // function loader to query before falling back to platform symbol resolution.
 func (g *Graphics) SetDrawingContext(context interface{ MakeContextCurrent() error }) {
 	g.drawingContext = context
+	g.context.loaded = false
+	g.context.loadErr = nil
+	g.initialized = false
 	ctx := g.context.ctx
 	if d, ok := ctx.(*gl.DebugContext); ok {
 		ctx = d.Context
@@ -409,7 +412,13 @@ func (g *Graphics) Initialize() error {
 
 // Reset resets or initializes the current OpenGL state.
 func (g *Graphics) Reset() error {
-	return g.state.reset(&g.context)
+	if err := g.state.reset(&g.context); err != nil {
+		g.initialized = false
+		return err
+	}
+	g.a8Supported = g.context.supportsTextureSwizzle()
+	g.initialized = true
+	return nil
 }
 
 func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {

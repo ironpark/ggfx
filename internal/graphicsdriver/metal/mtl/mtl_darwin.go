@@ -669,6 +669,7 @@ var (
 	sel_depthAttachment                                                                                                               = objc.RegisterName("depthAttachment")
 	sel_setClearDepth                                                                                                                 = objc.RegisterName("setClearDepth:")
 	sel_stencilAttachment                                                                                                             = objc.RegisterName("stencilAttachment")
+	sel_setClearStencil                                                                                                               = objc.RegisterName("setClearStencil:")
 	sel_setLoadAction                                                                                                                 = objc.RegisterName("setLoadAction:")
 	sel_setStoreAction                                                                                                                = objc.RegisterName("setStoreAction:")
 	sel_setTexture                                                                                                                    = objc.RegisterName("setTexture:")
@@ -856,15 +857,29 @@ func isManagedOptions(opt ResourceOptions) bool {
 	return runtime.GOOS != "ios" && (opt>>resourceStorageModeShift)&0xf == ResourceOptions(StorageModeManaged)
 }
 
+func newBuffer(id objc.ID, opt ResourceOptions) Buffer {
+	if id == 0 {
+		return Buffer{}
+	}
+	mode := StorageMode((opt >> resourceStorageModeShift) & 0xf)
+	var contents uintptr
+	if mode != StorageModePrivate && mode != StorageModeMemoryless {
+		contents = cocoa.MsgSend0(id, sel_contents)
+	}
+	return Buffer{
+		buffer:   id,
+		length:   cocoa.MsgSend0(id, sel_length),
+		contents: contents,
+		managed:  isManagedOptions(opt),
+	}
+}
+
 // NewBufferWithBytes allocates a new buffer of a given length and initializes its contents by copying existing data into it.
 //
 // Reference: https://developer.apple.com/documentation/metal/mtldevice/1433429-newbufferwithbytes?language=objc.
 func (d Device) NewBufferWithBytes(bytes unsafe.Pointer, length uintptr, opt ResourceOptions) Buffer {
 	id := d.device.Send(sel_newBufferWithBytes_length_options, bytes, length, uintptr(opt))
-	if id == 0 {
-		return Buffer{}
-	}
-	return Buffer{buffer: id, managed: isManagedOptions(opt)}
+	return newBuffer(id, opt)
 }
 
 // NewBufferWithLength allocates a new zero-filled buffer of a given length.
@@ -872,10 +887,7 @@ func (d Device) NewBufferWithBytes(bytes unsafe.Pointer, length uintptr, opt Res
 // Reference: https://developer.apple.com/documentation/metal/mtldevice/1433375-newbufferwithlength?language=objc.
 func (d Device) NewBufferWithLength(length uintptr, opt ResourceOptions) Buffer {
 	id := d.device.Send(sel_newBufferWithLength_options, length, uintptr(opt))
-	if id == 0 {
-		return Buffer{}
-	}
-	return Buffer{buffer: id, managed: isManagedOptions(opt)}
+	return newBuffer(id, opt)
 }
 
 // NewTextureWithDescriptor creates a new texture instance.
@@ -1027,6 +1039,102 @@ func (cb CommandBuffer) WaitUntilCompleted() {
 // Reference: https://developer.apple.com/documentation/metal/mtlcommandbuffer/1443036-waituntilscheduled?language=objc.
 func (cb CommandBuffer) WaitUntilScheduled() {
 	cocoa.MsgSend0(cb.commandBuffer, sel_waitUntilScheduled)
+}
+
+// ReusableRenderPassDescriptor caches an MTLRenderPassDescriptor and its attachment
+// descriptors on a single thread so creating render command encoders avoids allocating
+// a new Objective-C descriptor per pass.
+type ReusableRenderPassDescriptor struct {
+	descriptor        objc.ID
+	colorAttachment0  objc.ID
+	depthAttachment   objc.ID
+	stencilAttachment objc.ID
+
+	clearColorSet  bool
+	lastClearColor ClearColor
+	clearDepthSet  bool
+	lastClearDepth float64
+}
+
+// NewReusableRenderPassDescriptor allocates a reusable MTLRenderPassDescriptor.
+// Call Release when it is no longer needed.
+func NewReusableRenderPassDescriptor() ReusableRenderPassDescriptor {
+	desc := objc.ID(cocoa.MsgSend0(objc.ID(class_MTLRenderPassDescriptor), sel_new))
+	if desc == 0 {
+		return ReusableRenderPassDescriptor{}
+	}
+	colorAttachments := objc.ID(cocoa.MsgSend0(desc, sel_colorAttachments))
+	color0 := objc.ID(cocoa.MsgSend1(colorAttachments, sel_objectAtIndexedSubscript, 0))
+	depth := objc.ID(cocoa.MsgSend0(desc, sel_depthAttachment))
+	stencil := objc.ID(cocoa.MsgSend0(desc, sel_stencilAttachment))
+	return ReusableRenderPassDescriptor{
+		descriptor:        desc,
+		colorAttachment0:  color0,
+		depthAttachment:   depth,
+		stencilAttachment: stencil,
+	}
+}
+
+// IsZero reports whether r has not been allocated or has been released.
+func (r *ReusableRenderPassDescriptor) IsZero() bool {
+	return r == nil || r.descriptor == 0
+}
+
+// Release clears all attachment texture references and releases the underlying descriptor.
+func (r *ReusableRenderPassDescriptor) Release() {
+	if r == nil || r.descriptor == 0 {
+		return
+	}
+	cocoa.MsgSend1(r.colorAttachment0, sel_setTexture, 0)
+	cocoa.MsgSend1(r.depthAttachment, sel_setTexture, 0)
+	cocoa.MsgSend1(r.stencilAttachment, sel_setTexture, 0)
+	cocoa.MsgSend0(r.descriptor, sel_release)
+	*r = ReusableRenderPassDescriptor{}
+}
+
+// RenderCommandEncoderWithReusableDescriptor creates a render command encoder by populating
+// all color, depth, and stencil attachment fields on reusable, then immediately clearing all
+// attachment texture references so reusable never retains textures past encoder creation.
+func (cb CommandBuffer) RenderCommandEncoderWithReusableDescriptor(reusable *ReusableRenderPassDescriptor, rpd RenderPassDescriptor) RenderCommandEncoder {
+	if reusable.IsZero() {
+		return cb.RenderCommandEncoderWithDescriptor(rpd)
+	}
+	send1 := func(id objc.ID, sel objc.SEL, a uintptr) { cocoa.MsgSend1(id, sel, a) }
+
+	// Color attachment 0.
+	send1(reusable.colorAttachment0, sel_setLoadAction, uintptr(rpd.ColorAttachments[0].LoadAction))
+	send1(reusable.colorAttachment0, sel_setStoreAction, uintptr(rpd.ColorAttachments[0].StoreAction))
+	send1(reusable.colorAttachment0, sel_setTexture, uintptr(rpd.ColorAttachments[0].Texture.texture))
+	if !reusable.clearColorSet || reusable.lastClearColor != rpd.ColorAttachments[0].ClearColor {
+		reusable.colorAttachment0.Send(sel_setClearColor, rpd.ColorAttachments[0].ClearColor)
+		reusable.lastClearColor = rpd.ColorAttachments[0].ClearColor
+		reusable.clearColorSet = true
+	}
+
+	// Depth attachment: always overwrite load/store/texture/clear to avoid inheriting stale state.
+	send1(reusable.depthAttachment, sel_setLoadAction, uintptr(rpd.DepthAttachment.LoadAction))
+	send1(reusable.depthAttachment, sel_setStoreAction, uintptr(rpd.DepthAttachment.StoreAction))
+	send1(reusable.depthAttachment, sel_setTexture, uintptr(rpd.DepthAttachment.Texture.texture))
+	if !reusable.clearDepthSet || reusable.lastClearDepth != rpd.DepthAttachment.ClearDepth {
+		reusable.depthAttachment.Send(sel_setClearDepth, rpd.DepthAttachment.ClearDepth)
+		reusable.lastClearDepth = rpd.DepthAttachment.ClearDepth
+		reusable.clearDepthSet = true
+	}
+
+	// Stencil attachment: always overwrite load/store/texture/clear to avoid inheriting stale state.
+	send1(reusable.stencilAttachment, sel_setLoadAction, uintptr(rpd.StencilAttachment.LoadAction))
+	send1(reusable.stencilAttachment, sel_setStoreAction, uintptr(rpd.StencilAttachment.StoreAction))
+	send1(reusable.stencilAttachment, sel_setTexture, uintptr(rpd.StencilAttachment.Texture.texture))
+	send1(reusable.stencilAttachment, sel_setClearStencil, 0)
+
+	rce := objc.ID(cocoa.MsgSend1(cb.commandBuffer, sel_renderCommandEncoderWithDescriptor, uintptr(reusable.descriptor)))
+
+	// Clear texture references immediately so reusable never extends texture/drawable lifetime.
+	send1(reusable.colorAttachment0, sel_setTexture, 0)
+	send1(reusable.depthAttachment, sel_setTexture, 0)
+	send1(reusable.stencilAttachment, sel_setTexture, 0)
+
+	return RenderCommandEncoder{CommandEncoder{rce}}
 }
 
 // RenderCommandEncoderWithDescriptor creates a render command encoder from a descriptor.
@@ -1350,8 +1458,10 @@ func (t Texture) Height() int {
 //
 // Reference: https://developer.apple.com/documentation/metal/mtlbuffer?language=objc.
 type Buffer struct {
-	buffer  objc.ID
-	managed bool
+	buffer   objc.ID
+	length   uintptr
+	contents uintptr // cached non-Go pointer returned by [MTLBuffer contents]
+	managed  bool
 }
 
 // resource implements the Resource interface.
@@ -1363,13 +1473,11 @@ func (b Buffer) resource() unsafe.Pointer {
 //
 // Reference: https://developer.apple.com/documentation/metal/mtlbuffer/1515373-length?language=objc.
 func (b Buffer) Length() uintptr {
-	return cocoa.MsgSend0(b.buffer, sel_length)
+	return b.length
 }
 
 func (b Buffer) CopyToContents(data unsafe.Pointer, lengthInBytes uintptr) {
-	// The buffer's contents are not Go memory; convert as Device does.
-	r := cocoa.MsgSend0(b.buffer, sel_contents)
-	contents := *(*unsafe.Pointer)(unsafe.Pointer(&r))
+	contents := b.Contents()
 	copy(unsafe.Slice((*byte)(contents), lengthInBytes), unsafe.Slice((*byte)(data), lengthInBytes))
 	if b.managed {
 		// The argument is an NSRange, which is passed in two integer registers.
@@ -1381,8 +1489,7 @@ func (b Buffer) CopyToContents(data unsafe.Pointer, lengthInBytes uintptr) {
 //
 // Reference: https://developer.apple.com/documentation/metal/mtlbuffer/1515716-contents?language=objc.
 func (b Buffer) Contents() unsafe.Pointer {
-	r := cocoa.MsgSend0(b.buffer, sel_contents)
-	return *(*unsafe.Pointer)(unsafe.Pointer(&r))
+	return *(*unsafe.Pointer)(unsafe.Pointer(&b.contents))
 }
 
 // DidModifyRange tells Metal that length bytes of the contents from offset were modified by the CPU.

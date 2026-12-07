@@ -69,8 +69,9 @@ type graphics11 struct {
 	// surfaces are the surfaces that have a swap chain, in creation order.
 	surfaces []*surface11
 
-	// tmpSwapChains is a temporary slice of the swap chains to present.
-	tmpSwapChains []*swapChain
+	// tmpSwapChains and tmpPresentSurfaces are temporary slices of the swap chains and surfaces to present.
+	tmpSwapChains      []*swapChain
+	tmpPresentSurfaces []*surface11
 
 	// vertexStages are the vertex shaders and input layouts the shaders share, by texture count.
 	vertexStages map[int]*vertexStage11
@@ -276,18 +277,24 @@ func (g *graphics11) End(mode graphicsdriver.FlushMode) error {
 	// Present every surface drawn since the previous present. A surface that was not drawn keeps
 	// showing its previous frame.
 	swapChains := g.tmpSwapChains[:0]
+	surfaces := g.tmpPresentSurfaces[:0]
 	for _, s := range g.surfaces {
 		if !s.drawn {
 			continue
 		}
 		swapChains = append(swapChains, s.swapChain)
-		s.drawn = false
+		surfaces = append(surfaces, s)
 	}
-	err := g.graphicsInfra.present(swapChains)
+	err := g.graphicsInfra.present(swapChains, func(i int) error {
+		surfaces[i].drawn = false
+		return nil
+	})
 	// A flip-model present unbinds the back buffer from the pipeline.
 	g.state = drawState11{}
 	clear(swapChains)
 	g.tmpSwapChains = swapChains[:0]
+	clear(surfaces)
+	g.tmpPresentSurfaces = surfaces[:0]
 	if err != nil {
 		return err
 	}

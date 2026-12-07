@@ -60,15 +60,55 @@ func newShader(graphics *Graphics, device mtl.Device, desc *graphicsdriver.Shade
 }
 
 func (s *Shader) Dispose() {
-	for _, rps := range s.rpss {
-		rps.Release()
+	if s.graphics != nil {
+		st := &s.graphics.rceState
+		if st.fragmentInternalShader == s.id {
+			st.fragmentInternalVersion = 0
+			st.fragmentInternalShader = 0
+		}
+		if st.userShader == s.id {
+			st.userVersion = 0
+			st.userShader = 0
+			st.userBytes = 0
+			st.userVertexBound = false
+		}
+		for k, rps := range s.rpss {
+			if st.pipeline == rps {
+				st.pipeline = mtl.RenderPipelineState{}
+			}
+			if rps != (mtl.RenderPipelineState{}) {
+				rps.Release()
+			}
+			delete(s.rpss, k)
+		}
+	} else {
+		for k, rps := range s.rpss {
+			if rps != (mtl.RenderPipelineState{}) {
+				rps.Release()
+			}
+			delete(s.rpss, k)
+		}
 	}
-	s.fs.Release()
-	s.lib.Release()
+	s.rpss = nil
+	if s.fs != (mtl.Function{}) {
+		s.fs.Release()
+		s.fs = mtl.Function{}
+	}
+	if s.lib != (mtl.Library{}) {
+		s.lib.Release()
+		s.lib = mtl.Library{}
+	}
 	if s.ownsVS {
-		s.vs.Release()
-		s.vsLib.Release()
+		if s.vs != (mtl.Function{}) {
+			s.vs.Release()
+		}
+		if s.vsLib != (mtl.Library{}) {
+			s.vsLib.Release()
+		}
+		s.ownsVS = false
 	}
+	s.vs = mtl.Function{}
+	s.vsLib = mtl.Library{}
 }
 
 // vertexStage is a vertex function shared by every shader of a texture count: the prelude fixes the

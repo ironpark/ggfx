@@ -60,16 +60,22 @@ type framebuffer struct {
 func (i *Image) Dispose() {
 	if i.framebuffer != nil {
 		i.graphics.context.deleteFramebuffer(i.framebuffer.native)
+		i.framebuffer = nil
 	}
 	if i.depthTexture != 0 {
 		i.graphics.context.deleteTexture(i.depthTexture)
+		i.depthTexture = 0
 	}
 	if i.texture != 0 {
 		i.graphics.context.deleteTexture(i.texture)
+		i.texture = 0
 	}
 	if i.surface != nil && i.surface.screen == i {
 		i.surface.screen = nil
 	}
+	i.surface = nil
+	i.hasDepth = false
+	i.pendingDepthClear = false
 }
 
 func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {

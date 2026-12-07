@@ -98,6 +98,10 @@ type Graphics struct {
 	depthClearFS        mtl.Function
 	depthClearPipelines map[mtl.PixelFormat]mtl.RenderPipelineState
 
+	// reusableRenderPass is a render-thread-owned MTLRenderPassDescriptor reused across render
+	// passes so encoder creation does not allocate a new ObjC descriptor per pass.
+	reusableRenderPass mtl.ReusableRenderPassDescriptor
+
 	pool cocoa.NSAutoreleasePool
 }
 
@@ -379,6 +383,17 @@ func (s *Surface) discardPending() {
 		s.drawableTex = mtl.Texture{}
 		s.cleared = false
 	}
+	s.view.clearPendingDrawable()
+	s.view.dropIfHidden(s.resetKeptAndDamage)
+}
+
+func (s *Surface) resetKeptAndDamage() {
+	s.mu.Lock()
+	s.forgetLastLocked()
+	s.keep = false
+	s.pendingState = drawableFresh
+	s.damage, s.damaged = s.damage[:0], false
+	s.mu.Unlock()
 }
 
 func (s *Surface) forgetLastLocked() {
@@ -456,9 +471,7 @@ func (s *Surface) FlipsY() bool { return true }
 // window hidden keeps no drawable, nor the last frame presented: the next frame is drawn whole.
 func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 	if hidden {
-		s.mu.Lock()
-		s.forgetLastLocked()
-		s.mu.Unlock()
+		s.resetKeptAndDamage()
 	}
 	s.view.setWindowState(liveResizing, fullscreen, hidden)
 }
@@ -491,9 +504,14 @@ func (s *Surface) texture() mtl.Texture {
 	}
 	if c := s.view.chain; c != nil {
 		if !s.chained {
+			if !s.view.beginPendingDrawable() {
+				return mtl.Texture{}
+			}
 			s.view.waitForDisplayLinkOutputCallback()
 			tex, previous := c.acquire(s.view.drawableWidth, s.view.drawableHeight)
 			if tex == (mtl.Texture{}) {
+				s.view.clearPendingDrawable()
+				s.view.dropIfHidden(s.resetKeptAndDamage)
 				return mtl.Texture{}
 			}
 			s.chained, s.drawableTex = true, tex
@@ -503,8 +521,13 @@ func (s *Surface) texture() mtl.Texture {
 		return s.drawableTex
 	}
 	if s.drawable == (ca.MetalDrawable{}) {
+		if !s.view.beginPendingDrawable() {
+			return mtl.Texture{}
+		}
 		drawable := s.view.nextDrawable()
 		if drawable == (ca.MetalDrawable{}) {
+			s.view.clearPendingDrawable()
+			s.view.dropIfHidden(s.resetKeptAndDamage)
 			return mtl.Texture{}
 		}
 		// Keep the drawable alive across flushes that drain the autorelease pool without presenting (#3704).
@@ -537,17 +560,25 @@ func (g *Graphics) Begin() error {
 	// https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/Drawables.html
 	g.pool = cocoa.NSAutoreleasePool_new()
 	for _, s := range g.snapshotSurfaces() {
+		s.view.beginFrame()
 		s.view.updatePresentationState()
 	}
 	return nil
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
+	surfaces := g.snapshotSurfaces()
 	g.flushCommandBufferIfNeeded(mode == graphicsdriver.FlushModePresent)
 	if mode != graphicsdriver.FlushModeIntermediate {
-		for _, s := range g.snapshotSurfaces() {
+		for _, s := range surfaces {
+			if s.view.windowHidden.Load() && (s.chained || s.drawable != (ca.MetalDrawable{})) {
+				s.discardPending()
+			}
 			s.endFrameWithoutPresent()
 		}
+	}
+	for _, s := range surfaces {
+		s.view.endFrameAndDropIfHidden(s.resetKeptAndDamage)
 	}
 	g.pool.Release()
 	g.pool.ID = 0
@@ -780,6 +811,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 		s.view.chain.present(g.cb, onMainThread)
 		s.presented(s.drawableTex)
 		s.chained, s.drawableTex = false, mtl.Texture{}
+		s.view.clearPendingDrawable()
 	}
 
 	g.cb = mtl.CommandBuffer{}
@@ -788,6 +820,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) {
 		s.presented(s.drawableTex)
 		s.drawable.Release()
 		s.drawable, s.drawableTex = ca.MetalDrawable{}, mtl.Texture{}
+		s.view.clearPendingDrawable()
 	}
 }
 
@@ -1037,8 +1070,9 @@ func (g *Graphics) clearDepthRegion(dst *Image, depth float32, region image.Rect
 		} else {
 			rpd.DepthAttachment.LoadAction = mtl.LoadActionLoad
 		}
+		rpd.StencilAttachment = mtl.RenderPassStencilAttachment{}
 
-		g.rce = g.encoderCommandBuffer().RenderCommandEncoderWithDescriptor(rpd)
+		g.rce = g.renderCommandEncoder(rpd)
 	}
 
 	st := &g.rceState
@@ -1130,7 +1164,15 @@ func blendOperationToMetalBlendOperation(o graphicsdriver.BlendOperation) mtl.Bl
 
 func (g *Graphics) Initialize() error {
 	g.cq = g.device.NewCommandQueue()
+	g.reusableRenderPass = mtl.NewReusableRenderPassDescriptor()
 	return nil
+}
+
+func (g *Graphics) renderCommandEncoder(rpd mtl.RenderPassDescriptor) mtl.RenderCommandEncoder {
+	if g.reusableRenderPass.IsZero() {
+		g.reusableRenderPass = mtl.NewReusableRenderPassDescriptor()
+	}
+	return g.encoderCommandBuffer().RenderCommandEncoderWithReusableDescriptor(&g.reusableRenderPass, rpd)
 }
 
 func (g *Graphics) flushRenderCommandEncoderIfNeeded() {
@@ -1210,7 +1252,9 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 				rpd.ColorAttachments[0].StoreAction = mtl.StoreActionStore
 				rpd.ColorAttachments[0].Texture = srcTextures[i]
 				rpd.ColorAttachments[0].ClearColor = mtl.ClearColor{}
-				rce := g.encoderCommandBuffer().RenderCommandEncoderWithDescriptor(rpd)
+				rpd.DepthAttachment = mtl.RenderPassDepthAttachment{}
+				rpd.StencilAttachment = mtl.RenderPassStencilAttachment{}
+				rce := g.renderCommandEncoder(rpd)
 				rce.EndEncoding()
 				src.surface.cleared = true
 			}
@@ -1265,9 +1309,12 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 			} else {
 				rpd.DepthAttachment.LoadAction = mtl.LoadActionLoad
 			}
+		} else {
+			rpd.DepthAttachment = mtl.RenderPassDepthAttachment{}
 		}
+		rpd.StencilAttachment = mtl.RenderPassStencilAttachment{}
 
-		g.rce = g.encoderCommandBuffer().RenderCommandEncoderWithDescriptor(rpd)
+		g.rce = g.renderCommandEncoder(rpd)
 	}
 
 	st := &g.rceState
@@ -1562,7 +1609,7 @@ func (i *Image) internalSize() (int, int) {
 
 func (i *Image) Dispose() {
 	g := i.graphics
-	if g.lastDst == i {
+	if g != nil && g.lastDst == i {
 		g.flushRenderCommandEncoderIfNeeded()
 		g.lastDst = nil
 	}
@@ -1571,16 +1618,14 @@ func (i *Image) Dispose() {
 		// retires any pending drawable and invalidates last so Kept() cannot report kept for
 		// the old size.
 		i.surface.discardPending()
-		i.surface.mu.Lock()
-		i.surface.forgetLastLocked()
-		i.surface.keep = false
-		i.surface.pendingState = drawableFresh
-		i.surface.damage, i.surface.damaged = i.surface.damage[:0], false
-		i.surface.mu.Unlock()
+		i.surface.resetKeptAndDamage()
+		i.surface = nil
 	}
-	for k, t := range g.rceState.textures {
-		if (i.texture != (mtl.Texture{}) && t == i.texture) || (i.sampled != (mtl.Texture{}) && t == i.sampled) {
-			g.rceState.textures[k] = mtl.Texture{}
+	if g != nil {
+		for k, t := range g.rceState.textures {
+			if (i.texture != (mtl.Texture{}) && t == i.texture) || (i.sampled != (mtl.Texture{}) && t == i.sampled) {
+				g.rceState.textures[k] = mtl.Texture{}
+			}
 		}
 	}
 	if i.sampled != (mtl.Texture{}) {
@@ -1595,6 +1640,8 @@ func (i *Image) Dispose() {
 		i.texture.Release()
 		i.texture = mtl.Texture{}
 	}
+	i.hasDepth = false
+	i.pendingDepthClear = false
 }
 
 func (i *Image) syncTexture() {

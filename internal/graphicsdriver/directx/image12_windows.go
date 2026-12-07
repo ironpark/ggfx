@@ -45,10 +45,15 @@ type image12 struct {
 	dsvDescriptorHeap *_ID3D12DescriptorHeap
 	pendingDepthClear bool
 	clearDepthVal     float32
+	disposed          bool
 }
 
 func (i *image12) Dispose() {
-	// Dipose the images later as this image might still be used.
+	if i.disposed {
+		return
+	}
+	i.disposed = true
+	// Dispose the images later as this image might still be used.
 	i.graphics.removeImage(i)
 }
 

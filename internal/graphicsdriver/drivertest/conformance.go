@@ -260,6 +260,189 @@ func RunSuite(t *testing.T, g graphicsdriver.Graphics, opts Options) {
 			t.Fatal(err)
 		}
 	})
+
+	if opts.CheckDrawPixels {
+		t.Run("DisposeIdempotency", func(t *testing.T) {
+			RunDisposeIdempotency(t, g, opts)
+		})
+	}
+}
+
+// RunDisposeIdempotency verifies that calling Dispose() more than once on Image and Shader
+// instances is a safe no-op and does not corrupt or delete subsequently allocated GPU objects
+// that may reuse freed driver handles or IDs.
+func RunDisposeIdempotency(t *testing.T, g graphicsdriver.Graphics, opts Options) {
+	run := opts.Run
+	if run == nil {
+		run = DefaultRunner(g)
+	}
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := run(func(g graphicsdriver.Graphics) error {
+		const w, h = 16, 16
+		full := image.Rect(0, 0, w, h)
+
+		// 1. Offscreen RGBA8 Image double Dispose() must not delete a newly allocated Image.
+		img1, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			return err
+		}
+		pix1 := make([]byte, 4*w*h)
+		for i := 0; i < len(pix1); i += 4 {
+			pix1[i], pix1[i+1], pix1[i+2], pix1[i+3] = 200, 40, 20, 255
+		}
+		if err := img1.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix1, Region: full}}); err != nil {
+			img1.Dispose()
+			return err
+		}
+		// Trigger framebuffer creation on backends that allocate FBOs lazily (e.g. OpenGL).
+		scratch := make([]byte, len(pix1))
+		if err := img1.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: scratch, Region: full}}); err != nil {
+			img1.Dispose()
+			return err
+		}
+		img1.Dispose()
+
+		img2, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			img2.Dispose()
+			img2.Dispose()
+		}()
+		pix2 := make([]byte, 4*w*h)
+		for i := 0; i < len(pix2); i += 4 {
+			pix2[i], pix2[i+1], pix2[i+2], pix2[i+3] = 30, 180, 220, 255
+		}
+		if err := img2.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix2, Region: full}}); err != nil {
+			return err
+		}
+		// Second Dispose() on img1 must be an idempotent no-op and leave img2 intact.
+		img1.Dispose()
+
+		got2 := make([]byte, len(pix2))
+		if err := img2.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got2, Region: full}}); err != nil {
+			return err
+		}
+		if !bytes.Equal(got2, pix2) {
+			return errors.New("double Image.Dispose() corrupted subsequently allocated Image")
+		}
+
+		// 2. Depth Image double Dispose() (when supported by the driver).
+		if d1, err := g.NewDepthImage(w, h, graphicsdriver.PixelFormatRGBA8); err == nil {
+			if err := d1.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix1, Region: full}}); err != nil {
+				d1.Dispose()
+				return err
+			}
+			if err := d1.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: scratch, Region: full}}); err != nil {
+				d1.Dispose()
+				return err
+			}
+			d1.Dispose()
+
+			d2, err := g.NewDepthImage(w, h, graphicsdriver.PixelFormatRGBA8)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				d2.Dispose()
+				d2.Dispose()
+			}()
+			if err := d2.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix2, Region: full}}); err != nil {
+				return err
+			}
+			d1.Dispose()
+
+			gotD2 := make([]byte, len(pix2))
+			if err := d2.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: gotD2, Region: full}}); err != nil {
+				return err
+			}
+			if !bytes.Equal(gotD2, pix2) {
+				return errors.New("double depth Image.Dispose() corrupted subsequently allocated depth Image")
+			}
+		}
+
+		// 3. Shader double Dispose() must not delete a newly allocated Shader or corrupt bound pipeline state.
+		src, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			src.Dispose()
+			src.Dispose()
+		}()
+		dst, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			dst.Dispose()
+			dst.Dispose()
+		}()
+
+		sh1, err := g.NewShader(prog.Descriptor())
+		if err != nil {
+			return err
+		}
+
+		if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix1, Region: full}}); err != nil {
+			sh1.Dispose()
+			return err
+		}
+		vs := make([]float32, 4*graphics.VertexFloatCount)
+		graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, w, h, 0, 0, w, h, 1, 1, 1, 1)
+		is := graphics.QuadIndices()
+		if err := g.SetVertices(vs, is); err != nil {
+			sh1.Dispose()
+			return err
+		}
+		uniforms := MakeInternalUniforms(prog, w, h, g.FlipsY())
+		var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+		srcs[0] = src
+		if err := g.DrawTriangles(dst, srcs, sh1, []graphicsdriver.DstRegion{{Region: full, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, allocVersions()); err != nil {
+			sh1.Dispose()
+			return err
+		}
+		sh1.Dispose()
+
+		sh2, err := g.NewShader(prog.Descriptor())
+		if err != nil {
+			return err
+		}
+		defer func() {
+			sh2.Dispose()
+			sh2.Dispose()
+		}()
+		// Second Dispose() on sh1 after sh2 is created must not affect sh2.
+		sh1.Dispose()
+
+		greenPix := make([]byte, 4*w*h)
+		for i := 0; i < len(greenPix); i += 4 {
+			greenPix[i], greenPix[i+1], greenPix[i+2], greenPix[i+3] = 20, 210, 40, 255
+		}
+		if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: greenPix, Region: full}}); err != nil {
+			return err
+		}
+		if err := g.DrawTriangles(dst, srcs, sh2, []graphicsdriver.DstRegion{{Region: full, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, allocVersions()); err != nil {
+			return err
+		}
+		if opts.CheckDrawPixels {
+			got := make([]byte, len(greenPix))
+			if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: full}}); err != nil {
+				return err
+			}
+			if !bytes.Equal(got, greenPix) {
+				return errors.New("double Shader.Dispose() corrupted subsequently allocated Shader draw")
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // MakeInternalUniforms returns the uniform block for drawing p into a w x h

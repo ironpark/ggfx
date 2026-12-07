@@ -51,8 +51,6 @@ func init() {
 var displayLinkOutputCallbackPtr = purego.NewCallback(displayLinkOutputCallback)
 
 func (v *view) initCADisplayLink() error {
-	v.fence = newFence()
-
 	// TODO: CVDisplayLink APIs are deprecated in macOS 10.15 and later.
 	// Use new APIs like NSView.displayLink(target:selector:).
 	var displayLinkRef uintptr
@@ -60,47 +58,44 @@ func (v *view) initCADisplayLink() error {
 		// Failed to get the display link, so proceed without it.
 		return nil
 	}
-	v.handleToSelf = newViewHandle(v)
-	cvDisplayLinkSetOutputCallback(displayLinkRef, displayLinkOutputCallbackPtr, uintptr(v.handleToSelf))
-
-	// The display link starts with the first frame that waits for it.
-	v.linkMu.Lock()
-	v.caDisplayLink, v.linkStopped = displayLinkRef, true
-	v.linkMu.Unlock()
+	var handle viewHandle
+	pacer := newDisplayPacer(
+		func() int32 { return cvDisplayLinkStart(displayLinkRef) },
+		func() int32 { return cvDisplayLinkStop(displayLinkRef) },
+		func() {
+			// CVDisplayLinkStop returns after any in-flight output callback finishes,
+			// so releasing the display link and deleting the handle here is safe.
+			cvDisplayLinkRelease(displayLinkRef)
+			deleteViewHandle(handle)
+		},
+	)
+	handle = newViewHandle(pacer)
+	if ret := cvDisplayLinkSetOutputCallback(displayLinkRef, displayLinkOutputCallbackPtr, uintptr(handle)); ret != kCVReturnSuccess {
+		cvDisplayLinkRelease(displayLinkRef)
+		deleteViewHandle(handle)
+		return nil
+	}
+	v.pacer = pacer
 	return nil
 }
 
 // releaseDisplayLink releases the display link created at initCADisplayLink.
 func (v *view) releaseDisplayLink() {
-	v.linkMu.Lock()
-	defer v.linkMu.Unlock()
-	if v.linkIdleTimer != nil {
-		v.linkIdleTimer.Stop()
-	}
-	if v.caDisplayLink == 0 {
+	if v.pacer == nil {
 		return
 	}
-
-	// CVDisplayLinkStop returns after the output callback finishes, so the view handle is no
-	// longer used by the callback after this.
-	cvDisplayLinkStop(v.caDisplayLink)
-	cvDisplayLinkRelease(v.caDisplayLink)
-	v.caDisplayLink = 0
-
-	deleteViewHandle(v.handleToSelf)
-	v.handleToSelf = 0
+	v.pacer.release()
 }
 
 // displayLinkOutputCallback is the callback function for CVDisplayLink.
 // The signature matches CVDisplayLinkOutputCallback:
 // CVReturn (*CVDisplayLinkOutputCallback)(CVDisplayLinkRef displayLink, const CVTimeStamp *inNow, const CVTimeStamp *inOutputTime, CVOptionFlags flagsIn, CVOptionFlags *flagsOut, void *displayLinkContext)
 func displayLinkOutputCallback(displayLink uintptr, inNow, inOutputTime uintptr, flagsIn uint64, flagsOut *uint64, displayLinkContext uintptr) int32 {
-	h := viewHandle(displayLinkContext)
-	view := h.Value()
-	if view == nil {
+	p := viewHandle(displayLinkContext).Value()
+	if p == nil {
 		return 0
 	}
-	view.fence.advance()
+	p.onCallback()
 	return 0
 }
 
