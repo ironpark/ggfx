@@ -245,14 +245,17 @@ driver creation and the tick. It was the drawing half of `internal/ui`. The tick
 and the image GC expires against it; it is not exported, so a window system keeps a clock of its
 own for what it caches, as ggwd does for the current monitor and `exp/textinput`'s state queue,
 and ggui for its glyph caches. A window system drives it
-through package `host`: `Init`, `Terminate`, `NewSurface`, `BeginFrame`, `Frame.Screen`,
-`Frame.End`, `Flush` and the rest, so that an app drawing with ggfx does not see them. A surface's
-target is typed (`NSView`, `HWND`, `GLWindow`, `Canvas`, `RemoteTarget`), and the WebGL driver is created for the
-canvas of the first surface, as WebGL draws to the canvas it was created for. The driver's
-particulars are one value, `CurrentDriver()`, and whether a present was occluded comes back from
-`Flush`. The render thread starts at `Init`; pacing frames is the window system's. ggfx's own tests run inside one frame with no window
-(`internal/testing.MainInFrame`); on macOS, OpenGL draws in a CGL context the harness makes. See
-`docs/renderer-split.md` for how the split went.
+through package `host`: `Init`, `Terminate`, `Trim`, `NewSurface`, `BeginFrame`, `Frame.Screen`,
+`Frame.End`, `Flush` and the rest, so that an app drawing with ggfx does not see them.
+`Frame.Screen(s, w, h)` returns `(*ggfx.Image, bool)` (`(nil, false)` when minimized to `0`),
+`ColorSpaceDefault` resolves uniformly to `ColorSpaceSRGB`, and `Terminate()` is idempotent.
+A surface's target is typed (`NSView`, `HWND`, `X11Window`, `WaylandSurface`, `GLWindow`,
+`Canvas`, `RemoteTarget`), and the WebGL driver is created for the canvas of the first surface,
+as WebGL draws to the canvas it was created for. The driver's particulars are one value,
+`CurrentDriver()`, and whether a present was occluded comes back from `Flush`. The render thread
+starts at `Init`; pacing frames is the window system's. ggfx's own tests run inside one frame
+with no window (`internal/testing.MainInFrame`); on macOS, OpenGL draws in a CGL context the
+harness makes. See `docs/renderer-split.md` for how the split went.
 
 A shader has three layers: `ggfx.Shader`, the public handle that
 `Dispose` empties; `atlas.Shader`, which owns the compiled program and the GPU shader's lifetime
@@ -279,11 +282,11 @@ supported.
 The command queue merges consecutive draws that share destination, sources,
 shader, blend and uniforms. The internal uniform block carries the destination
 and source regions, which differ from draw to draw, so a shader that never
-reads them would still keep every draw apart. `shader.Program.FilterInternalUniforms`
-zeroes the dwords the program cannot reach (computed from the compacted naga
-IR once per program), which is what ebiten's `FilterUniformVariables` did for
-Kage. Without it the gallery example issued seven times the draw calls, which
-WebGL feels.
+reads them would still keep every draw apart. `shader.Program.InternalUniformMask`
+records a 7-bit mask of which internal uniform regions the compacted naga IR
+can reach, and the command queue clears and populates only those dwords, which
+is what ebiten's `FilterUniformVariables` did for Kage. Without it the gallery
+example issued seven times the draw calls, which WebGL feels.
 
 ## Draw call cost
 
@@ -300,12 +303,12 @@ changed, so the pipeline is set once per command rather than once per region.
 `vector.FillPath` with antialiasing drew every path to its own stencil
 sub-image once per sample: eight draws, eight more for curves, and one to
 color it. A path contained in its bounds now joins one draw per atlas image
-for each stencil pass, and paths drawn to the destination itself share the
-coloring draw. This is sound because a contained path's points lie in its
-stencil buffer and the sample offsets are under half a pixel, so no triangle
-covers a pixel center of another buffer. Clipped paths and paths drawn to a
-sub-image keep the old per-path draws. `vector/batch_test.go` checks that
-both ways render the same pixels.
+for each stencil pass (iterating target-first across `[fillShader, bezierShader]`
+to minimize render-target switches), and paths drawn to the destination itself
+share the coloring draw. Paths larger than a single stencil texture are tiled
+across hardware-scissored stencil tiles while preserving winding counts across
+tile boundaries. `vector/batch_test.go` and `vector/tiling_test.go` check that
+batched and tiled rendering match the unbatched reference pixels.
 
 ## Alpha-only images
 
@@ -331,29 +334,30 @@ from an RGBA image's alpha there; source-over, copy, clear, lighter and destinat
 
 ## Not done yet
 
-- Alpha-only images are native on Metal, OpenGL 3.3+/ES 3.0+ (`GL_R8` with
-  a per-channel RRRR swizzle) and Direct3D 12 (`R8_UNORM` with an SRV component
-  mapping). WebGL and Direct3D 11 lack texture swizzle/component mapping and
-  continue to use the RGBA fallback.
+- Alpha-only images are native on Go and Zig Metal, OpenGL 3.3+/ES 3.0+ (`GL_R8`
+  with a per-channel RRRR swizzle), Go and Zig Direct3D 12 (`R8_UNORM` with an
+  SRV component mapping), and Zig Vulkan (`VK_FORMAT_R8_UNORM` with an RRRR
+  component mapping). WebGL and Direct3D 11 lack texture swizzle/component
+  mapping and continue to use the RGBA fallback.
 
 - More than one canvas on WebGL (ggwd's `docs/window.md`). Metal and macOS OpenGL
-  ran several windows; DirectX 11/12 and OpenGL on Linux and Windows accept
-  several surfaces but were cross-compiled only.
-- CI (`.github/workflows/test.yml`) runs the suite with no window on macOS Metal, on macOS
-  OpenGL through Apple's software renderer, on DirectX 11 and 12 through WARP, and on Linux
-  OpenGL (`internal/rendertest`) through Mesa's surfaceless EGL; no GPU's DirectX driver nor the
-  debug layer has seen it, and WebGL is built only, the harness having no context for it.
+  ran several windows; DirectX 11/12, Vulkan, and OpenGL on Linux and Windows
+  accept several surfaces.
+- CI (`.github/workflows/test.yml`) runs the suite with no window on macOS Go Metal, macOS Zig
+  Metal, macOS OpenGL through Apple's software renderer, Windows Go DirectX 11/12 and Zig
+  DirectX 12 through WARP, Linux OpenGL through Mesa's surfaceless EGL, and Linux Zig Vulkan
+  through Mesa's `lavapipe` (plus embedded `-tags ggfxzig` builds on all three OSes). WebGL is
+  cross-built only, the harness having no browser context for it.
 - On Apple's software OpenGL renderer the batched vector fill does not match the unbatched one
-  pixel for pixel (`TestFillPathBatchingIsExact`, `TestFillPathBatchingWithGeneratedPaths`), with
-  antialiasing and without: the soundness argument under "Draw call cost" leans on how a GPU
-  rasterizes, which that renderer does differently. CI skips the two tests there. To do: find
-  whether a GPU's driver differs too (Mesa's llvmpipe, other vendors), and either make the
-  batching exact for any rasterizer that follows the pixel-center rules or batch only where it is.
+  pixel for pixel (`TestFillPathBatchingIsExact`, `TestFillPathBatchingWithGeneratedPaths`,
+  `TestFillPathBatchingAlternatingRulesAndAA`), with antialiasing and without: the soundness
+  argument under "Draw call cost" leans on how a GPU rasterizes, which that renderer does
+  differently. CI skips those tests there.
 - Apple's software OpenGL renderer drops some of the pixels of a triangle that a scissor box cuts:
   drawing a 16x16 image to an 8x9 sub-image of a 16x16 one leaves one triangle of the quad out,
   for 66 of 1024 such clips, while the same draw without the scissor is whole. No GPU's driver was
-  seen doing it. CI skips `TestImageClip` and `TestFillRects`, whose paths off the destination's
-  top are filled through clipped stencil buffers, there; `GGFX_TEST_GL_SOFTWARE=1` makes the tests' CGL
+  seen doing it. CI skips the scissored sub-image and tiling tests listed in
+  `.github/workflows/test.yml` on that step; `GGFX_TEST_GL_SOFTWARE=1` makes the tests' CGL
   context use that renderer on a Mac with a GPU.
 - `TestImageBlendFactor` makes ten thousand blend pipelines, and the CI runners' virtual Metal GPU
   fails to compile one of them now and then; CI skips it on Metal.

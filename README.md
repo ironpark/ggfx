@@ -13,18 +13,21 @@ ggfx has no windows. [ggwd](https://github.com/ironpark/ggwd) is the window
 system ggui uses, and it drives ggfx through the public renderer API in
 package `host` alone.
 
-Shaders are documented in [docs/shaders.md](docs/shaders.md).
+Shaders (2D and 3D with 32-bit float depth buffers) are documented in
+[docs/shaders.md](docs/shaders.md).
 
 See [FORK.md](FORK.md) for what changed against Ebitengine.
 
 ## Platforms
 
-ggfx requires Go 1.27 or later, and so macOS 13 Ventura or later.
+ggfx requires Go 1.27 or later, and so macOS 13 Ventura or later. No `cgo` is
+required on any platform.
 
-- macOS: Metal, OpenGL
-- Windows: DirectX 11/12 (feature level 11.0), OpenGL
-- Linux, FreeBSD, NetBSD, OpenBSD: OpenGL (ggwd requires cgo for glfw)
-- Browser: WebGL via `GOOS=js GOARCH=wasm`
+- macOS (`arm64`, `amd64`): Metal, OpenGL
+- Windows (`amd64`, `arm64`, `386`): DirectX 11/12 (feature level 11.0), OpenGL
+- Linux (`amd64`, `arm64`, `386`): OpenGL, plus Vulkan (`amd64`, `arm64`) via the native Zig driver
+- FreeBSD, NetBSD, OpenBSD: OpenGL
+- Browser: WebGL 2 via `GOOS=js GOARCH=wasm`
 
 ## Native driver
 

@@ -3,7 +3,7 @@
 ggfx shaders are written in [WGSL](https://www.w3.org/TR/WGSL/) and compiled
 with [gogpu/naga](https://github.com/gogpu/naga), a pure Go port of wgpu's
 shader translator. One source is translated to MSL for Metal, HLSL for
-DirectX, and GLSL for OpenGL and WebGL.
+DirectX, SPIR-V for Vulkan, and GLSL for OpenGL and WebGL.
 
 A shader source is a fragment function plus, optionally, one uniform block.
 ggfx prepends a prelude that declares the vertex stage, the fragment entry
@@ -148,8 +148,8 @@ reachable extra textures, samplers, storage buffers, or other resource bindings
 (only unbound `var<private>` globals are allowed in addition to the uniform
 block; unused globals are compacted away before validation).
 Each driver maps these onto its API: Metal buffers 1 and 2 and textures 0..3,
-HLSL registers `b0`, `b1` and `t0`..`t3`, and GLSL uniform blocks and samplers
-looked up by name.
+HLSL registers `b0`, `b1` and `t0`..`t3`, SPIR-V descriptor bindings for Vulkan,
+and GLSL uniform blocks and samplers looked up by name.
 Uniform values are laid out on the host following WGSL's uniform address
 space rules, which every backend honors, so no driver reorders them.
 
@@ -231,9 +231,15 @@ depth attachment is included in GPU memory accounting.
 
 3D shaders, depth buffers, and `RenderState` are supported on:
 
-- Metal (macOS / iOS)
-- OpenGL 3.3 / OpenGL ES 3.0 / WebGL 2
-- Direct3D 11 and Direct3D 12 (Windows `amd64` and `arm64`)
+- Go drivers:
+  - Metal (macOS `arm64` and `amd64`)
+  - OpenGL 3.3 / OpenGL ES 3.0 / WebGL 2
+  - Direct3D 11 and Direct3D 12 (Windows `amd64`, `arm64`, and `386`)
+- Native Zig driver (`zigdriver`, C ABI v3):
+  - Metal (macOS `arm64` and `amd64`)
+  - Direct3D 12 (Windows `amd64` and `arm64`)
+  - Vulkan (Linux `amd64` and `arm64`, gated on physical-device support for
+    `VK_FORMAT_D32_SFLOAT` depth-stencil attachments)
 
-They are not supported by the `remote` or `zigdriver` drivers, which reject
-3D shaders, depth images, and non-zero `RenderState` with explicit errors.
+They are not supported by the `remote` driver, which rejects 3D shaders, depth
+images, and non-zero `RenderState` with explicit errors.

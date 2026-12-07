@@ -9,8 +9,9 @@ ggui joins the two.
 
 Stays in ggfx:
 
-- `Image`, `Shader`, `Uniforms`, `GeoM`, `ColorScale`, `Blend`, the draw options, `vector`,
-  `svg`. (`text/v2` stayed at first and moved to ggui in step 9.)
+- `Image`, `Shader`, `Uniforms`, `GeoM`, `ColorScale`, `Blend`, the draw options, `vector`.
+  (`text/v2` stayed at first and moved to ggui in step 9; `svg` later moved out to
+  [svgx](https://github.com/ironpark/svgx).)
 - The graphics drivers, the atlas, the command queue and the render thread.
 - A new device and surface API (below).
 
@@ -30,27 +31,36 @@ The atlas and the command queue are process-wide, so the renderer is too. Packag
 apart from the drawing API an app uses:
 
 ```go
-func Init(o *Options) error     // GraphicsLibrary, ColorSpace, SingleThread, MainThread
-func Terminate()
+func Init(o *Options) error     // GraphicsLibrary, ColorSpace (ColorSpaceDefault = ColorSpaceSRGB), SingleThread, MainThread
+func Terminate() error          // idempotent; drains render-thread context before closing driver
+func Trim() error               // reclaims idle CPU/GPU pools, caches, and command arenas
 
 func CurrentDriver() Driver     // Library, OpenGLES (which context to create), DirectComposition
+func DriverImplementation() string // "go", "zig", "remote", or ""
 func SetGLContext(c GLContext)  // the hidden context OpenGL draws in on the desktop
 
 type SurfaceTarget interface{ /* sealed */ }
 type NSView uintptr             // Metal's target; the view becomes the layer's alone
 type HWND uintptr               // DirectX's target
-type GLWindow struct{ Context GLPresenter } // OpenGL's on the desktop
+type X11Window struct{ Display, Window uintptr }         // Linux X11 Vulkan target
+type WaylandSurface struct{ Display, Surface uintptr }   // Linux Wayland Vulkan target
+type GLWindow struct{ Context GLPresenter }              // OpenGL's on the desktop
 type Canvas js.Value            // WebGL's; the first surface creates the driver for it
+type RemoteTarget struct{}      // remote driver's target
 
 func NewSurface(target SurfaceTarget, transparent bool) (*Surface, error)
 func (s *Surface) FramebufferSize() (int, int, bool)
-func (s *Surface) SetWindowState(state WindowState) // LiveResizing, Fullscreen; Metal asks
+func (s *Surface) SetWindowState(state WindowState) // LiveResizing, Fullscreen, Hidden
+func (s *Surface) Kept() bool
+func (s *Surface) SetDamage(rects []image.Rectangle)
 func (s *Surface) Dispose()
+func (s *Surface) DisposeSync() error
 
 func BeginFrame() (Frame, error) // also reports the error a read of pixels ran into
-func (f Frame) Screen(s *Surface, width, height int) *ggfx.Image // cleared where needed
+func (f Frame) Screen(s *Surface, width, height int) (*ggfx.Image, bool) // (nil, false) when 0x0
 func (f Frame) End() error
-func Flush(present bool) (FlushResult, error) // runs the frames' commands, presents; Occluded
+func DiscardDeferred()
+func Flush(present bool) (FlushResult, error) // runs the frame's commands, presents; Occluded
 func FinishForcedFrame() error  // after a frame drawn during a live resize
 ```
 
