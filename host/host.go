@@ -85,9 +85,10 @@ type Options struct {
 	// a thread of the renderer's own. The browser always runs them so.
 	//
 	// In SingleThread mode every operation that executes graphics commands—including [BeginFrame],
-	// [Flush], [Trim], [Surface.DisposeSync], and [ggfx.Image] pixel reads ([ggfx.Image.At],
-	// [ggfx.Image.RGBA64At], [ggfx.Image.ReadPixels])—must be called on the renderer's thread (on
-	// desktop OpenGL, the OS thread that holds the drawing context).
+	// [Flush], [Trim], [Terminate], [Surface.DisposeSync], and [ggfx.Image] pixel reads
+	// ([ggfx.Image.At], [ggfx.Image.RGBA64At], [ggfx.Image.ReadPixels])—must be called on the
+	// renderer's thread (on desktop OpenGL, the OS thread that holds the drawing context; Terminate
+	// makes the context current on the calling thread to release it).
 	SingleThread bool
 
 	// MainThread runs a function on the OS main thread and returns when it has run. Metal sets

@@ -70,23 +70,6 @@ func setupGLContextIfNeeded() error {
 
 func TestMain(m *testing.M) {
 	switch os.Getenv(subprocessEnv) {
-	case "singlethread":
-		if err := host.Init(&host.Options{SingleThread: true}); err != nil {
-			panic(err)
-		}
-		ok, err := newCanvasSurface()
-		if err != nil {
-			panic(err)
-		}
-		noBrowserDOM = !ok
-		if err := setupGLContextIfNeeded(); err != nil {
-			panic(err)
-		}
-		code := m.Run()
-		if err := host.Terminate(); err != nil {
-			panic(err)
-		}
-		os.Exit(code)
 	case "lifecycle":
 		// Subprocess drives Init/Terminate itself.
 		os.Exit(m.Run())
@@ -509,15 +492,37 @@ func TestSingleThreadReadPixels(t *testing.T) {
 	if os.Getenv(subprocessEnv) != "" {
 		t.Skip("already inside subprocess")
 	}
-	runSubprocess(t, "singlethread", "TestSingleThreadReadPixelsSubprocess")
+	runSubprocess(t, "lifecycle", "TestSingleThreadReadPixelsSubprocess")
 }
 
+// TestSingleThreadReadPixelsSubprocess runs the whole SingleThread lifecycle—Init, GL context
+// setup, frames, pixel reads, Trim and Terminate—on one locked OS thread. Splitting Init/Terminate
+// onto a different thread than BeginFrame would leave the GL context current on another thread
+// when Terminate releases it, which EGL rejects with EGL_BAD_ACCESS.
 func TestSingleThreadReadPixelsSubprocess(t *testing.T) {
-	if os.Getenv(subprocessEnv) != "singlethread" {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
 		t.Skip("subprocess helper")
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+
+	if err := host.Init(&host.Options{SingleThread: true}); err != nil {
+		t.Fatalf("host.Init(SingleThread): %v", err)
+	}
+	defer func() {
+		if err := host.Terminate(); err != nil {
+			t.Errorf("host.Terminate: %v", err)
+		}
+	}()
+	ok, err := newCanvasSurface()
+	if err != nil {
+		t.Fatal(err)
+	}
+	noBrowserDOM = !ok
+	requireDriver(t)
+	if err := setupGLContextIfNeeded(); err != nil {
+		t.Fatal(err)
+	}
 
 	img := ggfx.NewImage(16, 16)
 	defer img.Deallocate()

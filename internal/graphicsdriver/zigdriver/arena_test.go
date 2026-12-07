@@ -697,7 +697,10 @@ func TestSharedUploadArenaRejectsZeroArenaIDAndClearsOnInvalidDescriptor(t *test
 	}
 	backingPtr := uintptr(unsafe.Pointer(&backing[0]))
 	backingCap := uint64(len(backing))
-	fnAcquire := purego.NewCallback(func(dev uintptr, minBytes uint64, out *UploadArena, errBuf *byte, errLen uintptr) int32 {
+	// The callback returns uintptr: on Windows purego.NewCallback delegates to
+	// syscall.NewCallback, which requires exactly one uintptr-sized result. The
+	// loader's call5 truncates the uintptr back to the int32 status code.
+	fnAcquire := purego.NewCallback(func(dev uintptr, minBytes uint64, out *UploadArena, errBuf *byte, errLen uintptr) uintptr {
 		*out = UploadArena{
 			StructSize: uint32(unsafe.Sizeof(UploadArena{})),
 			ArenaID:    0, // malformed despite StatusOK
@@ -705,7 +708,7 @@ func TestSharedUploadArenaRejectsZeroArenaIDAndClearsOnInvalidDescriptor(t *test
 			Capacity:   backingCap,
 			Alignment:  16,
 		}
-		return StatusOK
+		return uintptr(StatusOK)
 	})
 	g := &Graphics{
 		dev: 1,
