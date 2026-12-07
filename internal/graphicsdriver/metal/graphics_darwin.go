@@ -358,18 +358,19 @@ func (s *Surface) presented(tex mtl.Texture) {
 	s.damage, s.damaged = s.damage[:0], false
 }
 
-// endFrameWithoutPresent retires kept and damage state for any surface that did not present at a
-// final End (FlushModeEndFrame, or FlushModePresent for surfaces that did not acquire a drawable
-// or on the no-pending early return). If a drawable is still pending, subsequent logical frames
-// may draw into it before it is presented, so downgrade drawableFromLast to drawableFresh to force
-// lastDamage = nil on present. Intermediate flushes do not call this.
+// endFrameWithoutPresent retires damage for any surface that did not present at a final End
+// (FlushModeEndFrame, or FlushModePresent for surfaces that did not acquire a drawable or on
+// the no-pending early return). If a drawable is still pending, subsequent logical frames may
+// draw into it before it is presented, so downgrade drawableFromLast to drawableFresh to force
+// lastDamage = nil on present. Note: s.keep is owned by producer-side Kept()/ResetKept() calls
+// and must not be cleared here because End(FlushModeEndFrame) executes asynchronously on the
+// render thread while the next frame's Screen() may have already latched s.keep = true.
 func (s *Surface) endFrameWithoutPresent() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if (s.chained || s.drawable != (ca.MetalDrawable{})) && s.pendingState == drawableFromLast {
 		s.pendingState = drawableFresh
 	}
-	s.keep = false
 	s.damage, s.damaged = s.damage[:0], false
 }
 

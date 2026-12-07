@@ -1209,46 +1209,28 @@ func TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep(t *testing.T) {
 		g.surfacesMu.Unlock()
 	}()
 
-	// Case 1: Kept() latches s.keep = true, then End(FlushModeEndFrame) and End(FlushModePresent)
-	// without presenting must clear s.keep.
+	// Case 1: Kept() latches s.keep = true on the producer goroutine; an intervening async
+	// End(FlushModeEndFrame) from an earlier offscreen frame must NOT clobber s.keep, whereas
+	// ResetKept() explicitly clears s.keep while preserving s.last.
 	s.presented(texA)
-	for _, mode := range []graphicsdriver.FlushMode{graphicsdriver.FlushModeEndFrame, graphicsdriver.FlushModePresent} {
-		if !s.Kept() {
-			t.Fatalf("mode %v: Kept() = false, want true", mode)
-		}
-		if err := g.End(mode); err != nil {
-			t.Fatal(err)
-		}
-		if err := g.Begin(); err != nil {
-			t.Fatal(err)
-		}
-		// startFrom must see keep == false -> no blit into texB and pendingState == drawableFresh.
-		if s.startFrom(texB, false) {
-			t.Fatalf("mode %v: startFrom after endFrameWithoutPresent = true, want false", mode)
-		}
-		imgB := &Image{graphics: g, width: w, height: h, format: graphicsdriver.PixelFormatRGBA8, texture: texB}
-		px := make([]byte, 4)
-		if err := imgB.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: px, Region: image.Rect(4, 4, 5, 5)}}); err != nil {
-			t.Fatal(err)
-		}
-		if [4]byte(px) != zeroBGRA {
-			t.Fatalf("mode %v: texB pixel = %v, want untouched %v (stale keep triggered GPU blit)", mode, px, zeroBGRA)
-		}
-		s.SetDamage([]image.Rectangle{image.Rect(0, 0, 4, 4)})
-		s.presented(texA)
-		s.mu.Lock()
-		ld := s.lastDamage
-		s.mu.Unlock()
-		if ld != nil {
-			t.Fatalf("mode %v: lastDamage = %v after fresh present, want nil", mode, ld)
-		}
+	if !s.Kept() {
+		t.Fatal("Case 1: Kept() = false, want true")
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	keepAfterAsyncEnd := s.keep
+	s.mu.Unlock()
+	if !keepAfterAsyncEnd {
+		t.Fatal("Case 1: End(FlushModeEndFrame) cleared producer-latched s.keep")
 	}
 
-	// Case 2: Merged frame without Flush — Kept() latches s.keep = true, then ResetKept() clears
-	// s.keep immediately while preserving s.last.
-	if !s.Kept() {
-		t.Fatal("Case 2: Kept() = false, want true")
-	}
+	// Case 2: ResetKept() (called on Screen(0, 0) / restore) clears s.keep immediately while
+	// preserving s.last, so startFrom skips blitting texA into texB and sets drawableFresh.
 	s.ResetKept()
 	if s.startFrom(texB, false) {
 		t.Fatal("Case 2: startFrom after ResetKept() = true, want false")

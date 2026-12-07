@@ -247,16 +247,17 @@ pub const Surface = struct {
         self.mu.unlock();
     }
 
-    /// Retires kept and damage state for any surface that did not present at a final frame end
-    /// (`.end_frame`, or `.present` when no drawable was acquired). Downgrades `.from_last` to
-    /// `.fresh` if a drawable stays pending across frames so present leaves `has_last_damage = false`.
+    /// Retires damage for any surface that did not present at a final frame end (`.end_frame`,
+    /// or `.present` when no drawable was acquired). Downgrades `.from_last` to `.fresh` if a
+    /// drawable stays pending across frames so present leaves `has_last_damage = false`.
+    /// Note: `keep` is owned by producer-side `kept()`/`resetKept()` calls and must not be
+    /// cleared asynchronously here while the next frame's `Screen()` may have already latched it.
     pub fn endFrameWithoutPresent(self: *Surface) void {
         self.mu.lock();
         defer self.mu.unlock();
         if ((self.chained or !self.drawable.isNull()) and self.pending_state == .from_last) {
             self.pending_state = .fresh;
         }
-        self.keep = false;
         self.damage.clearRetainingCapacity();
         self.damaged = false;
     }
@@ -618,22 +619,20 @@ test "Surface CB commit promotion, abortBatch rollback, and DrawableState transi
     try std.testing.expectEqual(@as(u64, 0), surf.cleared_cb_gen);
     try std.testing.expectEqual(@as(i32, 1), surf.swap_chain.?.drawing);
 
-    // 3. endFrameWithoutPresent downgrades .from_last -> .fresh when pending, resets keep,
-    //    clears damage, and leaves .incomplete intact.
+    // 3. endFrameWithoutPresent downgrades .from_last -> .fresh when pending, clears damage,
+    //    preserves producer-latched keep, and leaves .incomplete intact.
     surf.keep = true;
     try surf.setDamage(std.testing.allocator, &.{.{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 }});
     try std.testing.expect(surf.damaged);
     surf.endFrameWithoutPresent();
     try std.testing.expectEqual(DrawableState.fresh, surf.pending_state);
-    try std.testing.expect(!surf.keep);
+    try std.testing.expect(surf.keep);
     try std.testing.expect(!surf.damaged);
     try std.testing.expectEqual(@as(usize, 0), surf.damage.items.len);
 
-    surf.keep = true;
     surf.pending_state = .incomplete;
     surf.endFrameWithoutPresent();
     try std.testing.expectEqual(DrawableState.incomplete, surf.pending_state);
-    try std.testing.expect(!surf.keep);
 }
 
 test "Surface cb_gen prevents rollover/target-switch commit from promoting newly acquired surface" {
