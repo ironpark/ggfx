@@ -35,6 +35,7 @@ var (
 
 func init() {
 	AddFrameSweeper(dropUnusedMipmapLevels)
+	AddFrameSweeper(dropUnusedPixelCaches)
 }
 
 // AddFrameSweeper makes fn run at the end of every frame, with the frame clock's new time. It runs

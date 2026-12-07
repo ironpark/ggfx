@@ -15,10 +15,13 @@
 package render
 
 import (
+	"image"
 	"math"
 	"testing"
 
+	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphics"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
 func TestMipmapLevelFromDistance(t *testing.T) {
@@ -104,5 +107,96 @@ func TestQuadUsesMipmap(t *testing.T) {
 				t.Errorf("QuadUsesMipmap(%s) = %v, want %v", tc.name, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestClampMipmapLevelForRegion(t *testing.T) {
+	testCases := []struct {
+		name     string
+		r        image.Rectangle
+		srcW     int
+		srcH     int
+		reqLevel int
+		want     int
+	}{
+		{"full even parent", image.Rect(0, 0, 64, 64), 64, 64, 4, 4},
+		{"full odd parent keeps L=2", image.Rect(0, 0, 5, 5), 5, 5, 2, 2},
+		{"full odd parent clamps when level empty", image.Rect(0, 0, 5, 5), 5, 5, 4, 2},
+		{"full 1x1 parent falls back to 0", image.Rect(0, 0, 1, 1), 1, 1, 2, 0},
+		{"unused empty sentinel preserved", image.Rectangle{}, 16, 16, 3, 3},
+		{"strict sub odd tail [4,5) in 5x5", image.Rect(4, 0, 5, 5), 5, 5, 1, 0},
+		{"strict sub [0,5)x[0,4) in 5x5", image.Rect(0, 0, 5, 4), 5, 5, 1, 0},
+		{"strict sub aligned prefix [0,4) in 5x5", image.Rect(0, 0, 4, 4), 5, 5, 3, 2},
+		{"strict sub partial alignment [2,18) in 32x32", image.Rect(2, 2, 18, 18), 32, 32, 3, 1},
+		{"strict sub [12,16,20,24) in 52x24", image.Rect(12, 16, 20, 24), 52, 24, 3, 2},
+		{"strict sub negative min rejected", image.Rect(-2, 0, 8, 8), 16, 16, 2, 0},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := clampMipmapLevelForRegion(tc.r, tc.srcW, tc.srcH, tc.reqLevel)
+			if got != tc.want {
+				t.Errorf("clampMipmapLevelForRegion(%v, %dx%d, %d) = %d, want %d", tc.r, tc.srcW, tc.srcH, tc.reqLevel, got, tc.want)
+			}
+			if got > 0 {
+				scaled := scaleMipmapRegion(tc.r, got, sizeForLevel(tc.srcW, got), sizeForLevel(tc.srcH, got))
+				if tc.r.Empty() {
+					if !scaled.Empty() {
+						t.Errorf("empty sentinel scaled to non-empty %v", scaled)
+					}
+				} else if scaled.Empty() {
+					t.Errorf("non-empty region %v scaled to empty at level %d", tc.r, got)
+				}
+			}
+		})
+	}
+}
+
+func TestFullOddParentMipmapBehaviorPreserved(t *testing.T) {
+	src := NewImage(5, 5, atlas.ImageTypeRegular)
+	defer src.Deallocate()
+	pix := make([]byte, 4*5*5)
+	for i := 0; i < len(pix); i += 4 {
+		pix[i] = 0x20
+		pix[i+1] = 0x80
+		pix[i+2] = 0x40
+		pix[i+3] = 0xff
+	}
+	src.WritePixels(pix, image.Rect(0, 0, 5, 5))
+
+	dst := NewImage(1, 1, atlas.ImageTypeRegular)
+	defer dst.Deallocate()
+
+	var vs [4 * graphics.VertexFloatCount]float32
+	graphics.QuadVerticesFromDstAndSrc(vs[:], 0, 0, 1, 1, 0, 0, 5, 5, 1, 1, 1, 1)
+	dr := image.Rect(0, 0, 1, 1)
+	sr := [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(0, 0, 5, 5)}
+	dst.DrawTriangles(
+		[graphics.ShaderSrcImageCount]*Image{src},
+		vs[:],
+		graphics.QuadIndices(),
+		graphicsdriver.BlendCopy,
+		graphicsdriver.RenderState{},
+		dr,
+		sr,
+		atlas.LinearFilterShader(),
+		nil,
+		false,
+	)
+
+	// Full parent image must still generate and register mipmap levels.
+	src.mu.Lock()
+	hasLevels := len(src.levels) > 0
+	src.mu.Unlock()
+	if !hasLevels {
+		t.Fatalf("expected full 5x5 parent to generate mipmap level on 1x1 downscale")
+	}
+
+	got := dst.ReadPixel(0, 0)
+	if err := drainError(); err != nil {
+		t.Fatalf("ReadPixel recorded error: %v", err)
+	}
+	if got[1] == 0 || got[3] == 0 {
+		t.Fatalf("full 5x5 parent downscale produced empty pixel %v", got)
 	}
 }

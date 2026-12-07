@@ -79,27 +79,28 @@ type Image struct {
 	// inLevelsRegistry reports whether the image is in theLevelsRegistry.
 	inLevelsRegistry bool
 
+	// inPixelCacheRegistry reports whether the image is in thePixelCacheRegistry.
+	inPixelCacheRegistry bool
+
 	// disposed reports whether a screen image was permanently replaced or its surface disposed.
 	disposed atomic.Bool
-}
-
-// levelsRegistry holds the images whose mipmaps hold levels, so that the levels not drawn from for a
-// while are dropped (see dropUnusedMipmapLevels). It holds them weakly: an image no one holds is
-// not kept for its levels.
-type levelsRegistry struct {
-	m    sync.Mutex
-	imgs map[weak.Pointer[Image]]struct{}
-	// tmp is the scratch dropUnusedMipmapLevels copies imgs to.
-	tmp []weak.Pointer[Image]
-	// lastSweep is the frame dropUnusedMipmapLevels last looked at the images.
-	lastSweep int64
 }
 
 // levelsSweepInterval is how many frames apart dropUnusedMipmapLevels looks at the images. A level
 // goes recent.Window to recent.Window+levelsSweepInterval frames after its last draw.
 const levelsSweepInterval = recent.Window / 4
 
-var theLevelsRegistry levelsRegistry
+// pixelCacheSweepInterval is how many frames apart dropUnusedPixelCaches looks at the images.
+const pixelCacheSweepInterval = recent.Window / 4
+
+// theLevelsRegistry holds the images whose mipmaps hold levels, so that levels not drawn from for a
+// while are dropped (see dropUnusedMipmapLevels). It holds them weakly: an image no one holds is
+// not kept for its levels.
+var theLevelsRegistry weakRegistry[Image]
+
+// thePixelCacheRegistry holds the images whose pixel caches hold clean tiles, so that tiles not
+// accessed for a while are dropped (see dropUnusedPixelCaches).
+var thePixelCacheRegistry weakRegistry[Image]
 
 // registerLevels adds i to theLevelsRegistry if its mipmap holds levels. i's mutex must be held.
 func (i *Image) registerLevels() {
@@ -107,56 +108,63 @@ func (i *Image) registerLevels() {
 		return
 	}
 	i.inLevelsRegistry = true
-	r := &theLevelsRegistry
-	r.m.Lock()
-	defer r.m.Unlock()
-	if r.imgs == nil {
-		r.imgs = map[weak.Pointer[Image]]struct{}{}
+	theLevelsRegistry.add(i)
+}
+
+// unregisterLevels removes i from theLevelsRegistry. i's mutex must be held.
+func (i *Image) unregisterLevels() {
+	if !i.inLevelsRegistry {
+		return
 	}
-	r.imgs[weak.Make(i)] = struct{}{}
+	i.inLevelsRegistry = false
+	theLevelsRegistry.removeValue(i)
 }
 
 // dropUnusedMipmapLevels drops the mipmap levels not drawn from for a while, of every image that
 // holds some. It is a frame sweeper, and looks at the images only every levelsSweepInterval
 // frames, as no level can expire sooner. No image's mutex may be held.
 func dropUnusedMipmapLevels(now int64) {
-	r := &theLevelsRegistry
-	r.m.Lock()
-	if now-r.lastSweep < levelsSweepInterval || len(r.imgs) == 0 {
-		r.m.Unlock()
+	theLevelsRegistry.sweep(now, levelsSweepInterval, func(img *Image, p weak.Pointer[Image]) {
+		img.mu.Lock()
+		if !img.dropUnusedLevels(now) && img.inLevelsRegistry {
+			img.inLevelsRegistry = false
+			theLevelsRegistry.remove(p)
+		}
+		img.mu.Unlock()
+	})
+}
+
+// registerPixelCache adds i to thePixelCacheRegistry if it is not already registered.
+// i's mutex must be held.
+func (i *Image) registerPixelCache() {
+	if i.inPixelCacheRegistry {
 		return
 	}
-	r.lastSweep = now
-	ps := r.tmp[:0]
-	for p := range r.imgs {
-		ps = append(ps, p)
-	}
-	r.m.Unlock()
+	i.inPixelCacheRegistry = true
+	thePixelCacheRegistry.add(i)
+}
 
-	// Keep the images that still hold levels at the front of ps, and the others after.
-	kept := 0
-	for k, p := range ps {
-		if img := p.Value(); img != nil {
-			img.mu.Lock()
-			keep := img.dropUnusedLevels()
-			if !keep {
-				img.inLevelsRegistry = false
-			}
-			img.mu.Unlock()
-			if keep {
-				ps[kept], ps[k] = ps[k], ps[kept]
-				kept++
-			}
+// unregisterPixelCache removes i from thePixelCacheRegistry. i's mutex must be held.
+func (i *Image) unregisterPixelCache() {
+	if !i.inPixelCacheRegistry {
+		return
+	}
+	i.inPixelCacheRegistry = false
+	thePixelCacheRegistry.removeValue(i)
+}
+
+// dropUnusedPixelCaches drops clean pixel-cache tiles not accessed for a while, of every image
+// that holds some. Dirty tiles (needsWriteBack) and pending dots are never discarded.
+// It is a frame sweeper; no image's mutex may be held.
+func dropUnusedPixelCaches(now int64) {
+	thePixelCacheRegistry.sweep(now, pixelCacheSweepInterval, func(img *Image, p weak.Pointer[Image]) {
+		img.mu.Lock()
+		if !img.cache.dropUnused(now) && img.inPixelCacheRegistry {
+			img.inPixelCacheRegistry = false
+			thePixelCacheRegistry.remove(p)
 		}
-	}
-
-	r.m.Lock()
-	for _, p := range ps[kept:] {
-		delete(r.imgs, p)
-	}
-	clear(ps)
-	r.tmp = ps[:0]
-	r.m.Unlock()
+		img.mu.Unlock()
+	})
 }
 
 // NewImage returns an RGBA8 image.
@@ -214,7 +222,7 @@ func newImage(img *atlas.Image, width, height int, imageType atlas.ImageType) *I
 		id:        lastImageID.Add(1),
 		lastBlend: graphicsdriver.BlendSourceOver,
 	}
-	i.cache.init(width, height, img.Format().BytesPerPixel())
+	i.cache.init(i, width, height, img.Format().BytesPerPixel())
 	return i
 }
 
@@ -301,8 +309,10 @@ func (i *Image) Deallocate() {
 		return
 	}
 	i.deallocateLevels()
+	i.unregisterLevels()
 	i.img.Deallocate()
 	i.cache.deallocate()
+	i.unregisterPixelCache()
 }
 
 // Dispose permanently deallocates i so that subsequent operations on it are no-ops and never
@@ -315,8 +325,10 @@ func (i *Image) Dispose() {
 		return
 	}
 	i.deallocateLevels()
+	i.unregisterLevels()
 	i.img.Deallocate()
 	i.cache.deallocate()
+	i.unregisterPixelCache()
 }
 
 // DrawTriangles draws triangles from srcs. It changes vertices in place: copying them is the
@@ -347,10 +359,21 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	}
 
 	// The level every source is drawn from: 0, the image itself, unless the draw shrinks the
-	// first source.
+	// first source and every mipmap-capable source's region is aligned for that level.
 	var level int
 	if !canSkipMipmap && srcs[0] != nil && canUseMipmap(srcs[0].imageType) {
 		level = mipmapLevelFor(vertices, indices)
+		if level > 0 {
+			for k, src := range srcs {
+				if src == nil || !canUseMipmap(src.imageType) {
+					continue
+				}
+				level = clampMipmapLevelForRegion(srcRegions[k], src.width, src.height, level)
+				if level == 0 {
+					break
+				}
+			}
+		}
 	}
 
 	var imgs [graphics.ShaderSrcImageCount]*atlas.Image

@@ -51,10 +51,9 @@ func canUseMipmap(imageType atlas.ImageType) bool {
 
 // dropUnusedLevels deallocates the levels not drawn from for maxUnusedLevelTicks ticks, and reports
 // whether any level is left. A level drawn again later is made again. i's mutex must be held.
-func (i *Image) dropUnusedLevels() bool {
-	t := recent.Now()
+func (i *Image) dropUnusedLevels(now int64) bool {
 	for level, l := range i.levels {
-		if t-l.used <= maxUnusedLevelTicks {
+		if now-l.used <= maxUnusedLevelTicks {
 			continue
 		}
 		if l.img != nil {
@@ -62,7 +61,11 @@ func (i *Image) dropUnusedLevels() bool {
 		}
 		delete(i.levels, level)
 	}
-	return len(i.levels) > 0
+	if len(i.levels) == 0 {
+		i.levels = nil
+		return false
+	}
+	return true
 }
 
 func (i *Image) markLevelsDirty() {
@@ -78,7 +81,7 @@ func (i *Image) deallocateLevels() {
 			l.img.Deallocate()
 		}
 	}
-	clear(i.levels)
+	i.levels = nil
 }
 
 func (i *Image) setLevel(level int, img *atlas.Image) {
@@ -160,6 +163,44 @@ func sizeForLevel(x int, level int) int {
 		}
 	}
 	return x
+}
+
+// isMipmapRegionAligned reports whether r can safely sample from mipmap level L of a
+// srcW x srcH parent without bleeding neighboring pixels outside r or exceeding the
+// floor(w/2) coverage generated at level L.
+//
+// An empty region is an unused-slot sentinel and imposes no alignment constraint. A region
+// covering the entire parent has no out-of-bounds neighbors and keeps existing mipmap behavior
+// as long as level L is non-empty. Any strict sub-image must align both Min and Max to the
+// 2^L texel grid and stay completely within [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L].
+func isMipmapRegionAligned(r image.Rectangle, srcW, srcH, level int) bool {
+	if level <= 0 || r.Empty() {
+		return true
+	}
+	covW := sizeForLevel(srcW, level)
+	covH := sizeForLevel(srcH, level)
+	if covW <= 0 || covH <= 0 {
+		return false
+	}
+	if r == image.Rect(0, 0, srcW, srcH) {
+		return true
+	}
+	mask := (1 << level) - 1
+	if r.Min.X&mask != 0 || r.Min.Y&mask != 0 || r.Max.X&mask != 0 || r.Max.Y&mask != 0 {
+		return false
+	}
+	return r.Min.X >= 0 && r.Min.Y >= 0 && r.Max.X <= covW<<level && r.Max.Y <= covH<<level
+}
+
+// clampMipmapLevelForRegion returns the highest mipmap level in [0, min(requestedLevel, maxMipmapLevel)]
+// for which r satisfies the 2^L alignment and coverage invariant on a srcW x srcH parent.
+func clampMipmapLevelForRegion(r image.Rectangle, srcW, srcH, requestedLevel int) int {
+	for level := min(requestedLevel, maxMipmapLevel); level > 0; level-- {
+		if isMipmapRegionAligned(r, srcW, srcH, level) {
+			return level
+		}
+	}
+	return 0
 }
 
 // scaleMipmapRegion scales a level-0 source region to a mipmap level of size maxW by maxH.

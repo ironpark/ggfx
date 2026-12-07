@@ -21,16 +21,21 @@ import (
 	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
 // maxPixelsCacheSize is the maximum size in bytes for caching the whole pixels of an image as a single tile.
 // A pixel cache for an image whose whole pixel data exceeds this size is divided into multiple tiles,
 // so that reading a small region does not require a whole-image allocation and a whole-image GPU read.
-// The value must be bigger than 4 * 1920 * 1080 (full HD), so that a screen-sized image is cached as a single tile.
-const maxPixelsCacheSize = 4 * 2048 * 2048
+// 1 MiB (512x512 RGBA8) keeps whole-image caching fast for small images while limiting single-pixel
+// reads on large images (such as 2048x2048) to a single 256x256 (256 KiB) tile.
+const maxPixelsCacheSize = 4 * 512 * 512
 
 // dividedTileSize is the width and height in pixels of a tile in a pixel cache divided into multiple tiles.
 const dividedTileSize = 256
+
+// maxUnusedPixelCacheTicks is how many ticks a clean tile may go unaccessed before dropUnused drops it.
+const maxUnusedPixelCacheTicks = recent.Window
 
 // tile is a unit of cached pixels.
 type tile struct {
@@ -41,10 +46,16 @@ type tile struct {
 	// The pixels of a tile needing a write-back are the primary data of the pixels for ReadPixels.
 	// Otherwise, the pixels are a copy of the GPU pixels.
 	needsWriteBack bool
+
+	// used is the frame tick the tile was last accessed.
+	used int64
 }
 
 // pixelCache manages the CPU-side pixel data of an image.
 type pixelCache struct {
+	// owner is the render.Image owning this cache, used to register clean tiles for idle sweeping.
+	owner *Image
+
 	// width and height are the size of the image in pixels.
 	width  int
 	height int
@@ -63,7 +74,8 @@ type pixelCache struct {
 }
 
 // init initializes the cache for an image of the given size.
-func (c *pixelCache) init(width, height, bpp int) {
+func (c *pixelCache) init(owner *Image, width, height, bpp int) {
+	c.owner = owner
 	c.width = width
 	c.height = height
 	c.bpp = bpp
@@ -95,6 +107,7 @@ func (c *pixelCache) tileRegion(idx image.Point) image.Rectangle {
 // within it if it is not yet cached.
 func (c *pixelCache) ensureTile(img *atlas.Image, graphicsDriver graphicsdriver.Graphics, idx image.Point) (*tile, error) {
 	if t, ok := c.tiles[idx]; ok {
+		t.used = recent.Now()
 		return t, nil
 	}
 	r := c.tileRegion(idx)
@@ -102,7 +115,10 @@ func (c *pixelCache) ensureTile(img *atlas.Image, graphicsDriver graphicsdriver.
 	if _, err := img.ReadPixels(graphicsDriver, pix, r); err != nil {
 		return nil, err
 	}
-	t := &tile{pixels: pix}
+	t := &tile{
+		pixels: pix,
+		used:   recent.Now(),
+	}
 	// Merge the dots in this tile into the tile and delete them.
 	for pos, clr := range c.dots {
 		if !pos.In(r) {
@@ -117,6 +133,9 @@ func (c *pixelCache) ensureTile(img *atlas.Image, graphicsDriver graphicsdriver.
 		c.tiles = map[image.Point]*tile{}
 	}
 	c.tiles[idx] = t
+	if !t.needsWriteBack && c.owner != nil {
+		c.owner.registerPixelCache()
+	}
 	return t, nil
 }
 
@@ -206,6 +225,7 @@ func (c *pixelCache) writePixel(img *atlas.Image, x, y int, clr [4]byte) {
 			t.pixels[i+3] = clr[3]
 		}
 		t.needsWriteBack = true
+		t.used = recent.Now()
 		delete(c.dots, pos)
 		return
 	}
@@ -233,20 +253,24 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 
 	// If a tile is cached, this indicates ReadPixels was called and might be called again later.
 	// Keep and update the cached pixels in this case.
-	for idx, t := range c.tiles {
-		r := c.tileRegion(idx)
-		ir := r.Intersect(region)
-		if ir.Empty() {
-			continue
+	if len(c.tiles) > 0 {
+		now := recent.Now()
+		for idx, t := range c.tiles {
+			r := c.tileRegion(idx)
+			ir := r.Intersect(region)
+			if ir.Empty() {
+				continue
+			}
+			lineWidth := c.bpp * ir.Dx()
+			for y := ir.Min.Y; y < ir.Max.Y; y++ {
+				dstX := c.bpp * ((y-r.Min.Y)*r.Dx() + (ir.Min.X - r.Min.X))
+				srcX := c.bpp * ((y-region.Min.Y)*region.Dx() + (ir.Min.X - region.Min.X))
+				copy(t.pixels[dstX:dstX+lineWidth], pix[srcX:srcX+lineWidth])
+			}
+			t.used = now
+			// needsWriteBack can NOT be set false as the outside pixels of the region are not written by writePixels here.
+			// See the test TestUnsyncedPixels.
 		}
-		lineWidth := c.bpp * ir.Dx()
-		for y := ir.Min.Y; y < ir.Max.Y; y++ {
-			dstX := c.bpp * ((y-r.Min.Y)*r.Dx() + (ir.Min.X - r.Min.X))
-			srcX := c.bpp * ((y-region.Min.Y)*region.Dx() + (ir.Min.X - region.Min.X))
-			copy(t.pixels[dstX:dstX+lineWidth], pix[srcX:srcX+lineWidth])
-		}
-		// needsWriteBack can NOT be set false as the outside pixels of the region are not written by writePixels here.
-		// See the test TestUnsyncedPixels.
 	}
 
 	// Even if no tile is cached, do not create a new tile.
@@ -264,12 +288,21 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 // writeBackPixelsIfNeeded applies the pending pixel writes to the GPU.
 // After writeBackPixelsIfNeeded, dots is cleared, but cached tiles might remain.
 func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) {
-	for idx, t := range c.tiles {
-		if !t.needsWriteBack {
-			continue
+	if len(c.tiles) > 0 {
+		now := recent.Now()
+		var becameClean bool
+		for idx, t := range c.tiles {
+			if !t.needsWriteBack {
+				continue
+			}
+			img.WritePixels(t.pixels, c.tileRegion(idx))
+			t.needsWriteBack = false
+			t.used = now
+			becameClean = true
 		}
-		img.WritePixels(t.pixels, c.tileRegion(idx))
-		t.needsWriteBack = false
+		if becameClean && c.owner != nil {
+			c.owner.registerPixelCache()
+		}
 	}
 
 	if len(c.dots) == 0 {
@@ -364,6 +397,30 @@ func (c *pixelCache) reset() {
 		}
 	}
 	clear(c.tiles)
+}
+
+// dropUnused releases clean cached tiles that have not been accessed for more than
+// maxUnusedPixelCacheTicks ticks. Dirty tiles (needsWriteBack) and pending dots are never
+// dropped. It reports whether any clean tile remains cached.
+func (c *pixelCache) dropUnused(now int64) bool {
+	var hasClean bool
+	for idx, t := range c.tiles {
+		if t.needsWriteBack {
+			continue
+		}
+		if now-t.used <= maxUnusedPixelCacheTicks {
+			hasClean = true
+			continue
+		}
+		delete(c.tiles, idx)
+	}
+	if len(c.tiles) == 0 {
+		c.tiles = nil
+	}
+	if len(c.dots) == 0 {
+		c.dots = nil
+	}
+	return hasClean
 }
 
 // deallocate clears the cache, releasing the allocations.

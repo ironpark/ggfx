@@ -124,7 +124,7 @@ func TestReadPixelsOnLargeImage(t *testing.T) {
 
 func TestReadPixelsOnLargeImageAcrossTiles(t *testing.T) {
 	const width = 1024
-	height := render.MaxPixelsCacheSize/(4*width) + 1
+	height := max(render.MaxPixelsCacheSize/(4*width)+1, 2*render.DividedTileSize)
 	img := render.NewImage(width, height, atlas.ImageTypeRegular)
 
 	// Write a 4x4 block crossing the tile boundaries at x=256 and y=256. This is written to the GPU directly.
@@ -185,5 +185,33 @@ func TestReadPixelsOnLargeImageAcrossTiles(t *testing.T) {
 	// The four tiles around (256, 256), one of which was already cached by the first read, must be cached.
 	if got, want := img.CachedPixelsSizeForTesting(), 4*4*render.DividedTileSize*render.DividedTileSize; got != want {
 		t.Errorf("cached pixels size: got: %d, want: %d", got, want)
+	}
+}
+
+func TestPixelCacheThreshold1MiB(t *testing.T) {
+	const wantThreshold = 4 * 512 * 512
+	if render.MaxPixelsCacheSize != wantThreshold {
+		t.Fatalf("MaxPixelsCacheSize = %d, want %d (1 MiB)", render.MaxPixelsCacheSize, wantThreshold)
+	}
+
+	// A 2048x2048 RGBA8 image (16 MiB) must cache only a single 256x256 tile (256 KiB) on a 1-pixel read.
+	large := render.NewImage(2048, 2048, atlas.ImageTypeUnmanaged)
+	defer large.Deallocate()
+	large.WritePixels([]byte{0x11, 0x22, 0x33, 0xff, 0x44, 0x55, 0x66, 0xff}, image.Rect(100, 100, 102, 101))
+
+	gotPix := large.ReadPixel(100, 100)
+	if gotPix != ([4]byte{0x11, 0x22, 0x33, 0xff}) {
+		t.Fatalf("ReadPixel(100, 100) = %v, want [17 34 51 255]", gotPix)
+	}
+	if got, want := large.CachedPixelsSizeForTesting(), 4*render.DividedTileSize*render.DividedTileSize; got != want {
+		t.Errorf("2048x2048 single-pixel read cached %d bytes, want %d (256 KiB single tile)", got, want)
+	}
+
+	// A 512x512 RGBA8 image (exactly 1 MiB) remains a single whole-image tile.
+	small := render.NewImage(512, 512, atlas.ImageTypeUnmanaged)
+	defer small.Deallocate()
+	_ = small.ReadPixel(0, 0)
+	if got, want := small.CachedPixelsSizeForTesting(), 4*512*512; got != want {
+		t.Errorf("512x512 single-pixel read cached %d bytes, want %d", got, want)
 	}
 }

@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"os"
 	"sync"
 	"testing"
 
@@ -852,13 +851,9 @@ func TestMipmapSubImageAligned(t *testing.T) {
 }
 
 // TestMipmapSubImageUnalignedAndOddParent exercises the odd-sized parent and unaligned
-// sub-image boundary cases from §2.1(3) and §4.1.1. In Wave 0 (before the 2^L alignment
-// fix in mipmap.go), these subtests are skipped unless GGFX_TEST_UNALIGNED_MIPMAP=1 is set.
+// sub-image boundary cases from §2.1(3) and §4.1.1, verifying that the 2^L grid alignment
+// clamp prevents sentinel bleeding and matches the CPU reference oracle.
 func TestMipmapSubImageUnalignedAndOddParent(t *testing.T) {
-	if os.Getenv("GGFX_TEST_UNALIGNED_MIPMAP") == "" {
-		t.Skip("enabled in Wave 1 with 2^L mipmap alignment fix")
-	}
-
 	cases := []struct {
 		name string
 		tc   mipmapSubImageCase
@@ -937,52 +932,30 @@ func TestMipmapSubImageUnalignedAndOddParent(t *testing.T) {
 	}
 }
 
-// FuzzMipmapSubImageAligned fuzzes 2^L-aligned sub-images (on both even and odd-tailed
-// parents) across mipmap levels 1..4, address modes (ClampToZero / Repeat), repeat tiling,
-// and level-scaled overscan/±ε boundary shifts against the CPU oracle.
-func FuzzMipmapSubImageAligned(f *testing.F) {
-	// Seeds: levelHint, gridW, gridH, subMinX, subMinY, subW, subH, dstMode, addrMode, epsMode, oddTailW, oddTailH, seed
-	f.Add(uint8(1), uint8(8), uint8(8), uint8(1), uint8(1), uint8(6), uint8(6), uint8(0), uint8(0), int8(0), uint8(0), uint8(0), uint64(1))
-	f.Add(uint8(1), uint8(10), uint8(6), uint8(2), uint8(1), uint8(6), uint8(4), uint8(1), uint8(1), int8(1), uint8(1), uint8(1), uint64(2))
+// FuzzMipmapSubImage fuzzes both 2^L-aligned sub-images (L=1..4 with overscan/±ε boundary
+// crossings on even and odd-tailed parents) and arbitrary unaligned / odd-tail sub-images
+// surrounded by sentinel magenta, verifying zero sentinel leakage and CPU oracle agreement.
+func FuzzMipmapSubImage(f *testing.F) {
+	// Seeds: mode (even=aligned, odd=unaligned), p1, p2, p3, p4, p5, p6, dstMode, addrMode, epsMode, tailW, tailH, seed
+	// Aligned L=1..4 seeds:
+	f.Add(uint8(0), uint8(8), uint8(8), uint8(1), uint8(1), uint8(6), uint8(6), uint8(0), uint8(0), int8(0), uint8(0), uint8(0), uint64(1))
+	f.Add(uint8(0), uint8(10), uint8(6), uint8(2), uint8(1), uint8(6), uint8(4), uint8(1), uint8(1), int8(1), uint8(1), uint8(1), uint64(2))
 	f.Add(uint8(2), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(0), int8(-1), uint8(3), uint8(1), uint64(3))
 	f.Add(uint8(2), uint8(12), uint8(10), uint8(3), uint8(2), uint8(6), uint8(5), uint8(2), uint8(3), int8(2), uint8(2), uint8(3), uint64(4))
-	f.Add(uint8(3), uint8(8), uint8(8), uint8(1), uint8(2), uint8(6), uint8(4), uint8(0), uint8(0), int8(-2), uint8(5), uint8(3), uint64(5))
-	f.Add(uint8(3), uint8(8), uint8(8), uint8(2), uint8(2), uint8(6), uint8(6), uint8(1), uint8(2), int8(1), uint8(7), uint8(5), uint64(6))
-	f.Add(uint8(4), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(1), int8(1), uint8(11), uint8(9), uint64(7))
-	f.Add(uint8(4), uint8(8), uint8(8), uint8(1), uint8(1), uint8(7), uint8(7), uint8(2), uint8(3), int8(-1), uint8(15), uint8(13), uint64(8))
+	f.Add(uint8(4), uint8(8), uint8(8), uint8(1), uint8(2), uint8(6), uint8(4), uint8(0), uint8(0), int8(-2), uint8(5), uint8(3), uint64(5))
+	f.Add(uint8(4), uint8(8), uint8(8), uint8(2), uint8(2), uint8(6), uint8(6), uint8(1), uint8(2), int8(1), uint8(7), uint8(5), uint64(6))
+	f.Add(uint8(6), uint8(8), uint8(8), uint8(2), uint8(1), uint8(4), uint8(6), uint8(0), uint8(1), int8(1), uint8(11), uint8(9), uint64(7))
+	f.Add(uint8(6), uint8(8), uint8(8), uint8(1), uint8(1), uint8(7), uint8(7), uint8(2), uint8(3), int8(-1), uint8(15), uint8(13), uint64(8))
+	// Unaligned & odd-parent seeds:
+	f.Add(uint8(1), uint8(5), uint8(5), uint8(4), uint8(0), uint8(1), uint8(5), uint8(0), uint8(3), int8(0), uint8(0), uint8(0), uint64(101))
+	f.Add(uint8(1), uint8(5), uint8(5), uint8(1), uint8(1), uint8(3), uint8(3), uint8(0), uint8(0), int8(0), uint8(0), uint8(0), uint64(102))
+	f.Add(uint8(1), uint8(7), uint8(7), uint8(5), uint8(5), uint8(2), uint8(2), uint8(0), uint8(7), int8(1), uint8(0), uint8(0), uint64(103))
+	f.Add(uint8(1), uint8(7), uint8(7), uint8(1), uint8(1), uint8(5), uint8(5), uint8(1), uint8(1), int8(-1), uint8(0), uint8(0), uint64(104))
+	f.Add(uint8(1), uint8(32), uint8(32), uint8(2), uint8(2), uint8(16), uint8(16), uint8(2), uint8(0), int8(0), uint8(0), uint8(0), uint64(105))
+	f.Add(uint8(1), uint8(52), uint8(24), uint8(12), uint8(16), uint8(8), uint8(8), uint8(0), uint8(1), int8(-2), uint8(0), uint8(0), uint64(106))
+	f.Add(uint8(1), uint8(63), uint8(47), uint8(3), uint8(5), uint8(37), uint8(29), uint8(3), uint8(5), int8(2), uint8(0), uint8(0), uint64(107))
 
-	f.Fuzz(func(t *testing.T, levelHint, gridW, gridH, subMinX, subMinY, subW, subH, dstMode, addrMode uint8, epsMode int8, oddTailW, oddTailH uint8, seed uint64) {
-		// Pick target mip level L in [1, 4] and align sub-image to 2^L cells.
-		level := 1 + int(levelHint%4)
-		unit := 1 << level
-
-		// Keep parent size bounded (~256 + oddTail) so each fuzz iteration runs quickly on GPU.
-		// Need at least 3 cells per axis so a sub-image of >= 3 cells has a dst size strictly
-		// inside (1/2^(L+1), 1/2^L), avoiding float32 boundary flips from L to L+1.
-		maxCells := max(256/unit, 4)
-		cellsW := 3 + int(gridW)%max(maxCells-2, 1)
-		cellsH := 3 + int(gridH)%max(maxCells-2, 1)
-
-		minCellX := int(subMinX) % max(cellsW-2, 1)
-		minCellY := int(subMinY) % max(cellsH-2, 1)
-		remW := cellsW - minCellX
-		remH := cellsH - minCellY
-		subCellsW := 3 + int(subW)%max(remW-2, 1)
-		subCellsH := 3 + int(subH)%max(remH-2, 1)
-
-		// Add an optional odd tail in [0, 2^L - 1] filled with sentinel magenta so both even
-		// and odd-sized parents are exercised while keeping sub 2^L-grid-aligned within covW/covH.
-		tailW := int(oddTailW) % unit
-		tailH := int(oddTailH) % unit
-		parentW := cellsW*unit + tailW
-		parentH := cellsH*unit + tailH
-		sub := image.Rect(
-			minCellX*unit,
-			minCellY*unit,
-			(minCellX+subCellsW)*unit,
-			(minCellY+subCellsH)*unit,
-		)
-
+	f.Fuzz(func(t *testing.T, mode, p1, p2, p3, p4, p5, p6, dstMode, addrMode uint8, epsMode int8, oddTailW, oddTailH uint8, seed uint64) {
 		addr := builtinshader.AddressClampToZero
 		if addrMode&1 == 1 {
 			addr = builtinshader.AddressRepeat
@@ -990,60 +963,216 @@ func FuzzMipmapSubImageAligned(f *testing.F) {
 		repCols := 1 + int((addrMode>>1)&1)
 		repRows := 1 + int((addrMode>>2)&1)
 
-		// Scale overscan and ±ε in proportion to unit = 2^level so higher mip levels (L=3, 4)
-		// genuinely sample across p0 < scaledRegion.Min and p1 >= scaledRegion.Max.
-		u := float32(unit)
-		var overscanX, overscanY, epsX, epsY float32
-		var reqBoundary, reqBothBounds bool
+		if mode&1 == 0 {
+			// Mode 0: 2^L-aligned sub-image on even or odd-tailed parent (L in [1, 4]).
+			level := 1 + int((mode>>1)%4)
+			unit := 1 << level
+
+			maxCells := max(256/unit, 4)
+			cellsW := 3 + int(p1)%max(maxCells-2, 1)
+			cellsH := 3 + int(p2)%max(maxCells-2, 1)
+
+			minCellX := int(p3) % max(cellsW-2, 1)
+			minCellY := int(p4) % max(cellsH-2, 1)
+			remW := cellsW - minCellX
+			remH := cellsH - minCellY
+			subCellsW := 3 + int(p5)%max(remW-2, 1)
+			subCellsH := 3 + int(p6)%max(remH-2, 1)
+
+			tailW := int(oddTailW) % unit
+			tailH := int(oddTailH) % unit
+			parentW := cellsW*unit + tailW
+			parentH := cellsH*unit + tailH
+			sub := image.Rect(
+				minCellX*unit,
+				minCellY*unit,
+				(minCellX+subCellsW)*unit,
+				(minCellY+subCellsH)*unit,
+			)
+
+			u := float32(unit)
+			var overscanX, overscanY, epsX, epsY float32
+			var reqBoundary, reqBothBounds bool
+			switch epsMode % 5 {
+			case 1:
+				overscanX, overscanY = 0.65*u, 0.65*u
+				epsX, epsY = 0.05*u, 0.05*u
+				reqBoundary, reqBothBounds = true, true
+			case -1:
+				overscanX, overscanY = 0.65*u, 0.65*u
+				epsX, epsY = -0.05*u, -0.05*u
+				reqBoundary, reqBothBounds = true, true
+			case 2:
+				epsX, epsY = 0.60*u, -0.60*u
+				reqBoundary, reqBothBounds = true, true
+			case -2:
+				epsX, epsY = -0.60*u, 0.60*u
+				reqBoundary, reqBothBounds = true, true
+			}
+			if repCols > 1 || repRows > 1 {
+				reqBoundary = true
+			}
+
+			effCellsW := float64(subCellsW*repCols) + 2.0*float64(overscanX)/float64(unit)
+			effCellsH := float64(subCellsH*repRows) + 2.0*float64(overscanY)/float64(unit)
+			loW := int(math.Floor(effCellsW/2.0)) + 1
+			hiW := int(math.Ceil(effCellsW)) - 1
+			loH := int(math.Floor(effCellsH/2.0)) + 1
+			hiH := int(math.Ceil(effCellsH)) - 1
+			dstW := loW + int(dstMode)%(hiW-loW+1)
+			dstH := loH + int(dstMode>>2)%(hiH-loH+1)
+
+			verifyMipmapSubImageNoBleed(t, mipmapSubImageCase{
+				parentW:                parentW,
+				parentH:                parentH,
+				sub:                    sub,
+				dstW:                   dstW,
+				dstH:                   dstH,
+				addr:                   addr,
+				srcRepeatCols:          repCols,
+				srcRepeatRows:          repRows,
+				srcOverscanX:           overscanX,
+				srcOverscanY:           overscanY,
+				srcEpsX:                epsX,
+				srcEpsY:                epsY,
+				seed:                   seed,
+				checkOracle:            true,
+				requireMipLevel:        level,
+				requireBoundaryCross:   reqBoundary,
+				requireBothBoundsCross: reqBothBounds,
+			})
+			return
+		}
+
+		// Mode 1: Arbitrary unaligned / odd-parent strict sub-image surrounded by sentinel magenta.
+		if addr == builtinshader.AddressClampToZero {
+			// For ClampToZero, do not tile outside sub; pick a strict sub-image at least 3x3
+			// so shrinking to dst >= 1x1 requests mipmap level >= 1 while sampling inside sub.
+			repCols, repRows = 1, 1
+			parentW := 4 + int(p1)%93 // [4, 96]
+			parentH := 4 + int(p2)%93 // [4, 96]
+
+			minX := int(p3) % (parentW - 2)
+			minY := int(p4) % (parentH - 2)
+			subW := 3 + int(p5)%(parentW-minX-2)
+			subH := 3 + int(p6)%(parentH-minY-2)
+			sub := image.Rect(minX, minY, minX+subW, minY+subH)
+			if sub == image.Rect(0, 0, parentW, parentH) {
+				sub.Max.X--
+			}
+
+			maxDstW := max((sub.Dx()-1)/2, 1)
+			maxDstH := max((sub.Dy()-1)/2, 1)
+			dstW := 1 + int(dstMode)%maxDstW
+			dstH := 1 + int(dstMode>>3)%maxDstH
+
+			var epsX, epsY float32
+			switch epsMode % 5 {
+			case 1:
+				epsX, epsY = 0.25, 0.25
+			case -1:
+				epsX, epsY = -0.25, -0.25
+			case 2:
+				epsX, epsY = 0.001, -0.001
+			case -2:
+				epsX, epsY = -0.001, 0.001
+			}
+
+			for req := 1; req <= maxMipmapLevel; req++ {
+				got := clampMipmapLevelForRegion(sub, parentW, parentH, req)
+				want := maxAlignedMipmapLevel(sub, parentW, parentH, req)
+				if got != want {
+					t.Fatalf("clampMipmapLevelForRegion(%v, %dx%d, %d) = %d, want %d", sub, parentW, parentH, req, got, want)
+				}
+			}
+
+			verifyMipmapSubImageNoBleed(t, mipmapSubImageCase{
+				parentW:         parentW,
+				parentH:         parentH,
+				sub:             sub,
+				dstW:            dstW,
+				dstH:            dstH,
+				addr:            addr,
+				srcRepeatCols:   repCols,
+				srcRepeatRows:   repRows,
+				srcEpsX:         epsX,
+				srcEpsY:         epsY,
+				seed:            seed,
+				checkOracle:     true,
+				requireMipLevel: 1,
+			})
+			return
+		}
+
+		// AddressRepeat: allow arbitrary 1px+ unaligned / odd-tail strict sub-images with repeat tiling.
+		parentW := 3 + int(p1)%94 // [3, 96]
+		parentH := 3 + int(p2)%94 // [3, 96]
+
+		minX := int(p3) % parentW
+		minY := int(p4) % parentH
+		subW := 1 + int(p5)%(parentW-minX)
+		subH := 1 + int(p6)%(parentH-minY)
+		sub := image.Rect(minX, minY, minX+subW, minY+subH)
+
+		// Ensure sub is a strict sub-image so at least one sentinel pixel exists outside sub.
+		if sub == image.Rect(0, 0, parentW, parentH) {
+			if parentW > 1 {
+				sub.Max.X--
+			} else {
+				sub.Max.Y--
+			}
+		}
+
+		// Ensure the tiled source span is wide enough to request at least mipmap level 1.
+		for sub.Dx()*repCols < 3 {
+			repCols++
+		}
+		for sub.Dy()*repRows < 3 {
+			repRows++
+		}
+
+		spanW := sub.Dx() * repCols
+		spanH := sub.Dy() * repRows
+		maxDstW := max((spanW-1)/2, 1)
+		maxDstH := max((spanH-1)/2, 1)
+		dstW := 1 + int(dstMode)%maxDstW
+		dstH := 1 + int(dstMode>>3)%maxDstH
+
+		var epsX, epsY float32
 		switch epsMode % 5 {
 		case 1:
-			overscanX, overscanY = 0.65*u, 0.65*u
-			epsX, epsY = 0.05*u, 0.05*u
-			reqBoundary, reqBothBounds = true, true
+			epsX, epsY = 0.25, 0.25
 		case -1:
-			overscanX, overscanY = 0.65*u, 0.65*u
-			epsX, epsY = -0.05*u, -0.05*u
-			reqBoundary, reqBothBounds = true, true
+			epsX, epsY = -0.25, -0.25
 		case 2:
-			epsX, epsY = 0.60*u, -0.60*u
-			reqBoundary, reqBothBounds = true, true
+			epsX, epsY = 0.001, -0.001
 		case -2:
-			epsX, epsY = -0.60*u, 0.60*u
-			reqBoundary, reqBothBounds = true, true
-		}
-		if repCols > 1 || repRows > 1 {
-			reqBoundary = true
+			epsX, epsY = -0.001, 0.001
 		}
 
-		// Choose dst dimensions strictly inside (1/2^(level+1), 1/2^level) relative to the
-		// effective level-L source span (including repeat tiling and overscan).
-		effCellsW := float64(subCellsW*repCols) + 2.0*float64(overscanX)/float64(unit)
-		effCellsH := float64(subCellsH*repRows) + 2.0*float64(overscanY)/float64(unit)
-		loW := int(math.Floor(effCellsW/2.0)) + 1
-		hiW := int(math.Ceil(effCellsW)) - 1
-		loH := int(math.Floor(effCellsH/2.0)) + 1
-		hiH := int(math.Ceil(effCellsH)) - 1
-		dstW := loW + int(dstMode)%(hiW-loW+1)
-		dstH := loH + int(dstMode>>2)%(hiH-loH+1)
+		// Verify production clamp matches the independent oracle for every strict sub-image.
+		for req := 1; req <= maxMipmapLevel; req++ {
+			got := clampMipmapLevelForRegion(sub, parentW, parentH, req)
+			want := maxAlignedMipmapLevel(sub, parentW, parentH, req)
+			if got != want {
+				t.Fatalf("clampMipmapLevelForRegion(%v, %dx%d, %d) = %d, want %d", sub, parentW, parentH, req, got, want)
+			}
+		}
 
 		verifyMipmapSubImageNoBleed(t, mipmapSubImageCase{
-			parentW:                parentW,
-			parentH:                parentH,
-			sub:                    sub,
-			dstW:                   dstW,
-			dstH:                   dstH,
-			addr:                   addr,
-			srcRepeatCols:          repCols,
-			srcRepeatRows:          repRows,
-			srcOverscanX:           overscanX,
-			srcOverscanY:           overscanY,
-			srcEpsX:                epsX,
-			srcEpsY:                epsY,
-			seed:                   seed,
-			checkOracle:            true,
-			requireMipLevel:        level,
-			requireBoundaryCross:   reqBoundary,
-			requireBothBoundsCross: reqBothBounds,
+			parentW:         parentW,
+			parentH:         parentH,
+			sub:             sub,
+			dstW:            dstW,
+			dstH:            dstH,
+			addr:            addr,
+			srcRepeatCols:   repCols,
+			srcRepeatRows:   repRows,
+			srcEpsX:         epsX,
+			srcEpsY:         epsY,
+			seed:            seed,
+			checkOracle:     true,
+			requireMipLevel: 1,
 		})
 	})
 }
