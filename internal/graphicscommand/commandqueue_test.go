@@ -18,13 +18,16 @@ import (
 	"errors"
 	"image"
 	"math"
+	"math/rand/v2"
 	"slices"
 	"testing"
 
+	"github.com/ironpark/ggfx/internal/builtinshader"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
+	"github.com/ironpark/ggfx/internal/shader"
 )
 
 type frameDriver struct {
@@ -484,5 +487,384 @@ func TestIntermediateFlushReclaimsUploadedBytes(t *testing.T) {
 	}
 	if _, uploaded := q.PendingResourcesForTesting(); uploaded != 0 {
 		t.Errorf("after non-empty intermediate flush: uploaded bytes = %d, want 0", uploaded)
+	}
+}
+
+// referenceInternalUniforms computes the exact legacy output of full prependPreservedUniforms
+// followed by FilterInternalUniforms and drawTrianglesCommand.Exec's 2D/3D/FlipsY projection fixup.
+func referenceInternalUniforms(
+	prog *shader.Program,
+	dst *graphicscommand.Image,
+	srcs [graphics.ShaderSrcImageCount]*graphicscommand.Image,
+	dstRegion image.Rectangle,
+	srcRegions [graphics.ShaderSrcImageCount]image.Rectangle,
+	flipsY bool,
+	depthZeroToOne bool,
+) (enqueued []uint32, executed []uint32) {
+	is3D := prog != nil && prog.Is3D
+	full := make([]uint32, graphics.PreservedUniformDwordCount)
+	if is3D {
+		// Full 2D layout for non-projection dwords, then 3D projection sentinel.
+		graphicscommand.PrependPreservedUniforms(full, dst, srcs, dstRegion, srcRegions)
+		p := full[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16]
+		clear(p)
+		p[0] = math.Float32bits(1)
+		p[5] = math.Float32bits(1)
+		p[10] = math.Float32bits(0)
+	} else {
+		graphicscommand.PrependPreservedUniforms(full, dst, srcs, dstRegion, srcRegions)
+	}
+	if prog != nil {
+		prog.FilterInternalUniforms(full)
+	}
+	enqueued = slices.Clone(full)
+
+	executed = slices.Clone(full)
+	p := executed[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16]
+	if is3D {
+		if flipsY {
+			p[0] = math.Float32bits(1)
+		} else {
+			p[0] = math.Float32bits(-1)
+		}
+		if depthZeroToOne {
+			p[5] = math.Float32bits(1)
+			p[10] = math.Float32bits(0)
+		} else {
+			p[5] = math.Float32bits(2)
+			p[10] = math.Float32bits(-1)
+		}
+	} else if flipsY {
+		p[5] |= 1 << 31
+		p[13] = math.Float32bits(1)
+	}
+	return enqueued, executed
+}
+
+type captureUniformDriver struct {
+	versionDriver
+	flipsY         bool
+	depthZeroToOne bool
+}
+
+func (g *captureUniformDriver) FlipsY() bool                  { return g.flipsY }
+func (g *captureUniformDriver) ClipSpaceDepthZeroToOne() bool { return g.depthZeroToOne }
+
+type uniformTestShader struct {
+	name   string
+	prog   *shader.Program
+	shader *graphicscommand.Shader
+}
+
+func compileUniformTestShaders(t testing.TB) []uniformTestShader {
+	t.Helper()
+	specs := []struct {
+		name string
+		is3D bool
+		src  []byte
+	}{
+		{"nil_ir", false, nil},
+		{"builtin_unsafe", false, builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe)},
+		{"builtin_clamp", false, builtinshader.ShaderSource(builtinshader.FilterLinear, builtinshader.AddressClampToZero)},
+		{"builtin_repeat", false, builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressRepeat)},
+		{"dst_texture_size", false, []byte(`fn fragment(v: Vertex) -> vec4f { return vec4f(dst_texture_size(), 0.0, 1.0); }`)},
+		{"dst_origin", false, []byte(`fn fragment(v: Vertex) -> vec4f { return vec4f(dst_origin(), 0.0, 1.0); }`)},
+		{"dst_size", false, []byte(`fn fragment(v: Vertex) -> vec4f { return vec4f(dst_size(), 0.0, 1.0); }`)},
+		{"src_texture_sizes", false, []byte(`fn fragment(v: Vertex) -> vec4f { return vec4f(src0_texture_size() + src3_texture_size(), 0.0, 1.0); }`)},
+		{"src_origins_dynamic", false, []byte(`fn fragment(v: Vertex) -> vec4f { return ggfx_internal.src_origins[min(u32(v.color.r * 3.0), 3u)]; }`)},
+		{"src_sizes_dynamic", false, []byte(`fn fragment(v: Vertex) -> vec4f { return ggfx_internal.src_sizes[min(u32(v.color.g * 3.0), 3u)]; }`)},
+		{"whole_block", false, []byte(`fn fragment(v: Vertex) -> vec4f { let b = ggfx_internal; return vec4f(b.dst_origin + b.dst_size, 0.0, 1.0); }`)},
+		{"3d_minimal", true, []byte(`
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	out.clip_pos = vec4f(v.position, 1.0);
+	out.color = v.color;
+	return out;
+}
+fn fragment(f: Fragment3D) -> vec4f { return f.color; }`)},
+		{"3d_with_src_regions", true, []byte(`
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	out.clip_pos = vec4f(v.position, 1.0);
+	out.uv = v.uv;
+	return out;
+}
+fn fragment(f: Fragment3D) -> vec4f { return sample_src0(f.uv) + vec4f(src1_texture_size(), 0.0, 1.0); }`)},
+	}
+	out := make([]uniformTestShader, 0, len(specs))
+	for _, sp := range specs {
+		if sp.src == nil {
+			out = append(out, uniformTestShader{
+				name:   sp.name,
+				prog:   nil,
+				shader: (&graphicscommand.Shader{}).FakeForTesting(),
+			})
+			continue
+		}
+		var (
+			p   *shader.Program
+			err error
+		)
+		if sp.is3D {
+			p, err = shader.CompileUser3D(sp.src)
+		} else {
+			p, err = shader.CompileUser(sp.src)
+		}
+		if err != nil {
+			t.Fatalf("compile %s: %v", sp.name, err)
+		}
+		realShader := graphicscommand.NewShader(p, sp.name)
+		t.Cleanup(realShader.Dispose)
+		out = append(out, uniformTestShader{
+			name:   sp.name,
+			prog:   p,
+			shader: realShader.FakeForTesting(),
+		})
+	}
+	return out
+}
+
+// TestPrependPreservedUniformsMaskedEquivalence verifies that the 7-bit masked
+// prependPreservedUniforms matches full write + FilterInternalUniforms across all 72 dwords
+// (including on dirty reused uint32sBuffer storage, 2D/3D shaders, FlipsY, nil IR, merging,
+// and UniformVersions).
+func TestPrependPreservedUniformsMaskedEquivalence(t *testing.T) {
+	shaders := compileUniformTestShaders(t)
+	allShader := shaders[0] // nil_ir writes all 72 dwords
+
+	dst := graphicscommand.NewFakeImageForTesting(64, 48)
+	srcs := [graphics.ShaderSrcImageCount]*graphicscommand.Image{
+		graphicscommand.NewFakeImageForTesting(128, 64),
+		nil,
+		graphicscommand.NewFakeImageForTesting(32, 96),
+		graphicscommand.NewFakeImageForTesting(16, 16),
+	}
+	dstRegion := image.Rect(5, 7, 45, 39)
+	srcRegions := [graphics.ShaderSrcImageCount]image.Rectangle{
+		image.Rect(1, 2, 33, 44),
+		image.Rect(3, 4, 15, 25),
+		image.Rect(0, 0, 12, 18),
+		image.Rect(7, 8, 9, 10),
+	}
+	userUniforms := []uint32{0x3f800000, 0xdeadbeef, 0x12345678, 0xabcdef01}
+	vs := quadVertices(16, 16)
+	is := graphics.QuadIndices()
+
+	for _, flipsY := range []bool{false, true} {
+		for _, depthZeroToOne := range []bool{false, true} {
+			for _, ts := range shaders {
+				var q graphicscommand.CommandQueueForTesting
+				driver := captureUniformDriver{flipsY: flipsY, depthZeroToOne: depthZeroToOne}
+
+				// Dirty the backing uint32sBuffer with non-zero values in all 72 dwords, then rewind
+				// via an intermediate flush so the next alloc reuses the dirty memory directly.
+				q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dstRegion, srcRegions, allShader.shader, userUniforms)
+				if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeIntermediate); err != nil {
+					t.Fatal(err)
+				}
+				driver.draws = driver.draws[:0]
+
+				// Enqueue the target shader onto the dirty uint32sBuffer.
+				q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dstRegion, srcRegions, ts.shader, userUniforms)
+				if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+					t.Fatal(err)
+				}
+				if len(driver.draws) != 1 {
+					t.Fatalf("%s (flipsY=%v depth01=%v): got %d draws, want 1", ts.name, flipsY, depthZeroToOne, len(driver.draws))
+				}
+
+				_, wantExec := referenceInternalUniforms(ts.prog, dst, srcs, dstRegion, srcRegions, flipsY, depthZeroToOne)
+				if !slices.Equal(driver.draws[0].internal, wantExec) {
+					t.Fatalf("%s (flipsY=%v depth01=%v): internal uniforms mismatch:\ngot:  %08x\nwant: %08x", ts.name, flipsY, depthZeroToOne, driver.draws[0].internal, wantExec)
+				}
+				if !slices.Equal(driver.draws[0].user, userUniforms) {
+					t.Fatalf("%s: user uniforms mutated: got %08x, want %08x", ts.name, driver.draws[0].user, userUniforms)
+				}
+			}
+		}
+	}
+
+	// Verify draw merging and sameInternal / UniformVersions match the reference oracle across
+	// consecutive draws with varying unread vs read regions.
+	for _, ts := range shaders {
+		var q graphicscommand.CommandQueueForTesting
+		driver := captureUniformDriver{flipsY: false, depthZeroToOne: true}
+
+		dr1 := image.Rect(1, 2, 20, 22)
+		dr2 := image.Rect(10, 12, 30, 32)
+		sr1 := [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(1, 1, 10, 10)}
+		sr2 := [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(5, 6, 20, 25)}
+
+		// Use alternating blends so draws do not merge and UniformVersions.Internal directly
+		// reflects sameInternalAsPrev.
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr1, sr1, ts.shader, userUniforms)
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr2, sr2, ts.shader, userUniforms)
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		if len(driver.draws) != 2 {
+			t.Fatalf("%s: got %d draws, want 2", ts.name, len(driver.draws))
+		}
+		enq1, exec1 := referenceInternalUniforms(ts.prog, dst, srcs, dr1, sr1, false, true)
+		enq2, exec2 := referenceInternalUniforms(ts.prog, dst, srcs, dr2, sr2, false, true)
+		if !slices.Equal(driver.draws[0].internal, exec1) || !slices.Equal(driver.draws[1].internal, exec2) {
+			t.Fatalf("%s: multi-draw internal uniforms diverged from reference", ts.name)
+		}
+		wantSame := slices.Equal(enq1, enq2)
+		gotSame := driver.draws[0].versions.Internal == driver.draws[1].versions.Internal
+		if gotSame != wantSame {
+			t.Errorf("%s: sameInternal version reuse = %v, want %v", ts.name, gotSame, wantSame)
+		}
+	}
+}
+
+func FuzzPrependPreservedUniformsEquivalence(f *testing.F) {
+	f.Add(uint64(1))
+	f.Add(uint64(42))
+	f.Add(uint64(0xdeadbeefcafebabe))
+	f.Add(uint64(0x123456789abcdef0))
+
+	shaders := compileUniformTestShaders(f)
+	allShader := shaders[0]
+	vs := quadVertices(16, 16)
+	is := graphics.QuadIndices()
+
+	f.Fuzz(func(t *testing.T, seed uint64) {
+		rng := rand.New(rand.NewPCG(seed, seed^0x9e3779b97f4a7c15))
+		ts := shaders[rng.IntN(len(shaders))]
+		flipsY := rng.IntN(2) == 1
+		depth01 := rng.IntN(2) == 1
+
+		randDim := func() int { return 1 + rng.IntN(2048) }
+		var dst *graphicscommand.Image
+		effectiveFlipsY := flipsY
+		if rng.IntN(4) == 0 {
+			screenFlipsY := rng.IntN(2) == 1
+			dst = graphicscommand.NewFakeScreenImageForTesting(randDim(), randDim(), screenFlipsY)
+			effectiveFlipsY = screenFlipsY
+		} else {
+			dst = graphicscommand.NewFakeImageForTesting(randDim(), randDim())
+		}
+
+		var srcs [graphics.ShaderSrcImageCount]*graphicscommand.Image
+		for i := range srcs {
+			if rng.IntN(3) != 0 {
+				srcs[i] = graphicscommand.NewFakeImageForTesting(randDim(), randDim())
+			}
+		}
+
+		randRect := func() image.Rectangle {
+			if rng.IntN(5) == 0 {
+				return image.Rectangle{}
+			}
+			x0 := rng.IntN(512) - 64
+			y0 := rng.IntN(512) - 64
+			return image.Rect(x0, y0, x0+rng.IntN(256), y0+rng.IntN(256))
+		}
+		dr1, dr2 := randRect(), randRect()
+		var sr1, sr2 [graphics.ShaderSrcImageCount]image.Rectangle
+		for i := range sr1 {
+			sr1[i] = randRect()
+			sr2[i] = randRect()
+		}
+		user := []uint32{rng.Uint32(), rng.Uint32()}
+
+		var q graphicscommand.CommandQueueForTesting
+		driver := captureUniformDriver{flipsY: flipsY, depthZeroToOne: depth01}
+
+		// Prime uint32sBuffer with non-zero data and rewind via intermediate flush.
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr1, sr1, allShader.shader, user)
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+		driver.draws = driver.draws[:0]
+
+		// Alternating blends prevent merge so both draws reach the driver and we can check both
+		// 72-dword outputs and UniformVersions.Internal (sameInternalAsPrev).
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr1, sr1, ts.shader, user)
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr2, sr2, ts.shader, user)
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		if len(driver.draws) != 2 {
+			t.Fatalf("%s: got %d draws, want 2", ts.name, len(driver.draws))
+		}
+
+		enq1, exec1 := referenceInternalUniforms(ts.prog, dst, srcs, dr1, sr1, effectiveFlipsY, depth01)
+		enq2, exec2 := referenceInternalUniforms(ts.prog, dst, srcs, dr2, sr2, effectiveFlipsY, depth01)
+		if !slices.Equal(driver.draws[0].internal, exec1) {
+			t.Fatalf("%s draw 0 mismatch:\ngot:  %08x\nwant: %08x", ts.name, driver.draws[0].internal, exec1)
+		}
+		if !slices.Equal(driver.draws[1].internal, exec2) {
+			t.Fatalf("%s draw 1 mismatch:\ngot:  %08x\nwant: %08x", ts.name, driver.draws[1].internal, exec2)
+		}
+		if !slices.Equal(driver.draws[0].user, user) || !slices.Equal(driver.draws[1].user, user) {
+			t.Fatalf("%s: user uniforms corrupted", ts.name)
+		}
+		wantSame := slices.Equal(enq1, enq2)
+		gotSame := driver.draws[0].versions.Internal == driver.draws[1].versions.Internal
+		if gotSame != wantSame {
+			t.Fatalf("%s: sameInternal version reuse = %v, want %v", ts.name, gotSame, wantSame)
+		}
+
+		// Same blend must merge into 1 draw iff the filtered internal uniforms are identical.
+		driver.draws = driver.draws[:0]
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr1, sr1, ts.shader, user)
+		q.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr2, sr2, ts.shader, user)
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		wantDraws := 2
+		if wantSame {
+			wantDraws = 1
+		}
+		if len(driver.draws) != wantDraws {
+			t.Fatalf("%s: merge draw count = %d, want %d (sameInternal=%v)", ts.name, len(driver.draws), wantDraws, wantSame)
+		}
+	})
+}
+
+type indicesCaptureDriver struct {
+	drawDriver
+	batches [][]uint32
+}
+
+func (g *indicesCaptureDriver) SetVertices(vertices []float32, indices []uint32) error {
+	g.batches = append(g.batches, slices.Clone(indices))
+	return nil
+}
+
+// TestAppendIndicesScalarAndSIMD exercises both the single-pass scalar path (offset == 0 and
+// len < 16) and the SIMD path (len >= 16) across boundary sizes and uint32 wraparound.
+func TestAppendIndicesScalarAndSIMD(t *testing.T) {
+	var q graphicscommand.CommandQueueForTesting
+	var driver indicesCaptureDriver
+	dst := graphicscommand.NewFakeImageForTesting(32, 32)
+	sh := nearestFilterShader.FakeForTesting()
+	dr := image.Rect(0, 0, 32, 32)
+
+	sizes := []int{0, 1, 3, 6, 15, 16, 17, 6, 32, 64}
+	var want []uint32
+	var vertOffset uint32
+	for step, nIdx := range sizes {
+		nVerts := max(4, (step+1)*3)
+		vs := make([]float32, nVerts*graphics.VertexFloatCount)
+		is := make([]uint32, nIdx)
+		for i := range is {
+			is[i] = uint32(i % nVerts)
+			want = append(want, is[i]+vertOffset)
+		}
+		q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		vertOffset += uint32(nVerts)
+	}
+
+	if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if len(driver.batches) != 1 {
+		t.Fatalf("got %d SetVertices batches, want 1", len(driver.batches))
+	}
+	if !slices.Equal(driver.batches[0], want) {
+		t.Fatalf("SetVertices indices mismatch:\ngot:  %v\nwant: %v", driver.batches[0], want)
 	}
 }

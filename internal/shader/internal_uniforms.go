@@ -20,6 +20,23 @@ import (
 	"github.com/gogpu/naga/ir"
 )
 
+// InternalUniformMask is a conservative 7-bit reachability bitmask over the members of the
+// prelude's internal uniform block across both vertex and fragment stages.
+type InternalUniformMask uint8
+
+const (
+	InternalUniformDstTextureSize InternalUniformMask = 1 << iota
+	InternalUniformDstOrigin
+	InternalUniformDstSize
+	InternalUniformSrcTextureSizes
+	InternalUniformSrcOrigins
+	InternalUniformSrcSizes
+	InternalUniformProjection
+
+	// InternalUniformAll has all 7 internal uniform member bits set (0x7F).
+	InternalUniformAll InternalUniformMask = (1 << 7) - 1
+)
+
 // InternalUniformLayout is where the members of the prelude's internal uniform block lie, in dwords
 // from the start of the block. An array member holds one vec4f per source texture, so source
 // texture i's entry is at the member's offset + 4*i.
@@ -127,7 +144,7 @@ func (p *Program) reflectInternalReads() error {
 	l := InternalUniforms(p.TextureCount)
 	members := l.members()
 
-	scan := func(f *ir.Function, mask []uint32) error {
+	scan := func(f *ir.Function) (InternalUniformMask, error) {
 		isGlobal := func(h ir.ExpressionHandle) bool {
 			if int(h) >= len(f.Expressions) {
 				return false
@@ -135,28 +152,25 @@ func (p *Program) reflectInternalReads() error {
 			g, ok := f.Expressions[h].Kind.(ir.ExprGlobalVariable)
 			return ok && g.Variable == global
 		}
-		mark := func(r dwordRange) {
-			for i := r.from; i < r.to; i++ {
-				mask[i] = 1
-			}
-		}
+		var m InternalUniformMask
 		for _, e := range f.Expressions {
 			switch k := e.Kind.(type) {
 			case ir.ExprAccessIndex:
 				if isGlobal(k.Base) {
 					if int(k.Index) >= len(members) {
-						return fmt.Errorf("shader: %s reads member %d of the internal uniform block, which has %d", f.Name, k.Index, len(members))
+						return 0, fmt.Errorf("shader: %s reads member %d of the internal uniform block, which has %d", f.Name, k.Index, len(members))
 					}
-					mark(members[k.Index].r)
+					m |= 1 << k.Index
 				}
 			case ir.ExprAccess:
+				// Dynamic index directly on the block: conservatively mark all members.
 				if isGlobal(k.Base) {
-					mark(dwordRange{0, len(mask)})
+					m = InternalUniformAll
 				}
 			case ir.ExprLoad:
 				// The whole block read at once.
 				if isGlobal(k.Pointer) {
-					mark(dwordRange{0, len(mask)})
+					m = InternalUniformAll
 				}
 			}
 		}
@@ -179,14 +193,14 @@ func (p *Program) reflectInternalReads() error {
 				case ir.StmtCall:
 					for _, arg := range s.Arguments {
 						if isGlobal(arg) {
-							mark(dwordRange{0, len(mask)})
+							m = InternalUniformAll
 						}
 					}
 				}
 			}
 		}
 		scanBlock(f.Body)
-		return nil
+		return m, nil
 	}
 
 	vertFuncs := reachableFunctions(p.Module, ir.StageVertex)
@@ -213,26 +227,28 @@ func (p *Program) reflectInternalReads() error {
 		}
 	}
 
-	frag := make([]uint32, l.DwordCount)
+	var fragMask InternalUniformMask
 	for _, fn := range fragFuncs {
-		if err := scan(fn, frag); err != nil {
+		m, err := scan(fn)
+		if err != nil {
 			return err
 		}
+		fragMask |= m
 	}
-	all := make([]uint32, l.DwordCount)
+	var vertMask InternalUniformMask
 	for _, fn := range vertFuncs {
-		if err := scan(fn, all); err != nil {
+		m, err := scan(fn)
+		if err != nil {
 			return err
 		}
+		vertMask |= m
 	}
-	for i := range all {
-		all[i] |= frag[i]
-	}
+	allMask := vertMask | fragMask
 
-	p.mask = all
-	p.ReadsDstRegion = readsAny(all, l.DstOrigin, l.SrcTextureSizes)
-	p.ReadsSrcRegions = readsAny(all, l.SrcOrigins, l.Projection)
-	p.FragmentReadsInternalUniforms = readsAny(frag, 0, len(frag))
+	p.mask = []uint32{uint32(allMask)}
+	p.ReadsDstRegion = allMask&(InternalUniformDstOrigin|InternalUniformDstSize) != 0
+	p.ReadsSrcRegions = allMask&(InternalUniformSrcOrigins|InternalUniformSrcSizes) != 0
+	p.FragmentReadsInternalUniforms = fragMask != 0
 	return nil
 }
 
@@ -291,13 +307,14 @@ func findInternalBlock(module *ir.Module) (ir.GlobalVariableHandle, bool) {
 	return 0, false
 }
 
-func readsAny(mask []uint32, from, to int) bool {
-	for i := max(from, 0); i < to && i < len(mask); i++ {
-		if mask[i] != 0 {
-			return true
-		}
+// InternalUniformMask returns the conservative 7-bit bitmask of internal uniform members
+// reachable from either the vertex or fragment stage. A nil Program (or one without reflected
+// mask metadata) returns InternalUniformAll (0x7F).
+func (p *Program) InternalUniformMask() InternalUniformMask {
+	if p == nil || len(p.mask) == 0 {
+		return InternalUniformAll
 	}
-	return false
+	return InternalUniformMask(p.mask[0])
 }
 
 // FilterInternalUniforms zeroes the dwords of the internal uniform block
@@ -305,10 +322,41 @@ func readsAny(mask []uint32, from, to int) bool {
 // the shader cannot see can be merged. uniforms is the internal block, or
 // a longer slice that starts with it.
 func (p *Program) FilterInternalUniforms(uniforms []uint32) {
-	for i, m := range p.mask {
-		if i >= len(uniforms) {
-			return
+	if p == nil || len(p.mask) == 0 {
+		return
+	}
+	mask := InternalUniformMask(p.mask[0])
+	l := InternalUniforms(p.TextureCount)
+	n := min(len(uniforms), l.DwordCount)
+	if n == 0 {
+		return
+	}
+	zero := func(from, to int) {
+		if from < n {
+			clear(uniforms[from:min(to, n)])
 		}
-		uniforms[i] *= m
+	}
+	if mask&InternalUniformDstTextureSize == 0 {
+		zero(l.DstTextureSize, l.DstTextureSize+2)
+	}
+	if mask&InternalUniformDstOrigin == 0 {
+		zero(l.DstOrigin, l.DstOrigin+2)
+	}
+	if mask&InternalUniformDstSize == 0 {
+		zero(l.DstSize, l.DstSize+2)
+	}
+	// Padding dwords between dst_size and src_texture_sizes are never read by any member.
+	zero(l.DstSize+2, l.SrcTextureSizes)
+	if mask&InternalUniformSrcTextureSizes == 0 {
+		zero(l.SrcTextureSizes, l.SrcOrigins)
+	}
+	if mask&InternalUniformSrcOrigins == 0 {
+		zero(l.SrcOrigins, l.SrcSizes)
+	}
+	if mask&InternalUniformSrcSizes == 0 {
+		zero(l.SrcSizes, l.Projection)
+	}
+	if mask&InternalUniformProjection == 0 {
+		zero(l.Projection, l.DwordCount)
 	}
 }

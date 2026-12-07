@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
+	shaderir "github.com/ironpark/ggfx/internal/shader"
 	"github.com/ironpark/ggfx/internal/thread"
 )
 
@@ -163,14 +165,38 @@ func (q *commandQueue) updateUniformBufferBytes() {
 	}
 }
 
+const (
+	// indicesSIMDMinCount matches graphics.simdMinCount: smaller index slices always take the
+	// scalar path in graphics.OffsetIndices, so copying and adding offset in a single pass avoids
+	// traversing the slice twice.
+	indicesSIMDMinCount = 16
+	hasIndicesSIMD      = runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" || runtime.GOARCH == "wasm"
+)
+
 func (q *commandQueue) appendIndices(indices []uint32, offset uint32) {
+	if len(indices) == 0 {
+		return
+	}
 	n := len(q.indices)
 	if n+len(indices) > cap(q.indices) {
 		q.indices = growSlice(q.indices, len(indices), q.indexSeed())
 		q.updateBufferBytes()
 	}
-	q.indices = append(q.indices, indices...)
-	graphics.OffsetIndices(q.indices[n:], offset)
+	if offset == 0 {
+		q.indices = append(q.indices, indices...)
+		return
+	}
+	if hasIndicesSIMD && len(indices) >= indicesSIMDMinCount {
+		q.indices = append(q.indices, indices...)
+		graphics.OffsetIndices(q.indices[n:], offset)
+		return
+	}
+	dst := q.indices[n : n+len(indices)]
+	_ = dst[len(indices)-1]
+	for i, idx := range indices {
+		dst[i] = idx + offset
+	}
+	q.indices = q.indices[:n+len(indices)]
 }
 
 // mustUseDifferentVertexBuffer reports whether a different vertex buffer must be used.
@@ -223,13 +249,13 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 
 	// prependPreservedUniforms not only prepends values to the given slice but also creates a new slice.
 	// Allocating a new slice is necessary to make EnqueueDrawTrianglesCommand safe so far.
-	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, shader.is3D())
-
-	// Zero the internal uniforms the shader never reads, so that draws which differ only in
-	// their regions can be merged.
-	if shader.ir != nil {
-		shader.ir.FilterInternalUniforms(uniforms[:graphics.PreservedUniformDwordCount])
+	// Only internal uniform members reachable by shader are populated; unread dwords are left zero
+	// so draws that differ only in regions the shader cannot see compare equal and merge.
+	mask := shaderir.InternalUniformAll
+	if shader != nil {
+		mask = shader.ir.InternalUniformMask()
 	}
+	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, shader.is3D(), mask)
 
 	sameInternal := prev != nil && slices.Equal(prev.uniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
 	if last != nil && sameUser && sameInternal {
@@ -730,72 +756,69 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 	return nil
 }
 
-type rectangleF32 struct {
-	x      float32
-	y      float32
-	width  float32
-	height float32
-}
-
-func imageRectangleToRectangleF32(r image.Rectangle) rectangleF32 {
-	return rectangleF32{
-		x:      float32(r.Min.X),
-		y:      float32(r.Min.Y),
-		width:  float32(r.Dx()),
-		height: float32(r.Dy()),
-	}
-}
-
-func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool) []uint32 {
+func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool, mask shaderir.InternalUniformMask) []uint32 {
 	origUniforms := uniforms
 	uniforms = q.uint32sBuffer.alloc(len(origUniforms) + graphics.PreservedUniformDwordCount)
 	q.updateUniformBufferBytes()
 	copy(uniforms[graphics.PreservedUniformDwordCount:], origUniforms)
-	return prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, is3D)
+	return prependPreservedUniformsMasked(uniforms, dst, srcs, dstRegion, srcRegions, is3D, mask)
 }
 
 func prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool) []uint32 {
+	return prependPreservedUniformsMasked(uniforms, dst, srcs, dstRegion, srcRegions, is3D, shaderir.InternalUniformAll)
+}
+
+func prependPreservedUniformsMasked(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool, mask shaderir.InternalUniformMask) []uint32 {
 	// The layout is documented at graphics.PreservedUniformDwordCount.
-	_ = uniforms[graphics.PreservedUniformDwordCount-1]
+	// uint32sBuffer.alloc does not zero-initialize reused memory, so clear the preserved prefix first.
+	preserved := uniforms[:graphics.PreservedUniformDwordCount]
+	clear(preserved)
 
-	dw, dh := dst.InternalSize()
-	uniforms[graphics.DstTextureSizeUniformDwordIndex] = math.Float32bits(float32(dw))
-	uniforms[graphics.DstTextureSizeUniformDwordIndex+1] = math.Float32bits(float32(dh))
-
-	for i, src := range srcs {
-		idx := graphics.SourceTextureSizeUniformDwordIndex + 4*i
-		if src != nil {
-			w, h := src.InternalSize()
-			uniforms[idx] = math.Float32bits(float32(w))
-			uniforms[idx+1] = math.Float32bits(float32(h))
-		} else {
-			uniforms[idx] = 0
-			uniforms[idx+1] = 0
-		}
-		uniforms[idx+2] = 0
-		uniforms[idx+3] = 0
+	var dw, dh int
+	if mask&shaderir.InternalUniformDstTextureSize != 0 || (!is3D && mask&shaderir.InternalUniformProjection != 0) {
+		dw, dh = dst.InternalSize()
 	}
 
-	dr := imageRectangleToRectangleF32(dstRegion)
-	uniforms[graphics.DstRegionOriginUniformDwordIndex] = math.Float32bits(dr.x)
-	uniforms[graphics.DstRegionOriginUniformDwordIndex+1] = math.Float32bits(dr.y)
-	uniforms[graphics.DstRegionSizeUniformDwordIndex] = math.Float32bits(dr.width)
-	uniforms[graphics.DstRegionSizeUniformDwordIndex+1] = math.Float32bits(dr.height)
-	uniforms[graphics.DstRegionSizeUniformDwordIndex+2] = 0
-	uniforms[graphics.DstRegionSizeUniformDwordIndex+3] = 0
+	if mask&shaderir.InternalUniformDstTextureSize != 0 {
+		preserved[graphics.DstTextureSizeUniformDwordIndex] = math.Float32bits(float32(dw))
+		preserved[graphics.DstTextureSizeUniformDwordIndex+1] = math.Float32bits(float32(dh))
+	}
 
-	for i, r := range srcRegions {
-		sr := imageRectangleToRectangleF32(r)
-		idx := graphics.SourceImageRegionOriginUniformDwordIndex + 4*i
-		uniforms[idx] = math.Float32bits(sr.x)
-		uniforms[idx+1] = math.Float32bits(sr.y)
-		uniforms[idx+2] = 0
-		uniforms[idx+3] = 0
-		idx = graphics.SourceImageRegionSizeUniformDwordIndex + 4*i
-		uniforms[idx] = math.Float32bits(sr.width)
-		uniforms[idx+1] = math.Float32bits(sr.height)
-		uniforms[idx+2] = 0
-		uniforms[idx+3] = 0
+	if mask&shaderir.InternalUniformDstOrigin != 0 {
+		preserved[graphics.DstRegionOriginUniformDwordIndex] = math.Float32bits(float32(dstRegion.Min.X))
+		preserved[graphics.DstRegionOriginUniformDwordIndex+1] = math.Float32bits(float32(dstRegion.Min.Y))
+	}
+
+	if mask&shaderir.InternalUniformDstSize != 0 {
+		preserved[graphics.DstRegionSizeUniformDwordIndex] = math.Float32bits(float32(dstRegion.Dx()))
+		preserved[graphics.DstRegionSizeUniformDwordIndex+1] = math.Float32bits(float32(dstRegion.Dy()))
+	}
+
+	if mask&shaderir.InternalUniformSrcTextureSizes != 0 {
+		for i, src := range srcs {
+			if src != nil {
+				w, h := src.InternalSize()
+				idx := graphics.SourceTextureSizeUniformDwordIndex + 4*i
+				preserved[idx] = math.Float32bits(float32(w))
+				preserved[idx+1] = math.Float32bits(float32(h))
+			}
+		}
+	}
+
+	if mask&shaderir.InternalUniformSrcOrigins != 0 {
+		for i, r := range srcRegions {
+			idx := graphics.SourceImageRegionOriginUniformDwordIndex + 4*i
+			preserved[idx] = math.Float32bits(float32(r.Min.X))
+			preserved[idx+1] = math.Float32bits(float32(r.Min.Y))
+		}
+	}
+
+	if mask&shaderir.InternalUniformSrcSizes != 0 {
+		for i, r := range srcRegions {
+			idx := graphics.SourceImageRegionSizeUniformDwordIndex + 4*i
+			preserved[idx] = math.Float32bits(float32(r.Dx()))
+			preserved[idx+1] = math.Float32bits(float32(r.Dy()))
+		}
 	}
 
 	// The projection matrix maps texture pixels to clip space, column-major: the top row to Y = -1.
@@ -804,19 +827,20 @@ func prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.Shad
 	// which merging them needs.
 	// For 3D shaders, Exec fills p[0], p[5], p[10] with clip-space Y/Z adjustments; write a
 	// distinct canonical sentinel here so 2D and 3D draws never compare equal for uniform versioning.
-	p := uniforms[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16]
-	clear(p)
-	if is3D {
-		p[0] = math.Float32bits(1)
-		p[5] = math.Float32bits(1)
-		p[10] = math.Float32bits(0)
-	} else {
-		p[0] = math.Float32bits(2 / float32(dw))
-		p[5] = math.Float32bits(2 / float32(dh))
-		p[10] = math.Float32bits(1)
-		p[12] = math.Float32bits(-1)
-		p[13] = math.Float32bits(-1)
-		p[15] = math.Float32bits(1)
+	if mask&shaderir.InternalUniformProjection != 0 {
+		p := preserved[graphics.ProjectionMatrixUniformDwordIndex : graphics.ProjectionMatrixUniformDwordIndex+16]
+		if is3D {
+			p[0] = math.Float32bits(1)
+			p[5] = math.Float32bits(1)
+			p[10] = math.Float32bits(0)
+		} else {
+			p[0] = math.Float32bits(2 / float32(dw))
+			p[5] = math.Float32bits(2 / float32(dh))
+			p[10] = math.Float32bits(1)
+			p[12] = math.Float32bits(-1)
+			p[13] = math.Float32bits(-1)
+			p[15] = math.Float32bits(1)
+		}
 	}
 
 	return uniforms

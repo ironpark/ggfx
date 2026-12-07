@@ -108,3 +108,165 @@ fn fragment(v: Vertex) -> vec4f { return other; }`), 4)
 		t.Fatal("Compile must fail for a uniform at the internal block's binding")
 	}
 }
+
+func TestInternalUniformMask(t *testing.T) {
+	if shader.InternalUniformAll != 0x7F {
+		t.Fatalf("InternalUniformAll = 0x%02x, want 0x7f", shader.InternalUniformAll)
+	}
+	if (*shader.Program)(nil).InternalUniformMask() != shader.InternalUniformAll {
+		t.Fatalf("nil Program InternalUniformMask = 0x%02x, want 0x7f", (*shader.Program)(nil).InternalUniformMask())
+	}
+	if (&shader.Program{}).InternalUniformMask() != shader.InternalUniformAll {
+		t.Fatalf("zero Program InternalUniformMask = 0x%02x, want 0x7f", (&shader.Program{}).InternalUniformMask())
+	}
+
+	const (
+		mDstTex  = shader.InternalUniformDstTextureSize
+		mDstOrig = shader.InternalUniformDstOrigin
+		mDstSize = shader.InternalUniformDstSize
+		mSrcTex  = shader.InternalUniformSrcTextureSizes
+		mSrcOrig = shader.InternalUniformSrcOrigins
+		mSrcSize = shader.InternalUniformSrcSizes
+		mProj    = shader.InternalUniformProjection
+		mAll     = shader.InternalUniformAll
+		m3DBase  = mDstTex | mDstOrig | mDstSize | mProj
+	)
+
+	for _, tc := range []struct {
+		name string
+		is3D bool
+		src  string
+		want shader.InternalUniformMask
+	}{
+		{
+			name: "2d_minimal",
+			src:  `fn fragment(v: Vertex) -> vec4f { return v.color; }`,
+			want: mProj,
+		},
+		{
+			name: "2d_unused_helper_compacted",
+			src: `
+fn dead() -> vec2f { return dst_texture_size() + dst_origin() + dst_size() + src0_texture_size() + src0_origin() + src0_size(); }
+fn fragment(v: Vertex) -> vec4f { return v.color; }`,
+			want: mProj,
+		},
+		{
+			name: "2d_dst_texture_size",
+			src:  `fn fragment(v: Vertex) -> vec4f { return vec4f(dst_texture_size(), 0.0, 1.0); }`,
+			want: mDstTex | mProj,
+		},
+		{
+			name: "2d_dst_origin",
+			src:  `fn fragment(v: Vertex) -> vec4f { return vec4f(dst_origin(), 0.0, 1.0); }`,
+			want: mDstOrig | mProj,
+		},
+		{
+			name: "2d_dst_size",
+			src:  `fn fragment(v: Vertex) -> vec4f { return vec4f(dst_size(), 0.0, 1.0); }`,
+			want: mDstSize | mProj,
+		},
+		{
+			name: "2d_src_texture_sizes",
+			src:  `fn fragment(v: Vertex) -> vec4f { return vec4f(src2_texture_size(), 0.0, 1.0); }`,
+			want: mSrcTex | mProj,
+		},
+		{
+			name: "2d_src_origins",
+			src:  `fn fragment(v: Vertex) -> vec4f { return vec4f(src3_origin(), 0.0, 1.0); }`,
+			want: mSrcOrig | mProj,
+		},
+		{
+			name: "2d_src_sizes",
+			src:  `fn fragment(v: Vertex) -> vec4f { return vec4f(src1_size(), 0.0, 1.0); }`,
+			want: mSrcSize | mProj,
+		},
+		{
+			name: "2d_dynamic_src_origins_index",
+			src: `
+fn fragment(v: Vertex) -> vec4f {
+	let idx = min(u32(v.color.r * 4.0), 3u);
+	return ggfx_internal.src_origins[idx];
+}`,
+			want: mSrcOrig | mProj,
+		},
+		{
+			name: "2d_dynamic_src_tex_and_size",
+			src: `
+fn fragment(v: Vertex) -> vec4f {
+	let idx = min(u32(v.color.r * 4.0), 3u);
+	return ggfx_internal.src_texture_sizes[idx] + ggfx_internal.src_sizes[idx];
+}`,
+			want: mSrcTex | mSrcSize | mProj,
+		},
+		{
+			name: "2d_whole_block_load",
+			src:  `fn fragment(v: Vertex) -> vec4f { let b = ggfx_internal; return vec4f(b.dst_origin, 0.0, 1.0); }`,
+			want: mAll,
+		},
+		{
+			name: "2d_whole_block_value_helper",
+			src: `
+fn read_origin(b: GgfxInternal) -> vec2f { return b.dst_origin; }
+fn fragment(v: Vertex) -> vec4f { return vec4f(read_origin(ggfx_internal), 0.0, 1.0); }`,
+			want: mAll,
+		},
+		{
+			name: "3d_minimal",
+			is3D: true,
+			src: `
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	out.clip_pos = vec4f(v.position, 1.0);
+	out.color = v.color;
+	return out;
+}
+fn fragment(f: Fragment3D) -> vec4f { return f.color; }`,
+			want: m3DBase,
+		},
+		{
+			name: "3d_vertex_reads_src_origins",
+			is3D: true,
+			src: `
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	let o = ggfx_internal.src_origins[0].xy;
+	out.clip_pos = vec4f(v.position.xy + o, v.position.z, 1.0);
+	out.color = v.color;
+	return out;
+}
+fn fragment(f: Fragment3D) -> vec4f { return f.color; }`,
+			want: m3DBase | mSrcOrig,
+		},
+		{
+			name: "3d_fragment_samples_src0",
+			is3D: true,
+			src: `
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	var out: VertexOut3D;
+	out.clip_pos = vec4f(v.position, 1.0);
+	out.uv = v.uv;
+	return out;
+}
+fn fragment(f: Fragment3D) -> vec4f { return sample_src0(f.uv); }`,
+			want: m3DBase | mSrcOrig | mSrcSize,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				p   *shader.Program
+				err error
+			)
+			if tc.is3D {
+				p, err = shader.Compile3D([]byte(tc.src), 4)
+			} else {
+				p, err = shader.Compile([]byte(tc.src), 4)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p.InternalUniformMask(); got != tc.want {
+				t.Errorf("InternalUniformMask() = 0x%02x, want 0x%02x", got, tc.want)
+			}
+		})
+	}
+}

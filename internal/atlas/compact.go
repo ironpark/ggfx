@@ -16,10 +16,10 @@ package atlas
 
 import (
 	"cmp"
+	"fmt"
 	"image"
 	"slices"
 
-	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/packing"
@@ -61,14 +61,6 @@ func (b *backend) removeImage(i *imageImpl) {
 	b.images = b.images[:last]
 	r := i.node.Region()
 	b.usedArea -= int64(r.Dx()) * int64(r.Dy())
-}
-
-// replaceImage records that the image i on the page b is now new, i's copy, which has i's
-// pageIndex (see moveTo).
-func (b *backend) replaceImage(i, new *imageImpl) {
-	if k := i.pageIndex; k < len(b.images) && b.images[k] == i {
-		b.images[k] = new
-	}
 }
 
 // minPageSize returns the width and height a source or a destination page starts at.
@@ -130,32 +122,62 @@ func compactPages(now int64) {
 	}
 }
 
-type pageGroupKey struct {
-	source bool
-	format graphicsdriver.PixelFormat
+// Scratch storage for consolidatePages, guarded by backendsM.
+// Elements are cleared before returning so no *backend pointer stays pinned for GC.
+var (
+	consolidateGroups  [4][]*backend
+	consolidateRemoved []*backend
+	consolidateTargets []*backend
+)
+
+func pageGroupIndex(source bool, format graphicsdriver.PixelFormat) int {
+	idx := 0
+	if source {
+		idx |= 1
+	}
+	switch format {
+	case graphicsdriver.PixelFormatRGBA8:
+		// bit 1 = 0
+	case graphicsdriver.PixelFormatA8:
+		idx |= 2
+	default:
+		panic(fmt.Sprintf("atlas: unknown pixel format %d", format))
+	}
+	return idx
 }
 
 // consolidatePages merges sparse atlas pages of the same (source, format) group into sibling
 // pages that already have free space, disposing emptied GPU textures without growing any sibling.
 // It must be called with backendsM locked, between the frame's start and its first draw.
 func consolidatePages(now int64) {
-	var groups map[pageGroupKey][]*backend
+	hasAny := false
 	for _, b := range theBackends {
 		if b.page == nil || b.backendImage == nil || b.screen {
 			continue
 		}
-		k := pageGroupKey{source: b.source, format: b.format}
-		if groups == nil {
-			groups = map[pageGroupKey][]*backend{}
-		}
-		groups[k] = append(groups[k], b)
+		g := pageGroupIndex(b.source, b.format)
+		consolidateGroups[g] = append(consolidateGroups[g], b)
+		hasAny = true
 	}
-	if len(groups) == 0 {
+	if !hasAny {
 		return
 	}
+	defer func() {
+		for g := range consolidateGroups {
+			clear(consolidateGroups[g])
+			consolidateGroups[g] = consolidateGroups[g][:0]
+		}
+		clear(consolidateRemoved)
+		consolidateRemoved = consolidateRemoved[:0]
+		clear(consolidateTargets)
+		consolidateTargets = consolidateTargets[:0]
+	}()
 
-	removed := map[*backend]bool{}
-	for _, pages := range groups {
+	for g := range consolidateGroups {
+		pages := consolidateGroups[g]
+		if len(pages) == 0 {
+			continue
+		}
 		if len(pages) < 2 {
 			pages[0].sparseSince = 0
 			continue
@@ -175,15 +197,15 @@ func consolidatePages(now int64) {
 			return cmp.Compare(a.usedArea, b.usedArea)
 		})
 		for i, src := range pages {
-			if removed[src] || len(src.images) == 0 {
+			if slices.Contains(consolidateRemoved, src) || len(src.images) == 0 {
 				continue
 			}
 			if src.sparseSince == 0 || now-src.sparseSince < recent.Window {
 				continue
 			}
-			targets := make([]*backend, 0, len(pages)-1)
+			targets := consolidateTargets[:0]
 			for j, dst := range pages {
-				if j == i || removed[dst] || dst.backendImage == nil || dst.page == nil {
+				if j == i || slices.Contains(consolidateRemoved, dst) || dst.backendImage == nil || dst.page == nil {
 					continue
 				}
 				if dst.page.Overhang() != src.page.Overhang() {
@@ -191,22 +213,23 @@ func consolidatePages(now int64) {
 				}
 				targets = append(targets, dst)
 			}
+			consolidateTargets = targets
 			if len(targets) == 0 {
 				continue
 			}
 			if drainPageInto(src, targets) {
-				removed[src] = true
+				consolidateRemoved = append(consolidateRemoved, src)
 			} else {
 				src.sparseSince = now
 			}
 		}
 	}
 
-	if len(removed) == 0 {
+	if len(consolidateRemoved) == 0 {
 		return
 	}
 	theBackends = slices.DeleteFunc(theBackends, func(b *backend) bool {
-		return removed[b]
+		return slices.Contains(consolidateRemoved, b)
 	})
 }
 
@@ -252,32 +275,23 @@ func drainPageInto(src *backend, targets []*backend) bool {
 	}
 
 	// Copy images grouped by destination page in one batched draw per destination.
-	byDst := map[*backend][]placement{}
-	for _, pl := range placed {
-		byDst[pl.dst] = append(byDst[pl.dst], pl)
-	}
-	quad := graphics.QuadIndices()
-	sr := image.Rect(0, 0, src.width, src.height)
-	srcs := [graphics.ShaderSrcImageCount]*graphicscommand.Image{src.backendImage}
-	for dst, list := range byDst {
-		vs := make([]float32, 4*graphics.VertexFloatCount*len(list))
-		is := make([]uint32, 6*len(list))
-		for k, pl := range list {
-			s := pl.img.node.Region().Min
-			d := pl.node.Region().Min
-			w, h := float32(pl.img.width), float32(pl.img.height)
-			graphics.QuadVerticesFromDstAndSrc(
-				vs[4*graphics.VertexFloatCount*k:4*graphics.VertexFloatCount*(k+1)],
-				float32(d.X), float32(d.Y), float32(d.X)+w, float32(d.Y)+h,
-				float32(s.X), float32(s.Y), float32(s.X)+w, float32(s.Y)+h,
-				1, 1, 1, 1,
-			)
-			for j, idx := range quad {
-				is[6*k+j] = uint32(4*k) + idx
+	var regions []blitRegion
+	for _, dst := range targets {
+		regions = regions[:0]
+		for _, pl := range placed {
+			if pl.dst != dst {
+				continue
 			}
+			regions = append(regions, blitRegion{
+				src: pl.img.node.Region().Min,
+				dst: pl.node.Region().Min,
+				w:   pl.img.width,
+				h:   pl.img.height,
+			})
 		}
-		dr := image.Rect(0, 0, dst.width, dst.height)
-		dst.backendImage.DrawTriangles(srcs, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader().ensureShader(), nil)
+		if len(regions) > 0 {
+			enqueueBlitRegions(dst.backendImage, src.backendImage, regions)
+		}
 	}
 
 	for _, pl := range placed {
@@ -340,25 +354,16 @@ func (b *backend) compact() {
 	clearImage(newImg, image.Rect(0, 0, newW, newH))
 
 	// Copy every image, without its padding, which the new page has cleared, in one draw.
-	vs := make([]float32, 4*graphics.VertexFloatCount*len(imgs))
-	is := make([]uint32, 6*len(imgs))
-	quad := graphics.QuadIndices()
+	regions := make([]blitRegion, len(imgs))
 	for k, i := range imgs {
-		s := i.node.Region().Min
-		d := nodes[k].Region().Min
-		w, h := float32(i.width), float32(i.height)
-		graphics.QuadVerticesFromDstAndSrc(vs[4*graphics.VertexFloatCount*k:4*graphics.VertexFloatCount*(k+1)],
-			float32(d.X), float32(d.Y), float32(d.X)+w, float32(d.Y)+h,
-			float32(s.X), float32(s.Y), float32(s.X)+w, float32(s.Y)+h,
-			1, 1, 1, 1)
-		for j, idx := range quad {
-			is[6*k+j] = uint32(4*k) + idx
+		regions[k] = blitRegion{
+			src: i.node.Region().Min,
+			dst: nodes[k].Region().Min,
+			w:   i.width,
+			h:   i.height,
 		}
 	}
-	srcs := [graphics.ShaderSrcImageCount]*graphicscommand.Image{b.backendImage}
-	dr := image.Rect(0, 0, newW, newH)
-	sr := image.Rect(0, 0, b.width, b.height)
-	newImg.DrawTriangles(srcs, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader().ensureShader(), nil)
+	enqueueBlitRegions(newImg, b.backendImage, regions)
 
 	b.backendImage.Dispose()
 	b.backendImage = newImg

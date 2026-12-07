@@ -47,7 +47,51 @@ var (
 func appendDeferred(f func()) {
 	deferredM.Lock()
 	defer deferredM.Unlock()
+	if deferredTerminated {
+		return
+	}
 	deferred = append(deferred, f)
+}
+
+// TerminateDeferred switches the deferred queue into auto-discard mode and drops any currently
+// queued closures. After renderer termination, late Deallocate calls or GC cleanups discard their
+// deferred work immediately instead of accumulating closures indefinitely.
+func TerminateDeferred() {
+	deferredM.Lock()
+	deferredTerminated = true
+	clear(deferred)
+	deferred = nil
+	deferredM.Unlock()
+}
+
+// ResetDeferredTerminatedForTesting exits auto-discard mode so tests can restore package state
+// after exercising TerminateDeferred.
+func ResetDeferredTerminatedForTesting() {
+	deferredM.Lock()
+	deferredTerminated = false
+	deferredM.Unlock()
+}
+
+// AllocateOnBackendsOfForTesting allocates i as a source forbidding every live backend except
+// those of allowed, so tests can exercise allocate's two-pass selection across specific pages
+// without interference from unrelated pre-existing backends.
+func (i *Image) AllocateOnBackendsOfForTesting(allowed ...*Image) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	var forbidden []*backend
+	for _, b := range theBackends {
+		keep := false
+		for _, a := range allowed {
+			if a != nil && b == a.backend {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			forbidden = append(forbidden, b)
+		}
+	}
+	i.allocate(forbidden, true)
 }
 
 func flushDeferred() {
@@ -167,19 +211,120 @@ func (b *backend) tryAlloc(width, height int) (*packing.Node, bool) {
 	newImg := graphicscommand.NewImageWithFormat(pageW, pageH, b.format, "")
 	clearImage(newImg, image.Rect(0, 0, pageW, pageH))
 	src := b.backendImage
-	srcs := [graphics.ShaderSrcImageCount]*graphicscommand.Image{src}
 	sw, sh := src.InternalSize()
-	vs := make([]float32, 4*graphics.VertexFloatCount)
-	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, float32(sw), float32(sh), 0, 0, float32(sw), float32(sh), 1, 1, 1, 1)
-	is := graphics.QuadIndices()
-	dr := image.Rect(0, 0, sw, sh)
-	newImg.DrawTriangles(srcs, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{dr}, NearestFilterShader().ensureShader(), nil)
+	enqueueBlitRegion(newImg, src, blitRegion{
+		src: image.Point{},
+		dst: image.Point{},
+		w:   sw,
+		h:   sh,
+	})
 	src.Dispose()
 	b.backendImage = newImg
 	b.width = pageW
 	b.height = pageH
 
 	return n, true
+}
+
+// blitRegion describes a single rectangular pixel copy from src to dst of size w x h.
+type blitRegion struct {
+	src image.Point
+	dst image.Point
+	w   int
+	h   int
+}
+
+// enqueueBlitRegion copies a single rectangle from src to dst via BlendCopy with
+// NearestFilterShader. graphicscommand.(*Image).DrawTriangles flushes buffered WritePixels on
+// both src and dst prior to the draw and records region hazards on both.
+func enqueueBlitRegion(dst, src *graphicscommand.Image, r blitRegion) {
+	if r.w <= 0 || r.h <= 0 {
+		return
+	}
+	if dst == src {
+		panic("atlas: enqueueBlitRegion: dst and src must be different")
+	}
+	if dst.Format() != src.Format() {
+		panic(fmt.Sprintf("atlas: enqueueBlitRegion: format mismatch (%s -> %s)", src.Format(), dst.Format()))
+	}
+	var vs [4 * graphics.VertexFloatCount]float32
+	graphics.QuadVerticesFromDstAndSrc(
+		vs[:],
+		float32(r.dst.X), float32(r.dst.Y), float32(r.dst.X+r.w), float32(r.dst.Y+r.h),
+		float32(r.src.X), float32(r.src.Y), float32(r.src.X+r.w), float32(r.src.Y+r.h),
+		1, 1, 1, 1,
+	)
+	dr := image.Rect(r.dst.X, r.dst.Y, r.dst.X+r.w, r.dst.Y+r.h)
+	sr := image.Rect(r.src.X, r.src.Y, r.src.X+r.w, r.src.Y+r.h)
+	dst.DrawTriangles(
+		[graphics.ShaderSrcImageCount]*graphicscommand.Image{src},
+		vs[:],
+		graphics.QuadIndices(),
+		graphicsdriver.BlendCopy,
+		graphicsdriver.RenderState{},
+		dr,
+		[graphics.ShaderSrcImageCount]image.Rectangle{sr},
+		NearestFilterShader().ensureShader(),
+		nil,
+	)
+}
+
+// enqueueBlitRegions copies multiple rectangles from src to dst in a single batched draw call.
+// Caller must hold backendsM (guards quadIndices).
+func enqueueBlitRegions(dst, src *graphicscommand.Image, regions []blitRegion) {
+	if len(regions) == 0 {
+		return
+	}
+	if len(regions) == 1 {
+		enqueueBlitRegion(dst, src, regions[0])
+		return
+	}
+	if dst == src {
+		panic("atlas: enqueueBlitRegions: dst and src must be different")
+	}
+	if dst.Format() != src.Format() {
+		panic(fmt.Sprintf("atlas: enqueueBlitRegions: format mismatch (%s -> %s)", src.Format(), dst.Format()))
+	}
+	vs := make([]float32, 0, 4*graphics.VertexFloatCount*len(regions))
+	var dr, sr image.Rectangle
+	count := 0
+	for _, r := range regions {
+		if r.w <= 0 || r.h <= 0 {
+			continue
+		}
+		base := len(vs)
+		vs = vs[:base+4*graphics.VertexFloatCount]
+		graphics.QuadVerticesFromDstAndSrc(
+			vs[base:],
+			float32(r.dst.X), float32(r.dst.Y), float32(r.dst.X+r.w), float32(r.dst.Y+r.h),
+			float32(r.src.X), float32(r.src.Y), float32(r.src.X+r.w), float32(r.src.Y+r.h),
+			1, 1, 1, 1,
+		)
+		dstRect := image.Rect(r.dst.X, r.dst.Y, r.dst.X+r.w, r.dst.Y+r.h)
+		srcRect := image.Rect(r.src.X, r.src.Y, r.src.X+r.w, r.src.Y+r.h)
+		if count == 0 {
+			dr = dstRect
+			sr = srcRect
+		} else {
+			dr = dr.Union(dstRect)
+			sr = sr.Union(srcRect)
+		}
+		count++
+	}
+	if count == 0 {
+		return
+	}
+	dst.DrawTriangles(
+		[graphics.ShaderSrcImageCount]*graphicscommand.Image{src},
+		vs,
+		indicesForQuads(count),
+		graphicsdriver.BlendCopy,
+		graphicsdriver.RenderState{},
+		dr,
+		[graphics.ShaderSrcImageCount]image.Rectangle{sr},
+		NearestFilterShader().ensureShader(),
+		nil,
+	)
 }
 
 func (b *backend) clear(region image.Rectangle) {
@@ -213,7 +358,8 @@ var (
 
 	imagesUsedAsDestination = imageSmallSet{id: 1}
 
-	deferred []func()
+	deferred           []func()
+	deferredTerminated bool
 
 	// deferredM is a mutex for the slice operations. This must not be used for other usages.
 	deferredM sync.Mutex
@@ -287,28 +433,39 @@ type imageImpl struct {
 	usedAsDestinationCount int
 }
 
-// moveTo moves its content to the given image dst.
-// After moveTo is called, the image i is no longer available.
-//
-// moveTo is similar to C++'s move semantics.
-func (i *Image) moveTo(dst *Image) {
-	usedAsDest := dst.usedAsDestinationCount
-	dst.deallocateImpl()
-	dst.cleanup.Stop()
-
-	impl := *i.imageImpl
-	impl.usedAsDestinationCount = usedAsDest
-	dst.imageImpl = &impl
-	if impl.backend != nil && impl.node != nil {
-		impl.backend.replaceImage(i.imageImpl, &impl)
+// relocate moves an already-allocated image onto a new placement (excluding forbiddenBackends,
+// with the requested source role) via a direct low-level blit. It preserves i.imageImpl, its
+// cleanup registration, and usedAsDestinationCount without allocating a temporary *Image or
+// touching imagesUsedAsDestination / imagesToPutOnSourceBackend.
+func (i *Image) relocate(forbiddenBackends []*backend, asSource bool) {
+	oldBackend := i.backend
+	if oldBackend == nil {
+		panic("atlas: relocate requires an allocated image")
 	}
-	if dst.backend != nil {
-		dst.cleanup = runtime.AddCleanup(dst, (*imageImpl).cleanup, dst.imageImpl)
+	newBackend, newNode := i.allocatePlacement(forbiddenBackends, asSource, oldBackend.format)
+	if newBackend == oldBackend {
+		panic("atlas: relocate chose the same backend")
 	}
 
-	// i is no longer available but the finalizer must not be called
-	// since i and dst share the same backend and the same node.
-	i.cleanup.Stop()
+	srcOrigin := i.regionWithPadding().Min
+	var dstOrigin image.Point
+	if newNode != nil {
+		dstOrigin = newNode.Region().Min
+	}
+	enqueueBlitRegion(newBackend.backendImage, oldBackend.backendImage, blitRegion{
+		src: srcOrigin,
+		dst: dstOrigin,
+		w:   i.width,
+		h:   i.height,
+	})
+
+	i.releaseBackend()
+
+	i.backend = newBackend
+	i.node = newNode
+	if newNode != nil {
+		newBackend.addImage(i.imageImpl)
+	}
 }
 
 func (i *imageImpl) isOnAtlas() bool {
@@ -365,9 +522,7 @@ func (i *Image) ensureIsolatedFromSource(backends []*backend) {
 		return
 	}
 
-	newI := NewImageWithFormat(i.width, i.height, i.imageType, i.format)
-
-	// Call allocate explicitly in order to have an isolated backend from the specified backends.
+	// Allocate on a backend isolated from i.backend and every backend used as a source in this frame.
 	// `sourceInThisFrame` of `backends` should be true, so `backends` should be in `bs`.
 	bs := []*backend{i.backend}
 	for _, b := range theBackends {
@@ -375,17 +530,8 @@ func (i *Image) ensureIsolatedFromSource(backends []*backend) {
 			bs = append(bs, b)
 		}
 	}
-	newI.allocate(bs, false)
-
-	w, h := float32(i.width), float32(i.height)
-	vs := make([]float32, 4*graphics.VertexFloatCount)
-	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, w, h, 0, 0, w, h, 1, 1, 1, 1)
-	is := graphics.QuadIndices()
-	dr := image.Rect(0, 0, i.width, i.height)
-	sr := image.Rect(0, 0, i.width, i.height)
-
-	newI.drawTriangles([graphics.ShaderSrcImageCount]*Image{i}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader(), nil)
-	newI.moveTo(i)
+	i.relocate(bs, false)
+	i.backendCreatedInThisFrame = false
 }
 
 func (i *Image) putOnSourceBackend() {
@@ -406,18 +552,7 @@ func (i *Image) putOnSourceBackend() {
 		panic(fmt.Sprintf("atlas: the image type must be ImageTypeRegular but %d", i.imageType))
 	}
 
-	newI := NewImageWithFormat(i.width, i.height, ImageTypeRegular, i.format)
-	newI.allocate(nil, true)
-
-	w, h := float32(i.width), float32(i.height)
-	vs := make([]float32, 4*graphics.VertexFloatCount)
-	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, w, h, 0, 0, w, h, 1, 1, 1, 1)
-	is := graphics.QuadIndices()
-	dr := image.Rect(0, 0, i.width, i.height)
-	sr := image.Rect(0, 0, i.width, i.height)
-	newI.drawTriangles([graphics.ShaderSrcImageCount]*Image{i}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, NearestFilterShader(), nil)
-
-	newI.moveTo(i)
+	i.relocate(nil, true)
 	i.usedAsSourceCount = 0
 
 	if !i.isOnSourceBackend() {
@@ -673,6 +808,7 @@ func (i *Image) writePixels(pix []byte, region image.Rectangle) {
 // as a benchmark or a test with no renderer is, which would otherwise keep every draw it made.
 func DiscardDeferred() {
 	deferredM.Lock()
+	clear(deferred)
 	deferred = nil
 	deferredM.Unlock()
 }
@@ -732,7 +868,7 @@ func (i *Image) Deallocate() {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 
-	// i.cleanup is rewritten under backendsM e.g. at moveTo.
+	// i.cleanup is registered under backendsM in allocate.
 	i.cleanup.Stop()
 
 	if !inFrame {
@@ -746,18 +882,20 @@ func (i *Image) Deallocate() {
 }
 
 func (i *imageImpl) deallocateImpl() {
-	defer func() {
-		i.backend = nil
-		i.node = nil
-	}()
-
 	i.usedAsSourceCount = 0
 	i.usedAsDestinationCount = 0
+	i.releaseBackend()
+}
 
+func (i *imageImpl) releaseBackend() {
 	if i.backend == nil {
 		// Not allocated yet.
 		return
 	}
+	defer func() {
+		i.backend = nil
+		i.node = nil
+	}()
 
 	if i.isOnAtlas() {
 		i.backend.removeImage(i)
@@ -1003,27 +1141,34 @@ func (i *Image) allocate(forbiddenBackends []*backend, asSource bool) {
 		panic("atlas: the image is already allocated")
 	}
 
+	b, n := i.allocatePlacement(forbiddenBackends, asSource, backendFormat(i.format))
 	i.cleanup = runtime.AddCleanup(i, (*imageImpl).cleanup, i.imageImpl)
+	i.backend = b
+	i.node = n
+	if n != nil {
+		b.addImage(i.imageImpl)
+	}
+}
 
+func (i *Image) allocatePlacement(forbiddenBackends []*backend, asSource bool, format graphicsdriver.PixelFormat) (*backend, *packing.Node) {
 	if i.imageType == ImageTypeScreen {
 		// A screen image is a source only where the driver can read it (see
 		// graphicscommand.ScreenReadable), and never on a source backend: asSource does not apply.
 		// A screen image doesn't have a padding.
-		i.backend = &backend{
+		b := &backend{
 			width:        i.width,
 			height:       i.height,
 			backendImage: graphicscommand.NewImage(i.width, i.height, i.surface, ""),
 			screen:       true,
 			surface:      i.surface,
 		}
-		i.backend.clear(image.Rect(0, 0, i.width, i.height))
-		theBackends = append(theBackends, i.backend)
-		return
+		b.clear(image.Rect(0, 0, i.width, i.height))
+		theBackends = append(theBackends, b)
+		return b, nil
 	}
 
 	wp := i.width + i.paddingSize()
 	hp := i.height + i.paddingSize()
-	format := backendFormat(i.format)
 
 	if !i.canBePutOnAtlas() {
 		if i.width > maxSize || i.height > maxSize {
@@ -1042,7 +1187,7 @@ func (i *Image) allocate(forbiddenBackends []*backend, asSource bool) {
 		} else {
 			backendImg = graphicscommand.NewImageWithFormat(wp, hp, format, "")
 		}
-		i.backend = &backend{
+		b := &backend{
 			width:        wp,
 			height:       hp,
 			backendImage: backendImg,
@@ -1054,28 +1199,28 @@ func (i *Image) allocate(forbiddenBackends []*backend, asSource bool) {
 		// the filter reads, are empty: Direct3D 12 leaves a new render target undefined.
 		w := graphics.UnmanagedInternalImageSize(i.width, maxSize)
 		h := graphics.UnmanagedInternalImageSize(i.height, maxSize)
-		i.backend.clear(image.Rect(0, 0, w, h))
-		theBackends = append(theBackends, i.backend)
-		return
+		b.clear(image.Rect(0, 0, w, h))
+		theBackends = append(theBackends, b)
+		return b, nil
 	}
 
-	// Check if an existing backend is available.
-loop:
+	// Pass 1: try existing free space on any eligible page without extending it.
 	for _, b := range theBackends {
-		if b.source != asSource || b.format != format {
+		if b.page == nil || b.source != asSource || b.format != format || slices.Contains(forbiddenBackends, b) {
 			continue
 		}
-		for _, bb := range forbiddenBackends {
-			if b == bb {
-				continue loop
-			}
+		if n := b.page.AllocNoExtend(wp, hp); n != nil {
+			return b, n
 		}
+	}
 
+	// Pass 2: no eligible page had free space; extend an eligible page if possible.
+	for _, b := range theBackends {
+		if b.page == nil || b.source != asSource || b.format != format || slices.Contains(forbiddenBackends, b) {
+			continue
+		}
 		if n, ok := b.tryAlloc(wp, hp); ok {
-			i.backend = b
-			i.node = n
-			b.addImage(i.imageImpl)
-			return
+			return b, n
 		}
 	}
 
@@ -1102,9 +1247,7 @@ loop:
 	if n == nil {
 		panic("atlas: Alloc result must not be nil at allocate")
 	}
-	i.backend = b
-	i.node = n
-	b.addImage(i.imageImpl)
+	return b, n
 }
 
 func EndFrame(graphicsDriver graphicsdriver.Graphics) error {

@@ -324,3 +324,109 @@ func TestConsolidateSparsePages(t *testing.T) {
 		})
 	}
 }
+
+// TestConsolidatePagesZeroAlloc verifies that steady-state consolidatePages allocates nothing
+// across all 4 (source, format) page groups while leaving no *backend pointers pinned.
+func TestConsolidatePagesZeroAlloc(t *testing.T) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+
+	// Create 2 pages in each (source, format) group so consolidatePages populates, sorts, and
+	// inspects multiple groups without draining them (each page has >50% used area or hasn't
+	// reached recent.Window yet).
+	const side = 200 // 201*201 = 40401 > 256*256/2 = 32768 (not sparse)
+	var imgs []*atlas.Image
+	defer func() {
+		for _, img := range imgs {
+			img.Deallocate()
+		}
+	}()
+	for _, format := range []graphicsdriver.PixelFormat{graphicsdriver.PixelFormatRGBA8, graphicsdriver.PixelFormatA8} {
+		for range 2 {
+			img := atlas.NewImageWithFormat(side, side, atlas.ImageTypeRegular, format)
+			img.AllocateOnNewSourcePageForTesting()
+			imgs = append(imgs, img)
+		}
+	}
+
+	now := compactTestFrames()
+	// Warm up backing capacity of scratch slices once.
+	atlas.CompactPagesForTesting(now)
+
+	allocs := testing.AllocsPerRun(100, func() {
+		atlas.CompactPagesForTesting(now)
+	})
+	if allocs != 0 {
+		t.Fatalf("CompactPagesForTesting (consolidatePages steady-state) allocated %.2f times/op, want 0", allocs)
+	}
+}
+
+func BenchmarkConsolidatePages(b *testing.B) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+
+	const side = 200
+	var imgs []*atlas.Image
+	defer func() {
+		for _, img := range imgs {
+			img.Deallocate()
+		}
+	}()
+	for _, format := range []graphicsdriver.PixelFormat{graphicsdriver.PixelFormatRGBA8, graphicsdriver.PixelFormatA8} {
+		for range 3 {
+			img := atlas.NewImageWithFormat(side, side, atlas.ImageTypeRegular, format)
+			img.AllocateOnNewSourcePageForTesting()
+			imgs = append(imgs, img)
+		}
+	}
+
+	now := compactTestFrames()
+	atlas.CompactPagesForTesting(now)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		atlas.CompactPagesForTesting(now)
+	}
+}
+
+// TestConsolidateSparsePagesPreservesBufferedWrites ensures that buffered WritePixels pending
+// on a source page are flushed before enqueueBlitRegions copies them to a sibling page.
+func TestConsolidateSparsePagesPreservesBufferedWrites(t *testing.T) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+
+	const w, h = 100, 100
+	format := graphicsdriver.PixelFormatRGBA8
+	bpp := format.BytesPerPixel()
+
+	p0 := atlas.NewImageWithFormat(w, h, atlas.ImageTypeRegular, format)
+	defer p0.Deallocate()
+	p0.AllocateOnNewSourcePageForTesting()
+
+	p1 := atlas.NewImageWithFormat(w, h, atlas.ImageTypeRegular, format)
+	defer p1.Deallocate()
+	p1.AllocateOnNewSourcePageForTesting()
+
+	// Write pixels WITHOUT flushing/reading before consolidation so writes remain buffered.
+	pix0 := make([]byte, bpp*w*h)
+	pix1 := make([]byte, bpp*w*h)
+	for i := range pix0 {
+		pix0[i] = compactTestPixel(3, i)
+		pix1[i] = compactTestPixel(7, i)
+	}
+	p0.WritePixels(pix0, image.Rect(0, 0, w, h))
+	p1.WritePixels(pix1, image.Rect(0, 0, w, h))
+
+	if p0.SharesBackendForTesting(p1) {
+		t.Fatal("p0 and p1 unexpectedly share a backend before consolidation")
+	}
+
+	compactAfterWindow()
+
+	if !p0.SharesBackendForTesting(p1) {
+		t.Fatal("expected sparse p0 and p1 to consolidate onto one page")
+	}
+	checkCompactTestImage(t, p0, format, 3, w, h)
+	checkCompactTestImage(t, p1, format, 7, w, h)
+}

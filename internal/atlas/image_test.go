@@ -1135,3 +1135,147 @@ func TestLargeImageNotOnAtlasOrPromoted(t *testing.T) {
 		}
 	}
 }
+
+// TestRelocatePreservesBufferedWritePixelsAndSingleCleanup verifies that direct low-level
+// relocation (without moveTo or temporary *atlas.Image) preserves unflushed WritePixels,
+// preserves usedArea invariants, and leaves only a single GC cleanup registered on the image.
+func TestRelocatePreservesBufferedWritePixelsAndSingleCleanup(t *testing.T) {
+	const size = 16
+	src := atlas.NewImage(size, size, atlas.ImageTypeRegular)
+	defer src.Deallocate()
+	srcPix := make([]byte, 4*size*size)
+	for i := 0; i < len(srcPix); i += 4 {
+		srcPix[i], srcPix[i+1], srcPix[i+2], srcPix[i+3] = 0x10, 0x20, 0x30, 0xff
+	}
+	src.WritePixels(srcPix, image.Rect(0, 0, size, size))
+
+	// Allocate target on the same source page with buffered WritePixels (no flush before draw).
+	target := atlas.NewImage(size, size, atlas.ImageTypeRegular)
+	targetPix := make([]byte, 4*size*size)
+	for j := range size {
+		for i := range size {
+			idx := 4 * (j*size + i)
+			targetPix[idx] = byte(i * 11)
+			targetPix[idx+1] = byte(j * 13)
+			targetPix[idx+2] = byte((i + j) * 7)
+			targetPix[idx+3] = 0xff
+		}
+	}
+	target.WritePixels(targetPix, image.Rect(0, 0, size, size))
+	if !target.SharesBackendForTesting(src) {
+		t.Fatal("expected target and src to share a source page before draw")
+	}
+
+	// Draw into the upper-left quarter of target from src: forces ensureIsolatedFromSource -> relocate.
+	const half = size / 2
+	vs := quadVertices(half, half, 0, 0, 1)
+	is := graphics.QuadIndices()
+	target.DrawTriangles(
+		[graphics.ShaderSrcImageCount]*atlas.Image{src},
+		vs, is,
+		graphicsdriver.BlendCopy, graphicsdriver.RenderState{},
+		image.Rect(0, 0, half, half),
+		[graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(0, 0, half, half)},
+		atlas.NearestFilterShader(), nil,
+	)
+	if target.IsOnSourceBackendForTesting() {
+		t.Fatal("target remained on source backend after draw")
+	}
+	if tracked, nodes := target.BackendUsedAreaForTesting(); tracked != nodes {
+		t.Fatalf("destination page usedArea mismatch after relocate: tracked=%d nodes=%d", tracked, nodes)
+	}
+
+	// Verify both the newly drawn quadrant and the buffered-WritePixels pixels outside it.
+	got := make([]byte, 4*size*size)
+	if ok, err := target.ReadPixels(render.GraphicsDriver(), got, image.Rect(0, 0, size, size)); err != nil || !ok {
+		t.Fatalf("ReadPixels after isolate: ok=%v err=%v", ok, err)
+	}
+	for j := range size {
+		for i := range size {
+			idx := 4 * (j*size + i)
+			gotC := color.RGBA{R: got[idx], G: got[idx+1], B: got[idx+2], A: got[idx+3]}
+			var wantC color.RGBA
+			if i < half && j < half {
+				wantC = color.RGBA{R: 0x10, G: 0x20, B: 0x30, A: 0xff}
+			} else {
+				wantC = color.RGBA{R: byte(i * 11), G: byte(j * 13), B: byte((i + j) * 7), A: 0xff}
+			}
+			if gotC != wantC {
+				t.Fatalf("pixel (%d,%d) after isolate: got %v, want %v", i, j, gotC, wantC)
+			}
+		}
+	}
+
+	// Promote target back to a source backend via putOnSourceBackend -> relocate.
+	dst := atlas.NewImage(size, size, atlas.ImageTypeRegular)
+	defer dst.Deallocate()
+	for range atlas.BaseCountToPutOnSourceBackend * 4 {
+		atlas.PutImagesOnSourceBackendForTesting()
+		vs2 := quadVertices(size, size, 0, 0, 1)
+		dst.DrawTriangles(
+			[graphics.ShaderSrcImageCount]*atlas.Image{target},
+			vs2, is,
+			graphicsdriver.BlendCopy, graphicsdriver.RenderState{},
+			image.Rect(0, 0, size, size),
+			[graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(0, 0, size, size)},
+			atlas.NearestFilterShader(), nil,
+		)
+		if target.IsOnSourceBackendForTesting() {
+			break
+		}
+	}
+	if !target.IsOnSourceBackendForTesting() {
+		t.Fatal("target was not promoted back to source backend")
+	}
+	if tracked, nodes := target.BackendUsedAreaForTesting(); tracked != nodes {
+		t.Fatalf("source page usedArea mismatch after promote: tracked=%d nodes=%d", tracked, nodes)
+	}
+
+	// Drop target without Deallocate and confirm GC queues exactly 1 cleanup closure (no duplicates).
+	ensureGC()
+	before := atlas.DeferredFuncCountForTesting()
+	runtime.KeepAlive(target)
+	target = nil
+	ensureGC()
+	if diff := atlas.DeferredFuncCountForTesting() - before; diff != 1 {
+		t.Errorf("GC deferred cleanup count after two relocations = %d, want 1", diff)
+	}
+	atlas.FlushDeferredForTesting()
+}
+
+func TestTerminateDeferredAutoDiscard(t *testing.T) {
+	atlas.FlushDeferredForTesting()
+
+	// Allocate an image, let GC enqueue its deferred cleanup, then terminate deferred queue.
+	img1 := atlas.NewImage(4, 4, atlas.ImageTypeUnmanaged)
+	img1.WritePixels(make([]byte, 4*4*4), image.Rect(0, 0, 4, 4))
+	ensureGC()
+	before := atlas.DeferredFuncCountForTesting()
+	runtime.KeepAlive(img1)
+	img1 = nil
+	ensureGC()
+	if atlas.DeferredFuncCountForTesting() <= before {
+		t.Fatal("expected GC cleanup to enqueue deferred closure before TerminateDeferred")
+	}
+
+	// Flush img1 cleanly before entering terminated mode so its backend isn't leaked across tests.
+	atlas.FlushDeferredForTesting()
+
+	atlas.TerminateDeferred()
+	defer atlas.ResetDeferredTerminatedForTesting()
+
+	if n := atlas.DeferredFuncCountForTesting(); n != 0 {
+		t.Fatalf("DeferredFuncCount after TerminateDeferred = %d, want 0", n)
+	}
+
+	// Subsequent GC cleanups must be discarded immediately rather than queued.
+	img2 := atlas.NewImage(1, 1, atlas.ImageTypeUnmanaged)
+	img2.WritePixels(make([]byte, 4), image.Rect(0, 0, 1, 1))
+	runtime.KeepAlive(img2)
+	img2 = nil
+	ensureGC()
+
+	if n := atlas.DeferredFuncCountForTesting(); n != 0 {
+		t.Fatalf("DeferredFuncCount after GC in terminated mode = %d, want 0", n)
+	}
+}
