@@ -47,6 +47,7 @@ func DrawExternally(graphicsDriver graphicsdriver.Graphics, dst *Image, f func(g
 
 	var b *graphicscommand.Image
 	var origin image.Point
+	var w, h int
 	if dst != nil {
 		if dst.imageType != ImageTypeUnmanaged {
 			return errors.New("atlas: DrawExternally draws to an unmanaged image alone")
@@ -55,12 +56,12 @@ func DrawExternally(graphicsDriver graphicsdriver.Graphics, dst *Image, f func(g
 		dst.ensureIsolatedFromSource(nil)
 		b = dst.backend.backendImage
 		origin = dst.regionWithPadding().Min
+		w, h = b.InternalSize()
 	}
-	return graphicscommand.RunExternal(graphicsDriver, func(g graphicsdriver.Graphics) error {
-		if b == nil {
+	return graphicscommand.RunExternal(graphicsDriver, b, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
+		if img == nil {
 			return f(g, nil)
 		}
-		w, h := b.InternalSize()
-		return f(g, &ExternalTarget{Image: b.DriverImage(), Origin: origin, InternalWidth: w, InternalHeight: h})
+		return f(g, &ExternalTarget{Image: img, Origin: origin, InternalWidth: w, InternalHeight: h})
 	})
 }

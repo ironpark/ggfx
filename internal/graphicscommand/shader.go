@@ -29,6 +29,7 @@ func genNextShaderID() int {
 
 type Shader struct {
 	shader graphicsdriver.Shader
+	state  proxyState
 	ir     *shader.Program
 	id     int
 

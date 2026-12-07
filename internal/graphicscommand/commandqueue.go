@@ -28,6 +28,7 @@ import (
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
+	"github.com/ironpark/ggfx/internal/thread"
 )
 
 const (
@@ -73,8 +74,10 @@ type commandQueue struct {
 
 	tmpNumVertexFloats int
 
-	// reportedBufferBytes is this queue's last contribution to the global bufferBytes counter.
-	reportedBufferBytes int64
+	// reportedBufferBytes and reportedUniformBytes are this queue's last contributions to the
+	// global bufferBytes and uniformBufferBytes atomic counters.
+	reportedBufferBytes  int64
+	reportedUniformBytes int64
 
 	// lastDstRegion and lastSrcRegions are the regions of the draw enqueued last, which the last
 	// command holds when it is a draw (see sameRegionsAsLast).
@@ -100,14 +103,16 @@ type commandQueue struct {
 
 	uint32sBuffer uint32sBuffer
 
-	// flushDriver, flushMode, flushSync and flushLogger are the arguments of the flush in
-	// progress, flushErr its error when it is synchronous, and runFlushFunc q.runFlush, bound once.
-	flushDriver  graphicsdriver.Graphics
-	flushMode    graphicsdriver.FlushMode
-	flushSync    bool
-	flushLogger  debug.FrameLogger
-	flushErr     error
-	runFlushFunc func()
+	// flushDriver, flushMode, flushSync, flushLogger and flushBorrowed are the arguments of the
+	// flush in progress, flushErr its error when it is synchronous, and runFlushFunc q.runFlush,
+	// bound once.
+	flushDriver   graphicsdriver.Graphics
+	flushMode     graphicsdriver.FlushMode
+	flushSync     bool
+	flushLogger   debug.FrameLogger
+	flushBorrowed func(graphicsdriver.Graphics) error
+	flushErr      error
+	runFlushFunc  func()
 }
 
 // growSlice ensures s has room for add more elements. When growing, it steps geometrically (2x)
@@ -144,6 +149,17 @@ func (q *commandQueue) updateBufferBytes() {
 	if diff := cur - q.reportedBufferBytes; diff != 0 {
 		bufferBytes.Add(diff)
 		q.reportedBufferBytes = cur
+	}
+}
+
+func (q *commandQueue) updateUniformBufferBytes() {
+	if q.mgr != &theCommandQueueManager {
+		return
+	}
+	cur := int64(cap(q.uint32sBuffer.buf)) * 4
+	if diff := cur - q.reportedUniformBytes; diff != 0 {
+		uniformBufferBytes.Add(diff)
+		q.reportedUniformBytes = cur
 	}
 }
 
@@ -306,9 +322,20 @@ func (q *commandQueue) Enqueue(command command) {
 
 // Flush flushes the command queue.
 func (q *commandQueue) Flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
+	return q.flushQueued(graphicsDriver, mode, false, nil)
+}
+
+func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, forceSync bool, borrowed func(graphicsdriver.Graphics) error) error {
+	mgr := q.mgr
+	if mgr == nil {
+		mgr = &theCommandQueueManager
+	}
+
 	// Disable asynchronous rendering when presenting, as vsync is on and asynchronous rendering
 	// causes a rendering delay (#2822).
-	sync := mode == graphicsdriver.FlushModePresent
+	// Also synchronize when a prior async error is latched or pending disposals are waiting so
+	// callers observe errors promptly and recovery disposals complete in order.
+	sync := forceSync || mode == graphicsdriver.FlushModePresent || mgr.hasAsyncErr() || mgr.hasPendingDisposals()
 	if !sync {
 		for _, c := range q.commands {
 			if c.NeedsSync() {
@@ -324,56 +351,145 @@ func (q *commandQueue) Flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 	q.flushMode = mode
 	q.flushSync = sync
 	q.flushLogger = debug.SwitchFrameLogger()
+	q.flushBorrowed = borrowed
 	q.flushErr = nil
 	if q.runFlushFunc == nil {
 		q.runFlushFunc = q.runFlush
 	}
-	runOnRenderThread(q.runFlushFunc, sync)
+	if threadErr := runOnRenderThread(q.runFlushFunc, sync); threadErr != nil {
+		// runFlush never executed because the render thread is stopped. Settle the unsubmitted
+		// queue now so proxies transition to failed, ManagedBytes are released, and callbacks run.
+		logger := q.flushLogger
+		q.flushDriver = nil
+		q.flushLogger = nil
+		q.flushBorrowed = nil
+		q.flushErr = nil
+		if logger != nil {
+			logger.Flush()
+		}
+		q.resetCommands(mode, 0, nil, true)
+		priorErr := mgr.drainAsyncErr()
+		mgr.putCommandQueue(q)
+		return errors.Join(priorErr, threadErr)
+	}
 
 	if sync {
 		err := q.flushErr
 		q.flushErr = nil
-		theCommandQueueManager.putCommandQueue(q)
+		mgr.putCommandQueue(q)
 		return err
 	}
 
-	return nil
+	return mgr.drainAsyncErr()
+}
+
+// isTerminalError reports whether err represents a terminal device/thread loss where the driver
+// can no longer execute commands or disposals.
+func isTerminalError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, thread.ErrThreadStopped) {
+		return true
+	}
+	var dl interface{ IsDeviceLost() bool }
+	return errors.As(err, &dl) && dl.IsDeviceLost()
 }
 
 // runFlush runs the flush Flush set up, on the render thread.
 func (q *commandQueue) runFlush() {
-	driver, mode, sync, logger := q.flushDriver, q.flushMode, q.flushSync, q.flushLogger
-	q.flushDriver, q.flushLogger = nil, nil
+	mgr := q.mgr
+	if mgr == nil {
+		mgr = &theCommandQueueManager
+	}
+	driver, mode, sync, logger, borrowed := q.flushDriver, q.flushMode, q.flushSync, q.flushLogger, q.flushBorrowed
+	q.flushDriver, q.flushLogger, q.flushBorrowed = nil, nil, nil
 	defer logger.Flush()
 
-	if err := q.flush(driver, mode, logger); err != nil {
+	var priorErr error
+	if sync {
+		priorErr = mgr.drainAsyncErr()
+	}
+
+	// Never run a borrowed body (ReadPixels buffer write or RunExternal callback) after a prior
+	// async error; settle or run the detached prefix queue so lifecycle/disposals are preserved.
+	if priorErr != nil {
+		borrowed = nil
+	}
+
+	var err error
+	if isTerminalError(priorErr) {
+		var pending []command
+		if q.mgr != nil {
+			pending = q.mgr.takePendingDisposals()
+		}
+		q.resetCommands(mode, 0, pending, true)
+		err = priorErr
+	} else {
+		flushErr := q.flushWithBorrowed(driver, mode, logger, borrowed)
+		err = errors.Join(priorErr, flushErr)
+	}
+
+	if err != nil {
 		if sync {
 			q.flushErr = err
 			return
 		}
-		theCommandQueueManager.storeAsyncErr(err)
+		mgr.storeAsyncErr(err)
 	} else if mode != graphicsdriver.FlushModeIntermediate {
 		completedFrames.Add(1)
 	}
 
 	if !sync {
-		theCommandQueueManager.putCommandQueue(q)
+		mgr.putCommandQueue(q)
 	}
 }
 
 // resetCommands releases commands and buffers after a flush, whether it succeeded or failed.
-func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode) {
+// Commands at index >= executedCount did not execute and are settled according to §0.1 / §2.2(1):
+//   - unexecuted newImageCommand / newShaderCommand transition their proxy to proxyFailed;
+//   - unexecuted dispose* commands on live resources (plus unexecDisposals from earlier batches)
+//     are carried forward in pendingDisposals unless terminal is true;
+//   - unexecuted writePixelsCommand release any untaken ManagedBytes;
+//   - unexecuted callbackCommand complete so ordering gates cannot deadlock.
+func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCount int, unexecDisposals []command, terminal bool) {
+	if !terminal && q.mgr != nil && len(unexecDisposals) > 0 {
+		q.mgr.appendPendingDisposals(unexecDisposals...)
+	}
+
 	// Release the commands explicitly (#1803).
 	// Apparently, the part of a slice between len and cap-1 still holds references.
 	// Then, resetting the length by [:0] doesn't release the references.
 	for i, c := range q.commands {
+		unexecuted := i >= executedCount
 		switch c := c.(type) {
 		case *drawTrianglesCommand:
 			q.drawTrianglesCommandPool.put(c)
 		case *writePixelsCommand:
+			c.releaseUntakenPixels()
 			// An image's pendingWrite may still point to c, but it is not used once the
 			// queue's generation has passed.
 			q.writePixelsCommandPool.put(c)
+		case *newImageCommand:
+			if unexecuted && c.result != nil && c.result.state == proxyUninit {
+				c.result.state = proxyFailed
+			}
+		case *newShaderCommand:
+			if unexecuted && c.result != nil && c.result.state == proxyUninit {
+				c.result.state = proxyFailed
+			}
+		case *disposeImageCommand:
+			if unexecuted && !terminal && q.mgr != nil && c.target != nil && c.target.state == proxyLive {
+				q.mgr.appendPendingDisposals(c)
+			}
+		case *disposeShaderCommand:
+			if unexecuted && !terminal && q.mgr != nil && c.target != nil && c.target.state == proxyLive {
+				q.mgr.appendPendingDisposals(c)
+			}
+		case *disposeSurfaceCommand:
+			if unexecuted && !terminal && q.mgr != nil && c.surface != nil && !c.done {
+				q.mgr.appendPendingDisposals(c)
+			}
 		case *callbackCommand:
 			// Complete any unexecuted callback when a flush fails early and drops the queue so
 			// ordering gates (e.g. Surface resize) cannot stick shut forever.
@@ -408,6 +524,7 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode) {
 
 	if mode != graphicsdriver.FlushModeIntermediate {
 		q.uint32sBuffer.reset()
+		q.updateUniformBufferBytes()
 		// The frame's upload bytes are back in the pool.
 		graphics.AdvanceBytesPoolFrame()
 	} else {
@@ -415,13 +532,45 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode) {
 	}
 }
 
-// flush must be called the render thread.
-func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, logger debug.FrameLogger) (err error) {
+func logCommand(logger debug.FrameLogger, c command) {
+	str := c.String()
+	for {
+		head, tail, ok := strings.Cut(str, "\n")
+		logger.FrameLogf("  %s\n", head)
+		if !ok {
+			break
+		}
+		str = tail
+	}
+}
+
+// flush must be called on the render thread.
+func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, logger debug.FrameLogger) error {
+	return q.flushWithBorrowed(graphicsDriver, mode, logger, nil)
+}
+
+// flushWithBorrowed executes any carried-over disposals, q.commands, and an optional borrowed
+// tail operation on the render thread inside a single Begin/End batch.
+func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, logger debug.FrameLogger, borrowed func(graphicsdriver.Graphics) error) (err error) {
+	var pending []command
+	if q.mgr != nil {
+		pending = q.mgr.takePendingDisposals()
+	}
+
 	// Complete the frame even when no commands remain after an intermediate flush.
-	if len(q.commands) == 0 && mode == graphicsdriver.FlushModeIntermediate {
+	if len(pending) == 0 && len(q.commands) == 0 && borrowed == nil && mode == graphicsdriver.FlushModeIntermediate {
 		return nil
 	}
-	defer q.resetCommands(mode)
+
+	disposalExecIdx := 0
+	cmdExecIdx := 0
+	defer func() {
+		var unexecDisposals []command
+		if disposalExecIdx < len(pending) {
+			unexecDisposals = pending[disposalExecIdx:]
+		}
+		q.resetCommands(mode, cmdExecIdx, unexecDisposals, isTerminalError(err))
+	}()
 
 	es := q.indices
 	vs := q.vertices
@@ -431,7 +580,7 @@ func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 	q.execVersions = graphicsdriver.UniformVersions{}
 	q.execFlipsY = false
 
-	if err := graphicsDriver.Begin(); err != nil {
+	if err = graphicsDriver.Begin(); err != nil {
 		return err
 	}
 
@@ -443,10 +592,22 @@ func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 	}()
 
 	flushes.Add(1)
-	commandsRun.Add(int64(len(q.commands)))
+	commandsRun.Add(int64(len(pending) + len(q.commands)))
 	verticesSent.Add(int64(len(q.vertices) / graphics.VertexFloatCount))
 
+	for i, c := range pending {
+		if err = c.Exec(q, graphicsDriver, 0); err != nil {
+			disposalExecIdx = i + 1
+			return err
+		}
+		disposalExecIdx = i + 1
+		if debug.IsDebug {
+			logCommand(logger, c)
+		}
+	}
+
 	cs := q.commands
+	baseIdx := 0
 	for len(cs) > 0 {
 		var nv int
 		var ne int
@@ -462,7 +623,8 @@ func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 			nc++
 		}
 		if 0 < ne {
-			if err := graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
+			if err = graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
+				cmdExecIdx = baseIdx
 				return err
 			}
 			es = es[ne:]
@@ -471,20 +633,14 @@ func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 			vs = vs[nv:]
 		}
 		var indexOffset int
-		for _, c := range cs[:nc] {
-			if err := c.Exec(q, graphicsDriver, indexOffset); err != nil {
+		for i, c := range cs[:nc] {
+			if err = c.Exec(q, graphicsDriver, indexOffset); err != nil {
+				cmdExecIdx = baseIdx + i + 1
 				return err
 			}
+			cmdExecIdx = baseIdx + i + 1
 			if debug.IsDebug {
-				str := c.String()
-				for {
-					head, tail, ok := strings.Cut(str, "\n")
-					logger.FrameLogf("  %s\n", head)
-					if !ok {
-						break
-					}
-					str = tail
-				}
+				logCommand(logger, c)
 			}
 			// TODO: indexOffset should be reset if the command type is different
 			// from the previous one. This fix is needed when another drawing command is
@@ -493,7 +649,14 @@ func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 				indexOffset += dtc.numIndices()
 			}
 		}
+		baseIdx += nc
 		cs = cs[nc:]
+	}
+
+	if borrowed != nil {
+		if err = borrowed(graphicsDriver); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -518,6 +681,7 @@ func imageRectangleToRectangleF32(r image.Rectangle) rectangleF32 {
 func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool) []uint32 {
 	origUniforms := uniforms
 	uniforms = q.uint32sBuffer.alloc(len(origUniforms) + graphics.PreservedUniformDwordCount)
+	q.updateUniformBufferBytes()
 	copy(uniforms[graphics.PreservedUniformDwordCount:], origUniforms)
 	return prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, is3D)
 }
@@ -636,6 +800,11 @@ type commandQueueManager struct {
 	// asyncErr holds the error reported by an asynchronous flush until the next flush drains it.
 	asyncErr atomic.Pointer[error]
 
+	// pendingDisposals holds unexecuted dispose* commands carried forward from failed batches so
+	// live driver resources do not leak on recoverable errors. Owned by the render thread.
+	pendingDisposals     []command
+	pendingDisposalCount atomic.Int32
+
 	// lastPoolSweep is the recent.Now tick when idle pooled queues were last trimmed.
 	lastPoolSweep atomic.Int64
 }
@@ -693,6 +862,7 @@ func (q *commandQueue) trimBuffers(vLimit, iLimit int) {
 	q.indices = shrinkToLimit(q.indices, iLimit)
 	q.updateBufferBytes()
 	q.uint32sBuffer.reset()
+	q.updateUniformBufferBytes()
 }
 
 // Trim shrinks idle command-queue vertex, index, and uniform buffers to their current peaks.
@@ -708,10 +878,10 @@ func FinalizeIdleUniforms() {
 	theCommandQueueManager.finalizeIdleUniforms()
 }
 
-// UniformBufferBytes returns the total capacity in bytes of uniform staging buffers across the
-// current and pooled command queues.
+// UniformBufferBytes returns the total capacity in bytes of uniform staging buffers across all
+// command queues managed by the global command queue manager.
 func UniformBufferBytes() int64 {
-	return theCommandQueueManager.uniformBufferBytes()
+	return uniformBufferBytes.Load()
 }
 
 // DrainAsyncErr returns and clears any error reported by an asynchronous flush.
@@ -722,25 +892,14 @@ func DrainAsyncErr() error {
 func (c *commandQueueManager) finalizeIdleUniforms() {
 	if c.current != nil && len(c.current.commands) == 0 {
 		c.current.uint32sBuffer.reset()
+		c.current.updateUniformBufferBytes()
 	}
 	c.pool.m.Lock()
 	for _, q := range c.pool.cache {
 		q.uint32sBuffer.reset()
+		q.updateUniformBufferBytes()
 	}
 	c.pool.m.Unlock()
-}
-
-func (c *commandQueueManager) uniformBufferBytes() int64 {
-	var total int64
-	if c.current != nil {
-		total += int64(cap(c.current.uint32sBuffer.buf)) * 4
-	}
-	c.pool.m.Lock()
-	for _, q := range c.pool.cache {
-		total += int64(cap(q.uint32sBuffer.buf)) * 4
-	}
-	c.pool.m.Unlock()
-	return total
 }
 
 func (c *commandQueueManager) trim() {
@@ -793,6 +952,32 @@ func (c *commandQueueManager) storeAsyncErr(err error) {
 	}
 }
 
+func (c *commandQueueManager) hasAsyncErr() bool {
+	return c.asyncErr.Load() != nil
+}
+
+func (c *commandQueueManager) hasPendingDisposals() bool {
+	return c.pendingDisposalCount.Load() > 0
+}
+
+func (c *commandQueueManager) takePendingDisposals() []command {
+	if len(c.pendingDisposals) == 0 {
+		return nil
+	}
+	disposals := c.pendingDisposals
+	c.pendingDisposals = nil
+	c.pendingDisposalCount.Store(0)
+	return disposals
+}
+
+func (c *commandQueueManager) appendPendingDisposals(cmds ...command) {
+	if len(cmds) == 0 {
+		return
+	}
+	c.pendingDisposals = append(c.pendingDisposals, cmds...)
+	c.pendingDisposalCount.Store(int32(len(c.pendingDisposals)))
+}
+
 func (c *commandQueueManager) drainAsyncErr() error {
 	if ep := c.asyncErr.Swap(nil); ep != nil {
 		return *ep
@@ -829,27 +1014,32 @@ func (c *commandQueueManager) enqueueDrawTrianglesCommand(dst *Image, srcs [grap
 	c.current.EnqueueDrawTrianglesCommand(dst, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 }
 
-func (c *commandQueueManager) flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
-	if err := c.drainAsyncErr(); err != nil {
-		return err
-	}
-
-	// Switch the command queue. Record prev's buffer sizes before switching so the next queue
-	// seeds from the peak even when prev flushes asynchronously.
+// detach unconditionally switches c.current to a fresh queue and advances c.generation so no
+// queued commands can ever remain stranded in c.current across a flush or error path.
+func (c *commandQueueManager) detach() *commandQueue {
 	prev := c.current
 	if prev != nil {
 		c.observeBuffers(len(prev.vertices), len(prev.indices))
 	}
 	c.current = c.getQueue()
 	c.generation++
+	return prev
+}
 
+func (c *commandQueueManager) flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
+	prev := c.detach()
 	if prev == nil {
-		return nil
+		prev = c.getQueue()
 	}
-	if err := prev.Flush(graphicsDriver, mode); err != nil {
-		return err
+	return prev.Flush(graphicsDriver, mode)
+}
+
+func (c *commandQueueManager) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics, borrowed func(graphicsdriver.Graphics) error) error {
+	prev := c.detach()
+	if prev == nil {
+		prev = c.getQueue()
 	}
-	return c.drainAsyncErr()
+	return prev.flushQueued(graphicsDriver, graphicsdriver.FlushModeIntermediate, true, borrowed)
 }
 
 // uint32sBuffer is a reusable buffer to allocate []uint32.
@@ -930,9 +1120,9 @@ func shrinkToRecentUseWindow[T any](s []T, use *recent.Peak, window int64) []T {
 // retainedFor is the room a reused slice keeps once shrunk, for a recent peak of limit.
 func retainedFor(limit int) int { return limit + limit/4 }
 
-// The queue's counts, for DebugInfo: they only grow, but for bufferBytes,
-// the size of the vertex and index buffers kept between flushes.
-var flushes, commandsRun, verticesSent, bufferBytes atomic.Int64
+// The queue's counts, for DebugInfo: they only grow, except for bufferBytes and
+// uniformBufferBytes, which track the capacity of staging buffers kept between flushes.
+var flushes, commandsRun, verticesSent, bufferBytes, uniformBufferBytes atomic.Int64
 
 // completedFrames counts final (non-intermediate) flushes whose driver End returned without error
 // on the render thread.

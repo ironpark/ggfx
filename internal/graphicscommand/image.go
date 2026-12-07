@@ -28,6 +28,7 @@ import (
 // Image represents an image that is implemented with OpenGL.
 type Image struct {
 	image          graphicsdriver.Image
+	state          proxyState
 	width          int
 	height         int
 	internalWidth  int
@@ -235,7 +236,14 @@ func (i *Image) touch(region image.Rectangle) {
 }
 
 func (i *Image) Dispose() {
+	for _, arg := range i.bufferedWritePixelsArgs {
+		if arg.pixels != nil && arg.pixels.Len() > 0 {
+			arg.pixels.Release()
+		}
+	}
+	clear(i.bufferedWritePixelsArgs)
 	i.bufferedWritePixelsArgs = nil
+	i.bufferedBounds = image.Rectangle{}
 	i.pendingWrite = nil
 	i.touched = touchedSet{}
 	c := &disposeImageCommand{
@@ -318,15 +326,12 @@ func (i *Image) ClearDepth(depth float32, region image.Rectangle) {
 // ReadPixels returns an error when an error happens in the graphics driver.
 func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, args []graphicsdriver.PixelsArgs) error {
 	i.flushBufferedWritePixels()
-	c := &readPixelsCommand{
-		img:  i,
-		args: args,
-	}
-	theCommandQueueManager.enqueueCommand(c)
-	if err := theCommandQueueManager.flush(graphicsDriver, graphicsdriver.FlushModeIntermediate); err != nil {
-		return err
-	}
-	return nil
+	return theCommandQueueManager.flushWithBorrowed(graphicsDriver, func(graphicsdriver.Graphics) error {
+		if i.state != proxyLive || i.image == nil {
+			return fmt.Errorf("%w: read-pixels image is not live", ErrInvalidProxyState)
+		}
+		return i.image.ReadPixels(args)
+	})
 }
 
 // WritePixels writes pixels in the image's format to region.

@@ -15,6 +15,7 @@
 package graphicscommand
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"math"
@@ -23,6 +24,20 @@ import (
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/shader"
+)
+
+// ErrInvalidProxyState is returned when a graphics command targets an image or shader whose
+// driver resource is not live (uninitialized, creation failed, or already disposed).
+var ErrInvalidProxyState = errors.New("graphicscommand: invalid proxy state")
+
+// proxyState tracks the render-thread lifecycle of a graphicscommand Image or Shader proxy.
+type proxyState uint8
+
+const (
+	proxyUninit proxyState = iota
+	proxyLive
+	proxyFailed
+	proxyDisposed
 )
 
 // command represents a drawing command.
@@ -162,6 +177,18 @@ func (c *drawTrianglesCommand) String() string {
 
 // Exec executes the drawTrianglesCommand.
 func (c *drawTrianglesCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	if c.dst == nil || c.dst.state != proxyLive || c.dst.image == nil {
+		return fmt.Errorf("%w: draw-triangles dst image is not live", ErrInvalidProxyState)
+	}
+	if c.shader == nil || c.shader.state != proxyLive || c.shader.shader == nil {
+		return fmt.Errorf("%w: draw-triangles shader is not live", ErrInvalidProxyState)
+	}
+	for _, src := range c.srcs {
+		if src != nil && (src.state != proxyLive || src.image == nil) {
+			return fmt.Errorf("%w: draw-triangles src image is not live", ErrInvalidProxyState)
+		}
+	}
+
 	flipsY := graphicsDriver.FlipsY()
 	if c.dst.screen {
 		flipsY = c.dst.screenFlipsY
@@ -242,7 +269,10 @@ func (c *clearDepthCommand) String() string {
 }
 
 func (c *clearDepthCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
-	if c.dst.image == nil || c.region.Empty() {
+	if c.dst == nil || c.dst.state != proxyLive || c.dst.image == nil {
+		return fmt.Errorf("%w: clear-depth dst image is not live", ErrInvalidProxyState)
+	}
+	if c.region.Empty() {
 		return nil
 	}
 	return c.dst.image.ClearDepth(c.depth, c.region)
@@ -273,10 +303,23 @@ func (c *writePixelsCommand) String() string {
 	return fmt.Sprintf("write-pixels: dst: %d, args: %s", c.dst.id, strings.Join(args, ", "))
 }
 
+// releaseUntakenPixels releases any ManagedBytes still held by c that were never taken by Exec.
+func (c *writePixelsCommand) releaseUntakenPixels() {
+	for i := range c.args {
+		if p := c.args[i].pixels; p != nil && p.Len() > 0 {
+			p.Release()
+		}
+	}
+}
+
 // Exec executes the writePixelsCommand.
 func (c *writePixelsCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
 	if len(c.args) == 0 {
 		return nil
+	}
+	if c.dst == nil || c.dst.state != proxyLive || c.dst.image == nil {
+		c.releaseUntakenPixels()
+		return fmt.Errorf("%w: write-pixels dst image is not live", ErrInvalidProxyState)
 	}
 	// No driver keeps args once WritePixels returns, so the queue's scratch is reused.
 	args := commandQueue.tmpPixelsArgs[:0]
@@ -337,31 +380,6 @@ func (c *writePixelsCommand) NeedsSync() bool {
 	return false
 }
 
-type readPixelsCommand struct {
-	img  *Image
-	args []graphicsdriver.PixelsArgs
-}
-
-// Exec executes a readPixelsCommand.
-func (c *readPixelsCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
-	if err := c.img.image.ReadPixels(c.args); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (c *readPixelsCommand) NeedsSync() bool {
-	return true
-}
-
-func (c *readPixelsCommand) String() string {
-	var args []string
-	for _, a := range c.args {
-		args = append(args, fmt.Sprintf("region: %s", a.Region.String()))
-	}
-	return fmt.Sprintf("read-pixels: image: %d, args: %v", c.img.id, strings.Join(args, ", "))
-}
-
 // disposeImageCommand represents a command to dispose an image.
 type disposeImageCommand struct {
 	target *Image
@@ -373,9 +391,14 @@ func (c *disposeImageCommand) String() string {
 
 // Exec executes the disposeImageCommand.
 func (c *disposeImageCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	if c.target == nil || c.target.state != proxyLive {
+		return nil
+	}
 	if c.target.image != nil {
 		c.target.image.Dispose()
+		c.target.image = nil
 	}
+	c.target.state = proxyDisposed
 	return nil
 }
 
@@ -394,7 +417,14 @@ func (c *disposeShaderCommand) String() string {
 
 // Exec executes the disposeShaderCommand.
 func (c *disposeShaderCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
-	c.target.shader.Dispose()
+	if c.target == nil || c.target.state != proxyLive {
+		return nil
+	}
+	if c.target.shader != nil {
+		c.target.shader.Dispose()
+		c.target.shader = nil
+	}
+	c.target.state = proxyDisposed
 	return nil
 }
 
@@ -449,15 +479,28 @@ func (c *newImageCommand) String() string {
 
 // Exec executes a newImageCommand.
 func (c *newImageCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	var img graphicsdriver.Image
 	var err error
 	if c.surface != nil {
-		c.result.image, err = c.surface.NewScreenImage(c.width, c.height)
+		img, err = c.surface.NewScreenImage(c.width, c.height)
 	} else if c.depth {
-		c.result.image, err = graphicsDriver.NewDepthImage(c.width, c.height, c.format)
+		img, err = graphicsDriver.NewDepthImage(c.width, c.height, c.format)
 	} else {
-		c.result.image, err = graphicsDriver.NewImage(c.width, c.height, c.format)
+		img, err = graphicsDriver.NewImage(c.width, c.height, c.format)
 	}
-	return err
+	if err != nil {
+		c.result.image = nil
+		c.result.state = proxyFailed
+		return err
+	}
+	if img == nil {
+		c.result.image = nil
+		c.result.state = proxyFailed
+		return fmt.Errorf("%w: new-image returned nil driver image", ErrInvalidProxyState)
+	}
+	c.result.image = img
+	c.result.state = proxyLive
+	return nil
 }
 
 func (c *newImageCommand) NeedsSync() bool {
@@ -478,9 +521,17 @@ func (c *newShaderCommand) String() string {
 func (c *newShaderCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
 	s, err := graphicsDriver.NewShader(c.ir.Descriptor())
 	if err != nil {
+		c.result.shader = nil
+		c.result.state = proxyFailed
 		return err
 	}
+	if s == nil {
+		c.result.shader = nil
+		c.result.state = proxyFailed
+		return fmt.Errorf("%w: new-shader returned nil driver shader", ErrInvalidProxyState)
+	}
 	c.result.shader = s
+	c.result.state = proxyLive
 	return nil
 }
 
@@ -489,22 +540,29 @@ func (c *newShaderCommand) NeedsSync() bool {
 }
 
 // InitializeGraphicsDriverState initialize the current graphics driver state.
-func InitializeGraphicsDriverState(graphicsDriver graphicsdriver.Graphics) (err error) {
-	runOnRenderThread(func() {
+func InitializeGraphicsDriverState(graphicsDriver graphicsdriver.Graphics) error {
+	var err error
+	if threadErr := runOnRenderThread(func() {
 		err = graphicsDriver.Initialize()
-	}, true)
-	return
+	}, true); threadErr != nil {
+		return threadErr
+	}
+	return err
 }
 
 // ResetGraphicsDriverState resets the current graphics driver state.
 // If the graphics driver doesn't have an API to reset, ResetGraphicsDriverState does nothing.
-func ResetGraphicsDriverState(graphicsDriver graphicsdriver.Graphics) (err error) {
+func ResetGraphicsDriverState(graphicsDriver graphicsdriver.Graphics) error {
 	if r, ok := graphicsDriver.(graphicsdriver.Resetter); ok {
-		runOnRenderThread(func() {
+		var err error
+		if threadErr := runOnRenderThread(func() {
 			err = r.Reset()
-		}, true)
+		}, true); threadErr != nil {
+			return threadErr
+		}
+		return err
 	}
-	return err
+	return nil
 }
 
 // SupportsPixelFormat reports whether the driver can make images of format. It must be called
@@ -514,7 +572,7 @@ func SupportsPixelFormat(graphicsDriver graphicsdriver.Graphics, format graphics
 		return true
 	}
 	var ok bool
-	runOnRenderThread(func() {
+	_ = runOnRenderThread(func() {
 		ok = graphicsDriver.SupportsPixelFormat(format)
 	}, true)
 	return ok
@@ -523,7 +581,7 @@ func SupportsPixelFormat(graphicsDriver graphicsdriver.Graphics, format graphics
 // MaxImageSize returns the maximum size of an image.
 func MaxImageSize(graphicsDriver graphicsdriver.Graphics) int {
 	var size int
-	runOnRenderThread(func() {
+	_ = runOnRenderThread(func() {
 		size = graphicsDriver.MaxImageSize()
 	}, true)
 	return size
@@ -540,9 +598,11 @@ func FinishForcedFrame(graphicsDriver graphicsdriver.Graphics) error {
 	// Run this on the render thread so that it is ordered after the frame's flush, which can be
 	// asynchronous.
 	var err error
-	runOnRenderThread(func() {
+	if threadErr := runOnRenderThread(func() {
 		err = f.FinishForcedFrame()
-	}, true)
+	}, true); threadErr != nil {
+		return threadErr
+	}
 	return err
 }
 
@@ -553,6 +613,7 @@ func DisposeSurface(surface graphicsdriver.Surface) {
 
 type disposeSurfaceCommand struct {
 	surface graphicsdriver.Surface
+	done    bool
 }
 
 func (c *disposeSurfaceCommand) String() string {
@@ -560,6 +621,10 @@ func (c *disposeSurfaceCommand) String() string {
 }
 
 func (c *disposeSurfaceCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	if c.done || c.surface == nil {
+		return nil
+	}
+	c.done = true
 	c.surface.Dispose()
 	return nil
 }

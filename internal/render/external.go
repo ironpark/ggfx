@@ -43,6 +43,14 @@ func SetDriver(g graphicsdriver.Graphics, lib GraphicsLibrary) error {
 // its target; what f draws to it replaces what this side knew of its pixels and its mipmaps. It
 // must be called inside a frame.
 func DrawExternally(dst *Image, f func(g graphicsdriver.Graphics, target *atlas.ExternalTarget) error) error {
+	// Verify renderer running state outside dst.mu to preserve the lock hierarchy
+	// (lifecycle check never nests inside img.mu).
+	if state.Load() != stateRunning {
+		return errors.New("render: DrawExternally is called before Init or after Terminate")
+	}
+	if driver == nil {
+		return errors.New("render: DrawExternally is called before graphics driver is ready")
+	}
 	if dst == nil {
 		return atlas.DrawExternally(driver, nil, f)
 	}
@@ -56,12 +64,14 @@ func DrawExternally(dst *Image, f func(g graphicsdriver.Graphics, target *atlas.
 		return errors.New("render: destination image is disposed")
 	}
 	dst.cache.writeBackPixelsIfNeeded(dst.img)
+	defer func() {
+		// Invalidate CPU pixel cache and mipmaps regardless of whether atlas.DrawExternally
+		// succeeded or failed, since f may have partially mutated dst.
+		dst.cache.reset()
+		dst.markLevelsDirty()
+	}()
 
-	err := atlas.DrawExternally(driver, dst.img, f)
-
-	dst.cache.reset()
-	dst.markLevelsDirty()
-	return err
+	return atlas.DrawExternally(driver, dst.img, f)
 }
 
 // DriverLimits returns the largest image the driver makes, and whether it makes A8 images,

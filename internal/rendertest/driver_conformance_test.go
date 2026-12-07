@@ -34,7 +34,9 @@ func TestLiveDriverConformance(t *testing.T) {
 		Run: func(fn func(graphicsdriver.Graphics) error) error {
 			var runErr error
 			frame(t, func() {
-				runErr = graphicscommand.RunExternal(g, fn)
+				runErr = graphicscommand.RunExternal(g, nil, func(g graphicsdriver.Graphics, _ graphicsdriver.Image) error {
+					return fn(g)
+				})
 			})
 			return runErr
 		},

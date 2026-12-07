@@ -20,7 +20,6 @@ import (
 	"errors"
 	"fmt"
 	"image"
-	"os"
 	"runtime"
 	"slices"
 	"sync"
@@ -504,8 +503,11 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	savedCurrent := theCommandQueueManager.current
 	savedGen := theCommandQueueManager.generation
 	savedAsyncErr := theCommandQueueManager.asyncErr.Swap(nil)
+	savedPendingDisposals := theCommandQueueManager.pendingDisposals
+	savedPendingDisposalCount := theCommandQueueManager.pendingDisposalCount.Swap(0)
 	savedLastPoolSweep := theCommandQueueManager.lastPoolSweep.Swap(0)
 	savedBufferBytes := bufferBytes.Load()
+	savedUniformBufferBytes := uniformBufferBytes.Load()
 	savedCompletedFrames := completedFrames.Load()
 	savedFlushes := flushes.Load()
 	savedCommandsRun := commandsRun.Load()
@@ -525,6 +527,7 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 
 	theCommandQueueManager.current = nil
 	theCommandQueueManager.generation = 0
+	theCommandQueueManager.pendingDisposals = nil
 
 	drv := newFaultDriver()
 
@@ -554,24 +557,19 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 
 		// Clean up all queues created during the test before restoring pre-test queues so
 		// unexecuted commands (e.g. callbacks, ManagedBytes) are released and each queue's
-		// reportedBufferBytes is accurately deducted from the global bufferBytes counter.
+		// reportedBufferBytes / reportedUniformBytes are accurately deducted from global counters.
 		discardQueue := func(q *commandQueue) {
 			if q == nil {
 				return
 			}
-			for _, c := range q.commands {
-				if wpc, ok := c.(*writePixelsCommand); ok {
-					for _, a := range wpc.args {
-						if a.pixels != nil && a.pixels.Len() > 0 {
-							a.pixels.Release()
-						}
-					}
-				}
-			}
-			q.resetCommands(graphicsdriver.FlushModeIntermediate)
+			q.resetCommands(graphicsdriver.FlushModeIntermediate, 0, nil, true)
 			if q.reportedBufferBytes != 0 {
 				bufferBytes.Add(-q.reportedBufferBytes)
 				q.reportedBufferBytes = 0
+			}
+			if q.reportedUniformBytes != 0 {
+				uniformBufferBytes.Add(-q.reportedUniformBytes)
+				q.reportedUniformBytes = 0
 			}
 		}
 
@@ -587,6 +585,9 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 		if got := bufferBytes.Load(); got != savedBufferBytes {
 			t.Errorf("faultHarness cleanup: bufferBytes after discarding test queues = %d, want %d", got, savedBufferBytes)
 		}
+		if got := uniformBufferBytes.Load(); got != savedUniformBufferBytes {
+			t.Errorf("faultHarness cleanup: uniformBufferBytes after discarding test queues = %d, want %d", got, savedUniformBufferBytes)
+		}
 
 		_ = theCommandQueueManager.asyncErr.Swap(nil)
 		theRenderThread = savedThread
@@ -595,6 +596,8 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 		if savedAsyncErr != nil {
 			theCommandQueueManager.asyncErr.Store(savedAsyncErr)
 		}
+		theCommandQueueManager.pendingDisposals = savedPendingDisposals
+		theCommandQueueManager.pendingDisposalCount.Store(savedPendingDisposalCount)
 		theCommandQueueManager.lastPoolSweep.Store(savedLastPoolSweep)
 		theCommandQueueManager.peakM.Lock()
 		theCommandQueueManager.verticesUse = savedVerticesUse
@@ -605,6 +608,7 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 		theCommandQueueManager.pool.m.Unlock()
 
 		bufferBytes.Store(savedBufferBytes)
+		uniformBufferBytes.Store(savedUniformBufferBytes)
 		completedFrames.Store(savedCompletedFrames)
 		flushes.Store(savedFlushes)
 		commandsRun.Store(savedCommandsRun)
@@ -1009,7 +1013,6 @@ func TestFaultDriverWritePixelsVsRunExternalOrderLog(t *testing.T) {
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("init flush: %v", err)
 	}
-	dstID := dst.DriverImage().(*faultImage).id
 
 	// 1. When a DrawTriangles flushes buffered WritePixels prior to RunExternal, the log
 	// observes WritePixels strictly before RunExternal.
@@ -1026,8 +1029,8 @@ func TestFaultDriverWritePixelsVsRunExternalOrderLog(t *testing.T) {
 		sh,
 		nil,
 	)
-	if err := RunExternal(drv, func(g graphicsdriver.Graphics) error {
-		drv.recordExternal(dstID, "after-draw")
+	if err := RunExternal(drv, dst, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
+		drv.recordExternal(img.(*faultImage).id, "after-draw")
 		return nil
 	}); err != nil {
 		t.Fatalf("RunExternal: %v", err)
@@ -1039,44 +1042,40 @@ func TestFaultDriverWritePixelsVsRunExternalOrderLog(t *testing.T) {
 		t.Fatalf("expected WritePixels before RunExternal, got ops = %v", ops)
 	}
 
-	// 2. Baseline Wave 0 observation: a buffered WritePixels with no intervening draw stays
-	// buffered across RunExternal until a later command flushes it, so RunExternal is logged
-	// before WritePixels (this is the exact hazard Wave 1 §2.2(2) fixes).
+	// 2. With Wave 1 §2.2(2) encapsulation, RunExternal(drv, dst, ...) automatically flushes
+	// buffered WritePixels on dst ahead of the external callback even with no intervening draw.
 	drv.clearEvents()
 	dst.WritePixels(makeFilledManagedBytes(4*4*4, 0x55), image.Rect(0, 0, 4, 4))
-	if err := RunExternal(drv, func(g graphicsdriver.Graphics) error {
-		drv.recordExternal(dstID, "during-buffered-write")
+	if err := RunExternal(drv, dst, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
+		drv.recordExternal(img.(*faultImage).id, "after-buffered-write")
 		return nil
 	}); err != nil {
 		t.Fatalf("RunExternal: %v", err)
 	}
-	// Force the buffered WritePixels to flush via ReadPixels.
-	if err := dst.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}}); err != nil {
-		t.Fatalf("ReadPixels: %v", err)
-	}
 	ops = drv.eventOps()
 	wpIdx = slices.Index(ops, "WritePixels")
 	extIdx = slices.Index(ops, "RunExternal")
-	if wpIdx < 0 || extIdx < 0 || extIdx >= wpIdx {
-		t.Fatalf("Wave 0 baseline expects RunExternal before later WritePixels flush, got ops = %v", ops)
+	if wpIdx < 0 || extIdx < 0 || wpIdx >= extIdx {
+		t.Fatalf("expected buffered WritePixels before RunExternal, got ops = %v", ops)
+	}
+
+	// 3. When dst == nil (offscreen replay), f receives nil as its image argument.
+	var gotNilImg bool
+	if err := RunExternal(drv, nil, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
+		gotNilImg = img == nil
+		return nil
+	}); err != nil {
+		t.Fatalf("RunExternal(nil): %v", err)
+	}
+	if !gotNilImg {
+		t.Errorf("RunExternal(drv, nil, f) did not pass nil image to f")
 	}
 }
 
 // ---------------------------------------------------------------------------
-// Wave 1 Scenario Helpers (§2.2(1)~(2), §4.3.1)
-//
-// In Wave 0, production commandqueue.go / external.go are not modified yet.
-// These helpers encode the exact concurrency, TOCTOU, pending-disposal, and
-// RunExternal ordering invariants to be activated in Wave 1 (or reproduced now
-// by setting GGFX_TEST_WAVE1_QUEUE=1).
+// Wave 1 Concurrency, Proxy State Machine, Pending Disposal, and RunExternal Tests
+// (§0.1, BC-3.2, §2.2(1)~(2), §4.3.1)
 // ---------------------------------------------------------------------------
-
-func requireWave1QueueEnabled(t *testing.T, reason string) {
-	t.Helper()
-	if os.Getenv("GGFX_TEST_WAVE1_QUEUE") == "" {
-		t.Skipf("enabled in Wave 1 (%s; set GGFX_TEST_WAVE1_QUEUE=1 to run against current code)", reason)
-	}
-}
 
 // runAsyncErrTOCTOUReadPixelsScenario verifies §4.3.1:
 // Both when an async End() error is already latched BEFORE ReadPixels enters flush AND when
@@ -1276,17 +1275,16 @@ func runExternalBufferedWritePixelsOrderScenario(t *testing.T) {
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("warmup flush: %v", err)
 	}
-	dstDriverImg := dst.DriverImage().(*faultImage)
 
 	drv.clearEvents()
 	region := image.Rect(0, 0, 4, 4)
 	dst.WritePixels(makeFilledManagedBytes(4*4*4, 0x11), region)
 
-	// In Wave 1, RunExternal will accept dst directly and flush buffered writes automatically.
 	externalBytes := bytes.Repeat([]byte{0x99}, 4*4*4)
-	if err := RunExternal(drv, func(g graphicsdriver.Graphics) error {
-		drv.recordExternal(dstDriverImg.id, "external-overwrite")
-		return dstDriverImg.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: externalBytes, Region: region}})
+	if err := RunExternal(drv, dst, func(g graphicsdriver.Graphics, dstImg graphicsdriver.Image) error {
+		fi := dstImg.(*faultImage)
+		drv.recordExternal(fi.id, "external-overwrite")
+		return fi.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: externalBytes, Region: region}})
 	}); err != nil {
 		t.Fatalf("RunExternal: %v", err)
 	}
@@ -1308,7 +1306,6 @@ func runExternalBufferedWritePixelsOrderScenario(t *testing.T) {
 }
 
 func TestCommandQueueAsyncErrTOCTOU_ReadPixels(t *testing.T) {
-	requireWave1QueueEnabled(t, "unconditional detach and TOCTOU-safe borrowed ReadPixels")
 	t.Run("fail_before_read_enters_flush", func(t *testing.T) {
 		runAsyncErrTOCTOUReadPixelsScenario(t, true)
 	})
@@ -1317,12 +1314,459 @@ func TestCommandQueueAsyncErrTOCTOU_ReadPixels(t *testing.T) {
 	})
 }
 
+func runAsyncErrTOCTOURunExternalScenario(t *testing.T, failBeforeCall bool) {
+	t.Helper()
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	imgKeep := NewImage(4, 4, nil, "keep-ext")
+	imgDispose := NewImage(4, 4, nil, "dispose-ext")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("warmup flush: %v", err)
+	}
+
+	asyncErr := errors.New("injected async End failure for RunExternal")
+	var failEnd atomic.Bool
+	failEnd.Store(true)
+	enterEndCh, releaseEnd := drv.armEndBarrier(true)
+	defer releaseEnd()
+	drv.setHooks(faultHooks{
+		End: func(mode graphicsdriver.FlushMode) error {
+			if mode == graphicsdriver.FlushModeEndFrame && failEnd.Swap(false) {
+				return asyncErr
+			}
+			return nil
+		},
+	})
+
+	EnqueueCallback(func() {})
+	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("async FlushCommands: %v", err)
+	}
+	waitForSignal(t, enterEndCh, "async End() barrier")
+
+	if failBeforeCall {
+		releaseEnd()
+		Sync()
+	}
+
+	imgDispose.Dispose()
+
+	var poolLenBefore int
+	if !failBeforeCall {
+		theCommandQueueManager.pool.m.Lock()
+		if len(theCommandQueueManager.pool.cache) == 0 {
+			theCommandQueueManager.pool.cache = append(theCommandQueueManager.pool.cache, &commandQueue{})
+		}
+		poolLenBefore = len(theCommandQueueManager.pool.cache)
+		theCommandQueueManager.pool.m.Unlock()
+	}
+
+	var callbackRan atomic.Bool
+	callerState := 1
+	extDone := make(chan error, 1)
+	var extJoined bool
+	defer func() {
+		releaseEnd()
+		if !extJoined {
+			<-extDone
+		}
+	}()
+	go func() {
+		extDone <- RunExternal(drv, imgKeep, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
+			callbackRan.Store(true)
+			callerState = 2
+			return nil
+		})
+	}()
+
+	if !failBeforeCall {
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			theCommandQueueManager.pool.m.Lock()
+			remaining := len(theCommandQueueManager.pool.cache)
+			theCommandQueueManager.pool.m.Unlock()
+			if remaining < poolLenBefore || len(extDone) > 0 || time.Now().After(deadline) {
+				break
+			}
+			runtime.Gosched()
+		}
+		runtime.Gosched()
+		releaseEnd()
+	}
+
+	var extErr error
+	select {
+	case extErr = <-extDone:
+		extJoined = true
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for RunExternal to return")
+	}
+	if !errors.Is(extErr, asyncErr) {
+		t.Fatalf("RunExternal err = %v, want wrapping %v", extErr, asyncErr)
+	}
+
+	// Mutate callerState immediately after RunExternal returns; a stranded external callback would race here.
+	callerState = 3
+	_ = callerState
+
+	EnqueueCallback(func() {})
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("follow-up flush: %v", err)
+	}
+	if callbackRan.Load() {
+		t.Errorf("RunExternal callback ran after prior async error")
+	}
+	if got := drv.liveImages.Load(); got != 1 {
+		t.Errorf("liveImages after follow-up flush = %d, want 1", got)
+	}
+
+	imgKeep.Dispose()
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("final cleanup flush: %v", err)
+	}
+}
+
+func TestCommandQueueAsyncErrTOCTOU_RunExternal(t *testing.T) {
+	t.Run("fail_before_run_external", func(t *testing.T) {
+		runAsyncErrTOCTOURunExternalScenario(t, true)
+	})
+	t.Run("fail_while_run_external_in_flight", func(t *testing.T) {
+		runAsyncErrTOCTOURunExternalScenario(t, false)
+	})
+}
+
 func TestCommandQueueMidBatchErrorPreservesDisposals(t *testing.T) {
-	requireWave1QueueEnabled(t, "pending disposal carry-over on mid-batch error")
 	runMidBatchDisposePreservationScenario(t)
 }
 
 func TestCommandQueueRunExternalOrderAfterBufferedWritePixels(t *testing.T) {
-	requireWave1QueueEnabled(t, "RunExternal(driver, dst, f) buffered WritePixels encapsulation")
 	runExternalBufferedWritePixelsOrderScenario(t)
+}
+
+func TestProxyFailedAndDisposedStatesNoPanic(t *testing.T) {
+	h := newFaultHarness(t, false)
+	drv := h.driver
+
+	// 1. Failing NewImage and NewShader transition proxies to proxyFailed.
+	imgErr := errors.New("oom creating image")
+	shErr := errors.New("shader compile failed")
+	drv.setHooks(faultHooks{
+		NewImage:  func(int, int, graphicsdriver.PixelFormat) error { return imgErr },
+		NewShader: func(*graphicsdriver.ShaderDescriptor) error { return shErr },
+	})
+
+	failedImg := NewImage(4, 4, nil, "failed-img")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, imgErr) {
+		t.Fatalf("NewImage flush err = %v, want %v", err, imgErr)
+	}
+	if failedImg.state != proxyFailed {
+		t.Fatalf("failedImg.state = %v, want proxyFailed", failedImg.state)
+	}
+
+	failedSh := NewShader(faultHarnessShaderIR(), "failed-sh")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, shErr) {
+		t.Fatalf("NewShader flush err = %v, want %v", err, shErr)
+	}
+	if failedSh.state != proxyFailed {
+		t.Fatalf("failedSh.state = %v, want proxyFailed", failedSh.state)
+	}
+
+	// 2. Unexecuted NewImage/NewShader in a Begin-failed batch also transition to proxyFailed.
+	beginErr := errors.New("begin failed")
+	drv.setHooks(faultHooks{Begin: func() error { return beginErr }})
+	unexecImg := NewImage(4, 4, nil, "unexec-img")
+	unexecSh := NewShader(faultHarnessShaderIR(), "unexec-sh")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, beginErr) {
+		t.Fatalf("Begin fail err = %v, want %v", err, beginErr)
+	}
+	if unexecImg.state != proxyFailed {
+		t.Errorf("unexecImg.state = %v, want proxyFailed", unexecImg.state)
+	}
+	if unexecSh.state != proxyFailed {
+		t.Errorf("unexecSh.state = %v, want proxyFailed", unexecSh.state)
+	}
+
+	// Clear hooks and create healthy peers for mixed-operand checks.
+	drv.setHooks(faultHooks{})
+	liveImg := NewDepthImage(4, 4, graphicsdriver.PixelFormatRGBA8, "live-img")
+	liveSh := NewShader(faultHarnessShaderIR(), "live-sh")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("healthy create flush: %v", err)
+	}
+
+	// 3. Disposing failed proxies must be an idempotent no-op without panicking.
+	failedImg.Dispose()
+	failedSh.Dispose()
+	unexecImg.Dispose()
+	unexecSh.Dispose()
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("disposing failed proxies returned error: %v", err)
+	}
+	if drv.disposedImages.Load() != 0 || drv.disposedShaders.Load() != 0 {
+		t.Errorf("disposed failed proxies unexpectedly invoked driver Dispose: images=%d shaders=%d",
+			drv.disposedImages.Load(), drv.disposedShaders.Load())
+	}
+
+	// 4. WritePixels / ReadPixels / DrawTriangles / ClearDepth / RunExternal on non-live proxies
+	// must return ErrInvalidProxyState rather than panicking.
+	mb := makeFilledManagedBytes(4*4*4, 0x77)
+	failedImg.WritePixels(mb, image.Rect(0, 0, 4, 4))
+	failedImg.flushBufferedWritePixels()
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("WritePixels on failed image err = %v, want ErrInvalidProxyState", err)
+	}
+	if mb.Len() != 0 {
+		t.Errorf("ManagedBytes on failed WritePixels was not released")
+	}
+
+	if err := failedImg.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}}); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("ReadPixels on failed image err = %v, want ErrInvalidProxyState", err)
+	}
+
+	var extCalled bool
+	if err := RunExternal(drv, failedImg, func(graphicsdriver.Graphics, graphicsdriver.Image) error {
+		extCalled = true
+		return nil
+	}); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("RunExternal on failed image err = %v, want ErrInvalidProxyState", err)
+	}
+	if extCalled {
+		t.Errorf("RunExternal callback ran on failed image")
+	}
+
+	failedImg.DrawTriangles([graphics.ShaderSrcImageCount]*Image{}, makeSimpleQuadVertices(4, 4), graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, image.Rect(0, 0, 4, 4), [graphics.ShaderSrcImageCount]image.Rectangle{}, liveSh, nil)
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("DrawTriangles(failed dst) err = %v, want ErrInvalidProxyState", err)
+	}
+
+	liveImg.DrawTriangles([graphics.ShaderSrcImageCount]*Image{failedImg}, makeSimpleQuadVertices(4, 4), graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, image.Rect(0, 0, 4, 4), [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(0, 0, 4, 4)}, liveSh, nil)
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("DrawTriangles(failed src) err = %v, want ErrInvalidProxyState", err)
+	}
+
+	liveImg.DrawTriangles([graphics.ShaderSrcImageCount]*Image{}, makeSimpleQuadVertices(4, 4), graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, image.Rect(0, 0, 4, 4), [graphics.ShaderSrcImageCount]image.Rectangle{}, failedSh, nil)
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("DrawTriangles(failed shader) err = %v, want ErrInvalidProxyState", err)
+	}
+
+	// Dispose liveImg & liveSh twice: first disposes once, second is idempotent no-op, ClearDepth after dispose errors cleanly.
+	liveImg.Dispose()
+	liveImg.Dispose()
+	liveSh.Dispose()
+	liveSh.Dispose()
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("double dispose flush: %v", err)
+	}
+	if drv.disposedImages.Load() != 1 || drv.disposedShaders.Load() != 1 {
+		t.Errorf("double dispose called driver Dispose wrong number of times: images=%d shaders=%d, want 1, 1",
+			drv.disposedImages.Load(), drv.disposedShaders.Load())
+	}
+
+	liveImg.ClearDepth(1.0, image.Rect(0, 0, 4, 4))
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
+		t.Errorf("ClearDepth on disposed image err = %v, want ErrInvalidProxyState", err)
+	}
+}
+
+func TestBeginFailurePreservesPendingDisposalsAndReleasesManagedBytes(t *testing.T) {
+	h := newFaultHarness(t, false)
+	drv := h.driver
+
+	img := NewImage(4, 4, nil, "pending-img")
+	sh := NewShader(faultHarnessShaderIR(), "pending-sh")
+	surf, err := drv.NewSurface(graphicsdriver.SurfaceDescriptor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("warmup flush: %v", err)
+	}
+
+	// 1. (*Image).Dispose releases bufferedWritePixelsArgs ManagedBytes.
+	bufferedMB := makeFilledManagedBytes(4*4*4, 0x33)
+	img.WritePixels(bufferedMB, image.Rect(0, 0, 4, 4))
+
+	// 2. Unexecuted writePixelsCommand releases untaken ManagedBytes on Begin failure,
+	// while disposeImage / disposeShader / disposeSurface are preserved across consecutive failures.
+	unexecMB := makeFilledManagedBytes(4*4*4, 0x44)
+	img2 := NewImage(4, 4, nil, "img2")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("warmup img2: %v", err)
+	}
+	img2.WritePixels(unexecMB, image.Rect(0, 0, 4, 4))
+	img2.flushBufferedWritePixels()
+
+	img.Dispose()
+	if bufferedMB.Len() != 0 {
+		t.Errorf("buffered ManagedBytes not released by (*Image).Dispose()")
+	}
+	sh.Dispose()
+	DisposeSurface(surf)
+
+	beginErr := errors.New("transient begin error")
+	drv.setHooks(faultHooks{Begin: func() error { return beginErr }})
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, beginErr) {
+		t.Fatalf("first Begin fail err = %v, want %v", err, beginErr)
+	}
+	if unexecMB.Len() != 0 {
+		t.Errorf("unexecuted writePixelsCommand ManagedBytes not released on Begin failure")
+	}
+
+	// Second Begin failure must keep previously carried-over disposals intact plus new img2 disposal.
+	img2.Dispose()
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, beginErr) {
+		t.Fatalf("second Begin fail err = %v, want %v", err, beginErr)
+	}
+
+	// Recovery flush executes all preserved disposals.
+	drv.setHooks(faultHooks{})
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("recovery flush: %v", err)
+	}
+	if got := drv.liveImages.Load(); got != 0 {
+		t.Errorf("liveImages after recovery = %d, want 0", got)
+	}
+	if got := drv.liveShaders.Load(); got != 0 {
+		t.Errorf("liveShaders after recovery = %d, want 0", got)
+	}
+	if !surf.(*faultSurface).disposed.Load() {
+		t.Errorf("surface was not disposed after recovery flush")
+	}
+}
+
+func TestUniformBufferBytesConcurrency(t *testing.T) {
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	dst := NewImage(16, 16, nil, "uniform-race-dst")
+	sh := NewShader(faultHarnessShaderIR(), "uniform-race-sh")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("warmup flush: %v", err)
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for !stop.Load() {
+				if n := UniformBufferBytes(); n < 0 {
+					t.Errorf("UniformBufferBytes() = %d, want >= 0", n)
+					return
+				}
+			}
+		}()
+	}
+
+	vs := makeSimpleQuadVertices(16, 16)
+	is := graphics.QuadIndices()
+	dr := image.Rect(0, 0, 16, 16)
+	var u [16]uint32
+	for frame := range 40 {
+		for draw := range 32 {
+			u[0] = uint32(frame*32 + draw)
+			dst.DrawTriangles([graphics.ShaderSrcImageCount]*Image{}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, u[:])
+		}
+		mode := graphicsdriver.FlushModeEndFrame
+		if frame%10 == 9 {
+			mode = graphicsdriver.FlushModePresent
+		}
+		if err := FlushCommands(drv, mode); err != nil {
+			t.Fatalf("frame %d flush: %v", frame, err)
+		}
+		recent.Advance()
+	}
+
+	Sync()
+	FinalizeIdleUniforms()
+	Trim()
+
+	stop.Store(true)
+	wg.Wait()
+
+	dst.Dispose()
+	sh.Dispose()
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("cleanup flush: %v", err)
+	}
+}
+
+type stubDriverWithResetAndForced struct {
+	faultDriver
+}
+
+func (*stubDriverWithResetAndForced) Reset() error             { return nil }
+func (*stubDriverWithResetAndForced) FinishForcedFrame() error { return nil }
+
+func TestStoppedRenderThreadPropagatesError(t *testing.T) {
+	// Isolate global thread/queue state, then explicitly stop the render OSThread.
+	_ = newFaultHarness(t, false)
+	drv := &stubDriverWithResetAndForced{}
+
+	osTh := thread.NewOSThread()
+	theRenderThread = osTh
+	ctx, cancel := context.WithCancel(context.Background())
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		_ = osTh.LoopAndStop(ctx)
+	}()
+
+	// Warm up an image while the thread is still alive.
+	img := NewImage(4, 4, nil, "pre-stop")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("pre-stop flush: %v", err)
+	}
+
+	// Stop the render thread.
+	cancel()
+	<-loopDone
+
+	if err := InitializeGraphicsDriverState(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("InitializeGraphicsDriverState after stop = %v, want ErrThreadStopped", err)
+	}
+	if err := ResetGraphicsDriverState(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("ResetGraphicsDriverState after stop = %v, want ErrThreadStopped", err)
+	}
+	if err := FinishForcedFrame(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("FinishForcedFrame after stop = %v, want ErrThreadStopped", err)
+	}
+
+	// Queued commands submitted after stop must return ErrThreadStopped and release ManagedBytes / callbacks.
+	unsubmittedImg := NewImage(4, 4, nil, "post-stop")
+	mb := makeFilledManagedBytes(4*4*4, 0x22)
+	img.WritePixels(mb, image.Rect(0, 0, 4, 4))
+	img.flushBufferedWritePixels()
+	var cbRan atomic.Bool
+	EnqueueCallback(func() { cbRan.Store(true) })
+
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("FlushCommands after stop = %v, want ErrThreadStopped", err)
+	}
+	if unsubmittedImg.state != proxyFailed {
+		t.Errorf("unsubmittedImg.state after stop = %v, want proxyFailed", unsubmittedImg.state)
+	}
+	if mb.Len() != 0 {
+		t.Errorf("ManagedBytes not released on ErrThreadStopped flush")
+	}
+	if !cbRan.Load() {
+		t.Errorf("callbackCommand not completed on ErrThreadStopped flush")
+	}
+
+	if err := img.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}}); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("ReadPixels after stop = %v, want ErrThreadStopped", err)
+	}
+
+	var extRan bool
+	if err := RunExternal(drv, img, func(graphicsdriver.Graphics, graphicsdriver.Image) error {
+		extRan = true
+		return nil
+	}); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("RunExternal after stop = %v, want ErrThreadStopped", err)
+	}
+	if extRan {
+		t.Errorf("RunExternal callback ran on stopped render thread")
+	}
 }

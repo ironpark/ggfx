@@ -32,25 +32,30 @@ func LoopRenderThread(ctx context.Context) {
 }
 
 // runOnRenderThread calls f on the rendering thread.
-func runOnRenderThread(f func(), sync bool) {
+// It returns thread.ErrThreadStopped if the render thread has already stopped.
+func runOnRenderThread(f func(), sync bool) error {
 	if sync {
-		theRenderThread.Call(f)
-		return
+		return theRenderThread.Call(f)
 	}
 
 	// As the current thread doesn't have a capacity in a channel,
 	// CallAsync should block when the previously-queued task is not executed yet.
 	// This blocking is expected as double-buffering is used.
-	theRenderThread.CallAsync(f)
+	return theRenderThread.CallAsync(f)
+}
+
+// syncErr waits for every previously queued render-thread task to finish.
+func syncErr() error {
+	return theRenderThread.Call(func() {})
 }
 
 // Sync waits for every previously queued render-thread task to finish.
 func Sync() {
-	theRenderThread.Call(func() {})
+	_ = syncErr()
 }
 
 func Terminate() {
 	// Post a task to the render thread to ensure all the queued functions are executed.
 	// This is necessary especially for GLFW. glfw.Terminate will remove the context and any graphics calls after that will be invalidated.
-	theRenderThread.Call(func() {})
+	_ = syncErr()
 }

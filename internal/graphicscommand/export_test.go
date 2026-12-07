@@ -46,6 +46,7 @@ func (q *commandQueue) AddUploadedBytesForTesting(bs []byte) {
 
 func (q *commandQueue) AllocUniformsForTesting(n int) {
 	q.uint32sBuffer.alloc(n)
+	q.updateUniformBufferBytes()
 }
 
 func (q *commandQueue) PendingResourcesForTesting() (uniforms, uploadedBytes int) {
@@ -141,13 +142,13 @@ type fakeDriverShader struct{ graphicsdriver.Shader }
 // NewFakeImageForTesting returns an image as if a driver had made it, for a
 // queue flushed to a fake driver.
 func NewFakeImageForTesting(width, height int) *Image {
-	return &Image{image: fakeDriverImage{}, width: width, height: height}
+	return &Image{image: fakeDriverImage{}, state: proxyLive, width: width, height: height}
 }
 
 // FakeForTesting returns a copy of s as if a driver had made it, for a
 // queue flushed to a fake driver.
 func (s *Shader) FakeForTesting() *Shader {
-	return &Shader{shader: fakeDriverShader{}, ir: s.ir}
+	return &Shader{shader: fakeDriverShader{}, state: proxyLive, ir: s.ir}
 }
 
 // QueuedWritePixelsCommandsForTesting reports how many write-pixels commands the current queue
@@ -184,5 +185,5 @@ func EnqueueSyncForTesting() {
 // NewFakeScreenImageForTesting returns a screen image as if a driver had made it for a surface
 // whose FlipsY reports flipsY, for a queue flushed to a fake driver.
 func NewFakeScreenImageForTesting(width, height int, flipsY bool) *Image {
-	return &Image{image: fakeDriverImage{}, width: width, height: height, screen: true, screenFlipsY: flipsY}
+	return &Image{image: fakeDriverImage{}, state: proxyLive, width: width, height: height, screen: true, screenFlipsY: flipsY}
 }
