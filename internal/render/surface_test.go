@@ -577,6 +577,19 @@ type damageTrackingKeptSurface struct {
 	damageCalls int
 	lastDamage  []image.Rectangle
 	lastWasNil  bool
+	latchedKeep atomic.Bool
+	resetCalls  atomic.Int32
+}
+
+func (s *damageTrackingKeptSurface) Kept() bool {
+	kept := s.staleKeptSurface.Kept()
+	s.latchedKeep.Store(kept)
+	return kept
+}
+
+func (s *damageTrackingKeptSurface) ResetKept() {
+	s.latchedKeep.Store(false)
+	s.resetCalls.Add(1)
 }
 
 func (s *damageTrackingKeptSurface) SetDamage(rects []image.Rectangle) {
@@ -592,7 +605,8 @@ func (s *damageTrackingKeptSurface) SetDamage(rects []image.Rectangle) {
 }
 
 // TestSurfaceScreenMinimizeAndRestore verifies that Screen(0, 0) returns (nil, false) without
-// disposing the existing screen image, and that the subsequent non-zero restore frame forces
+// disposing the existing screen image, resets any latched driver keep flag via KeptResetter
+// even across merged frames without Flush, and that the subsequent non-zero restore frame forces
 // Kept() == false, resets full damage (SetDamage(nil)), and clears the reused screen image.
 func TestSurfaceScreenMinimizeAndRestore(t *testing.T) {
 	surf := &damageTrackingKeptSurface{}
@@ -603,11 +617,18 @@ func TestSurfaceScreenMinimizeAndRestore(t *testing.T) {
 	scr1.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
 	s.SetDamage([]image.Rectangle{image.Rect(0, 0, 8, 8)})
 
-	// Simulate driver keeping the previous frame.
+	// Simulate driver keeping the previous frame and a steady-state frame latching keep=true
+	// without an intervening Flush before minimize.
 	surf.setDriverKept(true)
+	_ = mustScreen(t, s, 32, 32)
+	if !s.Kept() || !surf.latchedKeep.Load() {
+		t.Fatalf("expected steady-state frame to latch driver keep=true")
+	}
 	keptBefore := surf.snapshotKeptCalls()
+	resetsBefore := surf.resetCalls.Load()
 
-	// Minimize: (0, 0), (0, 32), (32, 0) must all return (nil, false) and keep scr1 intact.
+	// Minimize: (0, 0), (0, 32), (32, 0) must all return (nil, false), clear latched driver keep,
+	// and keep scr1 intact.
 	for _, sz := range [][2]int{{0, 0}, {0, 32}, {32, 0}} {
 		got, ok := s.Screen(sz[0], sz[1])
 		if ok || got != nil {
@@ -616,23 +637,39 @@ func TestSurfaceScreenMinimizeAndRestore(t *testing.T) {
 		if s.Kept() {
 			t.Fatalf("Kept() while minimized = true, want false")
 		}
+		if surf.latchedKeep.Load() {
+			t.Fatalf("Screen(%d, %d) left driver latchedKeep = true, want false", sz[0], sz[1])
+		}
 		if s.screen != scr1 || scr1.disposed.Load() {
 			t.Fatalf("Screen(%d, %d) disposed or cleared s.screen unexpectedly", sz[0], sz[1])
 		}
+	}
+	if surf.resetCalls.Load() <= resetsBefore {
+		t.Fatalf("Screen(0, 0) did not invoke KeptResetter.ResetKept()")
 	}
 	// Content of scr1 must NOT have been cleared during minimize.
 	if got, want := scr1.ReadPixel(4, 4), [4]byte{0xff, 0, 0, 0xff}; got != want {
 		t.Fatalf("screen pixel during minimize = %v, want %v (must not be cleared)", got, want)
 	}
 
+	// Simulate keep getting re-latched externally before restore to verify restore also resets it.
+	surf.latchedKeep.Store(true)
+	resetsBeforeRestore := surf.resetCalls.Load()
+
 	// Restore to same size 32x32: must reuse scr1, force Kept() == false without consulting
-	// driver Kept(), reset full damage (SetDamage(nil)), and clear the screen.
+	// driver Kept(), reset driver keep, reset full damage (SetDamage(nil)), and clear the screen.
 	scr2 := mustScreen(t, s, 32, 32)
 	if scr2 != scr1 {
 		t.Fatalf("same-size restore replaced s.screen, want preserved screen image")
 	}
 	if s.Kept() {
 		t.Fatalf("restore frame Kept() = true, want false")
+	}
+	if surf.latchedKeep.Load() {
+		t.Fatalf("restore frame left driver latchedKeep = true, want false")
+	}
+	if surf.resetCalls.Load() <= resetsBeforeRestore {
+		t.Fatalf("restore frame did not invoke KeptResetter.ResetKept()")
 	}
 	if got := surf.snapshotKeptCalls(); got != keptBefore {
 		t.Fatalf("restore frame consulted driver Kept(): calls = %d, want %d", got, keptBefore)
@@ -652,6 +689,51 @@ func TestSurfaceScreenMinimizeAndRestore(t *testing.T) {
 	if !s.Kept() {
 		t.Fatalf("frame after restore with driver Kept=true: got false, want true")
 	}
+}
+
+func TestBeginFrameErrorResetsInFrameAfterAtlasEndFrame(t *testing.T) {
+	// TestMain runs inside an open frame; close it first, then restore it on return.
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame: %v", err)
+	}
+	defer func() {
+		if err := BeginFrame(); err != nil {
+			t.Fatalf("restore BeginFrame: %v", err)
+		}
+	}()
+
+	// Latch an error so BeginFrame enters its error-rollback path (atlas.EndFrame -> inFrame.Store(false)).
+	injected := errors.New("injected read error")
+	setError(injected)
+	err := BeginFrame()
+	if !errors.Is(err, injected) {
+		t.Fatalf("BeginFrame with latched error = %v, want %v", err, injected)
+	}
+	if inFrame.Load() {
+		t.Fatalf("inFrame.Load() = true after failed BeginFrame, want false")
+	}
+	// DrainDisposals must succeed without panicking on atlas.inFrame mismatch.
+	if err := DrainDisposals(); err != nil {
+		t.Fatalf("DrainDisposals after failed BeginFrame: %v", err)
+	}
+	// DriverLimits and concurrent driver queries must run cleanly under -race.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 16 {
+				_ = GraphicsDriver()
+				_ = IsOpenGLES()
+				_ = SupportsDirectComposition()
+				_ = Occluded()
+				if _, _, err := DriverLimits(); err != nil {
+					t.Errorf("DriverLimits: %v", err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
 
 func TestSurfaceScreenContractPanics(t *testing.T) {

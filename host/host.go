@@ -131,10 +131,23 @@ func toRenderColorSpace(colorSpace ColorSpace) ecolor.ColorSpace {
 //
 // Terminate is idempotent: calling it before [Init] or more than once returns nil.
 func Terminate() error {
-	clear(frameScreens)
-	frameScreens = frameScreens[:0]
+	discardFrameScreens()
 	activeFrameID = 0
 	return render.Terminate()
+}
+
+func discardFrameScreens() {
+	if len(frameScreens) == 0 {
+		return
+	}
+	hooks := bridge.Image[*ggfx.Image]()
+	for _, screen := range frameScreens {
+		if screen != nil {
+			hooks.DiscardPending(screen)
+		}
+	}
+	clear(frameScreens)
+	frameScreens = frameScreens[:0]
 }
 
 // Driver describes the graphics driver [Init] created, which decides how a window system creates
@@ -193,9 +206,9 @@ func BeginFrame() (Frame, error) {
 	if err := render.BeginFrame(); err != nil {
 		return Frame{}, err
 	}
+	discardFrameScreens()
 	nextFrameID++
 	activeFrameID = nextFrameID
-	frameScreens = frameScreens[:0]
 	return Frame{id: activeFrameID}, nil
 }
 

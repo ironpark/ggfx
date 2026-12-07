@@ -28,6 +28,7 @@ import (
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/host"
+	"github.com/ironpark/ggfx/internal/bridge"
 	ecolor "github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
@@ -1038,5 +1039,75 @@ func TestScreenMinimizeRestoreAndPanicsSubprocess(t *testing.T) {
 	}()
 	if err := f.End(); err != nil {
 		t.Fatalf("End 4: %v", err)
+	}
+}
+
+// TestTerminateInFrameDiscardsPendingPaths verifies that calling host.Terminate while a frame is
+// open discards pending vector paths queued on frameScreens so pooled states are returned before
+// clearing frameScreens, and that post-Terminate external/limit calls return errors cleanly.
+func TestTerminateInFrameDiscardsPendingPaths(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	runSubprocess(t, "lifecycle", "TestTerminateInFrameDiscardsPendingPathsSubprocess")
+}
+
+func TestTerminateInFrameDiscardsPendingPathsSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := host.Init(&host.Options{GraphicsLibrary: host.GraphicsLibraryOpenGL}); err != nil {
+		t.Skipf("OpenGL driver unavailable: %v", err)
+	}
+	if err := setupGLContextIfNeeded(); err != nil {
+		_ = host.Terminate()
+		t.Skipf("headless OpenGL context unavailable: %v", err)
+	}
+
+	s, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false)
+	if err != nil {
+		_ = host.Terminate()
+		t.Fatalf("NewSurface: %v", err)
+	}
+	f, err := host.BeginFrame()
+	if err != nil {
+		_ = host.Terminate()
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	scr, ok := f.Screen(s, 32, 32)
+	if !ok || scr == nil {
+		_ = host.Terminate()
+		t.Fatalf("Screen(32, 32) = (%v, %v), want non-nil, true", scr, ok)
+	}
+
+	// Queue a vector fill on the screen image without ending the frame.
+	var p vector.Path
+	p.MoveTo(2, 2)
+	p.LineTo(30, 2)
+	p.LineTo(30, 30)
+	p.LineTo(2, 30)
+	p.Close()
+	vector.FillPath(scr, &p, nil, &vector.DrawPathOptions{AntiAlias: true})
+	hooks := bridge.Image[*ggfx.Image]()
+	if hooks.Pending(scr) == nil {
+		_ = host.Terminate()
+		t.Fatal("expected pending vector paths on screen before Terminate")
+	}
+
+	// Terminate mid-frame without calling f.End().
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("Terminate mid-frame: %v", err)
+	}
+	if hooks.Pending(scr) != nil {
+		t.Fatal("Pending(scr) != nil after mid-frame Terminate, want nil")
+	}
+	if _, _, err := render.DriverLimits(); err == nil {
+		t.Fatal("DriverLimits after Terminate succeeded, want error")
+	}
+	if err := render.DrawExternally(nil, nil); err == nil {
+		t.Fatal("DrawExternally after Terminate succeeded, want error")
 	}
 }

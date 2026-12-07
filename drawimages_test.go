@@ -24,6 +24,9 @@ import (
 	"testing"
 
 	"github.com/ironpark/ggfx"
+	"github.com/ironpark/ggfx/internal/bridge"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/render"
 )
 
 // glyphs makes n small images of different sizes and colors, as a text's glyphs are, with a
@@ -328,9 +331,18 @@ func TestDrawTrianglesMipmapClampToZeroSubImage(t *testing.T) {
 	}
 }
 
+type unreadableTestSurface struct{}
+
+func (unreadableTestSurface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
+	return render.GraphicsDriver().NewImage(width, height, graphicsdriver.PixelFormatRGBA8)
+}
+
+func (unreadableTestSurface) FlipsY() bool { return false }
+func (unreadableTestSurface) Dispose()     {}
+
 // TestDrawImagesAtomicPreValidation verifies that DrawImages validates every entry before drawing
-// any of them (including in the mipmap fallback path), so a nil or disposed entry later in the
-// slice never leaves earlier entries partially rendered.
+// any of them (including in the mipmap fallback path), so a nil, disposed, self, or unreadable
+// screen entry later in the slice never leaves earlier entries partially rendered.
 func TestDrawImagesAtomicPreValidation(t *testing.T) {
 	valid := ggfx.NewImage(16, 16)
 	defer valid.Deallocate()
@@ -338,36 +350,72 @@ func TestDrawImagesAtomicPreValidation(t *testing.T) {
 
 	disposed := &ggfx.Image{}
 
+	unreadableRenderScr := render.NewScreenImage(16, 16, unreadableTestSurface{})
+	defer unreadableRenderScr.Dispose()
+	unreadableScreen := bridge.Image[*ggfx.Image]().ScreenImage(nil, unreadableRenderScr)
+	if unreadableScreen.CanBeSource() {
+		t.Fatal("unreadableScreen.CanBeSource() = true, want false")
+	}
+
 	var shrinkGeo ggfx.GeoM
 	shrinkGeo.Scale(0.25, 0.25)
 
 	cases := []struct {
-		name  string
-		draws []ggfx.ImageDraw
-		opts  *ggfx.DrawImageOptions
-		want  string
+		name      string
+		makeDraws func(dst *ggfx.Image) []ggfx.ImageDraw
+		opts      *ggfx.DrawImageOptions
+		want      string
 	}{
 		{
-			name:  "second entry nil",
-			draws: []ggfx.ImageDraw{{Image: valid}, {Image: nil}},
-			want:  "draws[1].Image to DrawImages must not be nil",
+			name:      "second entry nil",
+			makeDraws: func(*ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: nil}} },
+			want:      "draws[1].Image to DrawImages must not be nil",
 		},
 		{
-			name:  "second entry disposed",
-			draws: []ggfx.ImageDraw{{Image: valid}, {Image: disposed}},
-			want:  "draws[1].Image to DrawImages must not be disposed",
+			name:      "second entry disposed",
+			makeDraws: func(*ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: disposed}} },
+			want:      "draws[1].Image to DrawImages must not be disposed",
 		},
 		{
-			name:  "mipmap fallback with second entry nil",
-			draws: []ggfx.ImageDraw{{Image: valid}, {Image: nil}},
-			opts:  &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
-			want:  "draws[1].Image to DrawImages must not be nil",
+			name:      "second entry self",
+			makeDraws: func(dst *ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: dst}} },
+			want:      "draws[1].Image to DrawImages must be different from the receiver",
 		},
 		{
-			name:  "mipmap fallback with second entry disposed",
-			draws: []ggfx.ImageDraw{{Image: valid}, {Image: disposed}},
-			opts:  &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
-			want:  "draws[1].Image to DrawImages must not be disposed",
+			name: "second entry self sub-image",
+			makeDraws: func(dst *ggfx.Image) []ggfx.ImageDraw {
+				return []ggfx.ImageDraw{{Image: valid}, {Image: dst.SubImage(image.Rect(0, 0, 8, 8)).(*ggfx.Image)}}
+			},
+			want: "draws[1].Image to DrawImages must be different from the receiver",
+		},
+		{
+			name:      "second entry unreadable screen",
+			makeDraws: func(*ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: unreadableScreen}} },
+			want:      "draws[1].Image to DrawImages cannot be used as a rendering source",
+		},
+		{
+			name:      "mipmap fallback with second entry nil",
+			makeDraws: func(*ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: nil}} },
+			opts:      &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
+			want:      "draws[1].Image to DrawImages must not be nil",
+		},
+		{
+			name:      "mipmap fallback with second entry disposed",
+			makeDraws: func(*ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: disposed}} },
+			opts:      &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
+			want:      "draws[1].Image to DrawImages must not be disposed",
+		},
+		{
+			name:      "mipmap fallback with second entry self",
+			makeDraws: func(dst *ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: dst}} },
+			opts:      &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
+			want:      "draws[1].Image to DrawImages must be different from the receiver",
+		},
+		{
+			name:      "mipmap fallback with second entry unreadable screen",
+			makeDraws: func(*ggfx.Image) []ggfx.ImageDraw { return []ggfx.ImageDraw{{Image: valid}, {Image: unreadableScreen}} },
+			opts:      &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
+			want:      "draws[1].Image to DrawImages cannot be used as a rendering source",
 		},
 	}
 
@@ -375,11 +423,12 @@ func TestDrawImagesAtomicPreValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dst := ggfx.NewImage(16, 16)
 			defer dst.Deallocate()
+			draws := tc.makeDraws(dst)
 
 			var panicked any
 			func() {
 				defer func() { panicked = recover() }()
-				dst.DrawImages(tc.draws, tc.opts)
+				dst.DrawImages(draws, tc.opts)
 			}()
 			if panicked == nil {
 				t.Fatalf("expected panic containing %q, got none", tc.want)

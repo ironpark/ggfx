@@ -85,6 +85,14 @@ type KeptSurface interface {
 	Kept() bool
 }
 
+// KeptResetter is an optional capability for a KeptSurface that lets the renderer clear
+// any latched per-frame kept flag (for example, when a surface is minimized or restored
+// fresh without an intervening present or flush) so the next acquired drawable starts fresh
+// instead of copying the last presented frame.
+type KeptResetter interface {
+	ResetKept()
+}
+
 // DamagedSurface is an optional capability for a surface that supports partial-frame
 // damage hints for presentation or kept-frame copies.
 type DamagedSurface interface {

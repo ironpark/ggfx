@@ -31,7 +31,10 @@ var overrideDriver struct {
 // SetDriver makes Init use g, reported as lib, instead of the platform's driver. It is called
 // before Init.
 func SetDriver(g graphicsdriver.Graphics, lib GraphicsLibrary) error {
-	if state.Load() != stateNew {
+	lifecycleM.Lock()
+	defer lifecycleM.Unlock()
+
+	if state.Load() != phaseUninitialized {
 		return errors.New("render: SetDriver is called after Init")
 	}
 	overrideDriver.g, overrideDriver.lib = g, lib
@@ -43,16 +46,20 @@ func SetDriver(g graphicsdriver.Graphics, lib GraphicsLibrary) error {
 // its target; what f draws to it replaces what this side knew of its pixels and its mipmaps. It
 // must be called inside a frame.
 func DrawExternally(dst *Image, f func(g graphicsdriver.Graphics, target *atlas.ExternalTarget) error) error {
-	// Verify renderer running state outside dst.mu to preserve the lock hierarchy
-	// (lifecycle check never nests inside img.mu).
-	if state.Load() != stateRunning {
+	// Acquire lifecycleM.RLock outside dst.mu to preserve the lock hierarchy
+	// (lifecycleM -> img.mu) and serialize against Terminate closing/clearing driver.
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+
+	if state.Load() != phaseRunning {
 		return errors.New("render: DrawExternally is called before Init or after Terminate")
 	}
-	if driver == nil {
+	if !deviceReady.Load() || driver == nil {
 		return errors.New("render: DrawExternally is called before graphics driver is ready")
 	}
+	g := driver
 	if dst == nil {
-		return atlas.DrawExternally(driver, nil, f)
+		return atlas.DrawExternally(g, nil, f)
 	}
 	if dst.format != graphicsdriver.PixelFormatRGBA8 {
 		return errors.New("render: DrawExternally draws to an RGBA image alone")
@@ -71,17 +78,24 @@ func DrawExternally(dst *Image, f func(g graphicsdriver.Graphics, target *atlas.
 		dst.markLevelsDirty()
 	}()
 
-	return atlas.DrawExternally(driver, dst.img, f)
+	return atlas.DrawExternally(g, dst.img, f)
 }
 
 // DriverLimits returns the largest image the driver makes, and whether it makes A8 images,
 // initializing it as the first frame does if no frame has run yet. It is called after Init, and on
 // OpenGL after the window system set its context.
 func DriverLimits() (maxImageSize int, a8 bool, err error) {
-	if driver == nil {
-		return 0, false, errors.New("render: DriverLimits is called before Init")
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+
+	if state.Load() != phaseRunning {
+		return 0, false, errors.New("render: DriverLimits is called before Init or after Terminate")
 	}
-	if err := atlas.Initialize(driver); err != nil {
+	if !deviceReady.Load() || driver == nil {
+		return 0, false, errors.New("render: DriverLimits is called before graphics driver is ready")
+	}
+	g := driver
+	if err := atlas.Initialize(g); err != nil {
 		return 0, false, err
 	}
 	return atlas.MaxImageSize(), atlas.SupportsA8(), nil

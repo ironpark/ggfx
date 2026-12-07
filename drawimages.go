@@ -44,15 +44,22 @@ type ImageDraw struct {
 func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	i.copyCheck()
 
-	// Pre-validate every draw entry and option up front so a nil/disposed entry later in the
-	// slice cannot panic after earlier entries have already been flushed or drawn (e.g. in the
-	// mipmap fallback path).
+	// Pre-validate every draw entry and option up front so a nil/disposed/self/unreadable entry
+	// later in the slice cannot panic after earlier entries have already been flushed or drawn
+	// (e.g. in the mipmap fallback path).
+	dstDisposed := i.isDisposed()
 	for k, dr := range draws {
 		if dr.Image == nil {
 			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages must not be nil", k))
 		}
 		if dr.Image.isDisposed() {
 			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages must not be disposed", k))
+		}
+		if !dstDisposed && dr.Image.image == i.image {
+			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages must be different from the receiver", k))
+		}
+		if !dr.Image.CanBeSource() {
+			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages cannot be used as a rendering source", k))
 		}
 	}
 	var filter builtinshader.Filter

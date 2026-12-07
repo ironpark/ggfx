@@ -174,7 +174,6 @@ func (i *Image) Deallocate() {
 	}
 	i.discardPending()
 	i.image.Deallocate()
-	i.clearPending()
 }
 
 // discardPending cancels the image's pending work, if any, without running it. The work empties

@@ -1150,3 +1150,130 @@ fn fragment(v: Vertex) -> vec4f { return u.Color; }
 	depthImg.Dispose()
 	depthImg.Dispose()
 }
+
+// TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep verifies M-1:
+//  1. Ending a frame without presenting (FlushModeEndFrame or FlushModePresent with no acquired
+//     drawable) clears s.keep so a later fresh restore does not blit s.last or record lastDamage.
+//  2. Calling ResetKept() (used by render.Surface on Screen(0, 0) / restore even when frames merge
+//     without an intervening Flush) clears s.keep immediately without destroying s.last.
+func TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep(t *testing.T) {
+	var _ graphicsdriver.KeptResetter = (*Surface)(nil)
+
+	g := newTestGraphics(t)
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	const w, h = 16, 16
+	mkTex := func(fill [4]byte) mtl.Texture {
+		t.Helper()
+		tex := g.device.NewTextureWithDescriptor(mtl.TextureDescriptor{
+			TextureType: mtl.TextureType2D,
+			PixelFormat: mtl.PixelFormatBGRA8UNorm,
+			Width:       w,
+			Height:      h,
+			StorageMode: textureStorageMode(g.device),
+			Usage:       mtl.TextureUsageRenderTarget | mtl.TextureUsageShaderRead,
+		})
+		if tex == (mtl.Texture{}) {
+			t.Fatal("NewTextureWithDescriptor failed")
+		}
+		pix := make([]byte, 4*w*h)
+		for i := 0; i < len(pix); i += 4 {
+			copy(pix[i:i+4], fill[:])
+		}
+		img := &Image{graphics: g, width: w, height: h, format: graphicsdriver.PixelFormatRGBA8, texture: tex}
+		if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, w, h)}}); err != nil {
+			tex.Release()
+			t.Fatal(err)
+		}
+		return tex
+	}
+
+	redBGRA := [4]byte{0, 0, 255, 255}
+	zeroBGRA := [4]byte{0, 0, 0, 0}
+	texA := mkTex(redBGRA)
+	defer texA.Release()
+	texB := mkTex(zeroBGRA)
+	defer texB.Release()
+
+	s := &Surface{graphics: g}
+	g.surfacesMu.Lock()
+	g.surfaces = append(g.surfaces, s)
+	g.surfacesMu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.forgetLastLocked()
+		s.mu.Unlock()
+		g.surfacesMu.Lock()
+		g.surfaces = slices.DeleteFunc(g.surfaces, func(t *Surface) bool { return t == s })
+		g.surfacesMu.Unlock()
+	}()
+
+	// Case 1: Kept() latches s.keep = true, then End(FlushModeEndFrame) and End(FlushModePresent)
+	// without presenting must clear s.keep.
+	s.presented(texA)
+	for _, mode := range []graphicsdriver.FlushMode{graphicsdriver.FlushModeEndFrame, graphicsdriver.FlushModePresent} {
+		if !s.Kept() {
+			t.Fatalf("mode %v: Kept() = false, want true", mode)
+		}
+		if err := g.End(mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		// startFrom must see keep == false -> no blit into texB and pendingState == drawableFresh.
+		if s.startFrom(texB, false) {
+			t.Fatalf("mode %v: startFrom after endFrameWithoutPresent = true, want false", mode)
+		}
+		imgB := &Image{graphics: g, width: w, height: h, format: graphicsdriver.PixelFormatRGBA8, texture: texB}
+		px := make([]byte, 4)
+		if err := imgB.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: px, Region: image.Rect(4, 4, 5, 5)}}); err != nil {
+			t.Fatal(err)
+		}
+		if [4]byte(px) != zeroBGRA {
+			t.Fatalf("mode %v: texB pixel = %v, want untouched %v (stale keep triggered GPU blit)", mode, px, zeroBGRA)
+		}
+		s.SetDamage([]image.Rectangle{image.Rect(0, 0, 4, 4)})
+		s.presented(texA)
+		s.mu.Lock()
+		ld := s.lastDamage
+		s.mu.Unlock()
+		if ld != nil {
+			t.Fatalf("mode %v: lastDamage = %v after fresh present, want nil", mode, ld)
+		}
+	}
+
+	// Case 2: Merged frame without Flush — Kept() latches s.keep = true, then ResetKept() clears
+	// s.keep immediately while preserving s.last.
+	if !s.Kept() {
+		t.Fatal("Case 2: Kept() = false, want true")
+	}
+	s.ResetKept()
+	if s.startFrom(texB, false) {
+		t.Fatal("Case 2: startFrom after ResetKept() = true, want false")
+	}
+	imgB := &Image{graphics: g, width: w, height: h, format: graphicsdriver.PixelFormatRGBA8, texture: texB}
+	px := make([]byte, 4)
+	if err := imgB.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: px, Region: image.Rect(4, 4, 5, 5)}}); err != nil {
+		t.Fatal(err)
+	}
+	if [4]byte(px) != zeroBGRA {
+		t.Fatalf("Case 2: texB pixel = %v, want untouched %v (ResetKept failed to block GPU blit)", px, zeroBGRA)
+	}
+	s.SetDamage([]image.Rectangle{image.Rect(0, 0, 4, 4)})
+	s.presented(texB)
+	s.mu.Lock()
+	ld := s.lastDamage
+	s.mu.Unlock()
+	if ld != nil {
+		t.Fatalf("Case 2: lastDamage = %v after ResetKept present, want nil", ld)
+	}
+	// Following steady-state frame still sees Kept() == true from presented texB.
+	if !s.Kept() {
+		t.Fatal("Case 2: Kept() on following steady-state frame = false, want true")
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+}

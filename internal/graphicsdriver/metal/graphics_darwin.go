@@ -266,6 +266,15 @@ func (s *Surface) Kept() bool {
 	return s.keep
 }
 
+// ResetKept clears any latched per-frame kept flag without forgetting s.last, so the next
+// acquired drawable starts fresh instead of blitting s.last (for example, after Screen(0, 0)
+// minimize/restore even when frames are merged without an intervening Flush).
+func (s *Surface) ResetKept() {
+	s.mu.Lock()
+	s.keep = false
+	s.mu.Unlock()
+}
+
 // startFrom copies the last presented frame into tex, the drawable just acquired, and reports
 // whether it did: when the frame being drawn was told it starts from the last, and that is the
 // same size. It runs on the rendering thread and records the drawable's pendingState.
@@ -349,10 +358,10 @@ func (s *Surface) presented(tex mtl.Texture) {
 	s.damage, s.damaged = s.damage[:0], false
 }
 
-// endFrameWithoutPresent retires damage for any surface that did not present at a final End
-// (FlushModeEndFrame, or FlushModePresent for surfaces that did not acquire a drawable or on
-// the no-pending early return). If a drawable is still pending, subsequent logical frames may
-// draw into it before it is presented, so downgrade drawableFromLast to drawableFresh to force
+// endFrameWithoutPresent retires kept and damage state for any surface that did not present at a
+// final End (FlushModeEndFrame, or FlushModePresent for surfaces that did not acquire a drawable
+// or on the no-pending early return). If a drawable is still pending, subsequent logical frames
+// may draw into it before it is presented, so downgrade drawableFromLast to drawableFresh to force
 // lastDamage = nil on present. Intermediate flushes do not call this.
 func (s *Surface) endFrameWithoutPresent() {
 	s.mu.Lock()
@@ -360,6 +369,7 @@ func (s *Surface) endFrameWithoutPresent() {
 	if (s.chained || s.drawable != (ca.MetalDrawable{})) && s.pendingState == drawableFromLast {
 		s.pendingState = drawableFresh
 	}
+	s.keep = false
 	s.damage, s.damaged = s.damage[:0], false
 }
 

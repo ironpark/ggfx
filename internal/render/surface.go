@@ -45,30 +45,37 @@ type Surface struct {
 // surface creates the driver for its canvas. desc.Transparent asks for a surface that composites
 // with what is behind it. NewSurface must be called on the main thread, after Init.
 func NewSurface(desc graphicsdriver.SurfaceDescriptor) (*Surface, error) {
+	lifecycleM.RLock()
 	if state.Load() != phaseRunning {
+		lifecycleM.RUnlock()
 		return nil, errors.New("render: NewSurface is called before Init or after Terminate")
 	}
 	if err := desc.Validate(); err != nil {
+		lifecycleM.RUnlock()
 		return nil, err
 	}
-	g := GraphicsDriver()
+	g := driver
 	if g == nil {
+		lifecycleM.RUnlock()
 		lifecycleM.Lock()
+		defer lifecycleM.Unlock()
 		if state.Load() != phaseRunning {
-			lifecycleM.Unlock()
 			return nil, errors.New("render: NewSurface is called before Init or after Terminate")
 		}
 		if driver == nil {
 			created, err := newGraphicsDriverForSurface(desc, &options)
 			if err != nil {
-				lifecycleM.Unlock()
 				return nil, err
 			}
 			setDriver(created)
 		}
-		g = driver
-		lifecycleM.Unlock()
+		s, err := driver.NewSurface(desc)
+		if err != nil {
+			return nil, err
+		}
+		return &Surface{surface: s}, nil
 	}
+	defer lifecycleM.RUnlock()
 	s, err := g.NewSurface(desc)
 	if err != nil {
 		return nil, err
@@ -101,7 +108,8 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 	if width < 0 || height < 0 {
 		panic(fmt.Sprintf("render: Screen size must be non-negative, got (%d, %d)", width, height))
 	}
-	if state.Load() != phaseRunning || driver == nil {
+	g, running, _ := runningDriver()
+	if !running || g == nil {
 		panic("render: Screen is called before Init or after Terminate")
 	}
 	if !inFrame.Load() {
@@ -110,6 +118,9 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 	if width == 0 || height == 0 {
 		s.kept = false
 		s.minimized = true
+		if r, ok := s.surface.(graphicsdriver.KeptResetter); ok {
+			r.ResetKept()
+		}
 		return nil, false
 	}
 
@@ -135,10 +146,13 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 		}
 	}
 	if wasMinimized {
+		if r, ok := s.surface.(graphicsdriver.KeptResetter); ok {
+			r.ResetKept()
+		}
 		s.SetDamage(nil)
 	}
 	// A frame that starts from the last is drawn over it, not afresh.
-	if !s.kept && (reusedAfterMinimize || driver.NeedsClearingScreen()) {
+	if !s.kept && (reusedAfterMinimize || g.NeedsClearingScreen()) {
 		s.screen.Clear()
 	}
 	if replaced {

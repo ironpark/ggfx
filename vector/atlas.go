@@ -177,7 +177,7 @@ func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectang
 
 	if !found {
 		// No image is needed, but the images kept still age.
-		a.ensureImages(now, 0, maxImageSize)
+		a.ensureImages(now, 0, limit)
 		return
 	}
 
@@ -238,13 +238,13 @@ func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectang
 		atlasImageCount = atlasImageIndex + 1
 	}
 
-	a.ensureImages(now, atlasImageCount, maxImageSize)
+	a.ensureImages(now, atlasImageCount, limit)
 }
 
 // ensureImages makes atlasImages count images at least as large as atlasSizes, up to
-// maxImageSize, and clears each within its atlasSizes. An image is reallocated larger when it is
-// too small, and smaller when it is far larger than the recent fills needed; the images beyond the
-// count recently needed are deallocated.
+// limit (the device maximum stencil image size), and clears each within its atlasSizes.
+// An image is reallocated larger when it is too small, and smaller when it is far larger than
+// the recent fills needed; the images beyond the count recently needed are deallocated.
 //
 // The images are unmanaged. They are render targets, which internal/atlas would put on
 // destination pages whose sizes are powers of two, so a large one could hold close to twice its
@@ -252,7 +252,7 @@ func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectang
 // destination it is drawn to would make the atlas move one of them. An unmanaged image is
 // exactly its size. A stencil image is the only source of the draws reading it, and the stencil
 // draws into it are batched per image anyway, so being off the atlas costs no batching.
-func (a *atlas) ensureImages(now int64, count int, maxImageSize int) {
+func (a *atlas) ensureImages(now int64, count int, limit int) {
 	a.countPeak.AdvanceTo(now)
 	a.countPeak.Observe(count)
 	for len(a.images) < count {
@@ -264,26 +264,26 @@ func (a *atlas) ensureImages(now int64, count int, maxImageSize int) {
 	}
 
 	for i := range count {
-		// A region larger than maxImageSize is clipped by the image (#3357).
-		s := image.Pt(min(a.atlasSizes[i].X, maxImageSize), min(a.atlasSizes[i].Y, maxImageSize))
+		// A region larger than limit is clipped by the image (#3357).
+		s := image.Pt(min(a.atlasSizes[i].X, limit), min(a.atlasSizes[i].Y, limit))
 		a.sizePeaks[i].observe(s)
 		peak := a.sizePeaks[i].peak()
 		// Extend the bounds a little bit by roundUpAtlasSize to avoid creating an image too often.
 		want := image.Point{
-			X: min(maxImageSize, roundUpAtlasSize(peak.X)),
-			Y: min(maxImageSize, roundUpAtlasSize(peak.Y)),
+			X: min(limit, roundUpAtlasSize(peak.X)),
+			Y: min(limit, roundUpAtlasSize(peak.Y)),
 		}
 
 		img := a.images[i]
 		if img != nil {
 			cur := img.Bounds().Size()
 			switch {
-			case cur.X > maxImageSize || cur.Y > maxImageSize:
-				// Exceeds the current image size limit.
+			case cur.X > limit || cur.Y > limit:
+				// Exceeds the device image size limit.
 			case cur.X < s.X || cur.Y < s.Y:
 				// Too small. Keep a larger dimension, so that sizes alternating between wide
 				// and tall ones settle on an image fitting both.
-				want = image.Pt(min(maxImageSize, max(want.X, cur.X)), min(maxImageSize, max(want.Y, cur.Y)))
+				want = image.Pt(min(limit, max(want.X, cur.X)), min(limit, max(want.Y, cur.Y)))
 			case cur.X*cur.Y > recent.ShrinkFactor*want.X*want.Y:
 				// Far larger than the recent fills needed.
 			default:

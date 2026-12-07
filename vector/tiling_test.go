@@ -660,6 +660,63 @@ func TestTargetFirstStencilLoopMinimizesSwitches(t *testing.T) {
 	}
 }
 
+// TestStencilAtlasNoThrashMixed5KAndSmallTargets verifies M-4: alternating vector fills between a
+// large 5K target (> defaultMaxStencilImageSize = 4093) and a small 256x256 offscreen target
+// within the same frame or across frames must not destroy and reallocate the stencil atlas image
+// on every alternation, while still shrinking once large draws cease for the idle window.
+func TestStencilAtlasNoThrashMixed5KAndSmallTargets(t *testing.T) {
+	vector.SetMaxStencilImageSizeForTesting(8192)
+	defer vector.SetMaxStencilImageSizeForTesting(0)
+
+	target5K := image.Rect(0, 0, 5008, 2800)
+	targetSmall := image.Rect(0, 0, 256, 256)
+	rect5K := image.Rect(0, 0, 5008, 2800)
+	rectSmall := image.Rect(16, 16, 144, 144)
+
+	for _, sameFrame := range []bool{true, false} {
+		name := "across-frames"
+		if sameFrame {
+			name = "same-frame"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := vector.NewStencilAtlas()
+			defer a.Dispose()
+
+			for i := range 4 * vector.AtlasRecentWindow {
+				setRectsNoAA(a, target5K, rect5K)
+				if !sameFrame {
+					a.Advance(1)
+				}
+				setRectsNoAA(a, targetSmall, rectSmall)
+				if sameFrame && i%2 == 1 {
+					a.Advance(1)
+				} else if !sameFrame {
+					a.Advance(1)
+				}
+			}
+			if got := a.Allocations(); got != 1 {
+				t.Fatalf("allocations while alternating 5K and 256x256 targets = %d, want 1 (no GPU texture thrashing)", got)
+			}
+			sizes := a.ImageSizes()
+			if len(sizes) != 1 || sizes[0].X < 5008 || sizes[0].X > 8192 || sizes[0].Y < 2800 || sizes[0].Y > 8192 {
+				t.Fatalf("atlas image sizes during mixed draws = %v, want single image covering 5008x2800 within 8192", sizes)
+			}
+
+			// Once 5K draws stop for 3*AtlasRecentWindow frames, the atlas must still shrink down.
+			for range 3 * vector.AtlasRecentWindow {
+				a.Advance(1)
+				setRectsNoAA(a, targetSmall, rectSmall)
+			}
+			if got := a.Allocations(); got != 2 {
+				t.Errorf("allocations after shrinking to 256x256 = %d, want 2", got)
+			}
+			if s := a.ImageSizes()[0]; s.X > 512 || s.Y > 512 {
+				t.Errorf("atlas size after 5K ceased = %v, want <= 512x512", s)
+			}
+		})
+	}
+}
+
 // FuzzVectorGeometryAndTiling fuzzes multi-subpath polygons, holes, opposite windings,
 // self-intersections, and quadratic Bezier curves under small tile limits, asserting exact
 // pixel equivalence against untiled rendering and consistency with the CPU winding oracle.

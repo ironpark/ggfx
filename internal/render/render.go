@@ -71,11 +71,6 @@ const (
 	phaseRunning
 	phaseTerminating
 	phaseTerminated
-
-	// Package-internal aliases used by external.go.
-	stateNew        = phaseUninitialized
-	stateRunning    = phaseRunning
-	stateTerminated = phaseTerminated
 )
 
 func init() {
@@ -175,10 +170,11 @@ func Terminate() error {
 	}
 
 	var errs []error
-	if inFrame.Swap(false) {
+	if inFrame.Load() {
 		if err := atlas.EndFrame(driver); err != nil {
 			errs = append(errs, err)
 		}
+		inFrame.Store(false)
 	}
 	if driver != nil {
 		if err := atlas.DrainDisposals(driver); err != nil {
@@ -246,12 +242,23 @@ func DriverImplementation() string {
 	return ""
 }
 
+// runningDriver snapshots the graphics driver and readiness flags under lifecycleM.RLock
+// for callers that cannot hold lifecycleM across blocking render-thread / main-thread waits.
+func runningDriver() (g graphicsdriver.Graphics, running bool, ready bool) {
+	lifecycleM.RLock()
+	running = state.Load() == phaseRunning
+	ready = deviceReady.Load()
+	g = driver
+	lifecycleM.RUnlock()
+	return g, running, ready
+}
+
 // IsOpenGLES reports whether the OpenGL driver draws with OpenGL ES, which decides the context a
 // window system creates for it. It is false for the other drivers.
 func IsOpenGLES() bool {
 	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
 	g, ok := driver.(graphicsdriver.ESReporter)
-	lifecycleM.RUnlock()
 	return ok && g.IsES()
 }
 
@@ -259,8 +266,8 @@ func IsOpenGLES() bool {
 // DirectComposition, so that a window can be created without a redirection surface (#3489).
 func SupportsDirectComposition() bool {
 	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
 	d, ok := driver.(graphicsdriver.DirectCompositionReporter)
-	lifecycleM.RUnlock()
 	return ok && d.SupportsDirectComposition()
 }
 
@@ -268,8 +275,8 @@ func SupportsDirectComposition() bool {
 // and so returned without waiting for the display.
 func Occluded() bool {
 	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
 	o, ok := driver.(graphicsdriver.OcclusionReporter)
-	lifecycleM.RUnlock()
 	return ok && o.IsOccluded()
 }
 
@@ -277,17 +284,18 @@ func Occluded() bool {
 // surface whose screen was drawn to when present is set. It ends a frame: it advances the frame
 // clock, recent.Now, and runs the frame sweepers.
 func Flush(present bool) error {
-	if state.Load() != phaseRunning {
+	g, running, ready := runningDriver()
+	if !running {
 		return errors.New("render: Flush is called before Init or after Terminate")
 	}
-	if !deviceReady.Load() || driver == nil {
+	if !ready || g == nil {
 		return errors.New("render: graphics device is not ready")
 	}
 	if inFrame.Load() {
 		panic("render: Flush is called inside a frame")
 	}
 	sweep(recent.Advance())
-	if err := atlas.FlushCommands(driver, present); err != nil {
+	if err := atlas.FlushCommands(g, present); err != nil {
 		return err
 	}
 	runPostFlushHooks()
@@ -394,6 +402,9 @@ func drainError() error {
 // when BeginFrame succeeded. BeginFrame returns the error a read of pixels ran into, as the read
 // itself cannot.
 func BeginFrame() error {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+
 	if state.Load() != phaseRunning {
 		return errors.New("render: BeginFrame is called before Init or after Terminate")
 	}
@@ -403,13 +414,15 @@ func BeginFrame() error {
 	if inFrame.Load() {
 		panic("render: BeginFrame is called while already in a frame")
 	}
-	if err := atlas.BeginFrame(driver); err != nil {
+	g := driver
+	if err := atlas.BeginFrame(g); err != nil {
 		return err
 	}
 	inFrame.Store(true)
 	if err := drainError(); err != nil {
+		endErr := atlas.EndFrame(g)
 		inFrame.Store(false)
-		return errors.Join(err, atlas.EndFrame(driver))
+		return errors.Join(err, endErr)
 	}
 	return nil
 }
@@ -422,25 +435,31 @@ func DiscardDeferred() {
 
 // EndFrame ends the frame BeginFrame began.
 func EndFrame() error {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+
 	if state.Load() != phaseRunning {
 		return errors.New("render: EndFrame is called before Init or after Terminate")
 	}
-	if !inFrame.Swap(false) {
+	if !inFrame.Load() {
 		panic("render: EndFrame is called outside a frame")
 	}
-	return atlas.EndFrame(driver)
+	g := driver
+	defer inFrame.Store(false)
+	return atlas.EndFrame(g)
 }
 
 // FinishForcedFrame waits for a frame drawn and flushed while the main thread was blocked, as in
 // a live resize on macOS, to be presented.
 func FinishForcedFrame() error {
-	if state.Load() != phaseRunning {
+	g, running, ready := runningDriver()
+	if !running {
 		return errors.New("render: FinishForcedFrame is called before Init or after Terminate")
 	}
-	if !deviceReady.Load() || driver == nil {
+	if !ready || g == nil {
 		return errors.New("render: graphics device is not ready")
 	}
-	return graphicscommand.FinishForcedFrame(driver)
+	return graphicscommand.FinishForcedFrame(g)
 }
 
 func readPixels(img *Image, pixels []byte, region image.Rectangle) error {
