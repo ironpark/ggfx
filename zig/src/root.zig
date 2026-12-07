@@ -307,6 +307,7 @@ pub export fn ggfx_read_pixels(
     }
 
     dev.impl.readPixels(image_id, regions, &diag) catch |err| {
+        dev.vertices_valid = false;
         if (dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost()) {
             dev.markLost();
         }
@@ -577,6 +578,71 @@ test "terminal device-lost state rejects all subsequent operations until destroy
     for (std.mem.asBytes(&arena)) |b| {
         try std.testing.expectEqual(@as(u8, 0x5A), b);
     }
+    try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));
+}
+
+test "read_pixels error clears vertices_valid to match abortBatch" {
+    if (backend.Impl != null_backend.Backend) return;
+
+    const opts = abi.DeviceOptions{
+        .struct_size = @sizeOf(abi.DeviceOptions),
+        .abi_version = abi.driver_abi_version,
+        .backend = @intFromEnum(abi.Backend.null),
+        .color_space = 1,
+        .flags = 0,
+        .frames_in_flight = 2,
+        .dx_feature_level = 0,
+        .main_thread_mode = 0,
+        .reserved = .{ 0, 0 },
+    };
+    var dev: ?*Device = null;
+    var caps: abi.DriverCaps = undefined;
+    var err_buf: [256]u8 = @splat(0);
+    try std.testing.expectEqual(abi.Status.ok, ggfx_device_create(&opts, &dev, &caps, &err_buf, err_buf.len));
+    errdefer _ = ggfx_device_destroy(dev, &err_buf, err_buf.len);
+
+    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const indices = [_]u32{ 0, 1, 2 };
+    var sv: abi.CmdSetVertices align(8) = .{
+        .hdr = .{
+            .op = @intFromEnum(abi.Op.set_vertices),
+            .flags = 0,
+            .aux = 0,
+            .size = @sizeOf(abi.CmdSetVertices),
+        },
+        .vertices = &verts,
+        .indices = &indices,
+        .vertex_float_count = verts.len,
+        .index_count = indices.len,
+    };
+    const batch = abi.Batch{
+        .struct_size = @sizeOf(abi.Batch),
+        .cmd_count = 1,
+        .cmds = @ptrCast(&sv),
+        .cmds_len = @sizeOf(abi.CmdSetVertices),
+        .payload = null,
+        .payload_len = 0,
+        .sequence = 1,
+    };
+    var res: abi.SubmitResult = undefined;
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx_submit(dev, &batch, @intFromEnum(abi.FlushMode.intermediate), &res, &err_buf, err_buf.len),
+    );
+    try std.testing.expect(dev.?.vertices_valid);
+
+    // Failing read_pixels calls abortBatch() and must also clear dev.vertices_valid.
+    var dst_buf: [16]u8 = @splat(0);
+    const region = [_]abi.ReadRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
+        .dst = &dst_buf,
+        .dst_len = dst_buf.len,
+    }};
+    try std.testing.expectEqual(
+        abi.Status.err_unknown_handle,
+        ggfx_read_pixels(dev, null, 999, &region, 1, &err_buf, err_buf.len),
+    );
+    try std.testing.expect(!dev.?.vertices_valid);
     try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));
 }
 

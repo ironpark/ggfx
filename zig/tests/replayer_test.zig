@@ -309,7 +309,7 @@ test "replayer validates malformed batches" {
     try std.testing.expectError(error.MalformedBatch, replayer.replay(&rec, &bad_batch, &diag));
 
     // Unknown opcode
-    var unk_cmd = abi.CmdDisposeImage{
+    var unk_cmd: abi.CmdDisposeImage align(8) = .{
         .hdr = .{ .op = 99, .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdDisposeImage) },
         .id = 1,
         .reserved = 0,
@@ -328,7 +328,7 @@ test "replayer validates malformed batches" {
     try std.testing.expect(std.mem.indexOf(u8, diag.slice(), "op #0 (UNKNOWN) at byte 0") != null);
 
     // cmd_count mismatch
-    var ok_cmd = abi.CmdDisposeImage{
+    var ok_cmd: abi.CmdDisposeImage align(8) = .{
         .hdr = .{ .op = @backingInt(abi.Op.dispose_image), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdDisposeImage) },
         .id = 5,
         .reserved = 0,
@@ -344,12 +344,13 @@ test "replayer validates malformed batches" {
         .sequence = 3,
     };
     try std.testing.expectError(error.MalformedBatch, replayer.replay(&rec, &bad_batch, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.slice(), "batch cmd_count mismatch") != null);
 }
 
 test "replayer SET_VERTICES non-empty slices and full C API roundtrip" {
     const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
     const indices = [_]u32{ 0, 1, 2 };
-    var cmd = abi.CmdSetVertices{
+    var cmd: abi.CmdSetVertices align(8) = .{
         .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
         .vertices = &verts,
         .indices = &indices,
@@ -385,7 +386,7 @@ test "replayer validates writePixels row_pitch_align and draw src != dst" {
         reg: abi.PixelsRegion,
     };
     var payload: [64]u8 align(16) = @splat(0x55);
-    var bad_wp = WriteRec{
+    var bad_wp: WriteRec align(8) = .{
         .cmd = .{
             .hdr = .{ .op = @backingInt(abi.Op.write_pixels), .flags = 0, .aux = 300, .size = @sizeOf(WriteRec) },
             .image_id = 1,
@@ -407,6 +408,7 @@ test "replayer validates writePixels row_pitch_align and draw src != dst" {
         .sequence = 10,
     };
     try std.testing.expectError(error.MalformedBatch, replayer.replay(&rec, &batch, &diag));
+    try std.testing.expect(std.mem.indexOf(u8, diag.slice(), "row_pitch_align must be 0 or a power of 2") != null);
 
     // Power-of-two hdr.aux=256 is accepted and forwarded to backend.writePixels.
     bad_wp.cmd.hdr.aux = 256;
@@ -419,7 +421,7 @@ test "replayer validates writePixels row_pitch_align and draw src != dst" {
         reg: abi.DrawRegion,
     };
     var uniforms: [abi.internal_uniform_dwords]u32 align(16) = @splat(0);
-    var bad_draw = DrawRec{
+    var bad_draw: DrawRec align(8) = .{
         .cmd = .{
             .hdr = .{ .op = @backingInt(abi.Op.draw_triangles), .flags = 0, .aux = 0, .size = @sizeOf(DrawRec) },
             .dst_id = 5,
@@ -486,9 +488,16 @@ const NoopBackend = struct {
     ops_seen: usize = 0,
 
     pub fn setVertices(self: *NoopBackend, vertices: []const f32, indices: []const u32, diag: *Diag) Error!void {
-        _ = vertices;
-        _ = indices;
         _ = diag;
+        // Touch first/last elements to prove no forged non-null aligned pointers ever reach backends.
+        if (vertices.len > 0) {
+            std.mem.doNotOptimizeAway(vertices[0]);
+            std.mem.doNotOptimizeAway(vertices[vertices.len - 1]);
+        }
+        if (indices.len > 0) {
+            std.mem.doNotOptimizeAway(indices[0]);
+            std.mem.doNotOptimizeAway(indices[indices.len - 1]);
+        }
         self.ops_seen += 1;
     }
 
@@ -875,6 +884,19 @@ const NullDeviceFixture = struct {
         return ggfx.ggfx_submit(self.dev, batch, @backingInt(mode), &res, &self.err_buf, self.err_buf.len);
     }
 
+    fn errSlice(self: *const NullDeviceFixture) []const u8 {
+        return std.mem.sliceTo(&self.err_buf, 0);
+    }
+
+    fn expectSubmitMalformed(
+        self: *NullDeviceFixture,
+        batch: *const abi.Batch,
+        expected_diag_substr: []const u8,
+    ) !void {
+        try std.testing.expectEqual(abi.Status.err_malformed_batch, self.submit(batch, .intermediate));
+        try std.testing.expect(std.mem.indexOf(u8, self.errSlice(), expected_diag_substr) != null);
+    }
+
     fn expectStillAlive(self: *NullDeviceFixture) !void {
         const empty = abi.Batch{
             .struct_size = @sizeOf(abi.Batch),
@@ -888,6 +910,89 @@ const NullDeviceFixture = struct {
         try std.testing.expectEqual(abi.Status.ok, self.submit(&empty, .intermediate));
     }
 };
+
+/// Normalizes reachable `OP_SET_VERTICES` records in a mutated command stream so
+/// arbitrary non-null 4-byte-aligned addresses never reach backend memory reads, while
+/// preserving zero-count, null+non-zero-count, and unaligned pointer validation cases.
+fn sanitizeSetVertices(cmds: []u8, safe_verts: []const f32, safe_indices: []const u32) void {
+    if (cmds.len == 0 or cmds.len % 8 != 0) return;
+    var offset: usize = 0;
+    while (offset < cmds.len) {
+        const remaining = cmds.len - offset;
+        if (remaining < @sizeOf(abi.CmdHeader)) return;
+        const op = cmds[offset];
+        const size = std.mem.readInt(u32, cmds[offset + 4 ..][0..4], .little);
+        if (size < @sizeOf(abi.CmdHeader) or size % 8 != 0 or size > remaining) return;
+        if (op == @backingInt(abi.Op.set_vertices) and size == @sizeOf(abi.CmdSetVertices)) {
+            const v_addr_off = offset + @offsetOf(abi.CmdSetVertices, "vertices");
+            const i_addr_off = offset + @offsetOf(abi.CmdSetVertices, "indices");
+            const v_cnt_off = offset + @offsetOf(abi.CmdSetVertices, "vertex_float_count");
+            const i_cnt_off = offset + @offsetOf(abi.CmdSetVertices, "index_count");
+
+            const v_addr = std.mem.readInt(usize, cmds[v_addr_off..][0..@sizeOf(usize)], .little);
+            const v_cnt = std.mem.readInt(u32, cmds[v_cnt_off..][0..4], .little);
+            if (v_cnt > 0 and v_addr != 0 and v_addr % @alignOf(f32) == 0) {
+                std.mem.writeInt(usize, cmds[v_addr_off..][0..@sizeOf(usize)], @intFromPtr(safe_verts.ptr), .little);
+                std.mem.writeInt(u32, cmds[v_cnt_off..][0..4], @min(v_cnt, @as(u32, @intCast(safe_verts.len))), .little);
+            }
+
+            const i_addr = std.mem.readInt(usize, cmds[i_addr_off..][0..@sizeOf(usize)], .little);
+            const i_cnt = std.mem.readInt(u32, cmds[i_cnt_off..][0..4], .little);
+            if (i_cnt > 0 and i_addr != 0 and i_addr % @alignOf(u32) == 0) {
+                std.mem.writeInt(usize, cmds[i_addr_off..][0..@sizeOf(usize)], @intFromPtr(safe_indices.ptr), .little);
+                std.mem.writeInt(u32, cmds[i_cnt_off..][0..4], @min(i_cnt, @as(u32, @intCast(safe_indices.len))), .little);
+            }
+        }
+        offset += size;
+    }
+}
+
+/// Bounds dense handle IDs and huge valid pixel allocations in randomly bit-flipped
+/// batches before submitting them to `NullDeviceFixture`, while leaving invalid ID 0
+/// and out-of-range (>16384) dimensions untouched to exercise validation errors.
+fn clampNullBackendAllocs(cmds: []u8) void {
+    if (cmds.len == 0 or cmds.len % 8 != 0) return;
+    const max_dim: u32 = 16384;
+    var offset: usize = 0;
+    while (offset < cmds.len) {
+        const remaining = cmds.len - offset;
+        if (remaining < @sizeOf(abi.CmdHeader)) return;
+        const op = cmds[offset];
+        const size = std.mem.readInt(u32, cmds[offset + 4 ..][0..4], .little);
+        if (size < @sizeOf(abi.CmdHeader) or size % 8 != 0 or size > remaining) return;
+        if (op == @backingInt(abi.Op.new_image) and size == @sizeOf(abi.CmdNewImage)) {
+            const id_off = offset + @offsetOf(abi.CmdNewImage, "id");
+            const w_off = offset + @offsetOf(abi.CmdNewImage, "width");
+            const h_off = offset + @offsetOf(abi.CmdNewImage, "height");
+            const iw_off = offset + @offsetOf(abi.CmdNewImage, "internal_width");
+            const ih_off = offset + @offsetOf(abi.CmdNewImage, "internal_height");
+
+            const id = std.mem.readInt(u32, cmds[id_off..][0..4], .little);
+            if (id > 64) {
+                std.mem.writeInt(u32, cmds[id_off..][0..4], 1 + (id % 63), .little);
+            }
+            const w = std.mem.readInt(u32, cmds[w_off..][0..4], .little);
+            const h = std.mem.readInt(u32, cmds[h_off..][0..4], .little);
+            const iw = std.mem.readInt(u32, cmds[iw_off..][0..4], .little);
+            const ih = std.mem.readInt(u32, cmds[ih_off..][0..4], .little);
+            const eff_w: u64 = if (iw > 0) iw else w;
+            const eff_h: u64 = if (ih > 0) ih else h;
+            if (w <= max_dim and h <= max_dim and iw <= max_dim and ih <= max_dim and eff_w * eff_h > 65536) {
+                if (w > 256) std.mem.writeInt(u32, cmds[w_off..][0..4], 1 + (w % 256), .little);
+                if (h > 256) std.mem.writeInt(u32, cmds[h_off..][0..4], 1 + (h % 256), .little);
+                if (iw > 256) std.mem.writeInt(u32, cmds[iw_off..][0..4], 1 + (iw % 256), .little);
+                if (ih > 256) std.mem.writeInt(u32, cmds[ih_off..][0..4], 1 + (ih % 256), .little);
+            }
+        } else if (op == @backingInt(abi.Op.new_screen_image) and size == @sizeOf(abi.CmdNewScreenImage)) {
+            const id_off = offset + @offsetOf(abi.CmdNewScreenImage, "id");
+            const id = std.mem.readInt(u32, cmds[id_off..][0..4], .little);
+            if (id > 64) {
+                std.mem.writeInt(u32, cmds[id_off..][0..4], 1 + (id % 63), .little);
+            }
+        }
+        offset += size;
+    }
+}
 
 fn defaultDrawCmd(dst_id: u32, shader_id: u32, src_ids: [4]u32, internal_off: u32) abi.CmdDrawTriangles {
     return .{
@@ -976,7 +1081,7 @@ test "deterministic mutation: golden batch truncation and pointer/alignment viol
     }
 
     // Null/unaligned cmds and payload pointers.
-    var dispose_cmd = abi.CmdDisposeImage{
+    var dispose_cmd: abi.CmdDisposeImage align(8) = .{
         .hdr = .{
             .op = @backingInt(abi.Op.dispose_image),
             .flags = 0,
@@ -986,80 +1091,101 @@ test "deterministic mutation: golden batch truncation and pointer/alignment viol
         .id = 999,
         .reserved = 0,
     };
-    const bad_batches = [_]abi.Batch{
+    const bad_batches = [_]struct { batch: abi.Batch, diag_substr: []const u8 }{
         // Null cmds with non-zero cmds_len
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 1,
-            .cmds = null,
-            .cmds_len = 16,
-            .payload = null,
-            .payload_len = 0,
-            .sequence = 1,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 1,
+                .cmds = null,
+                .cmds_len = 16,
+                .payload = null,
+                .payload_len = 0,
+                .sequence = 1,
+            },
+            .diag_substr = "batch cmds is null with non-zero cmds_len",
         },
         // Null payload with non-zero payload_len
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 0,
-            .cmds = null,
-            .cmds_len = 0,
-            .payload = null,
-            .payload_len = 16,
-            .sequence = 2,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 0,
+                .cmds = null,
+                .cmds_len = 0,
+                .payload = null,
+                .payload_len = 16,
+                .sequence = 2,
+            },
+            .diag_substr = "batch payload is null with non-zero payload_len",
         },
         // Unaligned payload pointer (+8 fails 16-byte alignment requirement)
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 0,
-            .cmds = null,
-            .cmds_len = 0,
-            .payload = payload_buf[8..].ptr,
-            .payload_len = 16,
-            .sequence = 3,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 0,
+                .cmds = null,
+                .cmds_len = 0,
+                .payload = payload_buf[8..].ptr,
+                .payload_len = 16,
+                .sequence = 3,
+            },
+            .diag_substr = "batch payload pointer is not 16-byte aligned",
         },
         // Unaligned cmds pointer (+4 fails 8-byte alignment requirement)
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 1,
-            .cmds = cmds_buf[4..].ptr,
-            .cmds_len = 16,
-            .payload = null,
-            .payload_len = 0,
-            .sequence = 4,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 1,
+                .cmds = cmds_buf[4..].ptr,
+                .cmds_len = 16,
+                .payload = null,
+                .payload_len = 0,
+                .sequence = 4,
+            },
+            .diag_substr = "batch cmds pointer is not 8-byte aligned",
         },
         // cmds_len not a multiple of 8
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 1,
-            .cmds = cmds_buf.ptr,
-            .cmds_len = 12,
-            .payload = null,
-            .payload_len = 0,
-            .sequence = 5,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 1,
+                .cmds = cmds_buf.ptr,
+                .cmds_len = 12,
+                .payload = null,
+                .payload_len = 0,
+                .sequence = 5,
+            },
+            .diag_substr = "is not a multiple of 8",
         },
         // Non-zero cmd_count with empty cmds
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 1,
-            .cmds = null,
-            .cmds_len = 0,
-            .payload = null,
-            .payload_len = 0,
-            .sequence = 6,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 1,
+                .cmds = null,
+                .cmds_len = 0,
+                .payload = null,
+                .payload_len = 0,
+                .sequence = 6,
+            },
+            .diag_substr = "cmds_len is 0",
         },
         // Zero cmd_count with non-empty valid cmds (single no-op dispose reaches cmd_count check)
         .{
-            .struct_size = @sizeOf(abi.Batch),
-            .cmd_count = 0,
-            .cmds = @ptrCast(&dispose_cmd),
-            .cmds_len = @sizeOf(abi.CmdDisposeImage),
-            .payload = null,
-            .payload_len = 0,
-            .sequence = 7,
+            .batch = .{
+                .struct_size = @sizeOf(abi.Batch),
+                .cmd_count = 0,
+                .cmds = @ptrCast(&dispose_cmd),
+                .cmds_len = @sizeOf(abi.CmdDisposeImage),
+                .payload = null,
+                .payload_len = 0,
+                .sequence = 7,
+            },
+            .diag_substr = "batch cmd_count mismatch",
         },
     };
-    for (&bad_batches) |*b| {
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(b, .intermediate));
+    for (&bad_batches) |*tc| {
+        try fix.expectSubmitMalformed(&tc.batch, tc.diag_substr);
     }
 
     try fix.expectStillAlive();
@@ -1072,14 +1198,23 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
     errdefer fix.cleanupOnErr();
 
     // Unaligned and too-small/too-large hdr.size values.
-    const bad_sizes = [_]u32{ 0, 4, 7, 12, 15, 24, 0xFFFF_FFF8, 0xFFFF_FFFF };
-    for (bad_sizes) |sz| {
-        var cmd = abi.CmdDisposeImage{
+    const bad_sizes = [_]struct { sz: u32, diag_substr: []const u8 }{
+        .{ .sz = 0, .diag_substr = "command size smaller than header" },
+        .{ .sz = 4, .diag_substr = "command size smaller than header" },
+        .{ .sz = 7, .diag_substr = "command size smaller than header" },
+        .{ .sz = 12, .diag_substr = "command size is not 8-byte aligned" },
+        .{ .sz = 15, .diag_substr = "command size is not 8-byte aligned" },
+        .{ .sz = 24, .diag_substr = "command size exceeds remaining batch bytes" },
+        .{ .sz = 0xFFFF_FFF8, .diag_substr = "command size exceeds remaining batch bytes" },
+        .{ .sz = 0xFFFF_FFFF, .diag_substr = "command size is not 8-byte aligned" },
+    };
+    for (bad_sizes) |tc| {
+        var cmd: abi.CmdDisposeImage align(8) = .{
             .hdr = .{
                 .op = @backingInt(abi.Op.dispose_image),
                 .flags = 0,
                 .aux = 0,
-                .size = sz,
+                .size = tc.sz,
             },
             .id = 1,
             .reserved = 0,
@@ -1091,9 +1226,9 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
             .cmds_len = @sizeOf(abi.CmdDisposeImage),
             .payload = null,
             .payload_len = 0,
-            .sequence = sz,
+            .sequence = tc.sz,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+        try fix.expectSubmitMalformed(&batch, tc.diag_substr);
     }
 
     // Wrong exact sizes for every fixed-size opcode (padded with 8 extra trailing bytes so hdr.size <= remaining).
@@ -1119,7 +1254,7 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
             .payload_len = 0,
             .sequence = @backingInt(op),
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+        try fix.expectSubmitMalformed(&batch, "record size");
     }
 
     // SET_DAMAGE with DAMAGE_FULL must have size == 16 (extra trailing rect bytes must fail).
@@ -1128,7 +1263,7 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
             cmd: abi.CmdSetDamage,
             extra: abi.Rect,
         };
-        var dmg = BadFullDamage{
+        var dmg: BadFullDamage align(8) = .{
             .cmd = .{
                 .hdr = .{ .op = @backingInt(abi.Op.set_damage), .flags = 0, .aux = 0, .size = @sizeOf(BadFullDamage) },
                 .surface_id = 1,
@@ -1145,12 +1280,12 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
             .payload_len = 0,
             .sequence = 50,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+        try fix.expectSubmitMalformed(&batch, "SET_DAMAGE with DAMAGE_FULL must have size 16");
     }
 
     // Unknown pixel format in NEW_IMAGE.
     {
-        var cmd = abi.CmdNewImage{
+        var cmd: abi.CmdNewImage align(8) = .{
             .hdr = .{ .op = @backingInt(abi.Op.new_image), .flags = 0, .aux = 99, .size = @sizeOf(abi.CmdNewImage) },
             .id = 1,
             .width = 4,
@@ -1168,7 +1303,7 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
             .payload_len = 0,
             .sequence = 51,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+        try fix.expectSubmitMalformed(&batch, "unknown pixel format");
     }
 
     // cmd_count mismatch (both under-reported and over-reported) on a multi-command batch.
@@ -1178,15 +1313,16 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
     try bb.appendDisposeShader(100);
     var batch_low = bb.asBatch(52);
     batch_low.cmd_count = 1;
-    try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch_low, .intermediate));
+    try fix.expectSubmitMalformed(&batch_low, "batch cmd_count mismatch");
 
     var batch_high = bb.asBatch(53);
     batch_high.cmd_count = 3;
-    try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch_high, .intermediate));
+    try fix.expectSubmitMalformed(&batch_high, "batch cmd_count mismatch");
 
     // SET_VERTICES null / unaligned pointers with non-zero counts.
     // Note: unaligned pointers are written into raw bytes (as an FFI caller would) to avoid
-    // Zig's debug-mode @ptrFromInt alignment check on the test side.
+    // Zig's debug-mode @ptrFromInt alignment check on the test side; only real stack slices,
+    // null, or unaligned addresses are used so backend memory reads never see forged addresses.
     {
         const RawSetVertices = extern struct {
             hdr: abi.CmdHeader,
@@ -1198,47 +1334,61 @@ test "deterministic mutation: unaligned hdr.size, wrong record sizes, and cmd_co
         comptime std.debug.assert(@sizeOf(RawSetVertices) == @sizeOf(abi.CmdSetVertices));
 
         var unaligned_bytes: [16]u8 align(16) = @splat(0);
-        const bad_verts = [_]RawSetVertices{
+        const real_verts = [_]f32{ 0, 0, 1, 1 };
+        const bad_verts = [_]struct { cmd: RawSetVertices, diag_substr: []const u8 }{
             .{
-                .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
-                .vertices_addr = 0,
-                .indices_addr = 0,
-                .vertex_float_count = 4,
-                .index_count = 0,
+                .cmd = .{
+                    .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
+                    .vertices_addr = 0,
+                    .indices_addr = 0,
+                    .vertex_float_count = 4,
+                    .index_count = 0,
+                },
+                .diag_substr = "null vertices pointer",
             },
             .{
-                .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
-                .vertices_addr = 0,
-                .indices_addr = 0,
-                .vertex_float_count = 0,
-                .index_count = 3,
+                .cmd = .{
+                    .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
+                    .vertices_addr = @intFromPtr(&real_verts),
+                    .indices_addr = 0,
+                    .vertex_float_count = real_verts.len,
+                    .index_count = 3,
+                },
+                .diag_substr = "null indices pointer",
             },
             .{
-                .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
-                .vertices_addr = @intFromPtr(&unaligned_bytes) + 1,
-                .indices_addr = 0,
-                .vertex_float_count = 1,
-                .index_count = 0,
+                .cmd = .{
+                    .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
+                    .vertices_addr = @intFromPtr(&unaligned_bytes) + 1,
+                    .indices_addr = 0,
+                    .vertex_float_count = 1,
+                    .index_count = 0,
+                },
+                .diag_substr = "unaligned vertices pointer",
             },
             .{
-                .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
-                .vertices_addr = 0,
-                .indices_addr = @intFromPtr(&unaligned_bytes) + 2,
-                .vertex_float_count = 0,
-                .index_count = 1,
+                .cmd = .{
+                    .hdr = .{ .op = @backingInt(abi.Op.set_vertices), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetVertices) },
+                    .vertices_addr = @intFromPtr(&real_verts),
+                    .indices_addr = @intFromPtr(&unaligned_bytes) + 2,
+                    .vertex_float_count = real_verts.len,
+                    .index_count = 1,
+                },
+                .diag_substr = "unaligned indices pointer",
             },
         };
-        for (&bad_verts, 0..) |*vcmd, idx| {
+        for (&bad_verts, 0..) |*tc, idx| {
+            var vcmd: RawSetVertices align(8) = tc.cmd;
             const batch = abi.Batch{
                 .struct_size = @sizeOf(abi.Batch),
                 .cmd_count = 1,
-                .cmds = @ptrCast(vcmd),
+                .cmds = @ptrCast(&vcmd),
                 .cmds_len = @sizeOf(abi.CmdSetVertices),
                 .payload = null,
                 .payload_len = 0,
                 .sequence = 60 + idx,
             };
-            try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+            try fix.expectSubmitMalformed(&batch, tc.diag_substr);
         }
     }
 
@@ -1266,15 +1416,15 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
         cmd: abi.CmdWritePixels,
         reg: abi.PixelsRegion,
     };
-    const wp_overflow_cases = [_]struct { off: u32, len: u32 }{
-        .{ .off = 0xFFFF_FFF0, .len = 0x20 },
-        .{ .off = 0xFFFF_FFF0, .len = 0xFFFF_FFFF },
-        .{ .off = 0x8000_0000, .len = 0x8000_0010 },
-        .{ .off = 0, .len = 0xFFFF_FFFF },
-        .{ .off = 8, .len = 16 }, // unaligned payload_offset
+    const wp_overflow_cases = [_]struct { off: u32, len: u32, diag_substr: []const u8 }{
+        .{ .off = 0xFFFF_FFF0, .len = 0x20, .diag_substr = "WRITE_PIXELS payload slice out of bounds" },
+        .{ .off = 0xFFFF_FFF0, .len = 0xFFFF_FFFF, .diag_substr = "WRITE_PIXELS payload slice out of bounds" },
+        .{ .off = 0x8000_0000, .len = 0x8000_0010, .diag_substr = "WRITE_PIXELS payload slice out of bounds" },
+        .{ .off = 0, .len = 0xFFFF_FFFF, .diag_substr = "WRITE_PIXELS payload slice out of bounds" },
+        .{ .off = 8, .len = 16, .diag_substr = "WRITE_PIXELS payload_offset not 16-byte aligned" },
     };
     for (wp_overflow_cases, 0..) |tc, idx| {
-        var rec = WriteRec{
+        var rec: WriteRec align(8) = .{
             .cmd = .{
                 .hdr = .{ .op = @backingInt(abi.Op.write_pixels), .flags = 0, .aux = 0, .size = @sizeOf(WriteRec) },
                 .image_id = 1,
@@ -1295,7 +1445,7 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
             .payload_len = payload.len,
             .sequence = 10 + idx,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+        try fix.expectSubmitMalformed(&batch, tc.diag_substr);
     }
 
     // 2. DRAW_TRIANGLES: internal_offset / user_offset + bytes u32 overflow and bad versions/alignment.
@@ -1309,26 +1459,27 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
         usr_off: u32,
         usr_dwords: u32,
         usr_ver: u64,
+        diag_substr: []const u8,
     }{
         // internal_offset + 288 wraps u32 to 0x110 (which is < payload.len = 512!)
-        .{ .int_off = 0xFFFF_FFF0, .int_ver = 1, .usr_off = 0, .usr_dwords = 0, .usr_ver = 0 },
+        .{ .int_off = 0xFFFF_FFF0, .int_ver = 1, .usr_off = 0, .usr_dwords = 0, .usr_ver = 0, .diag_substr = "internal uniform block out of payload bounds" },
         // internal_offset unaligned
-        .{ .int_off = 4, .int_ver = 1, .usr_off = 0, .usr_dwords = 0, .usr_ver = 0 },
+        .{ .int_off = 4, .int_ver = 1, .usr_off = 0, .usr_dwords = 0, .usr_ver = 0, .diag_substr = "internal_offset not 16-byte aligned" },
         // internal_version == 0
-        .{ .int_off = 0, .int_ver = 0, .usr_off = 0, .usr_dwords = 0, .usr_ver = 0 },
+        .{ .int_off = 0, .int_ver = 0, .usr_off = 0, .usr_dwords = 0, .usr_ver = 0, .diag_substr = "internal_version must not be 0" },
         // user_offset + user_dwords*4 wraps u32 to 0x30 (< payload.len!)
-        .{ .int_off = 0, .int_ver = 1, .usr_off = 0xFFFF_FFF0, .usr_dwords = 16, .usr_ver = 1 },
+        .{ .int_off = 0, .int_ver = 1, .usr_off = 0xFFFF_FFF0, .usr_dwords = 16, .usr_ver = 1, .diag_substr = "user uniform block out of payload bounds" },
         // user_offset + max_user_uniform_dwords*4 wraps u32 to 0
-        .{ .int_off = 0, .int_ver = 1, .usr_off = 0xFFFF_0000, .usr_dwords = abi.max_user_uniform_dwords, .usr_ver = 1 },
+        .{ .int_off = 0, .int_ver = 1, .usr_off = 0xFFFF_0000, .usr_dwords = abi.max_user_uniform_dwords, .usr_ver = 1, .diag_substr = "user uniform block out of payload bounds" },
         // user_dwords exceeds max_user_uniform_dwords
-        .{ .int_off = 0, .int_ver = 1, .usr_off = 0, .usr_dwords = abi.max_user_uniform_dwords + 1, .usr_ver = 1 },
+        .{ .int_off = 0, .int_ver = 1, .usr_off = 0, .usr_dwords = abi.max_user_uniform_dwords + 1, .usr_ver = 1, .diag_substr = "user_dwords exceeds limit" },
         // user_dwords > 0 with user_version == 0
-        .{ .int_off = 0, .int_ver = 1, .usr_off = 0, .usr_dwords = 4, .usr_ver = 0 },
+        .{ .int_off = 0, .int_ver = 1, .usr_off = 0, .usr_dwords = 4, .usr_ver = 0, .diag_substr = "user_version must not be 0" },
         // user_offset unaligned
-        .{ .int_off = 0, .int_ver = 1, .usr_off = 8, .usr_dwords = 4, .usr_ver = 1 },
+        .{ .int_off = 0, .int_ver = 1, .usr_off = 8, .usr_dwords = 4, .usr_ver = 1, .diag_substr = "user_offset not 16-byte aligned" },
     };
     for (draw_overflow_cases, 0..) |tc, idx| {
-        var rec = DrawRec{
+        var rec: DrawRec align(8) = .{
             .cmd = defaultDrawCmd(1, 1, .{ 0, 0, 0, 0 }, tc.int_off),
             .reg = .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 }, .index_count = 0, .reserved = 0 },
         };
@@ -1347,14 +1498,14 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
             .payload_len = payload.len,
             .sequence = 30 + idx,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&batch, .intermediate));
+        try fix.expectSubmitMalformed(&batch, tc.diag_substr);
     }
 
     // 3. Variable-length record count multiplication overflow (if computed in u32 instead of u64,
     //    count * sizeof(Elem) would wrap back to 0 and falsely match hdr.size == @sizeOf(Cmd)!).
     {
         // 0x1000_0000 * 16 == 0 mod 2^32
-        var dmg = abi.CmdSetDamage{
+        var dmg: abi.CmdSetDamage align(8) = .{
             .hdr = .{ .op = @backingInt(abi.Op.set_damage), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdSetDamage) },
             .surface_id = 1,
             .count = 0x1000_0000,
@@ -1368,10 +1519,10 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
             .payload_len = 0,
             .sequence = 50,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&b1, .intermediate));
+        try fix.expectSubmitMalformed(&b1, "SET_DAMAGE size does not match rect count");
 
         // 0x2000_0000 * 24 == 0 mod 2^32 (WritePixels)
-        var wp = abi.CmdWritePixels{
+        var wp: abi.CmdWritePixels align(8) = .{
             .hdr = .{ .op = @backingInt(abi.Op.write_pixels), .flags = 0, .aux = 0, .size = @sizeOf(abi.CmdWritePixels) },
             .image_id = 1,
             .count = 0x2000_0000,
@@ -1385,10 +1536,10 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
             .payload_len = 0,
             .sequence = 51,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&b2, .intermediate));
+        try fix.expectSubmitMalformed(&b2, "WRITE_PIXELS size does not match region count");
 
         // 0x2000_0000 * 24 == 0 mod 2^32 (DrawTriangles)
-        var dt = defaultDrawCmd(1, 1, .{ 0, 0, 0, 0 }, 0);
+        var dt: abi.CmdDrawTriangles align(8) = defaultDrawCmd(1, 1, .{ 0, 0, 0, 0 }, 0);
         dt.region_count = 0x2000_0000;
         const b3 = abi.Batch{
             .struct_size = @sizeOf(abi.Batch),
@@ -1399,7 +1550,7 @@ test "deterministic mutation: payload_offset + payload_len u32/u64 and count ari
             .payload_len = payload.len,
             .sequence = 52,
         };
-        try std.testing.expectEqual(abi.Status.err_malformed_batch, fix.submit(&b3, .intermediate));
+        try fix.expectSubmitMalformed(&b3, "DRAW_TRIANGLES size does not match region_count");
     }
 
     try fix.expectStillAlive();
@@ -1617,8 +1768,13 @@ test "deterministic PRNG mutation campaign on golden seed leaves zero leaks" {
     var prng = std.Random.DefaultPrng.init(0x6675_7A7A_3230_3236);
     const rng = prng.random();
 
+    const safe_verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const safe_indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
+
     const cmds_work = try gpa.alignedAlloc(u8, .@"16", parts.cmds.len);
     defer gpa.free(cmds_work);
+    const cmds_dev = try gpa.alignedAlloc(u8, .@"16", parts.cmds.len);
+    defer gpa.free(cmds_dev);
     const payload_work = try gpa.alignedAlloc(u8, .@"16", parts.payload.len);
     defer gpa.free(payload_work);
 
@@ -1651,6 +1807,10 @@ test "deterministic PRNG mutation campaign on golden seed leaves zero leaks" {
         else
             parts.cmd_count;
 
+        // Normalize reachable OP_SET_VERTICES pointers so no forged non-null aligned address
+        // can be dereferenced while null/unaligned pointer error paths remain intact.
+        sanitizeSetVertices(cmds_work[0..cmd_len], &safe_verts, &safe_indices);
+
         const batch = abi.Batch{
             .struct_size = @sizeOf(abi.Batch),
             .cmd_count = cmd_count,
@@ -1667,11 +1827,41 @@ test "deterministic PRNG mutation campaign on golden seed leaves zero leaks" {
         var err_buf: [256]u8 = undefined;
         var diag = Diag.init(&err_buf, err_buf.len);
         _ = replayer.replayWithState(&noop, &batch, &vv, &diag) catch {};
+
+        // Submit through the real C ABI NullDeviceFixture and assert zero leaks on teardown.
+        @memcpy(cmds_dev[0..cmd_len], cmds_work[0..cmd_len]);
+        clampNullBackendAllocs(cmds_dev[0..cmd_len]);
+        const dev_batch = abi.Batch{
+            .struct_size = @sizeOf(abi.Batch),
+            .cmd_count = cmd_count,
+            .cmds = if (cmd_len == 0) null else cmds_dev.ptr,
+            .cmds_len = cmd_len,
+            .payload = if (pay_len == 0) null else payload_work.ptr,
+            .payload_len = pay_len,
+            .sequence = iter,
+        };
+
+        var fix = try NullDeviceFixture.create();
+        errdefer fix.cleanupOnErr();
+        try std.testing.expectEqual(abi.Status.ok, fix.createSurface(10));
+        try std.testing.expectEqual(abi.Status.ok, fix.createShader(7));
+        const mode: abi.FlushMode = switch (iter % 3) {
+            0 => .intermediate,
+            1 => .end_frame,
+            else => .present,
+        };
+        const st = fix.submit(&dev_batch, mode);
+        try std.testing.expect(st != abi.Status.err_device_lost);
+        try std.testing.expect(st != abi.Status.err_leak_detected);
+        try fix.expectStillAlive();
+        try fix.destroyExpectClean();
     }
 }
 
 fn fuzzRawReplayerOne(_: void, smith: *std.testing.Smith) anyerror!void {
     const parts = parseGoldenBatch();
+    const safe_verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const safe_indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
     var cmds_storage: [1024]u8 align(16) = @splat(0);
     var payload_storage: [1024]u8 align(16) = @splat(0);
 
@@ -1698,25 +1888,48 @@ fn fuzzRawReplayerOne(_: void, smith: *std.testing.Smith) anyerror!void {
                 payload_storage[pos] = smith.value(u8);
             }
         }
-        if (smith.value(bool)) cmds_len = smith.valueRangeAtMost(u32, 0, @intCast(cmds_len));
-        if (smith.value(bool)) payload_len = smith.valueRangeAtMost(u32, 0, @intCast(payload_len));
-        if (smith.value(bool)) cmd_count = smith.valueRangeAtMost(u32, 0, 24);
+        if (smith.valueRangeAtMost(u8, 0, 7) == 0) {
+            cmds_len = smith.valueRangeAtMost(u32, 0, @intCast(cmds_len));
+        }
+        if (smith.valueRangeAtMost(u8, 0, 7) == 0) {
+            payload_len = smith.valueRangeAtMost(u32, 0, @intCast(payload_len));
+        }
+        if (smith.valueRangeAtMost(u8, 0, 7) == 0) {
+            cmd_count = smith.valueRangeAtMost(u32, 0, 24);
+        }
     } else {
         cmds_len = smith.slice(&cmds_storage);
         payload_len = smith.slice(&payload_storage);
         cmd_count = smith.valueRangeAtMost(u32, 0, 32);
     }
 
-    const cmds_align_off: usize = smith.valueRangeAtMost(u8, 0, 7);
-    const pay_align_off: usize = smith.valueRangeAtMost(u8, 0, 15);
-    const bad_struct_size = smith.value(bool);
+    // Keep >90% of inputs validly aligned with valid struct_size and 8-byte-multiple cmds_len
+    // so fuzzing concentrates inside the command decoding loop rather than early header rejects.
+    const bad_struct_size = smith.valueRangeAtMost(u8, 0, 99) < 2;
+    const cmds_align_off: usize = if (smith.valueRangeAtMost(u8, 0, 99) < 2)
+        smith.valueRangeAtMost(u8, 1, 7)
+    else
+        0;
+    const pay_align_off: usize = if (smith.valueRangeAtMost(u8, 0, 99) < 2)
+        smith.valueRangeAtMost(u8, 1, 15)
+    else
+        0;
+    if (smith.valueRangeAtMost(u8, 0, 99) >= 2) {
+        cmds_len &= ~@as(usize, 7);
+    }
 
+    const effective_cmds_align_off: usize = if (cmds_align_off < cmds_storage.len and cmds_len <= cmds_storage.len - cmds_align_off)
+        cmds_align_off
+    else
+        0;
     const cmds_ptr: ?[*]const u8 = if (cmds_len == 0 and smith.value(bool))
         null
-    else if (cmds_align_off < cmds_storage.len and cmds_len <= cmds_storage.len - cmds_align_off)
-        cmds_storage[cmds_align_off..].ptr
     else
-        &cmds_storage;
+        cmds_storage[effective_cmds_align_off..].ptr;
+
+    if (cmds_ptr != null and effective_cmds_align_off == 0) {
+        sanitizeSetVertices(cmds_storage[0..cmds_len], &safe_verts, &safe_indices);
+    }
 
     const pay_ptr: ?[*]const u8 = if (payload_len == 0 and smith.value(bool))
         null
@@ -1861,10 +2074,14 @@ fn fuzzStructuredDeviceOne(_: void, smith: *std.testing.Smith) anyerror!void {
                 7 => try bb.appendDisposeShader(smith.valueRangeAtMost(u32, 0, 3)),
                 8 => try bb.appendDisposeSurface(smith.valueRangeAtMost(u32, 0, 3)),
                 else => {
-                    // Intentionally malformed header record
+                    // Intentionally malformed header record: exclude OP_SET_VERTICES (1) so
+                    // adjacent record bytes can never be reinterpreted as forged vertex/index
+                    // host pointers.
+                    var raw_op = smith.value(u8);
+                    if (raw_op == @intFromEnum(abi.Op.set_vertices)) raw_op = 0;
                     try bb.appendStruct(abi.CmdDisposeImage{
                         .hdr = .{
-                            .op = smith.value(u8),
+                            .op = raw_op,
                             .flags = 0,
                             .aux = smith.value(u16),
                             .size = smith.valueRangeAtMost(u32, 0, 32),
@@ -1885,6 +2102,9 @@ fn fuzzStructuredDeviceOne(_: void, smith: *std.testing.Smith) anyerror!void {
             } else {
                 batch.cmd_count = smith.valueRangeAtMost(u32, 0, batch.cmd_count + 3);
             }
+        }
+        if (batch.cmds != null and batch.cmds_len > 0) {
+            sanitizeSetVertices(bb.cmds.items[0..@intCast(batch.cmds_len)], &verts, &indices);
         }
 
         const mode: abi.FlushMode = switch (smith.valueRangeAtMost(u8, 0, 2)) {

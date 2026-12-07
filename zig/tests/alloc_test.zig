@@ -127,8 +127,8 @@ const FixedBatchBuf = struct {
                 .aux = 0,
                 .size = @sizeOf(abi.CmdSetVertices),
             },
-            .vertices = verts.ptr,
-            .indices = indices.ptr,
+            .vertices = if (verts.len == 0) null else verts.ptr,
+            .indices = if (indices.len == 0) null else indices.ptr,
             .vertex_float_count = @intCast(verts.len),
             .index_count = @intCast(indices.len),
         });
@@ -600,11 +600,6 @@ test "golden batch_v1.bin replay on null backend has zero leaks under checkAllAl
 }
 
 test "null backend remains usable after recoverable mid-batch OOM and frees all memory" {
-    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
-        .resize_fail_index = 0,
-    });
-    const gpa = failing.allocator();
-
     const opts = abi.DeviceOptions{
         .struct_size = @sizeOf(abi.DeviceOptions),
         .abi_version = abi.driver_abi_version,
@@ -616,42 +611,92 @@ test "null backend remains usable after recoverable mid-batch OOM and frees all 
         .main_thread_mode = 0,
         .reserved = .{ 0, 0 },
     };
-    var caps: abi.DriverCaps = undefined;
-    var diag = Diag.none();
 
-    const be = try null_backend.Backend.init(gpa, &opts, &caps, &diag);
-    defer {
-        be.deinit();
-        std.debug.assert(failing.allocated_bytes == failing.freed_bytes);
+    var oom_points_tested: usize = 0;
+    var fail_offset: usize = 0;
+    while (true) : (fail_offset += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+        const gpa = failing.allocator();
+        var caps: abi.DriverCaps = undefined;
+        var diag = Diag.none();
+
+        const be = try null_backend.Backend.init(gpa, &opts, &caps, &diag);
+        errdefer be.deinit();
+
+        // Create image 1 cleanly before arming OOM.
+        try be.newImage(1, 4, 4, 8, 8, .rgba8, &diag);
+
+        // Arm OOM at `fail_offset` allocations into newImage(20, ...) and disable in-place
+        // resize/remap so HandleTable growth always hits alloc and both pixels + images.put
+        // failure points are deterministically exercised.
+        failing.fail_index = failing.alloc_index + fail_offset;
+        failing.resize_fail_index = failing.resize_index;
+
+        var bb = FixedBatchBuf{};
+        bb.appendNewImage(20, 8, 8, 16, 16, .rgba8);
+        const oom_batch = bb.asBatch(1);
+        var vv = false;
+        try be.beginBatch(&diag);
+        const replay_res = replayer.replayWithState(be, &oom_batch, &vv, &diag);
+
+        // Restore both alloc and resize failure indices before recovery and teardown.
+        failing.fail_index = std.math.maxInt(usize);
+        failing.resize_fail_index = std.math.maxInt(usize);
+
+        if (replay_res) |_| {
+            var res: abi.SubmitResult = undefined;
+            try be.endBatch(.end_frame, &res, &diag);
+
+            var dispose_bb = FixedBatchBuf{};
+            dispose_bb.appendDisposeImage(1);
+            dispose_bb.appendDisposeImage(20);
+            const dispose_batch = dispose_bb.asBatch(2);
+            try be.beginBatch(&diag);
+            try replayer.replayWithState(be, &dispose_batch, &vv, &diag);
+            try be.endBatch(.end_frame, &res, &diag);
+
+            var st: abi.DebugStats = undefined;
+            be.stats(&st);
+            try std.testing.expectEqual(@as(u64, 0), st.live_images);
+
+            be.deinit();
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            oom_points_tested += 1;
+
+            // Recoverable OOM during replay must NOT latch device-lost.
+            try std.testing.expect(!be.abortBatch());
+            try std.testing.expect(!be.isDeviceLost());
+
+            // Existing live image 1 must remain intact and image 20 must not be registered.
+            var st_mid: abi.DebugStats = undefined;
+            be.stats(&st_mid);
+            try std.testing.expectEqual(@as(u64, 1), st_mid.live_images);
+
+            // Recovery: retry creating image 20 and dispose all live images cleanly.
+            var retry_bb = FixedBatchBuf{};
+            retry_bb.appendNewImage(20, 8, 8, 16, 16, .rgba8);
+            retry_bb.appendDisposeImage(1);
+            retry_bb.appendDisposeImage(20);
+            const retry_batch = retry_bb.asBatch(2);
+            var res: abi.SubmitResult = undefined;
+            try be.beginBatch(&diag);
+            try replayer.replayWithState(be, &retry_batch, &vv, &diag);
+            try be.endBatch(.end_frame, &res, &diag);
+
+            var st: abi.DebugStats = undefined;
+            be.stats(&st);
+            try std.testing.expectEqual(@as(u64, 0), st.live_images);
+
+            be.deinit();
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            try std.testing.expectEqual(failing.allocations, failing.deallocations);
+        }
     }
 
-    // Create image 1 cleanly before arming OOM.
-    try be.newImage(1, 4, 4, 8, 8, .rgba8, &diag);
-
-    // Arm OOM on the very next allocation (the pixel buffer or table growth for image 20).
-    failing.fail_index = failing.alloc_index;
-
-    var bb = FixedBatchBuf{};
-    bb.appendNewImage(20, 8, 8, 16, 16, .rgba8);
-    const oom_batch = bb.asBatch(1);
-    var vv = false;
-    try be.beginBatch(&diag);
-    try std.testing.expectError(error.OutOfMemory, replayer.replayWithState(be, &oom_batch, &vv, &diag));
-    // Recoverable OOM during replay must NOT latch device-lost.
-    try std.testing.expect(!be.abortBatch());
-    try std.testing.expect(!be.isDeviceLost());
-
-    // Disarm OOM: existing live image 1 must remain intact and disposable without leaks.
-    failing.fail_index = std.math.maxInt(usize);
-    var dispose_bb = FixedBatchBuf{};
-    dispose_bb.appendDisposeImage(1);
-    const dispose_batch = dispose_bb.asBatch(2);
-    var res: abi.SubmitResult = undefined;
-    try be.beginBatch(&diag);
-    try replayer.replayWithState(be, &dispose_batch, &vv, &diag);
-    try be.endBatch(.end_frame, &res, &diag);
-
-    var st: abi.DebugStats = undefined;
-    be.stats(&st);
-    try std.testing.expectEqual(@as(u64, 0), st.live_images);
+    // Both allocation sites inside newImage (pixels + images.put table growth) must be exercised.
+    try std.testing.expect(oom_points_tested >= 2);
 }

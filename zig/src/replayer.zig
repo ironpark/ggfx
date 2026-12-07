@@ -17,6 +17,24 @@ pub const DrawCall = struct {
     regions: []align(4) const abi.DrawRegion,
 };
 
+/// Unchecked wire representation of `abi.CmdSetVertices` with integer address fields so
+/// unaligned FFI addresses are validated before constructing aligned typed pointers.
+const RawCmdSetVertices = extern struct {
+    hdr: abi.CmdHeader,
+    vertices_addr: usize,
+    indices_addr: usize,
+    vertex_float_count: u32,
+    index_count: u32,
+};
+
+comptime {
+    std.debug.assert(@sizeOf(RawCmdSetVertices) == @sizeOf(abi.CmdSetVertices));
+    std.debug.assert(@offsetOf(RawCmdSetVertices, "vertices_addr") == @offsetOf(abi.CmdSetVertices, "vertices"));
+    std.debug.assert(@offsetOf(RawCmdSetVertices, "indices_addr") == @offsetOf(abi.CmdSetVertices, "indices"));
+    std.debug.assert(@offsetOf(RawCmdSetVertices, "vertex_float_count") == @offsetOf(abi.CmdSetVertices, "vertex_float_count"));
+    std.debug.assert(@offsetOf(RawCmdSetVertices, "index_count") == @offsetOf(abi.CmdSetVertices, "index_count"));
+}
+
 fn fail(diag: *Diag, cmd_idx: u32, op_name: []const u8, byte_off: usize, msg: []const u8) Error {
     diag.print("op #{d} ({s}) at byte {d}: {s}", .{ cmd_idx, op_name, byte_off, msg });
     return error.MalformedBatch;
@@ -113,23 +131,29 @@ pub fn replayWithState(be: anytype, batch: *const abi.Batch, vertices_valid: ?*b
                 if (hdr.size != @sizeOf(abi.CmdSetVertices)) {
                     return fail(diag, cmd_idx, op_name, offset, "invalid SET_VERTICES record size");
                 }
-                const cmd: *const abi.CmdSetVertices = @ptrCast(rec_ptr);
+                const cmd: *const RawCmdSetVertices = @ptrCast(rec_ptr);
                 const verts: []const f32 = if (cmd.vertex_float_count == 0)
                     &.{}
                 else blk: {
-                    const p = cmd.vertices orelse return fail(diag, cmd_idx, op_name, offset, "null vertices pointer");
-                    if (@intFromPtr(p) % @alignOf(f32) != 0) {
+                    if (cmd.vertices_addr == 0) {
+                        return fail(diag, cmd_idx, op_name, offset, "null vertices pointer");
+                    }
+                    if (cmd.vertices_addr % @alignOf(f32) != 0) {
                         return fail(diag, cmd_idx, op_name, offset, "unaligned vertices pointer");
                     }
+                    const p: [*]const f32 = @ptrFromInt(cmd.vertices_addr);
                     break :blk p[0..cmd.vertex_float_count];
                 };
                 const idxs: []const u32 = if (cmd.index_count == 0)
                     &.{}
                 else blk: {
-                    const p = cmd.indices orelse return fail(diag, cmd_idx, op_name, offset, "null indices pointer");
-                    if (@intFromPtr(p) % @alignOf(u32) != 0) {
+                    if (cmd.indices_addr == 0) {
+                        return fail(diag, cmd_idx, op_name, offset, "null indices pointer");
+                    }
+                    if (cmd.indices_addr % @alignOf(u32) != 0) {
                         return fail(diag, cmd_idx, op_name, offset, "unaligned indices pointer");
                     }
+                    const p: [*]const u32 = @ptrFromInt(cmd.indices_addr);
                     break :blk p[0..cmd.index_count];
                 };
                 try be.setVertices(verts, idxs, diag);
