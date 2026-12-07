@@ -36,6 +36,10 @@ const Image = struct {
     state: d3d12.D3D12_RESOURCE_STATES,
     cpu_srv: ?descriptors.CpuDescriptorSlot,
     cpu_rtv: ?descriptors.CpuDescriptorSlot,
+    depth_resource: ?*d3d12.ID3D12Resource = null,
+    cpu_dsv: ?descriptors.CpuDescriptorSlot = null,
+    pending_depth_clear: bool = false,
+    clear_depth_val: f32 = 1.0,
 
     fn dxgiFormat(self: *const Image) dxgi.DXGI_FORMAT {
         if (self.is_screen) return dxgi.DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -43,6 +47,10 @@ const Image = struct {
             .rgba8 => dxgi.DXGI_FORMAT_R8G8B8A8_UNORM,
             .a8 => dxgi.DXGI_FORMAT_R8_UNORM,
         };
+    }
+
+    inline fn hasDepth(self: *const Image) bool {
+        return !self.is_screen and self.cpu_dsv != null;
     }
 };
 
@@ -62,13 +70,30 @@ const DeferredImage = struct {
     resource: ?*d3d12.ID3D12Resource,
     cpu_srv: ?descriptors.CpuDescriptorSlot,
     cpu_rtv: ?descriptors.CpuDescriptorSlot,
+    depth_resource: ?*d3d12.ID3D12Resource = null,
+    cpu_dsv: ?descriptors.CpuDescriptorSlot = null,
+};
+
+const FrameSlot = struct {
+    index: usize = 0,
+    cmd_allocator: ?*d3d12.ID3D12CommandAllocator = null,
+    allocator_needs_reset: bool = false,
+    submitted_serial: u64 = 0,
+    ready: bool = true,
+    upload_ring: upload.UploadRing = .{},
+    deferred_images: std.ArrayList(DeferredImage) = .empty,
+    deferred_shaders: std.ArrayList(pipeline.Shader) = .empty,
 };
 
 const Surface = struct {
     hwnd: win32.HWND,
     swapchain: ?swapchain_mod.SwapChain = null,
     screen_image_id: u32 = 0,
+    screen_width: u32 = 0,
+    screen_height: u32 = 0,
     drawn: bool = false,
+    window_state: std.atomic.Value(u32) = .init(0),
+    shrink_check_pending: std.atomic.Value(bool) = .init(false),
 
     fn deinit(self: *Surface) void {
         if (self.swapchain) |*sc| {
@@ -116,25 +141,28 @@ pub const Backend = struct {
 
     frames_in_flight: u32,
     frame_index: usize = 0,
-    cmd_allocators: [max_frames]?*d3d12.ID3D12CommandAllocator = @splat(null),
-    allocator_needs_reset: [max_frames]bool = @splat(false),
+    /// Per-frame-in-flight resources. All operational paths MUST obtain the active slot via
+    /// `readySlot(diag)` so deferred fence waits and slot reclamation are never bypassed.
+    slots_unguarded: [max_frames]FrameSlot = @splat(.{}),
     cmd_list: *d3d12.ID3D12GraphicsCommandList,
     cmd_list_open: bool = false,
     cmd_list_has_work: bool = false,
 
-    fences: [max_frames]?*d3d12.ID3D12Fence = @splat(null),
-    fence_values: [max_frames]u64 = @splat(0),
+    // Monotonic GPU submission serial timeline across all command list submissions and slots.
+    timeline_fence: *d3d12.ID3D12Fence,
+    last_submitted_serial: u64 = 0,
+    last_completed_serial: u64 = 0,
     fence_event: win32.HANDLE,
 
     // Subsystems
     descriptors: descriptors.DescriptorManager,
     pipelines: pipeline.PipelineCache,
-    upload_rings: [max_frames]upload.UploadRing = @splat(.{}),
     dummy_cbv_buf: *d3d12.ID3D12Resource,
     dummy_cbv_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS,
 
-    // Active GPU-mapped shared upload arena (zero-copy writePixels & CBVs)
-    shared_upload: ?upload.MappedUploadBuffer = null,
+    // Active GPU-mapped shared upload arena (zero-copy writePixels, CBVs, and shared VB/IB)
+    shared_upload: ?upload.TrackedSharedBuffer = null,
+    retired_shared: upload.SharedRetireList = .{},
     shared_pool: upload.SharedArenaPool = .{},
     shared_arena_id: u32 = 0,
     readback: upload.ReadbackBuffer = .{},
@@ -142,6 +170,7 @@ pub const Backend = struct {
     // Resource state undo logs for rolling back uncommitted transitions on abortBatch.
     img_state_undo: std.ArrayList(ImgStateUndo) = .empty,
     surf_state_undo: std.ArrayList(SurfStateUndo) = .empty,
+    depth_clear_undo: std.ArrayList(u32) = .empty,
 
     // Resource handle tables
     images: handles.HandleTable(Image) = .{},
@@ -149,10 +178,6 @@ pub const Backend = struct {
     surfaces: handles.SurfaceTable(*Surface) = .{},
     surfaces_lock: sync.Mutex = .{},
     present_snapshot: std.ArrayList(*Surface) = .empty,
-
-    // Deferred disposal queues (reclaimed once corresponding frame fence completes)
-    deferred_images: [max_frames]std.ArrayList(DeferredImage) = @splat(.empty),
-    deferred_shaders: [max_frames]std.ArrayList(pipeline.Shader) = @splat(.empty),
 
     // Active vertex/index buffer views for current batch
     active_vbv: d3d12.D3D12_VERTEX_BUFFER_VIEW = .{},
@@ -165,6 +190,7 @@ pub const Backend = struct {
     cache: state_cache.BindCache = .{},
     invariants_set: bool = false,
     bound_rtv: usize = 0,
+    bound_dsv: usize = 0,
     bound_vbv: d3d12.D3D12_VERTEX_BUFFER_VIEW = .{},
     bound_ibv: d3d12.D3D12_INDEX_BUFFER_VIEW = .{},
     bound_internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = 0,
@@ -304,25 +330,29 @@ pub const Backend = struct {
         const cmd_queue = cmd_queue_opt.?;
         errdefer _ = cmd_queue.release();
 
-        var cmd_allocators: [max_frames]?*d3d12.ID3D12CommandAllocator = @splat(null);
-        errdefer for (&cmd_allocators) |*a| com.safeRelease(a);
-
-        var fences: [max_frames]?*d3d12.ID3D12Fence = @splat(null);
-        errdefer for (&fences) |*f| com.safeRelease(f);
+        var slots: [max_frames]FrameSlot = @splat(.{});
+        for (&slots, 0..) |*s, idx| {
+            s.index = idx;
+        }
+        errdefer for (&slots) |*s| com.safeRelease(&s.cmd_allocator);
 
         var fi: u32 = 0;
         while (fi < frames_in_flight) : (fi += 1) {
-            const ca_hr = device.createCommandAllocator(d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, &cmd_allocators[fi]);
-            if (win32.failed(ca_hr) or cmd_allocators[fi] == null) {
+            const ca_hr = device.createCommandAllocator(d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, &slots[fi].cmd_allocator);
+            if (win32.failed(ca_hr) or slots[fi].cmd_allocator == null) {
                 diag.print("directx: CreateCommandAllocator failed (0x{x:0>8})", .{win32.hrHex(ca_hr)});
                 return win32.hrToError(ca_hr);
             }
-            const fn_hr = device.createFence(0, d3d12.D3D12_FENCE_FLAG_NONE, &fences[fi]);
-            if (win32.failed(fn_hr) or fences[fi] == null) {
-                diag.print("directx: CreateFence failed (0x{x:0>8})", .{win32.hrHex(fn_hr)});
-                return win32.hrToError(fn_hr);
-            }
         }
+
+        var timeline_fence_opt: ?*d3d12.ID3D12Fence = null;
+        const fn_hr = device.createFence(0, d3d12.D3D12_FENCE_FLAG_NONE, &timeline_fence_opt);
+        if (win32.failed(fn_hr) or timeline_fence_opt == null) {
+            diag.print("directx: CreateFence failed (0x{x:0>8})", .{win32.hrHex(fn_hr)});
+            return win32.hrToError(fn_hr);
+        }
+        const timeline_fence = timeline_fence_opt.?;
+        errdefer _ = timeline_fence.release();
 
         const fence_event = win32.createEvent() orelse {
             diag.set("directx: CreateEventExW failed");
@@ -334,7 +364,7 @@ pub const Backend = struct {
         const cl_hr = device.createCommandList(
             0,
             d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT,
-            cmd_allocators[0].?,
+            slots[0].cmd_allocator.?,
             null,
             &cmd_list_opt,
         );
@@ -397,9 +427,9 @@ pub const Backend = struct {
             .device = device,
             .cmd_queue = cmd_queue,
             .frames_in_flight = frames_in_flight,
-            .cmd_allocators = cmd_allocators,
+            .slots_unguarded = slots,
             .cmd_list = cmd_list,
-            .fences = fences,
+            .timeline_fence = timeline_fence,
             .fence_event = fence_event,
             .descriptors = desc_mgr,
             .pipelines = pipe_cache,
@@ -414,7 +444,8 @@ pub const Backend = struct {
         caps.flags = abi.cap_flips_y |
             abi.cap_needs_clearing_screen |
             abi.cap_shared_upload_arena |
-            abi.cap_supports_a8;
+            abi.cap_supports_a8 |
+            abi.cap_supports_3d;
         if (supports_dcomp) {
             caps.flags |= abi.cap_direct_composition;
         }
@@ -469,8 +500,8 @@ pub const Backend = struct {
         // Drain all deferred disposal queues across every frame slot.
         for (0..max_frames) |f| {
             self.releaseDeferredForFrame(f);
-            self.deferred_images[f].deinit(gpa);
-            self.deferred_shaders[f].deinit(gpa);
+            self.slots_unguarded[f].deferred_images.deinit(gpa);
+            self.slots_unguarded[f].deferred_shaders.deinit(gpa);
         }
 
         // Release remaining live images.
@@ -479,6 +510,8 @@ pub const Backend = struct {
                 if (!img.is_screen) {
                     if (img.cpu_srv) |s| self.descriptors.freeImageSrv(gpa, s);
                     if (img.cpu_rtv) |r| self.descriptors.freeImageRtv(gpa, r);
+                    if (img.cpu_dsv) |d| self.descriptors.freeImageDsv(gpa, d);
+                    if (img.depth_resource) |dres| _ = dres.release();
                     if (img.resource) |res| _ = res.release();
                 }
                 slot.* = null;
@@ -508,16 +541,18 @@ pub const Backend = struct {
         self.surfaces_lock.deinit();
         self.present_snapshot.deinit(gpa);
 
-        // Release shared upload arena, upload rings, readback buffer, dummy CBV, pipelines, descriptors.
+        // Release shared upload arena, retired shared chunks, upload rings, readback buffer, dummy CBV, pipelines, descriptors.
         self.img_state_undo.deinit(gpa);
         self.surf_state_undo.deinit(gpa);
+        self.depth_clear_undo.deinit(gpa);
         self.readback.deinit();
-        if (self.shared_upload) |arena| {
-            upload.destroyMappedUploadBuffer(arena);
+        if (self.shared_upload) |tracked| {
+            upload.destroyMappedUploadBuffer(tracked.buf);
             self.shared_upload = null;
         }
-        for (&self.upload_rings) |*ring| {
-            ring.deinit(gpa, &self.shared_pool);
+        self.retired_shared.deinit(gpa, {});
+        for (&self.slots_unguarded) |*slot| {
+            slot.upload_ring.deinit(gpa);
         }
         self.shared_pool.deinit({});
         _ = self.dummy_cbv_buf.release();
@@ -526,8 +561,8 @@ pub const Backend = struct {
 
         // Release core D3D12/DXGI COM objects in reverse creation order.
         _ = self.cmd_list.release();
-        for (&self.fences) |*f| com.safeRelease(f);
-        for (&self.cmd_allocators) |*a| com.safeRelease(a);
+        _ = self.timeline_fence.release();
+        for (&self.slots_unguarded) |*slot| com.safeRelease(&slot.cmd_allocator);
         win32.closeHandle(self.fence_event);
         _ = self.cmd_queue.release();
         _ = self.device.release();
@@ -551,6 +586,9 @@ pub const Backend = struct {
     }
 
     pub fn abortBatch(self: *Backend) bool {
+        const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
+        self.retired_shared.onCommandListAborted(active_ptr);
+
         if (self.cmd_list_open) {
             const close_hr = self.cmd_list.close();
             if (win32.failed(close_hr)) self.markDeviceLost();
@@ -558,9 +596,10 @@ pub const Backend = struct {
             self.cmd_list_has_work = false;
             var dummy = Diag.none();
             if (self.waitForQueueIdle(&dummy)) |_| {
-                if (self.cmd_allocators[self.frame_index]) |alloc| {
+                const slot = &self.slots_unguarded[self.frame_index];
+                if (slot.cmd_allocator) |alloc| {
                     if (win32.failed(alloc.reset())) self.markDeviceLost();
-                    self.allocator_needs_reset[self.frame_index] = false;
+                    slot.allocator_needs_reset = false;
                 }
             } else |_| {
                 self.markDeviceLost();
@@ -572,7 +611,7 @@ pub const Backend = struct {
         self.active_vbv = .{};
         self.active_ibv = .{};
 
-        // Restore tracked resource/swapchain states whose transition barriers were discarded.
+        // Restore tracked resource/swapchain states and pending depth clears whose commands were discarded.
         var i: usize = self.img_state_undo.items.len;
         while (i > 0) {
             i -= 1;
@@ -582,6 +621,16 @@ pub const Backend = struct {
             }
         }
         self.img_state_undo.clearRetainingCapacity();
+
+        var k: usize = self.depth_clear_undo.items.len;
+        while (k > 0) {
+            k -= 1;
+            const img_id = self.depth_clear_undo.items[k];
+            if (self.images.getOpt(img_id)) |img| {
+                img.pending_depth_clear = true;
+            }
+        }
+        self.depth_clear_undo.clearRetainingCapacity();
 
         if (self.surf_state_undo.items.len > 0) {
             self.surfaces_lock.lock();
@@ -637,18 +686,19 @@ pub const Backend = struct {
                 if (self.cmd_list_open) {
                     try self.closeAndExecuteCmdList(diag);
                 }
+                self.reclaimRetiredShared();
+                const cur_slot = &self.slots_unguarded[self.frame_index];
                 // Guard against unbounded retired upload buffer growth during long intermediate-only sequences.
-                if (self.upload_rings[self.frame_index].retiredCount() >= 16) {
+                if ((cur_slot.ready and cur_slot.upload_ring.retiredCount() >= 16) or self.retired_shared.count() >= 16) {
                     self.waitForQueueIdle(diag) catch |err| {
                         self.markDeviceLost();
                         return err;
                     };
-                    self.releaseDeferredForFrame(self.frame_index);
-                    const keep_addrs = [_]d3d12.D3D12_GPU_VIRTUAL_ADDRESS{
-                        if (self.active_buffers_valid) self.active_vbv.BufferLocation else 0,
-                        if (self.active_buffers_valid) self.active_ibv.BufferLocation else 0,
-                    };
-                    self.upload_rings[self.frame_index].releaseRetiredExcept(&self.shared_pool, &keep_addrs);
+                    if (cur_slot.ready) {
+                        self.releaseDeferredForFrame(cur_slot.index);
+                        const keep_addrs = self.activeBoundAddrs();
+                        cur_slot.upload_ring.releaseRetiredExcept(&keep_addrs);
+                    }
                 }
             },
             .end_frame => {
@@ -814,7 +864,8 @@ pub const Backend = struct {
         const v_bytes = std.mem.sliceAsBytes(vertices);
         const i_bytes = std.mem.sliceAsBytes(indices);
 
-        const ring = &self.upload_rings[self.frame_index];
+        const slot = try self.readySlot(diag);
+        const ring = &slot.upload_ring;
         const v_alloc = try ring.alloc(self.gpa, self.device, v_bytes.len, upload.vb_ib_alignment, diag);
         @memcpy(v_alloc.cpu_ptr[0..v_bytes.len], v_bytes);
 
@@ -845,7 +896,7 @@ pub const Backend = struct {
         diag: *Diag,
     ) Error!void {
         if (v_bytes == 0 or i_bytes == 0) return;
-        const mapped = self.shared_upload orelse {
+        const tracked = self.shared_upload orelse {
             diag.set("directx: no active shared upload arena");
             return error.InvalidArgument;
         };
@@ -853,7 +904,7 @@ pub const Backend = struct {
             diag.print("directx: invalid or stale shared upload arena_id {d}", .{arena_id});
             return error.InvalidArgument;
         }
-        const cap: usize = @intCast(mapped.size);
+        const cap: usize = @intCast(tracked.buf.size);
         if (!upload_arena.validateSharedRange(v_offset, v_bytes, upload_arena.default_vertex_alignment, cap)) {
             diag.set("directx: shared vertex slice misaligned or out of arena bounds");
             return error.InvalidArgument;
@@ -862,13 +913,17 @@ pub const Backend = struct {
             diag.set("directx: shared index slice misaligned or out of arena bounds");
             return error.InvalidArgument;
         }
+        // Ensure the current frame slot is ready (which clears stale active buffers from the
+        // prior frame) BEFORE setting the new shared vertex/index buffer views.
+        _ = try self.readySlot(diag);
+
         self.active_vbv = .{
-            .BufferLocation = mapped.gpu_base + v_offset,
+            .BufferLocation = tracked.buf.gpu_base + v_offset,
             .SizeInBytes = v_bytes,
             .StrideInBytes = pipeline.vertex_stride_bytes,
         };
         self.active_ibv = .{
-            .BufferLocation = mapped.gpu_base + i_offset,
+            .BufferLocation = tracked.buf.gpu_base + i_offset,
             .SizeInBytes = i_bytes,
             .Format = dxgi.DXGI_FORMAT_R32_UINT,
         };
@@ -887,10 +942,6 @@ pub const Backend = struct {
         with_depth: bool,
         diag: *Diag,
     ) Error!void {
-        if (with_depth) {
-            diag.set("directx: depth images are not yet implemented");
-            return error.Unsupported;
-        }
         if (w == 0 or h == 0 or w > d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION or h > d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
             diag.print("directx: invalid image dimensions {d}x{d}", .{ w, h });
             return error.InvalidArgument;
@@ -948,6 +999,48 @@ pub const Backend = struct {
         const cpu_rtv = try self.descriptors.createImageRtv(self.gpa, self.device, tex, diag);
         errdefer self.descriptors.freeImageRtv(self.gpa, cpu_rtv);
 
+        var depth_tex: ?*d3d12.ID3D12Resource = null;
+        errdefer if (depth_tex) |dt| {
+            _ = dt.release();
+        };
+        var cpu_dsv: ?descriptors.CpuDescriptorSlot = null;
+        errdefer if (cpu_dsv) |dsv| {
+            self.descriptors.freeImageDsv(self.gpa, dsv);
+        };
+
+        if (with_depth) {
+            const depth_desc = d3d12.D3D12_RESOURCE_DESC{
+                .Dimension = d3d12.D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                .Alignment = 0,
+                .Width = int_w,
+                .Height = int_h,
+                .DepthOrArraySize = 1,
+                .MipLevels = 1,
+                .Format = dxgi.DXGI_FORMAT_D32_FLOAT,
+                .SampleDesc = .{ .Count = 1, .Quality = 0 },
+                .Layout = d3d12.D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                .Flags = d3d12.D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+            };
+            const clear_val = d3d12.D3D12_CLEAR_VALUE{
+                .Format = dxgi.DXGI_FORMAT_D32_FLOAT,
+                .u = .{ .DepthStencil = .{ .Depth = 1.0, .Stencil = 0 } },
+            };
+            var dt_opt: ?*d3d12.ID3D12Resource = null;
+            const d_hr = self.device.createCommittedResource(
+                &heap_props,
+                d3d12.D3D12_HEAP_FLAG_NONE,
+                &depth_desc,
+                d3d12.D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                &clear_val,
+                &dt_opt,
+            );
+            if (win32.failed(d_hr) or dt_opt == null) {
+                return self.diagnoseError(d_hr, "CreateCommittedResource(depth D32_FLOAT)", diag);
+            }
+            depth_tex = dt_opt.?;
+            cpu_dsv = try self.descriptors.createImageDsv(self.gpa, self.device, depth_tex.?, diag);
+        }
+
         try self.images.put(self.gpa, id, .{
             .width = w,
             .height = h,
@@ -960,6 +1053,10 @@ pub const Backend = struct {
             .state = initial_state,
             .cpu_srv = cpu_srv,
             .cpu_rtv = cpu_rtv,
+            .depth_resource = depth_tex,
+            .cpu_dsv = cpu_dsv,
+            .pending_depth_clear = with_depth,
+            .clear_depth_val = 1.0,
         });
     }
 
@@ -1004,28 +1101,21 @@ pub const Backend = struct {
             );
             surf.swapchain = sc;
             surf.screen_image_id = id;
+            surf.screen_width = w;
+            surf.screen_height = h;
             surf.drawn = false;
-        } else if (!surf.swapchain.?.canReuseBuffers(w, h)) {
-            // Resize requires GPU idle and all references to back buffers released.
-            if (self.cmd_list_open) {
-                try self.closeAndExecuteCmdList(diag);
-            }
-            try self.waitForQueueIdle(diag);
-            self.releaseDeferredForFrame(self.frame_index);
-            self.descriptors.resetFrame(self.frame_index);
-            self.allocator_needs_reset[self.frame_index] = true;
-            self.bound_rtv = 0;
-            // Clear drawn before resize() because releaseBackBuffers() unconditionally drops
-            // existing back buffers; if resize() fails, this surface must not enter
-            // present_snapshot with invalid buffers on a subsequent frame.
-            surf.drawn = false;
-
-            surf.swapchain.?.resize(self.device, w, h, diag) catch |err| {
-                return self.checkDeviceRemovedOr(err, "ResizeBuffers", diag);
-            };
-            surf.screen_image_id = id;
         } else {
+            const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
+            if (!live_resizing) {
+                _ = surf.shrink_check_pending.swap(false, .acq_rel);
+                surf.swapchain.?.requestShrinkAfterNonLiveResize(w, h);
+            }
+            if (!surf.swapchain.?.canReuseBuffers(w, h)) {
+                try self.resizeSurfaceSwapChain(surf, w, h, diag);
+            }
             surf.screen_image_id = id;
+            surf.screen_width = w;
+            surf.screen_height = h;
         }
 
         try self.images.put(self.gpa, id, .{
@@ -1045,14 +1135,18 @@ pub const Backend = struct {
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
         const img_ptr = try self.images.get(id);
+        var slot: ?*FrameSlot = null;
         if (!img_ptr.is_screen) {
-            self.deferred_images[self.frame_index].ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            var dummy = Diag.none();
+            const s = try self.readySlot(&dummy);
+            s.deferred_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            slot = s;
         }
         const img = try self.images.remove(id);
         if (img.is_screen) {
             self.surfaces_lock.lock();
-            if (self.surfaces.getOpt(img.surface_handle)) |slot| {
-                const surf = slot.*;
+            if (self.surfaces.getOpt(img.surface_handle)) |surf_slot| {
+                const surf = surf_slot.*;
                 if (surf.screen_image_id == id) {
                     surf.screen_image_id = 0;
                     surf.drawn = false;
@@ -1060,6 +1154,7 @@ pub const Backend = struct {
             }
             self.surfaces_lock.unlock();
             self.bound_rtv = 0;
+            self.bound_dsv = 0;
             return;
         }
 
@@ -1068,24 +1163,33 @@ pub const Backend = struct {
                 self.bound_rtv = 0;
             }
         }
+        if (img.cpu_dsv) |dsv| {
+            if (self.bound_dsv == dsv.handle.ptr) {
+                self.bound_dsv = 0;
+            }
+        }
         if (img.cpu_srv) |srv| {
             self.descriptors.invalidateSrcHandle(srv.handle.ptr);
             self.bound_srv_table_gpu = 0;
         }
 
-        self.deferred_images[self.frame_index].appendAssumeCapacity(.{
+        slot.?.deferred_images.appendAssumeCapacity(.{
             .resource = img.resource,
             .cpu_srv = img.cpu_srv,
             .cpu_rtv = img.cpu_rtv,
+            .depth_resource = img.depth_resource,
+            .cpu_dsv = img.cpu_dsv,
         });
     }
 
     pub fn disposeShader(self: *Backend, id: u32) Error!void {
         _ = try self.shaders.get(id);
-        self.deferred_shaders[self.frame_index].ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        var dummy = Diag.none();
+        const slot = try self.readySlot(&dummy);
+        slot.deferred_shaders.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         const sh = try self.shaders.remove(id);
         self.cache.pipeline = 0;
-        self.deferred_shaders[self.frame_index].appendAssumeCapacity(sh);
+        slot.deferred_shaders.appendAssumeCapacity(sh);
     }
 
     pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
@@ -1097,6 +1201,7 @@ pub const Backend = struct {
         // Flush pending work and wait for the queue to drain while `handle` is still registered;
         // on failure, keep ownership registered and mark device lost rather than destroy in-use state.
         var dummy = Diag.none();
+        _ = try self.readySlot(&dummy);
         if (self.cmd_list_open) {
             try self.closeAndExecuteCmdList(&dummy);
         }
@@ -1115,6 +1220,7 @@ pub const Backend = struct {
         surf.deinit();
         self.gpa.destroy(surf);
         self.bound_rtv = 0;
+        self.bound_dsv = 0;
     }
 
     pub fn writePixels(
@@ -1145,6 +1251,7 @@ pub const Backend = struct {
         );
         if (!summary.has_non_empty) return;
 
+        const slot = try self.readySlot(diag);
         try self.ensureCmdListOpen(diag);
 
         // Transition destination texture to COPY_DEST.
@@ -1158,18 +1265,18 @@ pub const Backend = struct {
         }
 
         const dxgi_fmt = img.dxgiFormat();
-        const ring = &self.upload_rings[self.frame_index];
+        const ring = &slot.upload_ring;
 
         // Check if payload resides inside the active GPU-mapped shared upload arena.
         var shared_res: ?*d3d12.ID3D12Resource = null;
         var shared_base_off: u64 = 0;
         var shared_size: u64 = 0;
-        if (self.shared_upload) |arena| {
+        if (self.shared_upload) |*tracked| {
             if (payload.len > 0) {
-                if (upload_arena.offsetWithin(arena.cpu_ptr, @intCast(arena.size), payload)) |off| {
-                    shared_res = arena.resource;
+                if (upload_arena.offsetWithin(tracked.buf.cpu_ptr, @intCast(tracked.buf.size), payload)) |off| {
+                    shared_res = tracked.buf.resource;
                     shared_base_off = off;
-                    shared_size = arena.size;
+                    shared_size = tracked.buf.size;
                 }
             }
         }
@@ -1207,6 +1314,9 @@ pub const Backend = struct {
                         },
                     });
                     self.cmd_list.copyTextureRegion(&dst_loc, bounds.x0, bounds.y0, 0, &src_loc, &src_box);
+                    if (self.shared_upload) |*tracked| {
+                        tracked.pending_in_cmd_list = true;
+                    }
                     self.uploaded_bytes += r.payload_len;
                     continue;
                 }
@@ -1301,16 +1411,24 @@ pub const Backend = struct {
             }
         }
 
+        // Apply any deferred DirectComposition shrink scheduled by `trim()` or exiting live resize
+        // before opening the command list and acquiring back buffer transitions.
+        if (dst.is_screen) {
+            try self.maybeShrinkScreenSwapChain(dst.surface_handle, dst.width, dst.height, diag);
+        }
+
+        const slot = try self.readySlot(diag);
+
         // If the shader-visible SRV descriptor ring for this frame is exhausted and this tuple
-        // is not cached, flush + wait GPU and reset the SRV ring (preserving upload_rings so
+        // is not cached, flush + wait GPU and reset the SRV ring (preserving upload_ring so
         // active_vbv/active_ibv stay valid).
-        if (!self.descriptors.hasRoom(self.frame_index) and !self.descriptors.isCached(self.frame_index, src_cpu_handles)) {
+        if (!self.descriptors.hasRoom(slot.index) and !self.descriptors.isCached(slot.index, src_cpu_handles)) {
             if (self.cmd_list_open) {
                 try self.closeAndExecuteCmdList(diag);
             }
             try self.waitForQueueIdle(diag);
-            self.descriptors.resetFrame(self.frame_index);
-            self.allocator_needs_reset[self.frame_index] = true;
+            self.descriptors.resetFrame(slot.index);
+            slot.allocator_needs_reset = true;
         }
 
         try self.ensureCmdListOpen(diag);
@@ -1319,6 +1437,8 @@ pub const Backend = struct {
         self.img_state_undo.ensureUnusedCapacity(self.gpa, 1 + abi.max_src_images) catch return error.OutOfMemory;
         if (dst.is_screen) {
             self.surf_state_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        } else if (dst.pending_depth_clear) {
+            self.depth_clear_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         }
 
         // Resolve destination resource, state, and RTV handle.
@@ -1410,13 +1530,31 @@ pub const Backend = struct {
             self.invariants_set = true;
         }
 
-        // Bind RTV.
-        if (self.bound_rtv != dst_rtv.ptr) {
+        // Bind RTV (and optional DSV for depth-enabled offscreen targets).
+        const has_depth = dst.hasDepth();
+        const dst_dsv_handle: ?d3d12.D3D12_CPU_DESCRIPTOR_HANDLE = if (has_depth) dst.cpu_dsv.?.handle else null;
+        const dst_dsv_ptr: usize = if (dst_dsv_handle) |h| h.ptr else 0;
+        if (self.bound_rtv != dst_rtv.ptr or self.bound_dsv != dst_dsv_ptr) {
             const rtvs = [1]d3d12.D3D12_CPU_DESCRIPTOR_HANDLE{dst_rtv};
-            self.cmd_list.omSetRenderTargets(&rtvs);
+            const dsv_ptr: ?*const d3d12.D3D12_CPU_DESCRIPTOR_HANDLE = if (dst_dsv_handle) |*h| h else null;
+            self.cmd_list.omSetRenderTargets(&rtvs, dsv_ptr);
             self.bound_rtv = dst_rtv.ptr;
+            self.bound_dsv = dst_dsv_ptr;
         } else {
             self.binds_skipped += 1;
+        }
+
+        // Fulfill deferred initial 1.0 depth clear before the first draw into a new depth image.
+        if (has_depth and dst.pending_depth_clear) {
+            self.depth_clear_undo.appendAssumeCapacity(dc.dst);
+            dst.pending_depth_clear = false;
+            self.cmd_list.clearDepthStencilView(
+                dst.cpu_dsv.?.handle,
+                d3d12.D3D12_CLEAR_FLAG_DEPTH,
+                dst.clear_depth_val,
+                0,
+                &.{},
+            );
         }
 
         // Viewport.
@@ -1437,7 +1575,8 @@ pub const Backend = struct {
             self.binds_skipped += 1;
         }
 
-        // Vertex & Index buffers.
+        // Vertex & Index buffers (stamp any shared upload chunk referenced by active geometry).
+        self.markSharedBuffersPendingForActiveGeometry();
         if (!self.bound_vbv.eql(self.active_vbv)) {
             const vbvs = [1]d3d12.D3D12_VERTEX_BUFFER_VIEW{self.active_vbv};
             self.cmd_list.iaSetVertexBuffers(0, &vbvs);
@@ -1452,13 +1591,15 @@ pub const Backend = struct {
             self.binds_skipped += 1;
         }
 
-        // PSO (keyed by shader, blend, rtv_format).
+        // PSO (keyed by shader, blend, rtv_format, has_depth, render_state).
         const pso = try self.pipelines.getOrCreatePso(
             self.gpa,
             self.device,
             shader,
             dc.blend,
             dst.dxgiFormat(),
+            has_depth,
+            dc.render_state,
             &self.live_pipelines,
             diag,
         );
@@ -1471,11 +1612,12 @@ pub const Backend = struct {
         }
 
         // Root Parameter [0]: Root CBV b0 (internal uniforms, 512 B = align256(288 B)).
-        const ring = &self.upload_rings[self.frame_index];
+        const ring = &slot.upload_ring;
         const internal_cb_size: usize = comptime std.mem.alignForward(usize, abi.internal_uniform_bytes, upload.cbv_alignment);
-        const internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (dc.internal_version != 0 and ring.last_internal_version == dc.internal_version)
-            ring.last_internal_gpu
-        else blk: {
+        const internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (dc.internal_version != 0 and ring.last_internal_version == dc.internal_version) blk: {
+            self.markSharedBuffersPendingForAddr(ring.last_internal_gpu);
+            break :blk ring.last_internal_gpu;
+        } else blk: {
             const src_bytes = std.mem.asBytes(dc.internal);
             if (self.sharedCbvAddress(src_bytes, internal_cb_size)) |gpu_addr| {
                 ring.last_internal_version = dc.internal_version;
@@ -1501,9 +1643,10 @@ pub const Backend = struct {
         // Root Parameter [1]: Root CBV b1 (user uniforms, max(align256(user_bytes), 256)).
         const user_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (dc.user.len == 0)
             self.dummy_cbv_gpu
-        else if (dc.user_version != 0 and ring.last_user_version == dc.user_version and ring.last_user_size == user_cb_aligned)
-            ring.last_user_gpu
-        else blk: {
+        else if (dc.user_version != 0 and ring.last_user_version == dc.user_version and ring.last_user_size == user_cb_aligned) blk: {
+            self.markSharedBuffersPendingForAddr(ring.last_user_gpu);
+            break :blk ring.last_user_gpu;
+        } else blk: {
             const src_bytes = std.mem.sliceAsBytes(dc.user);
             if (self.sharedCbvAddress(src_bytes, user_cb_aligned)) |gpu_addr| {
                 ring.last_user_version = dc.user_version;
@@ -1529,7 +1672,7 @@ pub const Backend = struct {
         }
 
         // Root Parameter [2]: Descriptor Table SRV t0..t3 (PIXEL).
-        const srv_res = self.descriptors.getOrAllocSrvTable(self.gpa, self.device, self.frame_index, src_cpu_handles);
+        const srv_res = self.descriptors.getOrAllocSrvTable(self.gpa, self.device, slot.index, src_cpu_handles);
         if (self.bound_srv_table_gpu != srv_res.gpu.ptr) {
             self.cmd_list.setGraphicsRootDescriptorTable(2, srv_res.gpu);
             self.bound_srv_table_gpu = srv_res.gpu.ptr;
@@ -1573,12 +1716,62 @@ pub const Backend = struct {
     }
 
     pub fn clearDepth(self: *Backend, id: u32, depth: f32, rect: abi.Rect, diag: *Diag) Error!void {
-        _ = self;
-        _ = id;
-        _ = depth;
-        _ = rect;
-        diag.set("directx: clearDepth is not yet implemented");
-        return error.Unsupported;
+        if (!(depth >= 0.0 and depth <= 1.0)) {
+            diag.set("directx: clearDepth depth must be finite in [0, 1]");
+            return error.InvalidArgument;
+        }
+        const img = self.images.get(id) catch {
+            diag.print("directx: clearDepth unknown image {d}", .{id});
+            return error.UnknownHandle;
+        };
+        if (!img.hasDepth()) {
+            return;
+        }
+
+        const max_w: i32 = @intCast(img.internal_width);
+        const max_h: i32 = @intCast(img.internal_height);
+        const x0 = @max(rect.x0, 0);
+        const y0 = @max(rect.y0, 0);
+        const x1 = @min(rect.x1, max_w);
+        const y1 = @min(rect.y1, max_h);
+        if (x1 <= x0 or y1 <= y0) return;
+
+        if (img.pending_depth_clear) {
+            self.depth_clear_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        }
+        try self.ensureCmdListOpen(diag);
+
+        const dsv = img.cpu_dsv.?.handle;
+        const d3d_rect = [1]win32.RECT{.{
+            .left = x0,
+            .top = y0,
+            .right = x1,
+            .bottom = y1,
+        }};
+        const covers_full = x0 == 0 and y0 == 0 and x1 == max_w and y1 == max_h;
+        if (img.pending_depth_clear) {
+            self.depth_clear_undo.appendAssumeCapacity(id);
+            img.pending_depth_clear = false;
+            if (!covers_full) {
+                // Initialize outside depth pixels to 1.0 before clearing the sub-rect so
+                // pixels outside `d3d_rect` have deterministic initial depth.
+                self.cmd_list.clearDepthStencilView(
+                    dsv,
+                    d3d12.D3D12_CLEAR_FLAG_DEPTH,
+                    img.clear_depth_val,
+                    0,
+                    &.{},
+                );
+            }
+        }
+        self.cmd_list.clearDepthStencilView(
+            dsv,
+            d3d12.D3D12_CLEAR_FLAG_DEPTH,
+            depth,
+            0,
+            &d3d_rect,
+        );
+        self.cmd_list_has_work = true;
     }
 
     pub fn setDamage(self: *Backend, surface_handle: u64, rects: ?[]align(4) const abi.Rect) Error!void {
@@ -1642,7 +1835,13 @@ pub const Backend = struct {
             return error.Internal;
         }
 
-        const readback = try self.readback.ensure(self.device, total_bytes, diag);
+        _ = try self.readySlot(diag);
+        const rb_acq = try self.readback.acquire(self.device, total_bytes, diag);
+        const readback = rb_acq.resource;
+        var release_one_off_on_exit = rb_acq.one_off;
+        defer if (release_one_off_on_exit) {
+            _ = readback.release();
+        };
 
         try self.ensureCmdListOpen(diag);
 
@@ -1670,10 +1869,12 @@ pub const Backend = struct {
 
         // Submit copy and wait for GPU completion before mapping readback buffer.
         // A failed post-submit wait leaves the readback buffer potentially in flight on the GPU,
-        // so latch device-lost and keep `readback_in_flight` set for safe teardown.
+        // so latch device-lost and keep `readback_in_flight` set (and never release a one-off buffer
+        // while the GPU copy may still be in flight).
         try self.closeAndExecuteCmdList(diag);
         self.readback_in_flight = true;
         self.waitForQueueIdle(diag) catch |err| {
+            release_one_off_on_exit = false;
             self.markDeviceLost();
             return err;
         };
@@ -1716,6 +1917,7 @@ pub const Backend = struct {
             self.markDeviceLost();
             return err;
         };
+        _ = try self.readySlot(diag);
     }
 
     pub fn presentOnMainThread(self: *Backend, diag: *Diag) Error!void {
@@ -1757,7 +1959,7 @@ pub const Backend = struct {
 
         caps.* = .{
             .struct_size = @sizeOf(abi.SurfaceCaps),
-            .flags = abi.surface_cap_flips_y,
+            .flags = abi.surface_cap_flips_y | abi.surface_cap_window_state,
             .native_format = @backingInt(abi.NativeFormat.bgra8),
             .reserved = 0,
         };
@@ -1765,9 +1967,17 @@ pub const Backend = struct {
     }
 
     pub fn setWindowState(self: *Backend, handle: u64, flags: u32) void {
-        _ = self;
-        _ = handle;
-        _ = flags;
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        if (self.surfaces.getOpt(handle)) |slot| {
+            const surf = slot.*;
+            const prev = surf.window_state.swap(flags, .acq_rel);
+            const was_live = (prev & abi.window_live_resizing) != 0;
+            const is_live = (flags & abi.window_live_resizing) != 0;
+            if (was_live and !is_live) {
+                surf.shrink_check_pending.store(true, .release);
+            }
+        }
     }
 
     pub fn surfaceKept(self: *Backend, handle: u64) bool {
@@ -1782,6 +1992,7 @@ pub const Backend = struct {
     }
 
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
+        _ = try self.readySlot(diag);
         if (self.cmd_list_open) {
             try self.closeAndExecuteCmdList(diag);
         }
@@ -1789,20 +2000,46 @@ pub const Backend = struct {
             self.markDeviceLost();
             return err;
         };
+
+        self.active_buffers_valid = false;
+        self.active_vbv = .{};
+        self.active_ibv = .{};
+        self.resetCmdListState();
+
         for (0..self.frames_in_flight) |i| {
             self.releaseDeferredForFrame(i);
-            self.upload_rings[i].reset(&self.shared_pool);
+            self.slots_unguarded[i].upload_ring.trim();
+            self.descriptors.resetFrame(i);
+            self.slots_unguarded[i].allocator_needs_reset = true;
+            self.slots_unguarded[i].ready = true;
         }
-        if (self.shared_upload) |arena| {
-            upload.destroyMappedUploadBuffer(arena);
+
+        // GPU is completely idle and nothing is bound: reclaim all retired shared chunks,
+        // release the active shared upload arena, drain the shared chunk pool, and free readback.
+        self.reclaimRetiredShared();
+        std.debug.assert(self.retired_shared.count() == 0);
+        if (self.shared_upload) |tracked| {
+            upload.destroyMappedUploadBuffer(tracked.buf);
             self.shared_upload = null;
             self.shared_arena_id = 0;
         }
         self.shared_pool.deinit({});
         self.readback.deinit();
-        self.active_buffers_valid = false;
-        self.active_vbv = .{};
-        self.active_ibv = .{};
+
+        // Schedule oversized DirectComposition swapchains to shrink on the next render frame
+        // (never invoke ResizeBuffers directly from trim() outside a frame).
+        self.surfaces_lock.lock();
+        var it = self.surfaces.iterator();
+        while (it.next()) |entry| {
+            const surf = entry.value.*;
+            if ((surf.window_state.load(.acquire) & abi.window_live_resizing) != 0) continue;
+            if (surf.swapchain) |*sc| {
+                if (surf.screen_width > 0 and surf.screen_height > 0) {
+                    sc.requestShrinkIfOversized(surf.screen_width, surf.screen_height);
+                }
+            }
+        }
+        self.surfaces_lock.unlock();
     }
 
     pub fn setMainThreadMode(self: *Backend, mode: u32) void {
@@ -1828,20 +2065,35 @@ pub const Backend = struct {
             return error.OutOfMemory;
         }
 
+        const slot = try self.readySlot(diag);
+        self.reclaimRetiredShared();
+
         const alignment: u32 = @intCast(upload.texture_placement_alignment); // 512
         const target_size: u64 = std.mem.alignForward(u64, @max(min_bytes, upload_arena.default_size), alignment);
+
+        if (self.shared_upload != null) {
+            try self.retired_shared.ensureUnusedCapacity(self.gpa, 1);
+        }
 
         const mapped = self.shared_pool.take(target_size) orelse
             try upload.createMappedUploadBuffer(self.device, target_size, diag);
         errdefer upload.destroyMappedUploadBuffer(mapped);
 
-        // The old arena may still be read by commands of this frame: it returns
-        // to the pool only when the frame is reclaimed.
+        // The old arena may still be referenced by in-flight GPU work or active VB/IB across
+        // `.intermediate` batches: retire it with its tracked `last_used_serial` so it only
+        // returns to `shared_pool` once GPU-complete and unbound. Clear cached uniform GPU VAs
+        // so subsequent draws do not reuse addresses inside the retired shared buffer.
         if (self.shared_upload) |old| {
-            self.upload_rings[self.frame_index].retired_shared.append(self.gpa, old) catch return error.OutOfMemory;
+            slot.upload_ring.clearUniformCache();
+            self.retired_shared.retireAssumeCapacity(old);
+            self.reclaimRetiredShared();
         }
 
-        self.shared_upload = mapped;
+        self.shared_upload = .{
+            .buf = mapped,
+            .last_used_serial = 0,
+            .pending_in_cmd_list = false,
+        };
 
         out_arena.* = .{
             .struct_size = @sizeOf(abi.UploadArena),
@@ -1874,48 +2126,165 @@ pub const Backend = struct {
 
     // --- Internal helpers ---
 
+    /// Sole operational accessor for the active frame slot.
+    /// Defers blocking fence waits until the slot is first touched in a frame, then reclaims
+    /// deferred disposals, upload ring, descriptor ring, and active vertex bindings exactly once.
+    fn readySlot(self: *Backend, diag: *Diag) Error!*FrameSlot {
+        const idx = self.frame_index;
+        const slot = &self.slots_unguarded[idx];
+        if (!slot.ready) {
+            if (slot.submitted_serial > self.last_completed_serial) {
+                self.waitForFence(self.timeline_fence, slot.submitted_serial, "frame fence", diag) catch |err| {
+                    self.markDeviceLost();
+                    return err;
+                };
+            }
+            self.noteSerialCompleted(slot.submitted_serial);
+            self.reclaimFrame(idx);
+            slot.ready = true;
+        }
+        return slot;
+    }
+
+    fn activeBoundAddrs(self: *const Backend) [2]d3d12.D3D12_GPU_VIRTUAL_ADDRESS {
+        if (!self.active_buffers_valid) return .{ 0, 0 };
+        return .{ self.active_vbv.BufferLocation, self.active_ibv.BufferLocation };
+    }
+
+    fn markSharedBuffersPendingForActiveGeometry(self: *Backend) void {
+        if (!self.active_buffers_valid) return;
+        const addrs = self.activeBoundAddrs();
+        const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
+        self.retired_shared.markPendingForAddrs(active_ptr, &addrs);
+    }
+
+    fn markSharedBuffersPendingForAddr(self: *Backend, addr: d3d12.D3D12_GPU_VIRTUAL_ADDRESS) void {
+        if (addr == 0) return;
+        const addrs = [1]u64{addr};
+        const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
+        self.retired_shared.markPendingForAddrs(active_ptr, &addrs);
+    }
+
+    fn pollCompletedSerial(self: *Backend) void {
+        const done = self.timeline_fence.getCompletedValue();
+        if (done == std.math.maxInt(u64)) {
+            self.markDeviceLost();
+            return;
+        }
+        if (done > self.last_completed_serial) {
+            self.last_completed_serial = done;
+        }
+    }
+
+    fn noteSerialCompleted(self: *Backend, serial: u64) void {
+        if (serial > self.last_completed_serial) {
+            self.last_completed_serial = serial;
+        }
+        self.reclaimRetiredShared();
+    }
+
+    fn reclaimRetiredShared(self: *Backend) void {
+        self.pollCompletedSerial();
+        const bound = self.activeBoundAddrs();
+        _ = self.retired_shared.reclaimCompleted(&self.shared_pool, {}, self.last_completed_serial, &bound);
+    }
+
     fn sharedCbvAddress(
-        self: *const Backend,
+        self: *Backend,
         slice: []const u8,
         aligned_cb_size: usize,
     ) ?d3d12.D3D12_GPU_VIRTUAL_ADDRESS {
-        const arena = self.shared_upload orelse return null;
-        const off = upload_arena.offsetWithin(arena.cpu_ptr, @intCast(arena.size), slice) orelse return null;
+        const tracked = if (self.shared_upload != null) &self.shared_upload.? else return null;
+        const off = upload_arena.offsetWithin(tracked.buf.cpu_ptr, @intCast(tracked.buf.size), slice) orelse return null;
         if ((off % upload.cbv_alignment) != 0) return null;
-        if (@as(u64, off) + @as(u64, aligned_cb_size) > arena.size) return null;
-        return arena.gpu_base + @as(u64, off);
+        if (@as(u64, off) + @as(u64, aligned_cb_size) > tracked.buf.size) return null;
+        tracked.pending_in_cmd_list = true;
+        return tracked.buf.gpu_base + @as(u64, off);
     }
 
     fn recordImgStateUndo(self: *Backend, id: u32, old_state: d3d12.D3D12_RESOURCE_STATES) Error!void {
         self.img_state_undo.append(self.gpa, .{ .id = id, .old_state = old_state }) catch return error.OutOfMemory;
     }
 
+    fn maybeShrinkScreenSwapChain(self: *Backend, surface_handle: u64, w: u32, h: u32, diag: *Diag) Error!void {
+        self.surfaces_lock.lock();
+        const surf_opt = self.surfaces.getOpt(surface_handle);
+        const surf: *Surface = if (surf_opt) |slot| slot.* else {
+            self.surfaces_lock.unlock();
+            return;
+        };
+        const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
+        var need_resize = false;
+        if (!live_resizing) {
+            if (surf.swapchain) |*sc| {
+                if (surf.shrink_check_pending.swap(false, .acq_rel)) {
+                    sc.requestShrinkAfterNonLiveResize(w, h);
+                }
+                need_resize = sc.shrink_requested;
+            }
+        }
+        self.surfaces_lock.unlock();
+
+        if (need_resize) {
+            try self.resizeSurfaceSwapChain(surf, w, h, diag);
+        }
+    }
+
+    fn resizeSurfaceSwapChain(self: *Backend, surf: *Surface, w: u32, h: u32, diag: *Diag) Error!void {
+        // Resize requires GPU idle and all references to back buffers released.
+        const slot = try self.readySlot(diag);
+        if (self.cmd_list_open) {
+            try self.closeAndExecuteCmdList(diag);
+        }
+        try self.waitForQueueIdle(diag);
+        self.releaseDeferredForFrame(slot.index);
+        self.descriptors.resetFrame(slot.index);
+        slot.allocator_needs_reset = true;
+        self.bound_rtv = 0;
+        self.bound_dsv = 0;
+        // Clear drawn before resize() because releaseBackBuffers() unconditionally drops
+        // existing back buffers; if resize() fails, this surface must not enter
+        // present_snapshot with invalid buffers on a subsequent frame.
+        surf.drawn = false;
+
+        surf.swapchain.?.resize(self.device, w, h, diag) catch |err| {
+            return self.checkDeviceRemovedOr(err, "ResizeBuffers", diag);
+        };
+    }
+
     fn advanceFrameSlot(self: *Backend, diag: *Diag) Error!void {
+        // Unbind active geometry at frame boundary so retired shared chunks become eligible
+        // for pool reuse once GPU completes and the next frame cannot inherit stale VB/IB.
+        self.active_buffers_valid = false;
+        self.active_vbv = .{};
+        self.active_ibv = .{};
+
         const cur = self.frame_index;
-        self.fence_values[cur] += 1;
-        const sig_val = self.fence_values[cur];
-        const sig_hr = self.cmd_queue.signal(self.fences[cur].?, sig_val);
-        if (win32.failed(sig_hr)) {
-            self.markDeviceLost();
-            return self.diagnoseError(sig_hr, "CommandQueue::Signal", diag);
+        const cur_slot = &self.slots_unguarded[cur];
+        if (cur_slot.ready) {
+            self.last_submitted_serial += 1;
+            const sig_serial = self.last_submitted_serial;
+            const sig_hr = self.cmd_queue.signal(self.timeline_fence, sig_serial);
+            if (win32.failed(sig_hr)) {
+                self.markDeviceLost();
+                return self.diagnoseError(sig_hr, "CommandQueue::Signal", diag);
+            }
+            cur_slot.submitted_serial = sig_serial;
+            cur_slot.ready = false;
         }
 
         const next = (cur + 1) % @as(usize, self.frames_in_flight);
         self.frame_index = next;
-        const next_fence = self.fences[next].?;
-        const target_val = self.fence_values[next];
-        self.waitForFence(next_fence, target_val, "frame fence", diag) catch |err| {
-            self.markDeviceLost();
-            return err;
-        };
-
-        self.reclaimFrame(next);
+        // Blocking wait on `slots_unguarded[next]` is deferred to `readySlot(diag)`;
+        // only perform a non-blocking poll here to reclaim completed shared chunks promptly.
+        self.reclaimRetiredShared();
     }
 
     fn resetCmdListState(self: *Backend) void {
         self.cache.reset();
         self.invariants_set = false;
         self.bound_rtv = 0;
+        self.bound_dsv = 0;
         self.bound_vbv = .{};
         self.bound_ibv = .{};
         self.bound_internal_gpu = 0;
@@ -1926,13 +2295,14 @@ pub const Backend = struct {
     fn ensureCmdListOpen(self: *Backend, diag: *Diag) Error!void {
         if (self.cmd_list_open) return;
 
-        const alloc = self.cmd_allocators[self.frame_index].?;
-        if (self.allocator_needs_reset[self.frame_index]) {
+        const slot = try self.readySlot(diag);
+        const alloc = slot.cmd_allocator.?;
+        if (slot.allocator_needs_reset) {
             const a_hr = alloc.reset();
             if (win32.failed(a_hr)) {
                 return self.diagnoseError(a_hr, "CommandAllocator::Reset", diag);
             }
-            self.allocator_needs_reset[self.frame_index] = false;
+            slot.allocator_needs_reset = false;
         }
 
         const cl_hr = self.cmd_list.reset(alloc, null);
@@ -1953,29 +2323,41 @@ pub const Backend = struct {
             self.markDeviceLost();
             return self.diagnoseError(hr, "CommandList::Close", diag);
         }
+        const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
         if (self.cmd_list_has_work) {
             self.cmd_queue.executeCommandLists(&.{self.cmd_list});
             self.cmd_list_has_work = false;
+            self.last_submitted_serial += 1;
+            const serial = self.last_submitted_serial;
+            const sig_hr = self.cmd_queue.signal(self.timeline_fence, serial);
+            if (win32.failed(sig_hr)) {
+                self.markDeviceLost();
+                return self.diagnoseError(sig_hr, "CommandQueue::Signal", diag);
+            }
+            self.retired_shared.onCommandListSubmitted(active_ptr, serial);
+            self.slots_unguarded[self.frame_index].submitted_serial = serial;
+        } else {
+            self.retired_shared.onCommandListAborted(active_ptr);
         }
         self.img_state_undo.clearRetainingCapacity();
         self.surf_state_undo.clearRetainingCapacity();
+        self.depth_clear_undo.clearRetainingCapacity();
     }
 
     fn waitForQueueIdle(self: *Backend, diag: *Diag) Error!void {
-        const f = self.frame_index;
-        self.fence_values[f] += 1;
-        const target = self.fence_values[f];
-        const fence = self.fences[f].?;
+        self.last_submitted_serial += 1;
+        const target = self.last_submitted_serial;
 
-        const sig_hr = self.cmd_queue.signal(fence, target);
+        const sig_hr = self.cmd_queue.signal(self.timeline_fence, target);
         if (win32.failed(sig_hr)) {
             self.markDeviceLost();
             return self.diagnoseError(sig_hr, "CommandQueue::Signal", diag);
         }
-        self.waitForFence(fence, target, "queue idle", diag) catch |err| {
+        self.waitForFence(self.timeline_fence, target, "queue idle", diag) catch |err| {
             self.markDeviceLost();
             return err;
         };
+        self.noteSerialCompleted(target);
     }
 
     /// Blocks until `fence` has reached `target`. `what` names the wait in diagnostics.
@@ -2004,24 +2386,30 @@ pub const Backend = struct {
 
     fn reclaimFrame(self: *Backend, frame_idx: usize) void {
         self.releaseDeferredForFrame(frame_idx);
-        self.upload_rings[frame_idx].reset(&self.shared_pool);
+        const slot = &self.slots_unguarded[frame_idx];
+        slot.upload_ring.reset();
         self.descriptors.resetFrame(frame_idx);
-        self.allocator_needs_reset[frame_idx] = true;
+        slot.allocator_needs_reset = true;
         self.active_buffers_valid = false;
+        self.active_vbv = .{};
+        self.active_ibv = .{};
     }
 
     fn releaseDeferredForFrame(self: *Backend, frame_idx: usize) void {
-        for (self.deferred_images[frame_idx].items) |item| {
+        const slot = &self.slots_unguarded[frame_idx];
+        for (slot.deferred_images.items) |item| {
             if (item.cpu_srv) |s| self.descriptors.freeImageSrv(self.gpa, s);
             if (item.cpu_rtv) |r| self.descriptors.freeImageRtv(self.gpa, r);
+            if (item.cpu_dsv) |d| self.descriptors.freeImageDsv(self.gpa, d);
+            if (item.depth_resource) |dres| _ = dres.release();
             if (item.resource) |res| _ = res.release();
         }
-        self.deferred_images[frame_idx].clearRetainingCapacity();
+        slot.deferred_images.clearRetainingCapacity();
 
-        for (self.deferred_shaders[frame_idx].items) |*sh| {
+        for (slot.deferred_shaders.items) |*sh| {
             sh.deinit(self.gpa, &self.live_pipelines);
         }
-        self.deferred_shaders[frame_idx].clearRetainingCapacity();
+        slot.deferred_shaders.clearRetainingCapacity();
     }
 
     fn checkDeviceRemovedOr(self: *Backend, err: Error, op_name: []const u8, diag: *Diag) Error {
@@ -2142,4 +2530,14 @@ fn isSuitableHardwareAdapter(
     // Probe D3D12 support without instantiating a device (ppDevice = null -> S_FALSE on success).
     const hr = d3d12_lib.create_device(@ptrCast(adapter), feature_level, &d3d12.IID_ID3D12Device, null);
     return win32.succeeded(hr);
+}
+
+test {
+    _ = com;
+    _ = dxgi;
+    _ = d3d12;
+    _ = descriptors;
+    _ = upload;
+    _ = swapchain_mod;
+    _ = pipeline;
 }

@@ -11,6 +11,7 @@ const Diag = errors.Diag;
 
 pub const min_ring_size: usize = 256 * 1024;
 pub const min_readback_size: u64 = 64 * 1024;
+pub const max_readback_size: u64 = 16 * 1024 * 1024; // 16 MiB cap; larger transfers use one-off buffers
 pub const vb_ib_alignment: usize = 4;
 pub const cbv_alignment: usize = d3d12.D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT; // 256
 pub const texture_placement_alignment: usize = d3d12.D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT; // 512
@@ -98,6 +99,10 @@ fn mappedBufSize(buf: MappedUploadBuffer) u64 {
     return buf.size;
 }
 
+fn mappedBufGpuBase(buf: MappedUploadBuffer) u64 {
+    return buf.gpu_base;
+}
+
 fn destroyMappedUploadBufferCtx(_: void, buf: MappedUploadBuffer) void {
     destroyMappedUploadBuffer(buf);
 }
@@ -110,28 +115,184 @@ pub const SharedArenaPool = upload_arena.Pool(
     destroyMappedUploadBufferCtx,
 );
 
-/// Grow-only READBACK heap buffer reused across readPixels calls.
+/// Wrapper around a GPU-mapped shared upload chunk that tracks the last monotonic
+/// submission serial referencing it and whether the currently open command list references it.
+pub fn TrackedChunk(comptime Chunk: type) type {
+    return struct {
+        buf: Chunk,
+        last_used_serial: u64 = 0,
+        pending_in_cmd_list: bool = false,
+    };
+}
+
+/// Device-wide retirement queue for rotated-out shared upload chunks.
+/// A retired chunk is returned to `Pool` only when ALL three invariants hold:
+///   1. It is not referenced by the currently open command list (`!pending_in_cmd_list`),
+///   2. The GPU has completed its last referencing submission (`last_completed_serial >= last_used_serial`),
+///   3. None of the currently bound GPU virtual addresses (`bound_addrs`, e.g. active VB/IB across
+///      `.intermediate` batches) fall inside `[gpu_base, gpu_base + size)`.
+pub fn SharedRetireQueue(
+    comptime Chunk: type,
+    comptime Pool: type,
+    comptime Ctx: type,
+    comptime gpuBaseFn: fn (Chunk) u64,
+    comptime sizeFn: fn (Chunk) u64,
+    comptime destroyFn: fn (Ctx, Chunk) void,
+) type {
+    return struct {
+        const Self = @This();
+        pub const Entry = TrackedChunk(Chunk);
+
+        items: std.ArrayList(Entry) = .empty,
+
+        pub fn count(self: *const Self) usize {
+            return self.items.items.len;
+        }
+
+        pub fn ensureUnusedCapacity(self: *Self, gpa: Allocator, additional: usize) Error!void {
+            self.items.ensureUnusedCapacity(gpa, additional) catch return error.OutOfMemory;
+        }
+
+        pub fn retireAssumeCapacity(self: *Self, entry: Entry) void {
+            self.items.appendAssumeCapacity(entry);
+        }
+
+        /// Marks `active` and any retired chunk containing a non-zero address in `addrs`
+        /// as referenced by the currently open command list.
+        pub fn markPendingForAddrs(
+            self: *Self,
+            active: ?*Entry,
+            addrs: []const u64,
+        ) void {
+            if (active) |a| {
+                if (upload_arena.rangeContainsAny(gpuBaseFn(a.buf), sizeFn(a.buf), addrs)) {
+                    a.pending_in_cmd_list = true;
+                }
+            }
+            for (self.items.items) |*item| {
+                if (upload_arena.rangeContainsAny(gpuBaseFn(item.buf), sizeFn(item.buf), addrs)) {
+                    item.pending_in_cmd_list = true;
+                }
+            }
+        }
+
+        /// Stamps `serial` onto every chunk referenced by the command list that just executed.
+        pub fn onCommandListSubmitted(self: *Self, active: ?*Entry, serial: u64) void {
+            if (active) |a| {
+                if (a.pending_in_cmd_list) {
+                    a.last_used_serial = serial;
+                    a.pending_in_cmd_list = false;
+                }
+            }
+            for (self.items.items) |*item| {
+                if (item.pending_in_cmd_list) {
+                    item.last_used_serial = serial;
+                    item.pending_in_cmd_list = false;
+                }
+            }
+        }
+
+        /// Clears pending markers after an unexecuted command list is discarded by `abortBatch`.
+        pub fn onCommandListAborted(self: *Self, active: ?*Entry) void {
+            if (active) |a| {
+                a.pending_in_cmd_list = false;
+            }
+            for (self.items.items) |*item| {
+                item.pending_in_cmd_list = false;
+            }
+        }
+
+        /// Moves every retired chunk that is GPU-complete, not pending in an open command list,
+        /// and not referenced by `bound_addrs` back into `pool`.
+        pub fn reclaimCompleted(
+            self: *Self,
+            pool: *Pool,
+            ctx: Ctx,
+            last_completed_serial: u64,
+            bound_addrs: []const u64,
+        ) usize {
+            var keep_len: usize = 0;
+            var reclaimed: usize = 0;
+            for (self.items.items) |item| {
+                const can_reclaim = !item.pending_in_cmd_list and
+                    last_completed_serial >= item.last_used_serial and
+                    !upload_arena.rangeContainsAny(gpuBaseFn(item.buf), sizeFn(item.buf), bound_addrs);
+                if (can_reclaim) {
+                    pool.put(ctx, item.buf);
+                    reclaimed += 1;
+                } else {
+                    self.items.items[keep_len] = item;
+                    keep_len += 1;
+                }
+            }
+            self.items.items.len = keep_len;
+            return reclaimed;
+        }
+
+        pub fn deinit(self: *Self, gpa: Allocator, ctx: Ctx) void {
+            for (self.items.items) |item| {
+                destroyFn(ctx, item.buf);
+            }
+            self.items.deinit(gpa);
+        }
+    };
+}
+
+pub const TrackedSharedBuffer = TrackedChunk(MappedUploadBuffer);
+pub const SharedRetireList = SharedRetireQueue(
+    MappedUploadBuffer,
+    SharedArenaPool,
+    void,
+    mappedBufGpuBase,
+    mappedBufSize,
+    destroyMappedUploadBufferCtx,
+);
+
+pub const ReadbackAcquire = struct {
+    resource: *d3d12.ID3D12Resource,
+    /// True when `needed > max_readback_size`; caller must release after confirmed GPU completion.
+    one_off: bool,
+};
+
+/// Bounded READBACK heap buffer reused across `readPixels` calls up to `max_readback_size` (16 MiB).
+/// Transfers exceeding `max_readback_size` allocate a one-off buffer released immediately after use.
 pub const ReadbackBuffer = struct {
     resource: ?*d3d12.ID3D12Resource = null,
     capacity: u64 = 0,
 
-    pub fn ensure(
+    pub fn isOneOffSize(needed: u64) bool {
+        return needed > max_readback_size;
+    }
+
+    pub fn nextRetainedCapacity(current: u64, needed: u64) u64 {
+        std.debug.assert(needed <= max_readback_size);
+        if (current >= needed and current > 0) return current;
+        const doubled = current *| 2;
+        const grown = @max(@max(doubled, needed), min_readback_size);
+        return @min(grown, max_readback_size);
+    }
+
+    pub fn acquire(
         self: *ReadbackBuffer,
         device: *d3d12.ID3D12Device,
         needed: u64,
         diag: *Diag,
-    ) Error!*d3d12.ID3D12Resource {
-        if (self.resource) |res| {
-            if (self.capacity >= needed) return res;
+    ) Error!ReadbackAcquire {
+        if (isOneOffSize(needed)) {
+            const one_off_res = try createBuffer(device, needed, d3d12.D3D12_HEAP_TYPE_READBACK, diag);
+            return .{ .resource = one_off_res, .one_off = true };
         }
-        const cap = @max(needed, min_readback_size);
+        if (self.resource) |res| {
+            if (self.capacity >= needed) return .{ .resource = res, .one_off = false };
+        }
+        const cap = nextRetainedCapacity(self.capacity, needed);
         const new_res = try createBuffer(device, cap, d3d12.D3D12_HEAP_TYPE_READBACK, diag);
         if (self.resource) |old| {
             _ = old.release();
         }
         self.resource = new_res;
         self.capacity = cap;
-        return new_res;
+        return .{ .resource = new_res, .one_off = false };
     }
 
     pub fn deinit(self: *ReadbackBuffer) void {
@@ -171,9 +332,6 @@ pub const UploadRing = struct {
     size: usize = 0,
     offset: usize = 0,
     retired: std.ArrayList(RetiredBuffer) = .empty,
-    /// Rotated-out shared upload arenas. Unlike `retired`, these go back to a
-    /// `SharedArenaPool` for reuse once the GPU has finished with them.
-    retired_shared: std.ArrayList(MappedUploadBuffer) = .empty,
 
     // Frame-local uniform version dedupe cache (safe across growth because retired buffers stay alive).
     last_internal_version: u64 = 0,
@@ -240,7 +398,7 @@ pub const UploadRing = struct {
     }
 
     pub fn retiredCount(self: *const UploadRing) usize {
-        return self.retired.items.len + self.retired_shared.items.len;
+        return self.retired.items.len;
     }
 
     pub fn clearUniformCache(self: *UploadRing) void {
@@ -252,12 +410,11 @@ pub const UploadRing = struct {
     }
 
     /// Releases retired ring buffers whose GPU address ranges do not contain any
-    /// address in `keep_addrs` (such as live `active_vbv`/`active_ibv`), clears
-    /// cached uniform GPU addresses, and returns retired shared arenas to `pool`.
+    /// address in `keep_addrs` (such as live `active_vbv`/`active_ibv`) and clears
+    /// cached uniform GPU addresses.
     /// The GPU must have finished every command that reads the released buffers.
     pub fn releaseRetiredExcept(
         self: *UploadRing,
-        pool: *SharedArenaPool,
         keep_addrs: []const d3d12.D3D12_GPU_VIRTUAL_ADDRESS,
     ) void {
         self.clearUniformCache();
@@ -272,28 +429,23 @@ pub const UploadRing = struct {
             }
         }
         self.retired.items.len = keep_len;
-        for (self.retired_shared.items) |buf| {
-            pool.put({}, buf);
-        }
-        self.retired_shared.clearRetainingCapacity();
     }
 
-    /// Releases all retired ring buffers and returns retired shared arenas to `pool`.
+    /// Releases all retired ring buffers.
     /// The GPU must have finished every command that reads them.
-    pub fn releaseRetired(self: *UploadRing, pool: *SharedArenaPool) void {
-        self.releaseRetiredExcept(pool, &.{});
+    pub fn releaseRetired(self: *UploadRing) void {
+        self.releaseRetiredExcept(&.{});
     }
 
     /// Reclaims retired buffers and resets write offset after GPU completes this frame.
-    pub fn reset(self: *UploadRing, pool: *SharedArenaPool) void {
-        self.releaseRetired(pool);
+    pub fn reset(self: *UploadRing) void {
+        self.releaseRetired();
         self.offset = 0;
     }
 
-    pub fn deinit(self: *UploadRing, gpa: Allocator, pool: *SharedArenaPool) void {
-        self.reset(pool);
-        self.retired.deinit(gpa);
-        self.retired_shared.deinit(gpa);
+    /// Releases retired buffers AND the active ring buffer itself (called on `trim()` after GPU idle).
+    pub fn trim(self: *UploadRing) void {
+        self.reset();
         if (self.buffer) |buf| {
             buf.unmap(0, null);
             _ = buf.release();
@@ -302,6 +454,11 @@ pub const UploadRing = struct {
         self.cpu_base = null;
         self.gpu_base = 0;
         self.size = 0;
+    }
+
+    pub fn deinit(self: *UploadRing, gpa: Allocator) void {
+        self.trim();
+        self.retired.deinit(gpa);
     }
 };
 
@@ -377,4 +534,102 @@ pub fn unpackRowsFromFootprint(
         const dst_off = row * row_bytes;
         @memcpy(dst[dst_off .. dst_off + row_bytes], src[src_off .. src_off + row_bytes]);
     }
+}
+
+test "ReadbackBuffer enforces 16 MiB retained cap and one-off threshold" {
+    try std.testing.expect(!ReadbackBuffer.isOneOffSize(0));
+    try std.testing.expect(!ReadbackBuffer.isOneOffSize(min_readback_size));
+    try std.testing.expect(!ReadbackBuffer.isOneOffSize(max_readback_size));
+    try std.testing.expect(ReadbackBuffer.isOneOffSize(max_readback_size + 1));
+
+    try std.testing.expectEqual(min_readback_size, ReadbackBuffer.nextRetainedCapacity(0, 1024));
+    try std.testing.expectEqual(@as(u64, 128 * 1024), ReadbackBuffer.nextRetainedCapacity(min_readback_size, 100 * 1024));
+    try std.testing.expectEqual(max_readback_size, ReadbackBuffer.nextRetainedCapacity(12 * 1024 * 1024, 15 * 1024 * 1024));
+    try std.testing.expectEqual(@as(u64, 256 * 1024), ReadbackBuffer.nextRetainedCapacity(256 * 1024, 64 * 1024));
+}
+
+test "SharedRetireQueue holds chunks until GPU serial completes and VB/IB unbinds" {
+    const FakeChunk = struct {
+        id: u32,
+        gpu_base: u64,
+        size: u64,
+    };
+    const Ctx = struct {
+        destroyed: *u32,
+    };
+    const H = struct {
+        fn gpuBase(c: FakeChunk) u64 {
+            return c.gpu_base;
+        }
+        fn sizeOf(c: FakeChunk) u64 {
+            return c.size;
+        }
+        fn destroy(ctx: Ctx, _: FakeChunk) void {
+            ctx.destroyed.* += 1;
+        }
+    };
+    const FakePool = upload_arena.Pool(FakeChunk, Ctx, H.sizeOf, H.destroy);
+    const Queue = SharedRetireQueue(FakeChunk, FakePool, Ctx, H.gpuBase, H.sizeOf, H.destroy);
+
+    const gpa = std.testing.allocator;
+    var destroyed: u32 = 0;
+    const ctx = Ctx{ .destroyed = &destroyed };
+    var pool: FakePool = .{};
+    defer pool.deinit(ctx);
+    var queue: Queue = .{};
+    defer queue.deinit(gpa, ctx);
+
+    // 1. Active chunk A used in submission #1 via shared VB/IB.
+    var active: ?Queue.Entry = .{
+        .buf = .{ .id = 1, .gpu_base = 0x1000_0000, .size = 4 << 20 },
+    };
+    const vb_addr: u64 = 0x1000_0040;
+    const ib_addr: u64 = 0x1000_0400;
+    queue.markPendingForAddrs(&active.?, &.{ vb_addr, ib_addr });
+    try std.testing.expect(active.?.pending_in_cmd_list);
+
+    queue.onCommandListSubmitted(&active.?, 1);
+    try std.testing.expect(!active.?.pending_in_cmd_list);
+    try std.testing.expectEqual(@as(u64, 1), active.?.last_used_serial);
+
+    // 2. Rotate chunk A out into retired queue (e.g. after empty frame or mid-frame arena growth)
+    //    while VB/IB still points into chunk A across an `.intermediate` batch.
+    try queue.ensureUnusedCapacity(gpa, 1);
+    queue.retireAssumeCapacity(active.?);
+    active = .{
+        .buf = .{ .id = 2, .gpu_base = 0x2000_0000, .size = 4 << 20 },
+    };
+
+    // Serial 1 not completed yet -> cannot reclaim even if unbound.
+    try std.testing.expectEqual(@as(usize, 0), queue.reclaimCompleted(&pool, ctx, 0, &.{}));
+    try std.testing.expectEqual(@as(usize, 1), queue.count());
+
+    // Serial 1 completed, BUT VB/IB still points into chunk A -> MUST NOT reclaim!
+    try std.testing.expectEqual(@as(usize, 0), queue.reclaimCompleted(&pool, ctx, 1, &.{ vb_addr, ib_addr }));
+    try std.testing.expectEqual(@as(usize, 1), queue.count());
+
+    // 3. Second `.intermediate` draw still uses retired chunk A's VB/IB -> stamps serial #2.
+    queue.markPendingForAddrs(&active.?, &.{ vb_addr, ib_addr });
+    try std.testing.expect(!active.?.pending_in_cmd_list);
+    try std.testing.expect(queue.items.items[0].pending_in_cmd_list);
+
+    // Aborting an uncommitted command list clears pending_in_cmd_list without advancing serial.
+    queue.onCommandListAborted(&active.?);
+    try std.testing.expect(!queue.items.items[0].pending_in_cmd_list);
+    try std.testing.expectEqual(@as(u64, 1), queue.items.items[0].last_used_serial);
+
+    // Re-record and actually submit serial #2.
+    queue.markPendingForAddrs(&active.?, &.{ vb_addr, ib_addr });
+    queue.onCommandListSubmitted(&active.?, 2);
+    try std.testing.expectEqual(@as(u64, 2), queue.items.items[0].last_used_serial);
+
+    // Now VB/IB is unbound at frame end, but GPU only completed serial 1 -> still MUST NOT reclaim!
+    try std.testing.expectEqual(@as(usize, 0), queue.reclaimCompleted(&pool, ctx, 1, &.{}));
+    try std.testing.expectEqual(@as(usize, 1), queue.count());
+
+    // GPU completes serial 2 and VB/IB is unbound -> chunk A safely returns to pool!
+    try std.testing.expectEqual(@as(usize, 1), queue.reclaimCompleted(&pool, ctx, 2, &.{}));
+    try std.testing.expectEqual(@as(usize, 0), queue.count());
+    const reused = pool.take(4 << 20).?;
+    try std.testing.expectEqual(@as(u32, 1), reused.id);
 }

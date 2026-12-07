@@ -73,6 +73,10 @@ pub const D3D12_BLEND_OP_REV_SUBTRACT: D3D12_BLEND_OP = 3;
 pub const D3D12_BLEND_OP_MIN: D3D12_BLEND_OP = 4;
 pub const D3D12_BLEND_OP_MAX: D3D12_BLEND_OP = 5;
 
+pub const D3D12_CLEAR_FLAGS = i32;
+pub const D3D12_CLEAR_FLAG_DEPTH: D3D12_CLEAR_FLAGS = 0x1;
+pub const D3D12_CLEAR_FLAG_STENCIL: D3D12_CLEAR_FLAGS = 0x2;
+
 pub const D3D12_COLOR_WRITE_ENABLE_ALL: u8 = 0x0F;
 
 pub const D3D12_COMMAND_LIST_TYPE = i32;
@@ -83,6 +87,12 @@ pub const D3D12_COMMAND_QUEUE_FLAG_NONE: D3D12_COMMAND_QUEUE_FLAGS = 0;
 
 pub const D3D12_COMPARISON_FUNC = i32;
 pub const D3D12_COMPARISON_FUNC_NEVER: D3D12_COMPARISON_FUNC = 1;
+pub const D3D12_COMPARISON_FUNC_LESS: D3D12_COMPARISON_FUNC = 2;
+pub const D3D12_COMPARISON_FUNC_EQUAL: D3D12_COMPARISON_FUNC = 3;
+pub const D3D12_COMPARISON_FUNC_LESS_EQUAL: D3D12_COMPARISON_FUNC = 4;
+pub const D3D12_COMPARISON_FUNC_GREATER: D3D12_COMPARISON_FUNC = 5;
+pub const D3D12_COMPARISON_FUNC_NOT_EQUAL: D3D12_COMPARISON_FUNC = 6;
+pub const D3D12_COMPARISON_FUNC_GREATER_EQUAL: D3D12_COMPARISON_FUNC = 7;
 pub const D3D12_COMPARISON_FUNC_ALWAYS: D3D12_COMPARISON_FUNC = 8;
 
 pub const D3D12_CONSERVATIVE_RASTERIZATION_MODE = i32;
@@ -93,9 +103,12 @@ pub const D3D12_CPU_PAGE_PROPERTY_UNKNOWN: D3D12_CPU_PAGE_PROPERTY = 0;
 
 pub const D3D12_CULL_MODE = i32;
 pub const D3D12_CULL_MODE_NONE: D3D12_CULL_MODE = 1;
+pub const D3D12_CULL_MODE_FRONT: D3D12_CULL_MODE = 2;
+pub const D3D12_CULL_MODE_BACK: D3D12_CULL_MODE = 3;
 
 pub const D3D12_DEPTH_WRITE_MASK = i32;
 pub const D3D12_DEPTH_WRITE_MASK_ZERO: D3D12_DEPTH_WRITE_MASK = 0;
+pub const D3D12_DEPTH_WRITE_MASK_ALL: D3D12_DEPTH_WRITE_MASK = 1;
 
 pub const D3D12_DESCRIPTOR_HEAP_TYPE = i32;
 pub const D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV: D3D12_DESCRIPTOR_HEAP_TYPE = 0;
@@ -158,6 +171,7 @@ pub const D3D12_RESOURCE_DIMENSION_TEXTURE2D: D3D12_RESOURCE_DIMENSION = 3;
 pub const D3D12_RESOURCE_FLAGS = i32;
 pub const D3D12_RESOURCE_FLAG_NONE: D3D12_RESOURCE_FLAGS = 0;
 pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: D3D12_RESOURCE_FLAGS = 0x1;
+pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: D3D12_RESOURCE_FLAGS = 0x2;
 
 pub const D3D12_RESOURCE_STATES = i32;
 pub const D3D12_RESOURCE_STATE_COMMON: D3D12_RESOURCE_STATES = 0;
@@ -165,6 +179,7 @@ pub const D3D12_RESOURCE_STATE_PRESENT: D3D12_RESOURCE_STATES = 0;
 pub const D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER: D3D12_RESOURCE_STATES = 0x1;
 pub const D3D12_RESOURCE_STATE_INDEX_BUFFER: D3D12_RESOURCE_STATES = 0x2;
 pub const D3D12_RESOURCE_STATE_RENDER_TARGET: D3D12_RESOURCE_STATES = 0x4;
+pub const D3D12_RESOURCE_STATE_DEPTH_WRITE: D3D12_RESOURCE_STATES = 0x10;
 pub const D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE: D3D12_RESOURCE_STATES = 0x40;
 pub const D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE: D3D12_RESOURCE_STATES = 0x80;
 pub const D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT: D3D12_RESOURCE_STATES = 0x200;
@@ -367,9 +382,17 @@ pub const D3D12_RESOURCE_ALLOCATION_INFO = extern struct {
     Alignment: UINT64 = 0,
 };
 
+pub const D3D12_DEPTH_STENCIL_VALUE = extern struct {
+    Depth: f32 = 1.0,
+    Stencil: u8 = 0,
+};
+
 pub const D3D12_CLEAR_VALUE = extern struct {
     Format: DXGI_FORMAT = dxgi.DXGI_FORMAT_UNKNOWN,
-    Color: [4]f32 = .{ 0, 0, 0, 0 },
+    u: extern union {
+        Color: [4]f32,
+        DepthStencil: D3D12_DEPTH_STENCIL_VALUE,
+    } = .{ .Color = .{ 0, 0, 0, 0 } },
 };
 
 pub const D3D12_CONSTANT_BUFFER_VIEW_DESC = extern struct {
@@ -405,6 +428,13 @@ pub const D3D12_SHADER_RESOURCE_VIEW_DESC = extern struct {
 pub const D3D12_RENDER_TARGET_VIEW_DESC = extern struct {
     Format: DXGI_FORMAT,
     ViewDimension: i32,
+    _union_pad: [3]u32 = .{ 0, 0, 0 },
+};
+
+pub const D3D12_DEPTH_STENCIL_VIEW_DESC = extern struct {
+    Format: DXGI_FORMAT,
+    ViewDimension: i32,
+    Flags: i32 = 0,
     _union_pad: [3]u32 = .{ 0, 0, 0 },
 };
 
@@ -1090,7 +1120,7 @@ pub const ID3D12GraphicsCommandList = extern struct {
         IASetVertexBuffers: *const fn (*ID3D12GraphicsCommandList, UINT, UINT, ?[*]const D3D12_VERTEX_BUFFER_VIEW) callconv(.winapi) void,
         SOSetTargets: PlaceholderFn,
         OMSetRenderTargets: *const fn (*ID3D12GraphicsCommandList, UINT, ?[*]const D3D12_CPU_DESCRIPTOR_HANDLE, BOOL, ?*const D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.winapi) void,
-        ClearDepthStencilView: PlaceholderFn,
+        ClearDepthStencilView: *const fn (*ID3D12GraphicsCommandList, D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CLEAR_FLAGS, f32, u8, UINT, ?[*]const RECT) callconv(.winapi) void,
         ClearRenderTargetView: *const fn (*ID3D12GraphicsCommandList, D3D12_CPU_DESCRIPTOR_HANDLE, *const [4]f32, UINT, ?[*]const RECT) callconv(.winapi) void,
         ClearUnorderedAccessViewUint: PlaceholderFn,
         ClearUnorderedAccessViewFloat: PlaceholderFn,
@@ -1189,8 +1219,31 @@ pub const ID3D12GraphicsCommandList = extern struct {
         self.vtbl.IASetVertexBuffers(self, start_slot, @intCast(views.len), views.ptr);
     }
 
-    pub inline fn omSetRenderTargets(self: *ID3D12GraphicsCommandList, rtvs: []const D3D12_CPU_DESCRIPTOR_HANDLE) void {
-        self.vtbl.OMSetRenderTargets(self, @intCast(rtvs.len), rtvs.ptr, 0, null);
+    pub inline fn omSetRenderTargets(
+        self: *ID3D12GraphicsCommandList,
+        rtvs: []const D3D12_CPU_DESCRIPTOR_HANDLE,
+        dsv: ?*const D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) void {
+        self.vtbl.OMSetRenderTargets(self, @intCast(rtvs.len), rtvs.ptr, 0, dsv);
+    }
+
+    pub inline fn clearDepthStencilView(
+        self: *ID3D12GraphicsCommandList,
+        dsv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        clear_flags: D3D12_CLEAR_FLAGS,
+        depth: f32,
+        stencil: u8,
+        rects: []const RECT,
+    ) void {
+        self.vtbl.ClearDepthStencilView(
+            self,
+            dsv,
+            clear_flags,
+            depth,
+            stencil,
+            @intCast(rects.len),
+            if (rects.len > 0) rects.ptr else null,
+        );
     }
 
     pub inline fn release(self: *ID3D12GraphicsCommandList) u32 {
@@ -1225,7 +1278,7 @@ pub const ID3D12Device = extern struct {
         CreateShaderResourceView: *const fn (*ID3D12Device, ?*ID3D12Resource, ?*const D3D12_SHADER_RESOURCE_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.winapi) void,
         CreateUnorderedAccessView: PlaceholderFn,
         CreateRenderTargetView: *const fn (*ID3D12Device, ?*ID3D12Resource, ?*const D3D12_RENDER_TARGET_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.winapi) void,
-        CreateDepthStencilView: PlaceholderFn,
+        CreateDepthStencilView: *const fn (*ID3D12Device, ?*ID3D12Resource, ?*const D3D12_DEPTH_STENCIL_VIEW_DESC, D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.winapi) void,
         CreateSampler: PlaceholderFn,
         CopyDescriptors: *const fn (
             *ID3D12Device,
@@ -1398,6 +1451,15 @@ pub const ID3D12Device = extern struct {
         self.vtbl.CreateRenderTargetView(self, resource, desc, dst);
     }
 
+    pub inline fn createDepthStencilView(
+        self: *ID3D12Device,
+        resource: ?*ID3D12Resource,
+        desc: ?*const D3D12_DEPTH_STENCIL_VIEW_DESC,
+        dst: D3D12_CPU_DESCRIPTOR_HANDLE,
+    ) void {
+        self.vtbl.CreateDepthStencilView(self, resource, desc, dst);
+    }
+
     pub inline fn copyDescriptors(
         self: *ID3D12Device,
         dst_starts: []const D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -1545,6 +1607,8 @@ comptime {
     std.debug.assert(@sizeOf(D3D12_TEXTURE_COPY_LOCATION) == 48);
     std.debug.assert(@offsetOf(D3D12_TEXTURE_COPY_LOCATION, "u") == 16);
 
+    std.debug.assert(@sizeOf(D3D12_CLEAR_VALUE) == 20);
+    std.debug.assert(@offsetOf(D3D12_CLEAR_VALUE, "u") == 4);
     std.debug.assert(@sizeOf(D3D12_RENDER_TARGET_BLEND_DESC) == 40);
     std.debug.assert(@sizeOf(D3D12_BLEND_DESC) == 328);
     std.debug.assert(@sizeOf(D3D12_RASTERIZER_DESC) == 44);
@@ -1597,6 +1661,7 @@ comptime {
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "IASetIndexBuffer", 43);
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "IASetVertexBuffers", 44);
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "OMSetRenderTargets", 46);
+    com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "ClearDepthStencilView", 47);
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "ExecuteIndirect", 59);
 
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateCommandQueue", 8);
@@ -1608,6 +1673,7 @@ comptime {
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateRootSignature", 16);
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateShaderResourceView", 18);
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateRenderTargetView", 20);
+    com.expectVtblSlot(ID3D12Device.Vtbl, "CreateDepthStencilView", 21);
     com.expectVtblSlot(ID3D12Device.Vtbl, "CopyDescriptors", 23);
     com.expectVtblSlot(ID3D12Device.Vtbl, "CopyDescriptorsSimple", 24);
     com.expectVtblSlot(ID3D12Device.Vtbl, "GetResourceAllocationInfo", 25);

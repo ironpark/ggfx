@@ -15,6 +15,7 @@ pub const max_frames_in_flight: usize = 3;
 
 const cpu_srv_chunk_size: u32 = 1024;
 const cpu_rtv_chunk_size: u32 = 256;
+const cpu_dsv_chunk_size: u32 = 64;
 
 pub const CpuDescriptorSlot = struct {
     chunk_idx: u32,
@@ -116,10 +117,12 @@ const FrameSrvRingState = struct {
 pub const DescriptorManager = struct {
     cbv_srv_uav_size: u32,
     rtv_size: u32,
+    dsv_size: u32,
     frames_in_flight: u32,
 
     cpu_srv_pool: CpuDescriptorPool,
     cpu_rtv_pool: CpuDescriptorPool,
+    cpu_dsv_pool: CpuDescriptorPool,
     null_srv_slot: CpuDescriptorSlot,
 
     shader_visible_heap: *d3d12.ID3D12DescriptorHeap,
@@ -130,6 +133,7 @@ pub const DescriptorManager = struct {
     pub fn init(gpa: Allocator, device: *d3d12.ID3D12Device, frames_in_flight: u32, diag: *Diag) Error!DescriptorManager {
         const cbv_srv_uav_size = device.getDescriptorHandleIncrementSize(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
         const rtv_size = device.getDescriptorHandleIncrementSize(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        const dsv_size = device.getDescriptorHandleIncrementSize(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
 
         var cpu_srv_pool = CpuDescriptorPool.init(
             d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
@@ -144,6 +148,13 @@ pub const DescriptorManager = struct {
             rtv_size,
         );
         errdefer cpu_rtv_pool.deinit(gpa);
+
+        var cpu_dsv_pool = CpuDescriptorPool.init(
+            d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
+            cpu_dsv_chunk_size,
+            dsv_size,
+        );
+        errdefer cpu_dsv_pool.deinit(gpa);
 
         // Allocate and populate the shared null SRV descriptor in the CPU-only heap.
         const null_srv_slot = try cpu_srv_pool.alloc(gpa, device, diag);
@@ -182,9 +193,11 @@ pub const DescriptorManager = struct {
         return .{
             .cbv_srv_uav_size = cbv_srv_uav_size,
             .rtv_size = rtv_size,
+            .dsv_size = dsv_size,
             .frames_in_flight = frames_in_flight,
             .cpu_srv_pool = cpu_srv_pool,
             .cpu_rtv_pool = cpu_rtv_pool,
+            .cpu_dsv_pool = cpu_dsv_pool,
             .null_srv_slot = null_srv_slot,
             .shader_visible_heap = heap,
             .sv_cpu_start = sv_cpu_start,
@@ -199,6 +212,7 @@ pub const DescriptorManager = struct {
         _ = self.shader_visible_heap.release();
         self.cpu_srv_pool.deinit(gpa);
         self.cpu_rtv_pool.deinit(gpa);
+        self.cpu_dsv_pool.deinit(gpa);
     }
 
     pub fn createImageSrv(
@@ -242,6 +256,18 @@ pub const DescriptorManager = struct {
         return slot;
     }
 
+    pub fn createImageDsv(
+        self: *DescriptorManager,
+        gpa: Allocator,
+        device: *d3d12.ID3D12Device,
+        resource: *d3d12.ID3D12Resource,
+        diag: *Diag,
+    ) Error!CpuDescriptorSlot {
+        const slot = try self.cpu_dsv_pool.alloc(gpa, device, diag);
+        device.createDepthStencilView(resource, null, slot.handle);
+        return slot;
+    }
+
     pub fn freeImageSrv(self: *DescriptorManager, gpa: Allocator, slot: CpuDescriptorSlot) void {
         self.invalidateSrcHandle(slot.handle.ptr);
         self.cpu_srv_pool.free(gpa, slot);
@@ -249,6 +275,10 @@ pub const DescriptorManager = struct {
 
     pub fn freeImageRtv(self: *DescriptorManager, gpa: Allocator, slot: CpuDescriptorSlot) void {
         self.cpu_rtv_pool.free(gpa, slot);
+    }
+
+    pub fn freeImageDsv(self: *DescriptorManager, gpa: Allocator, slot: CpuDescriptorSlot) void {
+        self.cpu_dsv_pool.free(gpa, slot);
     }
 
     pub fn invalidateSrcHandle(self: *DescriptorManager, cpu_ptr: usize) void {

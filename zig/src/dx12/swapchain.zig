@@ -72,6 +72,7 @@ pub const SwapChain = struct {
     buffer_height: u32,
     allow_tearing: bool,
     buffers_valid: bool = false,
+    shrink_requested: bool = false,
     occluded: bool = false,
 
     pub fn create(
@@ -243,8 +244,42 @@ pub const SwapChain = struct {
         com.safeRelease(&self.dcomp_device);
     }
 
+    /// Schedules an oversized DirectComposition swapchain to shrink back to the actual window
+    /// dimensions on the next render frame (`trim()` never calls `ResizeBuffers` directly).
+    pub fn requestShrinkIfOversized(self: *SwapChain, width: u32, height: u32) void {
+        if (self.dcomp_device == null or width == 0 or height == 0) return;
+        if (self.buffer_width > width or self.buffer_height > height) {
+            self.shrink_requested = true;
+        }
+    }
+
+    /// Schedules a shrink when not in a live-resize drag and the DirectComposition back buffer
+    /// exceeds the window size by more than a full 1024px alignment bucket.
+    pub fn requestShrinkAfterNonLiveResize(self: *SwapChain, width: u32, height: u32) void {
+        if (self.dcomp_device == null or width == 0 or height == 0) return;
+        if (self.buffer_width > alignSwapChainBufferSize(width) or
+            self.buffer_height > alignSwapChainBufferSize(height))
+        {
+            self.shrink_requested = true;
+        }
+    }
+
     pub fn canReuseBuffers(self: *const SwapChain, width: u32, height: u32) bool {
-        return self.buffers_valid and self.dcomp_device != null and width <= self.buffer_width and height <= self.buffer_height;
+        return self.buffers_valid and
+            self.dcomp_device != null and
+            !self.shrink_requested and
+            width <= self.buffer_width and
+            height <= self.buffer_height;
+    }
+
+    pub fn targetResizeDimensions(self: *const SwapChain, width: u32, height: u32) struct { w: u32, h: u32 } {
+        if (self.dcomp_device != null and !self.shrink_requested) {
+            return .{
+                .w = alignSwapChainBufferSize(@max(width, self.buffer_width)),
+                .h = alignSwapChainBufferSize(@max(height, self.buffer_height)),
+            };
+        }
+        return .{ .w = width, .h = height };
     }
 
     /// Resizes swapchain back buffers. Caller MUST ensure GPU is completely idle beforehand.
@@ -252,14 +287,9 @@ pub const SwapChain = struct {
         self.releaseBackBuffers();
         errdefer self.releaseBackBuffers();
 
-        const new_w = if (self.dcomp_device != null)
-            alignSwapChainBufferSize(@max(width, self.buffer_width))
-        else
-            width;
-        const new_h = if (self.dcomp_device != null)
-            alignSwapChainBufferSize(@max(height, self.buffer_height))
-        else
-            height;
+        const target = self.targetResizeDimensions(width, height);
+        const new_w = target.w;
+        const new_h = target.h;
         const flags: u32 = if (self.allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0;
 
         const hr = self.swapchain.resizeBuffers(
@@ -279,6 +309,7 @@ pub const SwapChain = struct {
         }
         self.buffer_width = new_w;
         self.buffer_height = new_h;
+        self.shrink_requested = false;
 
         if (self.dcomp_device) |dc| {
             const com_hr = dc.commit();
@@ -421,4 +452,63 @@ test "SwapChain buffers_valid guards reuse and currentResource" {
     sc.back_buffer_index = 99;
     try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_PRESENT, sc.currentState());
     sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET);
+}
+
+test "SwapChain DirectComposition shrink scheduling and target dimensions" {
+    var dummy_sc: dxgi.IDXGISwapChain3 = undefined;
+    var dummy_heap: d3d12.ID3D12DescriptorHeap = undefined;
+    var dummy_dcomp: dcomp.IDCompositionDevice = undefined;
+    var dummy_res: d3d12.ID3D12Resource = undefined;
+
+    var sc = SwapChain{
+        .swapchain = &dummy_sc,
+        .dcomp_device = &dummy_dcomp,
+        .rtv_heap = &dummy_heap,
+        .rtv_start = .{ .ptr = 0 },
+        .rtv_stride = 32,
+        .buffer_count = 2,
+        .buffer_width = 3072,
+        .buffer_height = 2048,
+        .allow_tearing = false,
+        .buffers_valid = true,
+    };
+    sc.back_buffers[0] = &dummy_res;
+
+    // Normal DComp resize without shrink_requested grows to 1024-aligned high-water mark.
+    try std.testing.expect(sc.canReuseBuffers(800, 600));
+    const grown = sc.targetResizeDimensions(3200, 600);
+    try std.testing.expectEqual(@as(u32, 4096), grown.w);
+    try std.testing.expectEqual(@as(u32, 2048), grown.h);
+
+    // Non-live resize within the same 1024px bucket does not thrash.
+    sc.requestShrinkAfterNonLiveResize(2500, 1500);
+    try std.testing.expect(!sc.shrink_requested);
+
+    // Non-live resize crossing a full 1024px bucket schedules shrink.
+    sc.requestShrinkAfterNonLiveResize(800, 600);
+    try std.testing.expect(sc.shrink_requested);
+    try std.testing.expect(!sc.canReuseBuffers(800, 600));
+    const shrunk = sc.targetResizeDimensions(800, 600);
+    try std.testing.expectEqual(@as(u32, 800), shrunk.w);
+    try std.testing.expectEqual(@as(u32, 600), shrunk.h);
+
+    // trim() requestShrinkIfOversized shrinks even within a 1024px bucket (e.g. 1024 -> 800).
+    sc.shrink_requested = false;
+    sc.buffer_width = 1024;
+    sc.buffer_height = 1024;
+    sc.requestShrinkIfOversized(1024, 1024);
+    try std.testing.expect(!sc.shrink_requested);
+    sc.requestShrinkIfOversized(800, 600);
+    try std.testing.expect(sc.shrink_requested);
+    try std.testing.expect(!sc.canReuseBuffers(800, 600));
+
+    // Plain HWND swapchain ignores DComp shrink scheduling and always uses exact dimensions.
+    sc.dcomp_device = null;
+    sc.shrink_requested = false;
+    sc.requestShrinkIfOversized(800, 600);
+    try std.testing.expect(!sc.shrink_requested);
+    try std.testing.expect(!sc.canReuseBuffers(800, 600));
+    const hwnd_sz = sc.targetResizeDimensions(800, 600);
+    try std.testing.expectEqual(@as(u32, 800), hwnd_sz.w);
+    try std.testing.expectEqual(@as(u32, 600), hwnd_sz.h);
 }
