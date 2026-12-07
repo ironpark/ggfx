@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -170,7 +169,7 @@ const (
 	// scalar path in graphics.OffsetIndices, so copying and adding offset in a single pass avoids
 	// traversing the slice twice.
 	indicesSIMDMinCount = 16
-	hasIndicesSIMD      = runtime.GOARCH == "amd64" || runtime.GOARCH == "arm64" || runtime.GOARCH == "wasm"
+	hasIndicesSIMD      = graphics.UseSIMD
 )
 
 func (q *commandQueue) appendIndices(indices []uint32, offset uint32) {

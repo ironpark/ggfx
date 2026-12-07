@@ -104,6 +104,36 @@ func (i *Image) AllocateOnBackendOfForTesting(other *Image) {
 	i.allocate(forbidden, true)
 }
 
+// AllocateOnBackendsOfForTesting allocates i as a source forbidding every live backend except
+// those of allowed, so tests can exercise allocate's two-pass selection across specific pages
+// without interference from unrelated pre-existing backends.
+func (i *Image) AllocateOnBackendsOfForTesting(allowed ...*Image) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	var forbidden []*backend
+	for _, b := range theBackends {
+		keep := false
+		for _, a := range allowed {
+			if a != nil && b == a.backend {
+				keep = true
+				break
+			}
+		}
+		if !keep {
+			forbidden = append(forbidden, b)
+		}
+	}
+	i.allocate(forbidden, true)
+}
+
+// ResetDeferredTerminatedForTesting exits auto-discard mode so tests can restore package state
+// after exercising TerminateDeferred.
+func ResetDeferredTerminatedForTesting() {
+	deferredM.Lock()
+	deferredTerminated = false
+	deferredM.Unlock()
+}
+
 var FlushDeferredForTesting = flushDeferred
 
 var FloorPowerOf2 = floorPowerOf2
@@ -179,4 +209,30 @@ func (i *Image) BackendUsedAreaForTesting() (tracked, nodes int64) {
 	}
 	nodes, _ = i.backend.page.UsedArea()
 	return i.backend.usedArea, nodes
+}
+
+// ConsolidateScratchRetainedPointersForTesting counts non-nil *backend pointers anywhere in the
+// full backing capacity ([0:cap]) of consolidatePages' scratch slices, and returns the backing
+// capacity of consolidateTargets.
+func ConsolidateScratchRetainedPointersForTesting() (groups, removed, targets, targetCap int) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	for g := range consolidateGroups {
+		for _, b := range consolidateGroups[g][:cap(consolidateGroups[g])] {
+			if b != nil {
+				groups++
+			}
+		}
+	}
+	for _, b := range consolidateRemoved[:cap(consolidateRemoved)] {
+		if b != nil {
+			removed++
+		}
+	}
+	for _, b := range consolidateTargets[:cap(consolidateTargets)] {
+		if b != nil {
+			targets++
+		}
+	}
+	return groups, removed, targets, cap(consolidateTargets)
 }

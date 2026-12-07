@@ -430,3 +430,56 @@ func TestConsolidateSparsePagesPreservesBufferedWrites(t *testing.T) {
 	checkCompactTestImage(t, p0, format, 3, w, h)
 	checkCompactTestImage(t, p1, format, 7, w, h)
 }
+
+// TestConsolidatePagesClearsFullBackingCapacity verifies that after consolidatePages shrinks
+// len(consolidateTargets) across iterations as pages are drained, zero non-nil *backend pointers
+// remain anywhere in [0:cap] (including [len:cap]) of consolidateGroups, consolidateRemoved, or
+// consolidateTargets.
+func TestConsolidatePagesClearsFullBackingCapacity(t *testing.T) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+
+	// Create 4 sparse 256x256 pages each holding one 100x100 image (all 4 fit on a single page).
+	// During consolidation, consolidateTargets shrinks across iterations (e.g. len 3 -> 2 -> 1
+	// while cap >= 3), exercising [len:cap] clearing.
+	const numPages = 4
+	imgs := make([]*atlas.Image, numPages)
+	for i := range imgs {
+		img := atlas.NewImageWithFormat(100, 100, atlas.ImageTypeRegular, graphicsdriver.PixelFormatRGBA8)
+		img.AllocateOnNewSourcePageForTesting()
+		imgs[i] = img
+	}
+	defer func() {
+		for _, img := range imgs {
+			img.Deallocate()
+		}
+	}()
+
+	compactAfterWindow()
+
+	groups, removed, targets, targetCap := atlas.ConsolidateScratchRetainedPointersForTesting()
+	if targetCap < numPages-1 {
+		t.Fatalf("consolidateTargets cap = %d, want >= %d to exercise [len:cap] clearing", targetCap, numPages-1)
+	}
+	if groups != 0 || removed != 0 || targets != 0 {
+		t.Fatalf("consolidatePages left non-nil *backend pointers in backing capacity: groups=%d removed=%d targets=%d", groups, removed, targets)
+	}
+}
+
+func TestEndFrameIfInFrameBeforeDrainDisposals(t *testing.T) {
+	drv := render.GraphicsDriver()
+	if err := atlas.EndFrameIfInFrame(drv); err != nil {
+		t.Fatalf("first EndFrameIfInFrame: %v", err)
+	}
+	defer func() {
+		if err := atlas.BeginFrame(drv); err != nil {
+			t.Fatalf("restore BeginFrame: %v", err)
+		}
+	}()
+	if err := atlas.EndFrameIfInFrame(drv); err != nil {
+		t.Fatalf("second EndFrameIfInFrame (outside frame): %v", err)
+	}
+	if err := atlas.DrainDisposals(drv); err != nil {
+		t.Fatalf("DrainDisposals after EndFrameIfInFrame: %v", err)
+	}
+}

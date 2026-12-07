@@ -15,7 +15,10 @@
 
 package graphics
 
-const useSIMD = false
+// UseSIMD reports whether this build includes SIMD batch helpers.
+const UseSIMD = false
+
+const useSIMD = UseSIMD
 
 func convertVerticesSIMD(dst, src *float32, n int, offset *[4]float32, flags ConvertVerticesFlags) {
 	panic("graphics: convertVerticesSIMD is not implemented")

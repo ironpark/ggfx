@@ -15,7 +15,10 @@
 
 package graphics
 
-const useSIMD = true
+// UseSIMD reports whether this build includes SIMD batch helpers.
+const UseSIMD = true
+
+const useSIMD = UseSIMD
 
 // The SIMD functions below take n elements, which must be positive.
 

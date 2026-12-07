@@ -245,7 +245,8 @@ func (p *Program) reflectInternalReads() error {
 	}
 	allMask := vertMask | fragMask
 
-	p.mask = []uint32{uint32(allMask)}
+	p.mask = allMask
+	p.hasMask = true
 	p.ReadsDstRegion = allMask&(InternalUniformDstOrigin|InternalUniformDstSize) != 0
 	p.ReadsSrcRegions = allMask&(InternalUniformSrcOrigins|InternalUniformSrcSizes) != 0
 	p.FragmentReadsInternalUniforms = fragMask != 0
@@ -311,10 +312,10 @@ func findInternalBlock(module *ir.Module) (ir.GlobalVariableHandle, bool) {
 // reachable from either the vertex or fragment stage. A nil Program (or one without reflected
 // mask metadata) returns InternalUniformAll (0x7F).
 func (p *Program) InternalUniformMask() InternalUniformMask {
-	if p == nil || len(p.mask) == 0 {
+	if p == nil || !p.hasMask {
 		return InternalUniformAll
 	}
-	return InternalUniformMask(p.mask[0])
+	return p.mask
 }
 
 // FilterInternalUniforms zeroes the dwords of the internal uniform block
@@ -322,10 +323,10 @@ func (p *Program) InternalUniformMask() InternalUniformMask {
 // the shader cannot see can be merged. uniforms is the internal block, or
 // a longer slice that starts with it.
 func (p *Program) FilterInternalUniforms(uniforms []uint32) {
-	if p == nil || len(p.mask) == 0 {
+	if p == nil || !p.hasMask {
 		return
 	}
-	mask := InternalUniformMask(p.mask[0])
+	mask := p.mask
 	l := InternalUniforms(p.TextureCount)
 	n := min(len(uniforms), l.DwordCount)
 	if n == 0 {

@@ -16,11 +16,14 @@ package directx
 
 import (
 	"encoding/binary"
+	"math"
+	"runtime"
 	"testing"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
 func TestD3D12RootParameterLayout(t *testing.T) {
@@ -82,12 +85,16 @@ func TestD3D12RootParameterLayout(t *testing.T) {
 	}
 
 	// Verify byte-level encoding of DescriptorTable and Descriptor union variants, including
-	// clearing stale bytes when switching variants.
+	// clearing stale bytes when switching variants. Pin rng so its address stays fixed while held
+	// inside the opaque byte union.
 	rng := _D3D12_DESCRIPTOR_RANGE{
 		RangeType:          _D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
 		NumDescriptors:     graphics.ShaderSrcImageCount,
 		BaseShaderRegister: 0,
 	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&rng)
 	p.ParameterType = _D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE
 	p.ShaderVisibility = _D3D12_SHADER_VISIBILITY_PIXEL
 	p.setDescriptorTable(_D3D12_ROOT_DESCRIPTOR_TABLE{
@@ -148,6 +155,9 @@ func TestBuildRootParameters(t *testing.T) {
 		BaseShaderRegister: 0,
 		RegisterSpace:      0,
 	}
+	var pinner runtime.Pinner
+	defer pinner.Unpin()
+	pinner.Pin(&srv)
 	params := buildRootParameters(&srv)
 
 	// Root parameter 0: b0 internal CBV, VISIBILITY_ALL.
@@ -260,7 +270,7 @@ func TestConstantBufferAlignmentAndZeroInit(t *testing.T) {
 	// Shaders with 0-byte user uniforms must still allocate a 256B slice so b1 is never null.
 	for _, tc := range []struct {
 		in   uint32
-		want uint32
+		want uint64
 	}{
 		{0, 256},
 		{1, 256},
@@ -268,6 +278,7 @@ func TestConstantBufferAlignmentAndZeroInit(t *testing.T) {
 		{256, 256},
 		{257, 512},
 		{512, 512},
+		{math.MaxUint32, uint64(math.MaxUint32) + 1},
 	} {
 		if got := userConstantBufferAlignedSize(tc.in); got != tc.want {
 			t.Errorf("userConstantBufferAlignedSize(%d) = %d, want %d", tc.in, got, tc.want)
@@ -311,12 +322,12 @@ func TestPipelineStatesDescriptorBudgetAndReset(t *testing.T) {
 
 	var p pipelineStates
 	p.frames[0].descriptors = maxDescriptorsPerFrame - graphics.ShaderSrcImageCount
-	if !p.hasRoom(0) {
-		t.Fatal("hasRoom should be true when exactly one SRV table fits")
+	if !p.hasRoom(0, 512) {
+		t.Fatal("hasRoom should be true when exactly one SRV table and uniform budget fit")
 	}
 
 	p.frames[0].descriptors = maxDescriptorsPerFrame - graphics.ShaderSrcImageCount + 1
-	if p.hasRoom(0) {
+	if p.hasRoom(0, 512) {
 		t.Fatal("hasRoom should be false when fewer than ShaderSrcImageCount descriptors remain")
 	}
 
@@ -326,12 +337,100 @@ func TestPipelineStatesDescriptorBudgetAndReset(t *testing.T) {
 	p.frames[0].lastUserGPU = 0x2000
 	p.frames[0].zeroUserGPU = 0x3000
 
-	p.resetFrame(0)
-	if !p.hasRoom(0) {
+	p.resetFrame(0, false)
+	if !p.hasRoom(0, 512) {
 		t.Fatal("hasRoom should be true after resetFrame")
 	}
 	f := &p.frames[0]
 	if f.descriptors != 0 || f.lastInternalGPU != 0 || f.lastUserGPU != 0 || f.zeroUserGPU != 0 {
 		t.Fatalf("resetFrame did not clear cached uniform ring state: %+v", *f)
+	}
+}
+
+func TestUniformRingBudgetOverflowAndShrink(t *testing.T) {
+	// Overflow-safe growth sizing.
+	for _, tc := range []struct {
+		cur, req, want uint64
+	}{
+		{0, 512, minUniformRingSize},
+		{minUniformRingSize, 512, 2 * minUniformRingSize},
+		{maxUniformRingBytes / 2, 512, maxUniformRingBytes},
+		{maxUniformRingBytes, 512, maxUniformRingBytes},
+		{math.MaxUint64, 512, maxUniformRingBytes},
+		{1 << 63, 512, maxUniformRingBytes},
+		{minUniformRingSize, maxUniformRingBytes + 256, maxUniformRingBytes + 256},
+	} {
+		if got := nextUniformRingSize(tc.cur, tc.req); got != tc.want {
+			t.Errorf("nextUniformRingSize(%d, %d) = %d, want %d", tc.cur, tc.req, got, tc.want)
+		}
+	}
+
+	var p pipelineStates
+	f := &p.frames[0]
+
+	// Ordinary full 16 MiB ring: fast path fits up to exact capacity, then forces drain.
+	f.size = maxUniformRingBytes
+	f.offset = maxUniformRingBytes - 512
+	if !p.hasRoom(0, 512) {
+		t.Fatal("hasRoom should be true when exact remaining ring bytes fit")
+	}
+	if p.hasRoom(0, 768) {
+		t.Fatal("hasRoom should be false when growth would exceed maxUniformRingBytes")
+	}
+	if !p.hasRoom(0, 0) {
+		t.Fatal("hasRoom should be true when draw reuses cached uniforms (needUniformBytes == 0)")
+	}
+
+	// Safe subtraction when offset is near MaxUint64 (must never wrap around).
+	f.size = math.MaxUint64
+	f.offset = math.MaxUint64 - 256
+	if p.hasRoom(0, 512) {
+		t.Fatal("hasRoom must reject near-MaxUint64 overflow")
+	}
+
+	// Oversized single draw (> maxUniformRingBytes): rejected while slot has live data,
+	// allowed once the slot is drained empty (offset == 0 && retiredBytes == 0).
+	oversized := uint64(maxUniformRingBytes + 4096)
+	*f = frameUniforms12{size: minUniformRingSize, offset: 512}
+	if p.hasRoom(0, oversized) {
+		t.Fatal("oversized draw must trigger drain when slot has live bytes")
+	}
+	*f = frameUniforms12{size: minUniformRingSize, offset: 0, retiredBytes: 0}
+	if !p.hasRoom(0, oversized) {
+		t.Fatal("oversized draw must be allowed once slot is drained empty")
+	}
+	// After an oversized draw ran, any subsequent draw must drain so the oversized buffer is freed.
+	*f = frameUniforms12{size: oversized, offset: oversized}
+	if p.hasRoom(0, 256) {
+		t.Fatal("follow-up draw after oversized buffer must trigger drain")
+	}
+
+	// Oversized buffers are released immediately on both mid-frame (use == nil) and frame-end resets.
+	if !shouldReleaseUniformRing(oversized, oversized, nil) {
+		t.Fatal("oversized buffer must be released even on mid-frame reset (use == nil)")
+	}
+	var peak recent.Peak
+	if !shouldReleaseUniformRing(oversized, oversized, &peak) {
+		t.Fatal("oversized buffer must be released on frame-end reset")
+	}
+
+	// Normal over-provisioned buffers stay warm within recent.Window and shrink after 2*Window small frames.
+	var shrinkPeak recent.Peak
+	const bigRing = 4 * 1024 * 1024
+	if shouldReleaseUniformRing(bigRing, bigRing, &shrinkPeak) {
+		t.Fatal("buffer matching current peak should not shrink")
+	}
+	for range recent.Window / 2 {
+		recent.Advance()
+		if shouldReleaseUniformRing(bigRing, 1024, &shrinkPeak) {
+			t.Fatal("buffer should remain warm within recent.Window")
+		}
+	}
+	recent.AdvanceBy(2 * recent.Window)
+	if !shouldReleaseUniformRing(bigRing, 1024, &shrinkPeak) {
+		t.Fatal("over-provisioned buffer should shrink after 2*recent.Window small frames")
+	}
+	if shouldReleaseUniformRing(minUniformRingSize, 256, &shrinkPeak) {
+		t.Fatal("buffer at minUniformRingSize should never shrink further")
 	}
 }

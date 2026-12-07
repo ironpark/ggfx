@@ -22,6 +22,7 @@ import (
 
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
 var inputElementDescsForDX12 []_D3D12_INPUT_ELEMENT_DESC
@@ -70,7 +71,8 @@ type pipelineStates struct {
 
 	// frames are the per-frame uniform rings and descriptor counts. A frame's part is reused only
 	// after the GPU completed the commands that read it (see resetFrame).
-	frames [frameCount]frameUniforms12
+	frames         [frameCount]frameUniforms12
+	uniformRingUse recent.Peak
 }
 
 // frameUniforms12 is one frame's upload ring for the uniform blocks and its share of the shader
@@ -80,21 +82,23 @@ type frameUniforms12 struct {
 	buffer     *_ID3D12Resource
 	gpuAddress _D3D12_GPU_VIRTUAL_ADDRESS
 	data       uintptr
-	size       uint32
-	offset     uint32
+	size       uint64
+	offset     uint64
+	peakUse    uint64
 
 	// retired are the buffers the ring outgrew this frame. The GPU might still read them until the
 	// frame completes.
-	retired []*_ID3D12Resource
+	retired      []*_ID3D12Resource
+	retiredBytes uint64
 
 	// Cached last-uploaded uniform blocks within this frame. Safe across ring growth because
 	// retired buffers stay alive until reset().
 	lastInternalVersion uint64
 	lastInternalGPU     _D3D12_GPU_VIRTUAL_ADDRESS
-	lastInternalSize    uint32
+	lastInternalSize    uint64
 	lastUserVersion     uint64
 	lastUserGPU         _D3D12_GPU_VIRTUAL_ADDRESS
-	lastUserSize        uint32
+	lastUserSize        uint64
 	// zeroUserGPU is a 256B-aligned zero-initialized ring slice reused within the frame for draws
 	// with no user uniform data so b1 always receives a valid non-null GPU virtual address.
 	zeroUserGPU _D3D12_GPU_VIRTUAL_ADDRESS
@@ -103,22 +107,130 @@ type frameUniforms12 struct {
 	descriptors int
 }
 
-// minUniformRingSize is the initial size of a frame's uniform ring in bytes: 128 draws without a
-// large user block.
-const minUniformRingSize = 64 * 1024
+const (
+	// minUniformRingSize is the initial size of a frame's uniform ring in bytes: 128 draws without
+	// a large user block.
+	minUniformRingSize = 64 * 1024
+
+	// maxUniformRingBytes bounds each frame slot's persistently mapped uniform ring (active buffer
+	// plus any outgrown retired buffers in the slot). 16 MiB matches maxUploadArenaSize so repeated
+	// uniform-changing draws with unchanged SRVs drain instead of growing the ring without bound.
+	// A single draw needing more than this budget is allowed once the slot is drained empty, and
+	// its oversized buffer is released on the next reset.
+	maxUniformRingBytes = 16 * 1024 * 1024
+)
+
+// nextUniformRingSize computes the next uniform ring buffer size for a request of size bytes
+// without integer overflow. Ordinary requests grow geometrically up to maxUniformRingBytes;
+// oversized single-draw requests get an exact-size buffer.
+func nextUniformRingSize(curSize, size uint64) uint64 {
+	if size > maxUniformRingBytes {
+		return size
+	}
+	doubled := curSize * 2
+	if doubled < curSize {
+		doubled = maxUniformRingBytes
+	}
+	return min(max(doubled, size, minUniformRingSize), maxUniformRingBytes)
+}
+
+// shouldReleaseUniformRing reports whether a uniform ring buffer of curSize bytes should be
+// released on reset. Oversized buffers (> maxUniformRingBytes) are always released immediately;
+// normal buffers are released on frame-end reset (use != nil) once recent.Peak ages out.
+func shouldReleaseUniformRing(curSize, peak uint64, use *recent.Peak) bool {
+	if curSize == 0 {
+		return false
+	}
+	if curSize > maxUniformRingBytes {
+		if use != nil {
+			use.ObserveNow(int(min(peak, maxUniformRingBytes)))
+		}
+		return true
+	}
+	if use == nil {
+		return false
+	}
+	clampedPeak := min(peak, maxUniformRingBytes)
+	want := min(uint64(use.Capacity(int(curSize), int(clampedPeak), minUniformRingSize)), maxUniformRingBytes)
+	return want < curSize
+}
+
+// hasUniformRoom reports whether the frame slot can serve a uniform allocation of needBytes
+// without exceeding maxUniformRingBytes. An empty slot (no live bytes in buffer or retired) always
+// allows a single draw even if needBytes exceeds maxUniformRingBytes.
+func (f *frameUniforms12) hasUniformRoom(needBytes uint64) bool {
+	if needBytes == 0 {
+		return true
+	}
+	// Fast path: fits in remaining free room of the current non-oversized buffer without growing.
+	if f.size > 0 && f.size <= maxUniformRingBytes && f.offset <= f.size && needBytes <= f.size-f.offset {
+		return true
+	}
+	// Oversized single draw: allow only once the slot has been drained empty.
+	if needBytes > maxUniformRingBytes {
+		return f.offset == 0 && f.retiredBytes == 0
+	}
+	// Growing: if the current buffer has been written to (offset > 0), it must be retired while
+	// GPU commands in this slot still reference it; if offset == 0, alloc replaces it in place.
+	keptBytes := f.retiredBytes
+	if f.offset > 0 {
+		if f.size > maxUniformRingBytes || keptBytes > maxUniformRingBytes-f.size {
+			return false
+		}
+		keptBytes += f.size
+	}
+	if keptBytes > maxUniformRingBytes {
+		return false
+	}
+	newSize := nextUniformRingSize(f.size, needBytes)
+	return newSize <= maxUniformRingBytes-keptBytes
+}
+
+// drawUniformPlan computes the aligned sizes, reuse flags, and total ring bytes needed for a draw.
+func (f *frameUniforms12) drawUniformPlan(shaderUserSize uint32, userLen int, versions graphicsdriver.UniformVersions) (internalSize, userSize, needSize uint64, emptyUser, reuseInternal, reuseUser bool) {
+	internalSize = alignUpConstantBuffer(internalConstantBufferSize)
+	userSize = userConstantBufferAlignedSize(shaderUserSize)
+	emptyUser = userLen == 0 && userSize == constantBufferAlignment
+	reuseInternal = versions.Internal != 0 && f.lastInternalVersion == versions.Internal && f.lastInternalSize == internalSize && f.lastInternalGPU != 0
+	if emptyUser {
+		reuseUser = f.zeroUserGPU != 0
+	} else {
+		reuseUser = versions.User != 0 && f.lastUserVersion == versions.User && f.lastUserSize == userSize && f.lastUserGPU != 0
+	}
+	if !reuseInternal {
+		needSize += internalSize
+	}
+	if !reuseUser {
+		needSize += userSize
+	}
+	return internalSize, userSize, needSize, emptyUser, reuseInternal, reuseUser
+}
 
 // alloc returns the GPU and CPU addresses of size bytes of the ring, growing it when it is full.
 // size must be a multiple of constantBufferAlignment, so every range stays aligned.
-func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint32) (_D3D12_GPU_VIRTUAL_ADDRESS, uintptr, error) {
-	if f.buffer == nil || f.offset+size > f.size {
-		// The commands recorded so far might read the old buffer. Keep it until the frame is reset.
-		if f.buffer != nil {
-			f.retired = append(f.retired, f.buffer)
+func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint64) (_D3D12_GPU_VIRTUAL_ADDRESS, uintptr, error) {
+	if size == 0 {
+		return 0, 0, nil
+	}
+	if f.buffer == nil || f.offset > f.size || size > f.size-f.offset {
+		newSize := nextUniformRingSize(f.size, size)
+		if newSize > uint64(math.MaxInt) {
+			return 0, 0, fmt.Errorf("directx: uniform ring allocation size %d exceeds address space limit", newSize)
 		}
-		newSize := max(f.size*2, size, minUniformRingSize)
+		if f.buffer != nil {
+			if f.offset == 0 {
+				// Nothing in this frame slot references the current buffer yet, so release it in place.
+				f.buffer.Unmap(0, nil)
+				f.buffer.Release()
+			} else {
+				// The commands recorded so far might read the old buffer. Keep it until the frame is reset.
+				f.retired = append(f.retired, f.buffer)
+				f.retiredBytes += f.size
+			}
+		}
 		f.buffer, f.gpuAddress, f.data, f.size, f.offset = nil, 0, 0, 0, 0
 
-		b, err := createBuffer(device, uint64(newSize), _D3D12_HEAP_TYPE_UPLOAD)
+		b, err := createBuffer(device, newSize, _D3D12_HEAP_TYPE_UPLOAD)
 		if err != nil {
 			return 0, 0, err
 		}
@@ -139,18 +251,26 @@ func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint32) (_D3D12_GPU_
 	}
 	off := f.offset
 	f.offset += size
+	totalUsed := f.retiredBytes + f.offset
+	if totalUsed < f.retiredBytes {
+		totalUsed = maxUniformRingBytes
+	}
+	f.peakUse = max(f.peakUse, totalUsed)
 	return f.gpuAddress + _D3D12_GPU_VIRTUAL_ADDRESS(off), f.data + uintptr(off), nil
 }
 
 // reset makes the whole ring and the descriptors available again. The caller must make sure that
-// the GPU completed the commands that used them.
-func (f *frameUniforms12) reset() {
+// the GPU completed the commands that used them. When use is non-nil (frame-end reset), an
+// over-provisioned buffer is released once recent.Peak ages out; any oversized buffer above
+// maxUniformRingBytes is always released immediately.
+func (f *frameUniforms12) reset(use *recent.Peak) {
 	for i, b := range f.retired {
 		b.Unmap(0, nil)
 		b.Release()
 		f.retired[i] = nil
 	}
 	f.retired = f.retired[:0]
+	f.retiredBytes = 0
 	f.offset = 0
 	f.descriptors = 0
 	f.lastInternalVersion = 0
@@ -160,10 +280,25 @@ func (f *frameUniforms12) reset() {
 	f.lastUserGPU = 0
 	f.lastUserSize = 0
 	f.zeroUserGPU = 0
+
+	var peak uint64
+	if use != nil {
+		peak = f.peakUse
+		f.peakUse = 0
+	}
+	if f.buffer != nil {
+		if shouldReleaseUniformRing(f.size, peak, use) {
+			f.buffer.Unmap(0, nil)
+			f.buffer.Release()
+			f.buffer, f.gpuAddress, f.data, f.size = nil, 0, 0, 0
+		}
+	} else if use != nil {
+		use.ObserveNow(int(min(peak, maxUniformRingBytes)))
+	}
 }
 
 func (f *frameUniforms12) release() {
-	f.reset()
+	f.reset(nil)
 	if f.buffer != nil {
 		f.buffer.Unmap(0, nil)
 		f.buffer.Release()
@@ -174,7 +309,7 @@ func (f *frameUniforms12) release() {
 // constantBufferAlignment is the alignment a constant buffer view's location and size need.
 const constantBufferAlignment = 256
 
-func alignUpConstantBuffer(x uint32) uint32 {
+func alignUpConstantBuffer(x uint64) uint64 {
 	if x == 0 {
 		return 0
 	}
@@ -183,8 +318,8 @@ func alignUpConstantBuffer(x uint32) uint32 {
 
 // userConstantBufferAlignedSize returns the 256B-aligned ring allocation size for b1.
 // Shaders with no user uniform block still get a 256B zeroed slice so root CBV b1 is never null.
-func userConstantBufferAlignedSize(shaderUserSize uint32) uint32 {
-	return max(alignUpConstantBuffer(shaderUserSize), constantBufferAlignment)
+func userConstantBufferAlignedSize(shaderUserSize uint32) uint64 {
+	return max(alignUpConstantBuffer(uint64(shaderUserSize)), constantBufferAlignment)
 }
 
 // writeConstantBuffer copies src dwords into dst and zeroes any trailing unused dwords so reused
@@ -240,18 +375,28 @@ func (p *pipelineStates) release() {
 	p.shaderDescriptorSize = 0
 	p.shaderDescriptorCPUStart = _D3D12_CPU_DESCRIPTOR_HANDLE{}
 	p.shaderDescriptorGPUStart = _D3D12_GPU_DESCRIPTOR_HANDLE{}
+	p.uniformRingUse = recent.Peak{}
 }
 
-// hasRoom reports whether the frame has enough descriptors left for a draw that updates the SRV
-// descriptor table.
-func (p *pipelineStates) hasRoom(frameIndex int) bool {
-	return p.frames[frameIndex].descriptors+graphics.ShaderSrcImageCount <= maxDescriptorsPerFrame
+// hasRoom reports whether the frame has enough descriptors and uniform ring budget left for a draw
+// that may update the SRV descriptor table and upload needUniformBytes of uniform data.
+func (p *pipelineStates) hasRoom(frameIndex int, needUniformBytes uint64) bool {
+	f := &p.frames[frameIndex]
+	if f.descriptors+graphics.ShaderSrcImageCount > maxDescriptorsPerFrame {
+		return false
+	}
+	return f.hasUniformRoom(needUniformBytes)
 }
 
 // resetFrame makes the frame's uniform ring and descriptors available again. The caller must make
-// sure that the GPU completed the frame's commands submitted so far.
-func (p *pipelineStates) resetFrame(frameIndex int) {
-	p.frames[frameIndex].reset()
+// sure that the GPU completed the frame's commands submitted so far. Pass shrink=true on frame-end
+// resets so recent.Peak can shrink over-provisioned ring buffers.
+func (p *pipelineStates) resetFrame(frameIndex int, shrink bool) {
+	var use *recent.Peak
+	if shrink {
+		use = &p.uniformRingUse
+	}
+	p.frames[frameIndex].reset(use)
 }
 
 // drawListState12 is the state set on the draw command list since its last Reset, which a draw
@@ -347,30 +492,12 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 	// previous draw in this frame (retired ring buffers remain valid until resetFrame).
 	// A shader without a user uniform block still gets a real, 256B-aligned zeroed ring slice
 	// rather than a null GPU virtual address.
-	internalSize := alignUpConstantBuffer(internalConstantBufferSize)
-	if len(internal) > 0 && uint32(len(internal)*4) > internalSize {
-		return fmt.Errorf("directx: internal uniform block (%d bytes) exceeds constant buffer size (%d bytes)", len(internal)*4, internalSize)
+	internalSize, userSize, needSize, emptyUser, reuseInternal, reuseUser := f.drawUniformPlan(shader.userConstantBufferSize, len(user), versions)
+	if len(internal) > 0 && uint64(len(internal))*4 > internalSize {
+		return fmt.Errorf("directx: internal uniform block (%d bytes) exceeds constant buffer size (%d bytes)", uint64(len(internal))*4, internalSize)
 	}
-	userSize := userConstantBufferAlignedSize(shader.userConstantBufferSize)
-	if len(user) > 0 && uint32(len(user)*4) > userSize {
-		return fmt.Errorf("directx: user uniform block (%d bytes) exceeds shader size (%d bytes)", len(user)*4, userSize)
-	}
-
-	emptyUser := len(user) == 0 && userSize == constantBufferAlignment
-	reuseInternal := versions.Internal != 0 && f.lastInternalVersion == versions.Internal && f.lastInternalSize == internalSize && f.lastInternalGPU != 0
-	var reuseUser bool
-	if emptyUser {
-		reuseUser = f.zeroUserGPU != 0
-	} else {
-		reuseUser = versions.User != 0 && f.lastUserVersion == versions.User && f.lastUserSize == userSize && f.lastUserGPU != 0
-	}
-
-	var needSize uint32
-	if !reuseInternal {
-		needSize += internalSize
-	}
-	if !reuseUser {
-		needSize += userSize
+	if len(user) > 0 && uint64(len(user))*4 > userSize {
+		return fmt.Errorf("directx: user uniform block (%d bytes) exceeds shader size (%d bytes)", uint64(len(user))*4, userSize)
 	}
 
 	var allocGPU _D3D12_GPU_VIRTUAL_ADDRESS
@@ -493,6 +620,13 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 	return nil
 }
 
+// buildRootParameters constructs the 3-slot graphics root signature parameters (b0 internal CBV,
+// b1 user CBV, and t0..t3 pixel SRV descriptor table referencing srvRange).
+//
+// Caller contract: srvRange's raw pointer is written into the opaque byte union of
+// rootParams[rootParamSRVTable], which is invisible to Go's garbage collector and stack copier.
+// Callers MUST pin srvRange with runtime.Pinner and keep it pinned for as long as the returned
+// parameters are serialized or inspected.
 func buildRootParameters(srvRange *_D3D12_DESCRIPTOR_RANGE) [3]_D3D12_ROOT_PARAMETER {
 	var rootParams [3]_D3D12_ROOT_PARAMETER
 	rootParams[rootParamInternalCBV] = _D3D12_ROOT_PARAMETER{

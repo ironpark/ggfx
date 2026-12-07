@@ -835,7 +835,7 @@ func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) err
 		return err
 	}
 	g.releaseResources(g.frameIndex)
-	g.pipelineStates.resetFrame(g.frameIndex)
+	g.pipelineStates.resetFrame(g.frameIndex, false)
 	g.uploadArenas[g.frameIndex].reset(nil)
 	g.releasePendingReadbacks(g.frameIndex)
 
@@ -982,7 +982,7 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 		}
 		g.releaseResources(g.frameIndex)
 		g.resetVerticesAndIndices(g.frameIndex, true)
-		g.pipelineStates.resetFrame(g.frameIndex)
+		g.pipelineStates.resetFrame(g.frameIndex, false)
 		g.uploadArenas[g.frameIndex].reset(nil)
 		g.releasePendingReadbacks(g.frameIndex)
 	}
@@ -1018,7 +1018,7 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 
 		g.releaseResources(g.frameIndex)
 		g.resetVerticesAndIndices(g.frameIndex, false)
-		g.pipelineStates.resetFrame(g.frameIndex)
+		g.pipelineStates.resetFrame(g.frameIndex, true)
 		g.uploadArenas[g.frameIndex].reset(&g.uploadArenaUse)
 		g.releasePendingReadbacks(g.frameIndex)
 		g.trimReadbackBuffer()
@@ -1173,7 +1173,7 @@ func (g *graphics12) flushDrawCommandList() error {
 	g.drawCommandListOpen = true
 	g.drawListState = drawListState12{}
 	// The GPU is idle, so the frame's uniform ring, upload arena, and descriptors can be reused.
-	g.pipelineStates.resetFrame(g.frameIndex)
+	g.pipelineStates.resetFrame(g.frameIndex, false)
 	g.uploadArenas[g.frameIndex].reset(nil)
 	g.releasePendingReadbacks(g.frameIndex)
 
@@ -1204,7 +1204,7 @@ func (g *graphics12) drainCurrentFrame() error {
 		g.drawCommandListOpen = true
 		g.drawListState = drawListState12{}
 	}
-	g.pipelineStates.resetFrame(g.frameIndex)
+	g.pipelineStates.resetFrame(g.frameIndex, false)
 	g.drawListState.resetDescriptorBindings()
 	g.uploadArenas[g.frameIndex].reset(nil)
 	g.releasePendingReadbacks(g.frameIndex)
@@ -1562,9 +1562,16 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 		return fmt.Errorf("directx: shader is nil")
 	}
 
-	// When the frame's descriptors run out, wait for the GPU to finish the draws so far, which frees
-	// them.
-	if !g.pipelineStates.hasRoom(g.frameIndex) {
+	shader := shaderImpl.(*shader12)
+	var userLen int
+	if len(uniforms) > graphics.PreservedUniformDwordCount {
+		userLen = len(uniforms) - graphics.PreservedUniformDwordCount
+	}
+	_, _, needUniformBytes, _, _, _ := g.pipelineStates.frames[g.frameIndex].drawUniformPlan(shader.userConstantBufferSize, userLen, versions)
+
+	// When the frame's descriptors or uniform ring budget run out, wait for the GPU to finish the
+	// draws so far, which frees them.
+	if !g.pipelineStates.hasRoom(g.frameIndex, needUniformBytes) {
 		if err := g.drainCurrentFrame(); err != nil {
 			return err
 		}
@@ -1621,8 +1628,6 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 			return err
 		}
 	}
-
-	shader := shaderImpl.(*shader12)
 
 	w, h := dst.internalSize()
 	g.needFlushDrawCommandList = true

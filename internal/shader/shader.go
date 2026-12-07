@@ -147,8 +147,10 @@ type Program struct {
 	// Is3D reports whether the program was compiled with Prelude3D (custom vertex + fragment).
 	Is3D bool
 
-	// mask is 1 for each dword of the internal uniform block the program reads, 0 otherwise.
-	mask []uint32
+	// mask is the conservative 7-bit bitmask of internal uniform block members reachable from
+	// either the vertex or fragment stage, valid when hasMask is true.
+	mask    InternalUniformMask
+	hasMask bool
 
 	descOnce sync.Once
 	desc     graphicsdriver.ShaderDescriptor

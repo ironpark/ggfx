@@ -64,36 +64,6 @@ func TerminateDeferred() {
 	deferredM.Unlock()
 }
 
-// ResetDeferredTerminatedForTesting exits auto-discard mode so tests can restore package state
-// after exercising TerminateDeferred.
-func ResetDeferredTerminatedForTesting() {
-	deferredM.Lock()
-	deferredTerminated = false
-	deferredM.Unlock()
-}
-
-// AllocateOnBackendsOfForTesting allocates i as a source forbidding every live backend except
-// those of allowed, so tests can exercise allocate's two-pass selection across specific pages
-// without interference from unrelated pre-existing backends.
-func (i *Image) AllocateOnBackendsOfForTesting(allowed ...*Image) {
-	backendsM.Lock()
-	defer backendsM.Unlock()
-	var forbidden []*backend
-	for _, b := range theBackends {
-		keep := false
-		for _, a := range allowed {
-			if a != nil && b == a.backend {
-				keep = true
-				break
-			}
-		}
-		if !keep {
-			forbidden = append(forbidden, b)
-		}
-	}
-	i.allocate(forbidden, true)
-}
-
 func flushDeferred() {
 	deferredM.Lock()
 	fs := deferred
@@ -1250,6 +1220,14 @@ func (i *Image) allocatePlacement(forbiddenBackends []*backend, asSource bool, f
 	return b, n
 }
 
+func endFrameLocked() {
+	inFrame = false
+	for _, b := range theBackends {
+		b.sourceInThisFrame = false
+	}
+	shrinkQuadIndices()
+}
+
 func EndFrame(graphicsDriver graphicsdriver.Graphics) error {
 	backendsM.Lock()
 	defer backendsM.Unlock()
@@ -1261,11 +1239,23 @@ func EndFrame(graphicsDriver graphicsdriver.Graphics) error {
 		panic("atlas: inFrame must be true in EndFrame")
 	}
 
-	for _, b := range theBackends {
-		b.sourceInThisFrame = false
-	}
-	shrinkQuadIndices()
+	endFrameLocked()
 
+	return nil
+}
+
+// EndFrameIfInFrame ends the current frame if one is active and is a no-op otherwise.
+// Callers performing teardown or recovery before DrainDisposals can call this to guarantee
+// atlas is outside a frame without panicking when no frame is open.
+func EndFrameIfInFrame(graphicsDriver graphicsdriver.Graphics) error {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if !inFrame {
+		return nil
+	}
+
+	endFrameLocked()
 	return nil
 }
 

@@ -150,6 +150,17 @@ func pageGroupIndex(source bool, format graphicsdriver.PixelFormat) int {
 // pages that already have free space, disposing emptied GPU textures without growing any sibling.
 // It must be called with backendsM locked, between the frame's start and its first draw.
 func consolidatePages(now int64) {
+	defer func() {
+		for g := range consolidateGroups {
+			clear(consolidateGroups[g][:cap(consolidateGroups[g])])
+			consolidateGroups[g] = consolidateGroups[g][:0]
+		}
+		clear(consolidateRemoved[:cap(consolidateRemoved)])
+		consolidateRemoved = consolidateRemoved[:0]
+		clear(consolidateTargets[:cap(consolidateTargets)])
+		consolidateTargets = consolidateTargets[:0]
+	}()
+
 	hasAny := false
 	for _, b := range theBackends {
 		if b.page == nil || b.backendImage == nil || b.screen {
@@ -162,16 +173,6 @@ func consolidatePages(now int64) {
 	if !hasAny {
 		return
 	}
-	defer func() {
-		for g := range consolidateGroups {
-			clear(consolidateGroups[g])
-			consolidateGroups[g] = consolidateGroups[g][:0]
-		}
-		clear(consolidateRemoved)
-		consolidateRemoved = consolidateRemoved[:0]
-		clear(consolidateTargets)
-		consolidateTargets = consolidateTargets[:0]
-	}()
 
 	for g := range consolidateGroups {
 		pages := consolidateGroups[g]

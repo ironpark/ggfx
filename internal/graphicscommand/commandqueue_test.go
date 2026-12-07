@@ -868,3 +868,53 @@ func TestAppendIndicesScalarAndSIMD(t *testing.T) {
 		t.Fatalf("SetVertices indices mismatch:\ngot:  %v\nwant: %v", driver.batches[0], want)
 	}
 }
+
+// TestAppendIndicesWraparound verifies uint32 modular wraparound (idx + offset mod 2^32) across
+// both the single-pass scalar path (len < 16) and the SIMD + scalar-tail path (len >= 16).
+func TestAppendIndicesWraparound(t *testing.T) {
+	var q graphicscommand.CommandQueueForTesting
+	var driver indicesCaptureDriver
+	dst := graphicscommand.NewFakeImageForTesting(32, 32)
+	sh := nearestFilterShader.FakeForTesting()
+	dr := image.Rect(0, 0, 32, 32)
+
+	// Seed a non-zero vertex offset first so all subsequent draws exercise offset != 0.
+	const seedVerts = 7
+	seedVS := make([]float32, seedVerts*graphics.VertexFloatCount)
+	q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, seedVS, []uint32{0, 1, 2}, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+
+	want := []uint32{0, 1, 2}
+	vertOffset := uint32(seedVerts)
+
+	// Cover scalar sizes (1, 6, 15) and SIMD + tail sizes (16, 17, 31, 32, 64).
+	sizes := []int{1, 6, 15, 16, 17, 31, 32, 64}
+	for step, nIdx := range sizes {
+		nVerts := 5 + step*3
+		vs := make([]float32, nVerts*graphics.VertexFloatCount)
+		is := make([]uint32, nIdx)
+		patterns := []uint32{
+			math.MaxUint32,                  // wraps to vertOffset - 1
+			math.MaxUint32 - vertOffset + 1, // wraps to 0
+			math.MaxUint32 - vertOffset,     // exact MaxUint32 boundary (no wrap)
+			math.MaxUint32 - vertOffset + 2, // wraps to 1
+			math.MaxUint32 - 1,              // wraps to vertOffset - 2
+			0,                               // no wrap -> vertOffset
+		}
+		for i := range is {
+			is[i] = patterns[i%len(patterns)]
+			want = append(want, is[i]+vertOffset)
+		}
+		q.EnqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		vertOffset += uint32(nVerts)
+	}
+
+	if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if len(driver.batches) != 1 {
+		t.Fatalf("got %d SetVertices batches, want 1", len(driver.batches))
+	}
+	if !slices.Equal(driver.batches[0], want) {
+		t.Fatalf("wraparound SetVertices indices mismatch:\ngot:  %v\nwant: %v", driver.batches[0], want)
+	}
+}
