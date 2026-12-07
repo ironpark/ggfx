@@ -36,6 +36,7 @@ pub const Classes = struct {
     MTLRenderPipelineDescriptor: Class = null,
     MTLVertexDescriptor: Class = null,
     MTLTextureDescriptor: Class = null,
+    MTLDepthStencilDescriptor: Class = null,
     MTLRenderPassDescriptor: Class = null,
 };
 
@@ -81,6 +82,7 @@ pub const Sels = struct {
     newCommandQueue: Sel = null,
     newLibraryWithSource_options_error: Sel = null,
     newRenderPipelineStateWithDescriptor_error: Sel = null,
+    newDepthStencilStateWithDescriptor: Sel = null,
     newBufferWithLength_options: Sel = null,
     newTextureWithDescriptor: Sel = null,
     newTextureWithDescriptor_iosurface_plane: Sel = null,
@@ -109,6 +111,11 @@ pub const Sels = struct {
     setAlphaBlendOperation: Sel = null,
     setRgbBlendOperation: Sel = null,
     setWriteMask: Sel = null,
+    setDepthAttachmentPixelFormat: Sel = null,
+
+    // MTLDepthStencilDescriptor
+    setDepthCompareFunction: Sel = null,
+    setDepthWriteEnabled: Sel = null,
 
     // MTLTextureDescriptor / MTLTexture
     setTextureType: Sel = null,
@@ -136,14 +143,19 @@ pub const Sels = struct {
     blitCommandEncoder: Sel = null,
 
     // MTLRenderPassDescriptor
+    depthAttachment: Sel = null,
     setLoadAction: Sel = null,
     setStoreAction: Sel = null,
     setTexture: Sel = null,
     setClearColor: Sel = null,
+    setClearDepth: Sel = null,
 
     // MTLCommandEncoder / MTLRenderCommandEncoder / MTLBlitCommandEncoder
     endEncoding: Sel = null,
     setRenderPipelineState: Sel = null,
+    setDepthStencilState: Sel = null,
+    setCullMode: Sel = null,
+    setFrontFacingWinding: Sel = null,
     setViewport: Sel = null,
     setScissorRect: Sel = null,
     setVertexBuffer_offset_atIndex: Sel = null,
@@ -151,6 +163,7 @@ pub const Sels = struct {
     setFragmentBytes_length_atIndex: Sel = null,
     setFragmentBuffer_offset_atIndex: Sel = null,
     setFragmentTexture_atIndex: Sel = null,
+    drawPrimitives_vertexStart_vertexCount: Sel = null,
     drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset: Sel = null,
     synchronizeTexture_slice_level: Sel = null,
     copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin: Sel = null,
@@ -243,6 +256,7 @@ fn loadInternal() ?Runtime {
         .MTLRenderPipelineDescriptor = get_class("MTLRenderPipelineDescriptor"),
         .MTLVertexDescriptor = get_class("MTLVertexDescriptor"),
         .MTLTextureDescriptor = get_class("MTLTextureDescriptor"),
+        .MTLDepthStencilDescriptor = get_class("MTLDepthStencilDescriptor"),
         .MTLRenderPassDescriptor = get_class("MTLRenderPassDescriptor"),
     };
 
@@ -284,6 +298,7 @@ fn loadInternal() ?Runtime {
         .newCommandQueue = sel_reg("newCommandQueue"),
         .newLibraryWithSource_options_error = sel_reg("newLibraryWithSource:options:error:"),
         .newRenderPipelineStateWithDescriptor_error = sel_reg("newRenderPipelineStateWithDescriptor:error:"),
+        .newDepthStencilStateWithDescriptor = sel_reg("newDepthStencilStateWithDescriptor:"),
         .newBufferWithLength_options = sel_reg("newBufferWithLength:options:"),
         .newTextureWithDescriptor = sel_reg("newTextureWithDescriptor:"),
         .newTextureWithDescriptor_iosurface_plane = sel_reg("newTextureWithDescriptor:iosurface:plane:"),
@@ -310,6 +325,10 @@ fn loadInternal() ?Runtime {
         .setAlphaBlendOperation = sel_reg("setAlphaBlendOperation:"),
         .setRgbBlendOperation = sel_reg("setRgbBlendOperation:"),
         .setWriteMask = sel_reg("setWriteMask:"),
+        .setDepthAttachmentPixelFormat = sel_reg("setDepthAttachmentPixelFormat:"),
+
+        .setDepthCompareFunction = sel_reg("setDepthCompareFunction:"),
+        .setDepthWriteEnabled = sel_reg("setDepthWriteEnabled:"),
 
         .setTextureType = sel_reg("setTextureType:"),
         .setWidth = sel_reg("setWidth:"),
@@ -333,13 +352,18 @@ fn loadInternal() ?Runtime {
         .renderCommandEncoderWithDescriptor = sel_reg("renderCommandEncoderWithDescriptor:"),
         .blitCommandEncoder = sel_reg("blitCommandEncoder"),
 
+        .depthAttachment = sel_reg("depthAttachment"),
         .setLoadAction = sel_reg("setLoadAction:"),
         .setStoreAction = sel_reg("setStoreAction:"),
         .setTexture = sel_reg("setTexture:"),
         .setClearColor = sel_reg("setClearColor:"),
+        .setClearDepth = sel_reg("setClearDepth:"),
 
         .endEncoding = sel_reg("endEncoding"),
         .setRenderPipelineState = sel_reg("setRenderPipelineState:"),
+        .setDepthStencilState = sel_reg("setDepthStencilState:"),
+        .setCullMode = sel_reg("setCullMode:"),
+        .setFrontFacingWinding = sel_reg("setFrontFacingWinding:"),
         .setViewport = sel_reg("setViewport:"),
         .setScissorRect = sel_reg("setScissorRect:"),
         .setVertexBuffer_offset_atIndex = sel_reg("setVertexBuffer:offset:atIndex:"),
@@ -347,6 +371,7 @@ fn loadInternal() ?Runtime {
         .setFragmentBytes_length_atIndex = sel_reg("setFragmentBytes:length:atIndex:"),
         .setFragmentBuffer_offset_atIndex = sel_reg("setFragmentBuffer:offset:atIndex:"),
         .setFragmentTexture_atIndex = sel_reg("setFragmentTexture:atIndex:"),
+        .drawPrimitives_vertexStart_vertexCount = sel_reg("drawPrimitives:vertexStart:vertexCount:"),
         .drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset = sel_reg("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:"),
         .synchronizeTexture_slice_level = sel_reg("synchronizeTexture:slice:level:"),
         .copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin = sel_reg("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"),

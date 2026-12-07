@@ -27,8 +27,48 @@ const max_encoders_per_command_buffer: u32 = 512;
 const metal_vertex_buffer_index: usize = 0;
 const metal_internal_uniform_buffer_index: usize = 1;
 const metal_user_uniform_buffer_index: usize = 2;
+const metal_depth_clear_buffer_index: usize = 3;
 const metal_max_inline_uniform_bytes: usize = 4096;
 const housekeeping_tick_ns: u64 = 50 * std.time.ns_per_ms;
+
+const depth_clear_msl =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\vertex float4 ggfx_clear_depth_vs(uint vid [[vertex_id]], constant float& depth [[buffer(3)]]) {
+    \\    float2 pos = float2((vid == 1) ? 3.0 : -1.0, (vid == 2) ? 3.0 : -1.0);
+    \\    return float4(pos, depth, 1.0);
+    \\}
+    \\fragment void ggfx_clear_depth_fs() {}
+    \\
+;
+
+const DepthStencilKey = struct {
+    compare: mtl.CompareFunction = .always,
+    write: bool = false,
+
+    fn eql(a: DepthStencilKey, b: DepthStencilKey) bool {
+        return a.compare == b.compare and a.write == b.write;
+    }
+};
+
+/// Metal-specific per-encoder state cached alongside `state_cache.BindCache`.
+const MetalEncoderState = struct {
+    vertex_internal_version: u64 = 0,
+    fragment_internal_shader: u32 = 0,
+    user_shader: u32 = 0,
+    user_bytes: usize = 0,
+    user_vertex_bound: bool = false,
+    dss_key: DepthStencilKey = .{},
+    dss_set: bool = false,
+    cull_mode: mtl.CullMode = .none,
+    cull_set: bool = false,
+    winding: mtl.Winding = .clockwise,
+    winding_set: bool = false,
+
+    fn reset(self: *MetalEncoderState) void {
+        self.* = .{};
+    }
+};
 
 /// Copy of the live surface list, taken so Metal calls run without `surfaces_lock` held.
 /// Apps have a handful of surfaces; past the inline capacity the list spills to the heap.
@@ -75,6 +115,9 @@ const Image = struct {
     texture: mtl.Texture = .{},
     /// RRRR swizzled view used when sampling an A8 (R8Unorm) texture.
     sampled: mtl.Texture = .{},
+    /// 32-bit float depth attachment (`storageModePrivate`, `usageRenderTarget`) when `has_depth`.
+    depth_texture: mtl.Texture = .{},
+    has_depth: bool = false,
 
     fn colorPixelFormat(self: *const Image) mtl.PixelFormat {
         if (self.is_screen) return .bgra8_unorm;
@@ -109,6 +152,7 @@ pub const Backend = struct {
     encoders: u32 = 0,
     encoder_has_drawn: bool = false,
     cache: state_cache.BindCache = .{},
+    enc_state: MetalEncoderState = .{},
     last_dst_id: u32 = 0,
     last_dst_surface_handle: u64 = 0,
 
@@ -126,6 +170,11 @@ pub const Backend = struct {
 
     ring: buffers.ResourceRing,
     vertex_cache: pipeline.VertexStageCache = .{},
+    depth_stencil_states: [8][2]mtl.DepthStencilState = @splat(@splat(.{})),
+    depth_clear_lib: mtl.Library = .{},
+    depth_clear_vs: mtl.Function = .{},
+    depth_clear_fs: mtl.Function = .{},
+    depth_clear_pipelines: [3]mtl.RenderPipelineState = @splat(.{}),
 
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(pipeline.Shader) = .{},
@@ -217,6 +266,7 @@ pub const Backend = struct {
             abi.cap_kept_surfaces |
             abi.cap_damage_surfaces |
             abi.cap_shared_upload_arena |
+            abi.cap_supports_3d |
             (if (dev.has_unified_memory) abi.cap_unified_memory else 0);
         caps.shader_format = @backingInt(abi.ShaderFormat.msl);
         caps.shader_version = 0;
@@ -280,6 +330,7 @@ pub const Backend = struct {
         // 5. Release all live images.
         for (self.images.items.items) |*slot| {
             if (slot.*) |*img| {
+                if (!img.depth_texture.isNull()) img.depth_texture.release();
                 if (!img.sampled.isNull()) img.sampled.release();
                 if (!img.texture.isNull()) img.texture.release();
                 slot.* = null;
@@ -287,7 +338,7 @@ pub const Backend = struct {
         }
         self.images.deinit(gpa);
 
-        // 6. Release all live shaders and cached vertex stages.
+        // 6. Release all live shaders, cached vertex stages, depth-stencil states, and depth-clear pipeline.
         for (self.shaders.items.items) |*slot| {
             if (slot.*) |*sh| {
                 _ = sh.deinit(gpa);
@@ -296,6 +347,33 @@ pub const Backend = struct {
         }
         self.shaders.deinit(gpa);
         self.vertex_cache.deinit(gpa);
+
+        for (&self.depth_stencil_states) |*row| {
+            for (row) |*dss| {
+                if (!dss.isNull()) {
+                    dss.release();
+                    dss.* = .{};
+                }
+            }
+        }
+        for (&self.depth_clear_pipelines) |*rps| {
+            if (!rps.isNull()) {
+                rps.release();
+                rps.* = .{};
+            }
+        }
+        if (!self.depth_clear_fs.isNull()) {
+            self.depth_clear_fs.release();
+            self.depth_clear_fs = .{};
+        }
+        if (!self.depth_clear_vs.isNull()) {
+            self.depth_clear_vs.release();
+            self.depth_clear_vs = .{};
+        }
+        if (!self.depth_clear_lib.isNull()) {
+            self.depth_clear_lib.release();
+            self.depth_clear_lib = .{};
+        }
 
         // 7. Release all live surfaces.
         self.surfaces_lock.lock();
@@ -412,12 +490,11 @@ pub const Backend = struct {
             self.surfaces_lock.unlock();
         }
 
-        self.cache.reset();
+        self.resetEncoderState();
         self.vb = .{};
         self.vb_offset = 0;
         self.ib = .{};
         self.ib_offset = 0;
-        self.bound_vb_offset = 0;
         self.last_dst_id = 0;
         self.last_dst_surface_handle = 0;
         return false;
@@ -557,10 +634,6 @@ pub const Backend = struct {
         with_depth: bool,
         diag: *Diag,
     ) Error!void {
-        if (with_depth) {
-            diag.set("metal: depth images are not yet implemented");
-            return error.Unsupported;
-        }
         if (w == 0 or h == 0 or w > self.max_image_size or h > self.max_image_size) {
             diag.print("metal: invalid image size {d}x{d} (max {d})", .{ w, h, self.max_image_size });
             return error.InvalidArgument;
@@ -607,6 +680,43 @@ pub const Backend = struct {
         }
         errdefer if (!sampled.isNull()) sampled.release();
 
+        var depth_tex: mtl.Texture = .{};
+        if (with_depth) {
+            depth_tex = self.device.newTextureWithDescriptor(.{
+                .texture_type = .type_2d,
+                .pixel_format = .depth32_float,
+                .width = tex_w,
+                .height = tex_h,
+                .storage_mode = .private,
+                .usage = mtl.texture_usage_render_target,
+            });
+            if (depth_tex.isNull()) {
+                diag.print("metal: newTextureWithDescriptor({d}x{d}, Depth32Float) failed", .{ tex_w, tex_h });
+                return error.OutOfMemory;
+            }
+        }
+        errdefer if (!depth_tex.isNull()) depth_tex.release();
+
+        if (with_depth) {
+            self.flushBlitCommandEncoderIfNeeded();
+            if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
+                try self.flushCommandBufferIfNeeded(false, null);
+            }
+            self.flushRenderCommandEncoderIfNeeded();
+            const cb = try self.encoderCommandBuffer();
+            const clear_rce = self.reusable_rpd.beginEncoder(cb, tex, .clear, .{
+                .texture = depth_tex,
+                .load_action = .clear,
+                .store_action = .store,
+                .clear_depth = 1.0,
+            });
+            if (clear_rce.isNull()) {
+                diag.set("metal: renderCommandEncoderWithDescriptor(initial depth clear) returned nil");
+                return error.Internal;
+            }
+            clear_rce.endEncoding();
+        }
+
         try self.images.put(self.gpa, id, .{
             .width = w,
             .height = h,
@@ -617,6 +727,8 @@ pub const Backend = struct {
             .surface_handle = 0,
             .texture = tex,
             .sampled = sampled,
+            .depth_texture = depth_tex,
+            .has_depth = with_depth,
         });
     }
 
@@ -664,6 +776,9 @@ pub const Backend = struct {
             }
             return;
         }
+        if (!img.depth_texture.isNull()) {
+            self.reusable_rpd.clearTextureIfMatches(img.depth_texture);
+        }
         if (!img.texture.isNull()) {
             self.reusable_rpd.clearTextureIfMatches(img.texture);
             self.cache.invalidateTexture(@intFromPtr(img.texture.id));
@@ -671,6 +786,7 @@ pub const Backend = struct {
         if (!img.sampled.isNull()) {
             self.cache.invalidateTexture(@intFromPtr(img.sampled.id));
         }
+        if (!img.depth_texture.isNull()) img.depth_texture.release();
         if (!img.sampled.isNull()) img.sampled.release();
         if (!img.texture.isNull()) img.texture.release();
     }
@@ -684,6 +800,16 @@ pub const Backend = struct {
             self.live_pipelines = 0;
         }
         self.cache.pipeline = 0;
+        if (self.enc_state.fragment_internal_shader == id) {
+            self.cache.fragment_internal_version = 0;
+            self.enc_state.fragment_internal_shader = 0;
+        }
+        if (self.enc_state.user_shader == id) {
+            self.cache.user_version = 0;
+            self.enc_state.user_shader = 0;
+            self.enc_state.user_bytes = 0;
+            self.enc_state.user_vertex_bound = false;
+        }
     }
 
     pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
@@ -882,7 +1008,7 @@ pub const Backend = struct {
                 if (!surf.cleared) {
                     self.flushRenderCommandEncoderIfNeeded();
                     const cb = try self.encoderCommandBuffer();
-                    const clear_rce = self.reusable_rpd.beginEncoder(cb, stex, .clear);
+                    const clear_rce = self.reusable_rpd.beginEncoder(cb, stex, .clear, .{});
                     if (clear_rce.isNull()) {
                         diag.set("metal: renderCommandEncoderWithDescriptor(src clear) returned nil");
                         return error.Internal;
@@ -894,6 +1020,12 @@ pub const Backend = struct {
                 }
             }
         }
+
+        var total_indices: u64 = 0;
+        for (dc.regions) |r| {
+            total_indices += r.index_count;
+        }
+        if (total_indices == 0) return;
 
         // Separate command buffers when switching between screen surfaces or offscreen <-> screen.
         const dst_surface_handle: u64 = if (dst.is_screen) dst.surface_handle else 0;
@@ -928,8 +1060,14 @@ pub const Backend = struct {
                 }
             }
 
+            const depth_cfg: mtl.DepthPassConfig = if (dst.has_depth) .{
+                .texture = dst.depth_texture,
+                .load_action = .load,
+                .store_action = .store,
+            } else .{};
+
             const cb = try self.encoderCommandBuffer();
-            const rce = self.reusable_rpd.beginEncoder(cb, dst_tex, load_action);
+            const rce = self.reusable_rpd.beginEncoder(cb, dst_tex, load_action, depth_cfg);
             if (rce.isNull()) {
                 diag.set("metal: renderCommandEncoderWithDescriptor returned nil");
                 return error.Internal;
@@ -949,8 +1087,7 @@ pub const Backend = struct {
             // always ended before the pool pops (via endBatch or abortBatch).
             self.rce = rce;
             self.encoder_has_drawn = false;
-            self.cache.reset();
-            self.bound_vb_offset = 0;
+            self.resetEncoderState();
         }
         for (src_screen_surfs) |src_surf_opt| {
             if (src_surf_opt) |surf| {
@@ -990,55 +1127,57 @@ pub const Backend = struct {
             self.bound_vb_offset = self.vb_offset;
         }
 
-        // 3. Internal uniform block (288 bytes): vertex only reads projection [56..72].
+        // 3. Internal uniform block (288 bytes):
+        //    - 2D vertex shaders read only projection [56..72].
+        //    - 3D vertex shaders (Prelude3D) may read dst_texture_size/dst_origin/dst_size as well,
+        //      so key on the full `dc.internal_version`.
         const proj = dc.internal[56..72];
-        if (self.cache.vertex_internal_set and std.mem.eql(u32, &self.cache.projection, proj)) {
+        const need_vertex_internal = if (sh.is_3d)
+            !self.cache.vertex_internal_set or
+                dc.internal_version == 0 or
+                self.enc_state.vertex_internal_version != dc.internal_version
+        else
+            !self.cache.vertex_internal_set or !std.mem.eql(u32, &self.cache.projection, proj);
+        if (!need_vertex_internal) {
             self.binds_skipped += 1;
         } else {
             self.rce.setVertexBytes(dc.internal, abi.internal_uniform_bytes, metal_internal_uniform_buffer_index);
             @memcpy(&self.cache.projection, proj);
             self.cache.vertex_internal_set = true;
+            self.enc_state.vertex_internal_version = dc.internal_version;
         }
 
         // 4. Internal uniform block for fragment (only when shader reads it).
         if (sh.fragment_reads_internal) {
-            if (self.cache.fragment_internal_version == dc.internal_version) {
+            if (dc.internal_version != 0 and
+                self.cache.fragment_internal_version == dc.internal_version and
+                self.enc_state.fragment_internal_shader == dc.shader)
+            {
                 self.binds_skipped += 1;
             } else {
                 self.rce.setFragmentBytes(dc.internal, abi.internal_uniform_bytes, metal_internal_uniform_buffer_index);
                 self.cache.fragment_internal_version = dc.internal_version;
+                self.enc_state.fragment_internal_shader = dc.shader;
             }
         }
 
-        // 5. User uniform block (<=4096B inline via setFragmentBytes, >4096B via shared arena or upload buffer).
+        // 5. User uniform block (<=4096B inline via set*Bytes, >4096B via shared arena or aligned upload buffer).
         if (dc.user.len > 0) {
-            if (self.cache.user_version == dc.user_version) {
+            const user_bytes = std.mem.sliceAsBytes(dc.user);
+            const need_vertex_user = sh.vertex_reads_user;
+            if (dc.user_version != 0 and
+                self.cache.user_version == dc.user_version and
+                self.enc_state.user_bytes == user_bytes.len and
+                self.enc_state.user_shader == dc.shader and
+                (!need_vertex_user or self.enc_state.user_vertex_bound))
+            {
                 self.binds_skipped += 1;
             } else {
-                const user_bytes = std.mem.sliceAsBytes(dc.user);
-                if (user_bytes.len <= metal_max_inline_uniform_bytes) {
-                    self.rce.setFragmentBytes(user_bytes.ptr, user_bytes.len, metal_user_uniform_buffer_index);
-                } else if (self.sharedPayloadOffset(user_bytes)) |off| {
-                    if (!self.device.has_unified_memory) {
-                        self.shared_upload_buf.didModifyRange(off, user_bytes.len);
-                    }
-                    self.rce.setFragmentBuffer(self.shared_upload_buf, off, metal_user_uniform_buffer_index);
-                    self.uploaded_bytes += user_bytes.len;
-                } else {
-                    const alloc = self.ring.uploadSpace(self.gpa, user_bytes.len) catch {
-                        diag.print("metal: allocating user uniform upload buffer ({d} bytes) failed", .{user_bytes.len});
-                        return error.OutOfMemory;
-                    };
-                    const ptr = alloc.buf.contents() orelse {
-                        diag.set("metal: upload buffer contents() returned null");
-                        return error.Internal;
-                    };
-                    @memcpy(ptr[alloc.offset .. alloc.offset + user_bytes.len], user_bytes);
-                    alloc.buf.didModifyRange(alloc.offset, user_bytes.len);
-                    self.rce.setFragmentBuffer(alloc.buf, alloc.offset, metal_user_uniform_buffer_index);
-                    self.uploaded_bytes += user_bytes.len;
-                }
+                try self.bindUserUniforms(user_bytes, need_vertex_user, diag);
                 self.cache.user_version = dc.user_version;
+                self.enc_state.user_bytes = user_bytes.len;
+                self.enc_state.user_shader = dc.shader;
+                self.enc_state.user_vertex_bound = need_vertex_user;
             }
         }
 
@@ -1054,7 +1193,14 @@ pub const Backend = struct {
         }
 
         // 7. RenderPipelineState.
-        const rps_lookup = try sh.getOrCreatePipeline(self.gpa, self.device, dst.colorPixelFormat(), dc.blend, diag);
+        const rps_lookup = try sh.getOrCreatePipeline(
+            self.gpa,
+            self.device,
+            dst.colorPixelFormat(),
+            dst.has_depth,
+            dc.blend,
+            diag,
+        );
         if (rps_lookup.created_new) {
             self.live_pipelines += 1;
         }
@@ -1066,7 +1212,49 @@ pub const Backend = struct {
             self.cache.pipeline = rps_h;
         }
 
-        // 8. Scissor + DrawIndexedPrimitives per region.
+        // 8. DepthStencilState (always + no-write when dst has no depth buffer).
+        const dk: DepthStencilKey = if (dst.has_depth) .{
+            .compare = pipeline.depthFuncToMetal(dc.render_state.depth_func) catch {
+                diag.print("metal: invalid depth_func {d}", .{dc.render_state.depth_func});
+                return error.InvalidArgument;
+            },
+            .write = dc.render_state.depth_write != 0,
+        } else .{
+            .compare = .always,
+            .write = false,
+        };
+        if (self.enc_state.dss_set and self.enc_state.dss_key.eql(dk)) {
+            self.binds_skipped += 1;
+        } else {
+            const dss = try self.getOrCreateDepthStencilState(dk, diag);
+            self.rce.setDepthStencilState(dss);
+            self.enc_state.dss_key = dk;
+            self.enc_state.dss_set = true;
+        }
+
+        // 9. Front-facing winding & face culling (matches Go Metal graphics_darwin.go).
+        const winding: mtl.Winding = if (sh.is_3d) .counter_clockwise else .clockwise;
+        if (self.enc_state.winding_set and self.enc_state.winding == winding) {
+            self.binds_skipped += 1;
+        } else {
+            self.rce.setFrontFacingWinding(winding);
+            self.enc_state.winding = winding;
+            self.enc_state.winding_set = true;
+        }
+
+        const cull_mode = pipeline.cullModeToMetal(dc.render_state.cull_mode) catch {
+            diag.print("metal: invalid cull_mode {d}", .{dc.render_state.cull_mode});
+            return error.InvalidArgument;
+        };
+        if (self.enc_state.cull_set and self.enc_state.cull_mode == cull_mode) {
+            self.binds_skipped += 1;
+        } else {
+            self.rce.setCullMode(cull_mode);
+            self.enc_state.cull_mode = cull_mode;
+            self.enc_state.cull_set = true;
+        }
+
+        // 10. Scissor + DrawIndexedPrimitives per region.
         const vp_w: i32 = @intCast(vp[0]);
         const vp_h: i32 = @intCast(vp[1]);
         var idx_off: usize = dc.index_offset;
@@ -1105,12 +1293,127 @@ pub const Backend = struct {
     }
 
     pub fn clearDepth(self: *Backend, id: u32, depth: f32, rect: abi.Rect, diag: *Diag) Error!void {
-        _ = self;
-        _ = id;
-        _ = depth;
-        _ = rect;
-        diag.set("metal: clearDepth is not yet implemented");
-        return error.Unsupported;
+        const img = self.images.get(id) catch {
+            diag.print("metal: clearDepth unknown image {d}", .{id});
+            return error.UnknownHandle;
+        };
+        if (!img.has_depth or img.is_screen or img.texture.isNull() or img.depth_texture.isNull()) {
+            return;
+        }
+
+        const iw: i32 = @intCast(img.internal_width);
+        const ih: i32 = @intCast(img.internal_height);
+        const x0 = @max(rect.x0, 0);
+        const y0 = @max(rect.y0, 0);
+        const x1 = @min(rect.x1, iw);
+        const y1 = @min(rect.y1, ih);
+        if (x1 <= x0 or y1 <= y0) return;
+
+        const img_w: i32 = @intCast(img.width);
+        const img_h: i32 = @intCast(img.height);
+        const is_full_clear = x0 == 0 and y0 == 0 and x1 >= img_w and y1 >= img_h;
+
+        self.flushBlitCommandEncoderIfNeeded();
+        if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
+            try self.flushCommandBufferIfNeeded(false, null);
+        }
+
+        if (is_full_clear) {
+            // Issue a color-load + depth-clear render pass and leave it open so subsequent draws
+            // targeting the same image coalesce into the same pass without an extra round-trip.
+            self.flushRenderCommandEncoderIfNeeded();
+            const cb = try self.encoderCommandBuffer();
+            const rce = self.reusable_rpd.beginEncoder(cb, img.texture, .load, .{
+                .texture = img.depth_texture,
+                .load_action = .clear,
+                .store_action = .store,
+                .clear_depth = @as(f64, depth),
+            });
+            if (rce.isNull()) {
+                diag.set("metal: renderCommandEncoderWithDescriptor(clearDepth) returned nil");
+                return error.Internal;
+            }
+            self.rce = rce;
+            self.last_dst_id = id;
+            self.last_dst_surface_handle = 0;
+            self.encoder_has_drawn = false;
+            self.resetEncoderState();
+            return;
+        }
+
+        // Sub-rect clear: color write mask NONE + DepthAlways write enabled + scissor-clipped fullscreen triangle.
+        const rps = try self.getOrCreateDepthClearPipeline(img.colorPixelFormat(), diag);
+        const dk = DepthStencilKey{ .compare = .always, .write = true };
+        const dss = try self.getOrCreateDepthStencilState(dk, diag);
+
+        if (self.last_dst_id != id) {
+            self.flushRenderCommandEncoderIfNeeded();
+        }
+        self.last_dst_id = id;
+        self.last_dst_surface_handle = 0;
+
+        if (self.rce.isNull()) {
+            const cb = try self.encoderCommandBuffer();
+            const rce = self.reusable_rpd.beginEncoder(cb, img.texture, .load, .{
+                .texture = img.depth_texture,
+                .load_action = .load,
+                .store_action = .store,
+            });
+            if (rce.isNull()) {
+                diag.set("metal: renderCommandEncoderWithDescriptor(clearDepth sub-rect) returned nil");
+                return error.Internal;
+            }
+            self.rce = rce;
+            self.encoder_has_drawn = false;
+            self.resetEncoderState();
+        }
+
+        const vp = img.viewportSize();
+        if (self.cache.viewport[0] != vp[0] or self.cache.viewport[1] != vp[1]) {
+            self.rce.setViewport(.{
+                .origin_x = 0,
+                .origin_y = 0,
+                .width = @floatFromInt(vp[0]),
+                .height = @floatFromInt(vp[1]),
+                .znear = 0.0,
+                .zfar = 1.0,
+            });
+            self.cache.viewport = vp;
+        }
+
+        const rps_h = @intFromPtr(rps.id);
+        if (self.cache.pipeline != rps_h) {
+            self.rce.setRenderPipelineState(rps);
+            self.cache.pipeline = rps_h;
+        }
+
+        if (!self.enc_state.dss_set or !self.enc_state.dss_key.eql(dk)) {
+            self.rce.setDepthStencilState(dss);
+            self.enc_state.dss_key = dk;
+            self.enc_state.dss_set = true;
+        }
+
+        if (!self.enc_state.cull_set or self.enc_state.cull_mode != .none) {
+            self.rce.setCullMode(.none);
+            self.enc_state.cull_mode = .none;
+            self.enc_state.cull_set = true;
+        }
+
+        const clamped = abi.Rect{ .x0 = x0, .y0 = y0, .x1 = x1, .y1 = y1 };
+        if (!self.cache.scissor_valid or !self.cache.scissor.eql(clamped)) {
+            self.rce.setScissorRect(.{
+                .x = @intCast(x0),
+                .y = @intCast(y0),
+                .width = @intCast(x1 - x0),
+                .height = @intCast(y1 - y0),
+            });
+            self.cache.scissor = clamped;
+            self.cache.scissor_valid = true;
+        }
+
+        var clear_z: f32 = depth;
+        self.rce.setVertexBytes(&clear_z, @sizeOf(f32), metal_depth_clear_buffer_index);
+        self.rce.drawPrimitives(.triangle, 0, 3);
     }
 
     pub fn setDamage(self: *Backend, surface_handle: u64, rects: ?[]align(4) const abi.Rect) Error!void {
@@ -1148,7 +1451,21 @@ pub const Backend = struct {
         else
             std.mem.span(desc.fragment.entry.?);
 
-        const vs_fn = try self.vertex_cache.getOrCompile(self.gpa, self.device, vs_code, vs_entry, diag);
+        const is_3d = (desc.flags & abi.shader_is_3d) != 0;
+        const vertex_reads_user = (desc.flags & abi.shader_vertex_reads_user) != 0;
+        const fragment_reads_internal = (desc.flags & abi.shader_fragment_reads_internal) != 0;
+
+        var vs_lib: mtl.Library = .{};
+        errdefer if (is_3d) vs_lib.release();
+        var vs_fn: mtl.Function = .{};
+        errdefer if (is_3d) vs_fn.release();
+
+        if (is_3d) {
+            vs_lib = try self.device.newLibraryWithSource(vs_code, diag);
+            vs_fn = try vs_lib.newFunctionWithName(vs_entry, diag);
+        } else {
+            vs_fn = try self.vertex_cache.getOrCompile(self.gpa, self.device, vs_code, vs_entry, diag);
+        }
 
         const fs_lib = try self.device.newLibraryWithSource(fs_code, diag);
         errdefer fs_lib.release();
@@ -1160,9 +1477,13 @@ pub const Backend = struct {
             .lib = fs_lib,
             .fs = fs_fn,
             .vs = vs_fn,
+            .vs_lib = vs_lib,
+            .owns_vs = is_3d,
             .texture_count = desc.texture_count,
             .user_uniform_dwords = desc.user_uniform_dwords,
-            .fragment_reads_internal = (desc.flags & abi.shader_fragment_reads_internal) != 0,
+            .fragment_reads_internal = fragment_reads_internal,
+            .is_3d = is_3d,
+            .vertex_reads_user = vertex_reads_user,
         });
     }
 
@@ -1320,7 +1641,7 @@ pub const Backend = struct {
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
         _ = diag;
         try self.flushCommandBufferIfNeeded(false, null);
-        self.ring.waitAllInFlight();
+        self.ring.trim(self.gpa);
         if (!self.shared_upload_buf.isNull()) {
             self.shared_upload_buf.release();
             self.shared_upload_buf = .{};
@@ -1332,7 +1653,6 @@ pub const Backend = struct {
         self.ib = .{};
         self.ib_offset = 0;
         self.bound_vb_offset = 0;
-        self.gcBuffers();
     }
 
     pub fn setMainThreadMode(self: *Backend, mode: u32) void {
@@ -1363,6 +1683,17 @@ pub const Backend = struct {
             try self.flushCommandBufferIfNeeded(false, null);
         }
 
+        // If active VB/IB still references the previous shared buffer across an intermediate
+        // flush, pre-reserve its slot in the current FrameResources before allocating the
+        // replacement so retiring it cannot fail with OOM after rotation.
+        const old_buf = self.shared_upload_buf;
+        const old_still_bound = !old_buf.isNull() and
+            (self.vb.id == old_buf.id or self.ib.id == old_buf.id);
+        if (old_still_bound) {
+            const cur = try self.ring.currentFrame(self.gpa);
+            cur.buffers.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        }
+
         // Allocate and map the replacement buffer before retiring the previous one so a
         // failed rotation never leaves Go holding a mapping to an already-retired buffer.
         const req: usize = @intCast(@max(min_bytes, upload_arena.default_size));
@@ -1376,8 +1707,8 @@ pub const Backend = struct {
             return error.Internal;
         };
 
-        if (!self.shared_upload_buf.isNull()) {
-            self.ring.retireSharedBuffer(self.gpa, self.shared_upload_buf);
+        if (!old_buf.isNull()) {
+            self.ring.retireSharedBuffer(self.gpa, old_buf, old_still_bound);
         }
         self.shared_upload_buf = buf;
         self.shared_upload_ptr = ptr;
@@ -1413,6 +1744,94 @@ pub const Backend = struct {
     }
 
     // ---- Internal helpers ----
+
+    fn resetEncoderState(self: *Backend) void {
+        self.cache.reset();
+        self.enc_state.reset();
+        self.bound_vb_offset = 0;
+    }
+
+    fn getOrCreateDepthStencilState(self: *Backend, key: DepthStencilKey, diag: *Diag) Error!mtl.DepthStencilState {
+        const c_idx: usize = @backingInt(key.compare);
+        const w_idx: usize = @intFromBool(key.write);
+        if (!self.depth_stencil_states[c_idx][w_idx].isNull()) {
+            return self.depth_stencil_states[c_idx][w_idx];
+        }
+        const dss = try self.device.newDepthStencilState(key.compare, key.write, diag);
+        self.depth_stencil_states[c_idx][w_idx] = dss;
+        return dss;
+    }
+
+    fn depthClearPipelineIndex(pix: mtl.PixelFormat) ?usize {
+        return switch (pix) {
+            .rgba8_unorm => 0,
+            .r8_unorm => 1,
+            .bgra8_unorm => 2,
+            else => null,
+        };
+    }
+
+    fn getOrCreateDepthClearPipeline(self: *Backend, pix: mtl.PixelFormat, diag: *Diag) Error!mtl.RenderPipelineState {
+        const idx = depthClearPipelineIndex(pix) orelse {
+            diag.print("metal: unsupported color pixel format {d} for depth clear", .{@backingInt(pix)});
+            return error.InvalidArgument;
+        };
+        if (!self.depth_clear_pipelines[idx].isNull()) {
+            return self.depth_clear_pipelines[idx];
+        }
+        if (self.depth_clear_vs.isNull()) {
+            const lib = try self.device.newLibraryWithSource(depth_clear_msl, diag);
+            errdefer lib.release();
+            const vs = try lib.newFunctionWithName("ggfx_clear_depth_vs", diag);
+            errdefer vs.release();
+            const fs = try lib.newFunctionWithName("ggfx_clear_depth_fs", diag);
+            errdefer fs.release();
+            self.depth_clear_lib = lib;
+            self.depth_clear_vs = vs;
+            self.depth_clear_fs = fs;
+        }
+        const rps = try self.device.newDepthClearPipelineState(self.depth_clear_vs, self.depth_clear_fs, pix, diag);
+        self.depth_clear_pipelines[idx] = rps;
+        return rps;
+    }
+
+    fn bindUserUniforms(self: *Backend, user_bytes: []const u8, bind_vertex: bool, diag: *Diag) Error!void {
+        if (user_bytes.len <= metal_max_inline_uniform_bytes) {
+            self.rce.setFragmentBytes(user_bytes.ptr, user_bytes.len, metal_user_uniform_buffer_index);
+            if (bind_vertex) {
+                self.rce.setVertexBytes(user_bytes.ptr, user_bytes.len, metal_user_uniform_buffer_index);
+            }
+            return;
+        }
+        if (self.sharedPayloadOffset(user_bytes)) |off| {
+            if (self.device.has_unified_memory or (off % buffers.uniform_buffer_alignment) == 0) {
+                if (!self.device.has_unified_memory) {
+                    self.shared_upload_buf.didModifyRange(off, user_bytes.len);
+                }
+                self.rce.setFragmentBuffer(self.shared_upload_buf, off, metal_user_uniform_buffer_index);
+                if (bind_vertex) {
+                    self.rce.setVertexBuffer(self.shared_upload_buf, off, metal_user_uniform_buffer_index);
+                }
+                self.uploaded_bytes += user_bytes.len;
+                return;
+            }
+        }
+        const alloc = self.ring.uploadSpaceAligned(self.gpa, user_bytes.len, buffers.uniform_buffer_alignment) catch {
+            diag.print("metal: allocating user uniform upload buffer ({d} bytes) failed", .{user_bytes.len});
+            return error.OutOfMemory;
+        };
+        const ptr = alloc.buf.contents() orelse {
+            diag.set("metal: upload buffer contents() returned null");
+            return error.Internal;
+        };
+        @memcpy(ptr[alloc.offset .. alloc.offset + user_bytes.len], user_bytes);
+        alloc.buf.didModifyRange(alloc.offset, user_bytes.len);
+        self.rce.setFragmentBuffer(alloc.buf, alloc.offset, metal_user_uniform_buffer_index);
+        if (bind_vertex) {
+            self.rce.setVertexBuffer(alloc.buf, alloc.offset, metal_user_uniform_buffer_index);
+        }
+        self.uploaded_bytes += user_bytes.len;
+    }
 
     fn getSurfacePtr(self: *Backend, surface_handle: u64) ?*Surface {
         self.surfaces_lock.lock();
@@ -1478,8 +1897,7 @@ pub const Backend = struct {
         self.rce.endEncoding();
         self.rce = .{};
         self.encoder_has_drawn = false;
-        self.cache.reset();
-        self.bound_vb_offset = 0;
+        self.resetEncoderState();
         self.last_dst_id = 0;
         self.last_dst_surface_handle = 0;
     }
@@ -1713,3 +2131,8 @@ pub const Backend = struct {
         }
     }
 };
+
+test {
+    _ = buffers;
+    _ = pipeline;
+}

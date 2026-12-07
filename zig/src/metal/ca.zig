@@ -155,7 +155,7 @@ pub const MetalLayer = struct {
 
     pub inline fn setPixelFormat(self: MetalLayer, pf: mtl.PixelFormat) void {
         const rt = objc.get();
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.id, rt.sels.setPixelFormat, @intFromEnum(pf));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.id, rt.sels.setPixelFormat, @backingInt(pf));
     }
 
     pub inline fn setMaximumDrawableCount(self: MetalLayer, count: usize) void {

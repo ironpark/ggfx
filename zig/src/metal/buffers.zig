@@ -7,6 +7,10 @@ const Error = errors.Error;
 /// Alignment of sub-allocations in the upload staging buffer (16 bytes).
 pub const upload_alignment: usize = 16;
 
+/// Minimum offset alignment for constant-address-space uniform buffers on macOS GPUs
+/// (256 bytes on Intel/AMD; Apple Silicon accepts smaller).
+pub const uniform_buffer_alignment: usize = 256;
+
 /// Minimum staging buffer size for frame uploads (256 KiB).
 pub const min_upload_buffer_bytes: usize = 256 << 10;
 
@@ -25,8 +29,12 @@ pub const max_buffer_waste: usize = 4;
 /// Minimum upper bound for reuse matching (64 KiB).
 pub const min_reused_buffer_bytes: usize = 64 << 10;
 
+pub inline fn alignUp(n: usize, alignment: usize) usize {
+    return (n + alignment - 1) & ~(alignment - 1);
+}
+
 pub inline fn alignUploadOffset(n: usize) usize {
-    return (n + upload_alignment - 1) & ~@as(usize, upload_alignment - 1);
+    return alignUp(n, upload_alignment);
 }
 
 pub inline fn nextPowerOf2(n: usize) usize {
@@ -64,11 +72,16 @@ pub fn GenericBufferPool(comptime Buf: type) type {
         bytes: usize = 0,
 
         pub fn deinit(self: *Self, gpa: Allocator) void {
+            self.clear(gpa);
+        }
+
+        /// Releases every idle pooled buffer and frees bucket storage, leaving the pool ready for reuse.
+        pub fn clear(self: *Self, gpa: Allocator) void {
             for (&self.buckets) |*bucket| {
                 for (bucket.items) |entry| {
                     entry.buf.release();
                 }
-                bucket.deinit(gpa);
+                bucket.clearAndFree(gpa);
             }
             self.non_empty_mask = 0;
             self.count = 0;
@@ -334,9 +347,24 @@ pub const ResourceRing = struct {
     }
 
     /// Retires a standalone shared upload buffer so it is only returned to the pool after
-    /// the most recently submitted command buffer finishes executing on the serial queue.
-    pub fn retireSharedBuffer(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer) void {
+    /// the most recently submitted command buffer (or the entire current frame when
+    /// `pin_to_current_frame` is true, e.g., active VB/IB bindings across intermediate flushes)
+    /// finishes executing on the serial queue.
+    pub fn retireSharedBuffer(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer, pin_to_current_frame: bool) void {
         if (buf.isNull()) return;
+        if (pin_to_current_frame) {
+            if (self.currentFrame(gpa)) |cur| {
+                cur.buffers.append(gpa, buf) catch {
+                    self.waitAllInFlight();
+                    buf.release();
+                };
+                return;
+            } else |_| {
+                self.waitAllInFlight();
+                buf.release();
+                return;
+            }
+        }
         var i: usize = self.in_flight.items.len;
         while (i > 0) {
             i -= 1;
@@ -357,16 +385,16 @@ pub const ResourceRing = struct {
         offset: usize,
     };
 
-    /// Sub-allocates `length` bytes (already 16B aligned) from the current frame's upload buffer.
-    pub fn uploadSpace(self: *ResourceRing, gpa: Allocator, length: usize) Error!UploadAlloc {
+    /// Sub-allocates `length` bytes aligned to `alignment` (power of two) from the current frame's upload buffer.
+    pub fn uploadSpaceAligned(self: *ResourceRing, gpa: Allocator, length: usize, alignment: usize) Error!UploadAlloc {
+        const eff_align = @max(alignment, upload_alignment);
         const aligned_len = alignUploadOffset(length);
-        if (!self.upload_buffer.isNull() and
-            self.upload_frame == self.frame and
-            self.upload_offset + aligned_len <= self.upload_buffer.length)
-        {
-            const off = self.upload_offset;
-            self.upload_offset += aligned_len;
-            return .{ .buf = self.upload_buffer, .offset = off };
+        if (!self.upload_buffer.isNull() and self.upload_frame == self.frame) {
+            const off = alignUp(self.upload_offset, eff_align);
+            if (off >= self.upload_offset and aligned_len <= self.upload_buffer.length and off <= self.upload_buffer.length - aligned_len) {
+                self.upload_offset = off + aligned_len;
+                return .{ .buf = self.upload_buffer, .offset = off };
+            }
         }
         const alloc_len = @max(aligned_len, min_upload_buffer_bytes);
         const buf = try self.acquireBuffer(gpa, alloc_len);
@@ -374,6 +402,31 @@ pub const ResourceRing = struct {
         self.upload_frame = self.frame;
         self.upload_offset = aligned_len;
         return .{ .buf = buf, .offset = 0 };
+    }
+
+    /// Sub-allocates `length` bytes (16B aligned) from the current frame's upload buffer.
+    pub fn uploadSpace(self: *ResourceRing, gpa: Allocator, length: usize) Error!UploadAlloc {
+        return self.uploadSpaceAligned(gpa, length, upload_alignment);
+    }
+
+    /// Waits for all in-flight command buffers to complete and releases all transient
+    /// frame resources and idle pooled buffers, leaving the ring ready for subsequent frames.
+    pub fn trim(self: *ResourceRing, gpa: Allocator) void {
+        self.waitAllInFlight();
+        for (self.in_flight.items) |r| {
+            r.deinit(gpa);
+            gpa.destroy(r);
+        }
+        self.in_flight.clearAndFree(gpa);
+        for (self.spare_frames.items) |r| {
+            r.deinit(gpa);
+            gpa.destroy(r);
+        }
+        self.spare_frames.clearAndFree(gpa);
+        self.unused_buffers.clear(gpa);
+        self.upload_buffer = .{};
+        self.upload_offset = 0;
+        self.frame += 1;
     }
 
     pub fn waitAllInFlight(self: *ResourceRing) void {
@@ -529,4 +582,18 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     const before_rel = Tracker.released_count;
     pool.put(std.testing.allocator, .{ .id = 24, .length = 0 }, 12);
     try std.testing.expectEqual(before_rel + 1, Tracker.released_count);
+
+    // clear() releases every idle pooled buffer and leaves the pool reusable.
+    const before_clear_count = pool.count;
+    pool.put(std.testing.allocator, .{ .id = 25, .length = 4096 }, 13);
+    pool.put(std.testing.allocator, .{ .id = 26, .length = 65536 }, 13);
+    try std.testing.expectEqual(before_clear_count + 2, pool.count);
+    const before_clear_rel = Tracker.released_count;
+    pool.clear(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+    try std.testing.expectEqual(@as(usize, 0), pool.bytes);
+    try std.testing.expectEqual(@as(u64, 0), pool.non_empty_mask);
+    try std.testing.expectEqual(before_clear_rel + before_clear_count + 2, Tracker.released_count);
+    pool.put(std.testing.allocator, .{ .id = 27, .length = 4096 }, 14);
+    try std.testing.expectEqual(@as(usize, 27), pool.get(4096).?.id);
 }

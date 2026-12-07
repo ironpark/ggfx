@@ -30,12 +30,36 @@ pub const TextureType = enum(usize) {
 };
 
 pub const PixelFormat = enum(u16) {
+    invalid = 0,
     r8_unorm = 10,
     rgba8_unorm = 70,
     rgba8_unorm_srgb = 71,
     bgra8_unorm = 80,
     bgra8_unorm_srgb = 81,
+    depth32_float = 252,
     stencil8 = 253,
+};
+
+pub const CompareFunction = enum(usize) {
+    never = 0,
+    less = 1,
+    equal = 2,
+    less_equal = 3,
+    greater = 4,
+    not_equal = 5,
+    greater_equal = 6,
+    always = 7,
+};
+
+pub const CullMode = enum(usize) {
+    none = 0,
+    front = 1,
+    back = 2,
+};
+
+pub const Winding = enum(usize) {
+    clockwise = 0,
+    counter_clockwise = 1,
 };
 
 pub const PrimitiveType = enum(usize) {
@@ -101,6 +125,7 @@ pub const BlendOperation = enum(u8) {
     max = 4,
 };
 
+pub const color_write_mask_none: usize = 0;
 pub const color_write_mask_all: usize = 0xf;
 
 pub const VertexFormat = enum(usize) {
@@ -136,10 +161,10 @@ pub const TextureSwizzleChannels = extern struct {
     alpha: u8,
 
     pub const rrrr = TextureSwizzleChannels{
-        .red = @intFromEnum(TextureSwizzle.red),
-        .green = @intFromEnum(TextureSwizzle.red),
-        .blue = @intFromEnum(TextureSwizzle.red),
-        .alpha = @intFromEnum(TextureSwizzle.red),
+        .red = @backingInt(TextureSwizzle.red),
+        .green = @backingInt(TextureSwizzle.red),
+        .blue = @backingInt(TextureSwizzle.red),
+        .alpha = @backingInt(TextureSwizzle.red),
     };
 };
 
@@ -192,11 +217,19 @@ pub const TextureDescriptor = struct {
     usage: usize,
 };
 
+pub const DepthPassConfig = struct {
+    texture: Texture = .{},
+    load_action: LoadAction = .load,
+    store_action: StoreAction = .store,
+    clear_depth: f64 = 1.0,
+};
+
 pub const RenderPassConfig = struct {
     texture: Texture,
     load_action: LoadAction,
     store_action: StoreAction = .store,
     clear_color: ClearColor = .{},
+    depth: DepthPassConfig = .{},
 };
 
 const CreateSystemDefaultDeviceFn = *const fn () callconv(.c) Id;
@@ -257,12 +290,12 @@ pub const Device = struct {
 
     pub fn supportsFamily(self: Device, family: GPUFamily) bool {
         const rt = objc.get();
-        return objc.send(*const fn (Id, Sel, isize) callconv(.c) u8)(self.id, rt.sels.supportsFamily, @intFromEnum(family)) != 0;
+        return objc.send(*const fn (Id, Sel, isize) callconv(.c) u8)(self.id, rt.sels.supportsFamily, @backingInt(family)) != 0;
     }
 
     pub fn supportsFeatureSet(self: Device, fs: FeatureSet) bool {
         const rt = objc.get();
-        return objc.send(*const fn (Id, Sel, usize) callconv(.c) u8)(self.id, rt.sels.supportsFeatureSet, @intFromEnum(fs)) != 0;
+        return objc.send(*const fn (Id, Sel, usize) callconv(.c) u8)(self.id, rt.sels.supportsFeatureSet, @backingInt(fs)) != 0;
     }
 
     pub inline fn textureStorageMode(self: Device) StorageMode {
@@ -284,7 +317,7 @@ pub const Device = struct {
             self.id,
             rt.sels.newBufferWithLength_options,
             length,
-            @intFromEnum(opt),
+            @backingInt(opt),
         );
         if (id == null) return .{};
         return .{
@@ -300,11 +333,11 @@ pub const Device = struct {
         if (td == null) return .{};
         defer objc.release(td);
 
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setTextureType, @intFromEnum(desc.texture_type));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setPixelFormat, @intFromEnum(desc.pixel_format));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setTextureType, @backingInt(desc.texture_type));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setPixelFormat, @backingInt(desc.pixel_format));
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setWidth, desc.width);
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setHeight, desc.height);
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setStorageMode, @intFromEnum(desc.storage_mode));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setStorageMode, @backingInt(desc.storage_mode));
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setUsage, desc.usage);
 
         return .{
@@ -318,11 +351,11 @@ pub const Device = struct {
         if (td == null) return .{};
         defer objc.release(td);
 
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setTextureType, @intFromEnum(desc.texture_type));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setPixelFormat, @intFromEnum(desc.pixel_format));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setTextureType, @backingInt(desc.texture_type));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setPixelFormat, @backingInt(desc.pixel_format));
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setWidth, desc.width);
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setHeight, desc.height);
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setStorageMode, @intFromEnum(desc.storage_mode));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setStorageMode, @backingInt(desc.storage_mode));
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(td, rt.sels.setUsage, desc.usage);
 
         return .{
@@ -367,6 +400,7 @@ pub const Device = struct {
         vs: Function,
         fs: Function,
         pix: PixelFormat,
+        depth_pix: PixelFormat,
         src_rgb: BlendFactor,
         src_a: BlendFactor,
         dst_rgb: BlendFactor,
@@ -385,18 +419,19 @@ pub const Device = struct {
 
         objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setVertexFunction, vs.id);
         objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setFragmentFunction, fs.id);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(rpd, rt.sels.setDepthAttachmentPixelFormat, @backingInt(depth_pix));
 
         const attachments = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.colorAttachments);
         const att0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attachments, rt.sels.objectAtIndexedSubscript, 0);
 
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setPixelFormat, @intFromEnum(pix));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setPixelFormat, @backingInt(pix));
         objc.send(*const fn (Id, Sel, u8) callconv(.c) void)(att0, rt.sels.setBlendingEnabled, 1);
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setSourceRGBBlendFactor, @intFromEnum(src_rgb));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setSourceAlphaBlendFactor, @intFromEnum(src_a));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setDestinationRGBBlendFactor, @intFromEnum(dst_rgb));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setDestinationAlphaBlendFactor, @intFromEnum(dst_a));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setRgbBlendOperation, @intFromEnum(op_rgb));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setAlphaBlendOperation, @intFromEnum(op_a));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setSourceRGBBlendFactor, @backingInt(src_rgb));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setSourceAlphaBlendFactor, @backingInt(src_a));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setDestinationRGBBlendFactor, @backingInt(dst_rgb));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setDestinationAlphaBlendFactor, @backingInt(dst_a));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setRgbBlendOperation, @backingInt(op_rgb));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setAlphaBlendOperation, @backingInt(op_a));
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setWriteMask, color_write_mask_all);
 
         // Fixed ggfx vertex layout: buffer 0, stride 48 bytes:
@@ -414,7 +449,7 @@ pub const Device = struct {
         };
         for (attr_specs, 0..) |spec, i| {
             const attr = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attrs, rt.sels.objectAtIndexedSubscript, i);
-            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setFormat, @intFromEnum(spec.fmt));
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setFormat, @backingInt(spec.fmt));
             objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setOffset, spec.offset);
             objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setBufferIndex, 0);
         }
@@ -435,6 +470,74 @@ pub const Device = struct {
             return error.ShaderCompile;
         }
         return .{ .id = rps };
+    }
+
+    pub fn newDepthClearPipelineState(
+        self: Device,
+        vs: Function,
+        fs: Function,
+        pix: PixelFormat,
+        diag: *Diag,
+    ) Error!RenderPipelineState {
+        const rt = objc.get();
+        const rpd = objc.send(*const fn (Class, Sel) callconv(.c) Id)(rt.classes.MTLRenderPipelineDescriptor, rt.sels.new);
+        if (rpd == null) {
+            diag.set("metal: failed to allocate MTLRenderPipelineDescriptor for depth clear");
+            return error.OutOfMemory;
+        }
+        defer objc.release(rpd);
+
+        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setVertexFunction, vs.id);
+        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setFragmentFunction, fs.id);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(rpd, rt.sels.setDepthAttachmentPixelFormat, @backingInt(PixelFormat.depth32_float));
+
+        const attachments = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.colorAttachments);
+        const att0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attachments, rt.sels.objectAtIndexedSubscript, 0);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setPixelFormat, @backingInt(pix));
+        objc.send(*const fn (Id, Sel, u8) callconv(.c) void)(att0, rt.sels.setBlendingEnabled, 0);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setWriteMask, color_write_mask_none);
+
+        var ns_err: Id = null;
+        const rps = objc.send(*const fn (Id, Sel, Id, *Id) callconv(.c) Id)(
+            self.id,
+            rt.sels.newRenderPipelineStateWithDescriptor_error,
+            rpd,
+            &ns_err,
+        );
+        if (rps == null) {
+            diag.print("metal: newRenderPipelineStateWithDescriptor (depth clear) failed: {s}", .{objc.nsErrorDescription(ns_err)});
+            return error.ShaderCompile;
+        }
+        return .{ .id = rps };
+    }
+
+    pub fn newDepthStencilState(
+        self: Device,
+        compare: CompareFunction,
+        write_enabled: bool,
+        diag: *Diag,
+    ) Error!DepthStencilState {
+        const rt = objc.get();
+        const dsd = objc.send(*const fn (Class, Sel) callconv(.c) Id)(rt.classes.MTLDepthStencilDescriptor, rt.sels.new);
+        if (dsd == null) {
+            diag.set("metal: failed to allocate MTLDepthStencilDescriptor");
+            return error.OutOfMemory;
+        }
+        defer objc.release(dsd);
+
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(dsd, rt.sels.setDepthCompareFunction, @backingInt(compare));
+        objc.send(*const fn (Id, Sel, u8) callconv(.c) void)(dsd, rt.sels.setDepthWriteEnabled, @intFromBool(write_enabled));
+
+        const dss = objc.send(*const fn (Id, Sel, Id) callconv(.c) Id)(
+            self.id,
+            rt.sels.newDepthStencilStateWithDescriptor,
+            dsd,
+        );
+        if (dss == null) {
+            diag.set("metal: newDepthStencilStateWithDescriptor returned nil");
+            return error.OutOfMemory;
+        }
+        return .{ .id = dss };
     }
 };
 
@@ -474,7 +577,7 @@ pub const CommandBuffer = struct {
     pub inline fn status(self: CommandBuffer) CommandBufferStatus {
         const rt = objc.get();
         const raw = objc.send(*const fn (Id, Sel) callconv(.c) usize)(self.id, rt.sels.status);
-        return @enumFromInt(raw);
+        return @fromBackingInt(@intCast(raw));
     }
 
     pub inline fn presentDrawable(self: CommandBuffer, drawable_id: Id) void {
@@ -506,11 +609,21 @@ pub const CommandBuffer = struct {
 
         const attachments = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.colorAttachments);
         const att0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attachments, rt.sels.objectAtIndexedSubscript, 0);
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setLoadAction, @intFromEnum(cfg.load_action));
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setStoreAction, @intFromEnum(cfg.store_action));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setLoadAction, @backingInt(cfg.load_action));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setStoreAction, @backingInt(cfg.store_action));
         objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(att0, rt.sels.setTexture, cfg.texture.id);
         if (cfg.load_action == .clear) {
             objc.send(*const fn (Id, Sel, ClearColor) callconv(.c) void)(att0, rt.sels.setClearColor, cfg.clear_color);
+        }
+
+        if (!cfg.depth.texture.isNull()) {
+            const depth_att = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.depthAttachment);
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(depth_att, rt.sels.setTexture, cfg.depth.texture.id);
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(depth_att, rt.sels.setLoadAction, @backingInt(cfg.depth.load_action));
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(depth_att, rt.sels.setStoreAction, @backingInt(cfg.depth.store_action));
+            if (cfg.depth.load_action == .clear) {
+                objc.send(*const fn (Id, Sel, f64) callconv(.c) void)(depth_att, rt.sels.setClearDepth, cfg.depth.clear_depth);
+            }
         }
 
         const rce = objc.send(*const fn (Id, Sel, Id) callconv(.c) Id)(
@@ -528,12 +641,17 @@ pub const CommandBuffer = struct {
     }
 };
 
-/// Reusable MTLRenderPassDescriptor + colorAttachment[0] handle to avoid per-pass ObjC allocations.
+/// Reusable MTLRenderPassDescriptor + colorAttachment[0] + depthAttachment handles to avoid per-pass ObjC allocations.
 pub const ReusableRenderPass = struct {
     rpd: Id = null,
     att0: Id = null,
+    depth_att: Id = null,
     last_load_action: LoadAction = .dont_care,
     last_tex: Id = null,
+    last_depth_tex: Id = null,
+    last_depth_load_action: LoadAction = .dont_care,
+    last_depth_store_action: StoreAction = .dont_care,
+    last_clear_depth: f64 = 1.0,
 
     pub fn init() ReusableRenderPass {
         const rt = objc.get();
@@ -541,47 +659,113 @@ pub const ReusableRenderPass = struct {
         if (rpd == null) return .{};
         const attachments = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.colorAttachments);
         const att0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attachments, rt.sels.objectAtIndexedSubscript, 0);
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setStoreAction, @intFromEnum(StoreAction.store));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setStoreAction, @backingInt(StoreAction.store));
         objc.send(*const fn (Id, Sel, ClearColor) callconv(.c) void)(att0, rt.sels.setClearColor, .{});
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setLoadAction, @intFromEnum(LoadAction.load));
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setLoadAction, @backingInt(LoadAction.load));
+
+        const depth_att = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.depthAttachment);
+        if (depth_att != null) {
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(depth_att, rt.sels.setTexture, null);
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(depth_att, rt.sels.setLoadAction, @backingInt(LoadAction.dont_care));
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(depth_att, rt.sels.setStoreAction, @backingInt(StoreAction.dont_care));
+            objc.send(*const fn (Id, Sel, f64) callconv(.c) void)(depth_att, rt.sels.setClearDepth, 1.0);
+        }
+
         return .{
             .rpd = rpd,
             .att0 = att0,
+            .depth_att = depth_att,
             .last_load_action = .load,
             .last_tex = null,
+            .last_depth_tex = null,
+            .last_depth_load_action = .dont_care,
+            .last_depth_store_action = .dont_care,
+            .last_clear_depth = 1.0,
         };
     }
 
     pub fn clearTexture(self: *ReusableRenderPass) void {
-        if (self.att0 == null or self.last_tex == null) return;
         const rt = objc.get();
-        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.att0, rt.sels.setTexture, null);
-        self.last_tex = null;
-    }
-
-    pub fn clearTextureIfMatches(self: *ReusableRenderPass, tex: Texture) void {
-        if (tex.id != null and self.last_tex == tex.id) {
-            self.clearTexture();
+        if (self.att0 != null and self.last_tex != null) {
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.att0, rt.sels.setTexture, null);
+            self.last_tex = null;
+        }
+        if (self.depth_att != null and self.last_depth_tex != null) {
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.depth_att, rt.sels.setTexture, null);
+            self.last_depth_tex = null;
         }
     }
 
-    pub fn beginEncoder(self: *ReusableRenderPass, cb: CommandBuffer, texture: Texture, load_action: LoadAction) RenderCommandEncoder {
+    pub fn clearTextureIfMatches(self: *ReusableRenderPass, tex: Texture) void {
+        if (tex.id == null) return;
+        const rt = objc.get();
+        if (self.att0 != null and self.last_tex == tex.id) {
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.att0, rt.sels.setTexture, null);
+            self.last_tex = null;
+        }
+        if (self.depth_att != null and self.last_depth_tex == tex.id) {
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.depth_att, rt.sels.setTexture, null);
+            self.last_depth_tex = null;
+        }
+    }
+
+    pub fn beginEncoder(
+        self: *ReusableRenderPass,
+        cb: CommandBuffer,
+        texture: Texture,
+        load_action: LoadAction,
+        depth_cfg: DepthPassConfig,
+    ) RenderCommandEncoder {
         if (self.rpd == null) {
             return cb.renderCommandEncoder(.{
                 .texture = texture,
                 .load_action = load_action,
                 .store_action = .store,
                 .clear_color = .{},
+                .depth = depth_cfg,
             });
         }
         const rt = objc.get();
         if (self.last_load_action != load_action) {
-            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.att0, rt.sels.setLoadAction, @intFromEnum(load_action));
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.att0, rt.sels.setLoadAction, @backingInt(load_action));
             self.last_load_action = load_action;
         }
         if (self.last_tex != texture.id) {
             objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.att0, rt.sels.setTexture, texture.id);
             self.last_tex = texture.id;
+        }
+        if (self.depth_att != null) {
+            if (depth_cfg.texture.isNull()) {
+                if (self.last_depth_tex != null) {
+                    objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.depth_att, rt.sels.setTexture, null);
+                    self.last_depth_tex = null;
+                }
+                if (self.last_depth_load_action != .dont_care) {
+                    objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.depth_att, rt.sels.setLoadAction, @backingInt(LoadAction.dont_care));
+                    self.last_depth_load_action = .dont_care;
+                }
+                if (self.last_depth_store_action != .dont_care) {
+                    objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.depth_att, rt.sels.setStoreAction, @backingInt(StoreAction.dont_care));
+                    self.last_depth_store_action = .dont_care;
+                }
+            } else {
+                if (self.last_depth_tex != depth_cfg.texture.id) {
+                    objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.depth_att, rt.sels.setTexture, depth_cfg.texture.id);
+                    self.last_depth_tex = depth_cfg.texture.id;
+                }
+                if (self.last_depth_load_action != depth_cfg.load_action) {
+                    objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.depth_att, rt.sels.setLoadAction, @backingInt(depth_cfg.load_action));
+                    self.last_depth_load_action = depth_cfg.load_action;
+                }
+                if (self.last_depth_store_action != depth_cfg.store_action) {
+                    objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.depth_att, rt.sels.setStoreAction, @backingInt(depth_cfg.store_action));
+                    self.last_depth_store_action = depth_cfg.store_action;
+                }
+                if (depth_cfg.load_action == .clear and self.last_clear_depth != depth_cfg.clear_depth) {
+                    objc.send(*const fn (Id, Sel, f64) callconv(.c) void)(self.depth_att, rt.sels.setClearDepth, depth_cfg.clear_depth);
+                    self.last_clear_depth = depth_cfg.clear_depth;
+                }
+            }
         }
         const rce = objc.send(*const fn (Id, Sel, Id) callconv(.c) Id)(
             cb.id,
@@ -597,6 +781,7 @@ pub const ReusableRenderPass = struct {
             objc.release(self.rpd);
             self.rpd = null;
             self.att0 = null;
+            self.depth_att = null;
         }
     }
 };
@@ -624,6 +809,21 @@ pub const RenderCommandEncoder = struct {
     pub inline fn setRenderPipelineState(self: RenderCommandEncoder, rps: RenderPipelineState) void {
         const rt = objc.get();
         objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.id, rt.sels.setRenderPipelineState, rps.id);
+    }
+
+    pub inline fn setDepthStencilState(self: RenderCommandEncoder, dss: DepthStencilState) void {
+        const rt = objc.get();
+        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(self.id, rt.sels.setDepthStencilState, dss.id);
+    }
+
+    pub inline fn setCullMode(self: RenderCommandEncoder, mode: CullMode) void {
+        const rt = objc.get();
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.id, rt.sels.setCullMode, @backingInt(mode));
+    }
+
+    pub inline fn setFrontFacingWinding(self: RenderCommandEncoder, winding: Winding) void {
+        const rt = objc.get();
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(self.id, rt.sels.setFrontFacingWinding, @backingInt(winding));
     }
 
     pub inline fn setViewport(self: RenderCommandEncoder, vp: Viewport) void {
@@ -690,6 +890,22 @@ pub const RenderCommandEncoder = struct {
         );
     }
 
+    pub inline fn drawPrimitives(
+        self: RenderCommandEncoder,
+        prim_type: PrimitiveType,
+        vertex_start: usize,
+        vertex_count: usize,
+    ) void {
+        const rt = objc.get();
+        objc.send(*const fn (Id, Sel, usize, usize, usize) callconv(.c) void)(
+            self.id,
+            rt.sels.drawPrimitives_vertexStart_vertexCount,
+            @backingInt(prim_type),
+            vertex_start,
+            vertex_count,
+        );
+    }
+
     pub inline fn drawIndexedPrimitives(
         self: RenderCommandEncoder,
         prim_type: PrimitiveType,
@@ -702,9 +918,9 @@ pub const RenderCommandEncoder = struct {
         objc.send(*const fn (Id, Sel, usize, usize, usize, Id, usize) callconv(.c) void)(
             self.id,
             rt.sels.drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset,
-            @intFromEnum(prim_type),
+            @backingInt(prim_type),
             index_count,
-            @intFromEnum(index_type),
+            @backingInt(index_type),
             index_buffer.id,
             index_buffer_offset,
         );
@@ -802,6 +1018,10 @@ pub const BlitCommandEncoder = struct {
 pub const Library = struct {
     id: Id = null,
 
+    pub inline fn isNull(self: Library) bool {
+        return self.id == null;
+    }
+
     pub inline fn release(self: Library) void {
         objc.release(self.id);
     }
@@ -827,6 +1047,10 @@ pub const Library = struct {
 pub const Function = struct {
     id: Id = null,
 
+    pub inline fn isNull(self: Function) bool {
+        return self.id == null;
+    }
+
     pub inline fn release(self: Function) void {
         objc.release(self.id);
     }
@@ -835,7 +1059,23 @@ pub const Function = struct {
 pub const RenderPipelineState = struct {
     id: Id = null,
 
+    pub inline fn isNull(self: RenderPipelineState) bool {
+        return self.id == null;
+    }
+
     pub inline fn release(self: RenderPipelineState) void {
+        objc.release(self.id);
+    }
+};
+
+pub const DepthStencilState = struct {
+    id: Id = null,
+
+    pub inline fn isNull(self: DepthStencilState) bool {
+        return self.id == null;
+    }
+
+    pub inline fn release(self: DepthStencilState) void {
         objc.release(self.id);
     }
 };
@@ -877,8 +1117,8 @@ pub const Texture = struct {
         const view = objc.send(*const fn (Id, Sel, usize, usize, objc.NSRange, objc.NSRange, TextureSwizzleChannels) callconv(.c) Id)(
             self.id,
             rt.sels.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle,
-            @intFromEnum(pf),
-            @intFromEnum(tt),
+            @backingInt(pf),
+            @backingInt(tt),
             range,
             range,
             swizzle,

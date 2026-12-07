@@ -50,6 +50,7 @@ pub const VertexStageCache = struct {
 
 pub const RpsKey = struct {
     pix: mtl.PixelFormat,
+    has_depth: bool,
     src_rgb: u8,
     src_a: u8,
     dst_rgb: u8,
@@ -57,9 +58,10 @@ pub const RpsKey = struct {
     op_rgb: u8,
     op_a: u8,
 
-    pub fn init(pix: mtl.PixelFormat, b: abi.Blend) RpsKey {
+    pub fn init(pix: mtl.PixelFormat, has_depth: bool, b: abi.Blend) RpsKey {
         return .{
             .pix = pix,
+            .has_depth = has_depth,
             .src_rgb = b.src_rgb,
             .src_a = b.src_a,
             .dst_rgb = b.dst_rgb,
@@ -73,12 +75,16 @@ pub const RpsKey = struct {
 pub const Shader = struct {
     lib: mtl.Library,
     fs: mtl.Function,
-    /// Borrowed from Backend's VertexStageCache; must NOT be released by Shader.deinit.
+    /// Borrowed from Backend's VertexStageCache when `!owns_vs`; owned by Shader when `owns_vs` (3D).
     vs: mtl.Function,
+    vs_lib: mtl.Library = .{},
+    owns_vs: bool = false,
     rpss: std.AutoHashMapUnmanaged(RpsKey, mtl.RenderPipelineState) = .{},
     texture_count: u32,
     user_uniform_dwords: u32,
     fragment_reads_internal: bool,
+    is_3d: bool = false,
+    vertex_reads_user: bool = false,
 
     pub fn deinit(self: *Shader, gpa: Allocator) u64 {
         const released_pipelines: u64 = self.rpss.count();
@@ -89,6 +95,13 @@ pub const Shader = struct {
         self.rpss.deinit(gpa);
         self.fs.release();
         self.lib.release();
+        if (self.owns_vs) {
+            self.vs.release();
+            self.vs_lib.release();
+            self.owns_vs = false;
+        }
+        self.vs = .{};
+        self.vs_lib = .{};
         return released_pipelines;
     }
 
@@ -102,10 +115,11 @@ pub const Shader = struct {
         gpa: Allocator,
         device: mtl.Device,
         pix: mtl.PixelFormat,
+        has_depth: bool,
         blend: abi.Blend,
         diag: *Diag,
     ) Error!PipelineLookup {
-        const key = RpsKey.init(pix, blend);
+        const key = RpsKey.init(pix, has_depth, blend);
         if (self.rpss.get(key)) |rps| {
             return .{ .rps = rps, .created_new = false };
         }
@@ -135,10 +149,12 @@ pub const Shader = struct {
             return error.InvalidArgument;
         };
 
+        const depth_pix: mtl.PixelFormat = if (has_depth) .depth32_float else .invalid;
         const rps = try device.newRenderPipelineState(
             self.vs,
             self.fs,
             pix,
+            depth_pix,
             src_rgb,
             src_a,
             dst_rgb,
@@ -153,6 +169,27 @@ pub const Shader = struct {
         return .{ .rps = rps, .created_new = true };
     }
 };
+
+pub fn depthFuncToMetal(f: u8) Error!mtl.CompareFunction {
+    return switch (f) {
+        @backingInt(abi.DepthFunc.none), @backingInt(abi.DepthFunc.always) => .always,
+        @backingInt(abi.DepthFunc.less) => .less,
+        @backingInt(abi.DepthFunc.less_equal) => .less_equal,
+        @backingInt(abi.DepthFunc.greater) => .greater,
+        @backingInt(abi.DepthFunc.greater_equal) => .greater_equal,
+        @backingInt(abi.DepthFunc.equal) => .equal,
+        else => error.InvalidArgument,
+    };
+}
+
+pub fn cullModeToMetal(c: u8) Error!mtl.CullMode {
+    return switch (c) {
+        @backingInt(abi.CullMode.none) => .none,
+        @backingInt(abi.CullMode.back) => .back,
+        @backingInt(abi.CullMode.front) => .front,
+        else => error.InvalidArgument,
+    };
+}
 
 pub fn blendFactorToMetal(c: u8) Error!mtl.BlendFactor {
     return switch (c) {
@@ -180,4 +217,26 @@ pub fn blendOperationToMetal(o: u8) Error!mtl.BlendOperation {
         4 => .max,
         else => error.InvalidArgument,
     };
+}
+
+test "depthFuncToMetal, cullModeToMetal, and RpsKey depth differentiation" {
+    try std.testing.expectEqual(mtl.CompareFunction.always, try depthFuncToMetal(@backingInt(abi.DepthFunc.none)));
+    try std.testing.expectEqual(mtl.CompareFunction.less, try depthFuncToMetal(@backingInt(abi.DepthFunc.less)));
+    try std.testing.expectEqual(mtl.CompareFunction.less_equal, try depthFuncToMetal(@backingInt(abi.DepthFunc.less_equal)));
+    try std.testing.expectEqual(mtl.CompareFunction.greater, try depthFuncToMetal(@backingInt(abi.DepthFunc.greater)));
+    try std.testing.expectEqual(mtl.CompareFunction.greater_equal, try depthFuncToMetal(@backingInt(abi.DepthFunc.greater_equal)));
+    try std.testing.expectEqual(mtl.CompareFunction.equal, try depthFuncToMetal(@backingInt(abi.DepthFunc.equal)));
+    try std.testing.expectEqual(mtl.CompareFunction.always, try depthFuncToMetal(@backingInt(abi.DepthFunc.always)));
+    try std.testing.expectError(error.InvalidArgument, depthFuncToMetal(7));
+
+    // abi.CullMode has back=1, front=2; MTLCullMode has front=1, back=2.
+    try std.testing.expectEqual(mtl.CullMode.none, try cullModeToMetal(@backingInt(abi.CullMode.none)));
+    try std.testing.expectEqual(mtl.CullMode.back, try cullModeToMetal(@backingInt(abi.CullMode.back)));
+    try std.testing.expectEqual(mtl.CullMode.front, try cullModeToMetal(@backingInt(abi.CullMode.front)));
+    try std.testing.expectError(error.InvalidArgument, cullModeToMetal(3));
+
+    const b = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 };
+    const k_no_depth = RpsKey.init(.rgba8_unorm, false, b);
+    const k_depth = RpsKey.init(.rgba8_unorm, true, b);
+    try std.testing.expect(!std.meta.eql(k_no_depth, k_depth));
 }
