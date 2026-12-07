@@ -15,6 +15,7 @@
 package metal
 
 import (
+	"errors"
 	"image"
 	"math"
 	"runtime"
@@ -24,6 +25,7 @@ import (
 	"github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/ca"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/mtl"
 	"github.com/ironpark/ggfx/internal/shader"
 )
@@ -1276,6 +1278,15 @@ func TestCommandBufferStatusErrorPropagated(t *testing.T) {
 	forceErr := func(mtl.CommandBuffer) mtl.CommandBufferStatus {
 		return mtl.CommandBufferStatusError
 	}
+	// GPU command buffer execution failure is classified as terminal device loss (§0.1), even
+	// when wrapped or joined with other errors.
+	checkDeviceLost := func(op string, err error) {
+		t.Helper()
+		var dl interface{ IsDeviceLost() bool }
+		if !errors.As(err, &dl) || !dl.IsDeviceLost() {
+			t.Fatalf("%s error %q (%T) does not report IsDeviceLost() == true", op, err, err)
+		}
+	}
 
 	// 1. flushCommandBufferIfNeeded / End returns error on CommandBufferStatusError.
 	if err := g.Begin(); err != nil {
@@ -1287,6 +1298,8 @@ func TestCommandBufferStatusErrorPropagated(t *testing.T) {
 	g.cbStatusFn = forceErr
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err == nil {
 		t.Fatalf("End() with CommandBufferStatusError = nil, want non-nil error")
+	} else {
+		checkDeviceLost("End()", err)
 	}
 	g.cbStatusFn = nil
 
@@ -1303,6 +1316,8 @@ func TestCommandBufferStatusErrorPropagated(t *testing.T) {
 	g.cbStatusFn = forceErr
 	if err := g.Trim(); err == nil {
 		t.Fatalf("Trim() with CommandBufferStatusError = nil, want non-nil error")
+	} else {
+		checkDeviceLost("Trim()", err)
 	}
 	g.cbStatusFn = nil
 
@@ -1316,8 +1331,90 @@ func TestCommandBufferStatusErrorPropagated(t *testing.T) {
 	g.cbStatusFn = forceErr
 	if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 4, 4)}}); err == nil {
 		t.Fatalf("ReadPixels() with CommandBufferStatusError = nil, want non-nil error")
+	} else {
+		checkDeviceLost("ReadPixels()", err)
 	}
 	g.cbStatusFn = nil
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestLayerSurfaceRestoresDrawableSizeAfterHideShow verifies that a CAMetalLayer-backed surface
+// (view.chain == nil) whose drawables were reclaimed while hidden, which shrinks the layer to 1x1,
+// takes full-size drawables again on the first frame after it is shown, without waiting for a
+// resize: beginPendingDrawable clearing drawablesDropped must not keep applyDrawableSizeIfNeeded
+// from restoring the recorded drawable size.
+func TestLayerSurfaceRestoresDrawableSizeAfterHideShow(t *testing.T) {
+	g := newTestGraphics(t)
+	ml, err := ca.NewMetalLayer(color.ColorSpaceSRGB)
+	if err != nil {
+		t.Skipf("CAMetalLayer unavailable: %v", err)
+	}
+	s := &Surface{graphics: g}
+	s.view.device = g.device
+	s.view.pixelFormat = mtl.PixelFormatBGRA8UNorm
+	s.view.ml = ml
+	ml.SetDevice(g.device)
+	ml.SetPixelFormat(s.view.pixelFormat)
+	ml.SetFramebufferOnly(false)
+	g.surfacesMu.Lock()
+	g.surfaces = append(g.surfaces, s)
+	g.surfacesMu.Unlock()
+	defer s.Dispose()
+
+	const w, h = 24, 16
+	checkTex := func(step string) {
+		t.Helper()
+		tex := s.texture()
+		if tex == (mtl.Texture{}) {
+			t.Fatalf("%s: texture() = zero, want a %dx%d drawable", step, w, h)
+		}
+		if tex.Width() != w || tex.Height() != h {
+			t.Fatalf("%s: drawable size = %dx%d, want %dx%d", step, tex.Width(), tex.Height(), w, h)
+		}
+	}
+
+	// Frame 1: the layer vends w x h drawables; End leaves the drawable pending, unpresented.
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	scr, err := s.NewScreenImage(w, h)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer scr.Dispose()
+	checkTex("before hide")
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hide while quiescent: drawables are reclaimed at once and the layer shrinks to 1x1.
+	s.SetWindowState(false, false, true)
+	s.view.stateMu.Lock()
+	dropped := s.view.drawablesDropped
+	s.view.stateMu.Unlock()
+	if !dropped {
+		t.Fatal("hiding a quiescent surface did not reclaim its drawables")
+	}
+
+	// Show again at the same size: the first frame's drawable must be w x h, not 1x1.
+	s.SetWindowState(false, false, false)
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	checkTex("after show")
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	// A second hide/show cycle restores the size again.
+	s.SetWindowState(false, false, true)
+	s.SetWindowState(false, false, false)
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	checkTex("after second show")
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatal(err)
 	}

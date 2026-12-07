@@ -84,8 +84,13 @@ type DriverCapabilities struct {
 
 type Graphics interface {
 	Initialize() error
-	// Close releases driver-owned GPU resources. Close is called on the render thread as its final
-	// serialized operation (or the caller's thread in SingleThread mode) and must be idempotent.
+	// Close releases driver-owned GPU resources and must be idempotent. Shutdown is two-phase:
+	// first, while the render thread still runs, a driver implementing ContextCloser has
+	// CloseContext called on the render thread to release what is bound to its thread-affine API
+	// context (see graphicscommand.PrepareCloseDriver); then the render thread is stopped, and
+	// Close is called on the caller's (main) thread after every render-thread operation has
+	// finished. In SingleThread mode both phases run on the caller's thread. Close must not rely
+	// on render-thread affinity.
 	Close() error
 	// Trim releases idle driver-internal caches (buffer pools, staging/readback buffers, etc.)
 	// after waiting for GPU work to complete. Trim is called on the render thread outside a frame.

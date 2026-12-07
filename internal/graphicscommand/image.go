@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"slices"
+	"sync/atomic"
 
 	"github.com/ironpark/ggfx/internal/debug"
 	"github.com/ironpark/ggfx/internal/graphics"
@@ -35,6 +36,11 @@ type Image struct {
 	internalHeight int
 	screen         bool
 	depth          bool
+
+	// invalidated mirrors state == proxyFailed for readers off the render thread (see
+	// IsInvalidated). It is set only by markFailed, on the render thread, and never cleared:
+	// a failed proxy never becomes live again.
+	invalidated atomic.Bool
 
 	// format is the format of the image's pixels, and of the pixels of WritePixels and ReadPixels.
 	format graphicsdriver.PixelFormat
@@ -72,6 +78,21 @@ func genNextImageID() int {
 	id := nextImageID
 	nextImageID++
 	return id
+}
+
+// markFailed demotes i to proxyFailed after its driver image could not be created (or its
+// creation was discarded with the batch). It must be called on the render thread.
+func (i *Image) markFailed() {
+	i.image = nil
+	i.state = proxyFailed
+	i.invalidated.Store(true)
+}
+
+// IsInvalidated reports whether i's driver image failed to be created, or its creation was
+// rolled back with a failed batch, so i can never be drawn to or read again and must be
+// replaced. It is safe to call from any goroutine.
+func (i *Image) IsInvalidated() bool {
+	return i.invalidated.Load()
 }
 
 // NewImage returns a new RGBA8 image. The pixel data just after NewImage is undetermined.

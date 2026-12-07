@@ -202,6 +202,21 @@ pub const DescriptorPoolRing = struct {
         }
     }
 
+    /// Removes any cached descriptor-set entries sampling `view` without resetting the
+    /// underlying descriptor pools. Must be called before `view` is destroyed while this
+    /// ring's cache may still be consulted (i.e. the slot will not pass through `reset`):
+    /// a driver may hand the same `VkImageView` handle value to a later image, and a stale
+    /// cache hit would bind a set written against the destroyed view (GPU use-after-free).
+    pub fn evictImageView(self: *DescriptorPoolRing, view: vk.ImageView) void {
+        if (view == .null_handle or self.cache.count() == 0) return;
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.indexOfScalar(vk.ImageView, &entry.key_ptr.views, view) != null) {
+                self.cache.removeByPtr(entry.key_ptr);
+            }
+        }
+    }
+
     pub fn deinit(self: *DescriptorPoolRing, gpa: Allocator, dev: *const device_mod.Device) void {
         for (self.pools.items) |pool| {
             if (pool != .null_handle) {

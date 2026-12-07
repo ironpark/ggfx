@@ -513,9 +513,9 @@ pub const Backend = struct {
         for (self.images.items.items) |*slot| {
             if (slot.*) |img| {
                 if (!img.is_screen) {
-                    if (img.cpu_srv) |s| self.descriptors.freeImageSrv(gpa, s);
-                    if (img.cpu_rtv) |r| self.descriptors.freeImageRtv(gpa, r);
-                    if (img.cpu_dsv) |d| self.descriptors.freeImageDsv(gpa, d);
+                    if (img.cpu_srv) |s| self.descriptors.freeImageSrv(s);
+                    if (img.cpu_rtv) |r| self.descriptors.freeImageRtv(r);
+                    if (img.cpu_dsv) |d| self.descriptors.freeImageDsv(d);
                     if (img.depth_resource) |dres| _ = dres.release();
                     if (img.resource) |res| _ = res.release();
                 }
@@ -770,10 +770,9 @@ pub const Backend = struct {
             self.batch_new_images -= 1;
         }
 
-        // CpuDescriptorPool.free appends to a dynamic free list, so always route descriptor
-        // recycling through the pre-reserved deferred_images slot to keep rollback zero-allocation
-        // and wait-free. When no GPU work was submitted in this batch, COM textures can be
-        // released immediately without waiting for frame reclamation.
+        // Route descriptor recycling through the pre-reserved deferred_images slot so rollback
+        // stays zero-allocation and wait-free. When no GPU work was submitted in this batch, COM
+        // textures can be released immediately without waiting for frame reclamation.
         if (!self.batch_had_submit) {
             if (img.depth_resource) |dres| _ = dres.release();
             if (img.resource) |res| _ = res.release();
@@ -1118,10 +1117,10 @@ pub const Backend = struct {
         errdefer _ = tex.release();
 
         const cpu_srv = try self.descriptors.createImageSrv(self.gpa, self.device, tex, fmt, diag);
-        errdefer self.descriptors.freeImageSrv(self.gpa, cpu_srv);
+        errdefer self.descriptors.freeImageSrv(cpu_srv);
 
         const cpu_rtv = try self.descriptors.createImageRtv(self.gpa, self.device, tex, diag);
-        errdefer self.descriptors.freeImageRtv(self.gpa, cpu_rtv);
+        errdefer self.descriptors.freeImageRtv(cpu_rtv);
 
         var depth_tex: ?*d3d12.ID3D12Resource = null;
         errdefer if (depth_tex) |dt| {
@@ -1129,7 +1128,7 @@ pub const Backend = struct {
         };
         var cpu_dsv: ?descriptors.CpuDescriptorSlot = null;
         errdefer if (cpu_dsv) |dsv| {
-            self.descriptors.freeImageDsv(self.gpa, dsv);
+            self.descriptors.freeImageDsv(dsv);
         };
 
         if (with_depth) {
@@ -2361,7 +2360,11 @@ pub const Backend = struct {
             if (!live_resizing and surf.shrink_check_pending.swap(false, .acq_rel)) {
                 sc.requestShrinkAfterNonLiveResize(w, h);
             }
-            need_resize = (!live_resizing and sc.shrink_requested) or !sc.buffers_valid;
+            // ResizeBuffers discards the current back buffer, so a shrink must only run before
+            // the frame's first draw to this surface (`!surf.drawn`); once the frame has drawn
+            // to it, keep `shrink_requested` latched until the next frame's first screen draw
+            // instead of losing the draws already recorded this frame.
+            need_resize = (!live_resizing and sc.shrink_requested and !surf.drawn) or !sc.buffers_valid;
         }
         self.surfaces_lock.unlock();
 
@@ -2539,9 +2542,9 @@ pub const Backend = struct {
     fn releaseDeferredForFrame(self: *Backend, frame_idx: usize) void {
         const slot = &self.slots_unguarded[frame_idx];
         for (slot.deferred_images.items) |item| {
-            if (item.cpu_srv) |s| self.descriptors.freeImageSrv(self.gpa, s);
-            if (item.cpu_rtv) |r| self.descriptors.freeImageRtv(self.gpa, r);
-            if (item.cpu_dsv) |d| self.descriptors.freeImageDsv(self.gpa, d);
+            if (item.cpu_srv) |s| self.descriptors.freeImageSrv(s);
+            if (item.cpu_rtv) |r| self.descriptors.freeImageRtv(r);
+            if (item.cpu_dsv) |d| self.descriptors.freeImageDsv(d);
             if (item.depth_resource) |dres| _ = dres.release();
             if (item.resource) |res| _ = res.release();
         }

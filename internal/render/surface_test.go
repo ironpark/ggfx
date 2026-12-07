@@ -930,3 +930,151 @@ func TestSurfaceEndFailureSameSizeRecovery(t *testing.T) {
 		t.Fatalf("recovered resized screen pixel = %v, want %v", got, want)
 	}
 }
+
+// batchFailSurface makes screen images whose creation, like a driver that defers it into the
+// command batch, is only committed when that batch's End succeeds: failPending marks every
+// image created since the last successful End as CreateFailed.
+type batchFailSurface struct {
+	base    graphicsdriver.Graphics
+	mu      sync.Mutex
+	pending []*deferredUncommittedImage
+	created int
+}
+
+func (s *batchFailSurface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
+	img, err := s.base.NewImage(width, height, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		return nil, err
+	}
+	d := &deferredUncommittedImage{Image: img}
+	s.mu.Lock()
+	s.pending = append(s.pending, d)
+	s.created++
+	s.mu.Unlock()
+	return d, nil
+}
+
+func (s *batchFailSurface) FlipsY() bool   { return false }
+func (s *batchFailSurface) Readable() bool { return true }
+func (s *batchFailSurface) Dispose()       {}
+
+func (s *batchFailSurface) commitPending() {
+	s.mu.Lock()
+	s.pending = nil
+	s.mu.Unlock()
+}
+
+func (s *batchFailSurface) failPending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, d := range s.pending {
+		d.createFailed.Store(true)
+		d.Image.Dispose()
+	}
+	s.pending = nil
+}
+
+func (s *batchFailSurface) createdCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.created
+}
+
+// noClearBatchFailDriver is a driver that keeps the screen cleared itself
+// (NeedsClearingScreen() == false, like Zig Metal), so Screen() queues no clear, and whose
+// next End can be made to fail recoverably, rolling back the batch's screen creations.
+type noClearBatchFailDriver struct {
+	graphicsdriver.Graphics
+	surf     *batchFailSurface
+	failNext atomic.Bool
+}
+
+func (g *noClearBatchFailDriver) NeedsClearingScreen() bool { return false }
+
+func (g *noClearBatchFailDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	for i, src := range srcs {
+		srcs[i] = unwrapDeferredImage(src)
+	}
+	return g.Graphics.DrawTriangles(unwrapDeferredImage(dst), srcs, shader, dstRegions, indexOffset, blend, renderState, uniforms, versions)
+}
+
+func (g *noClearBatchFailDriver) End(mode graphicsdriver.FlushMode) error {
+	if g.failNext.Swap(false) {
+		g.surf.failPending()
+		// Keep the underlying real driver's Begin/End balanced.
+		_ = g.Graphics.End(mode)
+		return errors.New("injected recoverable End failure")
+	}
+	if err := g.Graphics.End(mode); err != nil {
+		return err
+	}
+	g.surf.commitPending()
+	return nil
+}
+
+// TestSurfaceScreenRecoversWhenIntermediateFlushPrecedesFirstScreenDraw verifies that on a
+// driver with NeedsClearingScreen() == false, an intermediate flush (an offscreen ReadPixels)
+// between Screen() and the frame's first screen draw cannot consume the screen's abort-watching
+// callback ahead of the batch that creates the screen: when the batch with the first screen draw
+// then fails recoverably at End, the next frame's Screen(w, h) at the same size still yields a
+// screen that renders.
+func TestSurfaceScreenRecoversWhenIntermediateFlushPrecedesFirstScreenDraw(t *testing.T) {
+	realDriver := driver
+	defer func() { driver = realDriver }()
+
+	surf := &batchFailSurface{base: realDriver}
+	s := &Surface{surface: surf}
+	defer s.Dispose()
+
+	drv := &noClearBatchFailDriver{Graphics: realDriver, surf: surf}
+	driver = drv
+
+	const w, h = 40, 24
+	scr := mustScreen(t, s, w, h)
+
+	// Intermediate flush before any screen draw.
+	off := NewImage(8, 8, atlas.ImageTypeRegular)
+	defer off.Dispose()
+	off.Fill(1, 1, 1, 1, image.Rect(0, 0, 8, 8))
+	if _, err := off.ReadPixelsForTesting(make([]byte, 4*8*8), image.Rect(0, 0, 8, 8)); err != nil {
+		t.Fatalf("offscreen ReadPixels: %v", err)
+	}
+
+	// The batch with the frame's first screen draw fails recoverably at End.
+	drv.failNext.Store(true)
+	scr.Fill(1, 0, 0, 1, image.Rect(0, 0, w, h))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame failing frame: %v", err)
+	}
+	if err := Flush(true); err == nil {
+		t.Fatal("expected injected End failure on the first screen draw batch, got nil")
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame after End failure: %v", err)
+	}
+
+	// Next frame at the same size: the screen must be live (or replaced) and render.
+	recovered := mustScreen(t, s, w, h)
+	if recovered.IsInvalidated() {
+		t.Fatal("Screen(w, h) after recoverable End failure returned an invalidated screen")
+	}
+	if s.Kept() {
+		t.Fatal("Kept() on the frame after a failed first screen draw = true, want false")
+	}
+	recovered.Fill(0, 1, 0, 1, image.Rect(0, 0, w, h))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame recovery: %v", err)
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush recovery: %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame post-recovery: %v", err)
+	}
+	if got, want := recovered.ReadPixel(5, 5), [4]byte{0, 0xff, 0, 0xff}; got != want {
+		t.Fatalf("recovered screen pixel = %v, want %v", got, want)
+	}
+	if got := surf.createdCount(); got < 1 {
+		t.Fatalf("driver screen creations = %d, want >= 1", got)
+	}
+}

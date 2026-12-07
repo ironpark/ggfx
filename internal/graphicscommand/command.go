@@ -501,13 +501,11 @@ func (c *newImageCommand) Exec(commandQueue *commandQueue, graphicsDriver graphi
 		img, err = graphicsDriver.NewImage(c.width, c.height, c.format)
 	}
 	if err != nil {
-		c.result.image = nil
-		c.result.state = proxyFailed
+		c.result.markFailed()
 		return err
 	}
 	if img == nil {
-		c.result.image = nil
-		c.result.state = proxyFailed
+		c.result.markFailed()
 		return fmt.Errorf("%w: new-image returned nil driver image", ErrInvalidProxyState)
 	}
 	c.result.image = img
@@ -575,20 +573,6 @@ func PrepareCloseDriver(graphicsDriver graphicsdriver.Graphics) error {
 		if cc, ok := graphicsDriver.(graphicsdriver.ContextCloser); ok {
 			err = cc.CloseContext()
 		}
-	}, true); threadErr != nil {
-		return threadErr
-	}
-	return err
-}
-
-// CloseDriver closes graphicsDriver on the render thread as its final serialized operation.
-func CloseDriver(graphicsDriver graphicsdriver.Graphics) error {
-	if graphicsDriver == nil {
-		return nil
-	}
-	var err error
-	if threadErr := runOnRenderThread(func() {
-		err = graphicsDriver.Close()
 	}, true); threadErr != nil {
 		return threadErr
 	}

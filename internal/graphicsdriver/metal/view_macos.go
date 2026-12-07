@@ -111,6 +111,16 @@ func (v *view) dropDrawables() {
 		objc.ID(class_CATransaction).Send(sel_commit)
 		// dropDrawables may run on the rendering thread, which has no NSRunLoop to commit implicit transactions.
 		ca.FlushTransaction()
+
+		// The layer no longer has the size recorded at setDrawableSize: mark it dirty so the next
+		// drawable acquisition restores it. This is independent of drawablesDropped, which only
+		// tracks whether the current hide generation still needs a drop and is cleared as soon as
+		// a frame takes a drawable (beginPendingDrawable), before applyDrawableSizeIfNeeded runs.
+		v.stateMu.Lock()
+		if v.drawableWidth > 0 && v.drawableHeight > 0 {
+			v.drawableSizeDirty = true
+		}
+		v.stateMu.Unlock()
 	}
 }
 
@@ -136,11 +146,10 @@ func (v *view) setDrawableSize(width, height int) {
 func (v *view) applyDrawableSizeIfNeeded() {
 	v.stateMu.Lock()
 	v.waitNotDroppingLocked()
-	if (!v.drawablesDropped && !v.drawableSizeDirty) || v.released {
+	if !v.drawableSizeDirty || v.released {
 		v.stateMu.Unlock()
 		return
 	}
-	v.drawablesDropped = false
 	v.drawableSizeDirty = false
 	w, h := v.drawableWidth, v.drawableHeight
 	v.stateMu.Unlock()

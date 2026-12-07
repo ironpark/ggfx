@@ -1787,11 +1787,19 @@ pub const Backend = struct {
 
         // Allocate and map the replacement buffer before retiring the previous one so a
         // failed rotation never leaves Go holding a mapping to an already-retired buffer.
-        self.gcBuffers();
+        // acquireStandaloneBuffer reclaims completed frames first and reports a reclaimed
+        // command buffer's execution error as terminal DeviceLost.
         const req: usize = @intCast(@max(min_bytes, upload_arena.default_size));
-        const buf = self.ring.acquireStandaloneBuffer(self.gpa, req) catch {
-            diag.print("metal: allocating shared upload arena ({d} bytes) failed", .{req});
-            return error.OutOfMemory;
+        const buf = self.ring.acquireStandaloneBuffer(self.gpa, req) catch |err| switch (err) {
+            error.DeviceLost => {
+                self.markDeviceLost();
+                diag.set("metal: command buffer execution failed");
+                return error.DeviceLost;
+            },
+            else => {
+                diag.print("metal: allocating shared upload arena ({d} bytes) failed", .{req});
+                return error.OutOfMemory;
+            },
         };
         const ptr = buf.contents() orelse {
             buf.release();
@@ -1947,9 +1955,7 @@ pub const Backend = struct {
     }
 
     pub fn gcBuffers(self: *Backend) void {
-        if (self.ring.gc(self.gpa)) {
-            self.markDeviceLost();
-        }
+        self.ring.gc(self.gpa) catch self.markDeviceLost();
     }
 
     fn ensureCommandBuffer(self: *Backend) Error!void {

@@ -1796,8 +1796,8 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	if err := FinishForcedFrame(drv); !errors.Is(err, thread.ErrThreadStopped) {
 		t.Errorf("FinishForcedFrame after stop = %v, want ErrThreadStopped", err)
 	}
-	if err := CloseDriver(drv); !errors.Is(err, thread.ErrThreadStopped) {
-		t.Errorf("CloseDriver after stop = %v, want ErrThreadStopped", err)
+	if err := PrepareCloseDriver(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("PrepareCloseDriver after stop = %v, want ErrThreadStopped", err)
 	}
 	if _, err := Capabilities(drv); !errors.Is(err, thread.ErrThreadStopped) {
 		t.Errorf("Capabilities after stop = %v, want ErrThreadStopped", err)
@@ -2105,9 +2105,10 @@ func TestTrimReclaimsCommandPoolsAndPropagatesDriverError(t *testing.T) {
 	}
 }
 
-// TestCloseDriverRunsOnRenderThreadAndPropagatesError verifies BC-3 CloseDriver ordering and
-// error propagation.
-func TestCloseDriverRunsOnRenderThreadAndPropagatesError(t *testing.T) {
+// TestPrepareCloseDriverThenCloseOnCallerPropagatesError verifies BC-3 shutdown ordering and
+// error propagation under the two-phase contract: PrepareCloseDriver never closes the driver,
+// and Close, called on the caller's thread afterwards, runs exactly once and reports its error.
+func TestPrepareCloseDriverThenCloseOnCallerPropagatesError(t *testing.T) {
 	h := newFaultHarness(t, true)
 	drv := h.driver
 
@@ -2115,14 +2116,17 @@ func TestCloseDriverRunsOnRenderThreadAndPropagatesError(t *testing.T) {
 	drv.setHooks(faultHooks{
 		Close: func() error { return closeErr },
 	})
-	if err := CloseDriver(drv); !errors.Is(err, closeErr) {
-		t.Fatalf("CloseDriver(drv) = %v, want %v", err, closeErr)
+	if err := PrepareCloseDriver(drv); err != nil {
+		t.Fatalf("PrepareCloseDriver(drv) = %v, want nil", err)
+	}
+	if got := drv.closeCalls.Load(); got != 0 {
+		t.Fatalf("drv.Close calls after PrepareCloseDriver = %d, want 0", got)
+	}
+	if err := drv.Close(); !errors.Is(err, closeErr) {
+		t.Fatalf("drv.Close() = %v, want %v", err, closeErr)
 	}
 	if got := drv.closeCalls.Load(); got != 1 {
 		t.Fatalf("drv.Close calls = %d, want 1", got)
-	}
-	if err := CloseDriver(nil); err != nil {
-		t.Fatalf("CloseDriver(nil) = %v, want nil", err)
 	}
 }
 

@@ -127,12 +127,23 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 	wasMinimized := s.minimized
 	s.minimized = false
 
+	// A screen whose creation was aborted (recreateScreen) or whose proxy failed on any path
+	// (IsInvalidated) can never be drawn or presented: replace it even at the same size, and make
+	// the driver drop what it keeps of the last frame, which the new screen does not continue.
 	recreate := s.recreateScreen.Swap(false)
+	if s.screen != nil && s.screen.IsInvalidated() {
+		recreate = true
+	}
 	replaced := false
 	if s.screen != nil && (recreate || s.screen.width != width || s.screen.height != height) {
 		s.screen.Dispose()
 		s.screen = nil
 		replaced = true
+		if recreate {
+			if r, ok := s.surface.(graphicsdriver.KeptResetter); ok {
+				r.ResetKept()
+			}
+		}
 	}
 	s.kept = false
 	reusedAfterMinimize := false

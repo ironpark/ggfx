@@ -58,7 +58,10 @@ type view struct {
 	released             bool
 	hideGen              uint64
 	droppedGen           uint64
-	drawablesDropped     bool
+	// drawablesDropped reports whether drawables were reclaimed for hide generation droppedGen
+	// and no frame has taken a drawable since. It only gates repeated drops; restoring the
+	// layer's drawable size after a drop is tracked by drawableSizeDirty.
+	drawablesDropped bool
 
 	// dropHook, when non-nil in tests, is invoked by dropDrawablesNow in place of/alongside layer drop.
 	dropHook func()
@@ -98,7 +101,8 @@ type view struct {
 	drawableHeight int
 
 	// drawableSizeDirty reports whether the drawable size recorded at setDrawableSize is not
-	// applied to the layer yet. This is used only on the rendering thread, and only on macOS.
+	// applied to the layer yet: after setDrawableSize, or after dropDrawables shrinks the layer to
+	// 1x1. It is guarded by stateMu, and used only on macOS.
 	drawableSizeDirty bool
 
 	// runOnMainThread runs a function on the main thread synchronously.

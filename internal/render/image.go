@@ -199,6 +199,13 @@ func NewScreenImage(width, height int, surface graphicsdriver.Surface) *Image {
 	return i
 }
 
+// IsInvalidated reports whether i's backing image failed to be created, or its creation was
+// rolled back with a failed command batch, so i can never be drawn to or presented and must be
+// replaced. It is safe to call from any goroutine.
+func (i *Image) IsInvalidated() bool {
+	return i.img.IsInvalidated()
+}
+
 // CanBeSource reports whether i can be a rendering source: every image can but a screen whose
 // graphics driver cannot read it, or a disposed screen image.
 func (i *Image) CanBeSource() bool {

@@ -565,7 +565,7 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 			q.writePixelsCommandPool.put(c)
 		case *newImageCommand:
 			if unexecuted && c.result != nil && c.result.state == proxyUninit {
-				c.result.state = proxyFailed
+				c.result.markFailed()
 			}
 		case *newShaderCommand:
 			if unexecuted && c.result != nil && c.result.state == proxyUninit {
@@ -674,8 +674,7 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 			for _, c := range q.commands[:cmdExecIdx] {
 				if nic, ok := c.(*newImageCommand); ok && nic.result != nil && nic.result.state == proxyLive && nic.result.image != nil {
 					if u, ok := nic.result.image.(graphicsdriver.UncommittedImage); ok && u.CreateFailed() {
-						nic.result.image = nil
-						nic.result.state = proxyFailed
+						nic.result.markFailed()
 					}
 				}
 			}

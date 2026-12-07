@@ -68,7 +68,7 @@ pub fn build(b: *std.Build) void {
     b.installArtifact(lib);
 
     // Test step: always uses null backend + runs C ABI static assertions.
-    const test_step = b.step("test", "Run Zig unit tests (null backend) and C ABI header check");
+    const test_step = b.step("test", "Run Zig unit tests (null backend, host-native backend units) and C ABI header check");
 
     const test_opts = b.addOptions();
     test_opts.addOption(bool, "null_backend", true);
@@ -112,6 +112,25 @@ pub fn build(b: *std.Build) void {
         });
         test_step.dependOn(&b.addRunArtifact(unit_test).step);
     }
+
+    // Native backend unit tests (Metal on macOS, D3D12 on Windows, and platform-independent
+    // D3D12 descriptor/upload/pipeline/swap-chain struct tests on every host). These modules are
+    // only reachable from `root.zig` with `null_backend == false`, so they get their own root.
+    const native_test_opts = b.addOptions();
+    native_test_opts.addOption(bool, "null_backend", false);
+    native_test_opts.addOption(usize, "alloc_trace_frames", alloc_trace_frames);
+    const native_mod = b.createModule(.{
+        .root_source_file = b.path("src/native_tests.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = link_libc_host,
+    });
+    native_mod.addOptions("build_options", native_test_opts);
+    const native_tests = b.addTest(.{
+        .root_module = native_mod,
+        .use_llvm = true,
+    });
+    test_step.dependOn(&b.addRunArtifact(native_tests).step);
 
     // Vulkan pure algorithm, OOM, reference-grid, and mock WSI failure-injection tests.
     // Runs on every host (macOS/Linux/Windows) without requiring libvulkan.

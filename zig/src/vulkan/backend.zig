@@ -103,8 +103,7 @@ const FrameSlot = struct {
             diag,
             "vkCreateCommandPool",
         );
-        errdefer dev.disp.vkDestroyCommandPool(dev.handle, pool, null);
-
+        // `slot` owns `pool` from here on; its single errdefer destroys the pool exactly once.
         var slot = FrameSlot{ .cmd_pool = pool };
         errdefer slot.deinit(gpa, dev, null);
         _ = try slot.acquireCmdEntry(gpa, dev, diag);
@@ -607,18 +606,7 @@ pub const Backend = struct {
             const entry = self.deferred_images.items[i];
             if (entry.retire_serial <= self.last_completed_serial) {
                 _ = self.deferred_images.swapRemove(i);
-                if (entry.img.sample_view != .null_handle and self.slot_ready[self.frame_index]) {
-                    const cache = &self.slot_store[self.frame_index].desc_pool.cache;
-                    var it = cache.iterator();
-                    while (it.next()) |ce| {
-                        for (ce.key_ptr.views) |v| {
-                            if (v == entry.img.sample_view) {
-                                cache.removeByPtr(ce.key_ptr);
-                                break;
-                            }
-                        }
-                    }
-                }
+                self.evictImageViewFromReadySlots(entry.img.sample_view);
                 destroyImageResources(&self.dev, &self.mem, entry.img);
             } else {
                 i += 1;
@@ -646,6 +634,19 @@ pub const Backend = struct {
             entry.shader.deinit(self.gpa, &self.dev);
         }
         self.deferred_shaders.clearRetainingCapacity();
+    }
+
+    /// Drops cached descriptor sets sampling `view` from every slot whose cache can be hit
+    /// before its next `waitAndReset` (`slot_ready[i] == true`), so a destroyed view's handle
+    /// value reused by the driver can never alias a stale set. Non-ready slots reset their
+    /// whole descriptor cache in `waitAndReset` via `desc_dirty` before any lookup.
+    fn evictImageViewFromReadySlots(self: *Backend, view: vk.ImageView) void {
+        if (view == .null_handle) return;
+        for (0..self.frames_in_flight) |i| {
+            if (self.slot_ready[i]) {
+                self.slot_store[i].desc_pool.evictImageView(view);
+            }
+        }
     }
 
     fn markAllDescsDirty(self: *Backend) void {
@@ -1168,6 +1169,10 @@ pub const Backend = struct {
             .framebuffer = img.framebuffer,
         };
         if (!self.batch_had_submit) {
+            // `desc_dirty` is only consumed when a slot rotates through `waitAndReset`; the
+            // current slot's cache may be hit again by the next batch before that, so evict
+            // sets keyed by this view now, before the handle value can be reused.
+            self.evictImageViewFromReadySlots(destroyed.sample_view);
             destroyImageResources(&self.dev, &self.mem, destroyed);
         } else {
             self.deferred_images.appendAssumeCapacity(.{

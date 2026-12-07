@@ -2452,3 +2452,109 @@ test "ReadbackBuffer retains >16 MiB in-flight transient buffer alongside <=16 M
     try std.testing.expectEqual(@as(usize, 0), mock.liveMemoryCount());
     try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
 }
+
+const DescCacheMock = struct {
+    var next_id: u64 = 1;
+    var live_pools: usize = 0;
+    var alloc_calls: usize = 0;
+    var update_calls: usize = 0;
+
+    fn reset() void {
+        next_id = 1;
+        live_pools = 0;
+        alloc_calls = 0;
+        update_calls = 0;
+    }
+
+    fn createPool(_: vk.Device, _: *const vk.DescriptorPoolCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.DescriptorPool) callconv(.c) vk.Result {
+        out.* = @fromBackingInt(next_id);
+        next_id += 1;
+        live_pools += 1;
+        return .success;
+    }
+
+    fn destroyPool(_: vk.Device, _: vk.DescriptorPool, _: ?*const vk.AllocationCallbacks) callconv(.c) void {
+        live_pools -= 1;
+    }
+
+    fn resetPool(_: vk.Device, _: vk.DescriptorPool, _: vk.Flags) callconv(.c) vk.Result {
+        return .success;
+    }
+
+    fn allocateSets(_: vk.Device, ai: *const vk.DescriptorSetAllocateInfo, out: [*]vk.DescriptorSet) callconv(.c) vk.Result {
+        for (0..ai.descriptorSetCount) |i| {
+            out[i] = @fromBackingInt(next_id);
+            next_id += 1;
+        }
+        alloc_calls += 1;
+        return .success;
+    }
+
+    fn updateSets(_: vk.Device, _: u32, _: ?[*]const vk.WriteDescriptorSet, _: u32, _: ?*const anyopaque) callconv(.c) void {
+        update_calls += 1;
+    }
+};
+
+test "DescriptorPoolRing.evictImageView drops stale sets so a reused VkImageView handle never hits them" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    DescCacheMock.reset();
+    var dev = mock.makeDevice();
+    dev.disp.vkCreateDescriptorPool = DescCacheMock.createPool;
+    dev.disp.vkDestroyDescriptorPool = DescCacheMock.destroyPool;
+    dev.disp.vkResetDescriptorPool = DescCacheMock.resetPool;
+    dev.disp.vkAllocateDescriptorSets = DescCacheMock.allocateSets;
+    dev.disp.vkUpdateDescriptorSets = DescCacheMock.updateSets;
+
+    var ring: descriptors_mod.DescriptorPoolRing = .{};
+    defer ring.deinit(gpa, &dev);
+
+    var diag = Diag.none();
+    const layout: vk.DescriptorSetLayout = @fromBackingInt(0xd5);
+    const ubo: vk.Buffer = @fromBackingInt(0xb0);
+    const view_a: vk.ImageView = @fromBackingInt(0xa11);
+    const view_b: vk.ImageView = @fromBackingInt(0xb22);
+
+    const keyWith = struct {
+        fn f(u: vk.Buffer, views: [abi.max_src_images]vk.ImageView) descriptors_mod.DescriptorKey {
+            return .{ .internal_buf = u, .user_buf = u, .user_range = 256, .views = views };
+        }
+    }.f;
+    const n: vk.ImageView = .null_handle;
+    const key_a0 = keyWith(ubo, .{ view_a, n, n, n });
+    const key_a3 = keyWith(ubo, .{ view_b, n, n, view_a });
+    const key_b = keyWith(ubo, .{ view_b, n, n, n });
+
+    // new_image(A) -> draw(src=A) caches sets keyed by A's view (in any source slot).
+    const set_a0 = try ring.getOrCreateSet(gpa, &dev, layout, key_a0, &diag);
+    const set_a3 = try ring.getOrCreateSet(gpa, &dev, layout, key_a3, &diag);
+    const set_b = try ring.getOrCreateSet(gpa, &dev, layout, key_b, &diag);
+    try std.testing.expectEqual(set_a0, try ring.getOrCreateSet(gpa, &dev, layout, key_a0, &diag));
+    try std.testing.expectEqual(@as(usize, 3), DescCacheMock.alloc_calls);
+    try std.testing.expectEqual(@as(u32, 3), ring.cache.count());
+
+    // rollbackNewImage destroys A immediately: every set sampling A must leave the cache,
+    // while unrelated sets stay cached.
+    ring.evictImageView(view_a);
+    try std.testing.expectEqual(@as(u32, 1), ring.cache.count());
+    try std.testing.expect(ring.cache.get(key_a0) == null);
+    try std.testing.expect(ring.cache.get(key_a3) == null);
+    try std.testing.expectEqual(set_b, ring.cache.get(key_b).?);
+
+    // The driver reuses A's handle value for a new image with the same UBO: the lookup must
+    // write a fresh set against the new view instead of returning the stale one.
+    const updates_before = DescCacheMock.update_calls;
+    const set_reused = try ring.getOrCreateSet(gpa, &dev, layout, key_a0, &diag);
+    try std.testing.expect(set_reused != set_a0);
+    try std.testing.expect(set_reused != set_a3);
+    try std.testing.expectEqual(@as(usize, 4), DescCacheMock.alloc_calls);
+    try std.testing.expectEqual(updates_before + 1, DescCacheMock.update_calls);
+    try std.testing.expectEqual(set_b, try ring.getOrCreateSet(gpa, &dev, layout, key_b, &diag));
+
+    // Null and absent views are no-ops.
+    ring.evictImageView(.null_handle);
+    ring.evictImageView(@fromBackingInt(0xdead));
+    try std.testing.expectEqual(@as(u32, 2), ring.cache.count());
+}

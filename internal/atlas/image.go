@@ -1053,11 +1053,18 @@ func backendFormat(format graphicsdriver.PixelFormat) graphicsdriver.PixelFormat
 }
 
 // NewScreenImage returns a screen image presented on surface.
+//
+// A screen image is never packed on an atlas: it has its own backend, which NewScreenImage
+// allocates at once (deferred to the next BeginFrame outside a frame) instead of at the first
+// draw. The screen's creation is then queued in command order with whatever the caller queues
+// right after it, such as disposing the previous screen and a callback watching the creation's
+// batch (see EnqueueCallback), so no intermediate flush can run such a callback before the
+// batch that creates the screen.
 func NewScreenImage(width, height int, surface graphicsdriver.Surface) *Image {
 	if surface == nil {
 		panic("atlas: a screen image needs a surface")
 	}
-	return &Image{
+	i := &Image{
 		imageImpl: &imageImpl{
 			width:     width,
 			height:    height,
@@ -1065,6 +1072,36 @@ func NewScreenImage(width, height int, surface graphicsdriver.Surface) *Image {
 			surface:   surface,
 		},
 	}
+
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	if !inFrame {
+		appendDeferred(func() {
+			i.allocateScreen()
+		})
+		return i
+	}
+	i.allocateScreen()
+	return i
+}
+
+// allocateScreen allocates the backend of screen image i unless it already has one.
+// Caller must hold backendsM inside a frame.
+func (i *Image) allocateScreen() {
+	if i.backend != nil {
+		return
+	}
+	i.allocate(nil, false)
+	i.backendCreatedInThisFrame = true
+}
+
+// IsInvalidated reports whether i's backend image failed to be created, or its creation was
+// rolled back with a failed command batch, so i can never be drawn to or presented and must be
+// replaced. An image without a backend yet is not invalidated.
+func (i *Image) IsInvalidated() bool {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	return i.backend != nil && i.backend.backendImage != nil && i.backend.backendImage.IsInvalidated()
 }
 
 const (

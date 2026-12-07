@@ -31,12 +31,18 @@ const CpuDescriptorChunk = struct {
 };
 
 /// Growable chunked non-shader-visible CPU descriptor pool with free-list recycling.
+///
+/// `free_list` always has capacity for every slot ever carved from a chunk (`carved`), reserved
+/// in `alloc` before a new slot is handed out, so `free` never allocates and can never drop a
+/// slot on OOM.
 pub const CpuDescriptorPool = struct {
     heap_type: d3d12.D3D12_DESCRIPTOR_HEAP_TYPE,
     chunk_capacity: u32,
     increment_size: u32,
     chunks: std.ArrayList(CpuDescriptorChunk) = .empty,
     free_list: std.ArrayList(CpuDescriptorSlot) = .empty,
+    /// Number of slots carved from chunks so far (live + free-listed).
+    carved: u32 = 0,
 
     pub fn init(heap_type: d3d12.D3D12_DESCRIPTOR_HEAP_TYPE, chunk_capacity: u32, increment_size: u32) CpuDescriptorPool {
         return .{
@@ -58,6 +64,9 @@ pub const CpuDescriptorPool = struct {
         if (self.free_list.items.len > 0) {
             return self.free_list.pop().?;
         }
+        // Reserve the free-list entry this new slot will occupy when freed before creating any
+        // heap or carving the slot, so an OOM here leaves the pool unchanged.
+        self.free_list.ensureTotalCapacity(gpa, @as(usize, self.carved) + 1) catch return error.OutOfMemory;
         if (self.chunks.items.len == 0 or self.chunks.items[self.chunks.items.len - 1].used >= self.chunks.items[self.chunks.items.len - 1].capacity) {
             const desc = d3d12.D3D12_DESCRIPTOR_HEAP_DESC{
                 .Type = self.heap_type,
@@ -92,6 +101,7 @@ pub const CpuDescriptorPool = struct {
         const chunk = &self.chunks.items[chunk_idx];
         const slot_idx = chunk.used;
         chunk.used += 1;
+        self.carved += 1;
         return .{
             .chunk_idx = chunk_idx,
             .slot_idx = slot_idx,
@@ -99,8 +109,10 @@ pub const CpuDescriptorPool = struct {
         };
     }
 
-    pub fn free(self: *CpuDescriptorPool, gpa: Allocator, slot: CpuDescriptorSlot) void {
-        self.free_list.append(gpa, slot) catch {};
+    /// Returns `slot` to the pool. Never allocates: `alloc` reserved its free-list entry.
+    pub fn free(self: *CpuDescriptorPool, slot: CpuDescriptorSlot) void {
+        std.debug.assert(self.free_list.items.len < self.carved);
+        self.free_list.appendAssumeCapacity(slot);
     }
 };
 
@@ -268,17 +280,17 @@ pub const DescriptorManager = struct {
         return slot;
     }
 
-    pub fn freeImageSrv(self: *DescriptorManager, gpa: Allocator, slot: CpuDescriptorSlot) void {
+    pub fn freeImageSrv(self: *DescriptorManager, slot: CpuDescriptorSlot) void {
         self.invalidateSrcHandle(slot.handle.ptr);
-        self.cpu_srv_pool.free(gpa, slot);
+        self.cpu_srv_pool.free(slot);
     }
 
-    pub fn freeImageRtv(self: *DescriptorManager, gpa: Allocator, slot: CpuDescriptorSlot) void {
-        self.cpu_rtv_pool.free(gpa, slot);
+    pub fn freeImageRtv(self: *DescriptorManager, slot: CpuDescriptorSlot) void {
+        self.cpu_rtv_pool.free(slot);
     }
 
-    pub fn freeImageDsv(self: *DescriptorManager, gpa: Allocator, slot: CpuDescriptorSlot) void {
-        self.cpu_dsv_pool.free(gpa, slot);
+    pub fn freeImageDsv(self: *DescriptorManager, slot: CpuDescriptorSlot) void {
+        self.cpu_dsv_pool.free(slot);
     }
 
     pub fn invalidateSrcHandle(self: *DescriptorManager, cpu_ptr: usize) void {
@@ -385,3 +397,70 @@ pub const DescriptorManager = struct {
         return .{ .gpu = gpu, .reused = false };
     }
 };
+
+test "CpuDescriptorPool reserves free-list capacity in alloc so free never allocates or drops a slot" {
+    const gpa = std.testing.allocator;
+    const increment: u32 = 32;
+    const base: usize = 0x10000;
+    // A fake chunk with room: alloc never touches the device or the heap while it has room.
+    const fake_heap: *d3d12.ID3D12DescriptorHeap = @ptrFromInt(0x1000);
+    const fake_device: *d3d12.ID3D12Device = @ptrFromInt(0x2000);
+    var diag = Diag.none();
+
+    var pool = CpuDescriptorPool.init(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, increment);
+    defer {
+        // The fake heap must not be released.
+        pool.chunks.clearRetainingCapacity();
+        pool.deinit(gpa);
+    }
+    try pool.chunks.append(gpa, .{ .heap = fake_heap, .cpu_start = .{ .ptr = base }, .used = 0, .capacity = 4 });
+
+    var slots: [4]CpuDescriptorSlot = undefined;
+    for (&slots, 0..) |*sl, i| {
+        sl.* = try pool.alloc(gpa, fake_device, &diag);
+        try std.testing.expectEqual(@as(u32, @intCast(i)), sl.slot_idx);
+        try std.testing.expectEqual(base + i * increment, sl.handle.ptr);
+        try std.testing.expect(pool.free_list.capacity >= pool.carved);
+    }
+    try std.testing.expectEqual(@as(u32, 4), pool.carved);
+
+    // free takes no allocator: every slot lands on the free list without allocating.
+    const cap_before = pool.free_list.capacity;
+    for (slots) |sl| pool.free(sl);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_list.items.len);
+    try std.testing.expectEqual(cap_before, pool.free_list.capacity);
+
+    // Recycling a freed slot needs no allocation either (even from a failing allocator).
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    const recycled = try pool.alloc(failing.allocator(), fake_device, &diag);
+    try std.testing.expectEqual(slots[3].handle.ptr, recycled.handle.ptr);
+    try std.testing.expectEqual(@as(usize, 0), failing.allocations);
+    pool.free(recycled);
+    try std.testing.expectEqual(@as(usize, 4), pool.free_list.items.len);
+}
+
+test "CpuDescriptorPool alloc OOM while reserving the free-list entry carves no slot" {
+    const gpa = std.testing.allocator;
+    const fake_heap: *d3d12.ID3D12DescriptorHeap = @ptrFromInt(0x1000);
+    const fake_device: *d3d12.ID3D12Device = @ptrFromInt(0x2000);
+    var diag = Diag.none();
+
+    var pool = CpuDescriptorPool.init(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, 32);
+    defer {
+        pool.chunks.clearRetainingCapacity();
+        pool.deinit(gpa);
+    }
+    try pool.chunks.append(gpa, .{ .heap = fake_heap, .cpu_start = .{ .ptr = 0x10000 }, .used = 0, .capacity = 4 });
+
+    var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, pool.alloc(failing.allocator(), fake_device, &diag));
+    try std.testing.expectEqual(@as(u32, 0), pool.carved);
+    try std.testing.expectEqual(@as(u32, 0), pool.chunks.items[0].used);
+
+    // A later successful alloc carves slot 0 and reserves its free-list entry.
+    const sl = try pool.alloc(gpa, fake_device, &diag);
+    try std.testing.expectEqual(@as(u32, 0), sl.slot_idx);
+    try std.testing.expectEqual(@as(u32, 1), pool.carved);
+    try std.testing.expect(pool.free_list.capacity >= 1);
+    pool.free(sl);
+}

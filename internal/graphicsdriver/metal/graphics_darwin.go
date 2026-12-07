@@ -626,14 +626,30 @@ func (g *Graphics) commandBufferStatus(cb mtl.CommandBuffer) mtl.CommandBufferSt
 	return cb.Status()
 }
 
+// commandBufferError reports that a committed command buffer completed with
+// MTLCommandBufferStatusError. A GPU execution failure is terminal: IsDeviceLost reports true so
+// graphicscommand latches device loss, matching the error classification of the Zig Metal backend.
+type commandBufferError struct {
+	err error
+}
+
+func (e *commandBufferError) Error() string {
+	if e.err != nil {
+		return "metal: command buffer execution failed: " + e.err.Error()
+	}
+	return "metal: command buffer execution failed"
+}
+
+func (e *commandBufferError) Unwrap() error { return e.err }
+
+// IsDeviceLost implements the device-lost classification graphicscommand checks for.
+func (e *commandBufferError) IsDeviceLost() bool { return true }
+
 func (g *Graphics) commandBufferError(cb mtl.CommandBuffer) error {
 	if cb == (mtl.CommandBuffer{}) || g.commandBufferStatus(cb) != mtl.CommandBufferStatusError {
 		return nil
 	}
-	if err := cb.Error(); err != nil {
-		return fmt.Errorf("metal: command buffer execution failed: %w", err)
-	}
-	return errors.New("metal: command buffer execution failed")
+	return &commandBufferError{err: cb.Error()}
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {

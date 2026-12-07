@@ -332,8 +332,9 @@ pub const ResourceRing = struct {
 
     /// Acquires a buffer with standalone ownership (not attached to FrameResources).
     /// Reclaims completed frames first so recently retired arenas can be reused immediately.
+    /// Returns `error.DeviceLost` if a reclaimed command buffer completed with an execution error.
     pub fn acquireStandaloneBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
-        _ = self.gc(gpa);
+        try self.gc(gpa);
         const req = if (length == 0) 16 else length;
         if (self.unused_buffers.get(req)) |b| {
             return b;
@@ -454,9 +455,11 @@ pub const ResourceRing = struct {
     }
 
     /// Reclaims buffers from the completed FIFO prefix of past frames and evicts old pooled buffers.
-    /// Returns true if any reclaimed command buffer completed with `.@"error"`.
-    pub fn gc(self: *ResourceRing, gpa: Allocator) bool {
-        return reclaimCompletedPrefix(
+    /// Returns `error.DeviceLost` if any reclaimed command buffer completed with `.@"error"`
+    /// (GPU execution failure is terminal, matching the Go Metal driver); the reclamation itself
+    /// always runs to completion first.
+    pub fn gc(self: *ResourceRing, gpa: Allocator) Error!void {
+        if (reclaimCompletedPrefix(
             FrameResources,
             BufferPool,
             gpa,
@@ -464,7 +467,7 @@ pub const ResourceRing = struct {
             &self.in_flight,
             &self.spare_frames,
             &self.unused_buffers,
-        );
+        )) return error.DeviceLost;
     }
 };
 
