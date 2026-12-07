@@ -2018,17 +2018,31 @@ func TestSharedSetVerticesZeroPinnerEndToEnd(t *testing.T) {
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	// Put cursor near end of shared arena leaving room for 64 bytes of pixel upload,
-	// then write 64 bytes so cur.usingShared == true and remaining tail < len(vs)*4.
-	g.shared.batchStart = len(g.shared.buf) - 128
+	// Start the batch at the arena's last aligned offset, so a 1x1 upload lands
+	// there on every backend: a single row carries no row padding, even where
+	// RowPitchAlign is 256 (DX12), and the offset honors the arena's placement
+	// alignment, which is 512 on DX12. A 4x4 upload there would need
+	// 3*256+16 bytes on DX12 and rotate the arena instead, after which
+	// SetVertices would fit the new arena with no Pinner calls.
+	align := g.shared.alignment()
+	g.shared.batchStart = (len(g.shared.buf) - align) &^ (align - 1)
 	g.shared.cursor = g.shared.batchStart
 	arenaBefore := g.shared.arenaID
-	if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: green[:64], Region: image.Rect(0, 0, 4, 4)}}); err != nil {
+	if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: green[:4], Region: image.Rect(0, 0, 1, 1)}}); err != nil {
 		t.Fatal(err)
 	}
-	if !g.ring.cur().usingShared {
+	cur = g.ring.cur()
+	if !cur.usingShared {
 		t.Fatalf("expected cur.usingShared == true after WritePixels")
 	}
+	if g.shared.arenaID != arenaBefore {
+		t.Fatalf("1x1 WritePixels rotated the shared arena")
+	}
+	// Mark the rest of the arena used by this batch. Where the arena alignment
+	// is coarser than the vertex alignment (DX12), the bytes after the upload
+	// could otherwise still hold the quad.
+	g.shared.cursor = len(g.shared.buf)
+	cur.payLen = g.shared.cursor - g.shared.batchStart
 	if err := g.SetVertices(vs, is); err != nil {
 		t.Fatal(err)
 	}

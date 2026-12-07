@@ -257,6 +257,32 @@ func (g *failOnceBeginDriver) Begin() error {
 	return g.Graphics.Begin()
 }
 
+// restoreAfterFaultInjection puts the real driver back and reopens the frame
+// when the test ends, also when it stops early, so the tests after it still
+// run inside a frame (TestMain's MainInFrame) on a working driver.
+func restoreAfterFaultInjection(t *testing.T, realDriver graphicsdriver.Graphics) {
+	t.Helper()
+	t.Cleanup(func() {
+		driver = realDriver
+		if !inFrame.Load() {
+			_ = BeginFrame()
+		}
+	})
+}
+
+// commitAtlasMaintenance runs, on the real driver, the commands queued so far,
+// such as the page compaction atlas.BeginFrame queues now and then, which can
+// move whiteImage to a new backend image. Done before a fault is armed, the
+// fault fails only the batch under test; otherwise it can fail that move too
+// and leave whiteImage's new page failed for every test after it.
+func commitAtlasMaintenance(t *testing.T, realDriver graphicsdriver.Graphics) {
+	t.Helper()
+	if err := graphicscommand.FlushCommands(realDriver, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatalf("flush atlas maintenance: %v", err)
+	}
+	graphicscommand.Sync()
+}
+
 // TestKeptAfterDeferredResize verifies Z1 / C-X10: after a size change, Surface.Screen keeps
 // reporting kept == false (without consulting KeptSurface.Kept) until the render-thread callback
 // queued right after the old screen's Dispose has run (or been dropped on flush error), after
@@ -438,6 +464,9 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 // calling Screen(w, h) again at the exact same size recreates the screen image with Kept() == false
 // and allows subsequent draws and reads to succeed cleanly.
 func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
+	realDriver := driver
+	restoreAfterFaultInjection(t, realDriver)
+
 	surf := &countingScreenSurface{}
 	s := &Surface{surface: surf}
 	defer s.Dispose()
@@ -454,11 +483,10 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 		t.Fatalf("BeginFrame before resize: %v", err)
 	}
 
-	realDriver := driver
+	commitAtlasMaintenance(t, realDriver)
 	failDrv := &failOnceBeginDriver{Graphics: realDriver}
 	failDrv.failNext.Store(true)
 	driver = failDrv
-	defer func() { driver = realDriver }()
 
 	failedScr := mustScreen(t, s, 64, 64)
 	failedScr.Fill(0, 1, 0, 1, image.Rect(0, 0, 64, 64))
@@ -847,7 +875,7 @@ func (g *failOnceEndDriver) End(mode graphicsdriver.FlushMode) error {
 // size recreates the screen image cleanly on the next frame.
 func TestSurfaceEndFailureSameSizeRecovery(t *testing.T) {
 	realDriver := driver
-	defer func() { driver = realDriver }()
+	restoreAfterFaultInjection(t, realDriver)
 
 	surf := &deferredEndFailSurface{}
 	s := &Surface{surface: surf}
@@ -860,6 +888,7 @@ func TestSurfaceEndFailureSameSizeRecovery(t *testing.T) {
 	driver = failDrv
 
 	// 1. Initial creation fails at End(mode) with CreateFailed() == true.
+	commitAtlasMaintenance(t, realDriver)
 	failDrv.failNext.Store(true)
 
 	failedInit := mustScreen(t, s, 48, 48)
@@ -894,6 +923,7 @@ func TestSurfaceEndFailureSameSizeRecovery(t *testing.T) {
 	}
 
 	// 2. Resize to 80x80 fails at End(mode) with CreateFailed() == true.
+	commitAtlasMaintenance(t, realDriver)
 	failDrv.failNext.Store(true)
 
 	failedResize := mustScreen(t, s, 80, 80)
@@ -1020,7 +1050,8 @@ func (g *noClearBatchFailDriver) End(mode graphicsdriver.FlushMode) error {
 // screen that renders.
 func TestSurfaceScreenRecoversWhenIntermediateFlushPrecedesFirstScreenDraw(t *testing.T) {
 	realDriver := driver
-	defer func() { driver = realDriver }()
+	restoreAfterFaultInjection(t, realDriver)
+	commitAtlasMaintenance(t, realDriver)
 
 	surf := &batchFailSurface{base: realDriver}
 	s := &Surface{surface: surf}
