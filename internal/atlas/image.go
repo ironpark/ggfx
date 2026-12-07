@@ -976,10 +976,14 @@ func initialize(graphicsDriver graphicsdriver.Graphics) error {
 	if minDestinationSize == 0 {
 		minDestinationSize = 16
 	}
-	if maxSize == 0 {
-		maxSize = floorPowerOf2(graphicscommand.MaxImageSize(graphicsDriver))
+	caps, err := graphicscommand.Capabilities(graphicsDriver)
+	if err != nil {
+		return err
 	}
-	a8Supported = graphicscommand.SupportsPixelFormat(graphicsDriver, graphicsdriver.PixelFormatA8)
+	if maxSize == 0 {
+		maxSize = floorPowerOf2(caps.MaxImageSize)
+	}
+	a8Supported = caps.SupportsA8
 	inited.Store(true)
 	return nil
 }
@@ -1382,9 +1386,9 @@ func Trim(graphicsDriver graphicsdriver.Graphics, now int64) error {
 		return nil
 	}
 	if graphicsDriver == nil || !inited.Load() {
-		graphicscommand.Trim()
+		err := graphicscommand.Trim(nil)
 		graphics.AdvanceBytesPoolFrame()
-		return nil
+		return err
 	}
 	flushDeferred()
 	for _, b := range theBackends {
@@ -1395,9 +1399,9 @@ func Trim(graphicsDriver graphicsdriver.Graphics, now int64) error {
 	err := graphicscommand.FlushCommands(graphicsDriver, graphicsdriver.FlushModeIntermediate)
 	graphicscommand.Sync()
 	err = errors.Join(err, graphicscommand.DrainAsyncErr())
-	graphicscommand.Trim()
+	trimErr := graphicscommand.Trim(graphicsDriver)
 	graphics.AdvanceBytesPoolFrame()
-	return err
+	return errors.Join(err, trimErr)
 }
 
 // depthBytesPerPixel is the size of a 32-bit float depth attachment pixel (D32_FLOAT).

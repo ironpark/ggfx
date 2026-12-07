@@ -64,6 +64,26 @@ type Graphics struct {
 
 	// initialized reports whether Initialize has succeeded and GL function pointers are loaded.
 	initialized bool
+
+	closed bool
+}
+
+var _ graphicsdriver.Graphics = (*Graphics)(nil)
+
+type glContextTrimmer interface {
+	Trim()
+}
+
+type glContextCloser interface {
+	Close()
+}
+
+func (g *Graphics) rawGLContext() gl.Context {
+	ctx := g.context.ctx
+	if d, ok := ctx.(*gl.DebugContext); ok {
+		ctx = d.Context
+	}
+	return ctx
 }
 
 func newGraphics(ctx gl.Context, colorSpace color.ColorSpace) *Graphics {
@@ -408,6 +428,64 @@ func (g *Graphics) Initialize() error {
 	g.a8Supported = g.context.supportsTextureSwizzle()
 	g.initialized = true
 	return nil
+}
+
+// Close releases cached GL programs/shaders, VAO, VBO, IBO, UBO, and CPU/WebGL scratch buffers
+// on the current drawing context. Close is idempotent and runs on the render thread.
+func (g *Graphics) Close() error {
+	if g.closed {
+		return nil
+	}
+	g.closed = true
+	g.context.tmpPixels = nil
+	g.activatedTextures = nil
+	if c, ok := g.rawGLContext().(glContextCloser); ok {
+		c.Close()
+	}
+	if !g.initialized {
+		return nil
+	}
+	g.initialized = false
+	if err := g.makeContextCurrent(); err != nil {
+		return err
+	}
+	g.state.close(&g.context)
+	return nil
+}
+
+// Trim waits for pending GL work and releases idle dynamic buffers (VBO/IBO/UBO) and scratch
+// buffers (including WebGL's temporary JS ArrayBuffer). Must run on the render thread outside a frame.
+func (g *Graphics) Trim() error {
+	if g.closed {
+		return nil
+	}
+	g.context.tmpPixels = nil
+	if len(g.activatedTextures) == 0 && cap(g.activatedTextures) > 0 {
+		g.activatedTextures = nil
+	}
+	if t, ok := g.rawGLContext().(glContextTrimmer); ok {
+		t.Trim()
+	}
+	if !g.initialized {
+		return nil
+	}
+	if err := g.makeContextCurrent(); err != nil {
+		return err
+	}
+	g.context.ctx.Finish()
+	g.state.trimBuffers(&g.context)
+	return nil
+}
+
+func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              true,
+	}
 }
 
 // Reset resets or initializes the current OpenGL state.

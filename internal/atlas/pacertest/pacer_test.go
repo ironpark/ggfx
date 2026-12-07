@@ -37,6 +37,23 @@ type frameDriver struct {
 	presents int
 }
 
+func (*frameDriver) Close() error {
+	return nil
+}
+
+func (*frameDriver) Trim() error {
+	return nil
+}
+
+func (*frameDriver) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            4096,
+		ClipSpaceDepthZeroToOne: true,
+		SupportsA8:              true,
+		Supports3D:              true,
+	}
+}
+
 func (*frameDriver) Begin() error {
 	return nil
 }

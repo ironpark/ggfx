@@ -220,7 +220,11 @@ type graphics12 struct {
 	disposedShaders [frameCount][]*shader12
 
 	pipelineStates
+
+	closed bool
 }
+
+var _ graphicsdriver.Graphics = (*graphics12)(nil)
 
 func newGraphics12(useWARP bool, useDebugLayer bool, useDRED bool, featureLevel _D3D_FEATURE_LEVEL) (*graphics12, error) {
 	g := &graphics12{}
@@ -471,6 +475,134 @@ func (g *graphics12) releaseMembers() {
 func (g *graphics12) Initialize() (err error) {
 	// Initialization should already be done.
 	return nil
+}
+
+func (g *graphics12) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              true,
+	}
+}
+
+// Trim waits for all submitted GPU work to finish, releases idle staging/readback/vertex/index/
+// uniform buffers across every frame slot, and marks oversized DirectComposition swap chains to
+// shrink on the next render frame. Must be called on the render thread outside a frame.
+func (g *graphics12) Trim() error {
+	if g.closed || g.device == nil {
+		return nil
+	}
+	if g.drawCommandListOpen {
+		g.drawCommandListOpen = false
+		needExec := g.needFlushDrawCommandList
+		g.needFlushDrawCommandList = false
+		if err := g.drawCommandList.Close(); err != nil {
+			return g.withDeviceRemovedReason(err)
+		}
+		if needExec {
+			g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
+		}
+	}
+	if err := g.waitForCommandQueue(); err != nil {
+		return g.withDeviceRemovedReason(err)
+	}
+
+	for i := range frameCount {
+		g.releaseResources(i)
+		g.resetVerticesAndIndices(i, true)
+		g.uploadArenas[i].release()
+		g.pipelineStates.frames[i].release()
+		g.releasePendingReadbacks(i)
+	}
+	g.verticesUse = recent.Peak{}
+	g.indicesUse = recent.Peak{}
+	g.batchesUse = recent.Peak{}
+	g.uploadArenaUse = recent.Peak{}
+	g.pipelineStates.uniformRingUse = recent.Peak{}
+
+	if g.readbackBuffer != nil {
+		g.readbackBuffer.Release()
+		g.readbackBuffer = nil
+		g.readbackBufferSize = 0
+	}
+	g.readbackBufferUse = recent.Peak{}
+	g.prevBeginFrameIndex = -1
+
+	for _, s := range g.surfaces {
+		if s.swapChain != nil && s.screenImage != nil {
+			s.swapChain.requestShrinkIfOversized(s.screenImage.width, s.screenImage.height)
+		}
+	}
+	return nil
+}
+
+// Close waits for the GPU command queue to become idle and releases all Direct3D 12 and DXGI
+// resources idempotently. Must be called on the render thread.
+func (g *graphics12) Close() error {
+	if g.closed {
+		return nil
+	}
+	g.closed = true
+
+	var errs []error
+	if g.drawCommandListOpen && g.drawCommandList != nil {
+		g.drawCommandListOpen = false
+		needExec := g.needFlushDrawCommandList
+		g.needFlushDrawCommandList = false
+		if err := g.drawCommandList.Close(); err != nil {
+			errs = append(errs, g.withDeviceRemovedReason(err))
+		} else if needExec && g.commandQueue != nil {
+			g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
+		}
+	}
+	if g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
+		if err := g.waitForCommandQueue(); err != nil {
+			errs = append(errs, g.withDeviceRemovedReason(err))
+		}
+	}
+
+	for i := range frameCount {
+		g.releaseResources(i)
+		g.resetVerticesAndIndices(i, true)
+	}
+	for _, s := range slices.Clone(g.surfaces) {
+		if s.screenImage != nil {
+			s.screenImage.surface = nil
+			s.screenImage = nil
+		}
+		s.releaseRenderTargets()
+		if s.rtvDescriptorHeap != nil {
+			s.rtvDescriptorHeap.Release()
+			s.rtvDescriptorHeap = nil
+		}
+		if s.swapChain != nil {
+			s.swapChain.release()
+			s.swapChain = nil
+		}
+		s.drawn = false
+	}
+	g.surfaces = nil
+	g.tmpSwapChains = nil
+	g.tmpPresentSurfaces = nil
+
+	g.releaseMembers()
+
+	if g.device != nil {
+		g.device.Release()
+		g.device = nil
+	}
+	if g.debug != nil {
+		g.debug.Release()
+		g.debug = nil
+	}
+	if g.graphicsInfra != nil {
+		g.graphicsInfra.release()
+		g.graphicsInfra = nil
+	}
+	return errors.Join(errs...)
 }
 
 func createBuffer(device *_ID3D12Device, bufferSize uint64, heapType _D3D12_HEAP_TYPE) (*_ID3D12Resource, error) {
@@ -939,6 +1071,14 @@ func (g *graphics12) Begin() error {
 		}
 		g.drawCommandListOpen = true
 		g.drawListState = drawListState12{}
+	}
+	for _, s := range g.surfaces {
+		if s.swapChain == nil || !s.swapChain.shrinkRequested || s.screenImage == nil {
+			continue
+		}
+		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {
+			return err
+		}
 	}
 	return nil
 }

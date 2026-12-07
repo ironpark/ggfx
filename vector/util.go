@@ -19,6 +19,7 @@ import (
 	"image/color"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/internal/pool"
@@ -46,14 +47,30 @@ var (
 	theCachedVerticesForUtilUse recent.Peak
 	theCachedIndicesForUtilUse  recent.Peak
 	theCacheForUtilM            sync.Mutex
+
+	// theUtilScratchRetained reports whether theCachedVerticesForUtil or theCachedIndicesForUtil
+	// holds backing capacity, readable without theCacheForUtilM during idle sweeps.
+	theUtilScratchRetained atomic.Bool
 )
 
 func useCachedVerticesAndIndicesForUtil(fn func([]ggfx.Vertex, []uint32) (vs []ggfx.Vertex, is []uint32)) {
 	theCacheForUtilM.Lock()
 	defer theCacheForUtilM.Unlock()
 	vs, is := fn(theCachedVerticesForUtil[:0], theCachedIndicesForUtil[:0])
-	theCachedVerticesForUtil = shrinkVectorBuf(vs, len(vs), &theCachedVerticesForUtilUse, 4096)
-	theCachedIndicesForUtil = shrinkVectorBuf(is, len(is), &theCachedIndicesForUtilUse, 8192)
+	theCachedVerticesForUtil = shrinkVectorBuf(vs, len(vs), &theCachedVerticesForUtilUse, minRetainedVectorVertices)
+	theCachedIndicesForUtil = shrinkVectorBuf(is, len(is), &theCachedIndicesForUtilUse, minRetainedVectorIndices)
+	theUtilScratchRetained.Store(cap(theCachedVerticesForUtil) > 0 || cap(theCachedIndicesForUtil) > 0)
+}
+
+func shrinkUtilScratch(now int64) {
+	if !theUtilScratchRetained.Load() {
+		return
+	}
+	theCacheForUtilM.Lock()
+	defer theCacheForUtilM.Unlock()
+	theCachedVerticesForUtil = shrinkIdleVectorBuf(theCachedVerticesForUtil, now, &theCachedVerticesForUtilUse, minRetainedVectorVertices)
+	theCachedIndicesForUtil = shrinkIdleVectorBuf(theCachedIndicesForUtil, now, &theCachedIndicesForUtilUse, minRetainedVectorIndices)
+	theUtilScratchRetained.Store(cap(theCachedVerticesForUtil) > 0 || cap(theCachedIndicesForUtil) > 0)
 }
 
 func circleVertexCount(r float32) int {

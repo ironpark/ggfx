@@ -40,6 +40,9 @@ func TestLiveDriverConformance(t *testing.T) {
 			})
 			return runErr
 		},
+		Trim: func() error {
+			return graphicscommand.Trim(g)
+		},
 		CheckDrawPixels: true,
 	})
 }

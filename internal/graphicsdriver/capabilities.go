@@ -68,13 +68,6 @@ type FramebufferSizer interface {
 	ScreenFramebufferSize() (width, height int)
 }
 
-// Closer is an optional capability for drivers that support explicit resource teardown
-// when the renderer terminates (e.g. native/Zig backends releasing GPU handles).
-// Close is called after the render thread has drained all queued commands and exited.
-type Closer interface {
-	Close() error
-}
-
 // Optional capabilities implemented by Surface instances.
 
 // KeptSurface is an optional capability for a surface that can preserve the previously

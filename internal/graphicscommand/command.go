@@ -87,6 +87,11 @@ func (p *drawTrianglesCommandPool) put(v *drawTrianglesCommand) {
 	p.pool = append(p.pool, v)
 }
 
+func (p *drawTrianglesCommandPool) trim() {
+	clear(p.pool)
+	p.pool = nil
+}
+
 // drawTrianglesCommand represents a drawing command to draw an image on another image.
 type drawTrianglesCommand struct {
 	dst             *Image
@@ -376,6 +381,11 @@ func (p *writePixelsCommandPool) put(c *writePixelsCommand) {
 	p.pool = append(p.pool, c)
 }
 
+func (p *writePixelsCommandPool) trim() {
+	clear(p.pool)
+	p.pool = nil
+}
+
 func (c *writePixelsCommand) NeedsSync() bool {
 	return false
 }
@@ -549,6 +559,32 @@ func InitializeGraphicsDriverState(graphicsDriver graphicsdriver.Graphics) error
 		return threadErr
 	}
 	return err
+}
+
+// CloseDriver closes graphicsDriver on the render thread as its final serialized operation.
+func CloseDriver(graphicsDriver graphicsdriver.Graphics) error {
+	if graphicsDriver == nil {
+		return nil
+	}
+	var err error
+	if threadErr := runOnRenderThread(func() {
+		err = graphicsDriver.Close()
+	}, true); threadErr != nil {
+		return threadErr
+	}
+	return err
+}
+
+// Capabilities returns the immutable capabilities of graphicsDriver queried on the render thread.
+// It must be called after InitializeGraphicsDriverState.
+func Capabilities(graphicsDriver graphicsdriver.Graphics) (graphicsdriver.DriverCapabilities, error) {
+	var caps graphicsdriver.DriverCapabilities
+	if threadErr := runOnRenderThread(func() {
+		caps = graphicsDriver.Capabilities()
+	}, true); threadErr != nil {
+		return graphicsdriver.DriverCapabilities{}, threadErr
+	}
+	return caps, nil
 }
 
 // ResetGraphicsDriverState resets the current graphics driver state.

@@ -182,6 +182,12 @@ func EnqueueSyncForTesting() {
 	theCommandQueueManager.enqueueCommand(syncCommand{})
 }
 
+// QueuePoolStatsForTesting returns the total capacity of q.commands and the total pooled command
+// counts across the global commandQueueManager's current and pooled queues.
+func QueuePoolStatsForTesting() (commandsCap, drawPoolLen, writePoolLen int) {
+	return QueuePoolStats()
+}
+
 // NewFakeScreenImageForTesting returns a screen image as if a driver had made it for a surface
 // whose FlipsY reports flipsY, for a queue flushed to a fake driver.
 func NewFakeScreenImageForTesting(width, height int, flipsY bool) *Image {

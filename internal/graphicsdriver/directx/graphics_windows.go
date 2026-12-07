@@ -252,8 +252,11 @@ func newGraphicsInfra(factory *_IDXGIFactory) (*graphicsInfra, error) {
 }
 
 func (g *graphicsInfra) release() {
-	g.releaseResources()
+	if g == nil {
+		return
+	}
 	g.cleanup.Stop()
+	g.releaseResources()
 }
 
 func (g *graphicsInfraResources) releaseResources() {
@@ -332,6 +335,11 @@ type swapChain struct {
 	// can exceed the window size (see canReuseBuffers).
 	bufferWidth  int
 	bufferHeight int
+
+	// shrinkRequested is set by Trim when a DirectComposition swap chain's back buffers are
+	// oversized relative to the current window size, so the next render frame shrinks them back to
+	// match the actual window size instead of staying at the high-water mark.
+	shrinkRequested bool
 
 	// occluded reports whether the window was invisible at the last present.
 	occluded bool
@@ -572,11 +580,22 @@ func alignSwapChainBufferSize(size int) int {
 	return (size + unit - 1) / unit * unit
 }
 
+// requestShrinkIfOversized schedules a DirectComposition swap chain to shrink back to the actual
+// window size on the next render frame. Trim must never call ResizeBuffers outside a frame.
+func (s *swapChain) requestShrinkIfOversized(width, height int) {
+	if s == nil || s.dcompDevice == nil || width <= 0 || height <= 0 {
+		return
+	}
+	if s.bufferWidth > width || s.bufferHeight > height {
+		s.shrinkRequested = true
+	}
+}
+
 // canReuseBuffers reports whether a width x height window can be presented with the current back
 // buffers, without reallocating them. Only composition swap chains qualify, since the window clips
 // their possibly oversized buffers; a plain HWND swap chain must always match the window (#3477).
 func (s *swapChain) canReuseBuffers(width, height int) bool {
-	return s.dcompDevice != nil && width <= s.bufferWidth && height <= s.bufferHeight
+	return s.dcompDevice != nil && !s.shrinkRequested && width <= s.bufferWidth && height <= s.bufferHeight
 }
 
 // resize reallocates the back buffers. The caller must release all the references to the current
@@ -586,10 +605,10 @@ func (s *swapChain) resize(width, height int) error {
 		return fmt.Errorf("directx: swap chain must be initialized at resize, but is not")
 	}
 
-	// Grow a composition swap chain's buffers with headroom and never shrink them. A plain HWND swap
-	// chain matches its buffers to the window.
+	// Grow a composition swap chain's buffers with headroom unless Trim requested shrinking back
+	// to the actual window size. A plain HWND swap chain always matches its buffers to the window.
 	bufferWidth, bufferHeight := width, height
-	if s.dcompDevice != nil {
+	if s.dcompDevice != nil && !s.shrinkRequested {
 		bufferWidth = alignSwapChainBufferSize(max(width, s.bufferWidth))
 		bufferHeight = alignSwapChainBufferSize(max(height, s.bufferHeight))
 	}
@@ -603,6 +622,7 @@ func (s *swapChain) resize(width, height int) error {
 	}
 	s.bufferWidth = bufferWidth
 	s.bufferHeight = bufferHeight
+	s.shrinkRequested = false
 
 	// Let the DirectComposition visual pick up the resized swap chain.
 	if s.dcompDevice != nil {

@@ -17,43 +17,73 @@ package gl
 import (
 	"syscall/js"
 	"unsafe"
+
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
 var (
-	object      = js.Global().Get("Object")
 	arrayBuffer = js.Global().Get("ArrayBuffer")
 	uint8Array  = js.Global().Get("Uint8Array")
 )
 
-var (
-	tmpArrayBufferByteLength = 16
-
-	// tmpArrayBuffer is a temporary buffer used at gl.readPixels or gl.texSubImage2D.
-	// The read data is converted to Go's byte slice as soon as possible.
-	// To avoid often allocating ArrayBuffer, reuse the buffer whenever possible.
-	tmpArrayBuffer = arrayBuffer.New(tmpArrayBufferByteLength)
-
-	// tmpUint8Array is a Uint8ArrayBuffer whose underlying buffer is always temporaryArrayBuffer.
-	tmpUint8Array = uint8Array.New(tmpArrayBuffer)
+const (
+	minTmpArrayBufferBytes         = 16
+	maxRetainedTmpArrayBufferBytes = 4 << 20 // 4 MiB
 )
 
-func ensureTemporaryArrayBufferSize(byteLength int) {
-	if bufl := tmpArrayBufferByteLength; bufl < byteLength {
-		for bufl < byteLength {
+// tmpArrayBufferState owns the reusable JS ArrayBuffer/Uint8Array scratch for a WebGL context,
+// used at gl.readPixels, gl.bufferSubData, and gl.texSubImage2D.
+type tmpArrayBufferState struct {
+	byteLength int
+	buf        js.Value
+	uint8Arr   js.Value
+	use        recent.Peak
+}
+
+func (b *tmpArrayBufferState) ensureSize(byteLength int) {
+	b.use.ObserveNow(byteLength)
+	need := max(byteLength, minTmpArrayBufferBytes)
+	if b.byteLength < need {
+		bufl := max(b.byteLength, minTmpArrayBufferBytes)
+		for bufl < need {
 			bufl *= 2
 		}
-		tmpArrayBufferByteLength = bufl
-		tmpArrayBuffer = arrayBuffer.New(bufl)
-		tmpUint8Array = uint8Array.New(tmpArrayBuffer)
+		b.byteLength = bufl
+		b.buf = arrayBuffer.New(bufl)
+		b.uint8Arr = uint8Array.New(b.buf)
 	}
+}
+
+// trim shrinks the scratch ArrayBuffer to at most min(recent.Peak, maxRetainedTmpArrayBufferBytes),
+// or releases it completely once its recent peak has aged out to zero.
+func (b *tmpArrayBufferState) trim() {
+	b.use.AdvanceTo(recent.Now())
+	peak := b.use.Max()
+	if peak == 0 {
+		b.release()
+		return
+	}
+	target := min(recent.NextPowerOf2(max(peak, minTmpArrayBufferBytes)), maxRetainedTmpArrayBufferBytes)
+	if b.byteLength > target {
+		b.byteLength = target
+		b.buf = arrayBuffer.New(target)
+		b.uint8Arr = uint8Array.New(b.buf)
+	}
+}
+
+func (b *tmpArrayBufferState) release() {
+	b.byteLength = 0
+	b.buf = js.Value{}
+	b.uint8Arr = js.Value{}
+	b.use = recent.Peak{}
 }
 
 // tmpUint8ArrayFromSlice returns a Uint8Array whose byte length is at least minLength elements of T.
 // Be careful that the length can exceed the given byte length.
 // data is copied to the head of the array for initialization, or nil if you don't need initialization.
-// Pass T explicitly for nil, e.g. tmpUint8ArrayFromSlice[uint8](n, nil).
-func tmpUint8ArrayFromSlice[T numeric](minLength int, data []T) js.Value {
-	ensureTemporaryArrayBufferSize(minLength * int(unsafe.Sizeof(T(0))))
-	copySliceToTemporaryArrayBuffer(data)
-	return tmpUint8Array
+// Pass T explicitly for nil, e.g. tmpUint8ArrayFromSlice[uint8](b, n, nil).
+func tmpUint8ArrayFromSlice[T numeric](b *tmpArrayBufferState, minLength int, data []T) js.Value {
+	b.ensureSize(minLength * int(unsafe.Sizeof(T(0))))
+	copySliceToTemporaryArrayBuffer(b.uint8Arr, data)
+	return b.uint8Arr
 }

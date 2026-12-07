@@ -123,6 +123,54 @@ func (s *openGLState) reset(context *context) error {
 	return nil
 }
 
+// trimBuffers deletes idle dynamic VBO, IBO, and UBO storage so they are recreated at the size
+// future frames need. The VAO and shared vertex shaders are kept for reuse.
+func (s *openGLState) trimBuffers(context *context) {
+	if s.arrayBuffer != 0 {
+		context.ctx.DeleteBuffer(uint32(s.arrayBuffer))
+		s.arrayBuffer = 0
+		s.arrayBufferSizeInBytes = 0
+	}
+	s.arrayBufferUse = recent.Peak{}
+
+	if s.elementArrayBuffer != 0 {
+		context.ctx.DeleteBuffer(uint32(s.elementArrayBuffer))
+		s.elementArrayBuffer = 0
+		s.elementArrayBufferSizeInBytes = 0
+	}
+	s.elementArrayBufferUse = recent.Peak{}
+
+	for i, b := range s.uniformBuffers {
+		if b != 0 {
+			context.ctx.DeleteBuffer(uint32(b))
+			s.uniformBuffers[i] = 0
+			s.uniformBufferSizesInBytes[i] = 0
+		}
+	}
+	s.resetLastUniforms()
+}
+
+// close deletes all GL objects owned by openGLState on the current drawing context.
+func (s *openGLState) close(context *context) {
+	s.lastProgram = 0
+	context.ctx.UseProgram(0)
+	for k, vs := range s.vertexShaders {
+		if vs != nil && vs.shader != 0 {
+			context.ctx.DeleteShader(uint32(vs.shader))
+			vs.shader = 0
+		}
+		delete(s.vertexShaders, k)
+	}
+	s.vertexShaders = nil
+
+	s.trimBuffers(context)
+
+	if s.vertexArray != 0 {
+		context.ctx.DeleteVertexArray(s.vertexArray)
+		s.vertexArray = 0
+	}
+}
+
 // orphanBuffers reports whether dynamic buffers (vertex, index, and uniform) are orphaned, given
 // new storage of the same size, before they are written. Writing a buffer the GPU may still read
 // from a previous draw otherwise waits for that draw. WebGL has no such wait to avoid, and would

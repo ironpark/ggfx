@@ -35,7 +35,17 @@ type noopDriver struct{}
 type noopImage struct{}
 type noopShader struct{}
 
-func (noopDriver) Initialize() error                                   { return nil }
+func (noopDriver) Initialize() error { return nil }
+func (noopDriver) Close() error      { return nil }
+func (noopDriver) Trim() error       { return nil }
+func (noopDriver) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            4096,
+		ClipSpaceDepthZeroToOne: true,
+		SupportsA8:              true,
+		Supports3D:              true,
+	}
+}
 func (noopDriver) ColorSpace() color.ColorSpace                        { return color.ColorSpaceSRGB }
 func (noopDriver) Begin() error                                        { return nil }
 func (noopDriver) End(graphicsdriver.FlushMode) error                  { return nil }

@@ -36,6 +36,11 @@ type Options struct {
 	// If nil, RunSuite uses DefaultRunner(g).
 	Run func(fn func(graphicsdriver.Graphics) error) error
 
+	// Trim invokes g.Trim on the driver's render thread outside a Begin/End batch.
+	// If nil and Run is nil, RunSuite calls g.Trim directly; if nil and Run is set,
+	// RunSuite invokes g.Trim inside Run.
+	Trim func() error
+
 	// CheckDrawPixels enables pixel readback verification after DrawTriangles.
 	// Set to true for real GPU drivers and false for non-rasterizing fakes like fakedriver.
 	CheckDrawPixels bool
@@ -70,6 +75,18 @@ func RunSuite(t *testing.T, g graphicsdriver.Graphics, opts Options) {
 	if run == nil {
 		run = DefaultRunner(g)
 	}
+	trim := opts.Trim
+	if trim == nil {
+		if opts.Run == nil {
+			trim = g.Trim
+		} else {
+			trim = func() error {
+				return run(func(g graphicsdriver.Graphics) error {
+					return g.Trim()
+				})
+			}
+		}
+	}
 
 	t.Run("Capabilities", func(t *testing.T) {
 		if err := run(func(g graphicsdriver.Graphics) error {
@@ -77,8 +94,28 @@ func RunSuite(t *testing.T, g graphicsdriver.Graphics, opts Options) {
 			if !g.SupportsPixelFormat(graphicsdriver.PixelFormatRGBA8) {
 				errs = append(errs, errors.New("SupportsPixelFormat(RGBA8) = false, want true"))
 			}
-			if maxSize := g.MaxImageSize(); maxSize < 256 {
+			maxSize := g.MaxImageSize()
+			if maxSize < 256 {
 				errs = append(errs, fmt.Errorf("MaxImageSize() = %d, want >= 256", maxSize))
+			}
+			caps := g.Capabilities()
+			if caps.MaxImageSize != maxSize {
+				errs = append(errs, fmt.Errorf("Capabilities().MaxImageSize = %d, want %d", caps.MaxImageSize, maxSize))
+			}
+			if caps.FlipsY != g.FlipsY() {
+				errs = append(errs, fmt.Errorf("Capabilities().FlipsY = %v, want %v", caps.FlipsY, g.FlipsY()))
+			}
+			if caps.ClipSpaceDepthZeroToOne != g.ClipSpaceDepthZeroToOne() {
+				errs = append(errs, fmt.Errorf("Capabilities().ClipSpaceDepthZeroToOne = %v, want %v", caps.ClipSpaceDepthZeroToOne, g.ClipSpaceDepthZeroToOne()))
+			}
+			if caps.NeedsClearingScreen != g.NeedsClearingScreen() {
+				errs = append(errs, fmt.Errorf("Capabilities().NeedsClearingScreen = %v, want %v", caps.NeedsClearingScreen, g.NeedsClearingScreen()))
+			}
+			if a8 := g.SupportsPixelFormat(graphicsdriver.PixelFormatA8); caps.SupportsA8 != a8 {
+				errs = append(errs, fmt.Errorf("Capabilities().SupportsA8 = %v, want %v", caps.SupportsA8, a8))
+			}
+			if caps2 := g.Capabilities(); caps2 != caps {
+				errs = append(errs, fmt.Errorf("Capabilities() not immutable: first %+v, second %+v", caps, caps2))
 			}
 			return errors.Join(errs...)
 		}); err != nil {
@@ -258,6 +295,143 @@ func RunSuite(t *testing.T, g graphicsdriver.Graphics, opts Options) {
 			return nil
 		}); err != nil {
 			t.Fatal(err)
+		}
+	})
+
+	t.Run("Trim", func(t *testing.T) {
+		prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const w, h = 16, 16
+		full := image.Rect(0, 0, w, h)
+		redPix := make([]byte, 4*w*h)
+		bluePix := make([]byte, 4*w*h)
+		for i := 0; i < len(redPix); i += 4 {
+			redPix[i], redPix[i+1], redPix[i+2], redPix[i+3] = 210, 50, 30, 255
+			bluePix[i], bluePix[i+1], bluePix[i+2], bluePix[i+3] = 30, 70, 220, 255
+		}
+
+		var src, dst graphicsdriver.Image
+		var sh graphicsdriver.Shader
+		defer func() {
+			if src != nil || dst != nil || sh != nil {
+				_ = run(func(graphicsdriver.Graphics) error {
+					if sh != nil {
+						sh.Dispose()
+						sh = nil
+					}
+					if dst != nil {
+						dst.Dispose()
+						dst = nil
+					}
+					if src != nil {
+						src.Dispose()
+						src = nil
+					}
+					return nil
+				})
+			}
+		}()
+
+		// 1. Draw and verify pixels before Trim.
+		if err := run(func(g graphicsdriver.Graphics) error {
+			var err error
+			if src, err = g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8); err != nil {
+				return err
+			}
+			if dst, err = g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8); err != nil {
+				return err
+			}
+			if sh, err = g.NewShader(prog.Descriptor()); err != nil {
+				return err
+			}
+			if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: redPix, Region: full}}); err != nil {
+				return err
+			}
+			vs := make([]float32, 4*graphics.VertexFloatCount)
+			graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, w, h, 0, 0, w, h, 1, 1, 1, 1)
+			is := graphics.QuadIndices()
+			if err := g.SetVertices(vs, is); err != nil {
+				return err
+			}
+			uniforms := MakeInternalUniforms(prog, w, h, g.FlipsY())
+			var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+			srcs[0] = src
+			if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: full, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, allocVersions()); err != nil {
+				return err
+			}
+			if !opts.CheckDrawPixels {
+				return nil
+			}
+			got := make([]byte, len(redPix))
+			if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: full}}); err != nil {
+				return err
+			}
+			if !bytes.Equal(got, redPix) {
+				return errors.New("pre-Trim draw readback mismatch")
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// 2. Call Trim twice outside a batch (verifying idempotency and idle safety).
+		if err := trim(); err != nil {
+			t.Fatalf("first Trim: %v", err)
+		}
+		if err := trim(); err != nil {
+			t.Fatalf("second Trim: %v", err)
+		}
+
+		// 3. Verify live image contents survived Trim and subsequent draw + readback succeeds.
+		if err := run(func(g graphicsdriver.Graphics) error {
+			if opts.CheckDrawPixels {
+				got := make([]byte, len(redPix))
+				if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: full}}); err != nil {
+					return err
+				}
+				if !bytes.Equal(got, redPix) {
+					return errors.New("post-Trim existing image readback mismatch")
+				}
+			}
+			if err := src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: bluePix, Region: full}}); err != nil {
+				return err
+			}
+			vs := make([]float32, 4*graphics.VertexFloatCount)
+			graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, w, h, 0, 0, w, h, 1, 1, 1, 1)
+			is := graphics.QuadIndices()
+			if err := g.SetVertices(vs, is); err != nil {
+				return err
+			}
+			uniforms := MakeInternalUniforms(prog, w, h, g.FlipsY())
+			var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+			srcs[0] = src
+			if err := g.DrawTriangles(dst, srcs, sh, []graphicsdriver.DstRegion{{Region: full, IndexCount: len(is)}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, allocVersions()); err != nil {
+				return err
+			}
+			if opts.CheckDrawPixels {
+				got := make([]byte, len(bluePix))
+				if err := dst.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: full}}); err != nil {
+					return err
+				}
+				if !bytes.Equal(got, bluePix) {
+					return errors.New("post-Trim redraw readback mismatch")
+				}
+			}
+			sh.Dispose()
+			sh = nil
+			dst.Dispose()
+			dst = nil
+			src.Dispose()
+			src = nil
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		if err := trim(); err != nil {
+			t.Fatalf("post-dispose Trim: %v", err)
 		}
 	})
 

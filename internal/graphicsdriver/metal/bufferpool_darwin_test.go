@@ -208,6 +208,37 @@ func TestBufferPoolSingleGenerationTrimsSmallestFirst(t *testing.T) {
 	}
 }
 
+func TestBufferPoolClear(t *testing.T) {
+	var p bufferPool[*fakeBuffer]
+	bufs := []*fakeBuffer{
+		{length: 1 << 10},
+		{length: 64 << 10},
+		{length: 3 << 20}, // non-power-of-two
+		{length: 8 << 20},
+	}
+	for i, b := range bufs {
+		p.put(b, b.length, int64(i))
+	}
+	p.clear(releaseFake)
+
+	if p.len() != 0 || p.bytes != 0 || p.active != 0 {
+		t.Fatalf("after clear: len=%d bytes=%d active=%#x, want 0/0/0", p.len(), p.bytes, p.active)
+	}
+	for i, b := range bufs {
+		if b.released != 1 {
+			t.Errorf("buffer %d released %d times, want 1", i, b.released)
+		}
+	}
+
+	// Pool remains reusable after clear.
+	fresh := &fakeBuffer{length: 64 << 10}
+	p.put(fresh, fresh.length, 10)
+	got, ok := p.get(64 << 10)
+	if !ok || got != fresh {
+		t.Fatalf("get after clear = (%v, %v), want (%v, true)", got, ok, fresh)
+	}
+}
+
 func BenchmarkBufferPoolGet(b *testing.B) {
 	var p bufferPool[*fakeBuffer]
 	for i := range maxPooledBuffers {

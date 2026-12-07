@@ -19,6 +19,7 @@ import (
 	"image"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/internal/bridge"
@@ -329,8 +330,9 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 	is := theIndices[:0]
 	var maxVs, maxIs int
 	defer func() {
-		theVertices = shrinkVectorBuf(vs, max(maxVs, len(vs)), &theVerticesUse, 4096)
-		theIndices = shrinkVectorBuf(is, max(maxIs, len(is)), &theIndicesUse, 8192)
+		theVertices = shrinkVectorBuf(vs, max(maxVs, len(vs)), &theVerticesUse, minRetainedVectorVertices)
+		theIndices = shrinkVectorBuf(is, max(maxIs, len(is)), &theIndicesUse, minRetainedVectorIndices)
+		updateFillScratchRetainedLocked()
 	}()
 
 	theRenderTarget = dst
@@ -568,6 +570,7 @@ func needsTiling(rb image.Rectangle, aa bool, limit int) bool {
 func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 	now := render.Tick()
 	n := len(f.paths)
+	thePathCountUse.ObserveNow(n)
 	limit := maxStencilImageSize()
 	theRenderingBounds, theContained = setRenderingBounds(theRenderingBounds, theContained, dstBounds, f.paths, f.bounds)
 	f.slots = slices.Grow(f.slots[:0], n)[:n]
@@ -725,6 +728,12 @@ func (f *fillPathsState) fillTiledPath(
 	return vs, is, maxVs, maxIs
 }
 
+const (
+	minRetainedVectorVertices = 4096
+	minRetainedVectorIndices  = 8192
+	minRetainedPathScratch    = 256
+)
+
 // theVertices and theIndices are the buffers fillPaths reuses. A batch holds the triangles of all the
 // paths, so the buffers are shared by all the states rather than grown again for each state taken
 // from the pool. They are protected by theFillPathM.
@@ -739,7 +748,59 @@ var (
 	// each path lies in them.
 	theRenderingBounds []image.Rectangle
 	theContained       []bool
+	thePathCountUse    recent.Peak
+
+	// theFillScratchRetained reports whether any fillPaths global scratch slice currently holds
+	// backing capacity, readable without theFillPathM so sweepStencils can shrink CPU scratch on
+	// idle even when StencilBytes() == 0.
+	theFillScratchRetained atomic.Bool
 )
+
+func updateFillScratchRetainedLocked() {
+	theFillScratchRetained.Store(
+		cap(theVertices) > 0 ||
+			cap(theIndices) > 0 ||
+			cap(theRenderingBounds) > 0 ||
+			cap(theContained) > 0 ||
+			cap(theStencilImages) > 0,
+	)
+}
+
+func shrinkIdleVectorBuf[T any](s []T, now int64, use *recent.Peak, minRetained int) []T {
+	use.AdvanceTo(now)
+	peak := use.Max()
+	if peak == 0 || cap(s) > recent.ShrinkFactor*max(peak, minRetained) {
+		return nil
+	}
+	return s[:0]
+}
+
+// shrinkFillScratchLocked shrinks or releases global fillPaths CPU scratch slices whose recent
+// usage peak has aged out. Caller must hold theFillPathM.
+func shrinkFillScratchLocked(now int64) {
+	theVertices = shrinkIdleVectorBuf(theVertices, now, &theVerticesUse, minRetainedVectorVertices)
+	theIndices = shrinkIdleVectorBuf(theIndices, now, &theIndicesUse, minRetainedVectorIndices)
+
+	thePathCountUse.AdvanceTo(now)
+	pathPeak := thePathCountUse.Max()
+	if pathPeak == 0 {
+		theRenderingBounds = nil
+		theContained = nil
+		theStencilImages = nil
+	} else {
+		limit := recent.ShrinkFactor * max(pathPeak, minRetainedPathScratch)
+		if cap(theRenderingBounds) > limit {
+			theRenderingBounds = nil
+		}
+		if cap(theContained) > limit {
+			theContained = nil
+		}
+		if cap(theStencilImages) > limit {
+			theStencilImages = nil
+		}
+	}
+	updateFillScratchRetainedLocked()
+}
 
 func shrinkVectorBuf[T any](s []T, used int, use *recent.Peak, minRetained int) []T {
 	use.ObserveNow(used)

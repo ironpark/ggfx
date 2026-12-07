@@ -15,7 +15,9 @@
 package host_test
 
 import (
+	"errors"
 	"fmt"
+	"image"
 	"image/color"
 	"os"
 	"os/exec"
@@ -32,6 +34,7 @@ import (
 	ecolor "github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
+	"github.com/ironpark/ggfx/internal/graphicsdriver/remote/fakedriver"
 	"github.com/ironpark/ggfx/internal/render"
 	etesting "github.com/ironpark/ggfx/internal/testing"
 	"github.com/ironpark/ggfx/vector"
@@ -1109,5 +1112,239 @@ func TestTerminateInFrameDiscardsPendingPathsSubprocess(t *testing.T) {
 	}
 	if err := render.DrawExternally(nil, nil); err == nil {
 		t.Fatal("DrawExternally after Terminate succeeded, want error")
+	}
+}
+
+// TestTrimReclaimsCommandPools verifies §3 end-to-end through host.Trim:
+//   - command-queue q.commands backing slice, drawTrianglesCommandPool, and writePixelsCommandPool
+//     are all reclaimed;
+//   - vector stencil caches and subsequent non-AA + AA vector drawing continue working cleanly.
+func TestTrimReclaimsCommandPools(t *testing.T) {
+	requireDriver(t)
+	dst := ggfx.NewImage(128, 128)
+	defer dst.Deallocate()
+	src := ggfx.NewImage(32, 32)
+	defer src.Deallocate()
+	src.Fill(color.White)
+
+	f, err := host.BeginFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	fillBusyFrame(dst, src)
+	// Generate non-merging draw commands and write-pixels commands to populate both command pools.
+	pix := make([]byte, 4*32*32)
+	for i := range 32 {
+		op := &ggfx.DrawImageOptions{}
+		if i%2 == 1 {
+			op.Blend = ggfx.BlendCopy
+		}
+		dst.DrawImage(src, op)
+		src.WritePixels(pix)
+	}
+	if err := f.End(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Flush(false); err != nil {
+		t.Fatal(err)
+	}
+
+	cmdCapBefore, drawPoolBefore, writePoolBefore := graphicscommand.QueuePoolStats()
+	if cmdCapBefore == 0 || drawPoolBefore == 0 || writePoolBefore == 0 {
+		t.Fatalf("expected non-zero command pool stats before Trim, got cmdCap=%d drawPool=%d writePool=%d",
+			cmdCapBefore, drawPoolBefore, writePoolBefore)
+	}
+
+	if err := host.Trim(); err != nil {
+		t.Fatalf("host.Trim: %v", err)
+	}
+
+	cmdCapAfter, drawPoolAfter, writePoolAfter := graphicscommand.QueuePoolStats()
+	if cmdCapAfter != 0 || drawPoolAfter != 0 || writePoolAfter != 0 {
+		t.Errorf("command pool stats after host.Trim = (cmdCap=%d, drawPool=%d, writePool=%d), want 0/0/0",
+			cmdCapAfter, drawPoolAfter, writePoolAfter)
+	}
+	if got := vector.StencilBytes(); got != 0 {
+		t.Errorf("vector.StencilBytes() after host.Trim = %d, want 0", got)
+	}
+
+	// Verify drawing (including non-AA FillCircle with StencilBytes()==0) works after Trim and a
+	// second Trim reclaims the newly created pools again.
+	f, err = host.BeginFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := color.RGBA{R: 0x40, G: 0x90, B: 0x20, A: 0xff}
+	vector.FillCircle(dst, 64, 64, 48, want, false)
+	if err := f.End(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := host.Flush(false); err != nil {
+		t.Fatal(err)
+	}
+	if got := dst.At(64, 64).(color.RGBA); got != want {
+		t.Errorf("FillCircle pixel after Trim = %v, want %v", got, want)
+	}
+	if err := host.Trim(); err != nil {
+		t.Fatalf("second host.Trim: %v", err)
+	}
+	cmdCapAfter, drawPoolAfter, writePoolAfter = graphicscommand.QueuePoolStats()
+	if cmdCapAfter != 0 || drawPoolAfter != 0 || writePoolAfter != 0 {
+		t.Errorf("command pool stats after second host.Trim = (cmdCap=%d, drawPool=%d, writePool=%d), want 0/0/0",
+			cmdCapAfter, drawPoolAfter, writePoolAfter)
+	}
+}
+
+func currentGoroutineHeader() string {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	line, _, _ := strings.Cut(string(buf[:n]), "\n")
+	return line
+}
+
+type trimAndCloseProbeDriver struct {
+	*fakedriver.Graphics
+	mu                sync.Mutex
+	events            []string
+	trimErr           error
+	closeErr          error
+	initGoroutine     string
+	trimGoroutine     string
+	closeGoroutine    string
+	closeCalls        int
+	liveImagesAtClose int
+}
+
+func (d *trimAndCloseProbeDriver) Initialize() error {
+	d.mu.Lock()
+	d.initGoroutine = currentGoroutineHeader()
+	d.events = append(d.events, "Initialize")
+	d.mu.Unlock()
+	return d.Graphics.Initialize()
+}
+
+func (d *trimAndCloseProbeDriver) Trim() error {
+	d.mu.Lock()
+	d.trimGoroutine = currentGoroutineHeader()
+	d.events = append(d.events, "Trim")
+	err := d.trimErr
+	d.mu.Unlock()
+	_ = d.Graphics.Trim()
+	return err
+}
+
+func (d *trimAndCloseProbeDriver) Close() error {
+	d.mu.Lock()
+	d.closeCalls++
+	d.closeGoroutine = currentGoroutineHeader()
+	d.liveImagesAtClose, _ = d.Graphics.Live()
+	d.events = append(d.events, "Close")
+	err := d.closeErr
+	d.mu.Unlock()
+	_ = d.Graphics.Close()
+	return err
+}
+
+// TestTrimAndTerminateEndToEndPropagation verifies BC-3 and §3 end-to-end through host.Trim and
+// host.Terminate using a probe driver injected via render.SetDriver:
+//   - host.Trim invokes driver.Trim on the render thread and propagates errors to the caller.
+//   - host.Terminate drains disposals before invoking driver.Close on the render thread, propagates
+//     Close errors, and is idempotent on subsequent calls.
+func TestTrimAndTerminateEndToEndPropagation(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	runSubprocess(t, "lifecycle", "TestTrimAndTerminateEndToEndPropagationSubprocess")
+}
+
+func TestTrimAndTerminateEndToEndPropagationSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	probe := &trimAndCloseProbeDriver{Graphics: fakedriver.New()}
+	if err := render.SetDriver(probe, render.GraphicsLibraryAuto); err != nil {
+		t.Fatalf("render.SetDriver: %v", err)
+	}
+	if err := host.Init(nil); err != nil {
+		t.Fatalf("host.Init: %v", err)
+	}
+
+	// Run one frame so the driver initializes and creates a dedicated unmanaged image.
+	img := ggfx.NewImageWithOptions(image.Rect(0, 0, 16, 16), &ggfx.NewImageOptions{Unmanaged: true})
+	f, err := host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	img.Fill(color.White)
+	if err := f.End(); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	if _, err := host.Flush(false); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+	graphicscommand.Sync()
+	liveBeforeDispose, _ := probe.Graphics.Live()
+
+	// 1. host.Trim propagates driver.Trim() error.
+	wantTrimErr := errors.New("injected driver trim error")
+	probe.mu.Lock()
+	probe.trimErr = wantTrimErr
+	probe.mu.Unlock()
+	if err := host.Trim(); !errors.Is(err, wantTrimErr) {
+		t.Fatalf("host.Trim() err = %v, want %v", err, wantTrimErr)
+	}
+	// Clear trimErr and drain recorded error on BeginFrame.
+	probe.mu.Lock()
+	probe.trimErr = nil
+	probe.mu.Unlock()
+	if _, err := host.BeginFrame(); !errors.Is(err, wantTrimErr) {
+		t.Fatalf("BeginFrame after Trim error = %v, want %v", err, wantTrimErr)
+	}
+
+	// 2. Deallocate img and verify Terminate drains disposals BEFORE driver.Close and propagates Close error.
+	img.Deallocate()
+	wantCloseErr := errors.New("injected driver close error")
+	probe.mu.Lock()
+	probe.closeErr = wantCloseErr
+	probe.mu.Unlock()
+
+	if err := host.Terminate(); !errors.Is(err, wantCloseErr) {
+		t.Fatalf("host.Terminate() err = %v, want %v", err, wantCloseErr)
+	}
+	// Repeated Terminate is idempotent and does not call Close again.
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("second host.Terminate() err = %v, want nil", err)
+	}
+
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if probe.closeCalls != 1 {
+		t.Fatalf("driver.Close calls = %d, want 1", probe.closeCalls)
+	}
+	callerG := currentGoroutineHeader()
+	if probe.initGoroutine == "" || probe.initGoroutine == callerG {
+		t.Fatalf("Initialize ran on %q (caller %q), want dedicated render thread", probe.initGoroutine, callerG)
+	}
+	if probe.trimGoroutine != probe.initGoroutine {
+		t.Fatalf("driver.Trim ran on %q, want render thread %q", probe.trimGoroutine, probe.initGoroutine)
+	}
+	if probe.closeGoroutine != probe.initGoroutine {
+		t.Fatalf("driver.Close ran on %q, want render thread %q", probe.closeGoroutine, probe.initGoroutine)
+	}
+	if probe.liveImagesAtClose != liveBeforeDispose-1 {
+		t.Fatalf("live driver images at driver.Close = %d (before dispose %d), want %d (DrainDisposals must run before Close)",
+			probe.liveImagesAtClose, liveBeforeDispose, liveBeforeDispose-1)
+	}
+	wantEvents := []string{"Initialize", "Trim", "Close"}
+	if len(probe.events) != len(wantEvents) {
+		t.Fatalf("driver events = %v, want %v", probe.events, wantEvents)
+	}
+	for i, w := range wantEvents {
+		if probe.events[i] != w {
+			t.Fatalf("driver event[%d] = %q, want %q (all=%v)", i, probe.events[i], w, probe.events)
+		}
 	}
 }

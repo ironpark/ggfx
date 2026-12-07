@@ -51,9 +51,7 @@ func runBenchDrivers(b *testing.B, fn func(b *testing.B, g graphicsdriver.Graphi
 		b.Run("go", func(b *testing.B) {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
-			if c, ok := g.(graphicsdriver.Closer); ok {
-				defer func() { _ = c.Close() }()
-			}
+			defer func() { _ = g.Close() }()
 			fn(b, g)
 		})
 	}

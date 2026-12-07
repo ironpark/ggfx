@@ -327,6 +327,23 @@ func SetStencilCacheRedrawn(redrawn bool) {
 	redrawStencilCacheForTesting = redrawn
 }
 
+// ScratchCapsForTesting returns the current backing capacities of vector's global CPU scratch
+// slices: fillPaths (vertices, indices, renderingBounds, contained) and util (vertices, indices).
+func ScratchCapsForTesting() (vertices, indices, renderingBounds, contained, utilVertices, utilIndices int) {
+	theFillPathM.Lock()
+	vertices = cap(theVertices)
+	indices = cap(theIndices)
+	renderingBounds = cap(theRenderingBounds)
+	contained = cap(theContained)
+	theFillPathM.Unlock()
+
+	theCacheForUtilM.Lock()
+	utilVertices = cap(theCachedVerticesForUtil)
+	utilIndices = cap(theCachedIndicesForUtil)
+	theCacheForUtilM.Unlock()
+	return
+}
+
 // StencilCacheKeyCap returns the current capacity of the stencil cache's scratch key buffer.
 func StencilCacheKeyCap() int {
 	theFillPathM.Lock()

@@ -311,6 +311,14 @@ func (a *atlas) expire(now int64) {
 	a.countPeak.AdvanceTo(now)
 	a.trim(a.countPeak.Max())
 	a.atlasImages = a.atlasImages[:0]
+	if len(a.images) == 0 {
+		a.atlasRegions = nil
+		a.pathIndexToAtlasRegionIndex = nil
+		a.atlasSizes = nil
+		a.atlasImages = nil
+		a.images = nil
+		a.sizePeaks = nil
+	}
 }
 
 // trim deallocates the images beyond the first keep.

@@ -70,8 +70,30 @@ type RenderState struct {
 	CullMode   CullMode
 }
 
+// DriverCapabilities reports the immutable capabilities of a Graphics driver.
+// Capabilities is queried on the render thread after Initialize, and its values must not change
+// afterwards. Per-surface Y-flip semantics remain on Surface.FlipsY.
+type DriverCapabilities struct {
+	MaxImageSize            int
+	FlipsY                  bool
+	ClipSpaceDepthZeroToOne bool
+	NeedsClearingScreen     bool
+	SupportsA8              bool
+	Supports3D              bool
+}
+
 type Graphics interface {
 	Initialize() error
+	// Close releases driver-owned GPU resources. Close is called on the render thread as its final
+	// serialized operation (or the caller's thread in SingleThread mode) and must be idempotent.
+	Close() error
+	// Trim releases idle driver-internal caches (buffer pools, staging/readback buffers, etc.)
+	// after waiting for GPU work to complete. Trim is called on the render thread outside a frame.
+	Trim() error
+	// Capabilities returns the driver's immutable capabilities. Capabilities is called on the render
+	// thread after Initialize, and its returned value must not change afterwards.
+	Capabilities() DriverCapabilities
+
 	ColorSpace() color.ColorSpace
 	Begin() error
 	// End ends a command batch with the given flush mode.

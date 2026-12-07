@@ -958,12 +958,38 @@ func (q *commandQueue) trimBuffers(vLimit, iLimit int) {
 	q.updateBufferBytes()
 	q.uint32sBuffer.reset()
 	q.updateUniformBufferBytes()
+	q.drawTrianglesCommandPool.trim()
+	q.writePixelsCommandPool.trim()
+	if len(q.commands) == 0 && cap(q.commands) > 0 {
+		q.commands = nil
+	}
+	if len(q.tmpPixelsArgs) == 0 && cap(q.tmpPixelsArgs) > 0 {
+		q.tmpPixelsArgs = nil
+	}
+	if len(q.uploadedBytes) == 0 && cap(q.uploadedBytes) > 0 {
+		q.uploadedBytes = nil
+	}
 }
 
-// Trim shrinks idle command-queue vertex, index, and uniform buffers to their current peaks.
+// Trim shrinks idle command-queue vertex, index, uniform, command-slice, and command-pool buffers,
+// and invokes graphicsDriver.Trim on the render thread when graphicsDriver is non-nil.
 // Must be called while command-queue enqueueing and flushing are serialized (e.g. under atlas backendsM).
-func Trim() {
+func Trim(graphicsDriver graphicsdriver.Graphics) error {
+	var driverErr error
+	if graphicsDriver != nil {
+		if termErr := theCommandQueueManager.loadTerminalErr(); termErr != nil {
+			driverErr = termErr
+		} else if threadErr := runOnRenderThread(func() {
+			driverErr = graphicsDriver.Trim()
+		}, true); threadErr != nil {
+			theCommandQueueManager.latchTerminalErr(threadErr)
+			driverErr = threadErr
+		} else if isTerminalError(driverErr) {
+			theCommandQueueManager.latchTerminalErr(driverErr)
+		}
+	}
 	theCommandQueueManager.trim()
+	return driverErr
 }
 
 // FinalizeIdleUniforms records and clears pending uniform-buffer usage on every idle queue at the
@@ -977,6 +1003,24 @@ func FinalizeIdleUniforms() {
 // command queues managed by the global command queue manager.
 func UniformBufferBytes() int64 {
 	return uniformBufferBytes.Load()
+}
+
+// QueuePoolStats returns the total q.commands capacity and pooled draw-triangles / write-pixels
+// command counts across the global command queue manager's current and pooled queues.
+func QueuePoolStats() (commandsCap, drawPoolLen, writePoolLen int) {
+	if q := theCommandQueueManager.current; q != nil {
+		commandsCap += cap(q.commands)
+		drawPoolLen += len(q.drawTrianglesCommandPool.pool)
+		writePoolLen += len(q.writePixelsCommandPool.pool)
+	}
+	theCommandQueueManager.pool.m.Lock()
+	for _, q := range theCommandQueueManager.pool.cache {
+		commandsCap += cap(q.commands)
+		drawPoolLen += len(q.drawTrianglesCommandPool.pool)
+		writePoolLen += len(q.writePixelsCommandPool.pool)
+	}
+	theCommandQueueManager.pool.m.Unlock()
+	return commandsCap, drawPoolLen, writePoolLen
 }
 
 // DrainAsyncErr returns and clears any error reported by an asynchronous flush.

@@ -434,3 +434,36 @@ func TestUniformRingBudgetOverflowAndShrink(t *testing.T) {
 		t.Fatal("buffer at minUniformRingSize should never shrink further")
 	}
 }
+
+func TestSwapChainShrinkRequest(t *testing.T) {
+	// Plain HWND swap chains never reuse oversized buffers or use shrinkRequested.
+	plain := &swapChain{bufferWidth: 2048, bufferHeight: 2048}
+	plain.requestShrinkIfOversized(800, 600)
+	if plain.shrinkRequested {
+		t.Fatal("plain HWND swapChain should not set shrinkRequested")
+	}
+	if plain.canReuseBuffers(800, 600) {
+		t.Fatal("plain HWND swapChain should not reuse buffers")
+	}
+
+	// DirectComposition swap chains reuse oversized buffers until Trim sets shrinkRequested.
+	dcomp := &swapChain{
+		dcompDevice:  &_IDCompositionDevice{},
+		bufferWidth:  3072,
+		bufferHeight: 2048,
+	}
+	if !dcomp.canReuseBuffers(800, 600) {
+		t.Fatal("DComp swapChain should reuse oversized buffers before Trim")
+	}
+	dcomp.requestShrinkIfOversized(3072, 2048)
+	if dcomp.shrinkRequested {
+		t.Fatal("DComp swapChain matching window size should not set shrinkRequested")
+	}
+	dcomp.requestShrinkIfOversized(800, 600)
+	if !dcomp.shrinkRequested {
+		t.Fatal("oversized DComp swapChain should set shrinkRequested")
+	}
+	if dcomp.canReuseBuffers(800, 600) {
+		t.Fatal("DComp swapChain with shrinkRequested must not reuse oversized buffers")
+	}
+}

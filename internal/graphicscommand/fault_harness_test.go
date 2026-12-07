@@ -65,6 +65,8 @@ type faultHooks struct {
 	DrawTriangles func(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion) error
 	WritePixels   func(img *faultImage, args []graphicsdriver.PixelsArgs) error
 	ReadPixels    func(img *faultImage, args []graphicsdriver.PixelsArgs) error
+	Trim          func() error
+	Close         func() error
 }
 
 // faultDriver is a deterministic fault-injection and synchronization-barrier implementation of
@@ -101,6 +103,8 @@ type faultDriver struct {
 	drawTrianglesCalls atomic.Int64
 	writePixelsCalls   atomic.Int64
 	readPixelsCalls    atomic.Int64
+	trimCalls          atomic.Int64
+	closeCalls         atomic.Int64
 }
 
 var _ graphicsdriver.Graphics = (*faultDriver)(nil)
@@ -223,6 +227,37 @@ func (d *faultDriver) eventOps() []string {
 
 func (d *faultDriver) Initialize() error {
 	return nil
+}
+
+func (d *faultDriver) Close() error {
+	d.closeCalls.Add(1)
+	var err error
+	if fn := d.snapshotHooks().Close; fn != nil {
+		err = fn()
+	}
+	d.recordEvent(faultEvent{Op: "Close", Err: err})
+	return err
+}
+
+func (d *faultDriver) Trim() error {
+	d.trimCalls.Add(1)
+	var err error
+	if fn := d.snapshotHooks().Trim; fn != nil {
+		err = fn()
+	}
+	d.recordEvent(faultEvent{Op: "Trim", Err: err})
+	return err
+}
+
+func (d *faultDriver) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            d.MaxImageSize(),
+		FlipsY:                  d.FlipsY(),
+		ClipSpaceDepthZeroToOne: d.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     d.NeedsClearingScreen(),
+		SupportsA8:              d.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              true,
+	}
 }
 
 func (d *faultDriver) ColorSpace() color.ColorSpace {
@@ -1694,7 +1729,9 @@ func TestUniformBufferBytesConcurrency(t *testing.T) {
 
 	Sync()
 	FinalizeIdleUniforms()
-	Trim()
+	if err := Trim(drv); err != nil {
+		t.Fatalf("Trim: %v", err)
+	}
 
 	stop.Store(true)
 	wg.Wait()
@@ -1745,6 +1782,15 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	}
 	if err := FinishForcedFrame(drv); !errors.Is(err, thread.ErrThreadStopped) {
 		t.Errorf("FinishForcedFrame after stop = %v, want ErrThreadStopped", err)
+	}
+	if err := CloseDriver(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("CloseDriver after stop = %v, want ErrThreadStopped", err)
+	}
+	if _, err := Capabilities(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("Capabilities after stop = %v, want ErrThreadStopped", err)
+	}
+	if err := Trim(drv); !errors.Is(err, thread.ErrThreadStopped) {
+		t.Errorf("Trim after stop = %v, want ErrThreadStopped", err)
 	}
 
 	// Queued commands submitted after stop must return ErrThreadStopped and release ManagedBytes / callbacks.
@@ -1955,5 +2001,114 @@ func TestErrThreadStoppedClearsPendingDisposals(t *testing.T) {
 	}
 	if got := theCommandQueueManager.pendingDisposalCount.Load(); got != 0 {
 		t.Fatalf("pendingDisposalCount after ErrThreadStopped = %d, want 0", got)
+	}
+}
+
+// TestTrimReclaimsCommandPoolsAndPropagatesDriverError verifies §3 and BC-3:
+//   - Trim(drv) reclaims drawTrianglesCommandPool, writePixelsCommandPool, and q.commands backing
+//     capacity across current and pooled queues.
+//   - Trim(drv) executes drv.Trim() on the render thread and propagates recoverable errors.
+//   - A terminal device-lost error from drv.Trim() latches terminalErr so subsequent Trim calls do
+//     not touch the dead driver again while still returning the latched terminal error.
+func TestTrimReclaimsCommandPoolsAndPropagatesDriverError(t *testing.T) {
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	dst := NewImage(32, 32, nil, "trim-dst")
+	sh := NewShader(faultHarnessShaderIR(), "trim-sh")
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("setup flush: %v", err)
+	}
+
+	// Build a burst of non-merging drawTrianglesCommands and writePixelsCommands so q.commands,
+	// drawTrianglesCommandPool, and writePixelsCommandPool all retain significant capacity.
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	is := []uint32{0, 1, 2, 1, 2, 3}
+	dr := image.Rect(0, 0, 8, 8)
+	for i := range 64 {
+		blend := graphicsdriver.BlendSourceOver
+		if i%2 == 1 {
+			blend = graphicsdriver.BlendCopy
+		}
+		dst.DrawTriangles([graphics.ShaderSrcImageCount]*Image{}, vs, is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		mb := makeFilledManagedBytes(4*2*2, byte(i))
+		dst.WritePixels(mb, image.Rect(0, 0, 2, 2))
+		dst.flushBufferedWritePixels()
+	}
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("burst flush: %v", err)
+	}
+	Sync()
+
+	cmdCapBefore, drawPoolBefore, writePoolBefore := QueuePoolStatsForTesting()
+	if cmdCapBefore == 0 || drawPoolBefore == 0 || writePoolBefore == 0 {
+		t.Fatalf("expected non-zero pre-Trim stats, got commandsCap=%d drawPool=%d writePool=%d",
+			cmdCapBefore, drawPoolBefore, writePoolBefore)
+	}
+
+	// 1. Recoverable error from drv.Trim() is propagated while CPU command pools are still trimmed.
+	recErr := errors.New("recoverable trim failure")
+	drv.setHooks(faultHooks{
+		Trim: func() error { return recErr },
+	})
+	if err := Trim(drv); !errors.Is(err, recErr) {
+		t.Fatalf("Trim(drv) with recoverable error = %v, want %v", err, recErr)
+	}
+	if got := drv.trimCalls.Load(); got != 1 {
+		t.Fatalf("drv.Trim calls = %d, want 1", got)
+	}
+
+	cmdCapAfter, drawPoolAfter, writePoolAfter := QueuePoolStatsForTesting()
+	if cmdCapAfter != 0 || drawPoolAfter != 0 || writePoolAfter != 0 {
+		t.Fatalf("after Trim: commandsCap=%d drawPool=%d writePool=%d, want 0/0/0",
+			cmdCapAfter, drawPoolAfter, writePoolAfter)
+	}
+
+	// 2. Clear hook and verify a clean Trim succeeds.
+	drv.setHooks(faultHooks{})
+	if err := Trim(drv); err != nil {
+		t.Fatalf("clean Trim(drv) = %v, want nil", err)
+	}
+	if got := drv.trimCalls.Load(); got != 2 {
+		t.Fatalf("drv.Trim calls = %d, want 2", got)
+	}
+
+	// 3. Terminal device-lost error from drv.Trim() latches terminalErr and prevents further driver calls.
+	lostErr := fakeDeviceLostErr{msg: "trim device lost"}
+	drv.setHooks(faultHooks{
+		Trim: func() error { return lostErr },
+	})
+	if err := Trim(drv); !errors.Is(err, lostErr) {
+		t.Fatalf("terminal Trim(drv) = %v, want %v", err, lostErr)
+	}
+	if got := drv.trimCalls.Load(); got != 3 {
+		t.Fatalf("drv.Trim calls = %d, want 3", got)
+	}
+	if err := Trim(drv); !errors.Is(err, lostErr) {
+		t.Fatalf("post-terminal Trim(drv) = %v, want %v", err, lostErr)
+	}
+	if got := drv.trimCalls.Load(); got != 3 {
+		t.Fatalf("drv.Trim called after terminal latch: got %d, want 3", got)
+	}
+}
+
+// TestCloseDriverRunsOnRenderThreadAndPropagatesError verifies BC-3 CloseDriver ordering and
+// error propagation.
+func TestCloseDriverRunsOnRenderThreadAndPropagatesError(t *testing.T) {
+	h := newFaultHarness(t, true)
+	drv := h.driver
+
+	var closeErr = errors.New("close leak detected")
+	drv.setHooks(faultHooks{
+		Close: func() error { return closeErr },
+	})
+	if err := CloseDriver(drv); !errors.Is(err, closeErr) {
+		t.Fatalf("CloseDriver(drv) = %v, want %v", err, closeErr)
+	}
+	if got := drv.closeCalls.Load(); got != 1 {
+		t.Fatalf("drv.Close calls = %d, want 1", got)
+	}
+	if err := CloseDriver(nil); err != nil {
+		t.Fatalf("CloseDriver(nil) = %v, want nil", err)
 	}
 }

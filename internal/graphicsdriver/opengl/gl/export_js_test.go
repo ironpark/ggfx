@@ -18,3 +18,18 @@ package gl
 func UniformLocationCount(c Context) int {
 	return len(c.(*defaultContext).uniformLocations)
 }
+
+// TmpArrayBufferByteLength returns the current byte length of the context's temporary JS ArrayBuffer.
+func TmpArrayBufferByteLength(c Context) int {
+	return c.(*defaultContext).tmpBuf.byteLength
+}
+
+// TrimTmpArrayBuffer calls Trim on c's underlying defaultContext.
+func TrimTmpArrayBuffer(c Context) {
+	c.(*defaultContext).Trim()
+}
+
+// CloseTmpArrayBuffer calls Close on c's underlying defaultContext.
+func CloseTmpArrayBuffer(c Context) {
+	c.(*defaultContext).Close()
+}

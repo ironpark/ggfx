@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl/gl"
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
 // fakeWebGLContextSource creates an object that behaves like a WebGL context enough for the tests.
@@ -123,5 +124,44 @@ func TestGetUniformLocationMultiplePrograms(t *testing.T) {
 		if got, want := gl.UniformLocationCount(c), (programCount-i-1)*uniformCount; got != want {
 			t.Errorf("gl.UniformLocationCount(c) after deleting the program %d: got: %d, want: %d", i, got, want)
 		}
+	}
+}
+
+func TestTmpArrayBufferTrimAndClose(t *testing.T) {
+	v := js.Global().Call("eval", fakeWebGLContextSource)
+	c, err := gl.NewDefaultContext(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Grow past the 4 MiB retention cap.
+	big := make([]byte, 8<<20)
+	c.BufferSubData(gl.ARRAY_BUFFER, 0, big)
+	if got := gl.TmpArrayBufferByteLength(c); got < len(big) {
+		t.Fatalf("TmpArrayBufferByteLength after 8 MiB upload = %d, want >= %d", got, len(big))
+	}
+
+	// Immediate Trim caps retained buffer at 4 MiB even while peak is still recent.
+	gl.TrimTmpArrayBuffer(c)
+	if got := gl.TmpArrayBufferByteLength(c); got > 4<<20 {
+		t.Fatalf("TmpArrayBufferByteLength after immediate Trim = %d, want <= %d", got, 4<<20)
+	}
+
+	// Once the idle window elapses, Trim releases the scratch ArrayBuffer completely.
+	recent.AdvanceBy(3 * recent.Window)
+	gl.TrimTmpArrayBuffer(c)
+	if got := gl.TmpArrayBufferByteLength(c); got != 0 {
+		t.Fatalf("TmpArrayBufferByteLength after idle Trim = %d, want 0", got)
+	}
+
+	// Subsequent upload reallocates cleanly, and Close releases it.
+	small := make([]byte, 64)
+	c.BufferSubData(gl.ARRAY_BUFFER, 0, small)
+	if got := gl.TmpArrayBufferByteLength(c); got < len(small) {
+		t.Fatalf("TmpArrayBufferByteLength after post-Trim upload = %d, want >= %d", got, len(small))
+	}
+	gl.CloseTmpArrayBuffer(c)
+	if got := gl.TmpArrayBufferByteLength(c); got != 0 {
+		t.Fatalf("TmpArrayBufferByteLength after Close = %d, want 0", got)
 	}
 }

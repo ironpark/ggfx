@@ -622,6 +622,11 @@ type _ID3D11DepthStencilState_Vtbl struct {
 	GetDesc uintptr
 }
 
+func (i *_ID3D11DepthStencilState) Release() uint32 {
+	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	return uint32(r)
+}
+
 type _ID3D11DepthStencilView struct {
 	_    structs.HostLayout
 	vtbl *_ID3D11DepthStencilView_Vtbl

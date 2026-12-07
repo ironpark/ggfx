@@ -108,7 +108,6 @@ var (
 	_ graphicsdriver.DirectCompositionReporter = (*Graphics)(nil)
 	_ graphicsdriver.OcclusionReporter         = (*Graphics)(nil)
 	_ graphicsdriver.ForcedFrameFinisher       = (*Graphics)(nil)
-	_ graphicsdriver.Closer                    = (*Graphics)(nil)
 )
 
 func defaultMainThreadMode() uint32 {
@@ -315,6 +314,28 @@ func (g *Graphics) FlipsY() bool {
 // ClipSpaceDepthZeroToOne implements graphicsdriver.Graphics.
 func (g *Graphics) ClipSpaceDepthZeroToOne() bool {
 	return true
+}
+
+// Capabilities implements graphicsdriver.Graphics.
+// Wave 3B wires Supports3D from ABI v3 capability flags.
+func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              false,
+	}
+}
+
+// Trim implements graphicsdriver.Graphics.
+// Wave 3B wires this to ABI v3 ggfx_device_trim.
+func (g *Graphics) Trim() error {
+	if g.closed.Load() {
+		return ErrClosed
+	}
+	return nil
 }
 
 // SupportsDirectComposition implements graphicsdriver.DirectCompositionReporter.
@@ -648,7 +669,7 @@ func (g *Graphics) DrawTriangles(
 	return nil
 }
 
-// Close implements graphicsdriver.Closer. It flushes any pending disposal commands,
+// Close implements graphicsdriver.Graphics. It flushes any pending disposal commands,
 // destroys the native device, and reports any detected native memory leaks.
 func (g *Graphics) Close() error {
 	if !g.closed.CompareAndSwap(false, true) {

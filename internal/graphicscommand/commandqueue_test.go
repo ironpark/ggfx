@@ -36,6 +36,23 @@ type frameDriver struct {
 	presents int
 }
 
+func (*frameDriver) Close() error {
+	return nil
+}
+
+func (*frameDriver) Trim() error {
+	return nil
+}
+
+func (*frameDriver) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            4096,
+		ClipSpaceDepthZeroToOne: true,
+		SupportsA8:              true,
+		Supports3D:              true,
+	}
+}
+
 func (*frameDriver) Begin() error {
 	return nil
 }
@@ -549,6 +566,12 @@ type captureUniformDriver struct {
 
 func (g *captureUniformDriver) FlipsY() bool                  { return g.flipsY }
 func (g *captureUniformDriver) ClipSpaceDepthZeroToOne() bool { return g.depthZeroToOne }
+func (g *captureUniformDriver) Capabilities() graphicsdriver.DriverCapabilities {
+	caps := g.drawDriver.Capabilities()
+	caps.FlipsY = g.flipsY
+	caps.ClipSpaceDepthZeroToOne = g.depthZeroToOne
+	return caps
+}
 
 type uniformTestShader struct {
 	name   string

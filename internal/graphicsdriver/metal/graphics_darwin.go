@@ -103,7 +103,11 @@ type Graphics struct {
 	reusableRenderPass mtl.ReusableRenderPassDescriptor
 
 	pool cocoa.NSAutoreleasePool
+
+	closed bool
 }
+
+var _ graphicsdriver.Graphics = (*Graphics)(nil)
 
 type depthStencilKey struct {
 	depthTest  graphicsdriver.DepthFunc
@@ -1204,6 +1208,138 @@ func (g *Graphics) Initialize() error {
 	g.cq = g.device.NewCommandQueue()
 	g.reusableRenderPass = mtl.NewReusableRenderPassDescriptor()
 	return nil
+}
+
+// waitAndDrainInFlight flushes any open encoder/command buffer, waits for all in-flight command
+// buffers to complete on the GPU, and releases them along with their transient buffers.
+// Must run on the render thread inside an autorelease pool.
+func (g *Graphics) waitAndDrainInFlight() {
+	g.flushCommandBufferIfNeeded(false)
+	g.vb = mtl.Buffer{}
+	g.ib = mtl.Buffer{}
+	g.uploadBuffer = mtl.Buffer{}
+	g.uploadOffset = 0
+	g.gen++
+
+	for i, r := range g.inFlight {
+		for j, cb := range r.cbs {
+			if cb.Status() < mtl.CommandBufferStatusCompleted {
+				cb.WaitUntilCompleted()
+			}
+			cb.Release()
+			r.cbs[j] = mtl.CommandBuffer{}
+		}
+		r.cbs = nil
+		for j, b := range r.buffers {
+			b.Release()
+			r.buffers[j] = mtl.Buffer{}
+		}
+		r.buffers = nil
+		g.inFlight[i] = nil
+	}
+	g.inFlight = nil
+	clear(g.spareFrames)
+	g.spareFrames = nil
+}
+
+// Trim waits for in-flight command buffers to complete and releases all idle pooled buffers.
+// Must be called on the render thread outside a frame.
+func (g *Graphics) Trim() error {
+	if g.closed {
+		return nil
+	}
+	if g.pool.ID == 0 {
+		pool := cocoa.NSAutoreleasePool_new()
+		defer pool.Release()
+	}
+	g.waitAndDrainInFlight()
+	g.unusedBuffers.clear(mtl.Buffer.Release)
+	return nil
+}
+
+// Close flushes any open encoder/command buffer, waits for GPU completion, and releases all
+// driver-owned Metal resources (except the process-wide default MTLDevice). Close is idempotent
+// and runs on the render thread.
+func (g *Graphics) Close() error {
+	if g.closed {
+		return nil
+	}
+	g.closed = true
+	if g.pool.ID == 0 {
+		pool := cocoa.NSAutoreleasePool_new()
+		defer pool.Release()
+	} else {
+		defer func() {
+			g.pool.Release()
+			g.pool.ID = 0
+		}()
+	}
+
+	g.waitAndDrainInFlight()
+	g.unusedBuffers.clear(mtl.Buffer.Release)
+
+	for _, s := range g.snapshotSurfaces() {
+		s.Dispose()
+	}
+
+	for k, vs := range g.vertexStages {
+		if vs.fn != (mtl.Function{}) {
+			vs.fn.Release()
+		}
+		if vs.lib != (mtl.Library{}) {
+			vs.lib.Release()
+		}
+		delete(g.vertexStages, k)
+	}
+	g.vertexStages = nil
+
+	for k, dss := range g.depthStencilStates {
+		if dss != (mtl.DepthStencilState{}) {
+			dss.Release()
+		}
+		delete(g.depthStencilStates, k)
+	}
+	g.depthStencilStates = nil
+
+	for k, rps := range g.depthClearPipelines {
+		if rps != (mtl.RenderPipelineState{}) {
+			rps.Release()
+		}
+		delete(g.depthClearPipelines, k)
+	}
+	g.depthClearPipelines = nil
+
+	if g.depthClearVS != (mtl.Function{}) {
+		g.depthClearVS.Release()
+		g.depthClearVS = mtl.Function{}
+	}
+	if g.depthClearFS != (mtl.Function{}) {
+		g.depthClearFS.Release()
+		g.depthClearFS = mtl.Function{}
+	}
+	if g.depthClearLib != (mtl.Library{}) {
+		g.depthClearLib.Release()
+		g.depthClearLib = mtl.Library{}
+	}
+	if !g.reusableRenderPass.IsZero() {
+		g.reusableRenderPass.Release()
+	}
+	if g.cq != (mtl.CommandQueue{}) {
+		g.cq.Release()
+		g.cq = mtl.CommandQueue{}
+	}
+	return nil
+}
+
+func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              true,
+	}
 }
 
 func (g *Graphics) renderCommandEncoder(rpd mtl.RenderPassDescriptor) mtl.RenderCommandEncoder {

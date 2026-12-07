@@ -114,6 +114,47 @@ func (g *Graphics) MaxImageSize() int             { return g.info.MaxImageSize }
 func (g *Graphics) FlipsY() bool                  { return g.info.FlipsY }
 func (g *Graphics) ClipSpaceDepthZeroToOne() bool { return true }
 
+// Capabilities reports the remote driver's immutable capabilities.
+// Remote encoding does not support 3D shaders or depth/cull state.
+func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.info.A8,
+		Supports3D:              false,
+	}
+}
+
+// Trim releases oversized idle batch and damage scratch buffers.
+func (g *Graphics) Trim() error {
+	g.batchUse = recent.Peak{}
+	if len(g.e.b) <= HeaderSize {
+		g.e.b = make([]byte, HeaderSize)
+	}
+	g.damageM.Lock()
+	if len(g.damage) == 0 && cap(g.damage) > 0 {
+		g.damage = nil
+	}
+	g.damageM.Unlock()
+	return nil
+}
+
+// Close releases encoder scratch buffers idempotently.
+func (g *Graphics) Close() error {
+	g.e.b = nil
+	g.screen = nil
+	g.drawn = false
+	g.damageM.Lock()
+	g.damage = nil
+	g.damaged = false
+	g.damageAll = false
+	g.pendingKept = false
+	g.damageM.Unlock()
+	return nil
+}
+
 // NeedsClearingScreen reports true: the viewer's target holds the last frame, which a frame the
 // app does not draw over (the first one at a new size) must not show.
 func (g *Graphics) NeedsClearingScreen() bool { return true }

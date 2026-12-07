@@ -41,6 +41,12 @@ type Graphics struct {
 	// is called, simulating drivers (Metal, D3D12) that retain resources until batch retirement.
 	DeferReleases bool
 
+	// TrimCalls counts how many times Trim was invoked on this driver.
+	TrimCalls int
+
+	// Closed reports whether Close has been called on this driver.
+	Closed bool
+
 	next      int
 	images    int
 	shaders   int
@@ -90,7 +96,25 @@ func hash(b []byte) string {
 	return fmt.Sprintf("%x", s[:6])
 }
 
-func (g *Graphics) Initialize() error            { return nil }
+func (g *Graphics) Initialize() error { return nil }
+func (g *Graphics) Close() error {
+	g.Closed = true
+	return nil
+}
+func (g *Graphics) Trim() error {
+	g.TrimCalls++
+	return nil
+}
+func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              true,
+	}
+}
 func (g *Graphics) ColorSpace() color.ColorSpace { return color.ColorSpaceSRGB }
 func (g *Graphics) Begin() error                 { return nil }
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {

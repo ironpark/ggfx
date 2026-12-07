@@ -103,7 +103,11 @@ type graphics11 struct {
 
 	clearDepthVS *_ID3D11VertexShader
 	clearDepthCB *_ID3D11Buffer
+
+	closed bool
 }
+
+var _ graphicsdriver.Graphics = (*graphics11)(nil)
 
 // drawState11 is the pipeline state the last draw bound, so that a draw sets only what changed, as
 // the Metal driver's rceState does. The device context holds a reference to each bound object, so a
@@ -252,11 +256,166 @@ func (g *graphics11) Initialize() error {
 	return nil
 }
 
+func (g *graphics11) Capabilities() graphicsdriver.DriverCapabilities {
+	return graphicsdriver.DriverCapabilities{
+		MaxImageSize:            g.MaxImageSize(),
+		FlipsY:                  g.FlipsY(),
+		ClipSpaceDepthZeroToOne: g.ClipSpaceDepthZeroToOne(),
+		NeedsClearingScreen:     g.NeedsClearingScreen(),
+		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
+		Supports3D:              true,
+	}
+}
+
+// Trim releases idle dynamic buffers and schedules oversized DirectComposition swap chains to
+// shrink on the next render frame. Must be called on the render thread outside a frame.
+func (g *graphics11) Trim() error {
+	if g.closed || g.device == nil {
+		return nil
+	}
+	if g.vertexBuffer != nil {
+		g.vertexBuffer.Release()
+		g.vertexBuffer = nil
+		g.vertexBufferSizeInBytes = 0
+	}
+	if g.indexBuffer != nil {
+		g.indexBuffer.Release()
+		g.indexBuffer = nil
+		g.indexBufferSizeInBytes = 0
+	}
+	g.vertexBufferUse = recent.Peak{}
+	g.indexBufferUse = recent.Peak{}
+	g.state = drawState11{}
+
+	for _, s := range g.surfaces {
+		if s.swapChain != nil && s.screenImage != nil {
+			s.swapChain.requestShrinkIfOversized(s.screenImage.width, s.screenImage.height)
+		}
+	}
+	if g.deviceContext != nil {
+		g.deviceContext.Flush()
+	}
+	return nil
+}
+
+// Close flushes the device context and releases all Direct3D 11 and DXGI resources idempotently.
+func (g *graphics11) Close() error {
+	if g.closed {
+		return nil
+	}
+	g.closed = true
+
+	for _, s := range slices.Clone(g.surfaces) {
+		s.Dispose()
+	}
+	g.surfaces = nil
+	g.tmpSwapChains = nil
+	g.tmpPresentSurfaces = nil
+
+	if g.deviceContext != nil {
+		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+		g.deviceContext.Flush()
+	}
+	g.state = drawState11{}
+
+	if g.vertexBuffer != nil {
+		g.vertexBuffer.Release()
+		g.vertexBuffer = nil
+		g.vertexBufferSizeInBytes = 0
+	}
+	if g.indexBuffer != nil {
+		g.indexBuffer.Release()
+		g.indexBuffer = nil
+		g.indexBufferSizeInBytes = 0
+	}
+	if g.internalConstantBuffer != nil {
+		g.internalConstantBuffer.Release()
+		g.internalConstantBuffer = nil
+		g.internalVersion = 0
+	}
+	if g.clearDepthVS != nil {
+		g.clearDepthVS.Release()
+		g.clearDepthVS = nil
+	}
+	if g.clearDepthCB != nil {
+		g.clearDepthCB.Release()
+		g.clearDepthCB = nil
+	}
+	for k, vs := range g.vertexStages {
+		if vs != nil {
+			if vs.vertexShader != nil {
+				vs.vertexShader.Release()
+			}
+			if vs.inputLayout != nil {
+				vs.inputLayout.Release()
+			}
+		}
+		delete(g.vertexStages, k)
+	}
+	g.vertexStages = nil
+	if g.rasterizerState != nil {
+		g.rasterizerState.Release()
+		g.rasterizerState = nil
+	}
+	for k, rs := range g.rasterizerStates {
+		if rs != nil {
+			rs.Release()
+		}
+		delete(g.rasterizerStates, k)
+	}
+	g.rasterizerStates = nil
+	for k, dss := range g.depthStencilStates {
+		if dss != nil {
+			dss.Release()
+		}
+		delete(g.depthStencilStates, k)
+	}
+	g.depthStencilStates = nil
+	for k, bs := range g.blendStates {
+		if bs != nil {
+			bs.Release()
+		}
+		delete(g.blendStates, k)
+	}
+	g.blendStates = nil
+
+	if g.deviceContext != nil {
+		g.deviceContext.Release()
+		g.deviceContext = nil
+	}
+	if g.device != nil {
+		g.device.Release()
+		g.device = nil
+	}
+	if g.graphicsInfra != nil {
+		g.graphicsInfra.release()
+		g.graphicsInfra = nil
+	}
+	return nil
+}
+
 func (g *graphics11) ColorSpace() color.ColorSpace {
 	return color.ColorSpaceSRGB
 }
 
 func (g *graphics11) Begin() error {
+	for _, s := range g.surfaces {
+		if s.swapChain == nil || !s.swapChain.shrinkRequested || s.screenImage == nil {
+			continue
+		}
+		w, h := s.screenImage.width, s.screenImage.height
+		s.screenImage.disposeBuffers()
+		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+		g.state = drawState11{}
+		if err := s.swapChain.resize(w, h); err != nil {
+			return err
+		}
+		t, err := s.swapChain.getBuffer(0, &_IID_ID3D11Texture2D)
+		if err != nil {
+			return err
+		}
+		s.screenImage.texture = (*_ID3D11Texture2D)(t)
+	}
 	return nil
 }
 

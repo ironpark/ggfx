@@ -21,7 +21,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/zigdriver"
 )
 
@@ -69,9 +68,7 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newGraphicsDriver(Auto): %v", err)
 		}
-		if c, ok := g.(graphicsdriver.Closer); ok {
-			defer func() { _ = c.Close() }()
-		}
+		defer func() { _ = g.Close() }()
 		if got := DriverImplementation(); got != "go" {
 			t.Fatalf("DriverImplementation() = %q, want %q", got, "go")
 		}
@@ -85,9 +82,7 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newGraphicsDriver with missing GGFX_DRIVER_LIB should fall back, got err: %v", err)
 		}
-		if c, ok := g.(graphicsdriver.Closer); ok {
-			defer func() { _ = c.Close() }()
-		}
+		defer func() { _ = g.Close() }()
 		if got := DriverImplementation(); got != "go" {
 			t.Fatalf("DriverImplementation() = %q, want %q after fallback", got, "go")
 		}
@@ -103,9 +98,7 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 
 		g, _, err := newGraphicsDriver(GraphicsLibraryAuto, &Options{})
 		if g != nil {
-			if c, ok := g.(graphicsdriver.Closer); ok {
-				_ = c.Close()
-			}
+			_ = g.Close()
 		}
 		if err == nil {
 			t.Fatalf("newGraphicsDriver with GGFX_DRIVER_STRICT=1 and missing lib = nil error, want error")
@@ -122,9 +115,7 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newGraphicsDriver(GGFX_DRIVER=go): %v", err)
 		}
-		if c, ok := g.(graphicsdriver.Closer); ok {
-			defer func() { _ = c.Close() }()
-		}
+		defer func() { _ = g.Close() }()
 		if got := DriverImplementation(); got != "go" {
 			t.Fatalf("DriverImplementation() = %q, want %q", got, "go")
 		}
@@ -138,9 +129,7 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 
 		g, _, err := newGraphicsDriver(GraphicsLibraryAuto, &Options{})
 		if g != nil {
-			if c, ok := g.(graphicsdriver.Closer); ok {
-				_ = c.Close()
-			}
+			_ = g.Close()
 		}
 		if err == nil {
 			t.Fatalf("expected error for GGFX_GRAPHICS_LIBRARY=zig with missing lib and STRICT=1")
@@ -156,9 +145,7 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newGraphicsDriver with GGFX_GRAPHICS_LIBRARY=vulkan and missing lib should fall back to auto Go driver, got err: %v", err)
 		}
-		if c, ok := g.(graphicsdriver.Closer); ok {
-			defer func() { _ = c.Close() }()
-		}
+		defer func() { _ = g.Close() }()
 		if got := DriverImplementation(); got != "go" {
 			t.Fatalf("DriverImplementation() = %q, want %q after vulkan fallback", got, "go")
 		}
@@ -178,13 +165,11 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newGraphicsDriver(Auto): %v", err)
 		}
-		if c, ok := g.(graphicsdriver.Closer); ok {
-			defer func() {
-				if err := c.Close(); err != nil {
-					t.Errorf("Close: %v", err)
-				}
-			}()
-		}
+		defer func() {
+			if err := g.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
 		if got := DriverImplementation(); got != "zig" {
 			t.Fatalf("DriverImplementation() = %q, want %q", got, "zig")
 		}
@@ -204,13 +189,11 @@ func TestZigDriverSelectionAndFallback(t *testing.T) {
 		if err != nil {
 			t.Fatalf("newGraphicsDriver(zig): %v", err)
 		}
-		if c, ok := g.(graphicsdriver.Closer); ok {
-			defer func() {
-				if err := c.Close(); err != nil {
-					t.Errorf("Close: %v", err)
-				}
-			}()
-		}
+		defer func() {
+			if err := g.Close(); err != nil {
+				t.Errorf("Close: %v", err)
+			}
+		}()
 		if got := DriverImplementation(); got != "zig" {
 			t.Fatalf("DriverImplementation() = %q, want %q", got, "zig")
 		}

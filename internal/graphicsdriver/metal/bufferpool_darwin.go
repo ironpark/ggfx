@@ -233,6 +233,24 @@ func (p *bufferPool[B]) evict(gen int64, release func(B)) {
 	}
 }
 
+// clear releases every buffer currently held in the pool and resets all bucket slices.
+func (p *bufferPool[B]) clear(release func(B)) {
+	for mask := p.active; mask != 0; {
+		k := bits.TrailingZeros64(mask)
+		mask &^= 1 << k
+		b := &p.buckets[k]
+		for i, e := range b.bufs {
+			release(e.buf)
+			b.bufs[i] = pooledBuffer[B]{}
+		}
+		b.bufs = nil
+		b.nonPow2 = 0
+	}
+	p.active = 0
+	p.count = 0
+	p.bytes = 0
+}
+
 // remove drops the i-th buffer of bucket k, not releasing it.
 func (p *bufferPool[B]) remove(k, i int) {
 	b := &p.buckets[k]
