@@ -4304,3 +4304,38 @@ func TestManyDestinationsInOneFrame(t *testing.T) {
 		}
 	}
 }
+
+func TestAtCopyCheckAndSetOutOfBounds(t *testing.T) {
+	img := ggfx.NewImage(4, 4)
+	defer img.Deallocate()
+	img.Fill(color.RGBA{R: 0x10, G: 0x20, B: 0x30, A: 0xff})
+
+	// An Image whose addr does not match its receiver (zero-value or copied by value)
+	// must panic via copyCheck on At and RGBA64At rather than silently returning transparent.
+	var copied ggfx.Image
+	for _, tc := range []struct {
+		name string
+		fn   func()
+	}{
+		{"At", func() { _ = copied.At(0, 0) }},
+		{"RGBA64At", func() { _ = copied.RGBA64At(0, 0) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("%s on copied Image value must panic", tc.name)
+				}
+			}()
+			tc.fn()
+		})
+	}
+
+	// Out-of-bounds Set and SetRGBA64 are no-ops and leave in-bounds pixels unchanged.
+	img.Set(-1, 0, color.White)
+	img.Set(4, 4, color.White)
+	img.SetRGBA64(-1, -1, color.RGBA64{R: 0xffff, G: 0xffff, B: 0xffff, A: 0xffff})
+	img.SetRGBA64(10, 10, color.RGBA64{R: 0xffff, G: 0xffff, B: 0xffff, A: 0xffff})
+	if got, want := img.At(0, 0).(color.RGBA), (color.RGBA{R: 0x10, G: 0x20, B: 0x30, A: 0xff}); got != want {
+		t.Errorf("after out-of-bounds Set/SetRGBA64: got %v, want %v", got, want)
+	}
+}

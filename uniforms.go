@@ -22,14 +22,14 @@ type UniformScalar = shader.UniformScalar
 
 // Uniforms is the uniform block of one shader, laid out as the shader reads it.
 //
-// Set values by name, then pass the block as UniformBlock of [DrawTrianglesShaderOptions] or
-// [DrawRectShaderOptions]. Unlike the Uniforms map of those options, a setter writes the value to
-// the block at once, so a draw neither looks names up nor reflects on values. The block keeps its
-// values across draws until they are set again; a uniform never set is zero.
+// Set values by name, then pass the block as Uniforms of [DrawTrianglesShaderOptions] or
+// [DrawRectShaderOptions]. Each setter writes the value into the block at once with no map lookup
+// or reflection. The block keeps its values across draws until they are set again or [Uniforms.Reset]
+// is called; a uniform never set is zero.
 //
-// The conversions are those of the map: an integer or a bool converts to a float uniform, and a
-// float given for an integer uniform panics. A name the shader does not declare, or a value with
-// the wrong number of elements, panics as well.
+// An integer or a bool converts to a float uniform, and a float given for an integer uniform
+// panics. A name the shader does not declare, or a value with the wrong number of elements,
+// panics as well.
 //
 // A draw copies the block, so the block may be changed as soon as the draw returns.
 // A Uniforms is not safe for concurrent use.
@@ -42,8 +42,11 @@ type Uniforms struct {
 
 // NewUniforms returns a zeroed uniform block for s.
 //
-// If s is disposed, NewUniforms panics.
+// If s is nil or disposed, NewUniforms panics.
 func (s *Shader) NewUniforms() *Uniforms {
+	if s == nil {
+		panic("ggfx: the shader to NewUniforms must not be nil")
+	}
 	if s.isDisposed() {
 		panic("ggfx: the shader to NewUniforms must not be disposed")
 	}

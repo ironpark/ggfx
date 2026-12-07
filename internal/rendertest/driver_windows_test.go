@@ -32,7 +32,7 @@ func initDriver() error {
 		return err
 	}
 	if host.CurrentDriver().Library != host.GraphicsLibraryDirectX {
-		host.Terminate()
+		_ = host.Terminate()
 		return errors.New("the driver is not DirectX")
 	}
 	return nil

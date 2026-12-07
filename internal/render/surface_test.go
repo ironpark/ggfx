@@ -53,6 +53,15 @@ func (s *countingScreenSurface) snapshotCalls() []image.Point {
 	return out
 }
 
+func mustScreen(t *testing.T, s *Surface, w, h int) *Image {
+	t.Helper()
+	img, ok := s.Screen(w, h)
+	if !ok || img == nil {
+		t.Fatalf("Screen(%d, %d) = (%v, %v), want non-nil, true", w, h, img, ok)
+	}
+	return img
+}
+
 // A screen image replaced by a resize or surface disposal is terminal: subsequent draws, writes,
 // or reads on it (or using it as a source) are no-ops and never re-create a screen backend at the
 // old size.
@@ -60,7 +69,7 @@ func TestDisposedScreenNeverReallocates(t *testing.T) {
 	surf := &countingScreenSurface{}
 	s := &Surface{surface: surf}
 
-	oldScreen := s.Screen(64, 64)
+	oldScreen := mustScreen(t, s, 64, 64)
 	oldScreen.Fill(1, 0, 0, 1, image.Rect(0, 0, 64, 64))
 
 	// Flush so the initial screen allocation runs on the render thread.
@@ -72,7 +81,7 @@ func TestDisposedScreenNeverReallocates(t *testing.T) {
 	}
 
 	// Resize replaces oldScreen and permanently disposes it.
-	newScreen := s.Screen(128, 128)
+	newScreen := mustScreen(t, s, 128, 128)
 	if oldScreen.CanBeSource() {
 		t.Error("oldScreen.CanBeSource() = true after resize, want false")
 	}
@@ -130,14 +139,14 @@ func TestDrawQuadsSkipsOnlyDisposedSources(t *testing.T) {
 	surf := &countingScreenSurface{}
 	s := &Surface{surface: surf}
 
-	oldScreen := s.Screen(32, 32)
+	oldScreen := mustScreen(t, s, 32, 32)
 	oldScreen.Fill(0, 0, 1, 1, image.Rect(0, 0, 32, 32))
 	if err := graphicscommand.FlushCommands(driver, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatal(err)
 	}
 
 	// Replace oldScreen so it becomes permanently disposed.
-	_ = s.Screen(64, 64)
+	_ = mustScreen(t, s, 64, 64)
 	defer s.Dispose()
 
 	icon1 := NewImage(8, 8, atlas.ImageTypeRegular)
@@ -275,7 +284,7 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 
 	// 1. Steady state (no resize in flight): initial Screen(64,64) creates screen without touching
 	// the resize gate; subsequent Screen(64,64) consults driver Kept() directly for both false/true.
-	scr := s.Screen(64, 64)
+	scr := mustScreen(t, s, 64, 64)
 	if s.Kept() {
 		t.Fatalf("initial Screen(64,64): Kept() = true, want false")
 	}
@@ -286,12 +295,12 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	stepFrame(true, true)
 
 	surf.setDriverKept(false)
-	_ = s.Screen(64, 64)
+	_ = mustScreen(t, s, 64, 64)
 	if s.Kept() {
 		t.Fatalf("steady-state Screen(64,64) with driver Kept=false: got true, want false")
 	}
 	surf.setDriverKept(true)
-	_ = s.Screen(64, 64)
+	_ = mustScreen(t, s, 64, 64)
 	if !s.Kept() {
 		t.Fatalf("steady-state Screen(64,64) with driver Kept=true: got false, want true")
 	}
@@ -306,13 +315,13 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	// 2. Resize A->B, frame draws NOTHING, and dispose has NOT run yet (no flush yet):
 	// driver still answers Kept()==true from old presentation A; next Screen(B) must report false
 	// without consulting driver Kept().
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if s.Kept() {
 		t.Fatalf("resize Screen(128,128): Kept() = true, want false")
 	}
 	stepFrame(false, false)
 
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if s.Kept() {
 		t.Fatalf("Screen(128,128) before queued dispose ran: Kept() = true, want false")
 	}
@@ -325,12 +334,12 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	stepFrame(true, true)
 
 	surf.setDriverKept(false)
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if s.Kept() {
 		t.Fatalf("Screen(128,128) after dispose with driver Kept=false: got true, want false")
 	}
 	surf.setDriverKept(true)
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if !s.Kept() {
 		t.Fatalf("Screen(128,128) after dispose with driver Kept=true: got false, want true")
 	}
@@ -341,19 +350,19 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 
 	// 4. Resize away and back (B -> C -> B) before dispose runs: latest generation keeps the gate
 	// shut until gen C->B's callback executes.
-	_ = s.Screen(96, 96)
+	_ = mustScreen(t, s, 96, 96)
 	if s.Kept() {
 		t.Fatalf("B->C Screen(96,96): Kept() = true, want false")
 	}
 	stepFrame(false, false)
 
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if s.Kept() {
 		t.Fatalf("C->B Screen(128,128): Kept() = true, want false")
 	}
 	stepFrame(false, false)
 
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if s.Kept() {
 		t.Fatalf("B->C->B before dispose ran: Kept() = true, want false")
 	}
@@ -361,19 +370,19 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 		t.Fatalf("driver Kept() consulted during B->C->B before dispose ran: calls = %d, want %d", got, calls)
 	}
 	stepFrame(true, true)
-	_ = s.Screen(128, 128)
+	_ = mustScreen(t, s, 128, 128)
 	if !s.Kept() {
 		t.Fatalf("B->C->B after dispose ran with driver Kept=true: got false, want true")
 	}
 	calls++
 
 	// 5. Case 1: resize -> draw -> Flush(false) -> Flush(true) -> next Screen returns driver's answer.
-	scr = s.Screen(160, 160)
+	scr = mustScreen(t, s, 160, 160)
 	scr.Fill(0, 1, 0, 1, image.Rect(0, 0, 160, 160))
 	stepFrame(true, false)
 	stepFrame(true, true)
 	surf.setDriverKept(true)
-	_ = s.Screen(160, 160)
+	_ = mustScreen(t, s, 160, 160)
 	if !s.Kept() {
 		t.Fatalf("case 1 (resize + draw + Flush(false) + Flush(true)): Kept() = false, want true")
 	}
@@ -389,7 +398,7 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	driver = failDrv
 	defer func() { driver = realDriver }()
 
-	failedScr := s.Screen(192, 192)
+	failedScr := mustScreen(t, s, 192, 192)
 	if err := EndFrame(); err != nil {
 		t.Fatalf("EndFrame before failing Begin: %v", err)
 	}
@@ -401,7 +410,7 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 		t.Fatalf("BeginFrame after failing Begin: %v", err)
 	}
 	surf.setDriverKept(true)
-	recoveredScr := s.Screen(192, 192)
+	recoveredScr := mustScreen(t, s, 192, 192)
 	if s.Kept() {
 		t.Fatalf("case 3 (immediately after aborted resize): Kept() = true, want false")
 	}
@@ -414,7 +423,7 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	recoveredScr.Fill(0, 0, 1, 1, image.Rect(0, 0, 192, 192))
 	stepFrame(true, true)
 
-	_ = s.Screen(192, 192)
+	_ = mustScreen(t, s, 192, 192)
 	if !s.Kept() {
 		t.Fatalf("case 3 (after recovery flush): gate stuck shut, Kept() = false, want true")
 	}
@@ -433,7 +442,7 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 	s := &Surface{surface: surf}
 	defer s.Dispose()
 
-	scr := s.Screen(32, 32)
+	scr := mustScreen(t, s, 32, 32)
 	scr.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
 	if err := EndFrame(); err != nil {
 		t.Fatalf("EndFrame initial: %v", err)
@@ -451,7 +460,7 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 	driver = failDrv
 	defer func() { driver = realDriver }()
 
-	failedScr := s.Screen(64, 64)
+	failedScr := mustScreen(t, s, 64, 64)
 	failedScr.Fill(0, 1, 0, 1, image.Rect(0, 0, 64, 64))
 	if err := EndFrame(); err != nil {
 		t.Fatalf("EndFrame failing resize: %v", err)
@@ -465,7 +474,7 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 	}
 
 	// Same size 64x64 must recreate the proxyFailed screen and render cleanly.
-	recoveredScr := s.Screen(64, 64)
+	recoveredScr := mustScreen(t, s, 64, 64)
 	if recoveredScr == failedScr {
 		t.Fatalf("same-size recovery returned stale failed screen")
 	}
@@ -536,7 +545,7 @@ func TestSurfaceDisposeSync(t *testing.T) {
 	}
 	surf := &trackingDisposeSurface{}
 	s := &Surface{surface: surf}
-	scr := s.Screen(32, 32)
+	scr := mustScreen(t, s, 32, 32)
 	scr.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
 	if err := EndFrame(); err != nil {
 		t.Fatalf("EndFrame: %v", err)
@@ -559,5 +568,116 @@ func TestSurfaceDisposeSync(t *testing.T) {
 	}
 	if got := surf.disposed.Load(); got != 1 {
 		t.Fatalf("after second DisposeSync: surf.disposed = %d, want 1", got)
+	}
+}
+
+type damageTrackingKeptSurface struct {
+	staleKeptSurface
+	damageMu    sync.Mutex
+	damageCalls int
+	lastDamage  []image.Rectangle
+	lastWasNil  bool
+}
+
+func (s *damageTrackingKeptSurface) SetDamage(rects []image.Rectangle) {
+	s.damageMu.Lock()
+	s.damageCalls++
+	s.lastWasNil = rects == nil
+	if rects == nil {
+		s.lastDamage = nil
+	} else {
+		s.lastDamage = append([]image.Rectangle(nil), rects...)
+	}
+	s.damageMu.Unlock()
+}
+
+// TestSurfaceScreenMinimizeAndRestore verifies that Screen(0, 0) returns (nil, false) without
+// disposing the existing screen image, and that the subsequent non-zero restore frame forces
+// Kept() == false, resets full damage (SetDamage(nil)), and clears the reused screen image.
+func TestSurfaceScreenMinimizeAndRestore(t *testing.T) {
+	surf := &damageTrackingKeptSurface{}
+	s := &Surface{surface: surf}
+	defer s.Dispose()
+
+	scr1 := mustScreen(t, s, 32, 32)
+	scr1.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
+	s.SetDamage([]image.Rectangle{image.Rect(0, 0, 8, 8)})
+
+	// Simulate driver keeping the previous frame.
+	surf.setDriverKept(true)
+	keptBefore := surf.snapshotKeptCalls()
+
+	// Minimize: (0, 0), (0, 32), (32, 0) must all return (nil, false) and keep scr1 intact.
+	for _, sz := range [][2]int{{0, 0}, {0, 32}, {32, 0}} {
+		got, ok := s.Screen(sz[0], sz[1])
+		if ok || got != nil {
+			t.Fatalf("Screen(%d, %d) = (%v, %v), want (nil, false)", sz[0], sz[1], got, ok)
+		}
+		if s.Kept() {
+			t.Fatalf("Kept() while minimized = true, want false")
+		}
+		if s.screen != scr1 || scr1.disposed.Load() {
+			t.Fatalf("Screen(%d, %d) disposed or cleared s.screen unexpectedly", sz[0], sz[1])
+		}
+	}
+	// Content of scr1 must NOT have been cleared during minimize.
+	if got, want := scr1.ReadPixel(4, 4), [4]byte{0xff, 0, 0, 0xff}; got != want {
+		t.Fatalf("screen pixel during minimize = %v, want %v (must not be cleared)", got, want)
+	}
+
+	// Restore to same size 32x32: must reuse scr1, force Kept() == false without consulting
+	// driver Kept(), reset full damage (SetDamage(nil)), and clear the screen.
+	scr2 := mustScreen(t, s, 32, 32)
+	if scr2 != scr1 {
+		t.Fatalf("same-size restore replaced s.screen, want preserved screen image")
+	}
+	if s.Kept() {
+		t.Fatalf("restore frame Kept() = true, want false")
+	}
+	if got := surf.snapshotKeptCalls(); got != keptBefore {
+		t.Fatalf("restore frame consulted driver Kept(): calls = %d, want %d", got, keptBefore)
+	}
+	surf.damageMu.Lock()
+	wasNil := surf.lastWasNil
+	surf.damageMu.Unlock()
+	if !wasNil {
+		t.Fatalf("restore frame did not reset full damage via SetDamage(nil)")
+	}
+	if got, want := scr2.ReadPixel(4, 4), [4]byte{0, 0, 0, 0}; got != want {
+		t.Fatalf("restore frame screen pixel = %v, want cleared %v", got, want)
+	}
+
+	// Following steady-state frame consults driver Kept() again.
+	_ = mustScreen(t, s, 32, 32)
+	if !s.Kept() {
+		t.Fatalf("frame after restore with driver Kept=true: got false, want true")
+	}
+}
+
+func TestSurfaceScreenContractPanics(t *testing.T) {
+	surf := &countingScreenSurface{}
+	s := &Surface{surface: surf}
+
+	cases := []struct {
+		name string
+		fn   func()
+	}{
+		{"nil surface", func() { var nilSurf *Surface; _, _ = nilSurf.Screen(16, 16) }},
+		{"negative width", func() { _, _ = s.Screen(-1, 16) }},
+		{"negative height", func() { _, _ = s.Screen(16, -1) }},
+		{"disposed surface", func() {
+			s.Dispose()
+			_, _ = s.Screen(16, 16)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r == nil {
+					t.Fatalf("%s: expected panic, got none", tc.name)
+				}
+			}()
+			tc.fn()
+		})
 	}
 }

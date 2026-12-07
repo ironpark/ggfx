@@ -195,6 +195,7 @@ func (i *Image) RGBA64At(x, y int) color.RGBA64 {
 }
 
 func (i *Image) at(x, y int) (r, g, b, a byte) {
+	i.copyCheck()
 	if i.isDisposed() {
 		return 0, 0, 0, 0
 	}
@@ -203,6 +204,7 @@ func (i *Image) at(x, y int) (r, g, b, a byte) {
 	}
 
 	i.flushPending()
+	i.updateAccessTime()
 
 	x, y = i.adjustPosition(x, y)
 	pix := i.image.ReadPixel(x, y)
@@ -231,14 +233,13 @@ func (i *Image) Set(x, y int, clr color.Color) {
 	if i.isDisposed() {
 		return
 	}
-
-	i.flushPending()
-
-	i.updateAccessTime()
-
 	if !image.Pt(x, y).In(i.Bounds()) {
 		return
 	}
+
+	i.flushPending()
+	i.updateAccessTime()
+
 	cr, cg, cb, ca := clr.RGBA()
 	i.setPixel(x, y, byte(cr>>8), byte(cg>>8), byte(cb>>8), byte(ca>>8))
 }
@@ -254,14 +255,13 @@ func (i *Image) SetRGBA64(x, y int, c color.RGBA64) {
 	if i.isDisposed() {
 		return
 	}
-
-	i.flushPending()
-
-	i.updateAccessTime()
-
 	if !image.Pt(x, y).In(i.Bounds()) {
 		return
 	}
+
+	i.flushPending()
+	i.updateAccessTime()
+
 	i.setPixel(x, y, byte(c.R>>8), byte(c.G>>8), byte(c.B>>8), byte(c.A>>8))
 }
 

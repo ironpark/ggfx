@@ -60,7 +60,10 @@ func TestScreenAsSource(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		screen := fr.Screen(viewSurface, 16, 16)
+		screen, ok := fr.Screen(viewSurface, 16, 16)
+		if !ok {
+			t.Fatal("Screen(16, 16) returned ok=false")
+		}
 		viewSurface.SetDamage(nil)
 		if !screen.CanBeSource() {
 			t.Fatal("a Metal screen cannot be a source")
@@ -130,7 +133,10 @@ func TestScreenFlushesPendingVectorAtFrameEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	screen := fr.Screen(viewSurface, 16, 16)
+	screen, ok := fr.Screen(viewSurface, 16, 16)
+	if !ok {
+		t.Fatal("Screen(16, 16) returned ok=false")
+	}
 	viewSurface.SetDamage(nil)
 	screen.Clear()
 	vector.FillRect(screen, 0, 0, 16, 16, red, true)
@@ -146,7 +152,10 @@ func TestScreenFlushesPendingVectorAtFrameEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	screen = fr.Screen(viewSurface, 16, 16)
+	screen, ok = fr.Screen(viewSurface, 16, 16)
+	if !ok {
+		t.Fatal("Screen(16, 16) returned ok=false")
+	}
 	kept := viewSurface.Kept()
 	dst.DrawImage(screen, &ggfx.DrawImageOptions{Blend: ggfx.BlendCopy})
 	if err := fr.End(); err != nil {
@@ -190,7 +199,10 @@ func TestScreenDamageNilAndIntermediateFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	screen := fr.Screen(viewSurface, 16, 16)
+	screen, ok := fr.Screen(viewSurface, 16, 16)
+	if !ok {
+		t.Fatal("Screen(16, 16) returned ok=false")
+	}
 	viewSurface.SetDamage(nil)
 	screen.Fill(red)
 	if err := fr.End(); err != nil {
@@ -205,7 +217,10 @@ func TestScreenDamageNilAndIntermediateFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	screen = fr.Screen(viewSurface, 16, 16)
+	screen, ok = fr.Screen(viewSurface, 16, 16)
+	if !ok {
+		t.Fatal("Screen(16, 16) returned ok=false")
+	}
 	viewSurface.SetDamage([]image.Rectangle{image.Rect(0, 0, 4, 4)})
 	screen.SubImage(image.Rect(0, 0, 4, 4)).(*ggfx.Image).Fill(green)
 	if err := fr.End(); err != nil {
@@ -221,7 +236,10 @@ func TestScreenDamageNilAndIntermediateFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	screen = fr.Screen(viewSurface, 16, 16)
+	screen, ok = fr.Screen(viewSurface, 16, 16)
+	if !ok {
+		t.Fatal("Screen(16, 16) returned ok=false")
+	}
 	viewSurface.SetDamage(nil)
 	screen.Fill(blue)
 	if got := off.At(0, 0).(color.RGBA); got != green {
@@ -239,7 +257,10 @@ func TestScreenDamageNilAndIntermediateFlush(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	screen = fr.Screen(viewSurface, 16, 16)
+	screen, ok = fr.Screen(viewSurface, 16, 16)
+	if !ok {
+		t.Fatal("Screen(16, 16) returned ok=false")
+	}
 	kept := viewSurface.Kept()
 	dst.DrawImage(screen, &ggfx.DrawImageOptions{Blend: ggfx.BlendCopy})
 	if err := fr.End(); err != nil {

@@ -115,8 +115,15 @@ var _ [4*graphics.VertexFloatCount - unsafe.Sizeof(Vertex{})]struct{}
 func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 	i.copyCheck()
 
+	if img == nil {
+		panic("ggfx: the given image to DrawImage must not be nil")
+	}
 	if img.isDisposed() {
 		panic("ggfx: the given image to DrawImage must not be disposed")
+	}
+	var filter builtinshader.Filter
+	if options != nil {
+		filter = checkFilter(options.Filter)
 	}
 	if i.isDisposed() {
 		return
@@ -133,7 +140,6 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 	}
 
 	blend := options.Blend.internalBlend()
-	filter := builtinshader.Filter(options.Filter)
 
 	geoM := options.GeoM
 	if offsetX, offsetY := i.adjustPosition(0, 0); offsetX != 0 || offsetY != 0 {
@@ -308,6 +314,10 @@ func (i *Image) DrawTriangles[I Index](vertices []Vertex, indices []I, img *Imag
 	if img.isDisposed() {
 		panic("ggfx: the given image to DrawTriangles must not be disposed")
 	}
+	if options != nil {
+		_ = checkFilter(options.Filter)
+		_ = checkAddress(options.Address)
+	}
 	if i.isDisposed() {
 		return
 	}
@@ -372,8 +382,8 @@ func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint3
 
 	blend := options.Blend.internalBlend()
 
-	address := builtinshader.Address(options.Address)
-	filter := builtinshader.Filter(options.Filter)
+	address := checkAddress(options.Address)
+	filter := checkFilter(options.Filter)
 
 	vs := s.ensureVertices(len(vertices) * graphics.VertexFloatCount)
 	dx, dy := i.positionOffsetF32()
@@ -435,23 +445,11 @@ type DrawTrianglesShaderOptions struct {
 	// The default (zero) value is the regular alpha blending.
 	Blend Blend
 
-	// Uniforms is a set of uniform variables for the shader.
-	// The keys are the names of the uniform variables.
-	// The values must be a numeric/boolean type, or a slice or an array of a numeric/boolean type.
-	// If the uniform variable type is an array, a vector or a matrix,
-	// you have to specify linearly flattened values as a slice or an array.
-	// For example, if the uniform variable type is [4]vec4, the length will be 16.
+	// Uniforms is the shader's uniform block, created with [Shader.NewUniforms] and populated
+	// via its typed setters. It must belong to the shader of the draw.
 	//
-	// If a uniform variable's name doesn't exist in Uniforms, this is treated as if zero values are specified.
-	Uniforms map[string]any
-
-	// UniformBlock is the shader's uniform block, set by name ahead of the draw.
-	// It avoids the map lookups and the reflection of Uniforms, so prefer it for a draw repeated every frame.
-	// UniformBlock must be created by the shader of the draw with [Shader.NewUniforms].
-	// If both Uniforms and UniformBlock are specified, the draw panics.
-	//
-	// The default (zero) value is nil, which uses Uniforms.
-	UniformBlock *Uniforms
+	// The default (zero) value is nil, which passes zero values for every declared uniform.
+	Uniforms *Uniforms
 
 	// Images is a set of the source images. The images may have different sizes.
 	Images [4]*Image
@@ -488,27 +486,32 @@ var _ [len(DrawTrianglesShaderOptions{}.Images) - graphics.ShaderSrcImageCount]s
 //
 // If a value in indices is out of range of vertices, or not less than MaxVertexCount, DrawTrianglesShader panics.
 //
-// When the given shader is disposed, DrawTrianglesShader panics.
+// When the given shader is nil or disposed, DrawTrianglesShader panics.
 //
 // If DepthTest is not DepthNone or DepthWrite is true with a 2D shader (one not created with
 // [NewShader3D]), DrawTrianglesShader panics.
 //
 // When a specified image is non-nil and is disposed, DrawTrianglesShader panics.
 //
-// If a specified uniform variable's length or type doesn't match with an expected one, DrawTrianglesShader panics.
+// If Uniforms was not created by the given shader, DrawTrianglesShader panics.
 //
 // Even if a result is an invalid color as a premultiplied-alpha color, i.e. an alpha value exceeds other color values,
 // the value is kept and is not clamped.
 //
-// When the image i is disposed and no disposed shader or image is given, DrawTrianglesShader does nothing.
+// When the image i is disposed and no invalid shader, options, or image is given, DrawTrianglesShader does nothing.
 func (i *Image) DrawTrianglesShader[I Index](vertices []Vertex, indices []I, shader *Shader, options *DrawTrianglesShaderOptions) {
 	i.copyCheck()
 
+	if shader == nil {
+		panic("ggfx: the given shader to DrawTrianglesShader must not be nil")
+	}
 	if shader.isDisposed() {
 		panic("ggfx: the given shader to DrawTrianglesShader must not be disposed")
 	}
 
 	if options != nil {
+		_ = checkDepthFunc(options.DepthTest)
+		_ = checkCullMode(options.CullMode)
 		if !shader.Is3D() && (options.DepthTest != DepthNone || options.DepthWrite) {
 			panic("ggfx: DepthTest and DepthWrite require a 3D shader (NewShader3D)")
 		}
@@ -520,7 +523,7 @@ func (i *Image) DrawTrianglesShader[I Index](vertices []Vertex, indices []I, sha
 				panic("ggfx: the given image to DrawTrianglesShader must not be disposed")
 			}
 		}
-		checkUniformBlock(shader, options.UniformBlock, options.Uniforms)
+		checkUniforms(shader, options.Uniforms)
 	}
 
 	if i.isDisposed() {
@@ -556,10 +559,11 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 
 	blend := options.Blend.internalBlend()
 
-	vs := s.ensureVertices(len(vertices) * graphics.VertexFloatCount)
+	var vs []float32
 	if shader.Is3D() {
-		copy(vs, vertexFloats(vertices))
+		vs = vertexFloats(vertices)
 	} else {
+		vs = s.ensureVertices(len(vertices) * graphics.VertexFloatCount)
 		dx, dy := i.positionOffsetF32()
 		sx, sy := negZero, negZero
 		if src := options.Images[0]; src != nil {
@@ -569,12 +573,12 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 	}
 
 	renderState := graphicsdriver.RenderState{
-		DepthTest:  graphicsdriver.DepthFunc(options.DepthTest),
+		DepthTest:  checkDepthFunc(options.DepthTest),
 		DepthWrite: options.DepthWrite,
-		CullMode:   graphicsdriver.CullMode(options.CullMode),
+		CullMode:   checkCullMode(options.CullMode),
 	}
 
-	uniforms := s.uniformsBlock(shader, options.UniformBlock, options.Uniforms)
+	uniforms := uniformsSlice(shader, options.Uniforms)
 	i.image.DrawTriangles(imgs, vs, indices, blend, renderState, i.adjustedBounds(), srcRegions, shader.shader, uniforms, true)
 }
 
@@ -608,23 +612,11 @@ type DrawRectShaderOptions struct {
 	// The default (zero) value is the regular alpha blending.
 	Blend Blend
 
-	// Uniforms is a set of uniform variables for the shader.
-	// The keys are the names of the uniform variables.
-	// The values must be a numeric/boolean type, or a slice or an array of a numeric/boolean type.
-	// If the uniform variable type is an array, a vector or a matrix,
-	// you have to specify linearly flattened values as a slice or an array.
-	// For example, if the uniform variable type is [4]vec4, the length will be 16.
+	// Uniforms is the shader's uniform block, created with [Shader.NewUniforms] and populated
+	// via its typed setters. It must belong to the shader of the draw.
 	//
-	// If a uniform variable's name doesn't exist in Uniforms, this is treated as if zero values are specified.
-	Uniforms map[string]any
-
-	// UniformBlock is the shader's uniform block, set by name ahead of the draw.
-	// It avoids the map lookups and the reflection of Uniforms, so prefer it for a draw repeated every frame.
-	// UniformBlock must be created by the shader of the draw with [Shader.NewUniforms].
-	// If both Uniforms and UniformBlock are specified, the draw panics.
-	//
-	// The default (zero) value is nil, which uses Uniforms.
-	UniformBlock *Uniforms
+	// The default (zero) value is nil, which passes zero values for every declared uniform.
+	Uniforms *Uniforms
 
 	// Images is a set of the source images.
 	// All the images' sizes must be the same.
@@ -638,12 +630,12 @@ var _ [len(DrawRectShaderOptions{}.Images)]struct{} = [graphics.ShaderSrcImageCo
 //
 // For the details about shaders, see docs/shaders.md.
 //
-// When the given shader is disposed, DrawRectShader panics.
+// When the given shader is nil or disposed, DrawRectShader panics.
 // When the given shader was created with [NewShader3D], DrawRectShader panics.
 // When one of the specified image is non-nil and its size is different from (width, height), DrawRectShader panics.
 // When one of the specified image is non-nil and is disposed, DrawRectShader panics.
 //
-// If a specified uniform variable's length or type doesn't match with an expected one, DrawRectShader panics.
+// If Uniforms was not created by the given shader, DrawRectShader panics.
 //
 // In a shader, v.src_pos in fragment represents a position in a source image.
 // If no source images are specified, v.src_pos represents the position from (0, 0) to (width, height) in pixels,
@@ -652,10 +644,13 @@ var _ [len(DrawRectShaderOptions{}.Images)]struct{} = [graphics.ShaderSrcImageCo
 // Even if a result is an invalid color as a premultiplied-alpha color, i.e. an alpha value exceeds other color values,
 // the value is kept and is not clamped.
 //
-// When the image i is disposed and no disposed shader or image is given, DrawRectShader does nothing.
+// When the image i is disposed and no invalid shader, options, or image is given, DrawRectShader does nothing.
 func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawRectShaderOptions) {
 	i.copyCheck()
 
+	if shader == nil {
+		panic("ggfx: the given shader to DrawRectShader must not be nil")
+	}
 	if shader.isDisposed() {
 		panic("ggfx: the given shader to DrawRectShader must not be disposed")
 	}
@@ -672,7 +667,7 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 				panic("ggfx: the given image to DrawRectShader must not be disposed")
 			}
 		}
-		checkUniformBlock(shader, options.UniformBlock, options.Uniforms)
+		checkUniforms(shader, options.Uniforms)
 	}
 
 	if i.isDisposed() {
@@ -717,14 +712,7 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 		a, b, c, d, tx, ty, cr, cg, cb, ca)
 	is := graphics.QuadIndices()
 
-	var uniforms []uint32
-	if options.UniformBlock != nil {
-		uniforms = options.UniformBlock.block
-	} else {
-		s := getDrawScratch()
-		defer putDrawScratch(s)
-		uniforms = s.uniformsBlock(shader, nil, options.Uniforms)
-	}
+	uniforms := uniformsSlice(shader, options.Uniforms)
 	dr := i.adjustedBounds()
 	i.image.DrawTriangles(imgs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, srcRegions, shader.shader, uniforms, true)
 }
@@ -736,7 +724,6 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 type drawScratch struct {
 	vertices    []float32
 	indices     []uint32
-	uniforms    []uint32
 	quadSources []*render.Image
 	quadRegions []image.Rectangle
 
@@ -748,7 +735,6 @@ const (
 	minPooledScratch  = 4096
 	maxPooledVertices = 1 << 22 // 4,194,304 floats (16 MiB)
 	maxPooledIndices  = 1 << 21 // 2,097,152 uint32s (8 MiB)
-	maxPooledUniforms = 4096
 	maxPooledQuads    = 2048
 )
 
@@ -763,7 +749,6 @@ func getDrawScratch() *drawScratch {
 func putDrawScratch(s *drawScratch) {
 	s.vertices = trimScratchRecent(s.vertices, &s.verticesUse, maxPooledVertices)
 	s.indices = trimScratchRecent(s.indices, &s.indicesUse, maxPooledIndices)
-	s.uniforms = trimScratch(s.uniforms, maxPooledUniforms)
 	clear(s.quadSources)
 	s.quadSources = trimScratch(s.quadSources, maxPooledQuads)
 	s.quadRegions = trimScratch(s.quadRegions, maxPooledQuads)
@@ -794,28 +779,63 @@ func (s *drawScratch) ensureVertices(n int) []float32 {
 	return s.vertices
 }
 
-// uniformsBlock returns the user's uniform block for a draw with shader: block's own when it is
-// given, or uniforms laid out in s.uniforms otherwise. checkUniformBlock must have accepted block.
-func (s *drawScratch) uniformsBlock(shader *Shader, block *Uniforms, uniforms map[string]any) []uint32 {
-	if block != nil {
-		return block.block
+// zeroUniformBlock is a read-only zero buffer used when a shader with user uniforms is drawn with
+// nil Uniforms. Downstream atlas/commandQueue code always copies the passed slice without mutating it.
+var zeroUniformBlock [256]uint32
+
+// uniformsSlice returns the user's uniform block for a draw with shader: u.block when u is given,
+// or a zero-filled slice of the shader's UniformDwordCount when u is nil. checkUniforms must have
+// accepted u.
+func uniformsSlice(shader *Shader, u *Uniforms) []uint32 {
+	if u != nil {
+		return u.block
 	}
-	s.uniforms = shader.appendUniforms(s.uniforms[:0], uniforms)
-	return s.uniforms
+	n := shader.shader.Program().UniformDwordCount
+	if n == 0 {
+		return nil
+	}
+	if n <= len(zeroUniformBlock) {
+		return zeroUniformBlock[:n:n]
+	}
+	return make([]uint32, n)
 }
 
-// checkUniformBlock panics if block cannot be drawn with shader. uniforms is the map of the same
-// draw options.
-func checkUniformBlock(shader *Shader, block *Uniforms, uniforms map[string]any) {
-	if block == nil {
+// checkUniforms panics if u cannot be drawn with shader.
+func checkUniforms(shader *Shader, u *Uniforms) {
+	if u == nil {
 		return
 	}
-	if uniforms != nil {
-		panic("ggfx: Uniforms and UniformBlock must not be specified at the same time")
+	if u.shader != shader {
+		panic("ggfx: Uniforms must be created by the shader it is drawn with")
 	}
-	if block.shader != shader {
-		panic("ggfx: UniformBlock must be created by the shader it is drawn with")
+}
+
+func checkFilter(f Filter) builtinshader.Filter {
+	if f < 0 || int(f) >= builtinshader.FilterCount {
+		panic(fmt.Sprintf("ggfx: invalid Filter value %d", f))
 	}
+	return builtinshader.Filter(f)
+}
+
+func checkAddress(a Address) builtinshader.Address {
+	if a < 0 || int(a) >= builtinshader.AddressCount {
+		panic(fmt.Sprintf("ggfx: invalid Address value %d", a))
+	}
+	return builtinshader.Address(a)
+}
+
+func checkDepthFunc(df DepthFunc) graphicsdriver.DepthFunc {
+	if df > DepthAlways {
+		panic(fmt.Sprintf("ggfx: invalid DepthFunc value %d", df))
+	}
+	return graphicsdriver.DepthFunc(df)
+}
+
+func checkCullMode(cm CullMode) graphicsdriver.CullMode {
+	if cm > CullFront {
+		panic(fmt.Sprintf("ggfx: invalid CullMode value %d", cm))
+	}
+	return graphicsdriver.CullMode(cm)
 }
 
 // resizeScratch returns a slice of length n backed by s's array when it is big enough.

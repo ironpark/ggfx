@@ -20,8 +20,9 @@
 //
 //	f, err := host.BeginFrame()
 //	if err != nil { ... }
-//	screen := f.Screen(surface, width, height)
-//	// Draw to screen.
+//	if screen, ok := f.Screen(surface, width, height); ok {
+//		// Draw to screen.
+//	}
 //	if err := f.End(); err != nil { ... }
 //	// BeginFrame to End again for every other surface.
 //	result, err := host.Flush(true)
@@ -63,7 +64,7 @@
 package host
 
 import (
-	"runtime"
+	"fmt"
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/internal/bridge"
@@ -116,24 +117,24 @@ func Init(options *Options) error {
 	})
 }
 
-// toRenderColorSpace resolves ColorSpaceDefault to the environment's color space.
+// toRenderColorSpace resolves ColorSpaceDefault to ColorSpaceSRGB on all platforms.
 func toRenderColorSpace(colorSpace ColorSpace) ecolor.ColorSpace {
 	if colorSpace != ColorSpaceDefault {
 		return ecolor.ColorSpace(colorSpace)
 	}
-	if runtime.GOOS == "darwin" {
-		// On macOS, the default color space is Display P3.
-		// TODO: Remove this logic at v3. sRGB should be the default in the future (#3349).
-		return ecolor.ColorSpaceDisplayP3
-	}
 	return ecolor.ColorSpaceSRGB
 }
 
-// Terminate waits for the queued graphics commands to run and stops the render thread. A window
-// system calls it before it destroys the windows and the OpenGL context the commands draw to.
-// Nothing is rendered after it.
-func Terminate() {
-	render.Terminate()
+// Terminate drains queued graphics commands and disposals, closes the graphics driver, and stops
+// the render thread. A window system calls it before it destroys the windows and the OpenGL
+// context the commands draw to. Nothing is rendered after it.
+//
+// Terminate is idempotent: calling it before [Init] or more than once returns nil.
+func Terminate() error {
+	clear(frameScreens)
+	frameScreens = frameScreens[:0]
+	activeFrameID = 0
+	return render.Terminate()
 }
 
 // Driver describes the graphics driver [Init] created, which decides how a window system creates
@@ -198,15 +199,36 @@ func BeginFrame() (Frame, error) {
 	return Frame{id: activeFrameID}, nil
 }
 
-// Screen returns the image presented on s, width by height pixels. A size other than the last
-// one replaces the image and deallocates the old one. Screen is called once a frame for each
-// surface drawn: it clears the image where the graphics driver does not.
-func (f Frame) Screen(s *Surface, width, height int) *ggfx.Image {
+// Screen returns the image presented on s, width by height pixels, and whether s is drawable for
+// this frame. A size other than the last one replaces the image and deallocates the old one.
+// Screen is called once a frame for each surface drawn: it clears the image where the graphics
+// driver does not.
+//
+// When width == 0 or height == 0 (for example, while a window is minimized), Screen returns
+// (nil, false) without disposing the existing screen image, skips clearing and presenting s in
+// this frame, and marks s so that the next non-zero restore frame starts with Kept() == false,
+// full damage, and a cleared screen.
+//
+// Screen panics if f is not the active frame, s is nil or disposed, or width or height is negative.
+func (f Frame) Screen(s *Surface, width, height int) (*ggfx.Image, bool) {
 	if f.id == 0 || f.id != activeFrameID {
 		panic("host: Screen is called outside a frame")
 	}
+	if s == nil {
+		panic("host: Screen surface must not be nil")
+	}
+	if s.surface == nil || s.surface.IsDisposed() {
+		panic("host: Screen surface is already disposed")
+	}
+	if width < 0 || height < 0 {
+		panic(fmt.Sprintf("host: Screen size must be non-negative, got (%d, %d)", width, height))
+	}
+	rscreen, ok := s.surface.Screen(width, height)
+	if !ok {
+		return nil, false
+	}
 	prev := s.screen
-	next := bridge.Image[*ggfx.Image]().ScreenImage(prev, s.surface.Screen(width, height))
+	next := bridge.Image[*ggfx.Image]().ScreenImage(prev, rscreen)
 	if prev != nil && prev != next {
 		bridge.Image[*ggfx.Image]().ClearPending(prev)
 	}
@@ -214,7 +236,7 @@ func (f Frame) Screen(s *Surface, width, height int) *ggfx.Image {
 	if !slicesContains(frameScreens, next) {
 		frameScreens = append(frameScreens, next)
 	}
-	return next
+	return next, true
 }
 
 func slicesContains(screens []*ggfx.Image, target *ggfx.Image) bool {

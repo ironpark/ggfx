@@ -108,16 +108,18 @@ func (s *Shader) Deallocate() {
 	s.shader.Deallocate()
 }
 
-func (s *Shader) appendUniforms(dst []uint32, uniforms map[string]any) []uint32 {
-	return s.shader.Program().AppendUniforms(dst, uniforms)
-}
-
 var (
 	builtinShadersForRead atomic.Pointer[[builtinshader.FilterCount][builtinshader.AddressCount]*Shader]
 	builtinShadersM       sync.Mutex
 )
 
 func builtinShader(filter builtinshader.Filter, address builtinshader.Address) *Shader {
+	if filter < 0 || filter >= builtinshader.FilterCount {
+		panic(fmt.Sprintf("ggfx: invalid Filter value %d", filter))
+	}
+	if address < 0 || address >= builtinshader.AddressCount {
+		panic(fmt.Sprintf("ggfx: invalid Address value %d", address))
+	}
 	if read := builtinShadersForRead.Load(); read != nil {
 		if s := (*read)[filter][address]; s != nil {
 			return s

@@ -50,11 +50,15 @@ func NewGLContext() (host.GLContext, error) {
 	return c, nil
 }
 
-func runInFrame(m *testing.M) (int, error) {
+func runInFrame(m *testing.M) (code int, retErr error) {
 	if err := host.Init(nil); err != nil {
 		return 0, err
 	}
-	defer host.Terminate()
+	defer func() {
+		if err := host.Terminate(); err != nil && retErr == nil {
+			retErr = err
+		}
+	}()
 
 	if err := newCanvasSurface(); err != nil {
 		return 0, err
@@ -71,7 +75,7 @@ func runInFrame(m *testing.M) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	code := m.Run()
+	code = m.Run()
 	if err := f.End(); err != nil {
 		return 0, err
 	}

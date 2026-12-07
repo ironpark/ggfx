@@ -146,6 +146,12 @@ func NewParams(filter Filter, address Address) Params {
 }
 
 func ShaderSource(filter Filter, address Address) []byte {
+	if filter < 0 || filter >= FilterCount {
+		panic(fmt.Sprintf("builtinshader: invalid filter %d", filter))
+	}
+	if address < 0 || address >= AddressCount {
+		panic(fmt.Sprintf("builtinshader: invalid address %d", address))
+	}
 	shadersM.Lock()
 	defer shadersM.Unlock()
 

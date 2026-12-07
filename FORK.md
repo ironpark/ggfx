@@ -215,10 +215,11 @@ uint32 indices are passed on without the conversion `DrawTriangles` does
 for uint16. A `nil` index slice needs the type spelled out, as in
 `DrawTriangles[uint16]`.
 
-`Shader.NewUniforms` returns a `Uniforms` block that the draw options take
-as `UniformBlock`, beside the `Uniforms` map. Its generic setters write
-values in the shader's layout ahead of the draw, so a draw skips the map
-lookups and the reflection. See `docs/shaders.md`.
+`Shader.NewUniforms` returns a `*Uniforms` block that the draw options take
+as `Uniforms` (the legacy `map[string]any` / `reflect` path has been removed).
+Its generic setters write values in the shader's layout ahead of the draw, so
+a draw skips map lookups and reflection; passing `nil` supplies a zero-filled
+block. See `docs/shaders.md`.
 
 ## The window system moved to ggwd
 
@@ -257,10 +258,10 @@ A shader has three layers: `ggfx.Shader`, the public handle that
 `Dispose` empties; `atlas.Shader`, which owns the compiled program and the GPU shader's lifetime
 (made at the first draw, disposed in the queue's order, dropped and remade when the GPU resources
 are lost); and `graphicscommand.Shader`, the queue's handle to the driver's shader, which reads
-from the program whether draws can merge across regions. `render.Shader` only forwarded, so it
-went; the uniform packing it held is the program's (`shader.Program.AppendUniforms` and the
-`PutUniform` setters). The atlas's built-in shaders compile at their first use rather than in
-package init.
+from the program whether draws can merge across regions. `render.Shader` only forwarded, so it went; the uniform packing it held is the
+program's (`shader.Program.PutUniform`, `PutUniformSlice`, and `PutUniformBool`,
+with no `reflect` dependency). The atlas's built-in shaders compile at their
+first use rather than in package init.
 
 A Metal surface is made for an NSView rather than an NSWindow, and the driver asks nothing of the
 view's window: the window system tells the surface whether the window is in a live resize or

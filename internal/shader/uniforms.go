@@ -17,53 +17,17 @@ package shader
 import (
 	"fmt"
 	"math"
-	"reflect"
 
 	"github.com/gogpu/naga/ir"
 )
-
-// AppendUniforms appends the user's uniform block, laid out as the program expects it, to dst.
-// A name in uniforms that the program does not declare is ignored (#2710). A value whose element
-// count does not match its uniform panics.
-func (p *Program) AppendUniforms(dst []uint32, uniforms map[string]any) []uint32 {
-	origLen := len(dst)
-	if cap(dst)-len(dst) >= p.UniformDwordCount {
-		dst = dst[:len(dst)+p.UniformDwordCount]
-		clear(dst[origLen:])
-	} else {
-		dst = append(dst, make([]uint32, p.UniformDwordCount)...)
-	}
-	block := dst[origLen:]
-
-	for i := range p.Uniforms {
-		u := &p.Uniforms[i]
-		uv, ok := uniforms[u.Name]
-		if !ok {
-			continue
-		}
-		v := reflect.ValueOf(uv)
-		switch v.Kind() {
-		case reflect.Slice, reflect.Array:
-			checkUniformLen(u, v.Len())
-			for j := range v.Len() {
-				block[u.Slots[j]] = uniformScalar(u.Name, u.Kinds[j], v.Index(j))
-			}
-		default:
-			checkUniformScalar(u)
-			block[u.Slots[0]] = uniformScalar(u.Name, u.Kinds[0], v)
-		}
-	}
-
-	return dst
-}
 
 // UniformScalar is a Go type that the PutUniform methods accept for one scalar element.
 type UniformScalar interface {
 	int | int32 | uint32 | float32 | float64
 }
 
-// PutUniform writes v, a single scalar, to the uniform name in block, laid out as AppendUniforms
-// lays it out. An unknown name or a uniform of more than one element panics.
+// PutUniform writes v, a single scalar, to the uniform name in block.
+// An unknown name or a uniform of more than one element panics.
 func (p *Program) PutUniform[T UniformScalar](block []uint32, name string, v T) {
 	u := p.uniform(name)
 	if len(u.Slots) != 1 {
@@ -72,8 +36,9 @@ func (p *Program) PutUniform[T UniformScalar](block []uint32, name string, v T) 
 	block[u.Slots[0]] = uniformBits(u.Name, u.Kinds[0], v)
 }
 
-// PutUniformSlice writes v to the uniform name in block, flattened as AppendUniforms flattens a
-// slice. An unknown name or an element count mismatch panics.
+// PutUniformSlice writes v to the uniform name in block, flattened in WGSL order
+// (vector components, matrix columns then rows, array elements).
+// An unknown name or an element count mismatch panics.
 func (p *Program) PutUniformSlice[T UniformScalar](block []uint32, name string, v []T) {
 	u := p.uniform(name)
 	if len(v) != len(u.Slots) {
@@ -87,12 +52,13 @@ func (p *Program) PutUniformSlice[T UniformScalar](block []uint32, name string, 
 // PutUniformBool writes v, as 0 or 1, to the single-element uniform name in block.
 func (p *Program) PutUniformBool(block []uint32, name string, v bool) {
 	u := p.uniform(name)
-	checkUniformScalar(u)
+	if len(u.Slots) != 1 {
+		panicUniformScalar(u)
+	}
 	block[u.Slots[0]] = uniformFromBool(u.Kinds[0], v)
 }
 
-// uniform returns the uniform name. Unlike AppendUniforms, which ignores a name the program does
-// not declare, it panics: a setter is bound to one program, so an unknown name is a mistake.
+// uniform returns the uniform name, panicking if the program does not declare it.
 // A program has a handful of uniforms, so a scan is as fast as a map.
 func (p *Program) uniform(name string) *Uniform {
 	for i := range p.Uniforms {
@@ -104,8 +70,7 @@ func (p *Program) uniform(name string) *Uniform {
 }
 
 // The generic setters are compiled in the caller's package, which does not inline this package's
-// unexported functions into them, so they test inline and panic through the panic functions. The
-// check functions keep their panics inline: calling out costs the map path its inlining.
+// unexported functions into them, so they test inline and panic through the panic functions.
 
 const (
 	errUniformScalar = "shader: unexpected uniform value for %s: a scalar was given for %d elements"
@@ -113,20 +78,8 @@ const (
 	errUniformFloat  = "shader: unexpected uniform value type for %s: a float was given for an integer uniform"
 )
 
-func checkUniformScalar(u *Uniform) {
-	if len(u.Slots) != 1 {
-		panic(fmt.Sprintf(errUniformScalar, u.Name, len(u.Slots)))
-	}
-}
-
 func panicUniformScalar(u *Uniform) {
 	panic(fmt.Sprintf(errUniformScalar, u.Name, len(u.Slots)))
-}
-
-func checkUniformLen(u *Uniform, n int) {
-	if n != len(u.Slots) {
-		panic(fmt.Sprintf(errUniformLen, u.Name, n, len(u.Slots)))
-	}
 }
 
 func panicUniformLen(u *Uniform, n int) {
@@ -155,21 +108,6 @@ func uniformBits[T UniformScalar](name string, kind ir.ScalarKind, v T) uint32 {
 	panic("shader: not reached")
 }
 
-func uniformScalar(name string, kind ir.ScalarKind, v reflect.Value) uint32 {
-	switch v.Kind() {
-	case reflect.Bool:
-		return uniformFromBool(kind, v.Bool())
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return uniformFromInteger(kind, v.Int())
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return uniformFromInteger(kind, v.Uint())
-	case reflect.Float32, reflect.Float64:
-		return uniformFromFloat(name, kind, v.Float())
-	default:
-		panic(fmt.Sprintf("shader: unexpected uniform value type for %s: %s", name, v.Kind().String()))
-	}
-}
-
 // The uniformFrom functions convert one Go scalar to a uniform element of kind. An integer or a
 // bool converts to a float element; a float does not convert to an integer element.
 
@@ -186,13 +124,6 @@ func uniformFromInteger[T int64 | uint64 | uint32](kind ir.ScalarKind, v T) uint
 		return math.Float32bits(float32(v))
 	}
 	return uint32(v)
-}
-
-func uniformFromFloat(name string, kind ir.ScalarKind, v float64) uint32 {
-	if kind != ir.ScalarFloat {
-		panic(fmt.Sprintf(errUniformFloat, name))
-	}
-	return math.Float32bits(float32(v))
 }
 
 func panicUniformFloat(name string) {

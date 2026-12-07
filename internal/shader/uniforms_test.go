@@ -15,6 +15,7 @@
 package shader_test
 
 import (
+	"math"
 	"slices"
 	"testing"
 
@@ -64,44 +65,49 @@ func putTestUniforms(s *shader.Program, block []uint32, scale float32) {
 	s.PutUniformBool(block, "on", true)
 }
 
-func testUniformsMap(scale float32) map[string]any {
-	return map[string]any{
-		"scale":  scale,
-		"offset": testOffset,
-		"m":      testM,
-		"colors": testColors,
-		"index":  1,
-		"count":  uint32(4),
-		"on":     true,
-	}
-}
-
-// TestPutUniformMatchesAppendUniforms checks that the setters lay values out as the map does.
-func TestPutUniformMatchesAppendUniforms(t *testing.T) {
+// TestPutUniformLayout checks that the typed setters lay values out according to WGSL uniform
+// address space alignment rules, including mat3x3 column padding and integer-to-float conversion.
+func TestPutUniformLayout(t *testing.T) {
 	s := newTestProgram(t)
-	want := s.AppendUniforms(nil, testUniformsMap(0.5))
 	got := make([]uint32, s.UniformDwordCount)
 	putTestUniforms(s, got, 0.5)
+
+	f := math.Float32bits
+	// WGSL std140/uniform layout for uniformsTestShader:
+	//  0: scale (f32)
+	//  1: pad
+	//  2..3: offset (vec2f, align 8)
+	//  4..15: m (mat3x3f, 3 columns of vec3f padded to 4 dwords each)
+	//  16..23: colors (array<vec4f, 2>, align 16)
+	//  24: index (i32)
+	//  25: count (u32)
+	//  26: on (u32)
+	//  27: struct tail pad to 16-byte multiple
+	want := []uint32{
+		f(0.5), 0,
+		f(0.25), f(0.125),
+		f(0), f(0), f(0.5), 0,
+		f(0), f(0.125), f(0), 0,
+		f(0), f(0), f(0), 0,
+		f(1), f(1), f(1), f(1),
+		f(0.5), f(0.25), f(0), f(1),
+		1, 4, 1, 0,
+	}
 	if !slices.Equal(got, want) {
-		t.Errorf("got: %v, want: %v", got, want)
+		t.Errorf("got:  %v\nwant: %v", got, want)
 	}
 
-	// An integer given for a float uniform converts as the map converts it.
-	want = s.AppendUniforms(nil, map[string]any{"scale": -3, "offset": []int{2, -1}})
+	// Integers and bools convert to float uniforms.
 	got = make([]uint32, s.UniformDwordCount)
 	s.PutUniform(got, "scale", -3)
 	s.PutUniformSlice(got, "offset", []int{2, -1})
-	if !slices.Equal(got, want) {
-		t.Errorf("integers: got: %v, want: %v", got, want)
+	if got[0] != f(-3) || got[2] != f(2) || got[3] != f(-1) {
+		t.Errorf("integer-to-float conversion: got slots (%x, %x, %x), want (%x, %x, %x)",
+			got[0], got[2], got[3], f(-3), f(2), f(-1))
 	}
-}
-
-func BenchmarkAppendUniforms(b *testing.B) {
-	s := newTestProgram(b)
-	var dst []uint32
-	b.ReportAllocs()
-	for n := range b.N {
-		dst = s.AppendUniforms(dst[:0], testUniformsMap(float32(n%2)))
+	s.PutUniformBool(got, "scale", true)
+	if got[0] != f(1) {
+		t.Errorf("bool-to-float conversion: got %x, want %x", got[0], f(1))
 	}
 }
 

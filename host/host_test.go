@@ -28,8 +28,10 @@ import (
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/host"
+	ecolor "github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
+	"github.com/ironpark/ggfx/internal/render"
 	etesting "github.com/ironpark/ggfx/internal/testing"
 	"github.com/ironpark/ggfx/vector"
 )
@@ -77,7 +79,9 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 		code := m.Run()
-		host.Terminate()
+		if err := host.Terminate(); err != nil {
+			panic(err)
+		}
 		os.Exit(code)
 	case "lifecycle":
 		// Subprocess drives Init/Terminate itself.
@@ -95,7 +99,9 @@ func TestMain(m *testing.M) {
 			panic(err)
 		}
 		code := m.Run()
-		host.Terminate()
+		if err := host.Terminate(); err != nil {
+			panic(err)
+		}
 		os.Exit(code)
 	}
 }
@@ -379,10 +385,12 @@ fn fragment(v: Vertex) -> vec4f {
 	fillBusyFrame(dst, src)
 	upload.WritePixels(uploadPixels)
 	var uniformData [128 * 4]float32
+	u := shader.NewUniforms()
 	for i := range 256 {
 		uniformData[0] = float32(i) / 255
+		u.SetSlice("data", uniformData[:])
 		dst.DrawRectShader(16, 16, shader, &ggfx.DrawRectShaderOptions{
-			Uniforms: map[string]any{"data": uniformData[:]},
+			Uniforms: u,
 		})
 	}
 	if err := f.End(); err != nil {
@@ -621,7 +629,9 @@ func TestReadPixelsLifecycleSubprocess(t *testing.T) {
 	}
 
 	// 3. After Terminate: must panic immediately.
-	host.Terminate()
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
 	expectPanic("At after Terminate", func() { _ = img.At(0, 0) })
 	expectPanic("ReadPixels after Terminate", func() { img.ReadPixels(buf) })
 }
@@ -685,7 +695,10 @@ func TestDisposeSyncBeforeFirstFrameSubprocess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginFrame: %v", err)
 	}
-	_ = f.Screen(s2, 32, 32)
+	scr, ok := f.Screen(s2, 32, 32)
+	if !ok || scr == nil {
+		t.Fatalf("Screen(32, 32) = (%v, %v), want non-nil, true", scr, ok)
+	}
 
 	// 3. Calling DisposeSync inside a frame must panic.
 	func() {
@@ -749,12 +762,281 @@ func TestDisposeSyncSingleThreadSubprocess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BeginFrame(SingleThread): %v", err)
 	}
-	scr := f.Screen(s2, 16, 16)
+	scr, ok := f.Screen(s2, 16, 16)
+	if !ok || scr == nil {
+		t.Fatalf("Screen(SingleThread, 16, 16) = (%v, %v), want non-nil, true", scr, ok)
+	}
 	scr.Fill(color.RGBA{R: 0xff, A: 0xff})
 	if err := f.End(); err != nil {
 		t.Fatalf("End(SingleThread): %v", err)
 	}
 	if err := s2.DisposeSync(); err != nil {
 		t.Fatalf("DisposeSync(SingleThread) after End: %v", err)
+	}
+}
+
+// TestLifecycleAndScreenContract verifies BC-2 and orthogonal lifecycle contracts:
+//   - Terminate before Init and repeated Terminate are idempotent and return nil.
+//   - Pre-Init deferred image ops succeed while frame/surface calls return errors.
+//   - ColorSpaceDefault resolves to ColorSpaceSRGB on all platforms (including darwin).
+//   - Frame.Screen(s, 0, 0) returns (nil, false) and restores cleanly with Kept() == false.
+//   - Negative sizes, nil/disposed Surface, and invalid/stale Frame tokens panic explicitly.
+//   - Post-Terminate driver is nil and Init/BeginFrame/Flush/NewSurface return errors.
+func TestLifecycleAndScreenContract(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	runSubprocess(t, "lifecycle", "TestLifecycleAndScreenContractSubprocess")
+}
+
+func TestLifecycleAndScreenContractSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	assertPanicContains := func(name, substr string, fn func()) {
+		t.Helper()
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatalf("%s: expected panic containing %q, got none", name, substr)
+			}
+			if !strings.Contains(fmt.Sprint(r), substr) {
+				t.Fatalf("%s: panic = %q, want substring %q", name, fmt.Sprint(r), substr)
+			}
+		}()
+		fn()
+	}
+
+	// 1. Terminate before Init is idempotent and returns nil without blocking later Init.
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("Terminate before Init: %v", err)
+	}
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("second Terminate before Init: %v", err)
+	}
+
+	// 2. Uninitialized phase: deferred CPU/image ops work, while GPU frame/surface calls fail.
+	preImg := ggfx.NewImage(8, 8)
+	defer preImg.Deallocate()
+	preImg.Fill(color.RGBA{R: 0xaa, G: 0xbb, B: 0xcc, A: 0xff})
+
+	if _, err := host.BeginFrame(); err == nil {
+		t.Fatal("BeginFrame before Init succeeded, want error")
+	}
+	if _, err := host.Flush(false); err == nil {
+		t.Fatal("Flush before Init succeeded, want error")
+	}
+	if _, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false); err == nil {
+		t.Fatal("NewSurface before Init succeeded, want error")
+	}
+
+	// 3. Init with default ColorSpace -> sRGB on all platforms (including darwin).
+	if err := host.Init(nil); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	if g := render.GraphicsDriver(); g != nil {
+		if got := g.ColorSpace(); got != ecolor.ColorSpaceSRGB {
+			t.Fatalf("ColorSpaceDefault resolved to %v, want ColorSpaceSRGB", got)
+		}
+	}
+	if _, err := newCanvasSurface(); err != nil {
+		t.Fatalf("newCanvasSurface: %v", err)
+	}
+	if err := setupGLContextIfNeeded(); err != nil {
+		t.Fatalf("setupGLContextIfNeeded: %v", err)
+	}
+
+	// Verify deferred pre-Init fill survived into the first frame.
+	f, err := host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	if err := f.End(); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	if got, want := preImg.At(1, 1).(color.RGBA), (color.RGBA{R: 0xaa, G: 0xbb, B: 0xcc, A: 0xff}); got != want {
+		t.Fatalf("pre-Init Fill pixel = %v, want %v", got, want)
+	}
+	if _, err := host.Flush(false); err != nil {
+		t.Fatalf("Flush: %v", err)
+	}
+
+	// 4. Test Frame.Screen validation panics (nil surface, invalid frame token).
+	var zeroFrame host.Frame
+	assertPanicContains("zero Frame.Screen", "outside a frame", func() {
+		_, _ = zeroFrame.Screen(nil, 16, 16)
+	})
+	assertPanicContains("stale Frame.Screen after End", "outside a frame", func() {
+		_, _ = f.Screen(nil, 16, 16)
+	})
+
+	f2, err := host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame 2: %v", err)
+	}
+	assertPanicContains("Screen nil surface", "must not be nil", func() {
+		_, _ = f2.Screen(nil, 16, 16)
+	})
+	if err := f2.End(); err != nil {
+		t.Fatalf("End 2: %v", err)
+	}
+
+	// 5. Terminate is idempotent, clears driver, and blocks subsequent Init/BeginFrame/Flush/NewSurface.
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("Terminate: %v", err)
+	}
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("second Terminate: %v", err)
+	}
+	if render.GraphicsDriver() != nil {
+		t.Fatal("render.GraphicsDriver() != nil after Terminate")
+	}
+	if !render.Terminated() {
+		t.Fatal("render.Terminated() = false after Terminate")
+	}
+	if err := host.Init(nil); err == nil {
+		t.Fatal("Init after Terminate succeeded, want error")
+	}
+	if _, err := host.BeginFrame(); err == nil {
+		t.Fatal("BeginFrame after Terminate succeeded, want error")
+	}
+	if _, err := host.Flush(false); err == nil {
+		t.Fatal("Flush after Terminate succeeded, want error")
+	}
+	if _, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false); err == nil {
+		t.Fatal("NewSurface after Terminate succeeded, want error")
+	}
+}
+
+// TestScreenMinimizeRestoreAndPanics exercises host.Frame.Screen(0, 0) -> restore and
+// negative / disposed surface panics using an OpenGL surface in a dedicated subprocess.
+func TestScreenMinimizeRestoreAndPanics(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	runSubprocess(t, "lifecycle", "TestScreenMinimizeRestoreAndPanicsSubprocess")
+}
+
+func TestScreenMinimizeRestoreAndPanicsSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := host.Init(&host.Options{GraphicsLibrary: host.GraphicsLibraryOpenGL}); err != nil {
+		t.Skipf("OpenGL driver unavailable: %v", err)
+	}
+	defer func() {
+		if err := host.Terminate(); err != nil {
+			t.Errorf("Terminate: %v", err)
+		}
+	}()
+	if err := setupGLContextIfNeeded(); err != nil {
+		t.Skipf("headless OpenGL context unavailable: %v", err)
+	}
+
+	s, err := host.NewSurface(host.GLWindow{Context: noopGLPresenter{}}, false)
+	if err != nil {
+		t.Fatalf("NewSurface: %v", err)
+	}
+
+	// Frame 1: normal 32x32 screen.
+	f, err := host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame 1: %v", err)
+	}
+	scr1, ok := f.Screen(s, 32, 32)
+	if !ok || scr1 == nil {
+		t.Fatalf("Screen(32, 32) = (%v, %v), want non-nil, true", scr1, ok)
+	}
+	scr1.Fill(color.RGBA{R: 0xff, A: 0xff})
+	if err := f.End(); err != nil {
+		t.Fatalf("End 1: %v", err)
+	}
+	if _, err := host.Flush(false); err != nil {
+		t.Fatalf("Flush 1: %v", err)
+	}
+
+	// Frame 2: minimized (0, 0), (0, 32), (32, 0) all return (nil, false).
+	f, err = host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame 2: %v", err)
+	}
+	for _, sz := range [][2]int{{0, 0}, {0, 32}, {32, 0}} {
+		got, ok := f.Screen(s, sz[0], sz[1])
+		if ok || got != nil {
+			t.Fatalf("Screen(%d, %d) = (%v, %v), want (nil, false)", sz[0], sz[1], got, ok)
+		}
+		if s.Kept() {
+			t.Fatalf("Kept() after Screen(%d, %d) = true, want false", sz[0], sz[1])
+		}
+	}
+	// Negative sizes must panic.
+	for _, sz := range [][2]int{{-1, 32}, {32, -1}, {-4, -4}} {
+		func(w, h int) {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("Screen(%d, %d): expected panic, got none", w, h)
+				}
+				if !strings.Contains(fmt.Sprint(r), "non-negative") {
+					t.Fatalf("Screen(%d, %d): panic = %q, want 'non-negative'", w, h, fmt.Sprint(r))
+				}
+			}()
+			_, _ = f.Screen(s, w, h)
+		}(sz[0], sz[1])
+	}
+	if err := f.End(); err != nil {
+		t.Fatalf("End 2: %v", err)
+	}
+	if _, err := host.Flush(false); err != nil {
+		t.Fatalf("Flush 2: %v", err)
+	}
+
+	// Frame 3: restore to 32x32 returns the kept ggfx.Image with Kept() == false.
+	f, err = host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame 3: %v", err)
+	}
+	scr3, ok := f.Screen(s, 32, 32)
+	if !ok || scr3 == nil {
+		t.Fatalf("Screen(32, 32) restore = (%v, %v), want non-nil, true", scr3, ok)
+	}
+	if scr3 != scr1 {
+		t.Fatalf("Screen(32, 32) after minimize replaced screen image, want preserved same-size screen")
+	}
+	if s.Kept() {
+		t.Fatal("Kept() on restore frame = true, want false")
+	}
+	if err := f.End(); err != nil {
+		t.Fatalf("End 3: %v", err)
+	}
+	if err := s.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync: %v", err)
+	}
+
+	// Frame 4: disposed Surface panics on Screen.
+	f, err = host.BeginFrame()
+	if err != nil {
+		t.Fatalf("BeginFrame 4: %v", err)
+	}
+	func() {
+		defer func() {
+			r := recover()
+			if r == nil {
+				t.Fatal("Screen on disposed Surface: expected panic, got none")
+			}
+			if !strings.Contains(fmt.Sprint(r), "already disposed") {
+				t.Fatalf("Screen on disposed Surface: panic = %q, want 'already disposed'", fmt.Sprint(r))
+			}
+		}()
+		_, _ = f.Screen(s, 32, 32)
+	}()
+	if err := f.End(); err != nil {
+		t.Fatalf("End 4: %v", err)
 	}
 }

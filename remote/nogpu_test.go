@@ -28,7 +28,11 @@ import (
 // run on a machine without one.
 func TestNoGPUDevice(t *testing.T) {
 	frame(t, true, func(f host.Frame) {
-		f.Screen(surface, 16, 16).Fill(color.White)
+		scr, ok := f.Screen(surface, 16, 16)
+		if !ok {
+			t.Fatal("Screen(16, 16) returned ok=false")
+		}
+		scr.Fill(color.White)
 	})
 	if d := gpuDriverUsed(); d != "" {
 		t.Errorf("the process made a %s device", d)

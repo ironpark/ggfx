@@ -64,7 +64,7 @@ var _ [GraphicsLibraryAuto]int = [0]int{}
 type ColorSpace int
 
 const (
-	// ColorSpaceDefault represents the default color space.
+	// ColorSpaceDefault represents the default color space (sRGB on all platforms).
 	ColorSpaceDefault ColorSpace = iota
 
 	// ColorSpaceSRGB represents the sRGB color space (https://en.wikipedia.org/wiki/SRGB).

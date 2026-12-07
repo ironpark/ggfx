@@ -25,12 +25,12 @@ fn fragment(v: Vertex) -> vec4f {
 
 ```go
 s, err := ggfx.NewShader([]byte(src))
-op := &ggfx.DrawRectShaderOptions{}
-op.Uniforms = map[string]any{
-	"center": []float32{8, 8},
-	"radius": 6.0,
-	"tint":   []float32{1, 0, 0, 1},
-}
+u := s.NewUniforms()
+u.SetSlice("center", []float32{8, 8})
+u.Set("radius", float32(6))
+u.SetSlice("tint", []float32{1, 0, 0, 1})
+
+op := &ggfx.DrawRectShaderOptions{Uniforms: u}
 op.Images[0] = img
 dst.DrawRectShader(16, 16, s, op)
 ```
@@ -51,18 +51,44 @@ Do not declare `@vertex` or `@fragment` entry points; the prelude owns them.
 
 ## Uniforms
 
-Declare at most one uniform variable, at `@group(1) @binding(0)`. Its struct
-members are the keys of `Uniforms` on the draw options. A value may be a Go
-number, bool, or a slice or array of them; slices are flattened in WGSL
-order: vector components, matrix columns then rows, array elements. A
-member missing from the map is zero. A member that does not exist in the
-shader is ignored. A value with the wrong number of elements panics.
+Declare at most one uniform variable, at `@group(1) @binding(0)`. `Shader.NewUniforms`
+returns a zeroed `*ggfx.Uniforms` block laid out as the shader reads it, and its typed setters
+write each value directly into the block with no map lookup or reflection. Pass the block via
+`DrawRectShaderOptions.Uniforms` or `DrawTrianglesShaderOptions.Uniforms`.
 
-The variable may also be a bare vector, matrix or array; its key is the
-variable's name.
+```go
+u := s.NewUniforms()
+u.SetSlice("center", []float32{8, 8})
+u.Set("radius", float32(6))
+u.SetSlice("tint", []float32{1, 0, 0, 1})
 
-`bool` is not a host-shareable WGSL type; use `i32` or `u32` and pass a Go
-bool, which becomes 0 or 1.
+op := &ggfx.DrawRectShaderOptions{Uniforms: u}
+op.Images[0] = img
+dst.DrawRectShader(16, 16, s, op)
+```
+
+Its struct members (or the variable name itself for a bare vector, matrix, or array) are the
+names passed to the setters:
+
+- `Set` writes one scalar (`int`, `int32`, `uint32`, `float32`, or `float64`).
+- `SetSlice` writes a slice flattened in WGSL order: vector components, matrix columns then
+  rows, array elements.
+- `SetBool` writes a Go `bool` as `0` or `1` (`bool` is not host-shareable in WGSL; declare
+  `i32` or `u32` in the shader).
+- `Reset` zeroes every uniform in the block.
+
+Rules and guarantees:
+
+- An integer or a `bool` converts to a float uniform; passing a float for an integer uniform
+  panics.
+- A value stays in the block until it is set again or `Reset` is called. A member never set is
+  zero.
+- Passing `options == nil` or `options.Uniforms == nil` for a shader that declares a uniform
+  block supplies all-zero values for every declared uniform.
+- A name the shader does not declare, a value with the wrong number of elements, or drawing
+  with another shader's `*Uniforms` block panics.
+- A draw copies the block before it returns, so the block may be mutated for the next draw
+  right away. A `*Uniforms` block is not safe for concurrent use.
 
 ### Size and nesting limits
 
@@ -89,38 +115,6 @@ enforce strict portability and codegen limits:
   aggregate, and at most 1 MiB (and 1,048,576 scalar elements) combined across a
   module.
 - Composite struct/array nesting depth: at most 32.
-
-### Uniform blocks
-
-A draw repeated every frame can fill a `Uniforms` block instead of a map.
-`Shader.NewUniforms` returns a zeroed block laid out as the shader reads it,
-and its setters write each value into it at once, so a draw neither builds
-a map nor reflects on its values.
-
-```go
-u := s.NewUniforms()
-u.SetSlice("center", []float32{8, 8})
-u.Set("radius", float32(6))
-u.SetSlice("tint", []float32{1, 0, 0, 1})
-
-op := &ggfx.DrawRectShaderOptions{UniformBlock: u}
-op.Images[0] = img
-dst.DrawRectShader(16, 16, s, op)
-```
-
-`Set` takes one scalar, `SetSlice` a flattened slice as above, and
-`SetBool` a Go bool. The scalar types are `int`, `int32`, `uint32`,
-`float32` and `float64`, converted as the map converts them. A block
-differs from the map in these ways:
-
-- A value stays in the block until it is set again or `Reset` is called.
-  A member never set is zero.
-- A name the shader does not declare panics, since the block belongs to
-  one shader. Drawing with another shader's block panics too.
-- Specifying both `Uniforms` and `UniformBlock` panics.
-
-A draw copies the block before it returns, so the block may be changed for
-the next draw right away. A block is not safe for concurrent use.
 
 ## Source images
 

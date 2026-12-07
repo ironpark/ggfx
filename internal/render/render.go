@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"image"
+	"runtime"
 	"sync"
 	"sync/atomic"
 
@@ -40,11 +41,18 @@ var (
 	// options are what Init was given, kept for a driver NewSurface creates.
 	options Options
 
-	// state is where the renderer is in its life: before Init, running, or terminated.
-	state atomic.Int32
+	// Orthogonal lifecycle axes:
+	//  1. state: process lifecycle phase (phaseUninitialized -> phaseRunning -> phaseTerminating -> phaseTerminated).
+	//  2. deviceReady: whether the graphics driver and its required context (e.g. WebGL canvas,
+	//     desktop OpenGL drawing context) are ready for frame/GPU operations.
+	//  3. inFrame: whether a frame is currently open between BeginFrame and EndFrame.
+	state       atomic.Int32
+	deviceReady atomic.Bool
+	inFrame     atomic.Bool
 
-	// lifecycleM serializes teardown (Terminate) against synchronous between-frame reads and Trim
-	// so no admitted read or trim overlaps render-thread shutdown or driver Close.
+	// lifecycleM is the outermost lifecycle lock serializing Init/Terminate/SetGLContext against
+	// synchronous between-frame reads, Trim, DrainDisposals, and driver queries. Callbacks and
+	// main-thread dispatches must never wait on lifecycleM.
 	lifecycleM sync.RWMutex
 
 	// stopRenderThread stops the render thread Init started, and renderThreadDone is closed
@@ -59,9 +67,15 @@ var (
 )
 
 const (
-	stateNew int32 = iota
-	stateRunning
-	stateTerminated
+	phaseUninitialized int32 = iota
+	phaseRunning
+	phaseTerminating
+	phaseTerminated
+
+	// Package-internal aliases used by external.go.
+	stateNew        = phaseUninitialized
+	stateRunning    = phaseRunning
+	stateTerminated = phaseTerminated
 )
 
 func init() {
@@ -101,7 +115,13 @@ type Options struct {
 // In the browser, the driver is created by the first NewSurface instead, for the canvas it is
 // given.
 func Init(o *Options) error {
-	if state.Load() != stateNew {
+	lifecycleM.Lock()
+	defer lifecycleM.Unlock()
+
+	if p := state.Load(); p != phaseUninitialized {
+		if p == phaseTerminating || p == phaseTerminated {
+			return errors.New("render: Init cannot be called after Terminate")
+		}
 		return errors.New("render: Init is called twice")
 	}
 	g, lib, err := newGraphicsDriver(o.GraphicsLibrary, o)
@@ -124,55 +144,90 @@ func Init(o *Options) error {
 			graphicscommand.LoopRenderThread(ctx)
 		}()
 	}
-	state.Store(stateRunning)
+	state.Store(phaseRunning)
 	return nil
 }
 
-// setDriver makes g the graphics driver.
+// setDriver makes g the graphics driver. Caller must hold lifecycleM.Lock.
 func setDriver(g graphicsdriver.Graphics) {
 	if r, ok := g.(graphicsdriver.MainThreadRunner); ok && options.MainThread != nil {
 		r.SetMainThreadRunner(options.MainThread)
 	}
 	driver = g
+	// Desktop OpenGL is not device-ready until SetGLContext binds its drawing context.
+	// WebGL creates its driver from the first canvas surface and needs no SetGLContext.
+	if _, needsGLContext := g.(graphicsdriver.GLContextSetter); !needsGLContext || runtime.GOOS == "js" {
+		deviceReady.Store(true)
+	}
 }
 
-// Terminate waits for the queued graphics commands to run and stops the render thread. Nothing
-// is rendered after it. A window system calls it before it destroys the context or the windows
-// the commands draw to.
-// Terminate does nothing before Init or when called again.
-func Terminate() {
+// Terminate drains queued commands and disposals, closes the graphics driver, and stops the
+// render thread. Nothing is rendered after it. A window system calls it before it destroys the
+// context or the windows the commands draw to.
+//
+// Terminate is idempotent: calling it before Init or more than once returns nil.
+func Terminate() error {
 	lifecycleM.Lock()
 	defer lifecycleM.Unlock()
 
-	if !state.CompareAndSwap(stateRunning, stateTerminated) {
-		return
+	if !state.CompareAndSwap(phaseRunning, phaseTerminating) {
+		return nil
+	}
+
+	var errs []error
+	if inFrame.Swap(false) {
+		if err := atlas.EndFrame(driver); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if driver != nil {
+		if err := atlas.DrainDisposals(driver); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	graphicscommand.Terminate()
+	if c, ok := driver.(graphicsdriver.Closer); ok {
+		if err := c.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	if stopRenderThread != nil {
 		stopRenderThread()
 		<-renderThreadDone
+		stopRenderThread = nil
+		renderThreadDone = nil
 	}
-	if c, ok := driver.(graphicsdriver.Closer); ok {
-		_ = c.Close()
-	}
+	driver = nil
+	deviceReady.Store(false)
+	state.Store(phaseTerminated)
+	return errors.Join(errs...)
 }
 
-// Terminated reports whether Terminate was called.
+// Terminated reports whether Terminate has completed.
 func Terminated() bool {
-	return state.Load() == stateTerminated
+	return state.Load() == phaseTerminated
 }
 
 // SetGLContext sets the OpenGL context everything is drawn in on the desktop. It shares objects
 // with every surface's context and is never presented. A window system that uses OpenGL creates
 // it after Init, with what IsOpenGLES reports, and sets it before the first frame.
 func SetGLContext(c interface{ MakeContextCurrent() error }) {
+	lifecycleM.Lock()
+	defer lifecycleM.Unlock()
+
+	if state.Load() != phaseRunning {
+		return
+	}
 	if setter, ok := driver.(graphicsdriver.GLContextSetter); ok {
 		setter.SetDrawingContext(c)
+		deviceReady.Store(c != nil)
 	}
 }
 
-// GraphicsDriver returns the graphics driver, or nil before Init.
+// GraphicsDriver returns the graphics driver, or nil before Init or after Terminate.
 func GraphicsDriver() graphicsdriver.Graphics {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
 	return driver
 }
 
@@ -193,21 +248,27 @@ func DriverImplementation() string {
 // IsOpenGLES reports whether the OpenGL driver draws with OpenGL ES, which decides the context a
 // window system creates for it. It is false for the other drivers.
 func IsOpenGLES() bool {
+	lifecycleM.RLock()
 	g, ok := driver.(graphicsdriver.ESReporter)
+	lifecycleM.RUnlock()
 	return ok && g.IsES()
 }
 
 // SupportsDirectComposition reports whether the DirectX driver presents through
 // DirectComposition, so that a window can be created without a redirection surface (#3489).
 func SupportsDirectComposition() bool {
+	lifecycleM.RLock()
 	d, ok := driver.(graphicsdriver.DirectCompositionReporter)
+	lifecycleM.RUnlock()
 	return ok && d.SupportsDirectComposition()
 }
 
 // Occluded reports whether the last present went to a swap chain nothing of which is visible,
 // and so returned without waiting for the display.
 func Occluded() bool {
+	lifecycleM.RLock()
 	o, ok := driver.(graphicsdriver.OcclusionReporter)
+	lifecycleM.RUnlock()
 	return ok && o.IsOccluded()
 }
 
@@ -215,6 +276,15 @@ func Occluded() bool {
 // surface whose screen was drawn to when present is set. It ends a frame: it advances the frame
 // clock, recent.Now, and runs the frame sweepers.
 func Flush(present bool) error {
+	if state.Load() != phaseRunning {
+		return errors.New("render: Flush is called before Init or after Terminate")
+	}
+	if !deviceReady.Load() || driver == nil {
+		return errors.New("render: graphics device is not ready")
+	}
+	if inFrame.Load() {
+		panic("render: Flush is called inside a frame")
+	}
 	sweep(recent.Advance())
 	if err := atlas.FlushCommands(driver, present); err != nil {
 		return err
@@ -229,8 +299,11 @@ func DrainDisposals() error {
 	lifecycleM.RLock()
 	defer lifecycleM.RUnlock()
 
-	if state.Load() != stateRunning {
+	if state.Load() != phaseRunning {
 		return nil
+	}
+	if inFrame.Load() {
+		panic("render: inFrame must be false in DrainDisposals")
 	}
 	err := atlas.DrainDisposals(driver)
 	if err != nil {
@@ -246,8 +319,11 @@ func Trim() error {
 	lifecycleM.RLock()
 	defer lifecycleM.RUnlock()
 
-	if state.Load() != stateRunning {
+	if state.Load() != phaseRunning {
 		return nil
+	}
+	if inFrame.Load() {
+		panic("render: Trim must be called outside a frame")
 	}
 
 	drainErr := atlas.DrainForTrim(driver)
@@ -317,10 +393,21 @@ func drainError() error {
 // when BeginFrame succeeded. BeginFrame returns the error a read of pixels ran into, as the read
 // itself cannot.
 func BeginFrame() error {
+	if state.Load() != phaseRunning {
+		return errors.New("render: BeginFrame is called before Init or after Terminate")
+	}
+	if !deviceReady.Load() || driver == nil {
+		return errors.New("render: graphics device is not ready")
+	}
+	if inFrame.Load() {
+		panic("render: BeginFrame is called while already in a frame")
+	}
 	if err := atlas.BeginFrame(driver); err != nil {
 		return err
 	}
+	inFrame.Store(true)
 	if err := drainError(); err != nil {
+		inFrame.Store(false)
 		return errors.Join(err, atlas.EndFrame(driver))
 	}
 	return nil
@@ -334,12 +421,24 @@ func DiscardDeferred() {
 
 // EndFrame ends the frame BeginFrame began.
 func EndFrame() error {
+	if state.Load() != phaseRunning {
+		return errors.New("render: EndFrame is called before Init or after Terminate")
+	}
+	if !inFrame.Swap(false) {
+		panic("render: EndFrame is called outside a frame")
+	}
 	return atlas.EndFrame(driver)
 }
 
 // FinishForcedFrame waits for a frame drawn and flushed while the main thread was blocked, as in
 // a live resize on macOS, to be presented.
 func FinishForcedFrame() error {
+	if state.Load() != phaseRunning {
+		return errors.New("render: FinishForcedFrame is called before Init or after Terminate")
+	}
+	if !deviceReady.Load() || driver == nil {
+		return errors.New("render: graphics device is not ready")
+	}
 	return graphicscommand.FinishForcedFrame(driver)
 }
 
@@ -347,13 +446,13 @@ func readPixels(img *Image, pixels []byte, region image.Rectangle) error {
 	lifecycleM.RLock()
 	defer lifecycleM.RUnlock()
 
-	if state.Load() != stateRunning {
+	if state.Load() != phaseRunning {
 		panic("render: ReadPixels cannot be called before Init or after Terminate")
 	}
 	if loadError() != nil {
 		return nil
 	}
-	if driver == nil || !atlas.Inited() {
+	if !deviceReady.Load() || driver == nil || !atlas.Inited() {
 		return errors.New("render: graphics driver is not initialized")
 	}
 	return img.readPixels(pixels, region)
@@ -363,13 +462,13 @@ func readPixel(img *Image, x, y int) ([4]byte, error) {
 	lifecycleM.RLock()
 	defer lifecycleM.RUnlock()
 
-	if state.Load() != stateRunning {
+	if state.Load() != phaseRunning {
 		panic("render: ReadPixels cannot be called before Init or after Terminate")
 	}
 	if loadError() != nil {
 		return [4]byte{}, nil
 	}
-	if driver == nil || !atlas.Inited() {
+	if !deviceReady.Load() || driver == nil || !atlas.Inited() {
 		return [4]byte{}, errors.New("render: graphics driver is not initialized")
 	}
 	return img.readPixel(x, y)

@@ -59,7 +59,9 @@ func remoteScene(dst, src *ggfx.Image, sh *ggfx.Shader, n int) {
 	dst.DrawImage(src.SubImage(image.Rect(2, 1, 9, 6)).(*ggfx.Image), op)
 	vector.FillCircle(dst, 120, 60, 25+float32(5*n), color.RGBA{0xc0, 0x10, 0x30, 0xc0}, true)
 	vector.StrokeLine(dst, 5, 110, 198, float32(20+40*n), 3, color.RGBA{0, 0xff, 0, 0xff}, true)
-	sop := &ggfx.DrawRectShaderOptions{Uniforms: map[string]any{"Tint": []float32{1, 0.5, 0.25, 1}}}
+	u := sh.NewUniforms()
+	u.SetSlice("Tint", []float32{1, 0.5, 0.25, 1})
+	sop := &ggfx.DrawRectShaderOptions{Uniforms: u}
 	sop.GeoM.Translate(float64(60+n), 70)
 	dst.DrawRectShader(31, 23, sh, sop)
 }
@@ -138,7 +140,11 @@ func recordRemote(path string) error {
 		if err != nil {
 			return err
 		}
-		remoteScene(fr.Screen(s, remoteW, remoteH), src, sh, n)
+		scr, ok := fr.Screen(s, remoteW, remoteH)
+		if !ok {
+			return fmt.Errorf("rendertest: Screen(%d, %d) returned ok=false", remoteW, remoteH)
+		}
+		remoteScene(scr, src, sh, n)
 		if err := fr.End(); err != nil {
 			return err
 		}

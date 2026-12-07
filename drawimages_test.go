@@ -16,9 +16,11 @@ package ggfx_test
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/ironpark/ggfx"
@@ -323,6 +325,125 @@ func TestDrawTrianglesMipmapClampToZeroSubImage(t *testing.T) {
 	})
 	if got := dst.At(4, 4).(color.RGBA); got != red {
 		t.Errorf("dst.At(4, 4) = %v, want %v", got, red)
+	}
+}
+
+// TestDrawImagesAtomicPreValidation verifies that DrawImages validates every entry before drawing
+// any of them (including in the mipmap fallback path), so a nil or disposed entry later in the
+// slice never leaves earlier entries partially rendered.
+func TestDrawImagesAtomicPreValidation(t *testing.T) {
+	valid := ggfx.NewImage(16, 16)
+	defer valid.Deallocate()
+	valid.Fill(color.RGBA{R: 0xff, A: 0xff})
+
+	disposed := &ggfx.Image{}
+
+	var shrinkGeo ggfx.GeoM
+	shrinkGeo.Scale(0.25, 0.25)
+
+	cases := []struct {
+		name  string
+		draws []ggfx.ImageDraw
+		opts  *ggfx.DrawImageOptions
+		want  string
+	}{
+		{
+			name:  "second entry nil",
+			draws: []ggfx.ImageDraw{{Image: valid}, {Image: nil}},
+			want:  "draws[1].Image to DrawImages must not be nil",
+		},
+		{
+			name:  "second entry disposed",
+			draws: []ggfx.ImageDraw{{Image: valid}, {Image: disposed}},
+			want:  "draws[1].Image to DrawImages must not be disposed",
+		},
+		{
+			name:  "mipmap fallback with second entry nil",
+			draws: []ggfx.ImageDraw{{Image: valid}, {Image: nil}},
+			opts:  &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
+			want:  "draws[1].Image to DrawImages must not be nil",
+		},
+		{
+			name:  "mipmap fallback with second entry disposed",
+			draws: []ggfx.ImageDraw{{Image: valid}, {Image: disposed}},
+			opts:  &ggfx.DrawImageOptions{GeoM: shrinkGeo, Filter: ggfx.FilterLinear},
+			want:  "draws[1].Image to DrawImages must not be disposed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dst := ggfx.NewImage(16, 16)
+			defer dst.Deallocate()
+
+			var panicked any
+			func() {
+				defer func() { panicked = recover() }()
+				dst.DrawImages(tc.draws, tc.opts)
+			}()
+			if panicked == nil {
+				t.Fatalf("expected panic containing %q, got none", tc.want)
+			}
+			if !strings.Contains(fmt.Sprint(panicked), tc.want) {
+				t.Fatalf("panic = %q, want substring %q", fmt.Sprint(panicked), tc.want)
+			}
+			// Destination must remain completely transparent (no partial render of entry 0).
+			if got := dst.At(2, 2).(color.RGBA); got != (color.RGBA{}) {
+				t.Fatalf("partial render occurred before panic: dst.At(2, 2) = %v, want transparent", got)
+			}
+		})
+	}
+}
+
+func TestDrawValidationPanics(t *testing.T) {
+	dst := ggfx.NewImage(8, 8)
+	defer dst.Deallocate()
+	src := ggfx.NewImage(8, 8)
+	defer src.Deallocate()
+	sh, err := ggfx.NewShader([]byte(`fn fragment(v: Vertex) -> vec4f { return v.color; }`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh.Dispose()
+
+	vs := []ggfx.Vertex{{DstX: 0, DstY: 0}, {DstX: 8, DstY: 0}, {DstX: 0, DstY: 8}}
+	is := []uint16{0, 1, 2}
+
+	cases := []struct {
+		name string
+		want string
+		fn   func()
+	}{
+		{"DrawImage nil", "must not be nil", func() { dst.DrawImage(nil, nil) }},
+		{"DrawImage invalid filter negative", "invalid Filter", func() { dst.DrawImage(src, &ggfx.DrawImageOptions{Filter: ggfx.Filter(-1)}) }},
+		{"DrawImage invalid filter high", "invalid Filter", func() { dst.DrawImage(src, &ggfx.DrawImageOptions{Filter: ggfx.Filter(99)}) }},
+		{"DrawImages invalid filter", "invalid Filter", func() {
+			dst.DrawImages([]ggfx.ImageDraw{{Image: src}}, &ggfx.DrawImageOptions{Filter: ggfx.Filter(99)})
+		}},
+		{"DrawTriangles invalid filter", "invalid Filter", func() { dst.DrawTriangles(vs, is, src, &ggfx.DrawTrianglesOptions{Filter: ggfx.Filter(-1)}) }},
+		{"DrawTriangles invalid address", "invalid Address", func() { dst.DrawTriangles(vs, is, src, &ggfx.DrawTrianglesOptions{Address: ggfx.Address(99)}) }},
+		{"DrawRectShader nil shader", "must not be nil", func() { dst.DrawRectShader(8, 8, nil, nil) }},
+		{"DrawTrianglesShader nil shader", "must not be nil", func() { dst.DrawTrianglesShader(vs, is, nil, nil) }},
+		{"DrawTrianglesShader invalid DepthFunc", "invalid DepthFunc", func() {
+			dst.DrawTrianglesShader(vs, is, sh, &ggfx.DrawTrianglesShaderOptions{DepthTest: ggfx.DepthFunc(99)})
+		}},
+		{"DrawTrianglesShader invalid CullMode", "invalid CullMode", func() {
+			dst.DrawTrianglesShader(vs, is, sh, &ggfx.DrawTrianglesShaderOptions{CullMode: ggfx.CullMode(99)})
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Fatalf("%s: expected panic containing %q, got none", tc.name, tc.want)
+				}
+				if !strings.Contains(fmt.Sprint(r), tc.want) {
+					t.Fatalf("%s: panic = %q, want substring %q", tc.name, fmt.Sprint(r), tc.want)
+				}
+			}()
+			tc.fn()
+		})
 	}
 }
 

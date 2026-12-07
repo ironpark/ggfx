@@ -34,10 +34,9 @@
 //	// make screen an unmanaged image of w by h, unless it is one already
 //	result, err := replayer.Replay(batch, screen)
 //
-// Each [host.Flush] automatically advances every live Replayer's retirement epoch by one host
-// frame (see [Replayer.Retire]). Viewers that end or present frames without calling [host.Flush]
-// must call [Replayer.Retire] explicitly after each frame so disposed resources and staged uploads
-// are released from the Replayer's [Limits] budget.
+// Each completed [host.Flush] automatically advances every live Replayer's retirement epoch by one
+// host frame so disposed resources and staged uploads are released from the Replayer's [Limits]
+// budget after the two-epoch retirement window.
 //
 // The screen image is the viewer's: it keeps the last frame when the app restarts, and a new app
 // draws over it. How the batches travel is the Transport's business; the wire format is
@@ -99,13 +98,11 @@ const (
 //     alignment/padding, vertex/index buffer uploads, and uniform uploads).
 //
 // Disposed resources and upload payloads remain charged for a two-flush retirement delay.
-// [host.Flush] advances the retirement epoch automatically for every live Replayer; callers not
-// driving frames through [host.Flush] must call [Replayer.Retire] once after each ended or
-// presented host frame. This two-flush window approximates but does not prove backend GPU
-// reclamation (for example, D3D12 frees a frame slot's deferred objects only when that slot comes
-// round again, and Metal holds unfinished command-buffer generations until the GPU signals
-// completion). Until Retire is called, disposed resources remain charged so a host that never
-// calls Retire fails closed; [Replayer.Dispose] releases all charges immediately.
+// Completed host frames ([host.Flush]) advance the retirement epoch automatically for every live
+// Replayer. This two-flush window approximates but does not prove backend GPU reclamation (for
+// example, D3D12 frees a frame slot's deferred objects only when that slot comes round again, and
+// Metal holds unfinished command-buffer generations until the GPU signals completion).
+// [Replayer.Dispose] releases all charges immediately.
 //
 // In addition to these limits, a Replayer may lazily allocate at most one internal 16×16 RGBA8
 // placeholder texture to bind for shader source slots left unbound by a draw. This fixed
@@ -272,20 +269,6 @@ func (p *Replayer) Limits() Limits {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return p.r.Limits()
-}
-
-// Retire advances p's retirement epoch by one host flush, crediting charges for resources disposed
-// and upload payloads staged since the call before last (a two-flush delay). This two-flush window
-// approximates but does not prove backend GPU reclamation.
-//
-// [host.Flush] calls Retire automatically on every live Replayer after each flushed frame. Callers
-// that drive frames without [host.Flush] must call Retire explicitly once after each ended or
-// presented host frame; otherwise disposed resources remain charged against [Limits] and
-// subsequent replays eventually fail closed.
-func (p *Replayer) Retire() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.r.Retire()
 }
 
 // ScreenSize parses batch's header and validates its screen size against the local graphics

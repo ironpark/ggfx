@@ -52,7 +52,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	code := m.Run()
-	host.Terminate()
+	if err := host.Terminate(); err != nil {
+		panic(err)
+	}
 	os.Exit(code)
 }
 

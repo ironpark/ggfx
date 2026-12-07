@@ -36,7 +36,7 @@ func initDriver() error {
 	}
 	c, err := etesting.NewGLContext()
 	if err != nil {
-		host.Terminate()
+		_ = host.Terminate()
 		return err
 	}
 	host.SetGLContext(c)

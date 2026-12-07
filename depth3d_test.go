@@ -422,12 +422,12 @@ fn fragment(v: Fragment3D) -> vec4f {
 				dst.Clear()
 				dst.ClearDepth(1.0)
 				dst.DrawTrianglesShader(vs, is, s, &ggfx.DrawTrianglesShaderOptions{
-					Blend:        ggfx.BlendCopy,
-					DepthTest:    ggfx.DepthLess,
-					DepthWrite:   true,
-					CullMode:     ggfx.CullBack,
-					Images:       [4]*ggfx.Image{src},
-					UniformBlock: u,
+					Blend:      ggfx.BlendCopy,
+					DepthTest:  ggfx.DepthLess,
+					DepthWrite: true,
+					CullMode:   ggfx.CullBack,
+					Images:     [4]*ggfx.Image{src},
+					Uniforms:   u,
 				})
 
 				red := color.RGBA{R: 0xff, A: 0xff}
@@ -463,11 +463,11 @@ fn fragment(v: Fragment3D) -> vec4f {
 				dst.ClearDepth(1.0)
 				u.Set("use_clamp", uint32(0))
 				dst.DrawTrianglesShader(wrapVs, is, s, &ggfx.DrawTrianglesShaderOptions{
-					Blend:        ggfx.BlendCopy,
-					DepthTest:    ggfx.DepthLess,
-					DepthWrite:   true,
-					Images:       [4]*ggfx.Image{src},
-					UniformBlock: u,
+					Blend:      ggfx.BlendCopy,
+					DepthTest:  ggfx.DepthLess,
+					DepthWrite: true,
+					Images:     [4]*ggfx.Image{src},
+					Uniforms:   u,
 				})
 				if got := dst.At(sz.X/2, sz.Y/2).(color.RGBA); !sameColors(got, red, 2) {
 					t.Errorf("sample_src0 repeat(1.25,1.25): got %v, want %v", got, red)
@@ -477,11 +477,11 @@ fn fragment(v: Fragment3D) -> vec4f {
 				dst.ClearDepth(1.0)
 				u.Set("use_clamp", uint32(1))
 				dst.DrawTrianglesShader(wrapVs, is, s, &ggfx.DrawTrianglesShaderOptions{
-					Blend:        ggfx.BlendCopy,
-					DepthTest:    ggfx.DepthLess,
-					DepthWrite:   true,
-					Images:       [4]*ggfx.Image{src},
-					UniformBlock: u,
+					Blend:      ggfx.BlendCopy,
+					DepthTest:  ggfx.DepthLess,
+					DepthWrite: true,
+					Images:     [4]*ggfx.Image{src},
+					Uniforms:   u,
 				})
 				if got := dst.At(sz.X/2, sz.Y/2).(color.RGBA); !sameColors(got, yellow, 2) {
 					t.Errorf("sample_src0_clamp(1.25,1.25): got %v, want %v", got, yellow)
@@ -491,10 +491,10 @@ fn fragment(v: Fragment3D) -> vec4f {
 				dst.Clear()
 				dst.ClearDepth(1.0)
 				dst.DrawTrianglesShader(vs, is, s, &ggfx.DrawTrianglesShaderOptions{
-					Blend:        ggfx.BlendCopy,
-					DepthTest:    ggfx.DepthLess,
-					DepthWrite:   true,
-					UniformBlock: u,
+					Blend:      ggfx.BlendCopy,
+					DepthTest:  ggfx.DepthLess,
+					DepthWrite: true,
+					Uniforms:   u,
 				})
 				wantNoTex := color.RGBA{R: 0x80, G: 0x40, B: 0xbf, A: 0xff}
 				if got := dst.At(sz.X/2, sz.Y/2).(color.RGBA); !sameColors(got, wantNoTex, 2) {
@@ -853,5 +853,54 @@ func Test3DDepthImageMemoryAccounting(t *testing.T) {
 	}
 	if got := afterDepth.Isolated.Bytes - before.Isolated.Bytes; got != wantDelta {
 		t.Errorf("Isolated.Bytes delta = %d, want %d (RGBA8+D32F for %dx%d)", got, wantDelta, iw, ih)
+	}
+}
+
+// Test3DZeroCopyVerticesSafeOnImmediateReuse verifies that passing 3D vertices without the initial
+// scratch copy neither mutates the caller's slice nor breaks immediate mutation/reuse after return.
+func Test3DZeroCopyVerticesSafeOnImmediateReuse(t *testing.T) {
+	const w, h = 16, 16
+	dst0 := ggfx.NewImageWithOptions(image.Rect(0, 0, w, h), &ggfx.NewImageOptions{Depth: true})
+	defer dst0.Deallocate()
+	dst1 := ggfx.NewImageWithOptions(image.Rect(0, 0, w, h), &ggfx.NewImageOptions{Depth: true})
+	defer dst1.Deallocate()
+
+	s, err := ggfx.NewShader3D([]byte(passthrough3DShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Dispose()
+
+	vs, is := makeQuad3D(-1, -1, 1, 1, 0.5, [4]float32{1, 0, 0, 1})
+	orig := append([]ggfx.Vertex(nil), vs...)
+	op := &ggfx.DrawTrianglesShaderOptions{
+		Blend:      ggfx.BlendCopy,
+		DepthTest:  ggfx.DepthLess,
+		DepthWrite: true,
+	}
+
+	dst0.ClearDepth(1.0)
+	dst0.DrawTrianglesShader(vs, is, s, op)
+
+	// Caller's vertices must be untouched.
+	for k := range vs {
+		if vs[k] != orig[k] {
+			t.Fatalf("caller vertices[%d] mutated: got %+v, want %+v", k, vs[k], orig[k])
+		}
+	}
+
+	// Mutate the same vertex slice immediately to green and draw to dst1.
+	for k := range vs {
+		vs[k].ColorR = 0
+		vs[k].ColorG = 1
+	}
+	dst1.ClearDepth(1.0)
+	dst1.DrawTrianglesShader(vs, is, s, op)
+
+	if got, want := dst0.At(w/2, h/2).(color.RGBA), (color.RGBA{R: 0xff, A: 0xff}); got != want {
+		t.Errorf("dst0: got %v, want %v", got, want)
+	}
+	if got, want := dst1.At(w/2, h/2).(color.RGBA), (color.RGBA{G: 0xff, A: 0xff}); got != want {
+		t.Errorf("dst1: got %v, want %v", got, want)
 	}
 }

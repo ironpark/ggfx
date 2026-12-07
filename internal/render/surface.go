@@ -16,6 +16,7 @@ package render
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"sync/atomic"
 
@@ -25,9 +26,10 @@ import (
 
 // Surface is a presentation target: a window's layer or swap chain, or its OpenGL context.
 type Surface struct {
-	surface graphicsdriver.Surface
-	screen  *Image
-	kept    bool // the frame being drawn starts from the last
+	surface   graphicsdriver.Surface
+	screen    *Image
+	kept      bool // the frame being drawn starts from the last
+	minimized bool // last Screen call observed zero width or height; next non-zero frame must start fresh
 
 	// resizeGen increments whenever the screen image is replaced on a size change or failure
 	// recovery; disposedGen advances on the render thread only when the ordered callback queued
@@ -43,30 +45,77 @@ type Surface struct {
 // surface creates the driver for its canvas. desc.Transparent asks for a surface that composites
 // with what is behind it. NewSurface must be called on the main thread, after Init.
 func NewSurface(desc graphicsdriver.SurfaceDescriptor) (*Surface, error) {
-	if state.Load() != stateRunning {
+	if state.Load() != phaseRunning {
 		return nil, errors.New("render: NewSurface is called before Init or after Terminate")
 	}
 	if err := desc.Validate(); err != nil {
 		return nil, err
 	}
-	if driver == nil {
-		g, err := newGraphicsDriverForSurface(desc, &options)
-		if err != nil {
-			return nil, err
+	g := GraphicsDriver()
+	if g == nil {
+		lifecycleM.Lock()
+		if state.Load() != phaseRunning {
+			lifecycleM.Unlock()
+			return nil, errors.New("render: NewSurface is called before Init or after Terminate")
 		}
-		setDriver(g)
+		if driver == nil {
+			created, err := newGraphicsDriverForSurface(desc, &options)
+			if err != nil {
+				lifecycleM.Unlock()
+				return nil, err
+			}
+			setDriver(created)
+		}
+		g = driver
+		lifecycleM.Unlock()
 	}
-	s, err := driver.NewSurface(desc)
+	s, err := g.NewSurface(desc)
 	if err != nil {
 		return nil, err
 	}
 	return &Surface{surface: s}, nil
 }
 
-// Screen returns the image presented on s, width by height pixels. A size other than the last
-// one replaces the image, and the old one is deallocated. Screen is called once a frame, between
-// BeginFrame and EndFrame: it clears the image when the graphics driver does not keep it cleared.
-func (s *Surface) Screen(width, height int) *Image {
+// IsDisposed reports whether s is nil or has been disposed.
+func (s *Surface) IsDisposed() bool {
+	return s == nil || s.surface == nil
+}
+
+// Screen returns the image presented on s, width by height pixels, and whether the surface is
+// drawable for this frame. A size other than the last one replaces the image, and the old one is
+// deallocated. Screen is called once a frame, between BeginFrame and EndFrame: it clears the image
+// when the graphics driver does not keep it cleared.
+//
+// When width == 0 or height == 0 (for example, while a window is minimized), Screen returns
+// (nil, false) without disposing the existing screen image, and marks s so that the next non-zero
+// restore frame starts with Kept() == false, full damage, and a cleared screen.
+//
+// Negative dimensions, a nil or disposed Surface, or a call outside an open frame panics.
+func (s *Surface) Screen(width, height int) (*Image, bool) {
+	if s == nil {
+		panic("render: Screen surface must not be nil")
+	}
+	if s.surface == nil {
+		panic("render: Screen surface is already disposed")
+	}
+	if width < 0 || height < 0 {
+		panic(fmt.Sprintf("render: Screen size must be non-negative, got (%d, %d)", width, height))
+	}
+	if state.Load() != phaseRunning || driver == nil {
+		panic("render: Screen is called before Init or after Terminate")
+	}
+	if !inFrame.Load() {
+		panic("render: Screen is called outside a frame")
+	}
+	if width == 0 || height == 0 {
+		s.kept = false
+		s.minimized = true
+		return nil, false
+	}
+
+	wasMinimized := s.minimized
+	s.minimized = false
+
 	recreate := s.recreateScreen.Swap(false)
 	replaced := false
 	if s.screen != nil && (recreate || s.screen.width != width || s.screen.height != height) {
@@ -75,15 +124,21 @@ func (s *Surface) Screen(width, height int) *Image {
 		replaced = true
 	}
 	s.kept = false
+	reusedAfterMinimize := false
 	if s.screen == nil {
 		s.screen = NewScreenImage(width, height, s.surface)
+	} else if wasMinimized {
+		reusedAfterMinimize = true
 	} else if s.disposedGen.Load() >= s.resizeGen {
 		if k, ok := s.surface.(graphicsdriver.KeptSurface); ok {
 			s.kept = k.Kept()
 		}
 	}
+	if wasMinimized {
+		s.SetDamage(nil)
+	}
 	// A frame that starts from the last is drawn over it, not afresh.
-	if !s.kept && driver.NeedsClearingScreen() {
+	if !s.kept && (reusedAfterMinimize || driver.NeedsClearingScreen()) {
 		s.screen.Clear()
 	}
 	if replaced {
@@ -101,7 +156,7 @@ func (s *Surface) Screen(width, height int) *Image {
 			}
 		})
 	}
-	return s.screen
+	return s.screen, true
 }
 
 // Kept reports whether the frame being drawn starts from the last, as the
@@ -122,7 +177,7 @@ func (s *Surface) SetDamage(rects []image.Rectangle) {
 // FramebufferSize returns the size of the drawing buffer behind s, and whether the driver knows
 // it. Only WebGL does, whose canvas decides it.
 func (s *Surface) FramebufferSize() (width, height int, ok bool) {
-	g, ok := driver.(graphicsdriver.FramebufferSizer)
+	g, ok := GraphicsDriver().(graphicsdriver.FramebufferSizer)
 	if !ok {
 		return 0, 0, false
 	}

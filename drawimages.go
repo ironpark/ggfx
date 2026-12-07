@@ -15,6 +15,8 @@
 package ggfx
 
 import (
+	"fmt"
+
 	"github.com/ironpark/ggfx/internal/builtinshader"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/render"
@@ -41,6 +43,22 @@ type ImageDraw struct {
 // Where a draw could not skip mipmaps, each image is drawn with DrawImage.
 func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	i.copyCheck()
+
+	// Pre-validate every draw entry and option up front so a nil/disposed entry later in the
+	// slice cannot panic after earlier entries have already been flushed or drawn (e.g. in the
+	// mipmap fallback path).
+	for k, dr := range draws {
+		if dr.Image == nil {
+			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages must not be nil", k))
+		}
+		if dr.Image.isDisposed() {
+			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages must not be disposed", k))
+		}
+	}
+	var filter builtinshader.Filter
+	if options != nil {
+		filter = checkFilter(options.Filter)
+	}
 	if i.isDisposed() || len(draws) == 0 {
 		return
 	}
@@ -48,7 +66,6 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 		options = &DrawImageOptions{}
 	}
 
-	filter := builtinshader.Filter(options.Filter)
 	geoM := options.GeoM
 	a, b, c, d, _, _ := geoM.elements32()
 	det := a*d - b*c
@@ -73,12 +90,6 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	s.quadRegions = s.quadRegions[:0]
 	for k, dr := range draws {
 		img := dr.Image
-		if img == nil {
-			panic("ggfx: the given image to DrawImages must not be nil")
-		}
-		if img.isDisposed() {
-			panic("ggfx: the given image to DrawImages must not be disposed")
-		}
 		img.flushPending()
 		img.updateAccessTime()
 		// As DrawImage translates by the offset after the GeoM.

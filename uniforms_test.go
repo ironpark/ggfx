@@ -74,7 +74,7 @@ func TestShaderUniformBlock(t *testing.T) {
 	}
 
 	dst := ggfx.NewImage(w, h)
-	dst.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{UniformBlock: u})
+	dst.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Uniforms: u})
 	check("DrawRectShader", dst)
 
 	dst = ggfx.NewImage(w, h)
@@ -84,7 +84,7 @@ func TestShaderUniformBlock(t *testing.T) {
 		{DstX: 0, DstY: h},
 		{DstX: w, DstY: h},
 	}
-	dst.DrawTrianglesShader(vs, []uint32{0, 1, 2, 1, 2, 3}, s, &ggfx.DrawTrianglesShaderOptions{UniformBlock: u})
+	dst.DrawTrianglesShader(vs, []uint32{0, 1, 2, 1, 2, 3}, s, &ggfx.DrawTrianglesShaderOptions{Uniforms: u})
 	check("DrawTrianglesShader", dst)
 }
 
@@ -111,16 +111,16 @@ fn fragment(v: Vertex) -> vec4f {
 	u.SetSlice("tint", []float32{1, 0, 0, 1})
 	u.SetBool("on", true)
 	dst0 := ggfx.NewImage(w, h)
-	dst0.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{UniformBlock: u})
+	dst0.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Uniforms: u})
 
 	u.SetSlice("tint", []float32{0, 1, 0, 1})
 	dst1 := ggfx.NewImage(w, h)
-	dst1.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{UniformBlock: u})
+	dst1.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Uniforms: u})
 
 	u.Reset()
 	dst2 := ggfx.NewImage(w, h)
 	dst2.Fill(color.White)
-	dst2.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{UniformBlock: u, Blend: ggfx.BlendCopy})
+	dst2.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Uniforms: u, Blend: ggfx.BlendCopy})
 
 	if got, want := dst0.At(0, 0).(color.RGBA), (color.RGBA{R: 0xff, A: 0xff}); got != want {
 		t.Errorf("dst0: got: %v, want: %v", got, want)
@@ -162,14 +162,16 @@ fn fragment(v: Vertex) -> vec4f {
 		{"scalar for a vector", func() { s.NewUniforms().Set("tint", float32(1)) }},
 		{"length mismatch", func() { s.NewUniforms().SetSlice("tint", []float32{1, 1, 1}) }},
 		{"float for an integer", func() { s.NewUniforms().Set("index", 1.0) }},
-		{"another shader's block", func() {
-			dst.DrawRectShader(4, 4, s, &ggfx.DrawRectShaderOptions{UniformBlock: other.NewUniforms()})
+		{"another shader's block in DrawRectShader", func() {
+			dst.DrawRectShader(4, 4, s, &ggfx.DrawRectShaderOptions{Uniforms: other.NewUniforms()})
 		}},
-		{"both Uniforms and UniformBlock", func() {
-			dst.DrawRectShader(4, 4, s, &ggfx.DrawRectShaderOptions{
-				Uniforms:     map[string]any{"index": 1},
-				UniformBlock: s.NewUniforms(),
-			})
+		{"another shader's block in DrawTrianglesShader", func() {
+			vs := []ggfx.Vertex{{DstX: 0, DstY: 0}, {DstX: 4, DstY: 0}, {DstX: 0, DstY: 4}}
+			dst.DrawTrianglesShader(vs, []uint16{0, 1, 2}, s, &ggfx.DrawTrianglesShaderOptions{Uniforms: other.NewUniforms()})
+		}},
+		{"nil shader NewUniforms", func() {
+			var nilShader *ggfx.Shader
+			nilShader.NewUniforms()
 		}},
 	}
 	for _, tc := range tests {
@@ -184,7 +186,7 @@ fn fragment(v: Vertex) -> vec4f {
 	}
 }
 
-func benchmarkUniforms(b *testing.B, block bool) {
+func BenchmarkDrawRectShaderUniforms(b *testing.B) {
 	const w, h = 16, 16
 
 	s, err := ggfx.NewShader([]byte(uniformsTestShader))
@@ -201,39 +203,16 @@ func benchmarkUniforms(b *testing.B, block bool) {
 	b.ReportAllocs()
 	for n := range b.N {
 		scale := float32(n%2) * 0.5
-		if block {
-			u.Set("scale", scale)
-			u.SetSlice("offset", offset)
-			u.SetSlice("m", m)
-			u.SetSlice("colors", colors)
-			u.Set("index", 1)
-			u.Set("count", uint32(4))
-			u.SetSlice("tint", tint)
-			dst.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{UniformBlock: u})
-			if n%drawsPerFlush == drawsPerFlush-1 {
-				flushDraws(b, dst)
-			}
-			continue
-		}
-		dst.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Uniforms: map[string]any{
-			"scale":  scale,
-			"offset": offset,
-			"m":      m,
-			"colors": colors,
-			"index":  1,
-			"count":  uint32(4),
-			"tint":   tint,
-		}})
+		u.Set("scale", scale)
+		u.SetSlice("offset", offset)
+		u.SetSlice("m", m)
+		u.SetSlice("colors", colors)
+		u.Set("index", 1)
+		u.Set("count", uint32(4))
+		u.SetSlice("tint", tint)
+		dst.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Uniforms: u})
 		if n%drawsPerFlush == drawsPerFlush-1 {
 			flushDraws(b, dst)
 		}
 	}
-}
-
-func BenchmarkDrawRectShaderUniformsMap(b *testing.B) {
-	benchmarkUniforms(b, false)
-}
-
-func BenchmarkDrawRectShaderUniformBlock(b *testing.B) {
-	benchmarkUniforms(b, true)
 }

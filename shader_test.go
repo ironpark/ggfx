@@ -92,17 +92,16 @@ fn fragment(v: Vertex) -> vec4f {
 		t.Fatal(err)
 	}
 
-	op := &ggfx.DrawRectShaderOptions{}
-	op.Uniforms = map[string]any{
-		"scale":  0.5,
-		"offset": []float32{0.25, 0.125},
-		// Column-major: the first column is (0, 0, 0.5), the second (0, 0.125, 0).
-		"m":      []float32{0, 0, 0.5, 0, 0.125, 0, 0, 0, 0},
-		"colors": []float32{1, 1, 1, 1, 0.5, 0.25, 0, 1},
-		"index":  1,
-		"count":  uint32(4),
-		"tint":   []float32{1, 1, 1, 1},
-	}
+	u := s.NewUniforms()
+	u.Set("scale", 0.5)
+	u.SetSlice("offset", []float32{0.25, 0.125})
+	// Column-major: the first column is (0, 0, 0.5), the second (0, 0.125, 0).
+	u.SetSlice("m", []float32{0, 0, 0.5, 0, 0.125, 0, 0, 0, 0})
+	u.SetSlice("colors", []float32{1, 1, 1, 1, 0.5, 0.25, 0, 1})
+	u.Set("index", 1)
+	u.Set("count", uint32(4))
+	u.SetSlice("tint", []float32{1, 1, 1, 1})
+	op := &ggfx.DrawRectShaderOptions{Uniforms: u}
 	dst.DrawRectShader(w, h, s, op)
 
 	// colors[1] * 0.5 = (0.25, 0.125, 0, 0.5); + offset = (0.5, 0.25, 0, 0.5); + c = (0.5, 0.375, 0.5, 0.5); * 2 = (1, 0.75, 1, 1).
@@ -117,35 +116,49 @@ fn fragment(v: Vertex) -> vec4f {
 	}
 }
 
-func TestShaderUnusedUniformIsIgnored(t *testing.T) {
+func TestShaderNilUniformsZeroFilled(t *testing.T) {
 	const w, h = 4, 4
 
-	dst := ggfx.NewImage(w, h)
 	s, err := ggfx.NewShader([]byte(`
-@group(1) @binding(0) var<uniform> tint: vec4f;
+struct Uniforms {
+	tint: vec4f,
+	bias: vec4f,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
 fn fragment(v: Vertex) -> vec4f {
-	return tint;
+	return u.tint + u.bias + vec4f(0.0, 1.0, 0.0, 1.0);
 }
 `))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer s.Dispose()
 
-	op := &ggfx.DrawRectShaderOptions{}
-	op.Uniforms = map[string]any{
-		"tint":    []float32{0, 1, 0, 1},
-		"unknown": 1.0,
+	want := color.RGBA{G: 0xff, A: 0xff}
+
+	// nil options passes a zero-filled uniform block.
+	dst := ggfx.NewImage(w, h)
+	defer dst.Deallocate()
+	dst.DrawRectShader(w, h, s, nil)
+	if got := dst.At(0, 0).(color.RGBA); got != want {
+		t.Errorf("DrawRectShader(nil opts): got %v, want %v", got, want)
 	}
-	dst.DrawRectShader(w, h, s, op)
-	if got, want := dst.At(0, 0).(color.RGBA), (color.RGBA{G: 0xff, A: 0xff}); got != want {
-		t.Errorf("got: %v, want: %v", got, want)
+
+	// Non-nil options with nil Uniforms also passes a zero-filled uniform block.
+	dst.Clear()
+	vs := []ggfx.Vertex{
+		{DstX: 0, DstY: 0},
+		{DstX: w, DstY: 0},
+		{DstX: 0, DstY: h},
+		{DstX: w, DstY: h},
+	}
+	dst.DrawTrianglesShader(vs, []uint16{0, 1, 2, 1, 2, 3}, s, &ggfx.DrawTrianglesShaderOptions{})
+	if got := dst.At(0, 0).(color.RGBA); got != want {
+		t.Errorf("DrawTrianglesShader(nil Uniforms): got %v, want %v", got, want)
 	}
 }
 
 func TestShaderUniformLengthMismatchPanics(t *testing.T) {
-	const w, h = 4, 4
-
-	dst := ggfx.NewImage(w, h)
 	s, err := ggfx.NewShader([]byte(`
 @group(1) @binding(0) var<uniform> tint: vec4f;
 fn fragment(v: Vertex) -> vec4f {
@@ -158,14 +171,11 @@ fn fragment(v: Vertex) -> vec4f {
 
 	defer func() {
 		if r := recover(); r == nil {
-			t.Error("DrawRectShader must panic on a uniform length mismatch")
+			t.Error("Uniforms.SetSlice must panic on a uniform length mismatch")
 		}
 	}()
-	op := &ggfx.DrawRectShaderOptions{}
-	op.Uniforms = map[string]any{
-		"tint": []float32{0, 1, 0},
-	}
-	dst.DrawRectShader(w, h, s, op)
+	u := s.NewUniforms()
+	u.SetSlice("tint", []float32{0, 1, 0})
 }
 
 func TestShaderSources(t *testing.T) {
@@ -290,13 +300,22 @@ fn fragment(v: Vertex) -> vec4f {
 	entries[259*4+2] = 0.75
 	entries[259*4+3] = 1.0
 
+	u := s.NewUniforms()
+	u.SetSlice("entries", entries)
 	op := &ggfx.DrawRectShaderOptions{
-		Uniforms: map[string]any{"entries": entries},
+		Uniforms: u,
 	}
 	dst.DrawRectShader(w, h, s, op)
 
 	want := color.RGBA{R: 0x40, G: 0x80, B: 0xbf, A: 0xff}
 	if got := dst.At(2, 2).(color.RGBA); !sameColors(got, want, 1) {
 		t.Errorf("dst.At(2, 2) = %v, want %v", got, want)
+	}
+
+	// Drawing a large-uniform shader (> zeroUniformBlock) with nil Uniforms must also zero-fill cleanly.
+	dst.Fill(color.White)
+	dst.DrawRectShader(w, h, s, &ggfx.DrawRectShaderOptions{Blend: ggfx.BlendCopy})
+	if got := dst.At(2, 2).(color.RGBA); got != (color.RGBA{}) {
+		t.Errorf("large shader with nil Uniforms: dst.At(2, 2) = %v, want transparent", got)
 	}
 }

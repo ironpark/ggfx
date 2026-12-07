@@ -131,7 +131,9 @@ func TestMain(m *testing.M) {
 	}
 	surface = s
 	code := m.Run()
-	host.Terminate()
+	if err := host.Terminate(); err != nil {
+		panic(err)
+	}
 	os.Exit(code)
 }
 
@@ -181,16 +183,22 @@ fn fragment(v: Vertex) -> vec4f {
 	}
 	defer sh.Deallocate()
 
+	u := sh.NewUniforms()
+	u.SetSlice("Tint", []float32{1, 0.5, 0.25, 1})
+
 	before := theViewer.present
 	for n := range 3 {
 		frame(t, true, func(f host.Frame) {
-			fr := f.Screen(surface, 101+n, 77)
+			fr, ok := f.Screen(surface, 101+n, 77)
+			if !ok {
+				t.Fatalf("Screen(%d, 77) returned ok=false", 101+n)
+			}
 			fr.Fill(color.RGBA{0x20, 0x40, 0x60, 0xff})
 			op := &ggfx.DrawImageOptions{Filter: ggfx.FilterLinear}
 			op.GeoM.Scale(2.5, 3)
 			fr.DrawImage(src, op)
 			vector.FillCircle(fr, 50, 40, 20+float32(n), color.RGBA{0xff, 0, 0, 0xff}, true)
-			fr.DrawRectShader(30, 20, sh, &ggfx.DrawRectShaderOptions{Uniforms: map[string]any{"Tint": []float32{1, 0.5, 0.25, 1}}})
+			fr.DrawRectShader(30, 20, sh, &ggfx.DrawRectShaderOptions{Uniforms: u})
 		})
 	}
 	if got := theViewer.present - before; got != 3 {
@@ -339,8 +347,8 @@ func TestReplayerLimits(t *testing.T) {
 	})
 }
 
-// TestReplayerRetire verifies both explicit (*Replayer).Retire and automatic retirement at
-// host.Flush across the two-epoch retirement window.
+// TestReplayerRetire verifies automatic retirement driven by completed host frames
+// (CompletedFrames) across the two-epoch retirement window.
 func TestReplayerRetire(t *testing.T) {
 	encodeCreateDispose := func(g graphicsdriver.Graphics, ct *captureTransport) []byte {
 		t.Helper()
@@ -378,8 +386,8 @@ func TestReplayerRetire(t *testing.T) {
 		})
 	}()
 
-	// Within one frame (no Flush/Retire yet): first create+dispose succeeds and pins its quota;
-	// a second one in the same epoch fails closed, and after two explicit Retire calls it succeeds.
+	// Within one frame (0 completed flushes): first create+dispose succeeds and pins its quota;
+	// a second one in the same epoch fails closed.
 	frame(t, false, func(host.Frame) {
 		if _, err := p.Replay(b1, nil); err != nil {
 			t.Fatalf("b1 Replay: %v", err)
@@ -387,14 +395,23 @@ func TestReplayerRetire(t *testing.T) {
 		if _, err := p.Replay(b2, nil); err == nil {
 			t.Fatalf("b2 Replay in same epoch succeeded despite MaxImages=1, want error")
 		}
-		p.Retire()
-		p.Retire()
+	})
+	// After 1 completed flush, b2 still fails until the 2nd flush completes.
+	var b2Err error
+	frame(t, false, func(host.Frame) {
+		_, b2Err = p.Replay(b2, nil)
+	})
+	if b2Err == nil {
+		t.Fatalf("b2 Replay after only 1 Flush succeeded despite 2-epoch retirement window, want error")
+	}
+	// After the 2nd completed flush, b2 succeeds automatically.
+	frame(t, false, func(host.Frame) {
 		if _, err := p.Replay(b2, nil); err != nil {
-			t.Fatalf("b2 Replay after 2 explicit Retire calls: %v", err)
+			t.Fatalf("b2 Replay after 2 automatic host.Flush retirements: %v", err)
 		}
 	})
-	// The frame() helper above called host.Flush once (epoch 1). One more empty host.Flush
-	// advances epoch 2 automatically so b3 succeeds without an explicit Retire call.
+	// The frame() helper above completed 1 flush since b2. One more empty flush completes epoch 2
+	// automatically so b3 succeeds.
 	frame(t, false, func(host.Frame) {})
 	frame(t, false, func(host.Frame) {
 		if _, err := p.Replay(b3, nil); err != nil {
@@ -607,7 +624,10 @@ func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
 func TestTrimPreservesPendingDamage(t *testing.T) {
 	// Prime the screen at 128x128 so the second frame is a kept/partial-damage present.
 	frame(t, true, func(f host.Frame) {
-		scr := f.Screen(surface, 128, 128)
+		scr, ok := f.Screen(surface, 128, 128)
+		if !ok {
+			t.Fatal("Screen(128, 128) returned ok=false")
+		}
 		scr.Fill(color.RGBA{0x10, 0x20, 0x30, 0xff})
 	})
 
@@ -623,7 +643,10 @@ func TestTrimPreservesPendingDamage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	scr := fr.Screen(surface, 128, 128)
+	scr, ok := fr.Screen(surface, 128, 128)
+	if !ok {
+		t.Fatal("Screen(128, 128) returned ok=false")
+	}
 	surface.SetDamage([]image.Rectangle{wantDamage})
 	scr.SubImage(wantDamage).(*ggfx.Image).Fill(color.RGBA{0xff, 0, 0, 0xff})
 
