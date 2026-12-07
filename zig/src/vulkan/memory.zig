@@ -461,6 +461,14 @@ pub const MemoryAllocator = struct {
         if (allocation.block_index >= self.blocks.items.len) return;
         const slot = &self.blocks.items[allocation.block_index];
         const blk = &(slot.* orelse return);
+        if (blk.memory != allocation.memory) {
+            // Guard assert behind comptime `runtime_safety` so ReleaseFast does not
+            // emit `unreachable` and optimize away the protective early return.
+            if (std.debug.runtime_safety) {
+                std.debug.assert(false);
+            }
+            return;
+        }
 
         if (blk.dedicated) {
             self.destroyBlock(blk);

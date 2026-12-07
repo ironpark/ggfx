@@ -190,6 +190,7 @@ pub const Condition = struct {
             const rel = relativeTimespec(timeout_ns);
             const rc = macos.pthread_cond_timedwait_relative_np(&self.raw, &mutex.raw, &rel);
             if (rc == @backingInt(std.c.E.TIMEDOUT)) return .timed_out;
+            std.debug.assert(rc == 0 or rc == @backingInt(std.c.E.INTR));
             return .signaled;
         } else {
             var now: std.c.timespec = undefined;

@@ -38,12 +38,18 @@ pub const CopyBatcher = struct {
         self.pending_buf = .null_handle;
     }
 
-    /// Resets scratch lists and pre-reserves capacity for up to `max_regions` regions so
-    /// subsequent `push()` calls are infallible.
-    pub fn begin(self: *CopyBatcher, gpa: Allocator, max_regions: usize) Error!void {
+    /// Clears queued regions, tracked destination rects, and `pending_buf` while retaining
+    /// backing slice capacity (no heap allocation).
+    pub fn reset(self: *CopyBatcher) void {
         self.copy_regions.clearRetainingCapacity();
         self.copy_rects.clearRetainingCapacity();
         self.pending_buf = .null_handle;
+    }
+
+    /// Resets scratch lists and pre-reserves capacity for up to `max_regions` regions so
+    /// subsequent `push()` calls are infallible.
+    pub fn begin(self: *CopyBatcher, gpa: Allocator, max_regions: usize) Error!void {
+        self.reset();
         self.copy_regions.ensureTotalCapacity(gpa, max_regions) catch return error.OutOfMemory;
         self.copy_rects.ensureTotalCapacity(gpa, max_regions) catch return error.OutOfMemory;
     }

@@ -123,6 +123,7 @@ const TruncatingWriter = struct {
         var consumed: usize = 0;
         for (data[0 .. data.len - 1]) |bytes| {
             self.appendBytes(bytes);
+            if (self.truncated) return error.WriteFailed;
             consumed += bytes.len;
         }
         const pattern = data[data.len - 1];
@@ -144,6 +145,7 @@ const TruncatingWriter = struct {
                     self.appendBytes(pattern);
                 }
             }
+            if (self.truncated) return error.WriteFailed;
             consumed += pattern.len * splat;
         }
         if (self.truncated) return error.WriteFailed;
@@ -354,4 +356,106 @@ test "Diag UTF-8 boundary preservation for 2-byte, Korean 3-byte, and Emoji 4-by
     try std.testing.expectEqualStrings("é", d_two.slice());
     try std.testing.expectEqual(@as(u8, 0), b3[d_two.len]);
     try std.testing.expect(std.unicode.utf8ValidateSlice(d_two.slice()));
+}
+
+test "Diag.print 128B drain boundary UTF-8 truncation for 3-byte and 4-byte sequences" {
+    const prefix126: [126]u8 = @splat('a');
+    const prefix127: [127]u8 = @splat('b');
+
+    // 3-byte Korean straddling 128B scratch drain boundary:
+    // prefix126 (126B) + "한" ([126..129)) + "글" ([129..132)) + "!" (132)
+    const ko_lens = [_]usize{
+        126, // cap 127 (max 126)
+        126, // cap 128 (max 127 -> 1/3 of "한")
+        126, // cap 129 (max 128 -> 2/3 of "한", right at 128B drain boundary)
+        129, // cap 130 (max 129 -> full "한")
+        129, // cap 131 (max 130 -> 1/3 of "글")
+        129, // cap 132 (max 131 -> 2/3 of "글")
+        132, // cap 133 (max 132 -> full "한글")
+        133, // cap 134 (max 133 -> full "한글!")
+    };
+    const ko_full = prefix126 ++ "한글!".*;
+    for (ko_lens, 127..) |want_len, cap| {
+        var buf: [160]u8 = @splat(0xEE);
+        var d = Diag.init(&buf, cap);
+        d.print("{s}{s}", .{ &prefix126, "한글!" });
+        try std.testing.expectEqual(want_len, d.len);
+        try std.testing.expectEqualStrings(ko_full[0..want_len], d.slice());
+        try std.testing.expectEqual(@as(u8, 0), buf[d.len]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(d.slice()));
+    }
+
+    // 3-byte Korean starting at byte 127: [127, 128, 129]
+    const ko127_full = prefix127 ++ "한!".*;
+    const ko127_lens = [_]usize{
+        127, // cap 128 (max 127)
+        127, // cap 129 (max 128 -> 1/3 of "한")
+        127, // cap 130 (max 129 -> 2/3 of "한")
+        130, // cap 131 (max 130 -> full "한")
+        131, // cap 132 (max 131 -> full "한!")
+    };
+    for (ko127_lens, 128..) |want_len, cap| {
+        var buf: [160]u8 = @splat(0xEE);
+        var d = Diag.init(&buf, cap);
+        d.print("{s}{s}", .{ &prefix127, "한!" });
+        try std.testing.expectEqual(want_len, d.len);
+        try std.testing.expectEqualStrings(ko127_full[0..want_len], d.slice());
+        try std.testing.expectEqual(@as(u8, 0), buf[d.len]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(d.slice()));
+    }
+
+    // 4-byte Emoji straddling 128B scratch drain boundary:
+    // prefix126 (126B) + "😀" ([126..130)) + "🚀" ([130..134))
+    const emoji_full = prefix126 ++ "😀🚀".*;
+    const emoji_lens = [_]usize{
+        126, // cap 127 (max 126)
+        126, // cap 128 (max 127 -> 1/4 of 😀)
+        126, // cap 129 (max 128 -> 2/4 of 😀, right at 128B drain boundary)
+        126, // cap 130 (max 129 -> 3/4 of 😀)
+        130, // cap 131 (max 130 -> full 😀)
+        130, // cap 132 (max 131 -> 1/4 of 🚀)
+        130, // cap 133 (max 132 -> 2/4 of 🚀)
+        130, // cap 134 (max 133 -> 3/4 of 🚀)
+        134, // cap 135 (max 134 -> full 😀🚀)
+    };
+    for (emoji_lens, 127..) |want_len, cap| {
+        var buf: [160]u8 = @splat(0xEE);
+        var d = Diag.init(&buf, cap);
+        d.print("{s}{s}", .{ &prefix126, "😀🚀" });
+        try std.testing.expectEqual(want_len, d.len);
+        try std.testing.expectEqualStrings(emoji_full[0..want_len], d.slice());
+        try std.testing.expectEqual(@as(u8, 0), buf[d.len]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(d.slice()));
+    }
+
+    // 4-byte Emoji starting at byte 127: [127, 128, 129, 130]
+    const emoji127_full = prefix127 ++ "😀!".*;
+    const emoji127_lens = [_]usize{
+        127, // cap 128 (max 127)
+        127, // cap 129 (max 128 -> 1/4 of 😀)
+        127, // cap 130 (max 129 -> 2/4 of 😀)
+        127, // cap 131 (max 130 -> 3/4 of 😀)
+        131, // cap 132 (max 131 -> full 😀)
+        132, // cap 133 (max 132 -> full 😀!)
+    };
+    for (emoji127_lens, 128..) |want_len, cap| {
+        var buf: [160]u8 = @splat(0xEE);
+        var d = Diag.init(&buf, cap);
+        d.print("{s}{s}", .{ &prefix127, "😀!" });
+        try std.testing.expectEqual(want_len, d.len);
+        try std.testing.expectEqualStrings(emoji127_full[0..want_len], d.slice());
+        try std.testing.expectEqual(@as(u8, 0), buf[d.len]);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(d.slice()));
+    }
+
+    // TruncatingWriter.drain huge splat overflow safety: must return error.WriteFailed
+    // before evaluating `pattern.len * splat`.
+    var dst: [8]u8 = undefined;
+    var scratch: [16]u8 = undefined;
+    var tw = TruncatingWriter.init(&dst, &scratch);
+    const huge_splat: usize = (std.math.maxInt(usize) / 2) + 1;
+    try std.testing.expectError(error.WriteFailed, TruncatingWriter.drain(&tw.writer, &.{"abcd"}, huge_splat));
+    try std.testing.expect(tw.truncated);
+    try std.testing.expectEqual(@as(usize, 8), tw.written);
+    try std.testing.expectEqualStrings("abcdabcd", dst[0..8]);
 }

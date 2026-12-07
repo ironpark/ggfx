@@ -561,6 +561,11 @@ const FbRecord = struct {
     alive: bool = true,
 };
 
+const SemRecord = struct {
+    alive: bool = true,
+    signaled: bool = false,
+};
+
 const MockVk = struct {
     gpa: std.mem.Allocator,
     next_id: u64 = 1,
@@ -575,6 +580,7 @@ const MockVk = struct {
     saw_wait_idle_since_last_create: bool = false,
     double_destroy_count: usize = 0,
     vuid_01285_violation: bool = false,
+    vuid_01286_violation: bool = false,
     retired_access_violation: bool = false,
     child_order_violation: bool = false,
     missing_wait_idle_violation: bool = false,
@@ -586,7 +592,7 @@ const MockVk = struct {
     images: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     views: std.AutoHashMapUnmanaged(u64, ViewRecord) = .empty,
     framebuffers: std.AutoHashMapUnmanaged(u64, FbRecord) = .empty,
-    semaphores: std.AutoHashMapUnmanaged(u64, bool) = .empty,
+    semaphores: std.AutoHashMapUnmanaged(u64, SemRecord) = .empty,
     render_passes: std.AutoHashMapUnmanaged(u64, bool) = .empty,
     swapchains: std.AutoHashMapUnmanaged(u64, SwapchainRecord) = .empty,
     sc_image_owner: std.AutoHashMapUnmanaged(u64, vk.SwapchainKHR) = .empty,
@@ -662,7 +668,10 @@ const MockVk = struct {
         while (fb_it.next()) |fb| {
             if (fb.alive) n += 1;
         }
-        n += countAliveBool(&self.semaphores);
+        var sem_it = self.semaphores.valueIterator();
+        while (sem_it.next()) |sem| {
+            if (sem.alive) n += 1;
+        }
         return n;
     }
 
@@ -843,7 +852,7 @@ const MockVk = struct {
         d: vk.Device,
         sc: vk.SwapchainKHR,
         _: u64,
-        _: vk.Semaphore,
+        sem: vk.Semaphore,
         _: vk.Fence,
         out_idx: *u32,
     ) callconv(.c) vk.Result {
@@ -855,6 +864,17 @@ const MockVk = struct {
         if (rec.state != .alive) {
             self.retired_access_violation = true;
             return .error_out_of_date_khr;
+        }
+        if (sem != .null_handle) {
+            if (self.semaphores.getPtr(@backingInt(sem))) |srec| {
+                // VUID-01286: semaphore must be alive and unsignaled.
+                if (!srec.alive or srec.signaled) {
+                    self.vuid_01286_violation = true;
+                }
+                srec.signaled = true;
+            } else {
+                self.vuid_01286_violation = true;
+            }
         }
         out_idx.* = 0;
         return .success;
@@ -950,7 +970,7 @@ const MockVk = struct {
         const self = fromDev(d);
         if (self.maybeFail()) |err| return err;
         const id = self.allocId();
-        self.semaphores.put(self.gpa, id, true) catch @panic("test OOM");
+        self.semaphores.put(self.gpa, id, .{ .alive = true, .signaled = false }) catch @panic("test OOM");
         out.* = @fromBackingInt(@intCast(id));
         return .success;
     }
@@ -961,11 +981,11 @@ const MockVk = struct {
             self.double_destroy_count += 1;
             return;
         };
-        if (!ptr.*) {
+        if (!ptr.alive) {
             self.double_destroy_count += 1;
             return;
         }
-        ptr.* = false;
+        ptr.alive = false;
     }
 
     fn vkCreateRenderPass(
@@ -1379,12 +1399,13 @@ test "MemoryAllocator reclaims idle empty 64 MiB blocks after grace period while
     try std.testing.expect(!mock.child_order_violation);
 }
 
-test "ensureSwapchain N-th API failure injection obeys VUID-01285 with zero double-destroys or leaks" {
+test "ensureSwapchain N-th API failure injection obeys VUID-01285 and VUID-01286 with zero leaks" {
     const gpa = std.testing.allocator;
 
-    // Sweep every single API failure point from call 1..25 during a recreate of a live swapchain.
+    // Sweep every single API failure point from call 1..30 during a recreate of a live swapchain
+    // that has an unconsumed signaled acquire semaphore.
     var fail_at: usize = 1;
-    while (fail_at <= 25) : (fail_at += 1) {
+    while (fail_at <= 30) : (fail_at += 1) {
         var mock = MockVk.init(gpa);
         defer mock.deinit();
 
@@ -1401,6 +1422,12 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 with zero doub
         };
         defer surf.deinit(gpa, &inst, &dev);
 
+        // Pre-create per-frame acquire semaphores matching Surface.init.
+        const sem_ci = vk.SemaphoreCreateInfo{};
+        for (&surf.acquire_sems) |*sem| {
+            try std.testing.expectEqual(vk.Result.success, dev.disp.vkCreateSemaphore(dev.handle, &sem_ci, null, sem));
+        }
+
         var diag = Diag.none();
 
         // Step 1: initial swapchain creation succeeds.
@@ -1410,9 +1437,11 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 with zero doub
         try std.testing.expectEqual(@as(usize, 3), surf.images.items.len);
         try std.testing.expectEqual(@as(usize, 3), surf.render_sems.items.len);
 
-        // Simulate an acquired image & suboptimal/recreate request.
-        surf.acquired_index = 1;
-        surf.acquire_wait_pending = true;
+        // Acquire image on slot 0 -> signals acquire_sems[0] and sets acquire_wait_pending = true.
+        try std.testing.expect(try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, &diag));
+        try std.testing.expect(surf.acquire_wait_pending);
+        const old_acq_sem = surf.acquire_sems[0];
+        try std.testing.expect(mock.semaphores.get(@backingInt(old_acq_sem)).?.signaled);
         surf.needs_recreate = true;
 
         // Step 2: inject failure at the N-th Vulkan API call during recreate.
@@ -1429,13 +1458,19 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 with zero doub
             try std.testing.expect(surf.swapchain != .null_handle);
             try std.testing.expect(surf.swapchain != sc1);
             try std.testing.expect(!surf.needs_recreate);
+            try std.testing.expect(!surf.acquire_wait_pending);
+            try std.testing.expect(surf.acquire_sems[0] != old_acq_sem);
+            try std.testing.expect(!mock.semaphores.get(@backingInt(surf.acquire_sems[0])).?.signaled);
             try std.testing.expectEqual(@as(usize, 3), surf.images.items.len);
             try std.testing.expectEqual(@as(usize, 3), surf.render_sems.items.len);
-            // Only the new swapchain (1 + 3 views + 3 FBs + 3 sems = 10) should be alive.
-            try std.testing.expectEqual(@as(usize, 10), mock.liveSwapchainResources());
+            // New swapchain (1 + 3 views + 3 FBs + 3 render sems = 10) + 3 acquire sems = 13.
+            try std.testing.expectEqual(@as(usize, 13), mock.liveSwapchainResources());
+
+            // Subsequent acquire on slot 0 must obey VUID-01286 (unsignaled semaphore).
+            try std.testing.expect(try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, &diag));
         } else |_| {
             // If vkCreateSwapchainKHR was reached (retiring sc1), active state must be completely detached
-            // and ALL old + staged swapchain resources destroyed.
+            // and ALL old + staged swapchain resources destroyed (only 3 acquire sems remain).
             const sc1_rec = mock.swapchains.get(@backingInt(sc1)).?;
             if (sc1_rec.state != .alive) {
                 try std.testing.expectEqual(HandleState.destroyed, sc1_rec.state);
@@ -1443,27 +1478,39 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 with zero doub
                 try std.testing.expect(surf.needs_recreate);
                 try std.testing.expectEqual(@as(?u32, null), surf.acquired_index);
                 try std.testing.expect(!surf.acquire_wait_pending);
+                try std.testing.expect(surf.acquire_sems[0] != old_acq_sem);
                 try std.testing.expectEqual(@as(usize, 0), surf.images.items.len);
                 try std.testing.expectEqual(@as(usize, 0), surf.render_sems.items.len);
-                try std.testing.expectEqual(@as(usize, 0), mock.liveSwapchainResources());
+                try std.testing.expectEqual(@as(usize, 3), mock.liveSwapchainResources());
 
                 // Step 3: retry must pass oldSwapchain = .null_handle (never retired sc1) and succeed!
                 try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 800, 600, &diag));
                 try std.testing.expectEqual(vk.SwapchainKHR.null_handle, mock.last_old_swapchain_arg);
                 try std.testing.expect(surf.swapchain != .null_handle);
                 try std.testing.expect(!surf.needs_recreate);
-                try std.testing.expectEqual(@as(usize, 10), mock.liveSwapchainResources());
+                try std.testing.expectEqual(@as(usize, 13), mock.liveSwapchainResources());
+                try std.testing.expect(try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, &diag));
             } else {
-                // Failed before vkCreateSwapchainKHR (e.g. get_caps, get_formats, or waitIdleChecked):
-                // sc1 was never retired and remains intact.
+                // Failed before vkCreateSwapchainKHR (get_caps, get_formats, waitIdleChecked,
+                // or acquire semaphore recreation): sc1 was never retired and remains intact.
                 try std.testing.expectEqual(sc1, surf.swapchain);
-                try std.testing.expectEqual(@as(usize, 10), mock.liveSwapchainResources());
+                const live_acq: usize = if (surf.acquire_sems[0] == .null_handle) 2 else 3;
+                try std.testing.expectEqual(10 + live_acq, mock.liveSwapchainResources());
+
+                // Retry after transient failure must recreate the semaphore & swapchain cleanly.
+                try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 800, 600, &diag));
+                try std.testing.expect(surf.acquire_sems[0] != .null_handle);
+                try std.testing.expect(surf.acquire_sems[0] != old_acq_sem);
+                try std.testing.expect(!surf.acquire_wait_pending);
+                try std.testing.expectEqual(@as(usize, 13), mock.liveSwapchainResources());
+                try std.testing.expect(try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, &diag));
             }
         }
 
         // Verify zero spec violations across the entire failure/retry cycle.
         try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
         try std.testing.expect(!mock.vuid_01285_violation);
+        try std.testing.expect(!mock.vuid_01286_violation);
         try std.testing.expect(!mock.retired_access_violation);
         try std.testing.expect(!mock.child_order_violation);
         try std.testing.expect(!mock.missing_wait_idle_violation);
@@ -1754,4 +1801,66 @@ test "PipelineCache and Shader handle host OOM cleanly with exact liveCount" {
     }.run;
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, scenario, .{});
+}
+
+test "CopyBatcher.reset clears stale pending_buf and scratch lists on mid-upload abort" {
+    const gpa = std.testing.allocator;
+    var batcher: copy_batcher_mod.CopyBatcher = .{};
+    defer batcher.deinit(gpa);
+
+    var sink = try RecordingSink.init(gpa);
+    defer sink.deinit();
+
+    const buf_a: vk.Buffer = @fromBackingInt(@intCast(42));
+    try batcher.begin(gpa, 4);
+    const r0 = copy_batcher_mod.CopyRect{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 };
+    batcher.push(buf_a, r0, makeCopyRegion(0, 0, r0), &sink);
+    try std.testing.expectEqual(buf_a, batcher.pending_buf);
+    try std.testing.expectEqual(@as(usize, 1), batcher.copy_regions.items.len);
+    try std.testing.expectEqual(@as(usize, 1), batcher.copy_rects.items.len);
+
+    // Simulate mid-writePixels errdefer / abortBatch cleanup without flushing stale buffer.
+    batcher.reset();
+    try std.testing.expectEqual(vk.Buffer.null_handle, batcher.pending_buf);
+    try std.testing.expectEqual(@as(usize, 0), batcher.copy_regions.items.len);
+    try std.testing.expectEqual(@as(usize, 0), batcher.copy_rects.items.len);
+    try std.testing.expectEqual(@as(usize, 0), sink.copy_calls);
+}
+
+test "MemoryAllocator.free ignores stale double-free against a reused tombstone slot in ReleaseFast" {
+    if (std.debug.runtime_safety) return;
+
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var mem = memory_mod.MemoryAllocator.init(gpa, &dev);
+    defer mem.deinit();
+
+    var diag = Diag.none();
+    const host_flags = vk.MemoryProperty.host_visible_bit | vk.MemoryProperty.host_coherent_bit;
+
+    // Allocate dedicated block at slot 0, free it (leaving tombstone at slot 0),
+    // then allocate a new dedicated block which reuses slot 0 with a different VkDeviceMemory handle.
+    const old_alloc = try mem.alloc(.{ .size = 256, .alignment = 256, .memoryTypeBits = 0b11 }, host_flags, 0, true, true, true, &diag);
+    try std.testing.expectEqual(@as(usize, 0), old_alloc.block_index);
+    mem.free(old_alloc);
+    try std.testing.expect(mem.blocks.items[0] == null);
+
+    const new_alloc = try mem.alloc(.{ .size = 512, .alignment = 256, .memoryTypeBits = 0b11 }, host_flags, 0, true, true, true, &diag);
+    try std.testing.expectEqual(@as(usize, 0), new_alloc.block_index);
+    try std.testing.expect(new_alloc.memory != old_alloc.memory);
+
+    // Stale double-free of old_alloc must NOT destroy new_alloc's block!
+    mem.free(old_alloc);
+    try std.testing.expect(mem.blocks.items[0] != null);
+    try std.testing.expectEqual(@as(usize, 1), mem.liveBlockCount());
+    try std.testing.expectEqual(@as(usize, 1), mock.liveMemoryCount());
+
+    // Real free of new_alloc cleans up cleanly.
+    mem.free(new_alloc);
+    try std.testing.expectEqual(@as(usize, 0), mem.liveBlockCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.liveMemoryCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
 }

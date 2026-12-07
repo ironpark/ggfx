@@ -100,6 +100,8 @@ pub const Backend = struct {
 
     // Active command buffer & encoders (render thread only; at most one encoder active at a time).
     cb: mtl.CommandBuffer = .{},
+    /// Monotonically increasing generation assigned to each newly allocated command buffer.
+    cb_gen: u64 = 0,
     rce: mtl.RenderCommandEncoder = .{},
     bce: mtl.BlitCommandEncoder = .{},
     reusable_rpd: mtl.ReusableRenderPass = .{},
@@ -580,7 +582,6 @@ pub const Backend = struct {
             diag.print("metal: unknown surface_id {d}", .{surface_id});
             return error.UnknownHandle;
         };
-        surf.prepareScreenImage(w, h, self);
 
         try self.images.put(self.gpa, id, .{
             .width = w,
@@ -591,6 +592,8 @@ pub const Backend = struct {
             .is_screen = true,
             .surface_id = surface_id,
         });
+        surf.prepareScreenImage(w, h, self);
+        surf.screen_image_id = id;
     }
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
@@ -600,7 +603,9 @@ pub const Backend = struct {
         }
         if (img.is_screen) {
             if (self.getSurfacePtr(img.surface_id)) |surf| {
-                surf.onScreenImageDisposed(self);
+                if (surf.screen_image_id == id) {
+                    surf.onScreenImageDisposed(self);
+                }
             }
             return;
         }
@@ -797,6 +802,7 @@ pub const Backend = struct {
 
         // Resolve source textures BEFORE opening dst render pass (a screen src may acquire/copy/clear).
         var src_textures: [abi.max_src_images]mtl.Texture = @splat(.{});
+        var src_screen_surfs: [abi.max_src_images]?*Surface = @splat(null);
         for (dc.srcs, 0..) |src_id, i| {
             if (src_id == 0) continue;
             if (src_id == dc.dst) {
@@ -815,12 +821,19 @@ pub const Backend = struct {
                     return;
                 }
                 const surf = self.getSurfacePtr(src_img.surface_id) orelse return;
+                src_screen_surfs[i] = surf;
                 if (!surf.cleared) {
                     self.flushRenderCommandEncoderIfNeeded();
                     const cb = try self.encoderCommandBuffer();
                     const clear_rce = self.reusable_rpd.beginEncoder(cb, stex, .clear);
+                    if (clear_rce.isNull()) {
+                        diag.set("metal: renderCommandEncoderWithDescriptor(src clear) returned nil");
+                        return error.Internal;
+                    }
                     clear_rce.endEncoding();
                     surf.cleared = true;
+                    surf.encoded_cb_gen = self.cb_gen;
+                    surf.cleared_cb_gen = self.cb_gen;
                 }
             }
         }
@@ -847,12 +860,13 @@ pub const Backend = struct {
                 return;
             }
 
+            var dst_surf: ?*Surface = null;
             var load_action: mtl.LoadAction = .load;
             if (dst.is_screen) {
                 if (self.getSurfacePtr(dst.surface_id)) |surf| {
+                    dst_surf = surf;
                     if (!surf.cleared) {
                         load_action = .clear;
-                        surf.cleared = true;
                     }
                 }
             }
@@ -863,12 +877,30 @@ pub const Backend = struct {
                 diag.set("metal: renderCommandEncoderWithDescriptor returned nil");
                 return error.Internal;
             }
+            if (dst_surf) |surf| {
+                surf.encoded_cb_gen = self.cb_gen;
+                if (load_action == .clear) {
+                    surf.cleared = true;
+                    surf.cleared_cb_gen = self.cb_gen;
+                } else if (surf.cleared and surf.cleared_cb_gen == 0 and !surf.committed_cleared) {
+                    // Surface entered via `startFrom` coversLocked path (no blit encoded):
+                    // record `cleared_cb_gen` once the destination RCE is established on `self.cb_gen`.
+                    surf.cleared_cb_gen = self.cb_gen;
+                }
+            }
             // rce is autoreleased in the current ggfx_submit autorelease pool and is
             // always ended before the pool pops (via endBatch or abortBatch).
             self.rce = rce;
             self.encoder_has_drawn = false;
             self.cache.reset();
             self.bound_vb_offset = 0;
+        }
+        for (src_screen_surfs) |src_surf_opt| {
+            if (src_surf_opt) |surf| {
+                if (surf.encoded_cb_gen == 0) {
+                    surf.encoded_cb_gen = self.cb_gen;
+                }
+            }
         }
 
         // 1. Viewport (internal size for offscreen, actual size for screen).
@@ -1313,9 +1345,10 @@ pub const Backend = struct {
         if (!self.cb.isNull()) return;
         const cb = self.cq.commandBuffer();
         if (cb.isNull()) return error.Internal;
-        self.cb = cb;
-        self.encoders = 0;
         try self.ring.trackCommandBuffer(self.gpa, cb);
+        self.cb = cb;
+        self.cb_gen += 1;
+        self.encoders = 0;
     }
 
     fn sharedPayloadOffset(self: *const Backend, slice: []const u8) ?usize {
@@ -1421,6 +1454,7 @@ pub const Backend = struct {
     /// with `abortBatch()` rollback.
     fn commitActiveCommandBuffer(self: *Backend) mtl.CommandBuffer {
         const cb = self.cb;
+        const committed_gen = self.cb_gen;
         std.debug.assert(!cb.isNull());
         cb.commit();
         self.cb = .{};
@@ -1428,7 +1462,7 @@ pub const Backend = struct {
 
         self.surfaces_lock.lock();
         for (self.surfaces.items.items) |slot| {
-            if (slot) |s| s.onCommandBufferCommitted();
+            if (slot) |s| s.onCommandBufferCommitted(committed_gen);
         }
         self.surfaces_lock.unlock();
         return cb;
@@ -1486,6 +1520,8 @@ pub const Backend = struct {
                 s.cleared = false;
                 s.committed_cleared = false;
                 s.batch_acquired = false;
+                s.encoded_cb_gen = 0;
+                s.cleared_cb_gen = 0;
 
                 if (sc.beginPresent()) |tok| {
                     s.presented(self.gpa, tex);
@@ -1528,6 +1564,8 @@ pub const Backend = struct {
                 s.cleared = false;
                 s.committed_cleared = false;
                 s.batch_acquired = false;
+                s.encoded_cb_gen = 0;
+                s.cleared_cb_gen = 0;
                 s.presented(self.gpa, tex);
                 presented_count += 1;
 

@@ -863,6 +863,7 @@ pub const Backend = struct {
             self.acquired_in_batch = false;
         }
 
+        self.copy_batcher.reset();
         self.resetBindState();
         return self.isDeviceLost();
     }
@@ -1381,6 +1382,7 @@ pub const Backend = struct {
         if (!summary.has_non_empty) return;
 
         try self.copy_batcher.begin(self.gpa, regions.len);
+        errdefer self.copy_batcher.reset();
 
         self.endRenderPass();
         const cb = try self.ensureRecording(diag);

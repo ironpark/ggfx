@@ -664,7 +664,7 @@ pub const Backend = struct {
                         if (!surf.drawn) continue;
                         self.present_snapshot.appendAssumeCapacity(surf);
                         if (surf.swapchain) |*sc| {
-                            if (sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
+                            if (sc.hasValidBackBuffer() and sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
                                 needs_present_barrier = true;
                             }
                         }
@@ -678,7 +678,7 @@ pub const Backend = struct {
                     // Validate every target back buffer before mutating any tracked state.
                     for (self.present_snapshot.items) |surf| {
                         if (surf.swapchain) |*sc| {
-                            if (sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
+                            if (sc.hasValidBackBuffer() and sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
                                 _ = try sc.currentResource();
                             }
                         }
@@ -691,6 +691,7 @@ pub const Backend = struct {
 
                     for (self.present_snapshot.items) |surf| {
                         if (surf.swapchain) |*sc| {
+                            if (!sc.hasValidBackBuffer()) continue;
                             const cur_state = sc.currentState();
                             if (cur_state != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
                                 const res_ptr = try sc.currentResource();
@@ -760,15 +761,23 @@ pub const Backend = struct {
 
                 // 4. Always signal current frame fence and advance frame slot for the already
                 // executed command list, even if one of multiple windows failed Present().
-                const adv_diag = if (first_present_err == null) diag else &scratch_diag;
-                const adv_res = self.advanceFrameSlot(adv_diag);
+                // advanceFrameSlot() marks the device lost on failure; never let a recoverable
+                // Present() error mask a fatal advanceFrameSlot() error.
+                var adv_diag_buf: [256]u8 = undefined;
+                var adv_diag = Diag.init(&adv_diag_buf, adv_diag_buf.len);
+                const adv_res = self.advanceFrameSlot(&adv_diag);
                 if (adv_res) |_| {
                     self.completed_frames += 1;
                 } else |adv_err| {
                     if (first_present_err) |p_err| {
-                        return self.checkDeviceRemovedOr(p_err, "Present", diag);
+                        if (p_err == error.DeviceLost) {
+                            return self.checkDeviceRemovedOr(p_err, "Present", diag);
+                        }
                     }
-                    return adv_err;
+                    if (adv_diag.len > 0) {
+                        diag.set(adv_diag.slice());
+                    }
+                    return self.checkDeviceRemovedOr(adv_err, "advanceFrameSlot", diag);
                 }
 
                 if (first_present_err) |p_err| {
@@ -945,12 +954,15 @@ pub const Backend = struct {
             self.descriptors.resetFrame(self.frame_index);
             self.allocator_needs_reset[self.frame_index] = true;
             self.bound_rtv = 0;
+            // Clear drawn before resize() because releaseBackBuffers() unconditionally drops
+            // existing back buffers; if resize() fails, this surface must not enter
+            // present_snapshot with invalid buffers on a subsequent frame.
+            surf.drawn = false;
 
             surf.swapchain.?.resize(self.device, w, h, diag) catch |err| {
                 return self.checkDeviceRemovedOr(err, "ResizeBuffers", diag);
             };
             surf.screen_image_id = id;
-            surf.drawn = false;
         } else {
             surf.screen_image_id = id;
         }

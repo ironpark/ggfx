@@ -318,28 +318,37 @@ pub const SwapChain = struct {
         }
     }
 
+    pub inline fn hasValidBackBuffer(self: *const SwapChain) bool {
+        return self.buffers_valid and
+            self.back_buffer_index < self.buffer_count and
+            self.back_buffer_index < max_buffers;
+    }
+
     pub inline fn currentResource(self: *const SwapChain) Error!*d3d12.ID3D12Resource {
-        if (!self.buffers_valid or self.back_buffer_index >= self.buffer_count) {
+        if (!self.hasValidBackBuffer()) {
             return error.SurfaceLost;
         }
         return self.back_buffers[self.back_buffer_index] orelse error.SurfaceLost;
     }
 
     pub inline fn currentRtvHandle(self: *const SwapChain) d3d12.D3D12_CPU_DESCRIPTOR_HANDLE {
+        std.debug.assert(self.hasValidBackBuffer());
         return self.rtv_start.offset(self.back_buffer_index, self.rtv_stride);
     }
 
     pub inline fn currentState(self: *const SwapChain) d3d12.D3D12_RESOURCE_STATES {
+        if (!self.hasValidBackBuffer()) return d3d12.D3D12_RESOURCE_STATE_PRESENT;
         return self.states[self.back_buffer_index];
     }
 
     pub inline fn setCurrentState(self: *SwapChain, state: d3d12.D3D12_RESOURCE_STATES) void {
+        if (!self.hasValidBackBuffer()) return;
         self.states[self.back_buffer_index] = state;
     }
 
     /// Presents the swapchain; returns true if visible (not occluded).
     pub fn present(self: *SwapChain, wait_for_vsync: bool, diag: *Diag) Error!bool {
-        if (!self.buffers_valid) {
+        if (!self.hasValidBackBuffer()) {
             diag.set("directx: IDXGISwapChain::Present called without valid back buffers");
             return error.SurfaceLost;
         }
@@ -385,19 +394,31 @@ test "SwapChain buffers_valid guards reuse and currentResource" {
         .buffers_valid = false,
     };
 
-    // Invalid buffers must refuse reuse and return error.SurfaceLost rather than UB.
+    // Invalid buffers must refuse reuse and return error.SurfaceLost / safe PRESENT state rather than UB.
+    try std.testing.expect(!sc.hasValidBackBuffer());
     try std.testing.expect(!sc.canReuseBuffers(800, 600));
     try std.testing.expectError(error.SurfaceLost, sc.currentResource());
+    try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_PRESENT, sc.currentState());
+    sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET);
+    try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_PRESENT, sc.states[0]);
 
-    // Valid buffers with populated slot succeed; out-of-range index or null slot returns SurfaceLost.
+    // Valid buffers with populated slot succeed; out-of-range index or null slot returns SurfaceLost / safe state.
     sc.back_buffers[0] = &dummy_res;
     sc.buffers_valid = true;
+    try std.testing.expect(sc.hasValidBackBuffer());
     try std.testing.expect(sc.canReuseBuffers(800, 600));
     try std.testing.expect(!sc.canReuseBuffers(1025, 600));
     try std.testing.expectEqual(&dummy_res, try sc.currentResource());
+    sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET);
+    try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET, sc.currentState());
 
     sc.back_buffer_index = 1;
     try std.testing.expectError(error.SurfaceLost, sc.currentResource());
     sc.back_buffer_index = 2;
+    try std.testing.expect(!sc.hasValidBackBuffer());
     try std.testing.expectError(error.SurfaceLost, sc.currentResource());
+    try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_PRESENT, sc.currentState());
+    sc.back_buffer_index = 99;
+    try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_PRESENT, sc.currentState());
+    sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET);
 }

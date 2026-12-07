@@ -76,7 +76,11 @@ pub fn GenericBufferPool(comptime Buf: type) type {
         }
 
         pub fn put(self: *Self, gpa: Allocator, buf: Buf, frame: u64) void {
-            if (buf.isNull() or buf.length == 0) return;
+            if (buf.isNull()) return;
+            if (buf.length == 0) {
+                buf.release();
+                return;
+            }
             const b = bucketForLength(buf.length);
             self.buckets[b].append(gpa, .{ .buf = buf, .frame = frame }) catch {
                 // OOM while pooling: release immediately rather than leaking the Metal buffer.
@@ -92,14 +96,15 @@ pub fn GenericBufferPool(comptime Buf: type) type {
         pub fn get(self: *Self, length: usize) ?Buf {
             if (self.non_empty_mask == 0) return null;
             const req = @max(length, 1);
-            const pow2 = nextPowerOf2(req);
-            if (pow2 < req) {
-                return self.popMatchingFromBucket(63, req, std.math.maxInt(usize));
-            }
-            const scaled = std.math.mul(usize, pow2, max_buffer_waste) catch std.math.maxInt(usize);
+            const scaled = if (std.math.ceilPowerOfTwo(usize, req)) |pow2|
+                std.math.mul(usize, pow2, max_buffer_waste) catch std.math.maxInt(usize)
+            else |_|
+                std.math.maxInt(usize);
             const limit = @max(scaled, min_reused_buffer_bytes);
 
-            const min_b = bucketForLength(pow2);
+            // Start from `bucketForLength(req)` so non-power-of-two buffers in the same
+            // bucket with `buf.length >= req` are not skipped in favor of a larger bucket.
+            const min_b = bucketForLength(req);
             const max_b = bucketForLength(limit);
             var candidates = self.non_empty_mask & bitRangeMask(min_b, max_b);
             while (candidates != 0) {
@@ -498,4 +503,30 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     // Largest buffer from oldest frame (32 MiB @ frame 10) should be evicted first, leaving 48 MiB <= 64 MiB.
     try std.testing.expectEqual(@as(usize, 48 << 20), pool.bytes);
     try std.testing.expectEqual(@as(usize, 2), pool.count);
+
+    // Non-PoT reuse: bucket 12 holds [4096..8191]. A 6000B buffer in bucket 12 must satisfy
+    // get(5000) before falling back to an 8192B buffer in bucket 13, while 4096B is skipped.
+    pool.put(std.testing.allocator, .{ .id = 20, .length = 4096 }, 12);
+    pool.put(std.testing.allocator, .{ .id = 21, .length = 6000 }, 12);
+    pool.put(std.testing.allocator, .{ .id = 22, .length = 8192 }, 12);
+    const non_pot = pool.get(5000).?;
+    try std.testing.expectEqual(@as(usize, 21), non_pot.id);
+    const pot_fallback = pool.get(5000).?;
+    try std.testing.expectEqual(@as(usize, 22), pot_fallback.id);
+    // Remaining 4096B in bucket 12 is too small for 5000B.
+    try std.testing.expect(pool.get(5000) == null);
+    const exact_small = pool.get(4096).?;
+    try std.testing.expectEqual(@as(usize, 20), exact_small.id);
+
+    // Overflow-range length (> max power-of-two representable in usize) must not panic and
+    // must match a fitting buffer in the top bucket.
+    const huge_req: usize = (@as(usize, 1) << (@bitSizeOf(usize) - 1)) + 1;
+    pool.put(std.testing.allocator, .{ .id = 23, .length = huge_req + 16 }, 12);
+    const huge_hit = pool.get(huge_req).?;
+    try std.testing.expectEqual(@as(usize, 23), huge_hit.id);
+
+    // Zero-length non-null buffer passed to put() must be released immediately (no leak).
+    const before_rel = Tracker.released_count;
+    pool.put(std.testing.allocator, .{ .id = 24, .length = 0 }, 12);
+    try std.testing.expectEqual(before_rel + 1, Tracker.released_count);
 }

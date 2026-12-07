@@ -267,8 +267,13 @@ pub const Surface = struct {
             scaps.currentTransform;
 
         const old_sc = self.swapchain;
-        if (old_sc != .null_handle) {
+        if (old_sc != .null_handle or self.acquire_wait_pending) {
             try dev.waitIdleChecked(diag);
+        }
+        // Per Vulkan VUID-01286, an acquire semaphore signaled by a prior unconsumed
+        // vkAcquireNextImageKHR must be recreated in an unsignaled state before reuse.
+        if (self.acquire_wait_pending) {
+            try self.recreateAcquireSemaphore(dev, diag);
         }
 
         const sc_ci = vk.SwapchainCreateInfoKHR{
@@ -431,11 +436,11 @@ pub const Surface = struct {
         }
 
         const acquire_fn = dev.disp.vkAcquireNextImageKHR orelse return error.Unsupported;
-        const sem = self.acquire_sems[frame_slot];
         const acquire_timeout_ns: u64 = 50 * std.time.ns_per_ms;
 
         var attempt: u32 = 0;
         while (attempt < 2) : (attempt += 1) {
+            const sem = self.acquire_sems[frame_slot];
             var img_idx: u32 = 0;
             const res = acquire_fn(dev.handle, self.swapchain, acquire_timeout_ns, sem, .null_handle, &img_idx);
             switch (res) {
@@ -492,30 +497,36 @@ pub const Surface = struct {
         return self.render_sems.items[idx];
     }
 
+    /// Recreates the signaled acquire semaphore for `acquired_frame_slot` in an unsignaled
+    /// state (Vulkan VUID-01286). Caller MUST ensure the device is idle first.
+    fn recreateAcquireSemaphore(self: *Surface, dev: *const device_mod.Device, diag: *Diag) Error!void {
+        const slot = self.acquired_frame_slot;
+        if (self.acquire_sems[slot] != .null_handle) {
+            dev.disp.vkDestroySemaphore(dev.handle, self.acquire_sems[slot], null);
+            self.acquire_sems[slot] = .null_handle;
+        }
+        const sem_ci = vk.SemaphoreCreateInfo{};
+        try loader_mod.check(
+            dev.disp.vkCreateSemaphore(dev.handle, &sem_ci, null, &self.acquire_sems[slot]),
+            diag,
+            "vkCreateSemaphore(acquire_recreate)",
+        );
+        self.acquire_wait_pending = false;
+    }
+
     /// Discards an acquired-but-unpresented swapchain image cleanly:
     /// if the acquire semaphore was never consumed by a queue submit, waits for device idle
     /// and recreates that semaphore in an unsignaled state; always marks the swapchain for
     /// recreation so acquired image slots are never exhausted.
     pub fn discardAcquired(self: *Surface, dev: *const device_mod.Device, diag: *Diag) Error!void {
+        self.needs_recreate = true;
         if (self.acquire_wait_pending) {
             try dev.waitIdleChecked(diag);
-            const slot = self.acquired_frame_slot;
-            if (self.acquire_sems[slot] != .null_handle) {
-                dev.disp.vkDestroySemaphore(dev.handle, self.acquire_sems[slot], null);
-                self.acquire_sems[slot] = .null_handle;
-            }
-            const sem_ci = vk.SemaphoreCreateInfo{};
-            try loader_mod.check(
-                dev.disp.vkCreateSemaphore(dev.handle, &sem_ci, null, &self.acquire_sems[slot]),
-                diag,
-                "vkCreateSemaphore(acquire_recreate)",
-            );
-            self.acquire_wait_pending = false;
+            try self.recreateAcquireSemaphore(dev, diag);
         }
         self.acquired_index = null;
         self.drawn = false;
         self.cleared = false;
-        self.needs_recreate = true;
     }
 
     fn destroySwapchainResourceLists(

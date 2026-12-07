@@ -78,14 +78,19 @@ pub const Surface = struct {
     live_resizing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // Current-frame render-thread state.
+    screen_image_id: u32 = 0,
     drawable: ca.MetalDrawable = .{},
     drawable_tex: mtl.Texture = .{},
     chained: bool = false,
     cleared: bool = false,
     /// `cleared` state already committed to the GPU via `cb.commit()`.
     committed_cleared: bool = false,
-    /// True while the pending drawable/chained slot was acquired in the current uncommitted CB.
+    /// True while the pending drawable/chained slot was acquired in an uncommitted CB.
     batch_acquired: bool = false,
+    /// Generation of the command buffer that most recently encoded GPU work targeting this surface.
+    encoded_cb_gen: u64 = 0,
+    /// Generation of the command buffer that encoded the clear / `startFrom` blit / `coversLocked` draw.
+    cleared_cb_gen: u64 = 0,
 
     // Kept / damage state protected by `mu` (accessed from frame goroutine and render thread).
     mu: sync.Mutex = .{},
@@ -173,13 +178,23 @@ pub const Surface = struct {
         self.cleared = false;
         self.committed_cleared = false;
         self.batch_acquired = false;
+        self.encoded_cb_gen = 0;
+        self.cleared_cb_gen = 0;
     }
 
-    /// Promotes uncommitted per-CB surface state once the active command buffer is committed.
+    /// Promotes uncommitted per-CB surface state once the command buffer `committed_gen`
+    /// is committed. Only surfaces whose GPU work was actually encoded into `committed_gen`
+    /// are promoted so a mid-batch rollover or target-switch commit of an earlier CB cannot
+    /// prematurely promote a newly acquired surface belonging to the next CB.
     /// Render-thread only; does not acquire `self.mu`.
-    pub fn onCommandBufferCommitted(self: *Surface) void {
-        self.committed_cleared = self.cleared;
-        self.batch_acquired = false;
+    pub fn onCommandBufferCommitted(self: *Surface, committed_gen: u64) void {
+        if (committed_gen == 0) return;
+        if (self.encoded_cb_gen == committed_gen) {
+            self.batch_acquired = false;
+        }
+        if (self.cleared and self.cleared_cb_gen == committed_gen) {
+            self.committed_cleared = true;
+        }
     }
 
     /// Rolls back mutations from an aborted uncommitted command buffer.
@@ -193,6 +208,8 @@ pub const Surface = struct {
             self.mu.unlock();
         } else {
             self.cleared = self.committed_cleared;
+            self.encoded_cb_gen = 0;
+            self.cleared_cb_gen = 0;
         }
     }
 
@@ -218,6 +235,7 @@ pub const Surface = struct {
 
     /// Retires any pending drawable and invalidates `last` when a screen image is disposed.
     pub fn onScreenImageDisposed(self: *Surface, backend_ctx: anytype) void {
+        self.screen_image_id = 0;
         backend_ctx.onDiscardSurfaceTexture(self.id, self.drawable_tex);
         self.discardPending();
         self.mu.lock();
@@ -385,6 +403,7 @@ pub const Surface = struct {
             backend_ctx.flushRenderCommandEncoderIfNeeded();
             const cb = try backend_ctx.encoderCommandBuffer();
             const bce = cb.blitCommandEncoder();
+            if (bce.isNull()) return error.Internal;
             const wi: i32 = @intCast(tex_w);
             const hi: i32 = @intCast(tex_h);
             for (copies) |raw| {
@@ -406,6 +425,8 @@ pub const Surface = struct {
                 bce.copyFromTexture(src_last, 0, 0, origin, size, tex, 0, 0, origin);
             }
             bce.endEncoding();
+            self.encoded_cb_gen = backend_ctx.cb_gen;
+            self.cleared_cb_gen = backend_ctx.cb_gen;
         }
 
         self.mu.lock();
@@ -488,6 +509,8 @@ pub const Surface = struct {
                 self.drawable_tex = acq.tex;
                 self.cleared = false;
                 self.committed_cleared = false;
+                self.encoded_cb_gen = 0;
+                self.cleared_cb_gen = 0;
                 errdefer {
                     self.discardPending();
                     self.mu.lock();
@@ -513,6 +536,8 @@ pub const Surface = struct {
                 self.drawable_tex = d.texture();
                 self.cleared = false;
                 self.committed_cleared = false;
+                self.encoded_cb_gen = 0;
+                self.cleared_cb_gen = 0;
                 errdefer {
                     self.discardPending();
                     self.mu.lock();
@@ -574,15 +599,22 @@ test "Surface CB commit promotion, abortBatch rollback, and DrawableState transi
     surf.cleared = true;
     surf.committed_cleared = false;
     surf.batch_acquired = true;
+    surf.encoded_cb_gen = 1;
+    surf.cleared_cb_gen = 1;
     surf.pending_state = .from_last;
 
-    surf.onCommandBufferCommitted();
+    surf.onCommandBufferCommitted(1);
     try std.testing.expect(surf.committed_cleared);
     try std.testing.expect(!surf.batch_acquired);
 
+    // Subsequent draw on CB gen 2 that aborts must preserve gen 1's committed state.
+    surf.encoded_cb_gen = 2;
     surf.rollbackUncommitted();
     try std.testing.expect(surf.chained);
     try std.testing.expect(surf.cleared);
+    try std.testing.expect(surf.committed_cleared);
+    try std.testing.expectEqual(@as(u64, 0), surf.encoded_cb_gen);
+    try std.testing.expectEqual(@as(u64, 0), surf.cleared_cb_gen);
     try std.testing.expectEqual(@as(i32, 1), surf.swap_chain.?.drawing);
 
     // 3. endFrameWithoutPresent downgrades .from_last -> .fresh when pending, clears damage,
@@ -597,4 +629,106 @@ test "Surface CB commit promotion, abortBatch rollback, and DrawableState transi
     surf.pending_state = .incomplete;
     surf.endFrameWithoutPresent();
     try std.testing.expectEqual(DrawableState.incomplete, surf.pending_state);
+}
+
+test "Surface cb_gen prevents rollover/target-switch commit from promoting newly acquired surface" {
+    var surf = Surface{ .id = 2 };
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+
+    surf.swap_chain = .{
+        .layer = .{},
+        .device = .{},
+        .color_space = 1,
+        .drawing = -1,
+    };
+    defer surf.swap_chain.?.mu.deinit();
+
+    // Scenario A: 512-encoder rollover or target-switch commits previous CB (gen 1) after
+    // acquiring `surf`, before `beginEncoder` records clear/draw into the new CB (gen 2).
+    // Then CB gen 2 hits an error and triggers abortBatch().
+    surf.swap_chain.?.drawing = 0;
+    surf.chained = true;
+    surf.cleared = false;
+    surf.committed_cleared = false;
+    surf.batch_acquired = true;
+    surf.encoded_cb_gen = 0;
+    surf.cleared_cb_gen = 0;
+    surf.pending_state = .fresh;
+
+    // Previous CB (gen 1) commits during rollover/target switch: `surf` was not encoded in gen 1!
+    surf.onCommandBufferCommitted(1);
+    try std.testing.expect(surf.batch_acquired);
+    try std.testing.expect(!surf.committed_cleared);
+
+    // New CB (gen 2) begins RCE with load_action = .clear and succeeds.
+    surf.encoded_cb_gen = 2;
+    surf.cleared = true;
+    surf.cleared_cb_gen = 2;
+
+    // Later op in CB gen 2 fails -> abortBatch() rolls back uncommitted gen 2.
+    surf.rollbackUncommitted();
+    try std.testing.expect(!surf.chained);
+    try std.testing.expect(!surf.cleared);
+    try std.testing.expect(!surf.committed_cleared);
+    try std.testing.expect(!surf.batch_acquired);
+    try std.testing.expectEqual(@as(u64, 0), surf.encoded_cb_gen);
+    try std.testing.expectEqual(@as(u64, 0), surf.cleared_cb_gen);
+    try std.testing.expectEqual(@as(i32, -1), surf.swap_chain.?.drawing);
+
+    // Scenario B: `coversLocked` path sets `cleared = true` without encoding a blit in gen 3.
+    // Earlier CB (gen 3) commits due to 512 rollover before gen 4 draws to `surf`, and then
+    // gen 4 aborts (either before or after opening RCE on gen 4).
+    surf.swap_chain.?.drawing = 1;
+    surf.chained = true;
+    surf.cleared = true;
+    surf.committed_cleared = false;
+    surf.batch_acquired = true;
+    surf.encoded_cb_gen = 0;
+    surf.cleared_cb_gen = 0;
+    surf.pending_state = .from_last;
+
+    // Earlier CB (gen 3) commits -> must NOT promote `coversLocked` surface!
+    surf.onCommandBufferCommitted(3);
+    try std.testing.expect(surf.batch_acquired);
+    try std.testing.expect(!surf.committed_cleared);
+
+    // Gen 4 opens RCE on `surf` and records gen 4, then aborts before commit.
+    surf.encoded_cb_gen = 4;
+    surf.cleared_cb_gen = 4;
+    surf.rollbackUncommitted();
+    try std.testing.expect(!surf.chained);
+    try std.testing.expect(!surf.cleared);
+    try std.testing.expect(!surf.committed_cleared);
+    try std.testing.expect(!surf.batch_acquired);
+    try std.testing.expectEqual(DrawableState.fresh, surf.pending_state);
+    try std.testing.expectEqual(@as(i32, -1), surf.swap_chain.?.drawing);
+
+    // Scenario C: `coversLocked` surface encoded in gen 5 and committed -> promoted cleanly,
+    // and a subsequent uncommitted gen 6 abort preserves the committed drawable.
+    surf.swap_chain.?.drawing = 2;
+    surf.chained = true;
+    surf.cleared = true;
+    surf.committed_cleared = false;
+    surf.batch_acquired = true;
+    surf.encoded_cb_gen = 5;
+    surf.cleared_cb_gen = 5;
+    surf.pending_state = .from_last;
+
+    surf.onCommandBufferCommitted(5);
+    try std.testing.expect(!surf.batch_acquired);
+    try std.testing.expect(surf.committed_cleared);
+
+    // Gen 6 commits without re-clearing `surf` -> must NOT clobber `committed_cleared` to false.
+    surf.encoded_cb_gen = 6;
+    surf.onCommandBufferCommitted(6);
+    try std.testing.expect(!surf.batch_acquired);
+    try std.testing.expect(surf.committed_cleared);
+
+    surf.rollbackUncommitted();
+    try std.testing.expect(surf.chained);
+    try std.testing.expect(surf.cleared);
+    try std.testing.expect(surf.committed_cleared);
+    try std.testing.expectEqual(@as(i32, 2), surf.swap_chain.?.drawing);
 }
