@@ -102,12 +102,14 @@ jobs:
       # TestDrawImagesLinearShrinkMatchesDrawImage draws across its sub-image destination's edge.
       # The tiling tests and FuzzVectorGeometryAndTiling fill large paths tile by tile through
       # scissored stencil sub-images, so they lose the same pixels at the tile edges.
+      # TestStrokeRoundCapRendering's butt-cap destination now and then reuses a sub-image region
+      # whose scissored clear drops pixels, so a white pixel from an earlier draw stays outside it.
       # Those tests run on Metal and DirectX.
       # GGFX_TEST_GL_SOFTWARE=1 picks that renderer on a Mac with a GPU.
       - name: go test (macOS OpenGL)
         if: runner.os == 'macOS'
         run: |
-          env GGFX_GRAPHICS_LIBRARY=opengl go test -shuffle=on -v -skip '^(TestFillPathBatching(WithGeneratedPaths|IsExact|AlternatingRulesAndAA)|TestImageClip|TestFillRects|TestStencilCacheIsExact|TestDrawImagesLinearShrinkMatchesDrawImage|TestTiling(LargeRectInteriorTile|ComplexWindingAndCurves|PreservesBlendOrderWithNormalPaths)|FuzzVectorGeometryAndTiling)$' . ./internal/atlas ./internal/graphicscommand ./internal/render ./vector
+          env GGFX_GRAPHICS_LIBRARY=opengl go test -shuffle=on -v -skip '^(TestFillPathBatching(WithGeneratedPaths|IsExact|AlternatingRulesAndAA)|TestImageClip|TestFillRects|TestStencilCacheIsExact|TestDrawImagesLinearShrinkMatchesDrawImage|TestTiling(LargeRectInteriorTile|ComplexWindingAndCurves|PreservesBlendOrderWithNormalPaths)|TestStrokeRoundCapRendering|FuzzVectorGeometryAndTiling)$' . ./internal/atlas ./internal/graphicscommand ./internal/render ./vector
 
       # Runners have no GPU, so DirectX draws with WARP, its software rasterizer.
       - name: go test (Windows DirectX 11)
