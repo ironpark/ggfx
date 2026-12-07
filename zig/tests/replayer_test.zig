@@ -1091,7 +1091,7 @@ test "cross-language golden batch_v3.bin decodes byte-exact and replays on NullD
     try std.testing.expectEqual(@as(u32, 0), rec.last_shared_v_off);
     try std.testing.expectEqual(@as(u32, 48), rec.last_shared_v_bytes);
     try std.testing.expectEqual(@as(u32, 48), rec.last_shared_i_off);
-    try std.testing.expectEqual(@as(u32, 12), rec.last_shared_i_bytes);
+    try std.testing.expectEqual(@as(u32, 96), rec.last_shared_i_bytes);
 
     try std.testing.expectEqual(@as(usize, 2), rec.new_image_calls);
     try std.testing.expectEqual(@as(u32, 1), rec.new_images[0].id);
@@ -1153,20 +1153,7 @@ test "cross-language golden batch_v3.bin decodes byte-exact and replays on NullD
     );
     try std.testing.expectEqual(@as(u32, 1), arena.arena_id);
 
-    // Raw batch_v3.bin has SET_VERTICES index_count=3 vs DRAW_TRIANGLES running_index=24 (6+6+12),
-    // so Pass 1 rejects it cleanly with err_invalid_argument and zero backend mutations.
-    const before = fix.dev.?.impl.begin_batch_calls;
-    try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&raw_batch, .present));
-    try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
-    try std.testing.expect(std.mem.indexOf(u8, fix.errSlice(), "exceeds active index count") != null);
-
-    // Patch ONLY cmd 1's index_count (3 -> 24) and i_bytes (12 -> 96) so the shared index range
-    // covers the draw's 24 indices, keeping all other golden bytes identical.
-    const sv1_off: usize = @sizeOf(abi.CmdSetVertices);
-    std.mem.writeInt(u32, cmds_buf[sv1_off + @offsetOf(abi.CmdSetVertices, "index_count") ..][0..4], 24, .little);
-    const i_bytes_off = sv1_off + @offsetOf(abi.CmdSetVertices, "data") + @offsetOf(abi.VerticesShared, "i_bytes");
-    std.mem.writeInt(u32, cmds_buf[i_bytes_off..][0..4], 24 * @sizeOf(u32), .little);
-
+    // Unmodified golden/batch_v3.bin passes Pass 1 validation and replays end-to-end.
     var res: abi.SubmitResult = undefined;
     try std.testing.expectEqual(
         abi.Status.ok,
@@ -3111,6 +3098,7 @@ fn fuzzStructuredDeviceOne(_: void, smith: *std.testing.Smith) anyerror!void {
 test "fuzz replayer raw decoder with ABI v3 seed" {
     try std.testing.fuzz({}, fuzzRawReplayerOne, .{
         .corpus = &.{
+            golden_v3_bytes,
             legacy_golden_v1_bytes,
             "\x01\x00\x00\x00\x00\x00\x00\x00",
             "\x00\x00\x00\x00\x00\x00\x00\x00\x10\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10",
@@ -3121,6 +3109,7 @@ test "fuzz replayer raw decoder with ABI v3 seed" {
 test "fuzz C ABI device submit lifecycle has zero leaks" {
     try std.testing.fuzz({}, fuzzStructuredDeviceOne, .{
         .corpus = &.{
+            golden_v3_bytes,
             legacy_golden_v1_bytes,
             "\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
         },

@@ -336,14 +336,14 @@ func buildGoldenBatchV3() []byte {
 			Size:  uint32(unsafe.Sizeof(CmdSetVertices{})),
 		},
 		VertexFloatCount: 12,
-		IndexCount:       3,
+		IndexCount:       24,
 	}
 	*svShared.Shared() = VerticesShared{
 		ArenaID: 1,
 		VOffset: 0,
 		VBytes:  12 * 4,
 		IOffset: 48,
-		IBytes:  3 * 4,
+		IBytes:  24 * 4,
 	}
 	appendStruct(&cmds, svShared)
 	cmdCount++
