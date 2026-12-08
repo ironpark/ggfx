@@ -46,6 +46,13 @@ type Device3D struct {
 	// texture copy with a flip or with a swap of the R and B bytes.
 	depthClear  builtinShaders
 	copyShaders builtinShaders
+
+	// bytecode keeps the bytecode of the stages that compiled, so a known text does not compile again.
+	// A pipeline that closes does not remove its bytecode. Close empties the cache.
+	bytecode bytecodeCache
+	// compile compiles one stage and returns a copy of its bytecode. NewDevice3D sets compileStage. A
+	// test of the package replaces it on one device to count the compiles of that device.
+	compile func(src, entry, target string) ([]byte, error)
 }
 
 // NewDevice3D creates a Direct3D 11 device with its immediate context.
@@ -105,6 +112,8 @@ func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
 		blends:        map[_D3D11_BLEND_DESC]*_ID3D11BlendState{},
 		depthStencils: map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState{},
 		samplers:      map[_D3D11_SAMPLER_DESC]*_ID3D11SamplerState{},
+		bytecode:      newBytecodeCache(),
+		compile:       compileStage,
 	}, nil
 }
 

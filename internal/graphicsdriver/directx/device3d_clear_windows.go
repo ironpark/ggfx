@@ -66,26 +66,24 @@ var builtinRasterizer = _D3D11_RASTERIZER_DESC{
 }
 
 // builtin returns the shaders vsMain and psMain of the program src, which s keeps. It creates them at
-// the first call for s.
+// the first call for s. The bytecode comes from the bytecode cache of the device.
 func (d *Device3D) builtin(s *builtinShaders, src string) (*_ID3D11VertexShader, *_ID3D11PixelShader, error) {
 	if s.vs != nil && s.ps != nil {
 		return s.vs, s.ps, nil
 	}
 	s.release()
-	vsBlob, err := compileStage(src, "vsMain", "vs_5_0")
+	vsCode, err := d.stageBytecode(src, "vsMain", "vs_5_0")
 	if err != nil {
 		return nil, nil, err
 	}
-	defer vsBlob.Release()
-	psBlob, err := compileStage(src, "psMain", "ps_5_0")
+	psCode, err := d.stageBytecode(src, "psMain", "ps_5_0")
 	if err != nil {
 		return nil, nil, err
 	}
-	defer psBlob.Release()
-	if s.vs, err = d.device.CreateVertexShader(vsBlob.GetBufferPointer(), vsBlob.GetBufferSize(), nil); err != nil {
+	if s.vs, err = d.createVertexShader(vsCode); err != nil {
 		return nil, nil, err
 	}
-	if s.ps, err = d.device.CreatePixelShader(psBlob.GetBufferPointer(), psBlob.GetBufferSize(), nil); err != nil {
+	if s.ps, err = d.createPixelShader(psCode); err != nil {
 		s.release()
 		return nil, nil, err
 	}

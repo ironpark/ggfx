@@ -116,8 +116,8 @@ func releaseCache[K comparable, V stateObject](cache map[K]V) {
 }
 
 // releaseCaches releases the cached states, the constant buffers, and the shaders of the depth clear and
-// of the texture copy. Close calls it while the context is open, because the caches exist only for a
-// ready device.
+// of the texture copy. It also empties the bytecode cache. Close calls it while the context is open,
+// because the caches exist only for a ready device.
 func (d *Device3D) releaseCaches() {
 	releaseCache(d.rasterizers)
 	releaseCache(d.blends)
@@ -127,11 +127,13 @@ func (d *Device3D) releaseCaches() {
 	d.fsConstants.release()
 	d.depthClear.release()
 	d.copyShaders.release()
+	d.bytecode.reset()
 }
 
-// NewPipeline compiles the shaders of desc and creates the input layout. The compiler text is part of
-// the error. The error text is valid UTF-8 and holds at most maxErrorBytes. The pipeline keeps no
-// shader source.
+// NewPipeline gets the bytecode of the shaders of desc and creates the input layout. A stage that the
+// device compiled before takes its bytecode from the bytecode cache, and another stage compiles. The
+// compiler text is part of the error. The error text is valid UTF-8 and holds at most maxErrorBytes.
+// The pipeline keeps no shader source.
 func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) {
 	if err := desc.Validate(); err != nil {
 		return nil, err
@@ -142,27 +144,19 @@ func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) 
 	if desc.Blend.Enable && hasConstantBlendFactor(desc.Blend) {
 		return nil, errors.New("directx: constant blend factors are not supported")
 	}
-	vsBlob, err := compileStage(desc.VertexHLSL, desc.VertexEntry, "vs_5_0")
+	vsCode, err := d.stageBytecode(desc.VertexHLSL, desc.VertexEntry, "vs_5_0")
 	if err != nil {
 		return nil, limitError(fmt.Errorf("directx: vertex shader: %w", err))
 	}
-	defer vsBlob.Release()
-	psBlob, err := compileStage(desc.FragmentHLSL, desc.FragmentEntry, "ps_5_0")
+	psCode, err := d.stageBytecode(desc.FragmentHLSL, desc.FragmentEntry, "ps_5_0")
 	if err != nil {
 		return nil, limitError(fmt.Errorf("directx: fragment shader: %w", err))
 	}
-	defer psBlob.Release()
-	p, err := d.newPipeline(desc, vsBlob, psBlob)
+	p, err := d.newPipeline(desc, vsCode, psCode)
 	if err != nil {
 		return nil, err
 	}
 	return p, nil
-}
-
-// compileStage compiles the HLSL source of one stage and returns the blob of its entry point. The
-// source name is empty, so the compiler text does not name a file or the working directory.
-func compileStage(src, entry, target string) (*_ID3DBlob, error) {
-	return _D3DCompile([]byte(src), "", nil, nil, entry, target, shaderCompileFlags, 0)
 }
 
 // limitError returns an error whose text is valid UTF-8, has no control character except newline and
@@ -200,19 +194,19 @@ func hasConstantBlendFactor(b gpu3d.Blend) bool {
 	return false
 }
 
-// newPipeline creates the shaders and the input layout from the compiled blobs. It releases every
-// object that it created when a step fails.
-func (d *Device3D) newPipeline(desc gpu3d.PipelineDesc, vsBlob, psBlob *_ID3DBlob) (*pipeline3D, error) {
-	vs, err := d.device.CreateVertexShader(vsBlob.GetBufferPointer(), vsBlob.GetBufferSize(), nil)
+// newPipeline creates the shaders and the input layout from the bytecode of the two stages. It releases
+// every object that it created when a step fails.
+func (d *Device3D) newPipeline(desc gpu3d.PipelineDesc, vsCode, psCode []byte) (*pipeline3D, error) {
+	vs, err := d.createVertexShader(vsCode)
 	if err != nil {
 		return nil, err
 	}
-	ps, err := d.device.CreatePixelShader(psBlob.GetBufferPointer(), psBlob.GetBufferSize(), nil)
+	ps, err := d.createPixelShader(psCode)
 	if err != nil {
 		vs.Release()
 		return nil, err
 	}
-	layout, err := d.newInputLayout(desc.Attributes, vsBlob)
+	layout, err := d.newInputLayout(desc.Attributes, vsCode)
 	if err != nil {
 		ps.Release()
 		vs.Release()
@@ -236,10 +230,11 @@ func (d *Device3D) newPipeline(desc gpu3d.PipelineDesc, vsBlob, psBlob *_ID3DBlo
 	}, nil
 }
 
-// newInputLayout creates the input layout of attrs against the vertex shader blob. Without attributes
-// the layout has no elements. Direct3D accepts that only for a shader without inputs. An attribute with
-// the divisor d is data of each d instances, and Direct3D steps its buffer once for each d instances.
-func (d *Device3D) newInputLayout(attrs []gpu3d.Attribute, vsBlob *_ID3DBlob) (*_ID3D11InputLayout, error) {
+// newInputLayout creates the input layout of attrs against the bytecode of the vertex shader. Without
+// attributes the layout has no elements. Direct3D accepts that only for a shader without inputs. An
+// attribute with the divisor d is data of each d instances, and Direct3D steps its buffer once for each
+// d instances.
+func (d *Device3D) newInputLayout(attrs []gpu3d.Attribute, vsCode []byte) (*_ID3D11InputLayout, error) {
 	elems := make([]_D3D11_INPUT_ELEMENT_DESC, len(attrs))
 	for i, a := range attrs {
 		format, err := vertexFormat3D(a.Format)
@@ -260,7 +255,7 @@ func (d *Device3D) newInputLayout(attrs []gpu3d.Attribute, vsBlob *_ID3DBlob) (*
 			InstanceDataStepRate: uint32(a.Divisor),
 		}
 	}
-	return d.device.CreateInputLayout(elems, vsBlob.GetBufferPointer(), vsBlob.GetBufferSize())
+	return d.device.CreateInputLayout(elems, unsafe.Pointer(unsafe.SliceData(vsCode)), uintptr(len(vsCode)))
 }
 
 // vertexFormat3D returns the DXGI format of a vertex format. FormatRG16Uint gives an integer format, so
