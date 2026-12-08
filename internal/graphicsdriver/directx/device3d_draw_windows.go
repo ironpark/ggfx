@@ -21,7 +21,6 @@ import (
 	"slices"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/gpu3d"
@@ -116,8 +115,8 @@ func releaseCache[K comparable, V stateObject](cache map[K]V) {
 }
 
 // releaseCaches releases the cached states, the constant buffers, and the shaders of the depth clear and
-// of the texture copy. It also empties the bytecode cache. Close calls it while the context is open,
-// because the caches exist only for a ready device.
+// of the texture copy. It also empties the bytecode cache and the failure record. Close calls it while
+// the context is open, because the caches exist only for a ready device.
 func (d *Device3D) releaseCaches() {
 	releaseCache(d.rasterizers)
 	releaseCache(d.blends)
@@ -128,12 +127,14 @@ func (d *Device3D) releaseCaches() {
 	d.depthClear.release()
 	d.copyShaders.release()
 	d.bytecode.reset()
+	d.failures.reset()
 }
 
 // NewPipeline gets the bytecode of the shaders of desc and creates the input layout. A stage that the
-// device compiled before takes its bytecode from the bytecode cache, and another stage compiles. The
-// compiler text is part of the error. The error text is valid UTF-8 and holds at most maxErrorBytes.
-// The pipeline keeps no shader source.
+// device compiled before takes its bytecode from the bytecode cache, and a stage that failed before
+// takes its error from the failure record. Another stage compiles. The compiler text is part of the
+// error. The error text is valid UTF-8 and holds at most maxErrorBytes. The pipeline keeps no shader
+// source.
 func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) {
 	if err := desc.Validate(); err != nil {
 		return nil, err
@@ -163,14 +164,7 @@ func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) 
 // tab, and has at most maxErrorBytes. The cut keeps whole UTF-8 characters.
 func limitError(err error) error {
 	msg := strings.Map(keepErrorRune, strings.ToValidUTF8(err.Error(), "�"))
-	if len(msg) > maxErrorBytes {
-		n := maxErrorBytes
-		for n > 0 && !utf8.RuneStart(msg[n]) {
-			n--
-		}
-		msg = msg[:n]
-	}
-	return errors.New(msg)
+	return errors.New(truncateUTF8(msg, maxErrorBytes))
 }
 
 // keepErrorRune returns r, or -1 to drop it, when r is a control character other than newline and

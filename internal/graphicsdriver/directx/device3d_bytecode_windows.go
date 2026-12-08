@@ -19,7 +19,11 @@ import (
 	"container/list"
 	"crypto/sha256"
 	"errors"
+	"fmt"
+	"unicode/utf8"
 	"unsafe"
+
+	"github.com/ironpark/ggfx/internal/gpu3d"
 )
 
 const (
@@ -28,6 +32,11 @@ const (
 	// maxBytecodeBytes is the largest sum of the bytecode lengths in the bytecode cache of a device. The
 	// cache does not keep a bytecode that is longer than this bound.
 	maxBytecodeBytes = 16 << 20
+	// maxFailedCompiles is the largest number of entries in the record of failed compiles of a device.
+	maxFailedCompiles = 256
+	// maxFailedCompileBytes is the largest error text that the record keeps for one failed compile, in
+	// bytes. The record keeps the start of a longer text.
+	maxFailedCompileBytes = 4 << 10
 )
 
 // bytecodeKey names one compiled stage: the target profile, the entry point, and the SHA-256 of the
@@ -98,21 +107,116 @@ func (c *bytecodeCache) reset() {
 	c.bytes = 0
 }
 
-// stageBytecode returns the bytecode of the entry point of the HLSL text src for the target. A known key
-// gives the bytecode of the cache, and the compiler does not run. Another key compiles, and the cache
-// keeps the bytecode. A failed compile is not kept, so the next call compiles again. The caller does not
-// change the bytes.
+// failedCompile is one entry of a failure record: the key of a stage and the error text of its compile.
+type failedCompile struct {
+	key  bytecodeKey
+	text string
+}
+
+// failureRecord keeps the error text of each pipeline stage that failed to compile on one device, under
+// the key of the bytecode cache. It holds at most maxFailedCompiles entries and the first
+// maxFailedCompileBytes of each text. An add to a full record removes the least recently used entry
+// first. The record keeps no Direct3D object, so it needs no release. Only the goroutine of the device
+// uses it.
+type failureRecord struct {
+	entries map[bytecodeKey]*list.Element // the element of each key in the list order
+	order   *list.List                    // the entries, the most recently used first
+}
+
+// newFailureRecord returns an empty failure record.
+func newFailureRecord() failureRecord {
+	return failureRecord{entries: map[bytecodeKey]*list.Element{}, order: list.New()}
+}
+
+// get returns a new error with the recorded text of key, and marks the entry as the most recently used
+// one. It returns nil when the record does not hold key.
+func (r *failureRecord) get(key bytecodeKey) error {
+	e, ok := r.entries[key]
+	if !ok {
+		return nil
+	}
+	r.order.MoveToFront(e)
+	return errors.New(e.Value.(*failedCompile).text)
+}
+
+// add keeps the first maxFailedCompileBytes of the text of err under key, which the record does not
+// hold. When the record is full, it first removes the least recently used entry.
+func (r *failureRecord) add(key bytecodeKey, err error) {
+	if r.order.Len() >= maxFailedCompiles {
+		last := r.order.Remove(r.order.Back()).(*failedCompile)
+		delete(r.entries, last.key)
+	}
+	text := truncateUTF8(err.Error(), maxFailedCompileBytes)
+	r.entries[key] = r.order.PushFront(&failedCompile{key: key, text: text})
+}
+
+// reset removes every entry. Close of the device calls it.
+func (r *failureRecord) reset() {
+	clear(r.entries)
+	r.order.Init()
+}
+
+// truncateUTF8 returns the start of s with at most n bytes. The cut keeps whole UTF-8 characters.
+func truncateUTF8(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// stageBytecode returns the bytecode of the entry point of the HLSL text src of a pipeline for the
+// target. The text comes from the guest. The failure record of the device holds the error of each text
+// that failed to compile. So a known bad text gets a new error with the recorded text, and it does not
+// compile again. The caller does not change the bytes.
 func (d *Device3D) stageBytecode(src, entry, target string) ([]byte, error) {
+	return d.bytecodeOf(src, entry, target, &d.failures)
+}
+
+// builtinBytecode returns the bytecode of the entry point of the HLSL text src of a built-in draw for
+// the target. The device does not record a failed compile of a built-in stage. A failure of the
+// compiler can pass, and the built-in draws must work again after it. The caller does not change the
+// bytes.
+func (d *Device3D) builtinBytecode(src, entry, target string) ([]byte, error) {
+	return d.bytecodeOf(src, entry, target, nil)
+}
+
+// bytecodeOf returns the bytecode of the entry point of src for the target. A key in the bytecode cache
+// gives its bytecode, and the compiler does not run. With a record, a key in the record gives a new
+// error with the recorded text. Each other key compiles, and the cache keeps the bytecode of a compile.
+// The record keeps the error of a failed compile. It does not keep an error that wraps
+// gpu3d.ErrCompilerUnavailable, because that error is a failure of the compiler, not of the text.
+func (d *Device3D) bytecodeOf(src, entry, target string, record *failureRecord) ([]byte, error) {
 	key := bytecodeKey{target: target, entry: entry, text: sha256.Sum256([]byte(src))}
 	if code, ok := d.bytecode.get(key); ok {
 		return code, nil
 	}
+	if record != nil {
+		if err := record.get(key); err != nil {
+			return nil, err
+		}
+	}
 	code, err := d.compile(src, entry, target)
+	if err == nil && len(code) == 0 {
+		err = fmt.Errorf("directx: the compiler returned no bytecode: %w", gpu3d.ErrCompilerUnavailable)
+	}
 	if err != nil {
+		if record != nil && !errors.Is(err, gpu3d.ErrCompilerUnavailable) {
+			record.add(key, err)
+		}
 		return nil, err
 	}
 	d.bytecode.add(key, code)
 	return code, nil
+}
+
+// CompileStage compiles the HLSL text src of one stage in the calling process, with the flags of the
+// device. It returns a copy of the bytecode of the entry point for the target profile. A compiler process
+// calls it for a device with the option Compile.
+func CompileStage(src, entry, target string) ([]byte, error) {
+	return compileStage(src, entry, target)
 }
 
 // compileStage compiles the HLSL source of one stage and returns a copy of the bytecode of its entry

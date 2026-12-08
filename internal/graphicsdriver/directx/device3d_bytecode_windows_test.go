@@ -332,9 +332,9 @@ func TestDevice3DBytecodeClearPair(t *testing.T) {
 	})
 }
 
-// TestDevice3DBytecodeFailedCompile proves that the cache keeps no failed compile. Two pipelines with one
-// broken fragment text both compile that text, and both errors hold the text of the compiler. The
-// vertex text compiles once.
+// TestDevice3DBytecodeFailedCompile proves that the cache keeps no bytecode for a failed compile, and that
+// the failure record keeps its error. Two pipelines with one broken fragment text compile that text once,
+// and both errors hold the text of the compiler. The vertex text compiles once.
 func TestDevice3DBytecodeFailedCompile(t *testing.T) {
 	const broken = "float4 main() : SV_Target { return notDeclared; }"
 	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
@@ -349,7 +349,10 @@ func TestDevice3DBytecodeFailedCompile(t *testing.T) {
 				t.Errorf("pipeline %d of the broken text: error %q, want the text of the compiler", i, err)
 			}
 		}
-		requireCompiles(t, log, broken, "main", "ps_5_0", 2)
+		requireCompiles(t, log, broken, "main", "ps_5_0", 1)
 		requireCompiles(t, log, drawVertexHLSL, "main", "vs_5_0", 1)
+		if n := d.bytecode.order.Len(); n != 1 {
+			t.Errorf("the bytecode cache holds %d stages, want only the vertex stage", n)
+		}
 	})
 }

@@ -17,8 +17,20 @@ package virgl
 import (
 	"fmt"
 
+	"github.com/ironpark/ggfx/internal/gpu3d"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/directx"
 )
+
+// MaxCompileTextBytes is the largest HLSL text of one stage, in bytes. A device refuses a pipeline
+// with a longer text before a compile, so the option Compile never gets one.
+const MaxCompileTextBytes = gpu3d.MaxShaderBytes
+
+// ErrCompilerUnavailable marks a failure of the shader compiler, not of the shader text. A compiler
+// process that did not start is an example. An error of the option Compile that wraps it is not
+// recorded, so the next pipeline with the same text compiles again. Each other error of a pipeline
+// compile is recorded. A later pipeline with the same text gets a copy of it without a compile. The
+// device records no failure of its built-in draws.
+var ErrCompilerUnavailable = gpu3d.ErrCompilerUnavailable
 
 // DeviceOptions are the options of NewDeviceDecoder.
 type DeviceOptions struct {
@@ -28,6 +40,13 @@ type DeviceOptions struct {
 	// MaxDecoders is the limit on the open decoders of the family, the root included.
 	// The value 0 selects the default of 64. A negative value gives an error.
 	MaxDecoders int
+
+	// Compile compiles the HLSL text src of one stage and returns the bytecode of the entry point for
+	// the target profile, as CompileStage does. The device calls it on the goroutine of the family. It
+	// calls it for each stage of a pipeline and of a built-in draw that is not in its bytecode cache. Nil
+	// selects CompileStage in the calling process. An error that wraps ErrCompilerUnavailable is not
+	// recorded.
+	Compile func(src, entry, target string) ([]byte, error)
 }
 
 // NewDeviceDecoder opens a Direct3D 11 device and returns the root decoder of a new family on it,
@@ -41,9 +60,16 @@ func NewDeviceDecoder(o DeviceOptions) (*Decoder, string, error) {
 	if err != nil {
 		return nil, "", err
 	}
-	dev, err := directx.NewDevice3D(directx.Device3DOptions{WARP: o.WARP})
+	dev, err := directx.NewDevice3D(directx.Device3DOptions{WARP: o.WARP, Compile: o.Compile})
 	if err != nil {
 		return nil, "", fmt.Errorf("virgl: new device: %w", err)
 	}
 	return newRoot(dev, dev.Close, limit), dev.AdapterName(), nil
+}
+
+// CompileStage compiles the HLSL text src of one stage in the calling process, with the flags of the
+// device. It returns the bytecode of the entry point for the target profile. A compiler process calls
+// it for each request of a device with the option Compile.
+func CompileStage(src, entry, target string) ([]byte, error) {
+	return directx.CompileStage(src, entry, target)
 }

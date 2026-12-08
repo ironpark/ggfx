@@ -27,7 +27,7 @@ const (
 	maxBufferBytes     = 256 << 20 // largest buffer, in bytes
 	maxTextureSide     = 8192      // largest texture width and height
 	maxTextureBytes    = 256 << 20 // largest texture, Width*Height*Format.Size()
-	maxShaderBytes     = 256 << 10 // largest shader source, in bytes
+	MaxShaderBytes     = 256 << 10 // largest shader source, in bytes, so a device compiles no longer text
 	maxEntryBytes      = 64        // longest entry point name, in bytes
 	maxAttributes      = 16        // attributes of one pipeline
 	maxAttributeSlot   = 15        // shader input slot
@@ -55,6 +55,11 @@ const (
 	minLODBias         = -16       // smallest sampler LOD bias
 	maxLODBias         = 15.99     // largest sampler LOD bias
 )
+
+// ErrCompilerUnavailable marks a failure of the shader compiler, not of the shader text. A compiler
+// process that did not start is an example. A device does not record a failed compile whose error wraps
+// it, so the next pipeline with the same text compiles again.
+var ErrCompilerUnavailable = errors.New("gpu3d: the shader compiler is not available")
 
 // Format is the layout of one texel or one vertex element.
 type Format uint8
@@ -883,8 +888,8 @@ func validateShader(field, text string) error {
 	if text == "" {
 		return fmt.Errorf("gpu3d: %s is empty", field)
 	}
-	if len(text) > maxShaderBytes {
-		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(text), maxShaderBytes)
+	if len(text) > MaxShaderBytes {
+		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(text), MaxShaderBytes)
 	}
 	return nil
 }

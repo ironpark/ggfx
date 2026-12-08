@@ -22,6 +22,13 @@ import (
 type Device3DOptions struct {
 	// WARP selects the software adapter of Windows.
 	WARP bool
+
+	// Compile compiles the HLSL text src of one stage and returns the bytecode of the entry point for
+	// the target profile. The device calls it for each stage of a pipeline and of a built-in draw that
+	// is not in its bytecode cache. Nil selects CompileStage, which runs D3DCompile in the calling
+	// process. An error that wraps gpu3d.ErrCompilerUnavailable marks a failure of the compiler, and the
+	// device does not record it.
+	Compile func(src, entry, target string) ([]byte, error)
 }
 
 // Device3D is a Direct3D 11 device of its own. It does not share objects with the 2D renderer.
@@ -50,13 +57,21 @@ type Device3D struct {
 	// bytecode keeps the bytecode of the stages that compiled, so a known text does not compile again.
 	// A pipeline that closes does not remove its bytecode. Close empties the cache.
 	bytecode bytecodeCache
-	// compile compiles one stage and returns a copy of its bytecode. NewDevice3D sets compileStage. A
-	// test of the package replaces it on one device to count the compiles of that device.
+	// failures keeps the error text of the stages that failed to compile, so a known bad text does not
+	// compile again. Close empties the record.
+	failures failureRecord
+	// compile compiles one stage and returns its bytecode. NewDevice3D sets the option Compile, or
+	// compileStage without the option. A test of the package replaces it on one device to count the
+	// compiles of that device.
 	compile func(src, entry, target string) ([]byte, error)
 }
 
 // NewDevice3D creates a Direct3D 11 device with its immediate context.
 func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
+	compile := o.Compile
+	if compile == nil {
+		compile = compileStage
+	}
 	driverType := _D3D_DRIVER_TYPE_HARDWARE
 	if o.WARP {
 		driverType = _D3D_DRIVER_TYPE_WARP
@@ -113,7 +128,8 @@ func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
 		depthStencils: map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState{},
 		samplers:      map[_D3D11_SAMPLER_DESC]*_ID3D11SamplerState{},
 		bytecode:      newBytecodeCache(),
-		compile:       compileStage,
+		failures:      newFailureRecord(),
+		compile:       compile,
 	}, nil
 }
 

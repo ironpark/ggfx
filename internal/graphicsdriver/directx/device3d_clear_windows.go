@@ -66,17 +66,18 @@ var builtinRasterizer = _D3D11_RASTERIZER_DESC{
 }
 
 // builtin returns the shaders vsMain and psMain of the program src, which s keeps. It creates them at
-// the first call for s. The bytecode comes from the bytecode cache of the device.
+// the first call for s. The bytecode comes from the bytecode cache of the device. The device does not
+// record a failed compile of these stages, so the next call compiles them again.
 func (d *Device3D) builtin(s *builtinShaders, src string) (*_ID3D11VertexShader, *_ID3D11PixelShader, error) {
 	if s.vs != nil && s.ps != nil {
 		return s.vs, s.ps, nil
 	}
 	s.release()
-	vsCode, err := d.stageBytecode(src, "vsMain", "vs_5_0")
+	vsCode, err := d.builtinBytecode(src, "vsMain", "vs_5_0")
 	if err != nil {
 		return nil, nil, err
 	}
-	psCode, err := d.stageBytecode(src, "psMain", "ps_5_0")
+	psCode, err := d.builtinBytecode(src, "psMain", "ps_5_0")
 	if err != nil {
 		return nil, nil, err
 	}
