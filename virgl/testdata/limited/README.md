@@ -77,10 +77,22 @@ This directory holds Mesa streams that were recorded with the capability set of 
 | `mipmap.stream` | Stream of a run that draws the `mipmap` scene of section "Copy scenes" below. The decoder refuses it. |
 | `mipmap.txt` | Output of the `mipmap` scene over the recorder. |
 | `mipmap_llvmpipe.txt` | Output of the `mipmap` scene on llvmpipe in the same guest. |
+| `vformats.stream` | Stream of a run that draws the `vformats` scene of section "Vertex scenes" below. The decoder refuses it. |
+| `vformats.txt` | Output of the `vformats` scene over the recorder. It names the GL form of each cell. |
+| `vformats_llvmpipe.txt` | Output of the `vformats` scene on llvmpipe in the same guest. |
+| `constattr.stream` | Stream of a run that draws the `constattr` scene of section "Vertex scenes" below. |
+| `constattr.txt` | Output of the `constattr` scene over the recorder. |
+| `constattr_llvmpipe.txt` | Output of the `constattr` scene on llvmpipe in the same guest. |
+| `ushort2.stream` | Stream of a run that draws the `ushort2` scene of section "Vertex scenes" below. |
+| `ushort2.txt` | Output of the `ushort2` scene over the recorder. |
+| `ushort2_llvmpipe.txt` | Output of the `ushort2` scene on llvmpipe in the same guest. |
+| `instanced.stream` | Stream of a run that draws the `instanced` scene of section "Vertex scenes" below. |
+| `instanced.txt` | Output of the `instanced` scene over the recorder. |
+| `instanced_llvmpipe.txt` | Output of the `instanced` scene on llvmpipe in the same guest. |
 | `probe.stream` | Stream of the probe program `record/probe.c`, recorded with the capabilities of `virgl_test_server`. |
 | `probe.txt` | Output of the probe over the recorder. It names each step. |
 
-`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It counts the same values for the streams of section "Depth and stencil scenes". It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions". `TestDepthStencilStreams`, `TestStencilRef2Refused`, and `TestOffset2Refused` replay the streams of section "Depth and stencil scenes". `TestDSAFieldPositions` decodes the DSA objects of `dsafields.stream`, and `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`. `TestCapsMasksAccepted` gives each format of each mask of `Caps("ggfx")` to the decoder for the use of that mask. `TestBlitStreams` and `TestMipmapRefused` replay the streams of section "Copy scenes", and `TestBlitRecordedWords` and `TestBlitMipmapRefused` decode their BLIT commands.
+`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It counts the same values for the streams of section "Depth and stencil scenes". It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions". `TestDepthStencilStreams`, `TestStencilRef2Refused`, and `TestOffset2Refused` replay the streams of section "Depth and stencil scenes". `TestDSAFieldPositions` decodes the DSA objects of `dsafields.stream`, and `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`. `TestCapsMasksAccepted` gives each format of each mask of `Caps("ggfx")` to the decoder for the use of that mask. `TestBlitStreams` and `TestMipmapRefused` replay the streams of section "Copy scenes", and `TestBlitRecordedWords` and `TestBlitMipmapRefused` decode their BLIT commands. `TestConstattrStream`, `TestUshort2Stream`, `TestInstancedStream`, and `TestVformatsStreamRefused` replay the streams of section "Vertex scenes". `TestVertexFormatsRecorded` and `TestVertexScenesRecorded` decode their vertex elements and draws. `TestDrawRefusedElementsKeepLayout` and `TestDrawElementOffset53` send commands that the recordings do not hold.
 
 ## Command
 
@@ -88,7 +100,7 @@ This directory holds Mesa streams that were recorded with the capability set of 
 CAPS=<path of caps_v2.bin> RUNGV=<path to rungv> GVX_CACHE_DIR=<layer cache directory> bash virgl/testdata/record/run.sh <destination directory>
 ```
 
-The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Also copy `configs.txt`. Also copy the `.stream`, `.txt`, and `_llvmpipe.txt` files of each scene of sections "Depth and stencil scenes" and "Copy scenes". Do not copy `llvmpipe.txt`. A change of `Caps("ggfx")` changes the capability replies, so record each stream again after it.
+The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Also copy `configs.txt`. Also copy the `.stream`, `.txt`, and `_llvmpipe.txt` files of each scene of sections "Depth and stencil scenes", "Copy scenes", and "Vertex scenes". Do not copy `llvmpipe.txt`. A change of `Caps("ggfx")` changes the capability replies, so record each stream again after it.
 
 ## Versions
 
@@ -1172,3 +1184,95 @@ The decoder refuses each other BLIT with a reason, and it copies nothing. `TestB
 | Pairs of formats | A copy keeps the format, or it copies between the formats 1, 2, 67, and 134. A copy from an X format to an A format is refused, because the X byte is not a color. |
 | RESOURCE_COPY_REGION | The decoder does not support it. `mipmap.stream` holds one. |
 | Mip levels | RESOURCE_CREATE with a last level above 0 is refused, so the replay of `mipmap.stream` stops at resource 4. |
+
+## Vertex scenes
+
+The arguments `vformats`, `constattr`, `ushort2`, and `instanced` of the triangle program draw the scenes of this section. Each scene draws cells of 16 x 16 pixels on the 64 x 64 RGBA target. Cell (c, r) starts at pixel (16c, 16r), and the program prints every fourth pixel. The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file.
+
+| Scene | Draws | Decoder |
+| :--- | :--- | :--- |
+| vformats | Cell i reads attribute 1 in form i of section "Formats of vertex attributes". The values are 40 80 120 100. | Refuses CREATE_OBJECT of the first elements object, which has format 61. |
+| constattr | Attribute 1 comes from `glVertexAttrib4f` with its array off. Cell (0, 0) gets 0.2 0.4 0.6 0.8, and cell (1, 0) gets 1 0.6 0.2 1. | Draws each cell. |
+| ushort2 | Attribute 1 holds 2 unsigned shorts that are not normalized. The color is (x k.x, y k.y, 0, 1). | Draws each cell. |
+| instanced | `GL_EXT_instanced_arrays` draws the quad of cell (0, 0), moved by the offset of each instance, with the color of the instance. | Draws each cell. |
+
+`TestConstattrStream`, `TestUshort2Stream`, and `TestInstancedStream` replay their streams on WARP and on the hardware device. Each pixel of the target must be equal, with the tolerance 0. `TestVformatsStreamRefused` expects the refusal of format 61.
+
+### Formats of vertex attributes
+
+The table gives the format of element 1 of each elements object of `vformats.stream`, in the order of the cells. The pixel is the first pixel of the cell. A form of 2 components that is not normalized shows the alpha 1, because the shader scales w = 1 by 1/255. `TestVertexFormatsRecorded` reads each format from the stream.
+
+| Cell | GL type | Components | Normalized | Format | Pixel | Decoder |
+| ---: | :--- | ---: | :--- | ---: | :--- | :--- |
+| 0 | `GL_SHORT` | 2 | No | 61 | 40 80 0 1 | Refuses |
+| 1 | `GL_SHORT` | 2 | Yes | 57 | 40 80 0 255 | Refuses |
+| 2 | `GL_SHORT` | 4 | No | 63 | 40 80 120 100 | Refuses |
+| 3 | `GL_SHORT` | 4 | Yes | 59 | 40 80 120 100 | Refuses |
+| 4 | `GL_UNSIGNED_SHORT` | 2 | No | 53 | 40 80 0 1 | Reads `DXGI_FORMAT_R16G16_UINT`, and the shader converts the integers to floats |
+| 5 | `GL_UNSIGNED_SHORT` | 2 | Yes | 49 | 40 80 0 255 | Refuses |
+| 6 | `GL_UNSIGNED_SHORT` | 4 | No | 55 | 40 80 120 100 | Refuses |
+| 7 | `GL_UNSIGNED_SHORT` | 4 | Yes | 51 | 40 80 120 100 | Refuses |
+| 8 | `GL_BYTE` | 2 | No | 83 | 40 80 0 1 | Refuses |
+| 9 | `GL_BYTE` | 4 | No | 85 | 40 80 120 100 | Refuses |
+| 10 | `GL_UNSIGNED_BYTE` | 2 | No | 70 | 40 80 0 1 | Refuses |
+| 11 | `GL_UNSIGNED_BYTE` | 4 | No | 72 | 40 80 120 100 | Refuses |
+| 12 | `GL_BYTE` | 2 | Yes | 75 | 40 80 0 255 | Refuses |
+| 13 | `GL_BYTE` | 4 | Yes | 77 | 40 80 120 100 | Refuses |
+| 14 | `GL_UNSIGNED_BYTE` | 2 | Yes | 65 | 40 80 0 255 | Refuses |
+| 15 | `GL_UNSIGNED_BYTE` | 4 | Yes | 67 | 40 80 120 100 | Reads `DXGI_FORMAT_R8G8B8A8_UNORM` |
+
+The vertex buffer mask of `Caps("ggfx")` does not hold format 53, but Mesa sends it. Mesa 25.0.7 sends each form of the table without a conversion. The capabilities stay the same, because a change alters the capability replies of each stream.
+
+### Format 53
+
+Format 53 holds 2 unsigned shorts that are not normalized, so the shader gets 3 as 3.0. Direct3D 11 has no scaled vertex format. So the input layout reads `DXGI_FORMAT_R16G16_UINT`, and the WGSL text reads the register as `vec4<u32>` and converts it with `vec4<f32>`. Direct3D 11 fills the missing components of an integer format with the integers 0 and 1, so the shader gets (x, y, 0, 1).
+
+The pipeline key holds the input type of each element. Two draws with one shader pair, one with format 53 and one with a float format, use two pipelines. A normalized format would read 40 as 40 / 65535, and the cell would be black.
+
+### Facts of the vertex streams
+
+`TestVertexScenesRecorded` reads these facts from the streams.
+
+| Fact | Value |
+| :--- | :--- |
+| Element offset | 0 in each element of the four streams. Mesa puts each attribute in its own vertex buffer, and the buffer offset holds the position in an interleaved array. |
+| Constant attribute | `constattr.stream` gives attribute 1 a vertex buffer with the stride 0 and the divisor 0. |
+| Divisors | The two elements objects of `instanced.stream` have the divisors 0 1 1 and 0 1 2. |
+| Instance counts | The five DRAW_VBO commands of `instanced.stream` have the instance counts 4, 1, 1, 2, and 4. `glDrawArrays` sends 1. A draw of 0 instances sends no DRAW_VBO. |
+| Start instance | 0 in each DRAW_VBO. |
+
+### Pixels of the instanced scene
+
+| Row | Call | Cells and colors |
+| :--- | :--- | :--- |
+| 0 | `glDrawArraysInstancedEXT`, 4 instances, divisor 1 | 255 0 0, 0 255 0, 0 0 255, and 255 255 0 |
+| 1 | One instance, then `glDrawArrays` with the divisor 1, then 0 instances | 51 102 153 in cell 0 and 204 153 102 in cell 1. Cells 2 and 3 stay black. |
+| 2 | `glDrawElementsInstancedEXT`, 2 instances | 0 255 255 and 255 0 255. Cells 2 and 3 stay black. |
+| 3 | 4 instances, divisor 1 for the offset and 2 for the color | 102 0 0 in cells 0 and 1, and 0 102 0 in cells 2 and 3 |
+
+### Instances and divisors
+
+An element with the divisor d above 0 reads one value for each d instances. The input layout gives that element the class `D3D11_INPUT_PER_INSTANCE_DATA` and the step rate d. A draw of more than one instance calls `DrawInstanced` or `DrawIndexedInstanced` with the start instance 0. A draw of 0 or 1 instances calls `Draw` or `DrawIndexed`, as before. A divisor above 65536 becomes 65536, because one draw has at most 65536 instances. The vertices of all instances count toward the limit of the draw and the limit of the submit.
+
+### Cause of the CreateInputLayout failure
+
+A stream with format 53 stopped at `ID3D11Device::CreateInputLayout`, with E_INVALIDARG. The decoder refused CREATE_OBJECT of the elements object with format 53. So BIND_OBJECT of that object failed, and the previous elements object, with fewer elements, stayed bound. The vertex shader then read an IN register without an element, and Direct3D refused the input layout. The decoder now draws format 53. It also refuses a vertex shader that reads IN[r] without element r, with a reason and before Direct3D. `TestDrawRefusedElementsKeepLayout` sends that sequence, and a draw after the refusal runs.
+
+### Refusals of the vertex scenes
+
+The decoder refuses each of these draws with a reason, and it draws nothing. The next draw of the context runs. `TestDrawInstanceRefusals` and `TestDrawRefusedElementsKeepLayout` send each refusal, then a draw that runs.
+
+| Rule | Refusal |
+| :--- | :--- |
+| Instance count | A count above 65536 is refused. |
+| Start instance | A start instance other than 0 is refused. No recording holds one. |
+| Vertices of a draw | The count times the instance count must be at most 1048576. |
+| Vertices of a submit | The vertices of all instances of all draws of a submit must be at most 16777216. |
+| Divisors of one buffer | The elements of one vertex buffer must have one divisor. |
+| Input without an element | A vertex shader that reads IN[r] needs an elements object with more than r elements. |
+| Other formats | The 14 refused formats of section "Formats of vertex attributes" stay refused at CREATE_OBJECT. |
+| Other limits | Modes other than triangles, a constant buffer index other than 0, and mip levels stay refused. |
+
+### Streams recorded again for the vertex scenes
+
+The vertex scenes changed `record/triangle.c`, `record/guest.sh`, and `record/run.sh`. So each earlier scene was recorded again with the same `caps_v2.bin`. Each of the 72 earlier `.stream`, `.txt`, and `_llvmpipe.txt` files of this directory stayed equal, byte for byte.

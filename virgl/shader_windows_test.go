@@ -336,11 +336,11 @@ func renderTriangle(t *testing.T, d *directx.Device3D, pair shaderPair, vertices
 // TestShaderPipelines compiles each recorded pair with the attributes of its recording.
 func TestShaderPipelines(t *testing.T) {
 	triVS, triFS, clearVS, clearFS := recordedShaders(t)
-	tri, err := translatePair(triVS, triFS, nil, nil)
+	tri, err := translatePair(triVS, triFS, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clr, err := translatePair(clearVS, clearFS, nil, nil)
+	clr, err := translatePair(clearVS, clearFS, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -358,7 +358,7 @@ func TestShaderPipelines(t *testing.T) {
 // TestShaderTriangle draws the recorded triangle with its recorded pair and vertex data.
 func TestShaderTriangle(t *testing.T) {
 	triVS, triFS, _, _ := recordedShaders(t)
-	pair, err := translatePair(triVS, triFS, nil, nil)
+	pair, err := translatePair(triVS, triFS, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -622,7 +622,7 @@ func runOpcodeCase(t *testing.T, d *directx.Device3D, c opCase, vertex bool) {
 		vs, fs = passthroughVS, opcodeFS(c.body)
 		fsVectors = c.consts[:]
 	}
-	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil)
+	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -677,7 +677,7 @@ func TestShaderConstantsOffset(t *testing.T) {
 	colorBytes := byteColor(color)
 	for _, n := range []int{1, 6, 4095} {
 		t.Run(fmt.Sprintf("constants %d", n), func(t *testing.T) {
-			pair, err := translatePair(mustParseShader(t, lastConstantVS(n)), mustParseShader(t, varyingFS), nil, nil)
+			pair, err := translatePair(mustParseShader(t, lastConstantVS(n)), mustParseShader(t, varyingFS), nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -709,7 +709,7 @@ func TestShaderConstantsOffset(t *testing.T) {
 
 // TestShaderFragCoord verifies that the fragment position has its origin at row 0 of the resource.
 func TestShaderFragCoord(t *testing.T) {
-	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS), nil, nil)
+	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -178,7 +178,7 @@ func TestShaderCorpus(t *testing.T) {
 			continue
 		}
 		vs, fs := corpusPair(t, s)
-		pair, err := translatePair(vs, fs, nil, nil)
+		pair, err := translatePair(vs, fs, nil, nil, nil)
 		if err != nil && isWriterRefusal(err) {
 			refuse(c, err)
 			continue

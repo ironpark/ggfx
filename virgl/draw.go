@@ -69,10 +69,13 @@ type pipelineKey struct {
 	vs, fs    *tgsi.Shader
 	attrs     [maxAttributeSlots]gpu3d.Attribute
 	attrCount int
-	blend     gpu3d.Blend
-	cull      uint8
-	frontCCW  bool
-	scissor   bool
+	// input type of each element. The vertex shader text depends on it, so the key holds it beside
+	// the formats of attrs.
+	inputs   [maxAttributeSlots]tgsi.InputType
+	blend    gpu3d.Blend
+	cull     uint8
+	frontCCW bool
+	scissor  bool
 	// swizzle of the view of each sampler unit, zero for a unit that the shader does not declare
 	vsViews, fsViews [maxSamplerSlots]tgsi.Swizzle
 }
@@ -89,6 +92,7 @@ type drawArgs struct {
 	first, count uint32
 	indexed      bool
 	bias         int32
+	instances    uint32 // 1 to maxDrawInstances; parseDrawArgs gives a count of 0 one instance
 }
 
 // drawState holds the bound objects and the targets of one draw.
@@ -204,14 +208,14 @@ func (d *Decoder) setSampleMask(args []uint32) error {
 	return nil
 }
 
-// drawVBO runs DRAW_VBO. The words are checked first, and the draw counts toward the limits of the
-// submit. A draw of zero vertices then does nothing.
+// drawVBO runs DRAW_VBO. parseDrawArgs verifies the words first, and the vertices of each instance count
+// toward the limits of the submit. A draw of zero vertices then does nothing.
 func (d *Decoder) drawVBO(args []uint32) error {
 	p, err := parseDrawArgs(args)
 	if err != nil {
 		return err
 	}
-	if err := d.countDraw(p.count); err != nil {
+	if err := d.countDraw(p.count * p.instances); err != nil {
 		return err
 	}
 	if p.count == 0 {
@@ -234,7 +238,10 @@ func (d *Decoder) countDraw(count uint32) error {
 	return nil
 }
 
-// parseDrawArgs checks the words of DRAW_VBO and keeps the fields that a draw uses.
+// parseDrawArgs verifies the words of DRAW_VBO and keeps the fields that a draw uses. The recordings
+// prove the instance counts 1 to 4 with the start instance 0. One rule draws each count, so the decoder
+// accepts the counts up to maxDrawInstances. A count of 0 draws one instance, as the decoder did before
+// it drew instances. The vertices of all instances are at most maxDrawCount.
 func parseDrawArgs(args []uint32) (drawArgs, error) {
 	if n := len(args); n != drawVBOWords && n != drawVBOWordsMax {
 		return drawArgs{}, fmt.Errorf("virgl: got %d words, want %d or %d", n, drawVBOWords, drawVBOWordsMax)
@@ -244,8 +251,8 @@ func parseDrawArgs(args []uint32) (drawArgs, error) {
 		return drawArgs{}, fmt.Errorf("virgl: mode %d, want 4 (triangles)", args[2])
 	case args[3] > 1:
 		return drawArgs{}, fmt.Errorf("virgl: indexed %d, want 0 or 1", args[3])
-	case args[4] > 1:
-		return drawArgs{}, fmt.Errorf("virgl: instance count %d, want 0 or 1", args[4])
+	case args[4] > maxDrawInstances:
+		return drawArgs{}, fmt.Errorf("virgl: instance count %d is above %d", args[4], maxDrawInstances)
 	case args[6] != 0:
 		return drawArgs{}, fmt.Errorf("virgl: start instance %d, want 0", args[6])
 	case args[7] != 0:
@@ -255,7 +262,12 @@ func parseDrawArgs(args []uint32) (drawArgs, error) {
 	case args[1] > maxDrawCount:
 		return drawArgs{}, fmt.Errorf("virgl: count %d is above %d", args[1], maxDrawCount)
 	}
-	return drawArgs{first: args[0], count: args[1], indexed: args[3] == 1, bias: int32(args[5])}, nil
+	n := max(args[4], 1)
+	// Both factors are at most 1 << 20 and 1 << 16 here, so the product fits in 64 bits.
+	if v := uint64(args[1]) * uint64(n); v > maxDrawCount {
+		return drawArgs{}, fmt.Errorf("virgl: count %d times instance count %d is %d, above %d", args[1], n, v, maxDrawCount)
+	}
+	return drawArgs{first: args[0], count: args[1], indexed: args[3] == 1, bias: int32(args[5]), instances: n}, nil
 }
 
 // draw runs one draw of the current sub-context. A draw that paints nothing returns nil.
@@ -339,6 +351,7 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 		First:         firstVertex(p),
 		Count:         int(p.count),
 		BaseVertex:    int(p.bias),
+		Instances:     int(p.instances),
 		VSTextures:    vsTex,
 		FSTextures:    fsTex,
 		DepthTarget:   depthTarget,
@@ -562,8 +575,9 @@ func floatBytes(v [4]float32) []byte {
 	return b
 }
 
-// pipelineKeyOf returns the cache key of a draw. Each vertex element becomes an attribute. An element
-// needs a divisor of 0 and a vertex buffer index that has a binding.
+// pipelineKeyOf returns the cache key of a draw. Each vertex element becomes an attribute with its
+// offset, format, and divisor, and its input type goes to the vertex shader. An element needs a vertex
+// buffer index that has a binding, and each IN register of the vertex shader needs an element.
 func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 	key := pipelineKey{
 		vs:        st.vs,
@@ -575,13 +589,20 @@ func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 		attrCount: len(st.elems),
 	}
 	for i, e := range st.elems {
-		if e.divisor != 0 {
-			return pipelineKey{}, fmt.Errorf("virgl: element %d divisor %d, want 0", i, e.divisor)
-		}
 		if int(e.buffer) >= len(sub.vertexBuffers) {
 			return pipelineKey{}, fmt.Errorf("virgl: element %d reads vertex buffer %d, which is not bound", i, e.buffer)
 		}
-		key.attrs[i] = gpu3d.Attribute{Slot: i, Buffer: int(e.buffer), Offset: int(e.offset), Format: e.format}
+		key.attrs[i] = gpu3d.Attribute{
+			Slot:    i,
+			Buffer:  int(e.buffer),
+			Offset:  int(e.offset),
+			Format:  e.format,
+			Divisor: attributeDivisor(e.divisor),
+		}
+		key.inputs[i] = e.input
+	}
+	if err := verifyInputs(st.vs, len(st.elems)); err != nil {
+		return pipelineKey{}, err
 	}
 	return key, nil
 }
@@ -643,7 +664,7 @@ func (d *Decoder) pipelineFor(key pipelineKey) (pipelineEntry, error) {
 		return pipelineEntry{}, fmt.Errorf("virgl: pipeline: the family holds %d pipelines, the limit is %d",
 			d.fam.pipelines, maxFamilyPipelines)
 	}
-	pair, err := translatePair(key.vs, key.fs, key.vsViews[:], key.fsViews[:])
+	pair, err := translatePair(key.vs, key.fs, key.inputs[:key.attrCount], key.vsViews[:], key.fsViews[:])
 	if err != nil {
 		return pipelineEntry{}, err
 	}

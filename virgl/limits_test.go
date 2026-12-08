@@ -119,9 +119,9 @@ func TestSharedVertexVectors(t *testing.T) {
 	if fragment := capsWord(t, v2, 836); vertex+16 != fragment {
 		t.Fatalf("vertex limit %d plus the sys vector is not the fragment limit %d", vertex, fragment)
 	}
-	if _, err := translatePair(mustParseShader(t, lastConstantVS(4095)), mustParseShader(t, varyingFS), nil, nil); err != nil {
+	if _, err := translatePair(mustParseShader(t, lastConstantVS(4095)), mustParseShader(t, varyingFS), nil, nil, nil); err != nil {
 		t.Fatalf("4095 vectors: %v", err)
 	}
-	_, err := translatePair(mustParseShader(t, lastConstantVS(4096)), mustParseShader(t, varyingFS), nil, nil)
+	_, err := translatePair(mustParseShader(t, lastConstantVS(4096)), mustParseShader(t, varyingFS), nil, nil, nil)
 	wantError(t, err, "at most 4095")
 }

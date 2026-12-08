@@ -201,8 +201,9 @@ func verifyDrawReplies(t *testing.T, got []byte, want [][]byte, adapter string) 
 	}
 }
 
-// TestDrawInputWithoutElement checks that the device refuses a vertex shader that reads an input
-// without an element. The decoder returns the error of NewPipeline with the prefix "pipeline:".
+// TestDrawInputWithoutElement verifies that the decoder refuses a vertex shader that reads an input
+// without an element, with the reason and before Direct3D. Direct3D refuses the input layout of that
+// pair with E_INVALIDARG. The decoder continues: the elements of the scene then draw.
 func TestDrawInputWithoutElement(t *testing.T) {
 	dec := NewDecoder(newWARP(t))
 	t.Cleanup(dec.Close)
@@ -211,7 +212,10 @@ func TestDrawInputWithoutElement(t *testing.T) {
 	mustSubmit(t, dec, flat(
 		vertexElementsCmd(8, [4]uint32{0, 0, 0, proto.FormatR32G32Float}),
 		bindObjCmd(proto.ObjectVertexElements, 8)))
-	wantCommandErr(t, dec.Submit(indexedDraw(6, -1)), 0, "DRAW_VBO", "pipeline: ")
+	wantCommandErr(t, dec.Submit(indexedDraw(6, -1)), 0, "DRAW_VBO",
+		"the vertex shader reads IN[1], and the vertex elements object has 1 element")
+	mustSubmit(t, dec, flat(bindObjCmd(proto.ObjectVertexElements, 7), indexedDraw(6, -1)))
+	wantImage(t, "draw after the refusal", readScene(t, dec), 8, sceneExpect(sceneFirst), 2)
 }
 
 // quadPair returns eight vertices. Vertices 0 to 3 form a blue quad on the left half, and vertices 4

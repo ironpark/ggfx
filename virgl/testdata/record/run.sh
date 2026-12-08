@@ -23,7 +23,8 @@
 # stream, the text, and the llvmpipe text of the scenes arith, integer, kill, branch, loop, and deriv,
 # and of the depth and stencil scenes stencil, depth, dsclear, dsafields, stencilref, stencilref2,
 # depthtex, offset, and offset2. It copies the same three files of the copy scenes copysub, copyimg,
-# copyrgb, copypb, and mipmap. It copies configs.txt, the EGL configs and the GL extensions of the capsets.
+# copyrgb, copypb, and mipmap, and of the vertex scenes vformats, constattr, ushort2, and instanced. It
+# copies configs.txt, the EGL configs and the GL extensions of the capsets.
 # CAPS applies to every run except the probe, which gets the capsets of virgl_test_server.
 # It keeps clear.txt in the work directory, which it prints.
 
@@ -79,7 +80,9 @@ for f in scene.stream scene.txt scene_llvmpipe.txt texture.stream texture.txt te
 	depthtex.stream depthtex.txt depthtex_llvmpipe.txt offset.stream offset.txt offset_llvmpipe.txt \
 	offset2.stream offset2.txt offset2_llvmpipe.txt copysub.stream copysub.txt copysub_llvmpipe.txt \
 	copyimg.stream copyimg.txt copyimg_llvmpipe.txt copyrgb.stream copyrgb.txt copyrgb_llvmpipe.txt \
-	copypb.stream copypb.txt copypb_llvmpipe.txt mipmap.stream mipmap.txt mipmap_llvmpipe.txt; do
+	copypb.stream copypb.txt copypb_llvmpipe.txt mipmap.stream mipmap.txt mipmap_llvmpipe.txt \
+	vformats.stream vformats.txt vformats_llvmpipe.txt constattr.stream constattr.txt constattr_llvmpipe.txt \
+	ushort2.stream ushort2.txt ushort2_llvmpipe.txt instanced.stream instanced.txt instanced_llvmpipe.txt; do
 	if [ -f "$work/out/$f" ]; then
 		cp "$work/out/$f" "$dest/$f" || exit 1
 	fi

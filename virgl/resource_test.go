@@ -25,6 +25,7 @@ import (
 
 	"github.com/ironpark/ggfx/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
+	"github.com/ironpark/ggfx/virgl/tgsi"
 	"github.com/ironpark/ggfx/virgl/vtest"
 )
 
@@ -894,12 +895,14 @@ func TestResourceFormats(t *testing.T) {
 		proto.FormatR8G8B8A8Unorm: gpu3d.FormatRGBA8,
 		proto.FormatR8G8B8X8Unorm: gpu3d.FormatRGBX8,
 	}
-	vertices := map[uint32]gpu3d.Format{
-		proto.FormatR32Float:          gpu3d.FormatR32F,
-		proto.FormatR32G32Float:       gpu3d.FormatRG32F,
-		proto.FormatR32G32B32Float:    gpu3d.FormatRGB32F,
-		proto.FormatR32G32B32A32Float: gpu3d.FormatRGBA32F,
-		proto.FormatR8G8B8A8Unorm:     gpu3d.FormatRGBA8Vertex,
+	// The unsigned scaled format gives integers, and the vertex shader converts them to floats.
+	vertices := map[uint32]vertexInput{
+		proto.FormatR32Float:          {gpu3d.FormatR32F, tgsi.InputFloat},
+		proto.FormatR32G32Float:       {gpu3d.FormatRG32F, tgsi.InputFloat},
+		proto.FormatR32G32B32Float:    {gpu3d.FormatRGB32F, tgsi.InputFloat},
+		proto.FormatR32G32B32A32Float: {gpu3d.FormatRGBA32F, tgsi.InputFloat},
+		proto.FormatR8G8B8A8Unorm:     {gpu3d.FormatRGBA8Vertex, tgsi.InputFloat},
+		proto.FormatR16G16Uscaled:     {gpu3d.FormatRG16Uint, tgsi.InputUint},
 	}
 	sampled := maps.Clone(colors)
 	sampled[proto.FormatR8Unorm] = gpu3d.FormatR8
@@ -913,9 +916,9 @@ func TestResourceFormats(t *testing.T) {
 		if got, gotOK := textureFormat(f); got != want || gotOK != ok {
 			t.Errorf("textureFormat(%d) = %v, %t; want %v, %t", f, got, gotOK, want, ok)
 		}
-		want, ok = vertices[f]
-		if got, gotOK := vertexFormat(f); got != want || gotOK != ok {
-			t.Errorf("vertexFormat(%d) = %v, %t; want %v, %t", f, got, gotOK, want, ok)
+		wantIn, inOK := vertices[f]
+		if got, gotOK := vertexFormat(f); got != wantIn || gotOK != inOK {
+			t.Errorf("vertexFormat(%d) = %v, %t; want %v, %t", f, got, gotOK, wantIn, inOK)
 		}
 	}
 	if _, ok := colorFormat(0xffffffff); ok {

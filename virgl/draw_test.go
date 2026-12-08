@@ -808,6 +808,13 @@ func elementsOf(create []uint32) []uint32 {
 	return flat(create, bindObjCmd(proto.ObjectVertexElements, create[1]))
 }
 
+// twoElementsCmd returns CREATE_OBJECT of VERTEX_ELEMENTS with the two inputs of drawVS in vertex buffer b.
+func twoElementsCmd(handle, b uint32) []uint32 {
+	return vertexElementsCmd(handle,
+		[4]uint32{0, 0, b, proto.FormatR32G32Float},
+		[4]uint32{8, 0, b, proto.FormatR32G32B32A32Float})
+}
+
 // TestDrawElementRules checks the vertex element and vertex buffer rules of a draw.
 func TestDrawElementRules(t *testing.T) {
 	cases := []struct {
@@ -815,14 +822,11 @@ func TestDrawElementRules(t *testing.T) {
 		setup []uint32
 		text  string
 	}{
-		{"divisor", elementsOf(vertexElementsCmd(15, [4]uint32{0, 1, 0, proto.FormatR32G32Float})),
-			"element 0 divisor 1, want 0"},
-		{"buffer not bound", elementsOf(vertexElementsCmd(15, [4]uint32{0, 0, 1, proto.FormatR32G32Float})),
-			"element 0 reads vertex buffer 1, which is not bound"},
+		{"buffer not bound", elementsOf(twoElementsCmd(15, 1)), "element 0 reads vertex buffer 1, which is not bound"},
 		{"unbound slot below a used slot", flat(setVertexBuffersCmd([3]uint32{24, 0, 0}, [3]uint32{24, 0, 2}),
-			elementsOf(vertexElementsCmd(15, [4]uint32{0, 0, 1, proto.FormatR32G32Float}))), "vertex buffer 0 is not bound"},
+			elementsOf(twoElementsCmd(15, 1))), "vertex buffer 0 is not bound"},
 		{"unbound used slot", flat(setVertexBuffersCmd([3]uint32{24, 0, 0}),
-			elementsOf(vertexElementsCmd(15, [4]uint32{0, 0, 0, proto.FormatR32G32Float}))), "vertex buffer 0 is not bound"},
+			elementsOf(twoElementsCmd(15, 0))), "vertex buffer 0 is not bound"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -939,7 +943,7 @@ func TestDrawCountWords(t *testing.T) {
 		{"eleven words", cmdWords(proto.CmdDrawVBO, 0, make([]uint32, 11)...), "got 11 words, want 12 or 14"},
 		{"mode 5", drawCmd(0, 3, 5, 0, 1, 0, 0, 0, 0, 0, 0, 0), "mode 5, want 4 (triangles)"},
 		{"indexed 2", drawCmd(0, 3, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0), "indexed 2, want 0 or 1"},
-		{"two instances", drawCmd(0, 3, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0), "instance count 2, want 0 or 1"},
+		{"instances above the limit", drawCmd(0, 3, 4, 0, 65537, 0, 0, 0, 0, 0, 0, 0), "instance count 65537 is above 65536"},
 		{"start instance", drawCmd(0, 3, 4, 0, 1, 0, 1, 0, 0, 0, 0, 0), "start instance 1, want 0"},
 		{"primitive restart", drawCmd(0, 3, 4, 0, 1, 0, 0, 1, 0, 0, 0, 0), "primitive restart 1, want 0"},
 		{"stream output count", drawCmd(0, 3, 4, 0, 1, 0, 0, 0, 0, 0, 0, 1), "count from stream output handle 1, want 0"},

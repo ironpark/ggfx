@@ -24,6 +24,7 @@ import (
 
 	"github.com/ironpark/ggfx/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
+	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
 // objectRecordings lists the recordings that the object tests replay.
@@ -344,7 +345,7 @@ func verifyTriangleObjects(t *testing.T, sub *subContext) {
 		t.Fatalf("handle 4 is %T, want dsaObject", sub.objects[4])
 	}
 	ve, ok := sub.objects[7].(vertexElementsObject)
-	wantVE := []vertexElement{{0, 0, 0, gpu3d.FormatRG32F}, {0, 0, 1, gpu3d.FormatRGB32F}}
+	wantVE := []vertexElement{{0, 0, 0, gpu3d.FormatRG32F, tgsi.InputFloat}, {0, 0, 1, gpu3d.FormatRGB32F, tgsi.InputFloat}}
 	if !ok || !slices.Equal(ve.elements, wantVE) {
 		t.Fatalf("vertex elements %+v, want %+v", sub.objects[7], wantVE)
 	}
@@ -488,27 +489,29 @@ func TestObjectVertexElements(t *testing.T) {
 	// The divisor and the buffer index differ, so a swap changes the values.
 	mustOK(t, createCmd(tbl, proto.ObjectVertexElements, []uint32{7, 3, 5, 9, 31, 4, 6, 7, 30}))
 	ve, ok := tbl.cur().objects[7].(vertexElementsObject)
-	wantVE := []vertexElement{{3, 5, 9, gpu3d.FormatRGBA32F}, {4, 6, 7, gpu3d.FormatRGB32F}}
+	wantVE := []vertexElement{{3, 5, 9, gpu3d.FormatRGBA32F, tgsi.InputFloat}, {4, 6, 7, gpu3d.FormatRGB32F, tgsi.InputFloat}}
 	if !ok || !slices.Equal(ve.elements, wantVE) {
 		t.Fatalf("elements %+v, want %+v", tbl.cur().objects[7], wantVE)
 	}
 
 	formats := []struct {
-		num  uint32
-		want gpu3d.Format
+		num   uint32
+		want  gpu3d.Format
+		input tgsi.InputType
 	}{
-		{28, gpu3d.FormatR32F},
-		{29, gpu3d.FormatRG32F},
-		{30, gpu3d.FormatRGB32F},
-		{31, gpu3d.FormatRGBA32F},
-		{67, gpu3d.FormatRGBA8Vertex},
+		{28, gpu3d.FormatR32F, tgsi.InputFloat},
+		{29, gpu3d.FormatRG32F, tgsi.InputFloat},
+		{30, gpu3d.FormatRGB32F, tgsi.InputFloat},
+		{31, gpu3d.FormatRGBA32F, tgsi.InputFloat},
+		{53, gpu3d.FormatRG16Uint, tgsi.InputUint},
+		{67, gpu3d.FormatRGBA8Vertex, tgsi.InputFloat},
 	}
 	for i, f := range formats {
 		h := uint32(20 + i)
 		mustOK(t, createCmd(tbl, proto.ObjectVertexElements, []uint32{h, 0, 0, 0, f.num}))
 		ve, ok := tbl.cur().objects[h].(vertexElementsObject)
-		if !ok || len(ve.elements) != 1 || ve.elements[0].format != f.want {
-			t.Errorf("format %d: got %+v, want %v", f.num, tbl.cur().objects[h], f.want)
+		if !ok || len(ve.elements) != 1 || ve.elements[0].format != f.want || ve.elements[0].input != f.input {
+			t.Errorf("format %d: got %+v, want %v with input type %d", f.num, tbl.cur().objects[h], f.want, f.input)
 		}
 	}
 

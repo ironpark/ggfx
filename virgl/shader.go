@@ -43,14 +43,15 @@ type shaderPair struct {
 // nagaTranslate runs the naga calls of compileHLSL. A test replaces it to force a panic.
 var nagaTranslate = translateNaga
 
-// translatePair links vs and fs, writes the WGSL of both stages, and translates them to HLSL. Element u
+// translatePair links vs and fs, writes the WGSL of both stages, and translates them to HLSL. Element r
+// of inputs is the input type of IN[r] of vs, and a register without an element reads floats. Element u
 // of vsViews and fsViews is the swizzle of the view at sampler unit u of the stage.
-func translatePair(vs, fs *tgsi.Shader, vsViews, fsViews []tgsi.Swizzle) (shaderPair, error) {
+func translatePair(vs, fs *tgsi.Shader, inputs []tgsi.InputType, vsViews, fsViews []tgsi.Swizzle) (shaderPair, error) {
 	l, err := tgsi.LinkStages(vs, fs)
 	if err != nil {
 		return shaderPair{}, fmt.Errorf("virgl: shader: %w", err)
 	}
-	vsSrc, err := tgsi.VertexWGSL(vs, l, vsViews...)
+	vsSrc, err := tgsi.VertexWGSLInputs(vs, l, inputs, vsViews...)
 	if err != nil {
 		return shaderPair{}, fmt.Errorf("virgl: shader: %w", err)
 	}

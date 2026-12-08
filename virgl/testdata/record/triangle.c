@@ -17,7 +17,8 @@
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
  * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|stencil|depth|dsclear|
- * dsafields|stencilref|stencilref2|depthtex|offset|offset2|copysub|copyimg|copyrgb|copypb|mipmap].
+ * dsafields|stencilref|stencilref2|depthtex|offset|offset2|copysub|copyimg|copyrgb|copypb|mipmap|vformats|
+ * constattr|ushort2|instanced].
  * The argument clear skips the triangle. The argument scene draws the scene of draw_scene and prints its pixels. The argument
  * texture draws the scene of draw_textures and prints every fourth pixel. The arguments arith, integer,
  * kill, branch, loop, and deriv draw the scenes of draw_arith, draw_integer, draw_kill, draw_branch,
@@ -31,6 +32,8 @@
  * The arguments copysub, copyimg, copyrgb, and copypb copy a box of a painted source into a texture, as
  * copy_scenes gives. They draw the texture on the target and print every fourth pixel. The copyrgb scene also prints the pixels of its RGB texture.
  * The argument mipmap calls glGenerateMipmap on a painted texture and draws its level 2.
+ * The arguments vformats, constattr, ushort2, and instanced draw the vertex scenes of vertex_scenes and print every
+ * fourth pixel. Their vertex attributes have the forms that change the vertex elements of Mesa.
  * Without an argument, the program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
@@ -1548,6 +1551,415 @@ static const struct copy_scene *find_copy_scene(const char *name) {
 	return NULL;
 }
 
+/*
+ * The vertex scenes read vertex attributes in the forms that change the vertex elements of Mesa. Each
+ * draw covers whole cells of draw_cell, and the color of a cell shows the values of the attribute.
+ */
+static const char attr_vertex_src[] =
+	"attribute vec2 a;\n"
+	"attribute vec4 c;\n"
+	"uniform vec4 k;\n"
+	"uniform vec4 base;\n"
+	"varying vec4 v;\n"
+	"void main() {\n"
+	"  v = c * k + base;\n"
+	"  gl_Position = vec4(a, 0.0, 1.0);\n"
+	"}\n";
+
+static const char instance_vertex_src[] =
+	"attribute vec2 a;\n"
+	"attribute vec2 o;\n"
+	"attribute vec4 c;\n"
+	"varying vec4 v;\n"
+	"void main() {\n"
+	"  v = c;\n"
+	"  gl_Position = vec4(a + o, 0.0, 1.0);\n"
+	"}\n";
+
+static const char color_fragment_src[] =
+	"precision mediump float;\n"
+	"varying vec4 v;\n"
+	"void main() {\n"
+	"  gl_FragColor = v;\n"
+	"}\n";
+
+/* Link the program of the two sources. Attribute i of names gets the location i. */
+static GLuint link_program(const char *vs_src, const char *fs_src, const char *const *names, int n) {
+	GLuint prog = glCreateProgram();
+	GLint linked = GL_FALSE;
+	int i;
+	glAttachShader(prog, compile(GL_VERTEX_SHADER, vs_src));
+	glAttachShader(prog, compile(GL_FRAGMENT_SHADER, fs_src));
+	for (i = 0; i < n; i++) {
+		glBindAttribLocation(prog, (GLuint)i, names[i]);
+	}
+	glLinkProgram(prog);
+	glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+	if (!linked) {
+		char log[1024];
+		glGetProgramInfoLog(prog, sizeof log, NULL, log);
+		fprintf(stderr, "program: %s\n", log);
+		exit(1);
+	}
+	glUseProgram(prog);
+	return prog;
+}
+
+/* Make a vertex buffer of the corners of cell (c, r) as two triangles, and read attribute 0 from it. */
+static GLuint corner_buffer(int c, int r) {
+	float x0 = -1.0f + 0.5f * (float)c, y0 = -1.0f + 0.5f * (float)r;
+	float x1 = x0 + 0.5f, y1 = y0 + 0.5f;
+	float v[] = {x0, y0, x1, y0, x1, y1, x0, y0, x1, y1, x0, y1};
+	GLuint vb;
+	glGenBuffers(1, &vb);
+	glBindBuffer(GL_ARRAY_BUFFER, vb);
+	glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
+	glEnableVertexAttribArray(0);
+	return vb;
+}
+
+/* One form of a vertex attribute: the GL type, the number of components, and the normalized flag. */
+struct attr_form {
+	GLenum type;
+	GLint size;
+	GLboolean normalized;
+};
+
+/*
+ * The forms of the vformats scene, one for each cell in the order of the cells. The first twelve are
+ * the forms of the search for format 53. The last four are the normalized bytes.
+ */
+static const struct attr_form attr_forms[16] = {
+	{GL_SHORT, 2, GL_FALSE},          {GL_SHORT, 2, GL_TRUE},          {GL_SHORT, 4, GL_FALSE},          {GL_SHORT, 4, GL_TRUE},
+	{GL_UNSIGNED_SHORT, 2, GL_FALSE}, {GL_UNSIGNED_SHORT, 2, GL_TRUE}, {GL_UNSIGNED_SHORT, 4, GL_FALSE}, {GL_UNSIGNED_SHORT, 4, GL_TRUE},
+	{GL_BYTE, 2, GL_FALSE},           {GL_BYTE, 4, GL_FALSE},          {GL_UNSIGNED_BYTE, 2, GL_FALSE},  {GL_UNSIGNED_BYTE, 4, GL_FALSE},
+	{GL_BYTE, 2, GL_TRUE},            {GL_BYTE, 4, GL_TRUE},           {GL_UNSIGNED_BYTE, 2, GL_TRUE},   {GL_UNSIGNED_BYTE, 4, GL_TRUE},
+};
+
+/* The values of the vformats scene, before the type of a form scales them. The colors are 40 80 120 100. */
+static const int attr_values[4] = {40, 80, 120, 100};
+
+/* Return the name of a GL type of attr_forms. */
+static const char *type_name(GLenum type) {
+	switch (type) {
+	case GL_SHORT:
+		return "GL_SHORT";
+	case GL_UNSIGNED_SHORT:
+		return "GL_UNSIGNED_SHORT";
+	case GL_BYTE:
+		return "GL_BYTE";
+	}
+	return "GL_UNSIGNED_BYTE";
+}
+
+/*
+ * Write six vertices of the form f into p, each with the components of attr_values. A normalized form
+ * stores the value that reads as attr_values / 255. Return the bytes of one vertex.
+ */
+static int attr_vertices(const struct attr_form *f, unsigned char *p) {
+	int bytes = f->type == GL_SHORT || f->type == GL_UNSIGNED_SHORT ? 2 : 1;
+	int i, j;
+	for (i = 0; i < 6; i++) {
+		for (j = 0; j < f->size; j++) {
+			int v = attr_values[j];
+			unsigned char *q = p + bytes * (f->size * i + j);
+			if (f->normalized && f->type == GL_UNSIGNED_SHORT) {
+				v *= 257;
+			} else if (f->normalized && f->type == GL_SHORT) {
+				v *= 128;
+			} else if (f->normalized && f->type == GL_BYTE) {
+				v /= 2;
+			}
+			if (bytes == 2) {
+				unsigned short s = (unsigned short)v;
+				memcpy(q, &s, 2);
+			} else {
+				*q = (unsigned char)v;
+			}
+		}
+	}
+	return bytes * f->size;
+}
+
+/*
+ * The vformats scene draws cell i with the form i of attr_forms as attribute 1. It prints each form
+ * before the pixels. The color of a cell is c / 255 for a form that is not normalized, and c for a
+ * normalized form.
+ */
+static void draw_vformats(void) {
+	static const char *const names[] = {"a", "c"};
+	GLuint prog = link_program(attr_vertex_src, color_fragment_src, names, 2);
+	GLint k = glGetUniformLocation(prog, "k");
+	unsigned char data[6 * 4 * 2];
+	GLuint vb;
+	int i;
+	glUniform4f(glGetUniformLocation(prog, "base"), 0.0f, 0.0f, 0.0f, 0.0f);
+	for (i = 0; i < 16; i++) {
+		const struct attr_form *f = &attr_forms[i];
+		float scale = f->normalized ? 1.0f : 1.0f / 255.0f;
+		int stride;
+		printf("form %d: %s size %d normalized %d\n", i, type_name(f->type), f->size, f->normalized);
+		corner_buffer(i % 4, i / 4);
+		stride = attr_vertices(f, data);
+		glGenBuffers(1, &vb);
+		glBindBuffer(GL_ARRAY_BUFFER, vb);
+		glBufferData(GL_ARRAY_BUFFER, 6 * stride, data, GL_STATIC_DRAW);
+		glVertexAttribPointer(1, f->size, f->type, f->normalized, 0, (void *)0);
+		glEnableVertexAttribArray(1);
+		glUniform4f(k, scale, scale, scale, scale);
+		glDrawArrays(GL_TRIANGLES, 0, 6);
+		gl_check("vformats cell");
+	}
+}
+
+/*
+ * The constattr scene reads attribute 1 from glVertexAttrib4f with its array disabled, beside the array
+ * of attribute 0. Cell (0, 0) has the constant 0.2 0.4 0.6 0.8, and cell (1, 0) has 1 0.6 0.2 1.
+ */
+static void draw_constattr(void) {
+	static const char *const names[] = {"a", "c"};
+	GLuint prog = link_program(attr_vertex_src, color_fragment_src, names, 2);
+	glUniform4f(glGetUniformLocation(prog, "k"), 1.0f, 1.0f, 1.0f, 1.0f);
+	glUniform4f(glGetUniformLocation(prog, "base"), 0.0f, 0.0f, 0.0f, 0.0f);
+	glDisableVertexAttribArray(1);
+	corner_buffer(0, 0);
+	glVertexAttrib4f(1, 0.2f, 0.4f, 0.6f, 0.8f);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+	corner_buffer(1, 0);
+	glVertexAttrib4f(1, 1.0f, 0.6f, 0.2f, 1.0f);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+	gl_check("constattr cells");
+}
+
+/* One vertex of the interleaved buffer of the ushort2 scene: a position and two unsigned shorts. */
+struct ushort2_vertex {
+	float a[2];
+	unsigned short c[2];
+};
+
+/* The functions of GL_OES_vertex_array_object. */
+static PFNGLGENVERTEXARRAYSOESPROC gen_vertex_arrays;
+static PFNGLBINDVERTEXARRAYOESPROC bind_vertex_array;
+
+/* The kinds of the interleaved draws of the ushort2 scene. */
+enum interleave {
+	interleave_buffer, /* one vertex buffer object */
+	interleave_vao,    /* one vertex buffer object in a new vertex array object */
+	interleave_client, /* one client array in the memory of the program, without a vertex buffer object */
+};
+
+/*
+ * Draw cell (col, row) from one array that interleaves the position and the two unsigned shorts (x, y).
+ * The kind selects where the array is.
+ */
+static void draw_ushort2_interleaved(int col, int row, unsigned short x, unsigned short y, enum interleave kind) {
+	float x0 = -1.0f + 0.5f * (float)col, y0 = -1.0f + 0.5f * (float)row;
+	float x1 = x0 + 0.5f, y1 = y0 + 0.5f;
+	const float corners[6][2] = {{x0, y0}, {x1, y0}, {x1, y1}, {x0, y0}, {x1, y1}, {x0, y1}};
+	struct ushort2_vertex v[6];
+	const char *base = NULL;
+	GLuint vb, va;
+	int i;
+	for (i = 0; i < 6; i++) {
+		v[i].a[0] = corners[i][0];
+		v[i].a[1] = corners[i][1];
+		v[i].c[0] = x;
+		v[i].c[1] = y;
+	}
+	if (kind == interleave_vao) {
+		gen_vertex_arrays(1, &va);
+		bind_vertex_array(va);
+	}
+	if (kind == interleave_client) {
+		glBindBuffer(GL_ARRAY_BUFFER, 0);
+		base = (const char *)v;
+	} else {
+		glGenBuffers(1, &vb);
+		glBindBuffer(GL_ARRAY_BUFFER, vb);
+		glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+	}
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof v[0], base);
+	glVertexAttribPointer(1, 2, GL_UNSIGNED_SHORT, GL_FALSE, sizeof v[0], base + 2 * sizeof(float));
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+	if (kind == interleave_vao) {
+		bind_vertex_array(0);
+	}
+}
+
+/* Draw cell (col, 0) with the two unsigned shorts (x, y) in their own buffer, beside the buffer of the positions. */
+static void draw_ushort2_separate(int col, unsigned short x, unsigned short y) {
+	unsigned short c[12];
+	GLuint vb;
+	int i;
+	for (i = 0; i < 6; i++) {
+		c[2 * i] = x;
+		c[2 * i + 1] = y;
+	}
+	corner_buffer(col, 0);
+	glGenBuffers(1, &vb);
+	glBindBuffer(GL_ARRAY_BUFFER, vb);
+	glBufferData(GL_ARRAY_BUFFER, sizeof c, c, GL_STATIC_DRAW);
+	glVertexAttribPointer(1, 2, GL_UNSIGNED_SHORT, GL_FALSE, 0, (void *)0);
+	glEnableVertexAttribArray(1);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+/*
+ * The ushort2 scene reads attribute 1 as two unsigned shorts that are not normalized, so the shader gets
+ * the values as floats, and z 0 and w 1. The color is (x * k.x, y * k.y, 0, 1).
+ * Cell (0, 0): (40, 80) with k 1/255 in a buffer of its own. Cell (1, 0): (1000, 60000) with k 1/4000
+ * and 1/240000. Cells (2, 0), (3, 0), and (0, 1): (120, 200), (250, 5), and (30, 160) with k 1/255,
+ * interleaved with the position in one array. Cell (3, 0) uses a vertex array object, and cell (0, 1)
+ * uses a client array.
+ */
+static void draw_ushort2(void) {
+	static const char *const names[] = {"a", "c"};
+	GLuint prog = link_program(attr_vertex_src, color_fragment_src, names, 2);
+	GLint k = glGetUniformLocation(prog, "k");
+	gen_vertex_arrays = (PFNGLGENVERTEXARRAYSOESPROC)eglGetProcAddress("glGenVertexArraysOES");
+	bind_vertex_array = (PFNGLBINDVERTEXARRAYOESPROC)eglGetProcAddress("glBindVertexArrayOES");
+	if (gen_vertex_arrays == NULL || bind_vertex_array == NULL) {
+		fprintf(stderr, "eglGetProcAddress: a function of GL_OES_vertex_array_object is missing\n");
+		exit(1);
+	}
+	glUniform4f(glGetUniformLocation(prog, "base"), 0.0f, 0.0f, 0.0f, 0.0f);
+	glUniform4f(k, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f, 1.0f);
+	draw_ushort2_separate(0, 40, 80);
+	glUniform4f(k, 1.0f / 4000.0f, 1.0f / 240000.0f, 1.0f, 1.0f);
+	draw_ushort2_separate(1, 1000, 60000);
+	glUniform4f(k, 1.0f / 255.0f, 1.0f / 255.0f, 1.0f, 1.0f);
+	draw_ushort2_interleaved(2, 0, 120, 200, interleave_buffer);
+	draw_ushort2_interleaved(3, 0, 250, 5, interleave_vao);
+	draw_ushort2_interleaved(0, 1, 30, 160, interleave_client);
+	gl_check("ushort2 cells");
+}
+
+/* The functions of GL_EXT_instanced_arrays. */
+static PFNGLVERTEXATTRIBDIVISOREXTPROC attrib_divisor;
+static PFNGLDRAWARRAYSINSTANCEDEXTPROC draw_arrays_instanced;
+static PFNGLDRAWELEMENTSINSTANCEDEXTPROC draw_elements_instanced;
+
+/* Load the functions of GL_EXT_instanced_arrays, or exit. */
+static void load_instancing(void) {
+	attrib_divisor = (PFNGLVERTEXATTRIBDIVISOREXTPROC)eglGetProcAddress("glVertexAttribDivisorEXT");
+	draw_arrays_instanced = (PFNGLDRAWARRAYSINSTANCEDEXTPROC)eglGetProcAddress("glDrawArraysInstancedEXT");
+	draw_elements_instanced = (PFNGLDRAWELEMENTSINSTANCEDEXTPROC)eglGetProcAddress("glDrawElementsInstancedEXT");
+	if (attrib_divisor == NULL || draw_arrays_instanced == NULL || draw_elements_instanced == NULL) {
+		fprintf(stderr, "eglGetProcAddress: a function of GL_EXT_instanced_arrays is missing\n");
+		exit(1);
+	}
+}
+
+/* One instance: the offset of the quad in NDC and its color. */
+struct instance {
+	float o[2];
+	float c[4];
+};
+
+/*
+ * Upload the instances to a new buffer. Attribute 1 reads the offsets with the divisor div_o, and
+ * attribute 2 reads the colors with the divisor div_c.
+ */
+static void instance_buffer(const struct instance *list, int n, GLuint div_o, GLuint div_c) {
+	GLuint vb;
+	glGenBuffers(1, &vb);
+	glBindBuffer(GL_ARRAY_BUFFER, vb);
+	glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * (int)sizeof *list), list, GL_STATIC_DRAW);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, sizeof *list, (void *)0);
+	glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, sizeof *list, (void *)(2 * sizeof(float)));
+	glEnableVertexAttribArray(1);
+	glEnableVertexAttribArray(2);
+	attrib_divisor(1, div_o);
+	attrib_divisor(2, div_c);
+}
+
+/*
+ * The instanced scene draws the quad of cell (0, 0) with the offset and the color of each instance.
+ * Row 0: glDrawArraysInstancedEXT with 4 instances and the divisor 1.
+ * Row 1: one instance in cell 0, glDrawArrays with the divisor 1 in cell 1, and 0 instances in cell 2.
+ * Row 2: glDrawElementsInstancedEXT with 2 instances.
+ * Row 3: 4 instances with the divisor 1 for the offset and 2 for the color.
+ */
+static void draw_instanced(void) {
+	static const char *const names[] = {"a", "o", "c"};
+	static const struct instance row0[4] = {
+		{{0.0f, 0.0f}, {1.0f, 0.0f, 0.0f, 1.0f}}, {{0.5f, 0.0f}, {0.0f, 1.0f, 0.0f, 1.0f}},
+		{{1.0f, 0.0f}, {0.0f, 0.0f, 1.0f, 1.0f}}, {{1.5f, 0.0f}, {1.0f, 1.0f, 0.0f, 1.0f}},
+	};
+	static const struct instance one[1] = {{{0.0f, 0.5f}, {0.2f, 0.4f, 0.6f, 1.0f}}};
+	static const struct instance plain[2] = {{{0.5f, 0.5f}, {0.8f, 0.6f, 0.4f, 1.0f}}, {{1.5f, 0.5f}, {1.0f, 1.0f, 1.0f, 1.0f}}};
+	static const struct instance none[1] = {{{1.0f, 0.5f}, {1.0f, 1.0f, 1.0f, 1.0f}}};
+	static const struct instance row2[2] = {{{0.0f, 1.0f}, {0.0f, 1.0f, 1.0f, 1.0f}}, {{0.5f, 1.0f}, {1.0f, 0.0f, 1.0f, 1.0f}}};
+	static const struct instance row3[4] = {
+		{{0.0f, 1.5f}, {0.4f, 0.0f, 0.0f, 1.0f}}, {{0.5f, 1.5f}, {0.0f, 0.4f, 0.0f, 1.0f}},
+		{{1.0f, 1.5f}, {1.0f, 1.0f, 1.0f, 1.0f}}, {{1.5f, 1.5f}, {1.0f, 1.0f, 1.0f, 1.0f}},
+	};
+	static const unsigned short indices[6] = {0, 1, 2, 0, 2, 3};
+	static const float quad[8] = {-1.0f, -1.0f, -0.5f, -1.0f, -0.5f, -0.5f, -1.0f, -0.5f};
+	GLuint ib, qb;
+
+	load_instancing();
+	link_program(instance_vertex_src, color_fragment_src, names, 3);
+	corner_buffer(0, 0);
+	instance_buffer(row0, 4, 1, 1);
+	draw_arrays_instanced(GL_TRIANGLES, 0, 6, 4);
+	gl_check("instanced row 0");
+
+	corner_buffer(0, 0);
+	instance_buffer(one, 1, 1, 1);
+	draw_arrays_instanced(GL_TRIANGLES, 0, 6, 1);
+	instance_buffer(plain, 2, 1, 1);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+	instance_buffer(none, 1, 1, 1);
+	draw_arrays_instanced(GL_TRIANGLES, 0, 6, 0);
+	gl_check("instanced row 1");
+
+	glGenBuffers(1, &qb);
+	glBindBuffer(GL_ARRAY_BUFFER, qb);
+	glBufferData(GL_ARRAY_BUFFER, sizeof quad, quad, GL_STATIC_DRAW);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, (void *)0);
+	glGenBuffers(1, &ib);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof indices, indices, GL_STATIC_DRAW);
+	instance_buffer(row2, 2, 1, 1);
+	draw_elements_instanced(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, (void *)0, 2);
+	gl_check("instanced row 2");
+
+	corner_buffer(0, 0);
+	instance_buffer(row3, 4, 1, 2);
+	draw_arrays_instanced(GL_TRIANGLES, 0, 6, 4);
+	attrib_divisor(1, 0);
+	attrib_divisor(2, 0);
+	gl_check("instanced row 3");
+}
+
+/* A vertex scene: its argument and its draw function. Each vertex scene prints every fourth pixel. */
+struct vertex_scene {
+	const char *name;
+	void (*draw)(void);
+};
+
+static const struct vertex_scene vertex_scenes[] = {
+	{"vformats", draw_vformats},
+	{"constattr", draw_constattr},
+	{"ushort2", draw_ushort2},
+	{"instanced", draw_instanced},
+};
+
+/* Return the vertex scene of the argument, or NULL. */
+static const struct vertex_scene *find_vertex_scene(const char *name) {
+	size_t i;
+	for (i = 0; i < sizeof vertex_scenes / sizeof vertex_scenes[0]; i++) {
+		if (strcmp(vertex_scenes[i].name, name) == 0) {
+			return &vertex_scenes[i];
+		}
+	}
+	return NULL;
+}
+
 /* Print each name of GL_EXTENSIONS on its own line. */
 static void print_extensions(void) {
 	const char *ext = (const char *)glGetString(GL_EXTENSIONS);
@@ -1701,6 +2113,7 @@ int main(int argc, char **argv) {
 	int configs_only = 0;
 	const struct ds_scene *ds = NULL;
 	const struct copy_scene *copy = NULL;
+	const struct vertex_scene *vertex = NULL;
 	int clear_only = 0;
 	int scene_only = 0;
 	int texture_only = 0;
@@ -1751,6 +2164,8 @@ int main(int argc, char **argv) {
 	} else if (argc == 2 && (copy = find_copy_scene(argv[1])) != NULL) {
 		/* copy names the scene. */
 		attribs = copy_config_attribs;
+	} else if (argc == 2 && (vertex = find_vertex_scene(argv[1])) != NULL) {
+		/* vertex names the scene. */
 	} else if (argc == 2 && strcmp(argv[1], "clear") == 0) {
 		clear_only = 1;
 	} else if (argc == 2 && strcmp(argv[1], "scene") == 0) {
@@ -1772,7 +2187,7 @@ int main(int argc, char **argv) {
 	} else if (argc != 1) {
 		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|"
 		                "stencil|depth|dsclear|dsafields|stencilref|stencilref2|depthtex|offset|offset2|"
-		                "copysub|copyimg|copyrgb|copypb|mipmap]\n");
+		                "copysub|copyimg|copyrgb|copypb|mipmap|vformats|constattr|ushort2|instanced]\n");
 		return 1;
 	}
 
@@ -1842,7 +2257,7 @@ int main(int argc, char **argv) {
 
 	glViewport(0, 0, 64, 64);
 	if (scene_only || texture_only || arith_only || integer_only || kill_only || branch_only || loop_only || deriv_only ||
-	    ds != NULL || copy != NULL) {
+	    ds != NULL || copy != NULL || vertex != NULL) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	} else {
 		glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
@@ -1870,6 +2285,8 @@ int main(int argc, char **argv) {
 		ds->draw();
 	} else if (copy != NULL) {
 		copy->draw();
+	} else if (vertex != NULL) {
+		vertex->draw();
 	} else if (!clear_only) {
 		draw_triangle();
 	}
@@ -1892,6 +2309,8 @@ int main(int argc, char **argv) {
 		}
 	} else if (copy != NULL) {
 		copy->print();
+	} else if (vertex != NULL) {
+		print_grid_pixels(NULL, 0);
 	} else {
 		print_pixel(2, 2);
 		print_pixel(32, 20);

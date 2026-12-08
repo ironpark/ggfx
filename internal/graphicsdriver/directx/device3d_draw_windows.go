@@ -55,6 +55,9 @@ type pipeline3D struct {
 	// ends holds, for each vertex buffer index, the largest Offset plus Format.Size of the
 	// attributes that read the buffer. Zero means that no attribute reads it.
 	ends [maxVertexSlots]int
+	// divisors holds the divisor of the attributes of each vertex buffer index. Zero is data of each
+	// vertex. gpu3d.PipelineDesc.Validate gives the attributes of one buffer one divisor.
+	divisors [maxVertexSlots]int
 }
 
 // pipelineState is the part of a pipeline descriptor that a draw reads. It keeps no shader source.
@@ -225,15 +228,17 @@ func (d *Device3D) newPipeline(desc gpu3d.PipelineDesc, vsBlob, psBlob *_ID3DBlo
 			frontCCW: desc.FrontCCW,
 			scissor:  desc.Scissor,
 		},
-		vs:     vs,
-		ps:     ps,
-		layout: layout,
-		ends:   attributeEnds(desc.Attributes),
+		vs:       vs,
+		ps:       ps,
+		layout:   layout,
+		ends:     attributeEnds(desc.Attributes),
+		divisors: attributeDivisors(desc.Attributes),
 	}, nil
 }
 
 // newInputLayout creates the input layout of attrs against the vertex shader blob. Without attributes
-// the layout has no elements. Direct3D accepts that only for a shader without inputs.
+// the layout has no elements. Direct3D accepts that only for a shader without inputs. An attribute with
+// the divisor d is data of each d instances, and Direct3D steps its buffer once for each d instances.
 func (d *Device3D) newInputLayout(attrs []gpu3d.Attribute, vsBlob *_ID3DBlob) (*_ID3D11InputLayout, error) {
 	elems := make([]_D3D11_INPUT_ELEMENT_DESC, len(attrs))
 	for i, a := range attrs {
@@ -241,19 +246,25 @@ func (d *Device3D) newInputLayout(attrs []gpu3d.Attribute, vsBlob *_ID3DBlob) (*
 		if err != nil {
 			return nil, err
 		}
+		class := _D3D11_INPUT_PER_VERTEX_DATA
+		if a.Divisor > 0 {
+			class = _D3D11_INPUT_PER_INSTANCE_DATA
+		}
 		elems[i] = _D3D11_INPUT_ELEMENT_DESC{
-			SemanticName:      vertexAttributeSemanticName,
-			SemanticIndex:     uint32(a.Slot),
-			Format:            format,
-			InputSlot:         uint32(a.Buffer),
-			AlignedByteOffset: uint32(a.Offset),
-			InputSlotClass:    _D3D11_INPUT_PER_VERTEX_DATA,
+			SemanticName:         vertexAttributeSemanticName,
+			SemanticIndex:        uint32(a.Slot),
+			Format:               format,
+			InputSlot:            uint32(a.Buffer),
+			AlignedByteOffset:    uint32(a.Offset),
+			InputSlotClass:       class,
+			InstanceDataStepRate: uint32(a.Divisor),
 		}
 	}
 	return d.device.CreateInputLayout(elems, vsBlob.GetBufferPointer(), vsBlob.GetBufferSize())
 }
 
-// vertexFormat3D returns the DXGI format of a vertex format.
+// vertexFormat3D returns the DXGI format of a vertex format. FormatRG16Uint gives an integer format, so
+// the vertex shader reads unsigned integers and converts them to floats.
 func vertexFormat3D(f gpu3d.Format) (_DXGI_FORMAT, error) {
 	switch f {
 	case gpu3d.FormatR32F:
@@ -266,6 +277,8 @@ func vertexFormat3D(f gpu3d.Format) (_DXGI_FORMAT, error) {
 		return _DXGI_FORMAT_R32G32B32A32_FLOAT, nil
 	case gpu3d.FormatRGBA8Vertex:
 		return _DXGI_FORMAT_R8G8B8A8_UNORM, nil
+	case gpu3d.FormatRG16Uint:
+		return _DXGI_FORMAT_R16G16_UINT, nil
 	}
 	return _DXGI_FORMAT_UNKNOWN, fmt.Errorf("directx: vertex format %d has no DXGI format", f)
 }
@@ -280,6 +293,16 @@ func attributeEnds(attrs []gpu3d.Attribute) [maxVertexSlots]int {
 		}
 	}
 	return ends
+}
+
+// attributeDivisors returns the divisor of the attributes of each vertex buffer index. NewPipeline has
+// validated that the attributes of one buffer have one divisor.
+func attributeDivisors(attrs []gpu3d.Attribute) [maxVertexSlots]int {
+	var divisors [maxVertexSlots]int
+	for _, a := range attrs {
+		divisors[a.Buffer] = a.Divisor
+	}
+	return divisors
 }
 
 // Close releases the shaders and the input layout. A second call does nothing.
@@ -506,12 +529,18 @@ func checkRanges(c gpu3d.DrawCall, pipe *pipeline3D, vbs []*buffer3D, ib *buffer
 }
 
 // checkVertexRanges returns an error when a vertex buffer that an attribute reads is too short. The
-// last byte of the draw of a slot is at offset + stride*(first+count-1) + end.
+// last byte of the draw of a slot is at offset + stride*last + end. The last element of data of each
+// vertex is first+count-1. The last element of data of each d instances is (instances-1)/d.
 func checkVertexRanges(c gpu3d.DrawCall, pipe *pipeline3D, vbs []*buffer3D) error {
-	last := int64(c.First) + int64(c.Count) - 1
+	lastVertex := int64(c.First) + int64(c.Count) - 1
+	lastInstance := int64(max(c.Instances, 1) - 1)
 	for slot, end := range pipe.ends {
 		if end == 0 {
 			continue
+		}
+		last := lastVertex
+		if div := pipe.divisors[slot]; div > 0 {
+			last = lastInstance / int64(div)
 		}
 		vb := c.VertexBuffers[slot]
 		need := int64(vb.Offset) + int64(vb.Stride)*last + int64(end)
@@ -1002,13 +1031,21 @@ func (d *Device3D) bindVertexBuffers(vbs []gpu3d.VertexBuffer, bufs []*buffer3D)
 	d.context.IASetVertexBuffers(0, d3dBufs, strides, offsets)
 }
 
-// issue runs the draw of c. DrawCall.Validate limits the first vertex and the count to 32 bits.
+// issue runs the draw of c. DrawCall.Validate limits the first vertex, the count, and the instances to
+// 32 bits. A draw of more than one instance uses the instanced call with the start instance 0. A draw of
+// one instance uses the plain call, which reads element 0 of the data of each d instances.
 func (d *Device3D) issue(c gpu3d.DrawCall) {
-	if c.IndexBuffer != nil {
+	n := uint32(max(c.Instances, 1))
+	switch {
+	case c.IndexBuffer != nil && n > 1:
+		d.context.DrawIndexedInstanced(uint32(c.Count), n, uint32(c.First), int32(c.BaseVertex), 0)
+	case c.IndexBuffer != nil:
 		d.context.DrawIndexed(uint32(c.Count), uint32(c.First), int32(c.BaseVertex))
-		return
+	case n > 1:
+		d.context.DrawInstanced(uint32(c.Count), n, uint32(c.First), 0)
+	default:
+		d.context.Draw(uint32(c.Count), uint32(c.First))
 	}
-	d.context.Draw(uint32(c.Count), uint32(c.First))
 }
 
 // unbind unbinds the render target, the vertex buffers, the index buffer, the constant buffers, the

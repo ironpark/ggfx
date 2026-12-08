@@ -219,6 +219,7 @@ func TestFormatSize(t *testing.T) {
 		{"rgb32f", FormatRGB32F, 12},
 		{"rgba32f", FormatRGBA32F, 16},
 		{"rgba8 vertex", FormatRGBA8Vertex, 4},
+		{"rg16 uint", FormatRG16Uint, 4},
 		{"r8", FormatR8, 1},
 		{"rgba16f", FormatRGBA16F, 8},
 		{"d24s8", FormatD24S8, 4},
@@ -252,6 +253,7 @@ func TestFormatClasses(t *testing.T) {
 		{"rgb32f", FormatRGB32F, false, true, false},
 		{"rgba32f", FormatRGBA32F, false, true, false},
 		{"rgba8 vertex", FormatRGBA8Vertex, false, true, false},
+		{"rg16 uint", FormatRG16Uint, false, true, false},
 		{"r8", FormatR8, true, false, false},
 		{"rgba16f", FormatRGBA16F, true, false, false},
 		{"d24s8", FormatD24S8, false, false, true},
@@ -500,7 +502,12 @@ func TestAttributeValidate(t *testing.T) {
 		{name: "format rg32f", edit: func(a *Attribute) { a.Format = FormatRG32F }},
 		{name: "format rgba32f", edit: func(a *Attribute) { a.Format = FormatRGBA32F }},
 		{name: "format rgba8 vertex", edit: func(a *Attribute) { a.Format = FormatRGBA8Vertex }},
+		{name: "format rg16 uint", edit: func(a *Attribute) { a.Format = FormatRG16Uint }},
 		{name: "format rgba8 is a color format", edit: func(a *Attribute) { a.Format = FormatRGBA8 }, field: "Attribute.Format"},
+		{name: "divisor one", edit: func(a *Attribute) { a.Divisor = 1 }},
+		{name: "divisor largest", edit: func(a *Attribute) { a.Divisor = 65536 }},
+		{name: "divisor above largest", edit: func(a *Attribute) { a.Divisor = 65537 }, field: "Attribute.Divisor"},
+		{name: "divisor negative", edit: func(a *Attribute) { a.Divisor = -1 }, field: "Attribute.Divisor"},
 		{name: "format unknown", edit: func(a *Attribute) { a.Format = FormatUnknown }, field: "Attribute.Format"},
 		{name: "format 255", edit: func(a *Attribute) { a.Format = Format(255) }, field: "Attribute.Format"},
 	})
@@ -674,6 +681,24 @@ func TestPipelineDescSameSlot(t *testing.T) {
 	expectError(t, p.Validate(), "")
 }
 
+// TestPipelineDescBufferDivisor tests that the attributes of one vertex buffer share one divisor. The
+// input assembler steps each buffer once for each vertex or once for each d instances.
+func TestPipelineDescBufferDivisor(t *testing.T) {
+	p := validPipeline()
+	p.Attributes = []Attribute{
+		{Slot: 0, Buffer: 0, Offset: 0, Format: FormatRG32F},
+		{Slot: 1, Buffer: 0, Offset: 8, Format: FormatRG32F, Divisor: 1},
+	}
+	expectError(t, p.Validate(), "Attribute.Divisor")
+	p.Attributes[0].Divisor = 2
+	expectError(t, p.Validate(), "Attribute.Divisor")
+	p.Attributes[0].Divisor = 1
+	expectError(t, p.Validate(), "")
+	p.Attributes[0].Divisor = 0
+	p.Attributes[1].Buffer = 1
+	expectError(t, p.Validate(), "")
+}
+
 func TestViewportValidate(t *testing.T) {
 	runEditCases(t, Viewport{W: 64, H: 64, MinZ: 0, MaxZ: 1}, []editCase[Viewport]{
 		{name: "base"},
@@ -811,6 +836,14 @@ func TestDrawCallValidate(t *testing.T) {
 		{name: "base vertex largest", edit: func(c *DrawCall) { c.BaseVertex = 16777216 }},
 		{name: "base vertex below smallest", edit: func(c *DrawCall) { c.BaseVertex = -16777217 }, field: "DrawCall.BaseVertex"},
 		{name: "base vertex above largest", edit: func(c *DrawCall) { c.BaseVertex = 16777217 }, field: "DrawCall.BaseVertex"},
+		{name: "instances zero", edit: func(c *DrawCall) { c.Instances = 0 }},
+		{name: "instances one", edit: func(c *DrawCall) { c.Instances = 1 }},
+		{name: "instances largest", edit: func(c *DrawCall) { c.Instances = 65536 }},
+		{name: "instances above largest", edit: func(c *DrawCall) { c.Instances = 65537 }, field: "DrawCall.Instances"},
+		{name: "instances negative", edit: func(c *DrawCall) { c.Instances = -1 }, field: "DrawCall.Instances"},
+		{name: "count times instances largest", edit: func(c *DrawCall) { c.Count = 256; c.Instances = 65536 }},
+		{name: "count times instances above largest", edit: func(c *DrawCall) { c.Count = 257; c.Instances = 65536 }, field: "DrawCall.Instances"},
+		{name: "largest count with two instances", edit: func(c *DrawCall) { c.Count = 16777216; c.Instances = 2 }, field: "DrawCall.Instances"},
 	})
 }
 

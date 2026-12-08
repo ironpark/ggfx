@@ -107,6 +107,7 @@ type shaderObject struct {
 type vertexElement struct {
 	offset, divisor, buffer uint32
 	format                  gpu3d.Format
+	input                   tgsi.InputType // the type that the vertex shader reads before it converts the values
 }
 
 // vertexElementsObject is a VERTEX_ELEMENTS object with 0 to 16 elements.
@@ -519,12 +520,12 @@ func decodeVertexElement(handle uint32, i int, w []uint32) (vertexElement, error
 		return vertexElement{}, fmt.Errorf("virgl: VERTEX_ELEMENTS handle %d: element %d buffer index %d is above %d",
 			handle, i, buffer, maxVertexBuffer)
 	}
-	f, ok := vertexFormat(format)
+	in, ok := vertexFormat(format)
 	if !ok {
 		return vertexElement{}, fmt.Errorf("virgl: VERTEX_ELEMENTS handle %d: element %d format %d is not a vertex format",
 			handle, i, format)
 	}
-	return vertexElement{offset: offset, divisor: divisor, buffer: buffer, format: f}, nil
+	return vertexElement{offset: offset, divisor: divisor, buffer: buffer, format: in.format, input: in.typ}, nil
 }
 
 // createShader stores the first part of a shader, or adds a continuation part to it.

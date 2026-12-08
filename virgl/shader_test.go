@@ -140,11 +140,11 @@ func bigVertexText() string {
 func TestShaderRecorded(t *testing.T) {
 	triVS, triFS, clearVS, clearFS := recordedShaders(t)
 
-	tri, err := translatePair(triVS, triFS, nil, nil)
+	tri, err := translatePair(triVS, triFS, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clr, err := translatePair(clearVS, clearFS, nil, nil)
+	clr, err := translatePair(clearVS, clearFS, nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,15 +210,15 @@ func TestShaderErrors(t *testing.T) {
 			return err
 		}, "limit", false},
 		{"wrong stages", func() error {
-			_, err := translatePair(triFS, triVS, nil, nil)
+			_, err := translatePair(triFS, triVS, nil, nil, nil)
 			return err
 		}, "VERT", true},
 		{"constant input", func() error {
-			_, err := translatePair(triVS, constFS, nil, nil)
+			_, err := translatePair(triVS, constFS, nil, nil, nil)
 			return err
 		}, "CONSTANT", true},
 		{"nil shaders", func() error {
-			_, err := translatePair(nil, nil, nil, nil)
+			_, err := translatePair(nil, nil, nil, nil, nil)
 			return err
 		}, "nil", true},
 	}
@@ -248,12 +248,12 @@ func TestShaderDeterministic(t *testing.T) {
 		name   string
 		vs, fs *tgsi.Shader
 	}{{"triangle", triVS, triFS}, {"clear", clearVS, clearFS}} {
-		first, err := translatePair(c.vs, c.fs, nil, nil)
+		first, err := translatePair(c.vs, c.fs, nil, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i := range 5 {
-			again, err := translatePair(c.vs, c.fs, nil, nil)
+			again, err := translatePair(c.vs, c.fs, nil, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +300,7 @@ func TestShaderTime(t *testing.T) {
 		t.Fatalf("%d registers, want 1000", registers)
 	}
 	start := time.Now()
-	pair, err := translatePair(vs, triFS, nil, nil)
+	pair, err := translatePair(vs, triFS, nil, nil, nil)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -349,7 +349,7 @@ float4 fs_main() : SV_Target0
 	}
 
 	unit3 := strings.NewReplacer("SAMP[0]", "SAMP[3]", "SVIEW[0]", "SVIEW[3]").Replace(texFS)
-	pair, err := translatePair(mustParseShader(t, drawVS), mustParseShader(t, unit3), nil, nil)
+	pair, err := translatePair(mustParseShader(t, drawVS), mustParseShader(t, unit3), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

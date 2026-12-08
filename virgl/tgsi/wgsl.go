@@ -471,12 +471,51 @@ func positionReg(s *Shader) int {
 
 // vertexParams writes the parameters of the vertex function: one for each IN register,
 // at the location of its register number. Direct3D fills the missing components with 0, 0, 0, 1.
-func vertexParams(s *Shader) string {
+// A register of InputUint takes the vec4<u32> parameter inNu, and convertText makes inN from it.
+func vertexParams(s *Shader, inputs []InputType) string {
 	var params []string
 	for _, r := range registers(s, FileIn) {
+		if inputOf(inputs, r.reg) == InputUint {
+			params = append(params, fmt.Sprintf("@location(%d) in%du: vec4<u32>", r.reg, r.reg))
+			continue
+		}
 		params = append(params, fmt.Sprintf("@location(%d) in%d: vec4<f32>", r.reg, r.reg))
 	}
 	return strings.Join(params, ", ")
+}
+
+// convertText writes the conversion of each IN register of InputUint to floats. The conversion keeps
+// the value, so the integer 3 becomes 3.0, and the missing components 0 and 1 become 0.0 and 1.0.
+func convertText(s *Shader, inputs []InputType) string {
+	var b strings.Builder
+	for _, r := range registers(s, FileIn) {
+		if inputOf(inputs, r.reg) == InputUint {
+			fmt.Fprintf(&b, "  let in%d = vec4<f32>(in%du);\n", r.reg, r.reg)
+		}
+	}
+	return b.String()
+}
+
+// inputOf returns the input type of IN[reg]. A register without an element of inputs is InputFloat.
+func inputOf(inputs []InputType, reg int) InputType {
+	if reg < len(inputs) {
+		return inputs[reg]
+	}
+	return InputFloat
+}
+
+// validateInputs refuses a list with more types than IN locations and a type that is not known.
+func validateInputs(inputs []InputType) error {
+	if n := len(inputs); n > maxInputLocation+1 {
+		return fmt.Errorf("tgsi: %d input types, at most %d", n, maxInputLocation+1)
+	}
+	for r, typ := range inputs {
+		if typ != InputFloat && typ != InputUint {
+			return fmt.Errorf("tgsi: IN[%d] has input type %d, want %d (float) or %d (unsigned integer)",
+				r, typ, InputFloat, InputUint)
+		}
+	}
+	return nil
 }
 
 // sameLinkage refuses a vertex linkage that does not list the varyings of the shader.
@@ -487,12 +526,32 @@ func sameLinkage(s *Shader, l Linkage) error {
 	return nil
 }
 
+// InputType is the type of the values that a vertex element gives to an IN register of a vertex shader.
+type InputType uint8
+
+const (
+	// InputFloat is the type of a float format and of a normalized format. The shader reads the floats.
+	InputFloat InputType = iota
+	// InputUint is the type of an unsigned scaled format. The element gives unsigned integers, and the
+	// shader converts each one to a float, so 3 reads as 3.0.
+	InputUint
+)
+
 // VertexWGSL writes the WGSL text of a vertex shader. The output structure holds the varyings of l,
 // which must be the varyings of s. The position lines flip y with sys.x and halve z with sys.y.
 // Element u of views is the swizzle of the sampler view at unit u. A unit without an element keeps
-// each component.
+// each component. Each IN register reads floats.
 func VertexWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
+	return VertexWGSLInputs(s, l, nil, views...)
+}
+
+// VertexWGSLInputs is VertexWGSL with the input type of each IN register. Element r of inputs is the
+// type of IN[r]. A register without an element is InputFloat.
+func VertexWGSLInputs(s *Shader, l Linkage, inputs []InputType, views ...Swizzle) (string, error) {
 	if err := requireStage(s, true, "VertexWGSL"); err != nil {
+		return "", err
+	}
+	if err := validateInputs(inputs); err != nil {
 		return "", err
 	}
 	if err := validateVertex(s); err != nil {
@@ -526,7 +585,8 @@ func VertexWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	b.WriteString("@group(0) @binding(0) var<uniform> vc: VSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(vsOutText(l.Vertex))
-	fmt.Fprintf(&b, "@vertex fn vs_main(%s) -> VSOut {\n", vertexParams(s))
+	fmt.Fprintf(&b, "@vertex fn vs_main(%s) -> VSOut {\n", vertexParams(s, inputs))
+	b.WriteString(convertText(s, inputs))
 	b.WriteString(immText(s))
 	b.WriteString(vars)
 	b.WriteString("  var out: VSOut;\n")

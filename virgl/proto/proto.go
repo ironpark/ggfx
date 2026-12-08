@@ -237,6 +237,7 @@ const (
 	FormatR32G32Float       = 29
 	FormatR32G32B32Float    = 30
 	FormatR32G32B32A32Float = 31
+	FormatR16G16Uscaled     = 53 // number of the GL_UNSIGNED_SHORT attribute of 2 components, not normalized, in testdata/limited/vformats.stream
 	FormatR8Unorm           = 64
 	FormatR8G8B8A8Unorm     = 67
 	FormatR16G16B16A16Float = 94 // number from the RES_CREATE of a GL_RGBA16F texture in testdata/limited/probe.stream

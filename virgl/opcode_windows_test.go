@@ -235,7 +235,7 @@ func runBitsCase(t *testing.T, d *directx.Device3D, c bitsCase, vertex bool) {
 	if vertex {
 		vs, fs = text, varyingFS
 	}
-	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil)
+	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil, nil)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, text)
 	}
@@ -449,7 +449,7 @@ DCL CONST[0..1]
 // component of 0, -0.0, or NaN keeps it.
 func TestShaderKill(t *testing.T) {
 	d := newWARP(t)
-	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, killFS), nil, nil)
+	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, killFS), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +490,7 @@ func TestShaderKill(t *testing.T) {
 // 32 + 32 * y for the scale 32, and at the row 32 - 32 * y for the scale -32. So the triangle covers
 // the rows 32 to 63, or the rows 0 to 31. A covered pixel holds its x and y plus 0.5, scaled by 1/64.
 func TestShaderLowerLeft(t *testing.T) {
-	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS), nil, nil)
+	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

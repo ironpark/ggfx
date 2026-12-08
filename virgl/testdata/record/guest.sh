@@ -178,6 +178,16 @@ for scene in copysub copyimg copyrgb copypb mipmap; do
 	cat "$OUT/$scene.txt"
 done
 
+# The vertex scenes: the vertex format of each GL type, a constant attribute, the attribute of
+# GL_UNSIGNED_SHORT with 2 components that is not normalized, and the instanced draws.
+for scene in vformats constattr ushort2 instanced; do
+	echo "== $scene llvmpipe"
+	llvmpipe "${scene}_llvmpipe" /tmp/triangle "$scene"
+	echo "== $scene"
+	record "$scene" /tmp/triangle "$scene" caps
+	cat "$OUT/$scene.txt"
+done
+
 # The probe needs texture views and swizzles of desktop OpenGL, so it gets the capsets of the server.
 echo "== probe"
 record probe /tmp/probe "" nocaps

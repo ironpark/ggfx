@@ -46,6 +46,8 @@ const (
 	maxViewportSide    = 32768     // largest viewport W and H
 	maxDrawCount       = 1 << 24   // vertices or indexes of one draw
 	maxBaseVertex      = 1 << 24   // magnitude of the base vertex
+	maxInstances       = 1 << 16   // instances of one draw
+	maxDivisor         = 1 << 16   // instances that read one value of an attribute
 	maxFirstPlusCount  = 1<<31 - 1 // largest First, and largest First plus Count
 	maxIndexOffset     = 256 << 20 // byte offset of the first index
 	maxViewportEnd     = 32767     // largest X plus W, and largest Y plus H
@@ -85,6 +87,9 @@ const (
 	// FormatD24S8 is a 24-bit normalized depth and an 8-bit stencil in one 32-bit texel. A shader that
 	// samples it reads the depth as (D, 0, 0, 1).
 	FormatD24S8
+	// FormatRG16Uint is two unsigned 16-bit integers as a vertex attribute. A shader reads them as the
+	// unsigned integers (R, G, 0, 1).
+	FormatRG16Uint
 )
 
 // Size returns the number of bytes of one element of f, or 0 for an unknown format.
@@ -92,7 +97,7 @@ func (f Format) Size() int {
 	switch f {
 	case FormatR8:
 		return 1
-	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR32F, FormatRGBA8Vertex, FormatD24S8:
+	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR32F, FormatRGBA8Vertex, FormatD24S8, FormatRG16Uint:
 		return 4
 	case FormatRG32F, FormatRGBA16F:
 		return 8
@@ -122,7 +127,7 @@ func (f Format) Depth() bool {
 // Vertex reports whether f is a format that a vertex attribute can use.
 func (f Format) Vertex() bool {
 	switch f {
-	case FormatR32F, FormatRG32F, FormatRGB32F, FormatRGBA32F, FormatRGBA8Vertex:
+	case FormatR32F, FormatRG32F, FormatRGB32F, FormatRGBA32F, FormatRGBA8Vertex, FormatRG16Uint:
 		return true
 	}
 	return false
@@ -206,6 +211,9 @@ type Attribute struct {
 	Buffer int    // vertex buffer index, 0 to 15
 	Offset int    // byte offset in the vertex, 0 to 2047
 	Format Format // a vertex format
+	// Divisor is 0 for data of each vertex. A divisor d from 1 to 65536 reads one value for each d
+	// instances. The attributes of one buffer have one divisor.
+	Divisor int
 }
 
 // Blend is the blend state of a pipeline. The factors and operations are virgl numbers.
@@ -307,6 +315,7 @@ type DrawCall struct {
 	Scissor       image.Rectangle  // scissor in rows of the target
 	First, Count  int              // first vertex and vertex count
 	BaseVertex    int              // added to each index
+	Instances     int              // instances, 0 to 65536; 0 draws one instance, as 1 does
 	VSTextures    []TextureBinding // slot i binds texture i and sampler i of the vertex shader, at most 16
 	FSTextures    []TextureBinding // slot i binds texture i and sampler i of the fragment shader, at most 16
 	DepthTarget   Texture          // depth and stencil target with UsageDepthStencil, or nil
@@ -544,7 +553,7 @@ func (a Attribute) Validate() error {
 	if !a.Format.Vertex() {
 		return fmt.Errorf("gpu3d: Attribute.Format %d is not a vertex format", a.Format)
 	}
-	return nil
+	return validateRange("Attribute.Divisor", a.Divisor, 0, maxDivisor)
 }
 
 // Validate reports whether b is a valid blend state.
@@ -613,10 +622,31 @@ func (p PipelineDesc) Validate() error {
 		}
 		used |= bit
 	}
+	if err := validateBufferDivisors(p.Attributes); err != nil {
+		return err
+	}
 	if err := p.Blend.Validate(); err != nil {
 		return err
 	}
 	return validateRange("PipelineDesc.CullFace", int(p.CullFace), 0, maxCullFace)
+}
+
+// validateBufferDivisors returns an error when two attributes of one vertex buffer have two divisors. The
+// input assembler steps a buffer once for each vertex or once for each d instances, not both.
+// Validate has verified each buffer index.
+func validateBufferDivisors(attrs []Attribute) error {
+	var divisor [maxAttributeBuffer + 1]int
+	var seen uint16 // bit n is set when an attribute reads buffer n
+	for _, a := range attrs {
+		bit := uint16(1) << a.Buffer
+		if seen&bit != 0 && divisor[a.Buffer] != a.Divisor {
+			return fmt.Errorf("gpu3d: Attribute.Divisor %d of slot %d differs from the divisor %d of another attribute of buffer %d",
+				a.Divisor, a.Slot, divisor[a.Buffer], a.Buffer)
+		}
+		seen |= bit
+		divisor[a.Buffer] = a.Divisor
+	}
+	return nil
 }
 
 // Validate reports whether v is a valid viewport.
@@ -735,6 +765,13 @@ func (c DrawCall) Validate() error {
 	// The subtraction cannot overflow, because Count is at most maxDrawCount here.
 	if c.First > maxFirstPlusCount-c.Count {
 		return fmt.Errorf("gpu3d: DrawCall.First %d plus DrawCall.Count %d is above %d", c.First, c.Count, maxFirstPlusCount)
+	}
+	if err := validateRange("DrawCall.Instances", c.Instances, 0, maxInstances); err != nil {
+		return err
+	}
+	// Count and Instances are in their ranges here, so the product fits in an int.
+	if n := c.Count * max(c.Instances, 1); n > maxDrawCount {
+		return fmt.Errorf("gpu3d: DrawCall.Count %d times DrawCall.Instances %d is %d, above %d", c.Count, c.Instances, n, maxDrawCount)
 	}
 	return validateRange("DrawCall.BaseVertex", c.BaseVertex, -maxBaseVertex, maxBaseVertex)
 }

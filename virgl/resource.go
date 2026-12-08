@@ -566,20 +566,3 @@ func textureFormat(f uint32) (gpu3d.Format, bool) {
 	}
 	return colorFormat(f)
 }
-
-// vertexFormat maps a virgl vertex format to a gpu3d format. It returns false for any other number.
-func vertexFormat(f uint32) (gpu3d.Format, bool) {
-	switch f {
-	case proto.FormatR32Float:
-		return gpu3d.FormatR32F, true
-	case proto.FormatR32G32Float:
-		return gpu3d.FormatRG32F, true
-	case proto.FormatR32G32B32Float:
-		return gpu3d.FormatRGB32F, true
-	case proto.FormatR32G32B32A32Float:
-		return gpu3d.FormatRGBA32F, true
-	case proto.FormatR8G8B8A8Unorm:
-		return gpu3d.FormatRGBA8Vertex, true
-	}
-	return gpu3d.FormatUnknown, false
-}
