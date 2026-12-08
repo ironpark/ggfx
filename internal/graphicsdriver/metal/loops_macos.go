@@ -224,15 +224,15 @@ func (s *loopSlot) destroy() {
 // cached CGImageRef sprites for a swapChain. All methods are called with
 // swapChain.mu held.
 type loopManager struct {
-	root            objc.ID
-	pending         []graphicsdriver.NativeLoop
-	dirty           bool
-	lastPxW         int
-	lastPxH         int
-	cgSpace         uintptr // CGColorSpaceRef matching swapChain.colorSpace
-	cgSpaceName     uintptr
-	slots           []*loopSlot
-	spriteCache     map[loopSpriteKey]uintptr // CGImageRef, retained until cleared
+	root        objc.ID
+	pending     []graphicsdriver.NativeLoop
+	dirty       bool
+	lastPxW     int
+	lastPxH     int
+	cgSpace     uintptr // CGColorSpaceRef matching swapChain.colorSpace
+	cgSpaceName uintptr
+	slots       []*loopSlot
+	spriteCache map[loopSpriteKey]uintptr // CGImageRef, retained until cleared
 }
 
 func (m *loopManager) setPending(loops []graphicsdriver.NativeLoop) {
