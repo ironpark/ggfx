@@ -62,10 +62,25 @@ This directory holds Mesa streams that were recorded with the capability set of 
 | `offset2.stream` | Stream of a run that draws the `offset2` scene of section "Offset scenes" below, into a framebuffer object only. |
 | `offset2.txt` | Output of the `offset2` scene over the recorder. |
 | `offset2_llvmpipe.txt` | Output of the `offset2` scene on llvmpipe in the same guest. |
+| `copysub.stream` | Stream of a run that draws the `copysub` scene of section "Copy scenes" below. |
+| `copysub.txt` | Output of the `copysub` scene over the recorder. |
+| `copysub_llvmpipe.txt` | Output of the `copysub` scene on llvmpipe in the same guest. |
+| `copyimg.stream` | Stream of a run that draws the `copyimg` scene of section "Copy scenes" below. |
+| `copyimg.txt` | Output of the `copyimg` scene over the recorder. |
+| `copyimg_llvmpipe.txt` | Output of the `copyimg` scene on llvmpipe in the same guest. |
+| `copyrgb.stream` | Stream of a run that draws the `copyrgb` scene of section "Copy scenes" below. |
+| `copyrgb.txt` | Output of the `copyrgb` scene over the recorder. The line `rgb` starts the pixels of the RGB texture. |
+| `copyrgb_llvmpipe.txt` | Output of the `copyrgb` scene on llvmpipe in the same guest. |
+| `copypb.stream` | Stream of a run that draws the `copypb` scene of section "Copy scenes" below. |
+| `copypb.txt` | Output of the `copypb` scene over the recorder. |
+| `copypb_llvmpipe.txt` | Output of the `copypb` scene on llvmpipe in the same guest. |
+| `mipmap.stream` | Stream of a run that draws the `mipmap` scene of section "Copy scenes" below. The decoder refuses it. |
+| `mipmap.txt` | Output of the `mipmap` scene over the recorder. |
+| `mipmap_llvmpipe.txt` | Output of the `mipmap` scene on llvmpipe in the same guest. |
 | `probe.stream` | Stream of the probe program `record/probe.c`, recorded with the capabilities of `virgl_test_server`. |
 | `probe.txt` | Output of the probe over the recorder. It names each step. |
 
-`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It counts the same values for the streams of section "Depth and stencil scenes". It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions". `TestDepthStencilStreams`, `TestStencilRef2Refused`, and `TestOffset2Refused` replay the streams of section "Depth and stencil scenes". `TestDSAFieldPositions` decodes the DSA objects of `dsafields.stream`, and `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`. `TestCapsMasksAccepted` gives each format of each mask of `Caps("ggfx")` to the decoder for the use of that mask.
+`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It counts the same values for the streams of section "Depth and stencil scenes". It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions". `TestDepthStencilStreams`, `TestStencilRef2Refused`, and `TestOffset2Refused` replay the streams of section "Depth and stencil scenes". `TestDSAFieldPositions` decodes the DSA objects of `dsafields.stream`, and `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`. `TestCapsMasksAccepted` gives each format of each mask of `Caps("ggfx")` to the decoder for the use of that mask. `TestBlitStreams` and `TestMipmapRefused` replay the streams of section "Copy scenes", and `TestBlitRecordedWords` and `TestBlitMipmapRefused` decode their BLIT commands.
 
 ## Command
 
@@ -73,7 +88,7 @@ This directory holds Mesa streams that were recorded with the capability set of 
 CAPS=<path of caps_v2.bin> RUNGV=<path to rungv> GVX_CACHE_DIR=<layer cache directory> bash virgl/testdata/record/run.sh <destination directory>
 ```
 
-The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Also copy `configs.txt`. Also copy the `.stream`, `.txt`, and `_llvmpipe.txt` files of each scene of section "Depth and stencil scenes". Do not copy `llvmpipe.txt`. A change of `Caps("ggfx")` changes the capability replies, so record each stream again after it.
+The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Also copy `configs.txt`. Also copy the `.stream`, `.txt`, and `_llvmpipe.txt` files of each scene of sections "Depth and stencil scenes" and "Copy scenes". Do not copy `llvmpipe.txt`. A change of `Caps("ggfx")` changes the capability replies, so record each stream again after it.
 
 ## Versions
 
@@ -1066,6 +1081,94 @@ Direct3D 11 cannot run some states that GL ES accepts. The decoder refuses each 
 | Compare mode | A sampler state with S0 bit 15 is refused for a view of a depth texture. The `GL_EXTENSIONS` list of `configs.txt` holds `GL_EXT_shadow_samplers`, so a guest can ask for this mode. |
 | Polygon offset | A draw with S0 bit 20 of the RASTERIZER and the depth test is refused. The decoder does not give the offset to Direct3D 11. Without the depth test, the offset changes no pixel, so the draw runs. `offset2.stream` is refused at its second draw. |
 | View of the depth target | A draw that tests the depth or the stencil cannot sample its depth surface. |
-| BLIT | The decoder refuses BLIT. |
+| BLIT of a depth resource | The decoder refuses a BLIT of a depth format. Section "Refusals of BLIT" gives each rule of BLIT. |
 
 A depth and stencil clear selects its parts with word 0 of CLEAR. The clear of a depth record does nothing, because the record has no data.
+
+## Copy scenes
+
+The arguments `copysub`, `copyimg`, `copyrgb`, `copypb`, and `mipmap` of the triangle program draw the scenes of this section. Mesa sends one BLIT for each call of `glCopyTexSubImage2D` and `glCopyTexImage2D`. The decoder runs the BLIT of the first four scenes, and it refuses the `mipmap` scene.
+
+The source of each copy is a 64 x 64 gradient. Source pixel (x, y) has the color ((x + 0.5) / 64, (y + 0.5) / 64, 0.25, 0.75). The destination textures of copysub, copyrgb, and copypb hold 30 60 90 120 before the copy. After the copy, the scene draws the texture texel for texel on the 64 x 64 RGBA target, and the program prints every fourth pixel. The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file.
+
+| Scene | Call | Copy |
+| :--- | :--- | :--- |
+| copysub | `glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 8, 4, 12, 16, 24, 20)` | The 24 x 20 pixels at (12, 16) of a framebuffer object go to (8, 4) of an RGBA texture. |
+| copyimg | `glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 20, 10, 32, 16, 0)` | The 32 x 16 pixels at (20, 10) go to a new 32 x 16 texture. The scene draws it at (8, 40). |
+| copyrgb | `glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 6, 10, 20, 8, 28, 18)` | The 28 x 18 pixels at (20, 8) go to (6, 10) of an RGB texture of format 134. The program also reads that texture. |
+| copypb | `glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 8, 4, 12, 16, 24, 20)` | The box of copysub comes from a 64 x 64 pbuffer surface with alpha, which has format 1. |
+| mipmap | `glGenerateMipmap(GL_TEXTURE_2D)` | Mesa makes the gradient texture again with the last level 6. RESOURCE_COPY_REGION copies level 0, and one BLIT makes each level from 1 to 6. |
+
+Mesa keeps a window system buffer upside down. So the BLIT of copypb has the source y 48 and the source height -20, and it reads the rows 47 down to 28. The pbuffer has format 1 (B8G8R8A8), so the copy also swaps the B and R bytes. The pixels of `copypb.txt` equal the pixels of `copysub.txt`.
+
+`TestBlitStreams` replays `copysub.stream`, `copyimg.stream`, `copyrgb.stream`, and `copypb.stream` on WARP and on the hardware device. Each pixel of the target must be equal, with the tolerance 0. Section "X formats" gives the rule of the second read of `copyrgb.stream`. `TestMipmapRefused` replays `mipmap.stream` and expects the refusal of section "Refusals of BLIT".
+
+### Streams recorded again for the copy scenes
+
+The copy scenes changed `record/triangle.c`, `record/guest.sh`, and `record/run.sh`. So each scene was recorded again with the same `caps_v2.bin`. Each earlier `.stream`, `.txt`, and `_llvmpipe.txt` file of this directory stayed equal, byte for byte.
+
+### Pixels of the copy scenes
+
+| Stream | Pixel | Value | What it shows |
+| :--- | :--- | :--- | :--- |
+| copysub | 2 2 | 30 60 90 120 | A destination texel outside the box |
+| copysub | 10 6 | 58 74 64 191 | Destination (10, 6) holds source (14, 18) |
+| copysub | 30 22 | 137 137 64 191 | Destination (30, 22) holds source (34, 34), in the second-to-last row of the box |
+| copysub | 34 22 | 30 60 90 120 | A destination texel to the right of the box, which ends at column 31 |
+| copyimg | 10 42 | 90 50 64 191 | Texel (2, 2) of the new texture holds source (22, 12) |
+| copyrgb | 6 10 | 82 34 64 255 | Destination (6, 10) holds source (20, 8), and the alpha is ONE |
+| copyrgb | 2 2 | 30 60 90 255 | The fill of the RGB texture, with the alpha ONE |
+| copypb | 10 6 | 58 74 64 191 | The pixel of copysub after the flip and the swap |
+
+### Fields of BLIT
+
+Each field below has a line of a stream that holds its value. A line gives the command name and the words after its header, in hex. Words 3 to 11 are the destination box, and words 12 to 20 are the source box. A box is the handle, level, format, x, y, z, width, height, and depth of a resource. `TestBlitRecordedWords` decodes the BLIT of each of the first four scenes.
+
+| Field | Word and bits | Scene | Line of the stream |
+| :--- | :--- | :--- | :--- |
+| Color mask | Word 0 bits 0 to 3 | copysub | `BLIT 0xf 0x0 0x0 0x2 0x0 0x43 0x8 0x4 0x0 0x18 0x14 0x1 0x3 0x0 0x43 0xc 0x10 0x0 0x18 0x14 0x1` (0xf) |
+| Linear filter | Word 0 bit 8 | mipmap | `BLIT 0x10f 0x0 0x0 0x4 0x1 0x43 0x0 0x0 0x0 0x20 0x20 0x1 0x4 0x0 0x43 0x0 0x0 0x0 0x40 0x40 0x1` (0x100) |
+| Two zero words | Words 1 and 2 | each scene | 0x0 and 0x0 in each line |
+| Destination handle | Word 3 | copyimg | `BLIT 0xf 0x0 0x0 0x4 0x0 0x43 0x0 0x0 0x0 0x20 0x10 0x1 0x2 0x0 0x43 0x14 0xa 0x0 0x20 0x10 0x1` (4, the new texture) |
+| Destination level | Word 4 | mipmap | Word 4 of the six BLITs is 1 to 6 |
+| Destination format | Word 5 | copyrgb | `BLIT 0xf 0x0 0x0 0x2 0x0 0x86 0x6 0xa 0x0 0x1c 0x12 0x1 0x3 0x0 0x43 0x14 0x8 0x0 0x1c 0x12 0x1` (134) |
+| Destination x and y | Words 6 and 7 | copyrgb | The line of copyrgb (6 and 10) |
+| Destination z | Word 8 | each scene | 0x0 in each line |
+| Destination width and height | Words 9 and 10 | copyimg | The line of copyimg (32 and 16) |
+| Destination depth | Word 11 | each scene | 0x1 in each line |
+| Source handle | Word 12 | copypb | `BLIT 0xf 0x0 0x0 0x3 0x0 0x43 0x8 0x4 0x0 0x18 0x14 0x1 0x2 0x0 0x1 0xc 0x30 0x0 0x18 0xffffffec 0x1` (2, the pbuffer) |
+| Source level | Word 13 | mipmap | Word 13 of the six BLITs is 0 to 5 |
+| Source format | Word 14 | copypb | The line of copypb (1) |
+| Source x and y | Words 15 and 16 | copysub, copypb | The line of copysub (12 and 16), and the line of copypb (12 and 48) |
+| Source z | Word 17 | each scene | 0x0 in each line |
+| Source width and height | Words 18 and 19, signed | copypb | The line of copypb (24 and -20) |
+| Source depth | Word 20 | each scene | 0x1 in each line |
+
+The pbuffer of copypb is `handle 2 target 2 format 1 bind 0xa size 64x64x1` in `copypb.stream`. The new texture of copyimg is `handle 4 target 2 format 67 bind 0xa size 32x16x1` in `copyimg.stream`.
+
+### X formats
+
+A copy into a texture of format 134 or 2 writes the source alpha into the X byte. The decoder reads that byte as 255 in TRANSFER_GET, and a sampler view of the texture reads the alpha as ONE. In `copyrgb.stream`, the view of the RGB texture is `CREATE SVIEW 0xc 0x2 0x86 0x0 0x0 0xa88`, so Mesa also asks for ONE. `virgl_test_server` returns the stored X byte: 0 where Mesa uploaded the RGB fill, and 191 where the copy wrote. So `TestBlitStreams` compares the R, G, and B bytes of the second read of `copyrgb.stream`, and it requires 255 in each X byte.
+
+### Refusals of BLIT
+
+A copy between two formats of one DXGI format, with a positive source height, uses CopySubresourceRegion. Formats 67 and 134 have one DXGI format, and formats 1 and 2 have another. A negative source height, or a swap between B8G8R8A8 and R8G8B8A8, draws one triangle with built-in shaders. The pixel shader reads each source texel without a filter. A BLIT counts toward the draw limit of its submit, as a draw of zero vertices.
+
+The decoder refuses each other BLIT with a reason, and it copies nothing. `TestBlitRefusals` sends each refusal, and then it sends the BLIT of copysub, which runs. A box with the width 0 or the height 0 copies nothing after the verification.
+
+| Rule | Refusal |
+| :--- | :--- |
+| Word count | A BLIT has 21 words. |
+| Filter | Word 0 bit 8 is refused. The BLITs of `glGenerateMipmap` set it. |
+| Mask | Word 0 must be 0xf. A bit outside bits 0 to 3 and bit 8 is refused. |
+| Two zero words | Words 1 and 2 must be 0. |
+| Level | Words 4 and 13 must be 0. The decoder keeps one level of each texture. |
+| Depth format | A box of a depth format, 18 to 21, is refused. |
+| Z and depth | Each box has the z 0 and the depth 1. |
+| Scale | The two boxes have one width, and the destination height equals the size of the source height. A negative width or a negative destination height is refused. |
+| Box outside a resource | Each box must be inside its resource. The rows of a negative source height are y + h to y. |
+| Format of a box | The format of each box must equal the format of its resource. |
+| One resource | The source and the destination must be two resources. |
+| Pairs of formats | A copy keeps the format, or it copies between the formats 1, 2, 67, and 134. A copy from an X format to an A format is refused, because the X byte is not a color. |
+| RESOURCE_COPY_REGION | The decoder does not support it. `mipmap.stream` holds one. |
+| Mip levels | RESOURCE_CREATE with a last level above 0 is refused, so the replay of `mipmap.stream` stops at resource 4. |

@@ -566,7 +566,7 @@ func TestDecoderClearCountsDraws(t *testing.T) {
 }
 
 func TestDecoderUnsupported(t *testing.T) {
-	accepted := []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 18, 22, 23, 24, 25, 28, 29, 30, 31, 32, 33, 38, 41, 44, 46, 52}
+	accepted := []uint8{0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16, 18, 22, 23, 24, 25, 28, 29, 30, 31, 32, 33, 38, 41, 44, 46, 52}
 	dec, _ := newFakeDecoder(t)
 	for cmd := range 256 {
 		if slices.Contains(accepted, uint8(cmd)) {

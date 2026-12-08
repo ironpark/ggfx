@@ -39,15 +39,15 @@ float psMain() : SV_Depth {
 }
 `
 
-// depthClearShaders holds the built-in shaders of a depth and stencil clear. The first clear of a
-// device creates them.
-type depthClearShaders struct {
+// builtinShaders holds the vertex shader and the pixel shader of a built-in draw: a depth and stencil
+// clear, or a texture copy. The first draw of each kind creates them, and releaseCaches releases them.
+type builtinShaders struct {
 	vs *_ID3D11VertexShader
 	ps *_ID3D11PixelShader
 }
 
-// release releases the shaders. The next clear creates them again.
-func (s *depthClearShaders) release() {
+// release releases the shaders. The next draw of the kind creates them again.
+func (s *builtinShaders) release() {
 	if s.vs != nil {
 		s.vs.Release()
 		s.vs = nil
@@ -58,26 +58,26 @@ func (s *depthClearShaders) release() {
 	}
 }
 
-// depthClearRasterizer is the rasterizer state of a clear: no cull and no scissor.
-var depthClearRasterizer = _D3D11_RASTERIZER_DESC{
+// builtinRasterizer is the rasterizer state of a built-in draw: no cull and no scissor.
+var builtinRasterizer = _D3D11_RASTERIZER_DESC{
 	FillMode:        _D3D11_FILL_SOLID,
 	CullMode:        _D3D11_CULL_NONE,
 	DepthClipEnable: 1,
 }
 
-// clearShaders returns the shaders of a clear. It creates them at the first call.
-func (d *Device3D) clearShaders() (*_ID3D11VertexShader, *_ID3D11PixelShader, error) {
-	s := &d.depthClear
+// builtin returns the shaders vsMain and psMain of the program src, which s keeps. It creates them at
+// the first call for s.
+func (d *Device3D) builtin(s *builtinShaders, src string) (*_ID3D11VertexShader, *_ID3D11PixelShader, error) {
 	if s.vs != nil && s.ps != nil {
 		return s.vs, s.ps, nil
 	}
 	s.release()
-	vsBlob, err := compileStage(depthClearHLSL, "vsMain", "vs_5_0")
+	vsBlob, err := compileStage(src, "vsMain", "vs_5_0")
 	if err != nil {
 		return nil, nil, err
 	}
 	defer vsBlob.Release()
-	psBlob, err := compileStage(depthClearHLSL, "psMain", "ps_5_0")
+	psBlob, err := compileStage(src, "psMain", "ps_5_0")
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,11 +121,11 @@ func depthClearState(c gpu3d.DepthStencilClear) gpu3d.DepthStencil {
 // that it reads, and between two calls the device holds no target and no constant buffer. The clear
 // unbinds its depth view and its constant buffer, so it leaves the bindings as it found them.
 func (d *Device3D) clearDepthStencil(t *texture3D, c gpu3d.DepthStencilClear) error {
-	vs, ps, err := d.clearShaders()
+	vs, ps, err := d.builtin(&d.depthClear, depthClearHLSL)
 	if err != nil {
 		return err
 	}
-	rs, err := d.cachedRasterizer(depthClearRasterizer)
+	rs, err := d.cachedRasterizer(builtinRasterizer)
 	if err != nil {
 		return err
 	}

@@ -313,6 +313,20 @@ type DrawCall struct {
 	DepthStencil  DepthStencil     // tests of the draw; a test or the depth write needs DepthTarget
 }
 
+// TextureCopy describes a copy of a rectangle of texels from one color texture to another, without a
+// filter and without a scale. ValidateCopyFormats gives the pairs of formats that a copy accepts.
+type TextureCopy struct {
+	Src, Dst  Texture         // two different textures, not nil
+	SrcRect   image.Rectangle // source texels, not empty, inside 0 to 8192
+	DstOrigin image.Point     // top left texel of the destination rectangle, which has the size of SrcRect
+	FlipY     bool            // destination row i gets source row SrcRect.Max.Y-1-i, not SrcRect.Min.Y+i
+}
+
+// DstRect returns the destination rectangle of c: the size of SrcRect at DstOrigin.
+func (c TextureCopy) DstRect() image.Rectangle {
+	return image.Rectangle{Min: c.DstOrigin, Max: c.DstOrigin.Add(c.SrcRect.Size())}
+}
+
 // Buffer is a GPU buffer.
 type Buffer interface {
 	// Update copies p to the buffer at byte offset off.
@@ -354,6 +368,8 @@ type Device interface {
 	NewPipeline(PipelineDesc) (Pipeline, error)
 	// Draw runs one draw call.
 	Draw(DrawCall) error
+	// CopyTexture copies the texels of the descriptor. Both rectangles must be inside their textures.
+	CopyTexture(TextureCopy) error
 	// Close releases the device.
 	Close()
 }
@@ -739,6 +755,70 @@ func (c DrawCall) validateDepth() error {
 		return errors.New("gpu3d: DrawCall.DepthTarget is the color target")
 	}
 	return nil
+}
+
+// Validate reports whether c is a valid copy. It refuses a nil texture, one texture as the source and
+// the destination, an empty SrcRect, and a rectangle outside 0 to 8192. The device compares the
+// rectangles with the sizes of the textures.
+func (c TextureCopy) Validate() error {
+	if c.Src == nil {
+		return errors.New("gpu3d: TextureCopy.Src is nil")
+	}
+	if c.Dst == nil {
+		return errors.New("gpu3d: TextureCopy.Dst is nil")
+	}
+	if c.Dst == c.Src {
+		return errors.New("gpu3d: TextureCopy.Dst is TextureCopy.Src")
+	}
+	r := c.SrcRect
+	if r.Min.X >= r.Max.X || r.Min.Y >= r.Max.Y {
+		return fmt.Errorf("gpu3d: TextureCopy.SrcRect %v is empty", r)
+	}
+	if r.Min.X < 0 || r.Min.Y < 0 || r.Max.X > maxTextureSide || r.Max.Y > maxTextureSide {
+		return fmt.Errorf("gpu3d: TextureCopy.SrcRect %v is outside 0 to %d", r, maxTextureSide)
+	}
+	// The size of SrcRect is at most maxTextureSide now, so the sum cannot overflow.
+	o, size := c.DstOrigin, r.Size()
+	if o.X < 0 || o.Y < 0 || o.X > maxTextureSide-size.X || o.Y > maxTextureSide-size.Y {
+		return fmt.Errorf("gpu3d: TextureCopy.DstOrigin %v with the size %v is outside 0 to %d", o, size, maxTextureSide)
+	}
+	return nil
+}
+
+// ValidateCopyFormats reports whether a copy from a texture of format src to a texture of format dst
+// is valid. A copy keeps the format, or it copies between FormatRGBA8, FormatBGRA8, FormatRGBX8, and
+// FormatBGRX8. A copy from an X format to an A format is not valid, because the X byte is not a color.
+func ValidateCopyFormats(src, dst Format) error {
+	if !src.Color() {
+		return fmt.Errorf("gpu3d: copy source format %d is not a color format", src)
+	}
+	if !dst.Color() {
+		return fmt.Errorf("gpu3d: copy destination format %d is not a color format", dst)
+	}
+	if src == dst {
+		return nil
+	}
+	if !byteRGBA(src) || !byteRGBA(dst) {
+		return fmt.Errorf("gpu3d: a copy from format %d to format %d is not supported", src, dst)
+	}
+	if unusedAlpha(src) && !unusedAlpha(dst) {
+		return fmt.Errorf("gpu3d: a copy from format %d to format %d writes alpha from an unused byte", src, dst)
+	}
+	return nil
+}
+
+// byteRGBA reports whether f holds four bytes of R, G, B, and A or X, in one of the two byte orders.
+func byteRGBA(f Format) bool {
+	switch f {
+	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8:
+		return true
+	}
+	return false
+}
+
+// unusedAlpha reports whether the alpha byte of f is an unused X byte.
+func unusedAlpha(f Format) bool {
+	return f == FormatRGBX8 || f == FormatBGRX8
 }
 
 // validateRange returns an error that names field when v is outside lo to hi.

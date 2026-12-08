@@ -17,8 +17,8 @@
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
  * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|stencil|depth|dsclear|
- * dsafields|stencilref|stencilref2|depthtex|offset|offset2]. The argument clear skips
- * the triangle. The argument scene draws the scene of draw_scene and prints its pixels. The argument
+ * dsafields|stencilref|stencilref2|depthtex|offset|offset2|copysub|copyimg|copyrgb|copypb|mipmap].
+ * The argument clear skips the triangle. The argument scene draws the scene of draw_scene and prints its pixels. The argument
  * texture draws the scene of draw_textures and prints every fourth pixel. The arguments arith, integer,
  * kill, branch, loop, and deriv draw the scenes of draw_arith, draw_integer, draw_kill, draw_branch,
  * draw_loop, and draw_deriv, and print every fourth pixel. The kill scene also prints the pixels at the
@@ -28,6 +28,9 @@
  * stencilref2 and offset2 draws a second time into a pbuffer surface with depth 24 and stencil 8. The
  * argument configs prints the EGL configs, the config that eglChooseConfig gives for RGBA 8 and stencil
  * 8, and the names of GL_EXTENSIONS. It draws nothing.
+ * The arguments copysub, copyimg, copyrgb, and copypb copy a box of a painted source into a texture, as
+ * copy_scenes gives. They draw the texture on the target and print every fourth pixel. The copyrgb scene also prints the pixels of its RGB texture.
+ * The argument mipmap calls glGenerateMipmap on a painted texture and draws its level 2.
  * Without an argument, the program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
@@ -1305,6 +1308,246 @@ static void draw_offset2(void) {
 	ds_finish();
 }
 
+/*
+ * The copy scenes paint a 64 x 64 source with a gradient and copy a box of it into a texture with
+ * glCopyTexSubImage2D or glCopyTexImage2D. Mesa sends one BLIT for each copy. Then each scene draws
+ * the copied texture texel for texel on the target. Each pixel of the gradient has its own red and
+ * green, and blue differs from red. So a wrong row, a wrong column, or a wrong channel order shows.
+ * Alpha 0.75 differs from 1, so the copy into an RGB texture shows the rule for the unused byte.
+ */
+static const char gradient_fragment_src[] =
+	"precision highp float;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  gl_FragColor = vec4(uv.x, uv.y, 0.25, 0.75);\n"
+	"}\n";
+
+static void print_grid_pixels(const int (*extra)[2], int n);
+
+/* The EGL objects of main, for the copy scene that draws into a pbuffer. */
+static EGLDisplay copy_display;
+static EGLConfig copy_config;
+static EGLContext copy_ctx;
+
+/* The framebuffer object of the RGB texture of the copyrgb scene, which print_copyrgb_pixels reads. */
+static GLuint copy_rgb_fb;
+
+/* The texel of the destination textures before the copy. */
+static const unsigned char copy_fill[4] = {30, 60, 90, 120};
+
+/*
+ * Create a w x h texture of the format with each texel set to copy_fill, with NEAREST filters and
+ * CLAMP_TO_EDGE wraps. The format is GL_RGBA or GL_RGB.
+ */
+static GLuint filled_texture(GLenum format, int w, int h) {
+	static unsigned char texels[64 * 64 * 4];
+	int bpp = format == GL_RGB ? 3 : 4;
+	int i, k;
+	GLuint tex;
+	for (i = 0; i < w * h; i++) {
+		for (k = 0; k < bpp; k++) {
+			texels[bpp * i + k] = copy_fill[k];
+		}
+	}
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glTexImage2D(GL_TEXTURE_2D, 0, (GLint)format, w, h, 0, format, GL_UNSIGNED_BYTE, texels);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	gl_check("filled texture");
+	return tex;
+}
+
+/* Create a framebuffer object with the texture as color 0, bind it, and return it. */
+static GLuint texture_framebuffer(GLuint tex) {
+	GLuint fb;
+	glGenFramebuffers(1, &fb);
+	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+	gl_check("texture framebuffer");
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		fprintf(stderr, "framebuffer of texture %u is not complete\n", tex);
+		exit(1);
+	}
+	return fb;
+}
+
+/* Paint the bound 64 x 64 framebuffer with the gradient. */
+static void paint_gradient(void) {
+	glViewport(0, 0, 64, 64);
+	glUseProgram(tex_program(gradient_fragment_src));
+	draw_rect(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f);
+	gl_check("gradient");
+}
+
+/*
+ * Make a 64 x 64 RGBA texture with its framebuffer object, leave the framebuffer bound, and paint the
+ * gradient. Return the texture.
+ */
+static GLuint gradient_source(void) {
+	GLuint src;
+	glGenTextures(1, &src);
+	glBindTexture(GL_TEXTURE_2D, src);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	texture_framebuffer(src);
+	paint_gradient();
+	return src;
+}
+
+/* Bind the target framebuffer and draw the texture texel for texel on the pixels x0 to x0+w-1 and y0 to y0+h-1. */
+static void show_copy(GLint target_fb, GLuint tex, int x0, int y0, int w, int h) {
+	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)target_fb);
+	glViewport(0, 0, 64, 64);
+	glUseProgram(tex_program(tex_fragment_src));
+	glBindTexture(GL_TEXTURE_2D, tex);
+	draw_rect((float)x0 / 32.0f - 1.0f, (float)y0 / 32.0f - 1.0f, (float)(x0 + w) / 32.0f - 1.0f,
+	          (float)(y0 + h) / 32.0f - 1.0f, 0.0f, 1.0f);
+	gl_check("show copy");
+}
+
+/*
+ * The copysub scene copies 24 x 20 pixels at (12, 16) of the source to (8, 4) of an RGBA texture. It
+ * uses glCopyTexSubImage2D, and then it draws the whole texture on the target.
+ */
+static void draw_copysub(void) {
+	GLint target_fb = 0;
+	GLuint dst;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target_fb);
+	cell_buffer();
+	dst = filled_texture(GL_RGBA, 64, 64);
+	gradient_source();
+	glBindTexture(GL_TEXTURE_2D, dst);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 8, 4, 12, 16, 24, 20);
+	gl_check("glCopyTexSubImage2D");
+	show_copy(target_fb, dst, 0, 0, 64, 64);
+}
+
+/*
+ * The copyimg scene copies 32 x 16 pixels at (20, 10) of the source into a new RGBA texture with
+ * glCopyTexImage2D. Then it draws the new texture at (8, 40) of the target.
+ */
+static void draw_copyimg(void) {
+	GLint target_fb = 0;
+	GLuint dst;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target_fb);
+	cell_buffer();
+	gradient_source();
+	glGenTextures(1, &dst);
+	glBindTexture(GL_TEXTURE_2D, dst);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 20, 10, 32, 16, 0);
+	gl_check("glCopyTexImage2D");
+	show_copy(target_fb, dst, 8, 40, 32, 16);
+}
+
+/*
+ * The copyrgb scene copies 28 x 18 pixels at (20, 8) of the RGBA source to (6, 10) of an RGB texture.
+ * It uses glCopyTexSubImage2D, and then it draws the whole texture on the target.
+ * print_copyrgb_pixels also reads the RGB texture through its own framebuffer object.
+ */
+static void draw_copyrgb(void) {
+	GLint target_fb = 0;
+	GLuint dst;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target_fb);
+	cell_buffer();
+	dst = filled_texture(GL_RGB, 64, 64);
+	copy_rgb_fb = texture_framebuffer(dst);
+	gradient_source();
+	glBindTexture(GL_TEXTURE_2D, dst);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 6, 10, 20, 8, 28, 18);
+	gl_check("glCopyTexSubImage2D into RGB");
+	show_copy(target_fb, dst, 0, 0, 64, 64);
+}
+
+/*
+ * The copypb scene paints the gradient into a 64 x 64 pbuffer surface with alpha. Then it copies 24 x 20
+ * pixels at (12, 16) of the pbuffer to (8, 4) of an RGBA texture with glCopyTexSubImage2D. It draws the
+ * whole texture on the target. Mesa keeps the pbuffer upside down in B8G8R8A8, so the copy flips the
+ * rows and swaps the channels.
+ */
+static void draw_copypb(void) {
+	static const EGLint attribs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
+	GLint target_fb = 0;
+	GLuint dst;
+	EGLSurface pb;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target_fb);
+	pb = eglCreatePbufferSurface(copy_display, copy_config, attribs);
+	if (pb == EGL_NO_SURFACE) {
+		egl_fail("eglCreatePbufferSurface");
+	}
+	if (!eglMakeCurrent(copy_display, pb, pb, copy_ctx)) {
+		egl_fail("eglMakeCurrent");
+	}
+	cell_buffer();
+	dst = filled_texture(GL_RGBA, 64, 64);
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	paint_gradient();
+	glBindTexture(GL_TEXTURE_2D, dst);
+	glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 8, 4, 12, 16, 24, 20);
+	gl_check("glCopyTexSubImage2D from the pbuffer");
+	show_copy(target_fb, dst, 0, 0, 64, 64);
+}
+
+/*
+ * The mipmap scene paints the gradient into a 64 x 64 RGBA texture and calls glGenerateMipmap. Mesa
+ * makes the texture again with 6 levels after level 0. It sends RESOURCE_COPY_REGION for level 0 and
+ * one BLIT with the linear filter for each other level. The decoder refuses the texture with levels,
+ * so the scene records the words of these commands. Then the scene draws the texture on 16 x 16
+ * pixels at (8, 8) with the min filter NEAREST_MIPMAP_NEAREST, which reads level 2.
+ */
+static void draw_mipmap(void) {
+	GLint target_fb = 0;
+	GLuint src;
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target_fb);
+	cell_buffer();
+	src = gradient_source();
+	glBindTexture(GL_TEXTURE_2D, src);
+	glGenerateMipmap(GL_TEXTURE_2D);
+	tex_params(GL_NEAREST_MIPMAP_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	gl_check("glGenerateMipmap");
+	show_copy(target_fb, src, 8, 8, 16, 16);
+}
+
+/* Print every fourth pixel of the target, then of the RGB texture of the copyrgb scene after the line "rgb". */
+static void print_copyrgb_pixels(void) {
+	print_grid_pixels(NULL, 0);
+	glBindFramebuffer(GL_FRAMEBUFFER, copy_rgb_fb);
+	printf("rgb\n");
+	print_grid_pixels(NULL, 0);
+}
+
+/* Print every fourth pixel of the target. */
+static void print_copy_pixels(void) {
+	print_grid_pixels(NULL, 0);
+}
+
+/* A copy scene: its argument, its draw function, and its print function. */
+struct copy_scene {
+	const char *name;
+	void (*draw)(void);
+	void (*print)(void);
+};
+
+static const struct copy_scene copy_scenes[] = {
+	{"copysub", draw_copysub, print_copy_pixels},
+	{"copyimg", draw_copyimg, print_copy_pixels},
+	{"copyrgb", draw_copyrgb, print_copyrgb_pixels},
+	{"copypb", draw_copypb, print_copy_pixels},
+	{"mipmap", draw_mipmap, print_copy_pixels},
+};
+
+/* Return the copy scene of the argument, or NULL. */
+static const struct copy_scene *find_copy_scene(const char *name) {
+	size_t i;
+	for (i = 0; i < sizeof copy_scenes / sizeof copy_scenes[0]; i++) {
+		if (strcmp(copy_scenes[i].name, name) == 0) {
+			return &copy_scenes[i];
+		}
+	}
+	return NULL;
+}
+
 /* Print each name of GL_EXTENSIONS on its own line. */
 static void print_extensions(void) {
 	const char *ext = (const char *)glGetString(GL_EXTENSIONS);
@@ -1457,6 +1700,7 @@ static const struct ds_scene *find_ds_scene(const char *name) {
 int main(int argc, char **argv) {
 	int configs_only = 0;
 	const struct ds_scene *ds = NULL;
+	const struct copy_scene *copy = NULL;
 	int clear_only = 0;
 	int scene_only = 0;
 	int texture_only = 0;
@@ -1489,12 +1733,24 @@ int main(int argc, char **argv) {
 		EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
 		EGL_NONE
 	};
+	/* The copy scenes copy RGBA from a pbuffer, so the pbuffer needs alpha. */
+	static const EGLint copy_config_attribs[] = {
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+		EGL_NONE
+	};
 	static const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+	const EGLint *attribs = config_attribs;
 
 	if (argc == 2 && strcmp(argv[1], "configs") == 0) {
 		configs_only = 1;
 	} else if (argc == 2 && (ds = find_ds_scene(argv[1])) != NULL) {
 		/* ds names the scene. */
+		attribs = ds_config_attribs;
+	} else if (argc == 2 && (copy = find_copy_scene(argv[1])) != NULL) {
+		/* copy names the scene. */
+		attribs = copy_config_attribs;
 	} else if (argc == 2 && strcmp(argv[1], "clear") == 0) {
 		clear_only = 1;
 	} else if (argc == 2 && strcmp(argv[1], "scene") == 0) {
@@ -1515,7 +1771,8 @@ int main(int argc, char **argv) {
 		deriv_only = 1;
 	} else if (argc != 1) {
 		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|"
-		                "stencil|depth|dsclear|dsafields|stencilref|stencilref2|depthtex|offset|offset2]\n");
+		                "stencil|depth|dsclear|dsafields|stencilref|stencilref2|depthtex|offset|offset2|"
+		                "copysub|copyimg|copyrgb|copypb|mipmap]\n");
 		return 1;
 	}
 
@@ -1537,7 +1794,7 @@ int main(int argc, char **argv) {
 	if (configs_only) {
 		print_configs(display);
 	}
-	if (!eglChooseConfig(display, ds != NULL ? ds_config_attribs : config_attribs, &config, 1, &config_count)) {
+	if (!eglChooseConfig(display, attribs, &config, 1, &config_count)) {
 		egl_fail("eglChooseConfig");
 	}
 	if (config_count < 1) {
@@ -1551,6 +1808,9 @@ int main(int argc, char **argv) {
 	if (!eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, ctx)) {
 		egl_fail("eglMakeCurrent");
 	}
+	copy_display = display;
+	copy_config = config;
+	copy_ctx = ctx;
 
 	renderer = glGetString(GL_RENDERER);
 	version = glGetString(GL_VERSION);
@@ -1582,7 +1842,7 @@ int main(int argc, char **argv) {
 
 	glViewport(0, 0, 64, 64);
 	if (scene_only || texture_only || arith_only || integer_only || kill_only || branch_only || loop_only || deriv_only ||
-	    ds != NULL) {
+	    ds != NULL || copy != NULL) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	} else {
 		glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
@@ -1608,6 +1868,8 @@ int main(int argc, char **argv) {
 		draw_deriv();
 	} else if (ds != NULL) {
 		ds->draw();
+	} else if (copy != NULL) {
+		copy->draw();
 	} else if (!clear_only) {
 		draw_triangle();
 	}
@@ -1628,6 +1890,8 @@ int main(int argc, char **argv) {
 			on_pbuffer = 1;
 			pbuffer_scene(display, config, ctx, ds->draw, print_texture_pixels);
 		}
+	} else if (copy != NULL) {
+		copy->print();
 	} else {
 		print_pixel(2, 2);
 		print_pixel(32, 20);

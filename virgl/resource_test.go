@@ -89,6 +89,24 @@ func (d *fakeDevice) Draw(gpu3d.DrawCall) error {
 	return errors.New("fake: Draw is not used")
 }
 
+// CopyTexture validates c and records the source, the source rectangle, the destination, the destination
+// origin, and the flip. The failure "copy" makes the call fail.
+func (d *fakeDevice) CopyTexture(c gpu3d.TextureCopy) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	d.record("copy %s rect=%v to %s at=%v flip=%t", fakeName(c.Src), c.SrcRect, fakeName(c.Dst), c.DstOrigin, c.FlipY)
+	return d.failure("copy")
+}
+
+// fakeName returns the name of a texture of fakeDevice, or the type of any other texture.
+func fakeName(tex gpu3d.Texture) string {
+	if t, ok := tex.(*fakeTexture); ok {
+		return t.name
+	}
+	return fmt.Sprintf("%T", tex)
+}
+
 func (d *fakeDevice) Close() { d.record("device close") }
 
 // fakeBuffer is a buffer of fakeDevice.

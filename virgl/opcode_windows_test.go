@@ -53,6 +53,18 @@ func exactTolerance(_, _ int) int { return 0 }
 // recording must hold reads pixel replies of the whole 64 x 64 target.
 func replayScene(t *testing.T, d *directx.Device3D, path string, reads int, tol func(x, y int) int) {
 	t.Helper()
+	replaySceneWith(t, d, path, reads, func(t *testing.T, what string, _ int, got, want []byte) {
+		verifyScenePixels(t, what, got, want, tol)
+	})
+}
+
+// readVerifier compares pixel reply n, which the text what names, with the recording.
+type readVerifier func(t *testing.T, what string, n int, got, want []byte)
+
+// replaySceneWith replays the recording at path on d and gives each pixel reply to verify. The recording
+// must hold reads pixel replies of 64 x 64 texels.
+func replaySceneWith(t *testing.T, d *directx.Device3D, path string, reads int, verify readVerifier) {
+	t.Helper()
 	client, replies := splitRecording(t, path)
 	dec := NewDecoder(d)
 	t.Cleanup(dec.Close)
@@ -81,7 +93,7 @@ func replayScene(t *testing.T, d *directx.Device3D, path string, reads int, tol 
 		case capsV2Reply:
 			verifyCapsV2(t, i, reply, rec, renderer)
 		case textureSceneRead:
-			verifyScenePixels(t, fmt.Sprintf("read %d", pixels), reply, rec, tol)
+			verify(t, fmt.Sprintf("read %d", pixels), pixels, reply, rec)
 			pixels++
 		default:
 			t.Fatalf("reply %d: %d bytes, no reply of that size", i, len(rec))

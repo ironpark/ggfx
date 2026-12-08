@@ -167,6 +167,17 @@ for scene in stencil depth dsclear dsafields stencilref stencilref2 depthtex off
 	cat "$OUT/$scene.txt"
 done
 
+# The copy scenes: glCopyTexSubImage2D between textures, glCopyTexImage2D into a new texture,
+# glCopyTexSubImage2D into an RGB texture, glCopyTexSubImage2D from a pbuffer, and glGenerateMipmap. Mesa
+# sends BLIT for each copy and for each level of the mipmap.
+for scene in copysub copyimg copyrgb copypb mipmap; do
+	echo "== $scene llvmpipe"
+	llvmpipe "${scene}_llvmpipe" /tmp/triangle "$scene"
+	echo "== $scene"
+	record "$scene" /tmp/triangle "$scene" caps
+	cat "$OUT/$scene.txt"
+done
+
 # The probe needs texture views and swizzles of desktop OpenGL, so it gets the capsets of the server.
 echo "== probe"
 record probe /tmp/probe "" nocaps

@@ -112,8 +112,9 @@ func releaseCache[K comparable, V stateObject](cache map[K]V) {
 	clear(cache)
 }
 
-// releaseCaches releases the cached states, the constant buffers, and the shaders of the depth clear.
-// Close calls it while the context is open, because the caches exist only for a ready device.
+// releaseCaches releases the cached states, the constant buffers, and the shaders of the depth clear and
+// of the texture copy. Close calls it while the context is open, because the caches exist only for a
+// ready device.
 func (d *Device3D) releaseCaches() {
 	releaseCache(d.rasterizers)
 	releaseCache(d.blends)
@@ -122,6 +123,7 @@ func (d *Device3D) releaseCaches() {
 	d.vsConstants.release()
 	d.fsConstants.release()
 	d.depthClear.release()
+	d.copyShaders.release()
 }
 
 // NewPipeline compiles the shaders of desc and creates the input layout. The compiler text is part of

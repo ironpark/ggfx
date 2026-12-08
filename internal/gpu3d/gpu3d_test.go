@@ -48,6 +48,7 @@ func (fakeDevice) NewBuffer(BufferDesc) (Buffer, error)       { return fakeBuffe
 func (fakeDevice) NewTexture(TextureDesc) (Texture, error)    { return fakeTexture{}, nil }
 func (fakeDevice) NewPipeline(PipelineDesc) (Pipeline, error) { return fakePipeline{}, nil }
 func (fakeDevice) Draw(DrawCall) error                        { return nil }
+func (fakeDevice) CopyTexture(TextureCopy) error              { return nil }
 func (fakeDevice) Close()                                     {}
 
 // The compiler confirms that the fakes implement the interfaces.
@@ -194,6 +195,9 @@ func TestFakesImplementInterfaces(t *testing.T) {
 	pipe.Close()
 	if err := d.Draw(validDrawCall()); err != nil {
 		t.Fatalf("Draw = %v, want nil", err)
+	}
+	if err := d.CopyTexture(validCopy()); err != nil {
+		t.Fatalf("CopyTexture = %v, want nil", err)
 	}
 	d.Close()
 }
@@ -838,4 +842,95 @@ func TestDrawCallDepthStencil(t *testing.T) {
 			c.DepthTarget = c.Target
 		}, field: "DrawCall.DepthTarget"},
 	})
+}
+
+// namedTexture is a color texture. Two namedTexture values with different names are different textures.
+type namedTexture struct {
+	fakeTexture
+	name string
+}
+
+// validCopy returns a copy that passes Validate: the box of 24 x 20 texels of the scene copysub.
+func validCopy() TextureCopy {
+	return TextureCopy{
+		Src:       namedTexture{name: "src"},
+		Dst:       namedTexture{name: "dst"},
+		SrcRect:   image.Rect(12, 16, 36, 36),
+		DstOrigin: image.Pt(8, 4),
+	}
+}
+
+func TestTextureCopyValidate(t *testing.T) {
+	runEditCases(t, validCopy(), []editCase[TextureCopy]{
+		{name: "valid"},
+		{name: "flip", edit: func(c *TextureCopy) { c.FlipY = true }},
+		{name: "largest", edit: func(c *TextureCopy) {
+			c.SrcRect, c.DstOrigin = image.Rect(0, 0, 8192, 8192), image.Point{}
+		}},
+		{name: "one texel at the last corner", edit: func(c *TextureCopy) {
+			c.SrcRect, c.DstOrigin = image.Rect(8191, 8191, 8192, 8192), image.Pt(8191, 8191)
+		}},
+		{name: "nil source", edit: func(c *TextureCopy) { c.Src = nil }, field: "TextureCopy.Src"},
+		{name: "nil destination", edit: func(c *TextureCopy) { c.Dst = nil }, field: "TextureCopy.Dst"},
+		{name: "one texture", edit: func(c *TextureCopy) { c.Dst = c.Src }, field: "TextureCopy.Dst"},
+		{name: "empty width", edit: func(c *TextureCopy) { c.SrcRect = image.Rect(4, 4, 4, 9) }, field: "TextureCopy.SrcRect"},
+		{name: "empty height", edit: func(c *TextureCopy) { c.SrcRect = image.Rect(4, 4, 9, 4) }, field: "TextureCopy.SrcRect"},
+		{name: "min above max", edit: func(c *TextureCopy) {
+			c.SrcRect = image.Rectangle{Min: image.Pt(9, 9), Max: image.Pt(4, 20)}
+		}, field: "TextureCopy.SrcRect"},
+		{name: "negative source", edit: func(c *TextureCopy) { c.SrcRect = image.Rect(-1, 0, 4, 4) }, field: "TextureCopy.SrcRect"},
+		{name: "source above the limit", edit: func(c *TextureCopy) { c.SrcRect = image.Rect(0, 0, 8193, 4) }, field: "TextureCopy.SrcRect"},
+		{name: "negative destination", edit: func(c *TextureCopy) { c.DstOrigin = image.Pt(0, -1) }, field: "TextureCopy.DstOrigin"},
+		{name: "destination above the limit", edit: func(c *TextureCopy) { c.DstOrigin = image.Pt(8169, 0) }, field: "TextureCopy.DstOrigin"},
+	})
+}
+
+// TestTextureCopyDstRect returns the destination rectangle: the size of SrcRect at DstOrigin.
+func TestTextureCopyDstRect(t *testing.T) {
+	c := validCopy()
+	if got, want := c.DstRect(), image.Rect(8, 4, 32, 24); got != want {
+		t.Fatalf("DstRect = %v, want %v", got, want)
+	}
+	c.FlipY = true
+	if got, want := c.DstRect(), image.Rect(8, 4, 32, 24); got != want {
+		t.Fatalf("DstRect with FlipY = %v, want %v", got, want)
+	}
+}
+
+// TestValidateCopyFormats accepts each pair of one format, and each pair of the four 8-bit RGBA formats
+// that does not write alpha from an X byte. It refuses every other pair with the reason.
+func TestValidateCopyFormats(t *testing.T) {
+	accepted := [][2]Format{
+		{FormatRGBA8, FormatRGBA8}, {FormatBGRA8, FormatBGRA8}, {FormatRGBX8, FormatRGBX8}, {FormatBGRX8, FormatBGRX8},
+		{FormatR8, FormatR8}, {FormatRGBA16F, FormatRGBA16F},
+		{FormatBGRA8, FormatRGBA8}, {FormatRGBA8, FormatBGRA8},
+		{FormatRGBA8, FormatRGBX8}, {FormatBGRA8, FormatRGBX8}, {FormatRGBA8, FormatBGRX8}, {FormatBGRA8, FormatBGRX8},
+		{FormatRGBX8, FormatBGRX8}, {FormatBGRX8, FormatRGBX8},
+	}
+	for _, p := range accepted {
+		if err := ValidateCopyFormats(p[0], p[1]); err != nil {
+			t.Errorf("ValidateCopyFormats(%d, %d) = %v, want nil", p[0], p[1], err)
+		}
+	}
+	refused := []struct {
+		src, dst Format
+		text     string
+	}{
+		{FormatRGBX8, FormatRGBA8, "gpu3d: a copy from format 3 to format 1 writes alpha from an unused byte"},
+		{FormatBGRX8, FormatRGBA8, "gpu3d: a copy from format 4 to format 1 writes alpha from an unused byte"},
+		{FormatRGBX8, FormatBGRA8, "gpu3d: a copy from format 3 to format 2 writes alpha from an unused byte"},
+		{FormatR8, FormatRGBA8, "gpu3d: a copy from format 10 to format 1 is not supported"},
+		{FormatRGBA16F, FormatRGBA8, "gpu3d: a copy from format 11 to format 1 is not supported"},
+		{FormatRGBA8, FormatR8, "gpu3d: a copy from format 1 to format 10 is not supported"},
+		{FormatD24S8, FormatD24S8, "gpu3d: copy source format 12 is not a color format"},
+		{FormatRGBA8, FormatD24S8, "gpu3d: copy destination format 12 is not a color format"},
+		{FormatUnknown, FormatRGBA8, "gpu3d: copy source format 0 is not a color format"},
+		{FormatRGBA8, FormatR32F, "gpu3d: copy destination format 5 is not a color format"},
+	}
+	for _, c := range refused {
+		err := ValidateCopyFormats(c.src, c.dst)
+		if err == nil || err.Error() != c.text {
+			t.Errorf("ValidateCopyFormats(%d, %d) = %v, want %q", c.src, c.dst, err, c.text)
+		}
+	}
 }

@@ -22,7 +22,8 @@
 # texture_llvmpipe.txt, probe.stream, and probe.txt when the guest made them. The same holds for the
 # stream, the text, and the llvmpipe text of the scenes arith, integer, kill, branch, loop, and deriv,
 # and of the depth and stencil scenes stencil, depth, dsclear, dsafields, stencilref, stencilref2,
-# depthtex, offset, and offset2. It copies configs.txt, the EGL configs and the GL extensions of the capsets.
+# depthtex, offset, and offset2. It copies the same three files of the copy scenes copysub, copyimg,
+# copyrgb, copypb, and mipmap. It copies configs.txt, the EGL configs and the GL extensions of the capsets.
 # CAPS applies to every run except the probe, which gets the capsets of virgl_test_server.
 # It keeps clear.txt in the work directory, which it prints.
 
@@ -76,7 +77,9 @@ for f in scene.stream scene.txt scene_llvmpipe.txt texture.stream texture.txt te
 	dsclear.stream dsclear.txt dsclear_llvmpipe.txt dsafields.stream dsafields.txt dsafields_llvmpipe.txt \
 	stencilref.stream stencilref.txt stencilref_llvmpipe.txt stencilref2.stream stencilref2.txt stencilref2_llvmpipe.txt \
 	depthtex.stream depthtex.txt depthtex_llvmpipe.txt offset.stream offset.txt offset_llvmpipe.txt \
-	offset2.stream offset2.txt offset2_llvmpipe.txt; do
+	offset2.stream offset2.txt offset2_llvmpipe.txt copysub.stream copysub.txt copysub_llvmpipe.txt \
+	copyimg.stream copyimg.txt copyimg_llvmpipe.txt copyrgb.stream copyrgb.txt copyrgb_llvmpipe.txt \
+	copypb.stream copypb.txt copypb_llvmpipe.txt mipmap.stream mipmap.txt mipmap_llvmpipe.txt; do
 	if [ -f "$work/out/$f" ]; then
 		cp "$work/out/$f" "$dest/$f" || exit 1
 	fi

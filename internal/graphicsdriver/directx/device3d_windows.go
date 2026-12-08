@@ -42,8 +42,10 @@ type Device3D struct {
 	vsConstants constantBuffer3D
 	fsConstants constantBuffer3D
 
-	// depthClear holds the shaders of a depth and stencil clear.
-	depthClear depthClearShaders
+	// depthClear holds the shaders of a depth and stencil clear. copyShaders holds the shaders of a
+	// texture copy with a flip or with a swap of the R and B bytes.
+	depthClear  builtinShaders
+	copyShaders builtinShaders
 }
 
 // NewDevice3D creates a Direct3D 11 device with its immediate context.

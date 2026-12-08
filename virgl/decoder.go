@@ -294,7 +294,8 @@ func (d *Decoder) command(cmd, obj uint8, args []uint32) (bool, error) {
 }
 
 // stateCommand runs a command that sets the framebuffer, a viewport, a scissor, the draw state, the
-// sampler slots, or an object. Every other command is not supported.
+// sampler slots, or an object, and it runs CLEAR, DRAW_VBO, and BLIT. Every other command is not
+// supported.
 func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 	switch cmd {
 	case proto.CmdSetFramebufferState:
@@ -321,6 +322,8 @@ func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 		return d.ctx.cur().bindSamplerStates(args)
 	case proto.CmdDrawVBO:
 		return d.drawVBO(args)
+	case proto.CmdBlit:
+		return d.blitCommand(args)
 	case proto.CmdCreateObject, proto.CmdBindObject, proto.CmdDestroyObject, proto.CmdBindShader,
 		proto.CmdCreateSubCtx, proto.CmdSetSubCtx, proto.CmdDestroySubCtx:
 		return d.ctx.objectCommand(cmd, obj, args)
