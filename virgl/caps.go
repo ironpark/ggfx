@@ -69,7 +69,8 @@ func Caps(adapter string) (v1, v2 []byte) {
 	// virgl_caps_v1
 	w.word(1) // max_version
 	color := []uint32{proto.FormatB8G8R8A8Unorm, proto.FormatB8G8R8X8Unorm, proto.FormatR8G8B8A8Unorm, proto.FormatR8G8B8X8Unorm}
-	w.mask(color...)                                                                                                                            // sampler
+	sampled := append(slices.Clone(color), proto.FormatR8Unorm, proto.FormatR16G16B16A16Float)
+	w.mask(sampled...)                                                                                                                          // sampler
 	w.mask(color...)                                                                                                                            // render
 	w.mask(proto.FormatZ32Float, proto.FormatZ24UnormS8Uint, proto.FormatS8UintZ24Unorm, proto.FormatZ24X8Unorm)                                // depthstencil
 	w.mask(proto.FormatR32Float, proto.FormatR32G32Float, proto.FormatR32G32B32Float, proto.FormatR32G32B32A32Float, proto.FormatR8G8B8A8Unorm) // vertexbuffer

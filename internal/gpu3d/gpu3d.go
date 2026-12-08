@@ -26,7 +26,7 @@ import (
 const (
 	maxBufferBytes     = 256 << 20 // largest buffer, in bytes
 	maxTextureSide     = 8192      // largest texture width and height
-	maxTextureBytes    = 256 << 20 // largest texture, Width*Height*4
+	maxTextureBytes    = 256 << 20 // largest texture, Width*Height*Format.Size()
 	maxShaderBytes     = 256 << 10 // largest shader source, in bytes
 	maxEntryBytes      = 64        // longest entry point name, in bytes
 	maxAttributes      = 16        // attributes of one pipeline
@@ -49,6 +49,9 @@ const (
 	maxFirstPlusCount  = 1<<31 - 1 // largest First, and largest First plus Count
 	maxIndexOffset     = 256 << 20 // byte offset of the first index
 	maxViewportEnd     = 32767     // largest X plus W, and largest Y plus H
+	maxTextureSlots    = 16        // texture bindings of one stage
+	minLODBias         = -16       // smallest sampler LOD bias
+	maxLODBias         = 15.99     // largest sampler LOD bias
 )
 
 // Format is the layout of one texel or one vertex element.
@@ -75,14 +78,20 @@ const (
 	FormatRGBA32F
 	// FormatRGBA8Vertex is 4 normalized bytes as a vertex attribute.
 	FormatRGBA8Vertex
+	// FormatR8 is one unsigned byte. A shader reads it as (R, 0, 0, 1).
+	FormatR8
+	// FormatRGBA16F is four 16-bit floats in R, G, B, A order.
+	FormatRGBA16F
 )
 
 // Size returns the number of bytes of one element of f, or 0 for an unknown format.
 func (f Format) Size() int {
 	switch f {
+	case FormatR8:
+		return 1
 	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR32F, FormatRGBA8Vertex:
 		return 4
-	case FormatRG32F:
+	case FormatRG32F, FormatRGBA16F:
 		return 8
 	case FormatRGB32F:
 		return 12
@@ -92,10 +101,11 @@ func (f Format) Size() int {
 	return 0
 }
 
-// Color reports whether f is a color format that a texture can use.
+// Color reports whether f is a color format that a texture can use. A shader that samples
+// FormatRGBX8 or FormatBGRX8 reads the stored alpha byte, so the caller replaces that alpha.
 func (f Format) Color() bool {
 	switch f {
-	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8:
+	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR8, FormatRGBA16F:
 		return true
 	}
 	return false
@@ -137,6 +147,47 @@ type TextureDesc struct {
 	Width, Height int    // size in texels
 	Format        Format // a color format
 	Usage         Usage  // render target and sampled bits only
+}
+
+// Wrap is the address mode of one texture coordinate.
+type Wrap uint8
+
+const (
+	// WrapRepeat repeats the texture.
+	WrapRepeat Wrap = iota
+	// WrapClampToEdge reads the edge texel outside the texture.
+	WrapClampToEdge
+	// WrapClampToBorder reads the border color outside the texture.
+	WrapClampToBorder
+	// WrapMirrorRepeat repeats the texture and mirrors every second copy.
+	WrapMirrorRepeat
+)
+
+// Filter selects the nearest texel or a linear blend of texels.
+type Filter uint8
+
+const (
+	// FilterNearest reads the nearest texel or level.
+	FilterNearest Filter = iota
+	// FilterLinear blends the nearest texels or levels.
+	FilterLinear
+)
+
+// SamplerDesc describes a sampler state. A texture has one level, so MipFilter selects only how the
+// device reads that level.
+type SamplerDesc struct {
+	WrapS, WrapT, WrapR             Wrap       // address modes of the three coordinates
+	MinFilter, MagFilter, MipFilter Filter     // filters of minification, magnification, and levels
+	LODBias                         float32    // added to the level of detail, -16 to 15.99
+	MinLOD, MaxLOD                  float32    // range of the level of detail, finite, MinLOD at most MaxLOD
+	Border                          [4]float32 // finite color of WrapClampToBorder
+}
+
+// TextureBinding binds a texture and a sampler state to one slot of a shader stage.
+// A nil Texture leaves the slot empty.
+type TextureBinding struct {
+	Texture Texture     // a texture with UsageSampled, not the target of the draw
+	Sampler SamplerDesc // the sampler state of the slot
 }
 
 // Attribute maps one vertex element to a shader input slot.
@@ -181,18 +232,20 @@ type VertexBuffer struct {
 
 // DrawCall describes one draw into a target.
 type DrawCall struct {
-	Target        Texture         // render target, not nil
-	Pipeline      Pipeline        // shaders and fixed state, not nil
-	VertexBuffers []VertexBuffer  // at most 16
-	IndexBuffer   Buffer          // nil for a draw without indexes
-	IndexSize     int             // 2 or 4 when IndexBuffer is set
-	IndexOffset   int             // byte offset of the first index
-	VSConstants   []byte          // multiple of 16, at most 65536 bytes
-	FSConstants   []byte          // multiple of 16, at most 65536 bytes
-	Viewport      Viewport        // viewport of the draw
-	Scissor       image.Rectangle // scissor in rows of the target
-	First, Count  int             // first vertex and vertex count
-	BaseVertex    int             // added to each index
+	Target        Texture          // render target, not nil
+	Pipeline      Pipeline         // shaders and fixed state, not nil
+	VertexBuffers []VertexBuffer   // at most 16
+	IndexBuffer   Buffer           // nil for a draw without indexes
+	IndexSize     int              // 2 or 4 when IndexBuffer is set
+	IndexOffset   int              // byte offset of the first index
+	VSConstants   []byte           // multiple of 16, at most 65536 bytes
+	FSConstants   []byte           // multiple of 16, at most 65536 bytes
+	Viewport      Viewport         // viewport of the draw
+	Scissor       image.Rectangle  // scissor in rows of the target
+	First, Count  int              // first vertex and vertex count
+	BaseVertex    int              // added to each index
+	VSTextures    []TextureBinding // slot i binds texture i and sampler i of the vertex shader, at most 16
+	FSTextures    []TextureBinding // slot i binds texture i and sampler i of the fragment shader, at most 16
 }
 
 // Buffer is a GPU buffer.
@@ -268,8 +321,80 @@ func (d TextureDesc) Validate() error {
 	if d.Usage&^(UsageRenderTarget|UsageSampled) != 0 {
 		return fmt.Errorf("gpu3d: TextureDesc.Usage %#x has a bit that a texture cannot use", d.Usage)
 	}
-	if size := d.Width * d.Height * 4; size > maxTextureBytes {
-		return fmt.Errorf("gpu3d: TextureDesc.Width*Height*4 is %d bytes, the limit is %d", size, maxTextureBytes)
+	texel := d.Format.Size()
+	if size := d.Width * d.Height * texel; size > maxTextureBytes {
+		return fmt.Errorf("gpu3d: TextureDesc.Width*Height*%d is %d bytes, the limit is %d", texel, size, maxTextureBytes)
+	}
+	return nil
+}
+
+// Validate reports whether s is a valid sampler state.
+func (s SamplerDesc) Validate() error {
+	wraps := []struct {
+		field string
+		value Wrap
+	}{
+		{"SamplerDesc.WrapS", s.WrapS},
+		{"SamplerDesc.WrapT", s.WrapT},
+		{"SamplerDesc.WrapR", s.WrapR},
+	}
+	for _, w := range wraps {
+		if err := validateRange(w.field, int(w.value), 0, int(WrapMirrorRepeat)); err != nil {
+			return err
+		}
+	}
+	filters := []struct {
+		field string
+		value Filter
+	}{
+		{"SamplerDesc.MinFilter", s.MinFilter},
+		{"SamplerDesc.MagFilter", s.MagFilter},
+		{"SamplerDesc.MipFilter", s.MipFilter},
+	}
+	for _, f := range filters {
+		if err := validateRange(f.field, int(f.value), 0, int(FilterLinear)); err != nil {
+			return err
+		}
+	}
+	finite := []struct {
+		field string
+		value float32
+	}{
+		{"SamplerDesc.LODBias", s.LODBias},
+		{"SamplerDesc.MinLOD", s.MinLOD},
+		{"SamplerDesc.MaxLOD", s.MaxLOD},
+		{"SamplerDesc.Border", s.Border[0]},
+		{"SamplerDesc.Border", s.Border[1]},
+		{"SamplerDesc.Border", s.Border[2]},
+		{"SamplerDesc.Border", s.Border[3]},
+	}
+	for _, f := range finite {
+		if math.IsNaN(float64(f.value)) || math.IsInf(float64(f.value), 0) {
+			return fmt.Errorf("gpu3d: %s %g is not finite", f.field, f.value)
+		}
+	}
+	if err := validateFloat("SamplerDesc.LODBias", s.LODBias, minLODBias, maxLODBias); err != nil {
+		return err
+	}
+	if s.MinLOD > s.MaxLOD {
+		return fmt.Errorf("gpu3d: SamplerDesc.MinLOD %g is above SamplerDesc.MaxLOD %g", s.MinLOD, s.MaxLOD)
+	}
+	return nil
+}
+
+// validateTextures returns an error when a list of texture bindings is too long or a bound slot has a
+// bad sampler. An empty slot is not read, so its sampler is not validated.
+func validateTextures(field string, list []TextureBinding) error {
+	if len(list) > maxTextureSlots {
+		return fmt.Errorf("gpu3d: %s has %d entries, the limit is %d", field, len(list), maxTextureSlots)
+	}
+	for i, b := range list {
+		if b.Texture == nil {
+			continue
+		}
+		if err := b.Sampler.Validate(); err != nil {
+			return fmt.Errorf("gpu3d: %s[%d].Sampler: %w", field, i, err)
+		}
 	}
 	return nil
 }
@@ -453,6 +578,12 @@ func (c DrawCall) Validate() error {
 		return err
 	}
 	if err := validateConstants("DrawCall.FSConstants", c.FSConstants); err != nil {
+		return err
+	}
+	if err := validateTextures("DrawCall.VSTextures", c.VSTextures); err != nil {
+		return err
+	}
+	if err := validateTextures("DrawCall.FSTextures", c.FSTextures); err != nil {
 		return err
 	}
 	if err := c.Viewport.Validate(); err != nil {

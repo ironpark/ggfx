@@ -68,6 +68,8 @@ type pipelineKey struct {
 	cull      uint8
 	frontCCW  bool
 	scissor   bool
+	// swizzle of the view of each sampler unit, zero for a unit that the shader does not declare
+	vsViews, fsViews [maxSamplerSlots]tgsi.Swizzle
 }
 
 // pipelineEntry is a cached pipeline with the constant counts of its shaders. The shader text is not kept.
@@ -262,6 +264,7 @@ func (d *Decoder) draw(p drawArgs) error {
 
 // buildDraw checks the state and builds the call of one draw. The flag is false when the draw
 // paints nothing: the rasterizer discards it, the cull face removes it, or the scissor is empty.
+// Each sampler unit of the shaders needs a view and a sampler state in its slot.
 func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	sub := d.ctx.cur()
 	st, err := d.loadDrawState()
@@ -283,6 +286,14 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 		return gpu3d.DrawCall{}, false, fmt.Errorf("virgl: viewport: %w", err)
 	}
 	key, err := pipelineKeyOf(sub, st)
+	if err != nil {
+		return gpu3d.DrawCall{}, false, err
+	}
+	vsTex, err := d.stageTextures(sub, st.vs, proto.StageVertex, st.target, &key.vsViews)
+	if err != nil {
+		return gpu3d.DrawCall{}, false, err
+	}
+	fsTex, err := d.stageTextures(sub, st.fs, proto.StageFragment, st.target, &key.fsViews)
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
@@ -313,6 +324,8 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 		First:         firstVertex(p),
 		Count:         int(p.count),
 		BaseVertex:    int(p.bias),
+		VSTextures:    vsTex,
+		FSTextures:    fsTex,
 	}, true, nil
 }
 
@@ -579,7 +592,7 @@ func (d *Decoder) pipelineFor(key pipelineKey) (pipelineEntry, error) {
 		return pipelineEntry{}, fmt.Errorf("virgl: pipeline: the family holds %d pipelines, the limit is %d",
 			d.fam.pipelines, maxFamilyPipelines)
 	}
-	pair, err := translatePair(key.vs, key.fs)
+	pair, err := translatePair(key.vs, key.fs, key.vsViews[:], key.fsViews[:])
 	if err != nil {
 		return pipelineEntry{}, err
 	}

@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -232,11 +233,14 @@ func TestResourceCreateDescriptors(t *testing.T) {
 	colors := []struct {
 		format uint32
 		want   gpu3d.Format
+		texel  int64 // bytes of one texel
 	}{
-		{proto.FormatB8G8R8A8Unorm, gpu3d.FormatBGRA8},
-		{proto.FormatB8G8R8X8Unorm, gpu3d.FormatBGRX8},
-		{proto.FormatR8G8B8A8Unorm, gpu3d.FormatRGBA8},
-		{proto.FormatR8G8B8X8Unorm, gpu3d.FormatRGBX8},
+		{proto.FormatB8G8R8A8Unorm, gpu3d.FormatBGRA8, 4},
+		{proto.FormatB8G8R8X8Unorm, gpu3d.FormatBGRX8, 4},
+		{proto.FormatR8G8B8A8Unorm, gpu3d.FormatRGBA8, 4},
+		{proto.FormatR8G8B8X8Unorm, gpu3d.FormatRGBX8, 4},
+		{proto.FormatR8Unorm, gpu3d.FormatR8, 1},
+		{proto.FormatR16G16B16A16Float, gpu3d.FormatRGBA16F, 8},
 	}
 	binds := []struct {
 		bind  uint32
@@ -262,8 +266,8 @@ func TestResourceCreateDescriptors(t *testing.T) {
 				if r.kind != kindTexture || r.tex == nil {
 					t.Fatalf("record kind %d, texture %v; want a texture with a GPU object", r.kind, r.tex)
 				}
-				if tbl.total != 3*5*4 {
-					t.Fatalf("total %d, want %d", tbl.total, 3*5*4)
+				if tbl.total != 3*5*c.texel {
+					t.Fatalf("total %d, want %d", tbl.total, 3*5*c.texel)
 				}
 			})
 		}
@@ -317,7 +321,7 @@ func TestResourceCreateErrors(t *testing.T) {
 		{"format 3", texArgs(5, 3, 4, 4), "format 3"},
 		{"format 17", texArgs(5, 17, 4, 4), "format 17"},
 		{"format 22", texArgs(5, 22, 4, 4), "format 22"},
-		{"format 64 on a texture", texArgs(5, 64, 4, 4), "format 64"},
+		{"format 94 above 256 MiB", texArgs(5, 94, 8192, 8192), "texture is 536870912 bytes, the limit is 268435456"},
 		{"format 66", texArgs(5, 66, 4, 4), "format 66"},
 		{"format 200", texArgs(5, 200, 4, 4), "format 200"},
 		{"format 0xffffffff", texArgs(5, 0xffffffff, 4, 4), "format 4294967295"},
@@ -705,6 +709,40 @@ func TestResourceTextureTransfer(t *testing.T) {
 	wantCalls(t, dev, rgbaTexture(8, 4))
 }
 
+// TestResourceTextureTexelSizes moves the rows of R8 and R16G16B16A16_FLOAT textures. A row of
+// the transfer holds the width times the bytes of one texel.
+func TestResourceTextureTexelSizes(t *testing.T) {
+	cases := []struct {
+		format uint32
+		desc   gpu3d.Format
+		texel  uint32
+	}{
+		{proto.FormatR8Unorm, gpu3d.FormatR8, 1},
+		{proto.FormatR16G16B16A16Float, gpu3d.FormatRGBA16F, 8},
+	}
+	for _, c := range cases {
+		tbl, dev := newTestTable(t)
+		mustCreate(t, tbl, texArgs(1, c.format, 8, 4))
+		create := fmt.Sprintf("new-texture %+v", gpu3d.TextureDesc{
+			Width: 8, Height: 4, Format: c.desc, Usage: gpu3d.UsageRenderTarget | gpu3d.UsageSampled,
+		})
+		row := 3 * c.texel
+		x := vtest.Transfer{Handle: 1, X: 1, Y: 1, W: 3, H: 2, D: 1, Size: 2 * row}
+		mustPut(t, tbl, x, make([]byte, x.Size))
+		if got := mustGet(t, tbl, x); len(got) != int(x.Size) {
+			t.Fatalf("format %d: get returned %d bytes, want %d", c.format, len(got), x.Size)
+		}
+		rect := image.Rect(1, 1, 4, 3)
+		wantCalls(t, dev, create,
+			fmt.Sprintf("texture1 update rect=%v stride=%d len=%d", rect, row, x.Size),
+			fmt.Sprintf("texture1 read rect=%v stride=%d", rect, row))
+		x.Size = 2 * 3 * 4 // the size of four bytes for each texel
+		wantErr(t, tbl.put(x, make([]byte, x.Size)), fmt.Sprintf("texture size 24, want %d", 2*row))
+		x.Stride, x.Size = row-1, 2*(row-1)
+		wantErr(t, tbl.put(x, make([]byte, x.Size)), fmt.Sprintf("stride %d is below the row length %d", row-1, row))
+	}
+}
+
 func TestResourceTextureReadLength(t *testing.T) {
 	x := vtest.Transfer{Handle: 1, W: 1, H: 1, D: 1, Stride: 256, Size: 4}
 	for _, n := range []int{3, 5} {
@@ -836,10 +874,17 @@ func TestResourceFormats(t *testing.T) {
 		proto.FormatR32G32B32A32Float: gpu3d.FormatRGBA32F,
 		proto.FormatR8G8B8A8Unorm:     gpu3d.FormatRGBA8Vertex,
 	}
+	sampled := maps.Clone(colors)
+	sampled[proto.FormatR8Unorm] = gpu3d.FormatR8
+	sampled[proto.FormatR16G16B16A16Float] = gpu3d.FormatRGBA16F
 	for f := uint32(0); f <= 300; f++ {
 		want, ok := colors[f]
 		if got, gotOK := colorFormat(f); got != want || gotOK != ok {
 			t.Errorf("colorFormat(%d) = %v, %t; want %v, %t", f, got, gotOK, want, ok)
+		}
+		want, ok = sampled[f]
+		if got, gotOK := textureFormat(f); got != want || gotOK != ok {
+			t.Errorf("textureFormat(%d) = %v, %t; want %v, %t", f, got, gotOK, want, ok)
 		}
 		want, ok = vertices[f]
 		if got, gotOK := vertexFormat(f); got != want || gotOK != ok {
@@ -848,6 +893,9 @@ func TestResourceFormats(t *testing.T) {
 	}
 	if _, ok := colorFormat(0xffffffff); ok {
 		t.Error("colorFormat accepts 0xffffffff")
+	}
+	if _, ok := textureFormat(0xffffffff); ok {
+		t.Error("textureFormat accepts 0xffffffff")
 	}
 	if _, ok := vertexFormat(0xffffffff); ok {
 		t.Error("vertexFormat accepts 0xffffffff")

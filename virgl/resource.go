@@ -26,10 +26,11 @@ import (
 
 // Limits of the resource table. Each value is an inclusive bound.
 const (
-	maxResources   = 65536     // resources of one family
-	maxTotalBytes  = 1 << 30   // bytes of all resources of one family
-	maxBufferBytes = 256 << 20 // largest buffer, in bytes
-	maxTextureSide = 8192      // largest texture width and height
+	maxResources    = 65536     // resources of one family
+	maxTotalBytes   = 1 << 30   // bytes of all resources of one family
+	maxBufferBytes  = 256 << 20 // largest buffer, in bytes
+	maxTextureSide  = 8192      // largest texture width and height
+	maxTextureBytes = 256 << 20 // largest texture, in bytes
 )
 
 // resourceKind tells what a resource record holds.
@@ -91,7 +92,7 @@ func (t *resourceTable) create(a vtest.ResourceArgs) error {
 	case kindBuffer:
 		r.data = make([]byte, a.Width)
 	case kindTexture:
-		format, _ := colorFormat(a.Format) // validateArgs accepted the format
+		format, _ := textureFormat(a.Format) // validateArgs accepted the format
 		tex, err := t.dev.NewTexture(gpu3d.TextureDesc{
 			Width:  int(a.Width),
 			Height: int(a.Height),
@@ -231,21 +232,34 @@ func (t *resourceTable) transferRecord(x vtest.Transfer) (*resource, error) {
 	return r, nil
 }
 
-// texelBytes is the number of bytes that a color or depth record counts for each texel.
-const texelBytes = 4
+// depthTexelBytes is the number of bytes that a depth record counts for each texel.
+const depthTexelBytes = 4
 
-// sizeOf returns the bytes of a resource of the given kind and size. The table counts these bytes
-// against its total, and the layout of the resource reports them as the layer stride.
-func sizeOf(kind resourceKind, width, height uint32) int64 {
+// texelSize returns the bytes of one texel of a resource of the given kind and format. A buffer has
+// one byte for each texel, a color texture has the size of its format, and a depth record has four.
+func texelSize(kind resourceKind, format uint32) uint32 {
+	switch kind {
+	case kindBuffer:
+		return bufferBlockBytes
+	case kindTexture:
+		f, _ := textureFormat(format) // validateArgs accepted the format
+		return uint32(f.Size())
+	}
+	return depthTexelBytes
+}
+
+// sizeOf returns the bytes of a resource of the given kind, format, and size. The table counts these
+// bytes against its total, and the layout of the resource reports them as the layer stride.
+func sizeOf(kind resourceKind, format, width, height uint32) int64 {
 	if kind == kindBuffer {
 		return int64(width)
 	}
-	return int64(width) * int64(height) * texelBytes
+	return int64(width) * int64(height) * int64(texelSize(kind, format))
 }
 
 // size returns the bytes that the record counts against the total of its family.
 func (r *resource) size() int64 {
-	return sizeOf(r.kind, r.args.Width, r.args.Height)
+	return sizeOf(r.kind, r.args.Format, r.args.Width, r.args.Height)
 }
 
 // closeGPU closes the GPU objects of r and clears the references to them.
@@ -334,7 +348,7 @@ func (r *resource) validateTextureBox(x vtest.Transfer) (image.Rectangle, uint64
 	if uint64(x.Y)+uint64(x.H) > uint64(r.args.Height) {
 		return image.Rectangle{}, 0, fmt.Errorf("virgl: resource %d: texture box y %d height %d is above %d", x.Handle, x.Y, x.H, r.args.Height)
 	}
-	rowLen := uint64(x.W) * 4
+	rowLen := uint64(x.W) * uint64(texelSize(r.kind, r.args.Format))
 	if x.Stride != 0 && x.H > 1 {
 		if uint64(x.Stride) < rowLen {
 			return image.Rectangle{}, 0, fmt.Errorf("virgl: resource %d: stride %d is below the row length %d", x.Handle, x.Stride, rowLen)
@@ -390,8 +404,8 @@ func validateBufferArgs(a vtest.ResourceArgs) error {
 	return validateLayers(a)
 }
 
-// validateTextureArgs verifies the arguments of a 2D texture. It returns kindTexture for a color
-// format and kindDepth for a depth format.
+// validateTextureArgs verifies the arguments of a 2D texture. It returns kindTexture for a sampled
+// format and kindDepth for a depth format. A texture of a sampled format holds at most 256 MiB.
 func validateTextureArgs(a vtest.ResourceArgs) (resourceKind, error) {
 	if a.Width < 1 || a.Width > maxTextureSide {
 		return 0, fmt.Errorf("virgl: resource %d: texture width %d is outside 1 to %d", a.Handle, a.Width, maxTextureSide)
@@ -402,7 +416,10 @@ func validateTextureArgs(a vtest.ResourceArgs) (resourceKind, error) {
 	if err := validateLayers(a); err != nil {
 		return 0, err
 	}
-	if _, ok := colorFormat(a.Format); ok {
+	if f, ok := textureFormat(a.Format); ok {
+		if size := int64(a.Width) * int64(a.Height) * int64(f.Size()); size > maxTextureBytes {
+			return 0, fmt.Errorf("virgl: resource %d: texture is %d bytes, the limit is %d", a.Handle, size, maxTextureBytes)
+		}
 		return kindTexture, nil
 	}
 	if isDepthFormat(a.Format) {
@@ -450,6 +467,7 @@ func isDepthFormat(f uint32) bool {
 }
 
 // colorFormat maps a virgl color format to a gpu3d format. It returns false for any other number.
+// A surface and a clear need a color format.
 func colorFormat(f uint32) (gpu3d.Format, bool) {
 	switch f {
 	case proto.FormatB8G8R8A8Unorm:
@@ -462,6 +480,19 @@ func colorFormat(f uint32) (gpu3d.Format, bool) {
 		return gpu3d.FormatRGBX8, true
 	}
 	return gpu3d.FormatUnknown, false
+}
+
+// textureFormat maps a virgl format of a 2D texture to a gpu3d format. It returns false for any
+// other number. A texture of one of these formats can be sampled. The color formats can also be
+// rendered to.
+func textureFormat(f uint32) (gpu3d.Format, bool) {
+	switch f {
+	case proto.FormatR8Unorm:
+		return gpu3d.FormatR8, true
+	case proto.FormatR16G16B16A16Float:
+		return gpu3d.FormatRGBA16F, true
+	}
+	return colorFormat(f)
 }
 
 // vertexFormat maps a virgl vertex format to a gpu3d format. It returns false for any other number.

@@ -239,6 +239,7 @@ const (
 	FormatR32G32B32A32Float = 31
 	FormatR8Unorm           = 64
 	FormatR8G8B8A8Unorm     = 67
+	FormatR16G16B16A16Float = 94 // number from the RES_CREATE of a GL_RGBA16F texture in testdata/limited/probe.stream
 	FormatR8G8B8X8Unorm     = 134
 )
 

@@ -52,12 +52,11 @@ func layoutOf(a vtest.ResourceArgs) (FormatLayout, error) {
 	if err != nil {
 		return FormatLayout{}, err
 	}
-	// validateArgs bounds a buffer to 256 MiB and a texture to 8192 x 8192 texels, so the size fits 32 bits.
-	layer := uint32(sizeOf(kind, a.Width, a.Height))
-	if kind == kindBuffer {
-		return FormatLayout{Stride: a.Width, LayerStride: layer, BlockBytes: bufferBlockBytes, BlockWidth: 1, BlockHeight: 1}, nil
-	}
-	return FormatLayout{Stride: a.Width * texelBytes, LayerStride: layer, BlockBytes: texelBytes, BlockWidth: 1, BlockHeight: 1}, nil
+	// validateArgs bounds a buffer and a texture to 256 MiB and a depth record to 8192 x 8192 texels
+	// of four bytes, so the size fits 32 bits.
+	layer := uint32(sizeOf(kind, a.Format, a.Width, a.Height))
+	texel := texelSize(kind, a.Format)
+	return FormatLayout{Stride: a.Width * texel, LayerStride: layer, BlockBytes: texel, BlockWidth: 1, BlockHeight: 1}, nil
 }
 
 // Layout returns the linear layout of level 0 of a resource with the given format and size in texels.

@@ -16,8 +16,9 @@
 
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
- * Usage: triangle [clear|scene]. The argument clear skips the triangle. The argument scene
- * draws the scene of draw_scene and prints its pixels.
+ * Usage: triangle [clear|scene|texture]. The argument clear skips the triangle. The argument scene
+ * draws the scene of draw_scene and prints its pixels. The argument texture draws the scene of
+ * draw_textures and prints every fourth pixel.
  * The program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
@@ -25,6 +26,7 @@
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
+#include <GLES2/gl2ext.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -241,9 +243,185 @@ static void print_scene_pixels(void) {
 	}
 }
 
+/*
+ * The texture scene draws cells of 16 x 16 pixels in a grid of 4 x 4 cells. Each cell samples one
+ * texture with one sampler state. Cell (c, r) covers the pixels 16c to 16c+15 in x and 16r to 16r+15 in y.
+ */
+static const char tex_vertex_src[] =
+	"attribute vec2 a;\n"
+	"attribute vec2 t;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  uv = t;\n"
+	"  gl_Position = vec4(a, 0.0, 1.0);\n"
+	"}\n";
+
+static const char tex_fragment_src[] =
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  gl_FragColor = texture2D(s, uv);\n"
+	"}\n";
+
+static const char bias_fragment_src[] =
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  gl_FragColor = texture2D(s, uv, 4.0);\n"
+	"}\n";
+
+static GLuint tex_program(const char *fs_src) {
+	GLuint prog = glCreateProgram();
+	GLint linked = GL_FALSE;
+	glAttachShader(prog, compile(GL_VERTEX_SHADER, tex_vertex_src));
+	glAttachShader(prog, compile(GL_FRAGMENT_SHADER, fs_src));
+	glBindAttribLocation(prog, 0, "a");
+	glBindAttribLocation(prog, 1, "t");
+	glLinkProgram(prog);
+	glGetProgramiv(prog, GL_LINK_STATUS, &linked);
+	if (!linked) {
+		char log[1024];
+		glGetProgramInfoLog(prog, sizeof log, NULL, log);
+		fprintf(stderr, "program: %s\n", log);
+		exit(1);
+	}
+	return prog;
+}
+
+/* Draw cell (c, r) with the texture coordinates t0 to t1 in both directions. */
+static void draw_cell(int c, int r, float t0, float t1) {
+	float x0 = -1.0f + 0.5f * (float)c, y0 = -1.0f + 0.5f * (float)r;
+	float x1 = x0 + 0.5f, y1 = y0 + 0.5f;
+	float v[] = {
+		x0, y0, t0, t0, x1, y0, t1, t0, x1, y1, t1, t1,
+		x0, y0, t0, t0, x1, y1, t1, t1, x0, y1, t0, t1,
+	};
+	glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STREAM_DRAW);
+	glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+/* Set the filters and the wraps of the bound 2D texture. */
+static void tex_params(GLint min, GLint mag, GLint wrap_s, GLint wrap_t) {
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap_s);
+	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap_t);
+}
+
+/* Create a 4x4 texture of one level from texels. */
+static GLuint new_texture(GLint internal, GLenum format, GLenum type, const void *texels) {
+	GLuint tex;
+	glGenTextures(1, &tex);
+	glBindTexture(GL_TEXTURE_2D, tex);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+	glTexImage2D(GL_TEXTURE_2D, 0, internal, 4, 4, 0, format, type, texels);
+	gl_check("glTexImage2D");
+	return tex;
+}
+
+/*
+ * Draw the texture scene. Row 0 samples the RGBA texture with each filter and wrap.
+ * Row 1 samples the luminance, alpha, and half float textures. Row 2 uses TXB with a bias of 4.
+ * Row 3 draws the filters of row 2 without the bias.
+ */
+static void draw_textures(void) {
+	unsigned char rgba[4 * 4 * 4];
+	unsigned char lum[4 * 4];
+	unsigned short half[4 * 4 * 4];
+	GLuint prog = tex_program(tex_fragment_src);
+	GLuint bias = tex_program(bias_fragment_src);
+	GLuint vb, t_rgba, t_lum, t_alpha, t_half;
+	int i;
+
+	for (i = 0; i < 16; i++) {
+		rgba[4 * i + 0] = (unsigned char)(16 * i);
+		rgba[4 * i + 1] = (unsigned char)(255 - 16 * i);
+		rgba[4 * i + 2] = (unsigned char)(64 + 8 * i);
+		rgba[4 * i + 3] = 255;
+		lum[i] = (unsigned char)(10 + 15 * i);
+		half[4 * i + 0] = 0x3266;                              /* 0.2 */
+		half[4 * i + 1] = 0x3666;                              /* 0.4 */
+		half[4 * i + 2] = (unsigned short)(0x38cd + 0x10 * i); /* 0.6 and up */
+		half[4 * i + 3] = 0x3a66;                              /* 0.8 */
+	}
+
+	glGenBuffers(1, &vb);
+	glBindBuffer(GL_ARRAY_BUFFER, vb);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+
+	t_rgba = new_texture(GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+	t_lum = new_texture(GL_LUMINANCE, GL_LUMINANCE, GL_UNSIGNED_BYTE, lum);
+	t_alpha = new_texture(GL_ALPHA, GL_ALPHA, GL_UNSIGNED_BYTE, lum);
+	t_half = new_texture(GL_RGBA, GL_RGBA, GL_HALF_FLOAT_OES, half);
+
+	glUseProgram(prog);
+	glBindTexture(GL_TEXTURE_2D, t_rgba);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	draw_cell(0, 0, 0.0f, 2.0f);
+	tex_params(GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	draw_cell(1, 0, -0.5f, 1.5f);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_CLAMP_TO_EDGE);
+	draw_cell(2, 0, -0.5f, 1.5f);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_REPEAT);
+	draw_cell(3, 0, -0.5f, 1.5f);
+	gl_check("rgba cells");
+
+	glBindTexture(GL_TEXTURE_2D, t_lum);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	draw_cell(0, 1, 0.0f, 1.0f);
+	glBindTexture(GL_TEXTURE_2D, t_alpha);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	draw_cell(1, 1, 0.0f, 1.0f);
+	glBindTexture(GL_TEXTURE_2D, t_half);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	draw_cell(2, 1, 0.0f, 1.0f);
+	tex_params(GL_LINEAR, GL_LINEAR, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	draw_cell(3, 1, -0.5f, 1.5f);
+	gl_check("format cells");
+
+	glUseProgram(bias);
+	glBindTexture(GL_TEXTURE_2D, t_rgba);
+	tex_params(GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+	draw_cell(0, 2, 0.0f, 1.0f);
+	glBindTexture(GL_TEXTURE_2D, t_lum);
+	tex_params(GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+	draw_cell(1, 2, 0.0f, 1.0f);
+	glBindTexture(GL_TEXTURE_2D, t_rgba);
+	tex_params(GL_LINEAR, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	draw_cell(2, 2, 0.0f, 1.0f);
+	gl_check("bias cells");
+
+	glUseProgram(prog);
+	tex_params(GL_NEAREST, GL_LINEAR, GL_REPEAT, GL_REPEAT);
+	draw_cell(0, 3, 0.0f, 1.0f);
+	tex_params(GL_LINEAR, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	draw_cell(1, 3, 0.0f, 1.0f);
+	gl_check("cells without bias");
+}
+
+/* Print every fourth pixel of the texture scene, from (2, 2) to (62, 62). */
+static void print_texture_pixels(void) {
+	unsigned char p[64 * 64 * 4];
+	int x, y;
+	glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, p);
+	gl_check("glReadPixels");
+	for (y = 2; y < 64; y += 4) {
+		for (x = 2; x < 64; x += 4) {
+			const unsigned char *q = p + 4 * (64 * y + x);
+			printf("pixel %d %d: %d %d %d %d\n", x, y, q[0], q[1], q[2], q[3]);
+		}
+	}
+}
+
 int main(int argc, char **argv) {
 	int clear_only = 0;
 	int scene_only = 0;
+	int texture_only = 0;
 	PFNEGLGETPLATFORMDISPLAYEXTPROC get_display;
 	EGLDisplay display;
 	EGLConfig config;
@@ -264,8 +442,10 @@ int main(int argc, char **argv) {
 		clear_only = 1;
 	} else if (argc == 2 && strcmp(argv[1], "scene") == 0) {
 		scene_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "texture") == 0) {
+		texture_only = 1;
 	} else if (argc != 1) {
-		fprintf(stderr, "usage: triangle [clear|scene]\n");
+		fprintf(stderr, "usage: triangle [clear|scene|texture]\n");
 		return 1;
 	}
 
@@ -323,7 +503,7 @@ int main(int argc, char **argv) {
 	}
 
 	glViewport(0, 0, 64, 64);
-	if (scene_only) {
+	if (scene_only || texture_only) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	} else {
 		glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
@@ -333,12 +513,16 @@ int main(int argc, char **argv) {
 
 	if (scene_only) {
 		draw_scene();
+	} else if (texture_only) {
+		draw_textures();
 	} else if (!clear_only) {
 		draw_triangle();
 	}
 
 	if (scene_only) {
 		print_scene_pixels();
+	} else if (texture_only) {
+		print_texture_pixels();
 	} else {
 		print_pixel(2, 2);
 		print_pixel(32, 20);

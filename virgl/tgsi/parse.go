@@ -86,7 +86,8 @@ type Shader struct {
 	Code       []Inst
 }
 
-// Decl is one DCL line. It declares the registers First to Last of File.
+// Decl is one DCL line. It declares the registers First to Last of File. A declaration of SVIEW
+// also names the texture target and the return type, such as 2D and FLOAT.
 type Decl struct {
 	File     File
 	First    int
@@ -94,6 +95,8 @@ type Decl struct {
 	Semantic string
 	SemIndex int
 	Interp   string
+	Target   string
+	Return   string
 }
 
 // Operand is a source register with its swizzle and its sign.
@@ -112,12 +115,16 @@ type Dst struct {
 	Mask  uint8
 }
 
-// Inst is one instruction. END has no operands.
+// Inst is one instruction. END has no operands. A texture instruction, TEX or TXB, has one source,
+// the coordinates. It also names the sampler unit, the index of its SAMP register, and the target.
 type Inst struct {
 	Op  string
 	Sat bool
 	Dst Dst
 	Src []Operand
+
+	Unit   int
+	Target string
 }
 
 // opSources is the number of source operands of each opcode.
@@ -125,8 +132,23 @@ var opSources = map[string]int{
 	"MOV": 1, "RCP": 1, "RSQ": 1, "FLR": 1, "FRC": 1,
 	"ADD": 2, "MUL": 2, "DP2": 2, "DP3": 2, "DP4": 2, "MIN": 2, "MAX": 2, "SLT": 2, "SGE": 2,
 	"MAD": 3, "LRP": 3, "CMP": 3,
+	"TEX": 1, "TXB": 1,
 	"END": 0,
 }
+
+// textureOps lists the texture opcodes. Each one reads its coordinates, a SAMP register, and a target.
+var textureOps = map[string]bool{"TEX": true, "TXB": true}
+
+// textureTargets lists the texture targets of TGSI text.
+var textureTargets = map[string]bool{
+	"BUFFER": true, "1D": true, "2D": true, "3D": true, "CUBE": true, "RECT": true,
+	"SHADOW1D": true, "SHADOW2D": true, "SHADOWRECT": true, "1D_ARRAY": true, "2D_ARRAY": true,
+	"SHADOW1D_ARRAY": true, "SHADOW2D_ARRAY": true, "SHADOWCUBE": true, "2D_MSAA": true,
+	"2D_ARRAY_MSAA": true, "CUBE_ARRAY": true, "SHADOWCUBE_ARRAY": true,
+}
+
+// returnTypes lists the return types of a sampler view.
+var returnTypes = map[string]bool{"UNORM": true, "SNORM": true, "SINT": true, "UINT": true, "FLOAT": true}
 
 // semantics lists the semantic names that a DCL line accepts.
 var semantics = map[string]bool{
@@ -326,8 +348,16 @@ func (p *parser) decl(text string) error {
 	if err != nil {
 		return err
 	}
-	// The words after a sampler declaration are kept without validation.
-	if d.File != FileSamp && d.File != FileSview {
+	switch d.File {
+	case FileSamp:
+		if len(parts) > 1 {
+			return errors.New("SAMP takes no parts")
+		}
+	case FileSview:
+		if err := parseViewParts(&d, parts[1:]); err != nil {
+			return err
+		}
+	default:
 		if err := parseDeclParts(&d, parts[1:]); err != nil {
 			return err
 		}
@@ -339,6 +369,21 @@ func (p *parser) decl(text string) error {
 		return err
 	}
 	p.sh.Decls = append(p.sh.Decls, d)
+	return nil
+}
+
+// parseViewParts reads the texture target and the return type of a DCL SVIEW line.
+func parseViewParts(d *Decl, parts []string) error {
+	if len(parts) != 2 {
+		return errors.New("SVIEW needs a target and a return type")
+	}
+	if !textureTargets[parts[0]] {
+		return fmt.Errorf("unknown texture target %q", parts[0])
+	}
+	if !returnTypes[parts[1]] {
+		return fmt.Errorf("unknown return type %q", parts[1])
+	}
+	d.Target, d.Return = parts[0], parts[1]
 	return nil
 }
 
@@ -622,23 +667,63 @@ func (p *parser) inst(text string) error {
 	if err != nil {
 		return err
 	}
-	if len(ops) != nsrc+1 {
-		return fmt.Errorf("%s needs %d operands, got %d", op, nsrc+1, len(ops))
+	want := nsrc + 1
+	if textureOps[op] {
+		want += 2 // the SAMP register and the target
+	}
+	if len(ops) != want {
+		return fmt.Errorf("%s needs %d operands, got %d", op, want, len(ops))
 	}
 	dst, err := p.dst(ops[0])
 	if err != nil {
 		return err
 	}
 	srcs := make([]Operand, 0, nsrc)
-	for _, s := range ops[1:] {
+	for _, s := range ops[1 : 1+nsrc] {
 		o, err := p.src(s)
 		if err != nil {
 			return err
 		}
 		srcs = append(srcs, o)
 	}
-	p.sh.Code = append(p.sh.Code, Inst{Op: op, Sat: sat, Dst: dst, Src: srcs})
+	in := Inst{Op: op, Sat: sat, Dst: dst, Src: srcs}
+	if textureOps[op] {
+		if in.Unit, in.Target, err = p.texOperands(op, ops[1+nsrc], ops[2+nsrc]); err != nil {
+			return err
+		}
+	}
+	p.sh.Code = append(p.sh.Code, in)
 	return nil
+}
+
+// texOperands reads the SAMP register and the target of a texture instruction. The SAMP register
+// takes no swizzle, and it must be declared.
+func (p *parser) texOperands(op, samp, target string) (int, string, error) {
+	name, groups, rest, err := splitReg(samp)
+	if err != nil {
+		return 0, "", err
+	}
+	file, err := fileNamed(name)
+	if err != nil {
+		return 0, "", err
+	}
+	if file != FileSamp {
+		return 0, "", fmt.Errorf("%s needs a SAMP register, not %s", op, name)
+	}
+	unit, err := regIndex(file, groups)
+	if err != nil {
+		return 0, "", err
+	}
+	if rest != "" {
+		return 0, "", fmt.Errorf("unexpected %q after the register", rest)
+	}
+	if !p.known(FileSamp, unit) {
+		return 0, "", fmt.Errorf("SAMP[%d] is not declared", unit)
+	}
+	if !textureTargets[target] {
+		return 0, "", fmt.Errorf("unknown texture target %q", target)
+	}
+	return unit, target, nil
 }
 
 // end reads the END instruction. It must be the last line.

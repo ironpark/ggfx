@@ -162,8 +162,10 @@ func storeText(dst string, mask uint8) string {
 	return fmt.Sprintf("  %s = select(%s, r, vec4<bool>(%s));\n", dst, dst, boolList(mask))
 }
 
-// instText writes the statements of one instruction: the value in r, the clamp, and the store.
-func instText(in Inst, constName string) (string, error) {
+// instText writes the statements of one instruction: the value in r, the clamp, and the store. A
+// texture instruction applies the swizzle of its unit before the clamp. The vertex flag selects the
+// sample of a vertex shader.
+func instText(in Inst, vertex bool, constName string, views []Swizzle) (string, error) {
 	want, ok := opSources[in.Op]
 	if !ok {
 		return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", in.Op)
@@ -182,9 +184,15 @@ func instText(in Inst, constName string) (string, error) {
 		}
 		args[i] = text
 	}
-	expr, err := exprText(in.Op, args)
-	if err != nil {
-		return "", err
+	var expr, swizzle string
+	if textureOps[in.Op] {
+		expr = textureExpr(in, vertex, args[0])
+		swizzle = swizzleLine(viewSwizzle(views, in.Unit))
+	} else {
+		var err error
+		if expr, err = exprText(in.Op, args); err != nil {
+			return "", err
+		}
 	}
 	dst, err := regName(in.Dst.File, in.Dst.Index, constName)
 	if err != nil {
@@ -192,6 +200,7 @@ func instText(in Inst, constName string) (string, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "  r = %s;\n", expr)
+	b.WriteString(swizzle)
 	if in.Sat {
 		b.WriteString("  r = clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));\n")
 	}
@@ -199,14 +208,15 @@ func instText(in Inst, constName string) (string, error) {
 	return b.String(), nil
 }
 
-// codeText writes the statements of the instructions of s. END writes nothing.
-func codeText(s *Shader, constName string) (string, error) {
+// codeText writes the statements of the instructions of s. END writes nothing. Element u of views is
+// the swizzle of the view at sampler unit u.
+func codeText(s *Shader, constName string, views []Swizzle) (string, error) {
 	var b strings.Builder
 	for _, in := range s.Code {
 		if in.Op == "END" {
 			continue
 		}
-		text, err := instText(in, constName)
+		text, err := instText(in, s.Vertex, constName, views)
 		if err != nil {
 			return "", err
 		}
@@ -299,11 +309,16 @@ func sameLinkage(s *Shader, l Linkage) error {
 
 // VertexWGSL writes the WGSL text of a vertex shader. The output structure holds the varyings of l,
 // which must be the varyings of s. The position lines flip y with sys.x and halve z with sys.y.
-func VertexWGSL(s *Shader, l Linkage) (string, error) {
+// Element u of views is the swizzle of the sampler view at unit u. A unit without an element keeps
+// each component.
+func VertexWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	if err := requireStage(s, true, "VertexWGSL"); err != nil {
 		return "", err
 	}
 	if err := validateVertex(s); err != nil {
+		return "", err
+	}
+	if err := validateSamplers(s, views); err != nil {
 		return "", err
 	}
 	if err := validateRegisterCount(s); err != nil {
@@ -318,7 +333,7 @@ func VertexWGSL(s *Shader, l Linkage) (string, error) {
 	if err := sameLinkage(s, l); err != nil {
 		return "", err
 	}
-	code, err := codeText(s, "vc")
+	code, err := codeText(s, "vc", views)
 	if err != nil {
 		return "", err
 	}
@@ -329,6 +344,7 @@ func VertexWGSL(s *Shader, l Linkage) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "struct VSConst { c: array<vec4<f32>, %d>, sys: vec4<f32> }\n", ConstCount(s))
 	b.WriteString("@group(0) @binding(0) var<uniform> vc: VSConst;\n")
+	b.WriteString(samplerText(s))
 	b.WriteString(vsOutText(l.Vertex))
 	fmt.Fprintf(&b, "@vertex fn vs_main(%s) -> VSOut {\n", vertexParams(s))
 	b.WriteString(immText(s))

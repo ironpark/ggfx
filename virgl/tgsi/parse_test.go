@@ -173,6 +173,46 @@ func TestParseRecorded(t *testing.T) {
 	}
 }
 
+// TestParseTextureRecorded parses the shaders of the texture scene and of the probe. Parse accepts
+// each of them, except the probe shader with TXL, an opcode that stays unknown.
+func TestParseTextureRecorded(t *testing.T) {
+	tests := []struct {
+		path     string
+		shaders  int // CREATE_OBJECT SHADER commands
+		textures int // TEX and TXB instructions in all shaders that parse
+		refused  int // shaders with TXL
+	}{
+		{"../testdata/limited/texture.stream", 4, 2, 0},
+		{"../testdata/limited/probe.stream", 12, 6, 1},
+	}
+	for _, tc := range tests {
+		recs := recordedShaders(t, tc.path)
+		if len(recs) != tc.shaders {
+			t.Fatalf("%s: %d shaders, want %d", tc.path, len(recs), tc.shaders)
+		}
+		textures, refused := 0, 0
+		for _, rec := range recs {
+			s, err := Parse(rec.text)
+			if err != nil {
+				if !strings.Contains(err.Error(), `unknown opcode "TXL"`) {
+					t.Errorf("%s: %v", tc.path, err)
+				}
+				refused++
+				continue
+			}
+			for _, in := range s.Code {
+				if textureOps[in.Op] {
+					textures++
+				}
+			}
+		}
+		if textures != tc.textures || refused != tc.refused {
+			t.Errorf("%s: %d texture instructions and %d refused shaders, want %d and %d",
+				tc.path, textures, refused, tc.textures, tc.refused)
+		}
+	}
+}
+
 var (
 	triangleVS = &Shader{
 		Vertex:     true,
@@ -288,6 +328,8 @@ var instPreamble = []string{
 	"DCL TEMP[0..3]",
 	"DCL CONST[0..7]",
 	"DCL SV[0..1]",
+	"DCL SAMP[0..1]",
+	"DCL SVIEW[0..1], 2D, FLOAT",
 	"IMM[0] FLT32 {1, 0.5, 0, 0}",
 	"IMM[1] UINT32 {0, 1, 2, 3}",
 }
@@ -429,6 +471,15 @@ var instRows = []struct {
 	{"immediate without a swizzle", "MOV TEMP[0], IMM[1]",
 		Inst{Op: "MOV", Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
 			Src: []Operand{{File: FileImm, Index: 1, Swizzle: [4]uint8{0, 1, 2, 3}}}}},
+	{"texture sample", "TEX OUT[0], IN[0].xyyy, SAMP[0], 2D",
+		Inst{Op: "TEX", Dst: Dst{File: FileOut, Index: 0, Mask: 0xf},
+			Src: []Operand{{File: FileIn, Index: 0, Swizzle: [4]uint8{0, 1, 1, 1}}}, Unit: 0, Target: "2D"}},
+	{"texture sample with a bias", "TXB TEMP[1].xy, TEMP[0], SAMP[1], 2D",
+		Inst{Op: "TXB", Dst: Dst{File: FileTemp, Index: 1, Mask: 0x3},
+			Src: []Operand{{File: FileTemp, Index: 0, Swizzle: [4]uint8{0, 1, 2, 3}}}, Unit: 1, Target: "2D"}},
+	{"saturated texture sample of a 2D array", "TEX_SAT TEMP[0], -TEMP[1], SAMP[1], 2D_ARRAY",
+		Inst{Op: "TEX", Sat: true, Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{{File: FileTemp, Index: 1, Swizzle: [4]uint8{0, 1, 2, 3}, Neg: true}}, Unit: 1, Target: "2D_ARRAY"}},
 }
 
 // declRows lists single DCL lines and the declaration that each one makes.
@@ -464,7 +515,11 @@ var declRows = []struct {
 	{"all parts", "DCL IN[0].xyzw, POSITION, CONSTANT, LOCAL, ARRAY(4)",
 		Decl{File: FileIn, First: 0, Last: 0, Semantic: "POSITION", Interp: "CONSTANT"}},
 	{"sampler", "DCL SAMP[0]", Decl{File: FileSamp, First: 0, Last: 0}},
-	{"sampler view with words", "DCL SVIEW[1], 2D, FLOAT", Decl{File: FileSview, First: 1, Last: 1}},
+	{"sampler view of 2D", "DCL SVIEW[1], 2D, FLOAT", Decl{File: FileSview, First: 1, Last: 1, Target: "2D", Return: "FLOAT"}},
+	{"range of sampler views", "DCL SVIEW[0..3], 2D, FLOAT", Decl{File: FileSview, First: 0, Last: 3, Target: "2D", Return: "FLOAT"}},
+	{"sampler view of a 2D array", "DCL SVIEW[0], 2D_ARRAY, FLOAT", Decl{File: FileSview, First: 0, Last: 0, Target: "2D_ARRAY", Return: "FLOAT"}},
+	{"sampler view of a 2D shadow", "DCL SVIEW[0], SHADOW2D, FLOAT", Decl{File: FileSview, First: 0, Last: 0, Target: "SHADOW2D", Return: "FLOAT"}},
+	{"sampler view of unsigned texels", "DCL SVIEW[2], 2D, UINT", Decl{File: FileSview, First: 2, Last: 2, Target: "2D", Return: "UINT"}},
 	{"single mask component", "DCL IN[0].x", Decl{File: FileIn, First: 0, Last: 0}},
 }
 
@@ -619,6 +674,12 @@ func inBody(body ...string) string {
 	return strings.Join(append(append([]string(nil), errPreamble...), body...), "\n")
 }
 
+// texBody returns a fragment shader that declares one sampler and one 2D view, with the instruction
+// inst on line 7 and END after it.
+func texBody(inst string) string {
+	return "FRAG\nDCL IN[0]\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0]\n" + inst + "\n1: END"
+}
+
 // bodyLine returns the line number of body line k, counted from 0.
 func bodyLine(k int) int {
 	return len(errPreamble) + 1 + k
@@ -649,7 +710,7 @@ var errorCases = []errorCase{
 	{"repeated instruction number", inBody("0: MOV OUT[0], IN[0]", "0: END"), bodyLine(1), "instruction number 0, want 1"},
 	{"instruction number not a number", inBody("x: END"), bodyLine(0), `instruction number "x" is not a number`},
 	{"instruction without a number", inBody("MOV OUT[0], IN[0]"), bodyLine(0), `unknown statement "MOV"`},
-	{"unknown opcode", inBody("0: TEX OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "TEX"`},
+	{"unknown opcode", inBody("0: TXL OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "TXL"`},
 	{"lower case opcode", inBody("0: mov OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "mov"`},
 	{"bad saturate suffix", inBody("0: MOV_sat OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "MOV_sat"`},
 	{"saturate on END", inBody("0: END_SAT"), bodyLine(0), "END takes no _SAT"},
@@ -729,6 +790,27 @@ var errorCases = []errorCase{
 	{"DCL overlapping ranges", "VERT\nDCL IN[0..3]\nDCL IN[3..5]\n0: END", 3, "overlaps"},
 	{"DCL empty operand", "VERT\nDCL IN[0],, POSITION\n0: END", 2, "empty operand"},
 	{"DCL trailing comma", "VERT\nDCL IN[0], \n0: END", 2, "empty operand"},
+	{"DCL SAMP with a part", "VERT\nDCL SAMP[0], 2D\n0: END", 2, "SAMP takes no parts"},
+	{"DCL SVIEW without parts", "VERT\nDCL SVIEW[0]\n0: END", 2, "SVIEW needs a target and a return type"},
+	{"DCL SVIEW without a return type", "VERT\nDCL SVIEW[0], 2D\n0: END", 2, "SVIEW needs a target and a return type"},
+	{"DCL SVIEW with four return types", "VERT\nDCL SVIEW[0], 2D, FLOAT, FLOAT, FLOAT, FLOAT\n0: END", 2,
+		"SVIEW needs a target and a return type"},
+	{"DCL SVIEW unknown target", "VERT\nDCL SVIEW[0], 4D, FLOAT\n0: END", 2, `unknown texture target "4D"`},
+	{"DCL SVIEW unknown return type", "VERT\nDCL SVIEW[0], 2D, HALF\n0: END", 2, `unknown return type "HALF"`},
+	{"DCL SVIEW return type first", "VERT\nDCL SVIEW[0], FLOAT, 2D\n0: END", 2, `unknown texture target "FLOAT"`},
+
+	// Texture instructions. texBody declares SAMP[0] and SVIEW[0] before the instruction on line 7.
+	{"TEX with three operands", texBody("0: TEX OUT[0], IN[0], SAMP[0]"), 7, "TEX needs 4 operands, got 3"},
+	{"TXB with five operands", texBody("0: TXB OUT[0], IN[0], SAMP[0], 2D, 2D"), 7, "TXB needs 4 operands, got 5"},
+	{"TEX with an input as the sampler", texBody("0: TEX OUT[0], IN[0], IN[0], 2D"), 7, "TEX needs a SAMP register, not IN"},
+	{"TEX of an undeclared sampler", texBody("0: TEX OUT[0], IN[0], SAMP[1], 2D"), 7, "SAMP[1] is not declared"},
+	{"TEX sampler with a swizzle", texBody("0: TEX OUT[0], IN[0], SAMP[0].x, 2D"), 7, `unexpected ".x" after the register`},
+	{"TEX negated sampler", texBody("0: TEX OUT[0], IN[0], -SAMP[0], 2D"), 7, "needs a file name"},
+	{"TEX unknown target", texBody("0: TEX OUT[0], IN[0], SAMP[0], 4D"), 7, `unknown texture target "4D"`},
+	{"TEX coordinate from a sampler", texBody("0: TEX OUT[0], SAMP[0], SAMP[0], 2D"), 7, "SAMP is not a source file"},
+	{"TEX into an input", texBody("0: TEX IN[0], IN[0], SAMP[0], 2D"), 7, "destination IN must be OUT or TEMP"},
+	{"TXL stays unknown", texBody("0: TXL OUT[0], IN[0], SAMP[0], 2D"), 7, `unknown opcode "TXL"`},
+	{"TXP stays unknown", texBody("0: TXP OUT[0], IN[0], SAMP[0], 2D"), 7, `unknown opcode "TXP"`},
 
 	// IMM lines.
 	{"IMM gap", "VERT\nIMM[1] FLT32 {1, 0, 0, 0}\n0: END", 2, "immediate 1, want 0"},
@@ -772,9 +854,9 @@ func TestParseErrors(t *testing.T) {
 // TestParseErrorLineCut verifies that an error shows only the first 80 bytes of its line.
 func TestParseErrorLineCut(t *testing.T) {
 	const tail = "TAILMARK"
-	long := "0: TEX " + strings.Repeat("IN[0], ", 20) + tail
+	long := "0: TXL " + strings.Repeat("IN[0], ", 20) + tail
 	_, err := Parse(inBody(long, "1: END"))
-	wantError(t, err, bodyLine(0), `unknown opcode "TEX"`)
+	wantError(t, err, bodyLine(0), `unknown opcode "TXL"`)
 	if want := fmt.Sprintf("%q", long[:80]); !strings.Contains(err.Error(), want) {
 		t.Errorf("error %q does not show %s", err, want)
 	}
@@ -905,6 +987,12 @@ func verifyShader(t *testing.T, s *Shader) {
 			t.Fatalf("instruction %d: destination %+v", i, in.Dst)
 		}
 		verifyDeclared(t, s, in.Dst.File, in.Dst.Index)
+		if textureOps[in.Op] {
+			verifyDeclared(t, s, FileSamp, in.Unit)
+			if !textureTargets[in.Target] {
+				t.Fatalf("instruction %d: texture target %q", i, in.Target)
+			}
+		}
 		for _, o := range in.Src {
 			verifyDeclared(t, s, o.File, o.Index)
 			for _, c := range o.Swizzle {

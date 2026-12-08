@@ -29,7 +29,8 @@ func oneBlock(stride, layer, bytes uint32) FormatLayout {
 
 // TestLayoutFormats verifies the layout of each format that the decoder accepts. Each byte count is
 // written out by hand. The stride is the width times the bytes of a texel, and a layer is the stride
-// times the height. A texture counts four bytes for each texel, and a buffer counts one.
+// times the height. A texel of R8 has one byte, R16G16B16A16_FLOAT has eight, and the others have
+// four. A buffer counts one byte for each texel.
 func TestLayoutFormats(t *testing.T) {
 	cases := []struct {
 		name                  string
@@ -40,6 +41,10 @@ func TestLayoutFormats(t *testing.T) {
 		{"B8G8R8A8 screen", proto.FormatB8G8R8A8Unorm, 720, 1280, oneBlock(2880, 3686400, 4)},
 		{"B8G8R8X8 100x3", proto.FormatB8G8R8X8Unorm, 100, 3, oneBlock(400, 1200, 4)},
 		{"R8G8B8X8 1x1", proto.FormatR8G8B8X8Unorm, 1, 1, oneBlock(4, 4, 4)},
+		{"R8 texture 5x7", proto.FormatR8Unorm, 5, 7, oneBlock(5, 35, 1)},
+		{"R8 texture 8192x8192", proto.FormatR8Unorm, 8192, 8192, oneBlock(8192, 67108864, 1)},
+		{"R16G16B16A16_FLOAT 4x4", proto.FormatR16G16B16A16Float, 4, 4, oneBlock(32, 128, 8)},
+		{"largest R16G16B16A16_FLOAT", proto.FormatR16G16B16A16Float, 8192, 4096, oneBlock(65536, 268435456, 8)},
 		{"R8 buffer of 4096 bytes", proto.FormatR8Unorm, 4096, 1, oneBlock(4096, 4096, 1)},
 		{"R8 buffer with height 0", proto.FormatR8Unorm, 4096, 0, oneBlock(4096, 4096, 1)},
 		{"Z32_FLOAT 8x2", proto.FormatZ32Float, 8, 2, oneBlock(32, 64, 4)},
@@ -79,7 +84,8 @@ func TestLayoutErrors(t *testing.T) {
 		{"format 68", 68, 4, 4, "format 68 is not supported for a 2D texture"},
 		{"format 135", 135, 4, 4, "format 135 is not supported for a 2D texture"},
 		{"format 0xffffffff", 0xffffffff, 4, 4, "format 4294967295 is not supported for a 2D texture"},
-		{"R8 texture", proto.FormatR8Unorm, 5, 7, "format 64 is not supported for a 2D texture"},
+		{"R16G16B16A16_FLOAT above 256 MiB", proto.FormatR16G16B16A16Float, 8192, 4097, "texture is 268500992 bytes, the limit is 268435456"},
+		{"R16G16B16A16_FLOAT 8192x8192", proto.FormatR16G16B16A16Float, 8192, 8192, "texture is 536870912 bytes, the limit is 268435456"},
 		{"texture width 0", proto.FormatR8G8B8A8Unorm, 0, 4, "texture width 0 is outside 1 to 8192"},
 		{"texture height 0", proto.FormatR8G8B8A8Unorm, 4, 0, "texture height 0 is outside 1 to 8192"},
 		{"texture width 8193", proto.FormatR8G8B8A8Unorm, 8193, 4, "texture width 8193 is outside 1 to 8192"},
@@ -135,7 +141,7 @@ func TestLayoutOfRefusals(t *testing.T) {
 		{"handle 0", texArgs(0, proto.FormatR8G8B8A8Unorm, 4, 4)},
 		{"target", change(tex, func(a *vtest.ResourceArgs) { a.Target = 7 })},
 		{"texture format", texArgs(1, 3, 4, 4)},
-		{"R8 texture", texArgs(1, proto.FormatR8Unorm, 4, 4)},
+		{"R16G16B16A16_FLOAT above 256 MiB", texArgs(1, proto.FormatR16G16B16A16Float, 8192, 4097)},
 		{"texture width 0", texArgs(1, proto.FormatR8G8B8A8Unorm, 0, 4)},
 		{"texture width 8193", texArgs(1, proto.FormatR8G8B8A8Unorm, 8193, 4)},
 		{"texture height 8193", texArgs(1, proto.FormatR8G8B8A8Unorm, 4, 8193)},
@@ -224,7 +230,7 @@ func TestLayoutMatchesCreateResource(t *testing.T) {
 	if want := []uint32{64}; !slices.Equal(bufOK, want) {
 		t.Fatalf("CreateResource accepts the buffer formats %v, want %v", bufOK, want)
 	}
-	if want := []uint32{1, 2, 18, 19, 20, 21, 67, 134}; !slices.Equal(texOK, want) {
+	if want := []uint32{1, 2, 18, 19, 20, 21, 64, 67, 94, 134}; !slices.Equal(texOK, want) {
 		t.Fatalf("CreateResource accepts the texture formats %v, want %v", texOK, want)
 	}
 }

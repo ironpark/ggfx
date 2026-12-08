@@ -33,10 +33,13 @@ wait_socket() {
 	return 0
 }
 
-# Record one run. The first argument names the run, and the second is the argument of triangle.
+# Record one run. The arguments are the name of the run, the program, the argument of the program,
+# and "caps" or "nocaps". With "caps", the recorder replies with /work/caps.bin when it exists.
 record() {
 	name=$1
-	arg=$2
+	prog=$2
+	arg=$3
+	mode=$4
 	rm -f /tmp/.virgl_real /tmp/.virgl_test
 
 	LIBGL_ALWAYS_SOFTWARE=1 virgl_test_server --use-egl-surfaceless --use-gles \
@@ -49,7 +52,7 @@ record() {
 	fi
 
 	caps=
-	if [ -f /work/caps.bin ]; then
+	if [ "$mode" = caps ] && [ -f /work/caps.bin ]; then
 		caps="-caps /work/caps.bin"
 	fi
 	timeout 150 /tmp/recorder -listen /tmp/.virgl_test -server /tmp/.virgl_real \
@@ -62,7 +65,7 @@ record() {
 	fi
 
 	GALLIUM_DRIVER=virpipe LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
-		timeout 60 /tmp/triangle $arg >"$OUT/$name.txt" 2>&1
+		timeout 60 "$prog" $arg >"$OUT/$name.txt" 2>&1
 	rc=$?
 
 	# The recorder ends when the client closes. Its timeout stops it if it does not end.
@@ -74,7 +77,7 @@ record() {
 	if [ "$rc" -ne 0 ]; then
 		cat "$OUT/$name.txt"
 		cat "/tmp/server-$name.log"
-		fail "triangle $name exit status $rc"
+		fail "$prog $name exit status $rc"
 	fi
 	if [ "$recrc" -ne 0 ]; then
 		cat "/tmp/recorder-$name.log"
@@ -91,39 +94,55 @@ record() {
 	return 0
 }
 
+# Run one program on llvmpipe. The arguments are the output name, the program, and its argument.
+llvmpipe() {
+	GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
+		timeout 60 "$2" $3 >"$OUT/$1.txt" 2>&1 || { cat "$OUT/$1.txt"; fail "llvmpipe run $1"; }
+	cat "$OUT/$1.txt"
+}
+
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p "$OUT" || fail "cannot create $OUT"
 
 apt-get update -qq >/tmp/apt.log 2>&1 || { tail -20 /tmp/apt.log; fail "apt-get update"; }
-apt-get install -y -qq --no-install-recommends virgl-server libegl-dev libgles-dev \
+apt-get install -y -qq --no-install-recommends virgl-server libegl-dev libgles-dev libgl-dev libopengl-dev \
 	libegl1 libgles2 libgl1-mesa-dri gcc libc6-dev >>/tmp/apt.log 2>&1 ||
 	{ tail -20 /tmp/apt.log; fail "apt-get install"; }
 dpkg -l >"$OUT/versions.txt" || fail "dpkg -l"
 
 # Copy the programs to /tmp, because the mount may not allow execution.
 cp /work/recorder /tmp/recorder && chmod +x /tmp/recorder || fail "copy recorder"
-gcc -O1 -Wall -o /tmp/triangle /work/triangle.c -lEGL -lGLESv2 || fail "gcc"
+gcc -O1 -Wall -o /tmp/triangle /work/triangle.c -lEGL -lGLESv2 || fail "gcc triangle"
+gcc -O1 -Wall -o /tmp/probe /work/probe.c -lEGL -lOpenGL || fail "gcc probe"
 
 echo "== llvmpipe"
-GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
-	timeout 60 /tmp/triangle >"$OUT/llvmpipe.txt" 2>&1 || { cat "$OUT/llvmpipe.txt"; fail "llvmpipe run"; }
-cat "$OUT/llvmpipe.txt"
+llvmpipe llvmpipe /tmp/triangle ""
 
 echo "== triangle"
-record triangle ""
+record triangle /tmp/triangle "" caps
 cat "$OUT/triangle.txt"
 
 echo "== clear"
-record clear clear
+record clear /tmp/triangle clear caps
 cat "$OUT/clear.txt"
 
 echo "== scene llvmpipe"
-GALLIUM_DRIVER=llvmpipe LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless \
-	timeout 60 /tmp/triangle scene >"$OUT/scene_llvmpipe.txt" 2>&1 || { cat "$OUT/scene_llvmpipe.txt"; fail "llvmpipe scene run"; }
-cat "$OUT/scene_llvmpipe.txt"
+llvmpipe scene_llvmpipe /tmp/triangle scene
 
 echo "== scene"
-record scene scene
+record scene /tmp/triangle scene caps
 cat "$OUT/scene.txt"
+
+echo "== texture llvmpipe"
+llvmpipe texture_llvmpipe /tmp/triangle texture
+
+echo "== texture"
+record texture /tmp/triangle texture caps
+cat "$OUT/texture.txt"
+
+# The probe needs texture views and swizzles of desktop OpenGL, so it gets the capsets of the server.
+echo "== probe"
+record probe /tmp/probe "" nocaps
+cat "$OUT/probe.txt"
 
 echo "RECORD-OK"

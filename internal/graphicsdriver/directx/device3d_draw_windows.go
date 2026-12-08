@@ -118,6 +118,7 @@ func (d *Device3D) releaseCaches() {
 	releaseCache(d.rasterizers)
 	releaseCache(d.blends)
 	releaseCache(d.depthStencils)
+	releaseCache(d.samplers)
 	d.vsConstants.release()
 	d.fsConstants.release()
 }
@@ -312,6 +313,11 @@ type drawBinding struct {
 	ib     *buffer3D // nil for a draw without indexes
 	rect   image.Rectangle
 
+	// vsViews and fsViews hold one view for each slot of DrawCall.VSTextures and DrawCall.FSTextures.
+	// The samplers have the same length. An empty slot holds nil.
+	vsViews, fsViews       []*_ID3D11ShaderResourceView
+	vsSamplers, fsSamplers []*_ID3D11SamplerState
+
 	vsCB *_ID3D11Buffer
 	fsCB *_ID3D11Buffer
 	rs   *_ID3D11RasterizerState
@@ -344,6 +350,14 @@ func (d *Device3D) Draw(c gpu3d.DrawCall) error {
 	if err != nil {
 		return err
 	}
+	vsViews, err := d.openTextures("DrawCall.VSTextures", c.VSTextures, target)
+	if err != nil {
+		return err
+	}
+	fsViews, err := d.openTextures("DrawCall.FSTextures", c.FSTextures, target)
+	if err != nil {
+		return err
+	}
 	if err := pipe.checkSlots(len(c.VertexBuffers)); err != nil {
 		return err
 	}
@@ -354,7 +368,7 @@ func (d *Device3D) Draw(c gpu3d.DrawCall) error {
 	if err := checkRanges(c, pipe, vbs, ib); err != nil {
 		return err
 	}
-	return d.runDraw(c, drawBinding{target: target, pipe: pipe, vbs: vbs, ib: ib, rect: rect})
+	return d.runDraw(c, drawBinding{target: target, pipe: pipe, vbs: vbs, ib: ib, rect: rect, vsViews: vsViews, fsViews: fsViews})
 }
 
 // openTarget returns the texture of t when it is an open render target of d.
@@ -411,6 +425,31 @@ func (d *Device3D) openIndexBuffer(b gpu3d.Buffer) (*buffer3D, error) {
 		return nil, nil
 	}
 	return d.openBuffer(b, "DrawCall.IndexBuffer", gpu3d.UsageIndex, "UsageIndex")
+}
+
+// openTextures returns the shader resource views of the bindings of one stage. An empty slot gets a
+// nil view. A bound texture is an open sampled texture of d, and it is not the target of the draw,
+// because Direct3D cannot read and write a texture in one draw.
+func (d *Device3D) openTextures(field string, list []gpu3d.TextureBinding, target *texture3D) ([]*_ID3D11ShaderResourceView, error) {
+	views := make([]*_ID3D11ShaderResourceView, len(list))
+	for i, b := range list {
+		if b.Texture == nil {
+			continue
+		}
+		name := fmt.Sprintf("%s[%d].Texture", field, i)
+		tex, ok := b.Texture.(*texture3D)
+		if !ok || tex == nil || tex.dev != d || tex.tex == nil {
+			return nil, fmt.Errorf("directx: %s is not an open texture of this device", name)
+		}
+		if tex == target {
+			return nil, fmt.Errorf("directx: %s is DrawCall.Target", name)
+		}
+		if tex.srv == nil {
+			return nil, fmt.Errorf("directx: %s has no UsageSampled", name)
+		}
+		views[i] = tex.srv
+	}
+	return views, nil
 }
 
 // drawRect returns the scissor rectangle of a draw into a target with the bounds. The flag is false
@@ -474,9 +513,12 @@ func (d *Device3D) runDraw(c gpu3d.DrawCall, b drawBinding) error {
 	if b.rs, b.bs, b.ds, err = d.stateObjects(b.pipe.state, hasAlpha3D(b.target.desc.Format)); err != nil {
 		return err
 	}
+	if b.vsSamplers, b.fsSamplers, err = d.drawSamplers(c); err != nil {
+		return err
+	}
 	d.bind(c, b)
 	d.issue(c)
-	d.unbind(vertexSlots(c.VertexBuffers))
+	d.unbind(vertexSlots(c.VertexBuffers), len(c.VSTextures), len(c.FSTextures))
 	return nil
 }
 
@@ -570,6 +612,92 @@ func (d *Device3D) cachedDepthStencil(desc _D3D11_DEPTH_STENCIL_DESC) (*_ID3D11D
 	})
 }
 
+// drawSamplers returns the sampler states of the bound slots of both stages. An empty slot gets nil.
+// The cache is emptied first when the new states may not fit, so no state of the draw is released.
+func (d *Device3D) drawSamplers(c gpu3d.DrawCall) (vs, fs []*_ID3D11SamplerState, err error) {
+	missing := 0
+	for _, list := range [][]gpu3d.TextureBinding{c.VSTextures, c.FSTextures} {
+		for _, b := range list {
+			// An empty slot has a sampler that DrawCall.Validate does not test, so it gets no state.
+			if b.Texture == nil {
+				continue
+			}
+			if _, ok := d.samplers[samplerDesc3D(b.Sampler)]; !ok {
+				missing++
+			}
+		}
+	}
+	if len(d.samplers)+missing > maxStateCache {
+		releaseCache(d.samplers)
+	}
+	if vs, err = d.stageSamplers(c.VSTextures); err != nil {
+		return nil, nil, err
+	}
+	if fs, err = d.stageSamplers(c.FSTextures); err != nil {
+		return nil, nil, err
+	}
+	return vs, fs, nil
+}
+
+// stageSamplers returns the sampler states of the bindings of one stage from the cache.
+func (d *Device3D) stageSamplers(list []gpu3d.TextureBinding) ([]*_ID3D11SamplerState, error) {
+	out := make([]*_ID3D11SamplerState, len(list))
+	for i, b := range list {
+		if b.Texture == nil {
+			continue
+		}
+		s, err := cachedState(d.samplers, samplerDesc3D(b.Sampler), func(k _D3D11_SAMPLER_DESC) (*_ID3D11SamplerState, error) {
+			return d.device.CreateSamplerState(&k)
+		})
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
+// wrapModes3D maps a gpu3d wrap to a Direct3D address mode.
+var wrapModes3D = [...]_D3D11_TEXTURE_ADDRESS_MODE{
+	gpu3d.WrapRepeat:        _D3D11_TEXTURE_ADDRESS_WRAP,
+	gpu3d.WrapClampToEdge:   _D3D11_TEXTURE_ADDRESS_CLAMP,
+	gpu3d.WrapClampToBorder: _D3D11_TEXTURE_ADDRESS_BORDER,
+	gpu3d.WrapMirrorRepeat:  _D3D11_TEXTURE_ADDRESS_MIRROR,
+}
+
+// samplerFilter3D returns the Direct3D filter of s. The filter sets one bit for each linear filter.
+func samplerFilter3D(s gpu3d.SamplerDesc) _D3D11_FILTER {
+	f := _D3D11_FILTER_MIN_MAG_MIP_POINT
+	if s.MinFilter == gpu3d.FilterLinear {
+		f |= _D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT
+	}
+	if s.MagFilter == gpu3d.FilterLinear {
+		f |= _D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT
+	}
+	if s.MipFilter == gpu3d.FilterLinear {
+		f |= _D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR
+	}
+	return f
+}
+
+// samplerDesc3D returns the Direct3D sampler state of s. SamplerDesc.Validate has limited the wraps
+// and the filters. Direct3D ignores the comparison function of a filter without comparison, but it
+// needs a valid value.
+func samplerDesc3D(s gpu3d.SamplerDesc) _D3D11_SAMPLER_DESC {
+	return _D3D11_SAMPLER_DESC{
+		Filter:         samplerFilter3D(s),
+		AddressU:       wrapModes3D[s.WrapS],
+		AddressV:       wrapModes3D[s.WrapT],
+		AddressW:       wrapModes3D[s.WrapR],
+		MipLODBias:     s.LODBias,
+		MaxAnisotropy:  1,
+		ComparisonFunc: _D3D11_COMPARISON_NEVER,
+		BorderColor:    s.Border,
+		MinLOD:         s.MinLOD,
+		MaxLOD:         s.MaxLOD,
+	}
+}
+
 // cullModes3D maps the cull face of a pipeline to a Direct3D cull mode. The cull face is 0 none,
 // 1 front, or 2 back.
 var cullModes3D = [...]_D3D11_CULL_MODE{_D3D11_CULL_NONE, _D3D11_CULL_FRONT, _D3D11_CULL_BACK}
@@ -644,7 +772,7 @@ func blendFactor3D(f uint8, alpha, targetAlpha bool) _D3D11_BLEND {
 
 // hasAlpha3D reports whether a target of format f stores alpha.
 func hasAlpha3D(f gpu3d.Format) bool {
-	return f == gpu3d.FormatRGBA8 || f == gpu3d.FormatBGRA8
+	return f == gpu3d.FormatRGBA8 || f == gpu3d.FormatBGRA8 || f == gpu3d.FormatRGBA16F
 }
 
 // blendOps3D maps the virgl blend operations 0 to 4 to the Direct3D operations 1 to 5.
@@ -754,6 +882,14 @@ func (d *Device3D) bind(c gpu3d.DrawCall, b drawBinding) {
 	ctx.PSSetShader(b.pipe.ps, nil)
 	ctx.VSSetConstantBuffers(0, []*_ID3D11Buffer{b.vsCB})
 	ctx.PSSetConstantBuffers(0, []*_ID3D11Buffer{b.fsCB})
+	if len(b.vsViews) > 0 {
+		ctx.VSSetShaderResources(0, b.vsViews)
+		ctx.VSSetSamplers(0, b.vsSamplers)
+	}
+	if len(b.fsViews) > 0 {
+		ctx.PSSetShaderResources(0, b.fsViews)
+		ctx.PSSetSamplers(0, b.fsSamplers)
+	}
 
 	ctx.RSSetState(b.rs)
 	ctx.OMSetBlendState(b.bs, nil, 0xffffffff)
@@ -787,14 +923,23 @@ func (d *Device3D) issue(c gpu3d.DrawCall) {
 	d.context.Draw(uint32(c.Count), uint32(c.First))
 }
 
-// unbind unbinds the render target, the vertex buffers, the index buffer, and the constant buffers,
-// so that each resource can be updated or closed. The slots is the number of vertex buffer slots
-// that the draw bound.
-func (d *Device3D) unbind(slots int) {
+// unbind unbinds the render target, the vertex buffers, the index buffer, the constant buffers, the
+// textures, and the samplers, so that each resource can be updated or closed. The slots is the number
+// of vertex buffer slots that the draw bound. The vsTextures and fsTextures are the numbers of texture
+// slots of the two stages.
+func (d *Device3D) unbind(slots, vsTextures, fsTextures int) {
 	ctx := d.context
 	ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
 	ctx.IASetVertexBuffers(0, make([]*_ID3D11Buffer, slots), make([]uint32, slots), make([]uint32, slots))
 	ctx.IASetIndexBuffer(nil, _DXGI_FORMAT_R16_UINT, 0)
 	ctx.VSSetConstantBuffers(0, []*_ID3D11Buffer{nil})
 	ctx.PSSetConstantBuffers(0, []*_ID3D11Buffer{nil})
+	if vsTextures > 0 {
+		ctx.VSSetShaderResources(0, make([]*_ID3D11ShaderResourceView, vsTextures))
+		ctx.VSSetSamplers(0, make([]*_ID3D11SamplerState, vsTextures))
+	}
+	if fsTextures > 0 {
+		ctx.PSSetShaderResources(0, make([]*_ID3D11ShaderResourceView, fsTextures))
+		ctx.PSSetSamplers(0, make([]*_ID3D11SamplerState, fsTextures))
+	}
 }

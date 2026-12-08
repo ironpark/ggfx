@@ -214,6 +214,8 @@ func TestFormatSize(t *testing.T) {
 		{"rgb32f", FormatRGB32F, 12},
 		{"rgba32f", FormatRGBA32F, 16},
 		{"rgba8 vertex", FormatRGBA8Vertex, 4},
+		{"r8", FormatR8, 1},
+		{"rgba16f", FormatRGBA16F, 8},
 		{"invalid 255", Format(255), 0},
 	}
 	for _, tc := range tests {
@@ -243,6 +245,8 @@ func TestFormatClasses(t *testing.T) {
 		{"rgb32f", FormatRGB32F, false, true},
 		{"rgba32f", FormatRGBA32F, false, true},
 		{"rgba8 vertex", FormatRGBA8Vertex, false, true},
+		{"r8", FormatR8, true, false},
+		{"rgba16f", FormatRGBA16F, true, false},
 		{"invalid 255", Format(255), false, false},
 	}
 	for _, tc := range tests {
@@ -291,6 +295,8 @@ func TestTextureDescValidate(t *testing.T) {
 		{name: "format bgra8", edit: func(d *TextureDesc) { d.Format = FormatBGRA8 }},
 		{name: "format rgbx8", edit: func(d *TextureDesc) { d.Format = FormatRGBX8 }},
 		{name: "format bgrx8", edit: func(d *TextureDesc) { d.Format = FormatBGRX8 }},
+		{name: "format r8", edit: func(d *TextureDesc) { d.Format = FormatR8 }},
+		{name: "format rgba16f", edit: func(d *TextureDesc) { d.Format = FormatRGBA16F }},
 		{name: "format r32f", edit: func(d *TextureDesc) { d.Format = FormatR32F }, field: "TextureDesc.Format"},
 		{name: "format rgba8 vertex", edit: func(d *TextureDesc) { d.Format = FormatRGBA8Vertex }, field: "TextureDesc.Format"},
 		{name: "format unknown", edit: func(d *TextureDesc) { d.Format = FormatUnknown }, field: "TextureDesc.Format"},
@@ -314,6 +320,95 @@ func TestTextureDescMaxBytes(t *testing.T) {
 	}
 	d := TextureDesc{Width: 8192, Height: 8193, Format: FormatRGBA8, Usage: UsageSampled}
 	expectError(t, d.Validate(), "TextureDesc.Height")
+}
+
+// TestTextureDescFormatBytes tests the 256 MiB limit with the bytes of each format.
+func TestTextureDescFormatBytes(t *testing.T) {
+	// 8192 x 4096 x 8 is exactly 268435456 bytes.
+	half := TextureDesc{Width: 8192, Height: 4096, Format: FormatRGBA16F, Usage: UsageSampled}
+	expectError(t, half.Validate(), "")
+	half.Height = 4097
+	expectError(t, half.Validate(), "TextureDesc.Width*Height*8")
+	r8 := TextureDesc{Width: 8192, Height: 8192, Format: FormatR8, Usage: UsageSampled}
+	expectError(t, r8.Validate(), "")
+}
+
+// validSampler returns a sampler that passes Validate.
+func validSampler() SamplerDesc {
+	return SamplerDesc{MaxLOD: 1000}
+}
+
+func TestSamplerDescValidate(t *testing.T) {
+	nan := float32(math.NaN())
+	inf := float32(math.Inf(1))
+	runEditCases(t, validSampler(), []editCase[SamplerDesc]{
+		{name: "base"},
+		{name: "wrap s clamp to border", edit: func(s *SamplerDesc) { s.WrapS = WrapClampToBorder }},
+		{name: "wrap t mirror repeat", edit: func(s *SamplerDesc) { s.WrapT = WrapMirrorRepeat }},
+		{name: "wrap r clamp to edge", edit: func(s *SamplerDesc) { s.WrapR = WrapClampToEdge }},
+		{name: "wrap s above largest", edit: func(s *SamplerDesc) { s.WrapS = WrapMirrorRepeat + 1 }, field: "SamplerDesc.WrapS"},
+		{name: "wrap t above largest", edit: func(s *SamplerDesc) { s.WrapT = 255 }, field: "SamplerDesc.WrapT"},
+		{name: "wrap r above largest", edit: func(s *SamplerDesc) { s.WrapR = 4 }, field: "SamplerDesc.WrapR"},
+		{name: "all filters linear", edit: func(s *SamplerDesc) {
+			s.MinFilter, s.MagFilter, s.MipFilter = FilterLinear, FilterLinear, FilterLinear
+		}},
+		{name: "min filter above linear", edit: func(s *SamplerDesc) { s.MinFilter = 2 }, field: "SamplerDesc.MinFilter"},
+		{name: "mag filter above linear", edit: func(s *SamplerDesc) { s.MagFilter = 2 }, field: "SamplerDesc.MagFilter"},
+		{name: "mip filter above linear", edit: func(s *SamplerDesc) { s.MipFilter = 2 }, field: "SamplerDesc.MipFilter"},
+		{name: "lod bias smallest", edit: func(s *SamplerDesc) { s.LODBias = -16 }},
+		{name: "lod bias largest", edit: func(s *SamplerDesc) { s.LODBias = 15.99 }},
+		{name: "lod bias below smallest", edit: func(s *SamplerDesc) { s.LODBias = -16.01 }, field: "SamplerDesc.LODBias"},
+		{name: "lod bias 16", edit: func(s *SamplerDesc) { s.LODBias = 16 }, field: "SamplerDesc.LODBias"},
+		{name: "lod bias nan", edit: func(s *SamplerDesc) { s.LODBias = nan }, field: "SamplerDesc.LODBias"},
+		{name: "min lod equal to max lod", edit: func(s *SamplerDesc) { s.MinLOD, s.MaxLOD = 2, 2 }},
+		{name: "min lod above max lod", edit: func(s *SamplerDesc) { s.MinLOD, s.MaxLOD = 3, 2 }, field: "SamplerDesc.MinLOD"},
+		{name: "min lod nan", edit: func(s *SamplerDesc) { s.MinLOD = nan }, field: "SamplerDesc.MinLOD"},
+		{name: "max lod infinite", edit: func(s *SamplerDesc) { s.MaxLOD = inf }, field: "SamplerDesc.MaxLOD"},
+		{name: "border color", edit: func(s *SamplerDesc) { s.Border = [4]float32{0.25, 0.5, 0.75, 1} }},
+		{name: "border nan", edit: func(s *SamplerDesc) { s.Border[2] = nan }, field: "SamplerDesc.Border"},
+	})
+}
+
+// sampledTexture is a texture that differs from the fakeTexture target of validDrawCall.
+type sampledTexture struct{ fakeTexture }
+
+// withTextures returns an edit that binds n vertex and fragment textures with valid samplers.
+func withTextures(n int) func(*DrawCall) {
+	return func(c *DrawCall) {
+		c.VSTextures = make([]TextureBinding, n)
+		c.FSTextures = make([]TextureBinding, n)
+		for i := range n {
+			c.VSTextures[i] = TextureBinding{Texture: sampledTexture{}, Sampler: validSampler()}
+			c.FSTextures[i] = TextureBinding{Texture: sampledTexture{}, Sampler: validSampler()}
+		}
+	}
+}
+
+func TestDrawCallTextures(t *testing.T) {
+	runEditCases(t, validDrawCall(), []editCase[DrawCall]{
+		{name: "one texture each stage", edit: withTextures(1)},
+		{name: "sixteen textures each stage", edit: withTextures(16)},
+		{name: "seventeen vertex textures", edit: func(c *DrawCall) {
+			withTextures(16)(c)
+			c.VSTextures = append(c.VSTextures, TextureBinding{})
+		}, field: "DrawCall.VSTextures"},
+		{name: "seventeen fragment textures", edit: func(c *DrawCall) {
+			withTextures(16)(c)
+			c.FSTextures = append(c.FSTextures, TextureBinding{})
+		}, field: "DrawCall.FSTextures"},
+		{name: "empty slot", edit: func(c *DrawCall) {
+			c.FSTextures = []TextureBinding{{}, {Texture: sampledTexture{}, Sampler: validSampler()}}
+		}},
+		{name: "empty slot with a bad sampler", edit: func(c *DrawCall) {
+			c.FSTextures = []TextureBinding{{Sampler: SamplerDesc{WrapS: 9}}}
+		}},
+		{name: "bad sampler", edit: func(c *DrawCall) {
+			c.FSTextures = []TextureBinding{{Texture: sampledTexture{}, Sampler: SamplerDesc{WrapS: 9}}}
+		}, field: "DrawCall.FSTextures[0].Sampler: gpu3d: SamplerDesc.WrapS"},
+		{name: "bad vertex sampler", edit: func(c *DrawCall) {
+			c.VSTextures = []TextureBinding{{}, {Texture: sampledTexture{}, Sampler: SamplerDesc{MinLOD: 2, MaxLOD: 1}}}
+		}, field: "DrawCall.VSTextures[1].Sampler: gpu3d: SamplerDesc.MinLOD"},
+	})
 }
 
 func TestAttributeValidate(t *testing.T) {

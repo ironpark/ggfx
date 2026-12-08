@@ -140,6 +140,7 @@ var formatRows = []row{
 	{31, "R32G32B32A32_FLOAT", FormatR32G32B32A32Float},
 	{64, "R8_UNORM", FormatR8Unorm},
 	{67, "R8G8B8A8_UNORM", FormatR8G8B8A8Unorm},
+	{94, "R16G16B16A16_FLOAT", FormatR16G16B16A16Float},
 	{134, "R8G8B8X8_UNORM", FormatR8G8B8X8Unorm},
 }
 

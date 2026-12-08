@@ -140,11 +140,11 @@ func bigVertexText() string {
 func TestShaderRecorded(t *testing.T) {
 	triVS, triFS, clearVS, clearFS := recordedShaders(t)
 
-	tri, err := translatePair(triVS, triFS)
+	tri, err := translatePair(triVS, triFS, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	clr, err := translatePair(clearVS, clearFS)
+	clr, err := translatePair(clearVS, clearFS, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -210,15 +210,15 @@ func TestShaderErrors(t *testing.T) {
 			return err
 		}, "limit", false},
 		{"wrong stages", func() error {
-			_, err := translatePair(triFS, triVS)
+			_, err := translatePair(triFS, triVS, nil, nil)
 			return err
 		}, "VERT", true},
 		{"constant input", func() error {
-			_, err := translatePair(triVS, constFS)
+			_, err := translatePair(triVS, constFS, nil, nil)
 			return err
 		}, "CONSTANT", true},
 		{"nil shaders", func() error {
-			_, err := translatePair(nil, nil)
+			_, err := translatePair(nil, nil, nil, nil)
 			return err
 		}, "nil", true},
 	}
@@ -248,12 +248,12 @@ func TestShaderDeterministic(t *testing.T) {
 		name   string
 		vs, fs *tgsi.Shader
 	}{{"triangle", triVS, triFS}, {"clear", clearVS, clearFS}} {
-		first, err := translatePair(c.vs, c.fs)
+		first, err := translatePair(c.vs, c.fs, nil, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for i := range 5 {
-			again, err := translatePair(c.vs, c.fs)
+			again, err := translatePair(c.vs, c.fs, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -300,7 +300,7 @@ func TestShaderTime(t *testing.T) {
 		t.Fatalf("%d registers, want 1000", registers)
 	}
 	start := time.Now()
-	pair, err := translatePair(vs, triFS)
+	pair, err := translatePair(vs, triFS, nil, nil)
 	elapsed := time.Since(start)
 	if err != nil {
 		t.Fatal(err)
@@ -309,5 +309,56 @@ func TestShaderTime(t *testing.T) {
 		elapsed, len(pair.vertexHLSL), len(pair.fragmentHLSL))
 	if elapsed >= 10*time.Second {
 		t.Fatalf("translatePair took %v, want less than 10s", elapsed)
+	}
+}
+
+// heapHLSL is the HLSL that naga writes for a fragment shader with sampler unit 0.
+const heapHLSL = `cbuffer fc : register(b0) { FSConst fc; }
+Texture2D<float4> tex0_ : register(t0);
+SamplerState nagaSamplerHeap[2048]: register(s0, space0);
+SamplerComparisonState nagaComparisonSamplerHeap[2048]: register(s0, space1);
+StructuredBuffer<uint> nagaGroup0SamplerIndexArray : register(t0, space255);
+static const SamplerState samp0_ = nagaSamplerHeap[nagaGroup0SamplerIndexArray[0]];
+Texture2D<float4> tex3_ : register(t3);
+static const SamplerState samp3_ = nagaSamplerHeap[nagaGroup0SamplerIndexArray[3]];
+
+float4 fs_main() : SV_Target0
+`
+
+// TestShaderSamplerRegisters verifies that each sampler of naga becomes a sampler of register s<N>,
+// and that no line of the sampler heap stays. Direct3D 11 has no sampler heap.
+func TestShaderSamplerRegisters(t *testing.T) {
+	got, err := rewriteSamplers(heapHLSL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `cbuffer fc : register(b0) { FSConst fc; }
+Texture2D<float4> tex0_ : register(t0);
+SamplerState samp0_ : register(s0);
+Texture2D<float4> tex3_ : register(t3);
+SamplerState samp3_ : register(s3);
+
+float4 fs_main() : SV_Target0
+`
+	if got != want {
+		t.Fatalf("rewriteSamplers:\n%s\nwant:\n%s", got, want)
+	}
+	compare := heapHLSL + "static const SamplerComparisonState samp1_ = nagaComparisonSamplerHeap[nagaGroup0SamplerIndexArray[1]];\n"
+	if _, err := rewriteSamplers(compare); err == nil || err.Error() != "the HLSL text keeps a sampler heap" {
+		t.Fatalf("comparison sampler: error %v, want the heap error", err)
+	}
+
+	unit3 := strings.NewReplacer("SAMP[0]", "SAMP[3]", "SVIEW[0]", "SVIEW[3]").Replace(texFS)
+	pair, err := translatePair(mustParseShader(t, drawVS), mustParseShader(t, unit3), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{"Texture2D<float4> tex3_ : register(t3);", "SamplerState samp3_ : register(s3);"} {
+		if !strings.Contains(pair.fragmentHLSL, line) {
+			t.Errorf("fragment HLSL lacks %q:\n%s", line, pair.fragmentHLSL)
+		}
+	}
+	if strings.Contains(pair.fragmentHLSL, "SamplerHeap") || strings.Contains(pair.vertexHLSL, "SamplerHeap") {
+		t.Errorf("the HLSL keeps a sampler heap:\n%s", pair.fragmentHLSL)
 	}
 }

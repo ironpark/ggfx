@@ -179,7 +179,7 @@ func TestCapsMaskBits(t *testing.T) {
 		off  int
 		want []uint32
 	}{
-		{"sampler", 4, []uint32{1, 2, 67, 134}},
+		{"sampler", 4, []uint32{1, 2, 64, 67, 94, 134}},
 		{"render", 68, []uint32{1, 2, 67, 134}},
 		{"depthstencil", 132, []uint32{18, 19, 20, 21}},
 		{"vertexbuffer", 196, []uint32{28, 29, 30, 31, 67}},
@@ -193,11 +193,14 @@ func TestCapsMaskBits(t *testing.T) {
 
 func TestCapsFormatsAccepted(t *testing.T) {
 	_, v2 := Caps("ggfx")
-	for _, off := range []int{4, 68} { // sampler and render masks
-		for _, f := range maskFormats(t, v2, off) {
-			if _, ok := colorFormat(f); !ok {
-				t.Errorf("format %d of the mask at offset %d is not accepted by colorFormat", f, off)
-			}
+	for _, f := range maskFormats(t, v2, 4) { // sampler mask
+		if _, ok := textureFormat(f); !ok {
+			t.Errorf("format %d of the sampler mask is not accepted by textureFormat", f)
+		}
+	}
+	for _, f := range maskFormats(t, v2, 68) { // render mask
+		if _, ok := colorFormat(f); !ok {
+			t.Errorf("format %d of the render mask is not accepted by colorFormat", f)
 		}
 	}
 	for _, f := range maskFormats(t, v2, 196) { // vertexbuffer mask
@@ -378,6 +381,10 @@ func TestLimitedRecordings(t *testing.T) {
 			map[uint8]int{1: 9, 2: 8, 4: 1, 5: 1, 6: 1, 7: 1, 8: 5, 11: 5, 12: 10, 14: 1, 15: 1, 22: 1, 28: 2, 29: 1, 31: 2},
 			map[uint8]int{1: 2, 2: 2, 3: 1, 4: 2, 5: 1, 8: 1},
 			map[uint32]int{1: 1, 2: 3, 4: 17, 5: 3, 6: 2, 7: 36, 8: 1, 9: 1}},
+		{"texture.stream",
+			map[uint8]int{1: 19, 2: 4, 4: 1, 5: 1, 6: 13, 7: 1, 8: 13, 10: 13, 14: 1, 18: 13, 22: 1, 28: 1, 29: 1, 31: 6},
+			map[uint8]int{1: 1, 2: 1, 3: 1, 4: 4, 5: 1, 6: 4, 7: 6, 8: 1},
+			map[uint32]int{1: 1, 2: 18, 4: 1, 5: 17, 6: 1, 7: 7, 8: 1, 9: 1}},
 	}
 	for _, tt := range tests {
 		path := limitedDir + "/" + tt.file

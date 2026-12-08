@@ -51,10 +51,8 @@ type wordRule struct{ min, max int }
 // The decoder accepts each of them and verifies only the word count.
 var ignoredCommands = map[uint8]wordRule{
 	proto.CmdNop:                         {0, anyWords},
-	proto.CmdSetSamplerViews:             {2, anyWords},
 	proto.CmdSetStencilRef:               {1, 1},
 	proto.CmdSetBlendColor:               {4, 4},
-	proto.CmdBindSamplerStates:           {2, anyWords},
 	proto.CmdSetPolygonStipple:           {32, 32},
 	proto.CmdSetClipState:                {32, 32},
 	proto.CmdSetTessState:                {6, 6},
@@ -296,8 +294,8 @@ func (d *Decoder) command(cmd, obj uint8, args []uint32) (bool, error) {
 	return false, d.stateCommand(cmd, obj, args)
 }
 
-// stateCommand runs a command that sets the framebuffer, a viewport, a scissor, the draw state, or an
-// object. Every other command is not supported.
+// stateCommand runs a command that sets the framebuffer, a viewport, a scissor, the draw state, the
+// sampler slots, or an object. Every other command is not supported.
 func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 	switch cmd {
 	case proto.CmdSetFramebufferState:
@@ -316,6 +314,10 @@ func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 		return d.setConstantBuffer(args)
 	case proto.CmdSetSampleMask:
 		return d.setSampleMask(args)
+	case proto.CmdSetSamplerViews:
+		return d.ctx.cur().setSamplerViews(args)
+	case proto.CmdBindSamplerStates:
+		return d.ctx.cur().bindSamplerStates(args)
 	case proto.CmdDrawVBO:
 		return d.drawVBO(args)
 	case proto.CmdCreateObject, proto.CmdBindObject, proto.CmdDestroyObject, proto.CmdBindShader,

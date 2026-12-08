@@ -36,6 +36,7 @@ var decoderRecordings = []string{
 	"testdata/limited/clear.stream",
 	"testdata/limited/triangle.stream",
 	"testdata/limited/scene.stream",
+	"testdata/limited/texture.stream",
 }
 
 // clearColor is the color of the recorded clear.
@@ -394,6 +395,22 @@ func TestDecoderClearSurfaceRules(t *testing.T) {
 			text:  "does not match the resource format",
 		},
 		{
+			name: "R8 texture",
+			setup: func(tt *testing.T, d *Decoder) {
+				mustCreateResource(tt, d, texArgs(1, proto.FormatR8Unorm, 8, 8))
+			},
+			surf: surfaceCmd(1, 1, proto.FormatR8Unorm),
+			text: "format 64 is not a render target format",
+		},
+		{
+			name: "R16G16B16A16_FLOAT texture",
+			setup: func(tt *testing.T, d *Decoder) {
+				mustCreateResource(tt, d, texArgs(1, proto.FormatR16G16B16A16Float, 8, 8))
+			},
+			surf: surfaceCmd(1, 1, proto.FormatR16G16B16A16Float),
+			text: "format 94 is not a render target format",
+		},
+		{
 			name: "depth record",
 			setup: func(tt *testing.T, d *Decoder) {
 				mustCreateResource(tt, d, depthArgs(1, 8, 8))
@@ -450,10 +467,8 @@ func TestDecoderNoOpCounts(t *testing.T) {
 		bad []int
 	}{
 		{proto.CmdNop, []int{0, 3}, nil},
-		{proto.CmdSetSamplerViews, []int{2, 5}, []int{0, 1}},
 		{proto.CmdSetStencilRef, []int{1}, []int{0, 2}},
 		{proto.CmdSetBlendColor, []int{4}, []int{3, 5}},
-		{proto.CmdBindSamplerStates, []int{2, 4}, []int{1}},
 		{proto.CmdSetPolygonStipple, []int{32}, []int{31, 33}},
 		{proto.CmdSetClipState, []int{32}, []int{31}},
 		{proto.CmdSetSampleMask, []int{1}, []int{2}},
@@ -612,7 +627,7 @@ func FuzzDecoder(f *testing.F) {
 			f.Add(wordsToBytes(words))
 		}
 	}
-	for _, words := range drawSeeds() {
+	for _, words := range append(drawSeeds(), textureSeeds()...) {
 		f.Add(wordsToBytes(words))
 	}
 	f.Fuzz(func(t *testing.T, data []byte) {
@@ -626,6 +641,7 @@ func FuzzDecoder(f *testing.F) {
 			texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64),
 			bufArgs(2, 96),
 			bufArgs(3, 12),
+			texArgs(8, proto.FormatR8G8B8A8Unorm, 4, 4),
 		} {
 			if err := dec.CreateResource(a); err != nil {
 				t.Fatal(err)

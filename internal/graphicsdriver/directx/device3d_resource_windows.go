@@ -49,7 +49,8 @@ type texture3D struct {
 	dev  *Device3D
 	desc gpu3d.TextureDesc
 	tex  *_ID3D11Texture2D
-	rtv  *_ID3D11RenderTargetView // nil unless the texture is a render target
+	rtv  *_ID3D11RenderTargetView   // nil unless the texture is a render target
+	srv  *_ID3D11ShaderResourceView // nil unless the texture is sampled
 }
 
 // ready returns an error when the device is closed or removed.
@@ -162,6 +163,10 @@ func dxgiTextureFormat(f gpu3d.Format) (_DXGI_FORMAT, bool) {
 		return _DXGI_FORMAT_R8G8B8A8_UNORM, true
 	case gpu3d.FormatBGRA8, gpu3d.FormatBGRX8:
 		return _DXGI_FORMAT_B8G8R8A8_UNORM, true
+	case gpu3d.FormatR8:
+		return _DXGI_FORMAT_R8_UNORM, true
+	case gpu3d.FormatRGBA16F:
+		return _DXGI_FORMAT_R16G16B16A16_FLOAT, true
 	}
 	return _DXGI_FORMAT_UNKNOWN, false
 }
@@ -209,10 +214,10 @@ func (d *Device3D) NewTexture(desc gpu3d.TextureDesc) (gpu3d.Texture, error) {
 	var initial *_D3D11_SUBRESOURCE_DATA
 	var zero []byte
 	if !isTarget {
-		zero = make([]byte, desc.Width*desc.Height*4)
+		zero = make([]byte, desc.Width*desc.Height*desc.Format.Size())
 		initial = &_D3D11_SUBRESOURCE_DATA{
 			pSysMem:     unsafe.Pointer(&zero[0]),
-			SysMemPitch: uint32(desc.Width * 4),
+			SysMemPitch: uint32(desc.Width * desc.Format.Size()),
 		}
 	}
 	tex, err := d.device.CreateTexture2D(&_D3D11_TEXTURE2D_DESC{
@@ -240,6 +245,15 @@ func (d *Device3D) NewTexture(desc gpu3d.TextureDesc) (gpu3d.Texture, error) {
 		t.rtv = rtv
 		d.context.ClearRenderTargetView(rtv, &[4]float32{})
 	}
+	if desc.Usage&gpu3d.UsageSampled != 0 {
+		// A view without a description covers the one level with the format of the texture.
+		srv, err := d.device.CreateShaderResourceView(unsafe.Pointer(tex), nil)
+		if err != nil {
+			t.Close()
+			return nil, err
+		}
+		t.srv = srv
+	}
 	return t, nil
 }
 
@@ -256,11 +270,12 @@ func (t *texture3D) Update(r image.Rectangle, p []byte, stride int) error {
 		return fmt.Errorf("directx: update rectangle %v is outside the %v texture", r, t.bounds())
 	}
 	w, h := r.Dx(), r.Dy()
-	if stride < 4*w || stride > maxUpdateStride {
-		return fmt.Errorf("directx: update stride %d is outside %d to %d", stride, 4*w, maxUpdateStride)
+	row := w * t.desc.Format.Size() // bytes of the texels of one row
+	if stride < row || stride > maxUpdateStride {
+		return fmt.Errorf("directx: update stride %d is outside %d to %d", stride, row, maxUpdateStride)
 	}
 	// The int64 values hold the largest stride times the largest row count.
-	need := int64(stride)*int64(h-1) + int64(4*w)
+	need := int64(stride)*int64(h-1) + int64(row)
 	if int64(len(p)) < need {
 		return fmt.Errorf("directx: update data has %d bytes, needs %d", len(p), need)
 	}
@@ -295,8 +310,9 @@ func (t *texture3D) Read(r image.Rectangle, stride int) ([]byte, error) {
 		return nil, fmt.Errorf("directx: read rectangle %v is outside the %v texture", r, t.bounds())
 	}
 	w, h := r.Dx(), r.Dy()
-	if stride < 4*w {
-		return nil, fmt.Errorf("directx: read stride %d is less than %d", stride, 4*w)
+	row := w * t.desc.Format.Size() // bytes of the texels of one row
+	if stride < row {
+		return nil, fmt.Errorf("directx: read stride %d is less than %d", stride, row)
 	}
 	// The division cannot overflow, and it keeps stride*h at or below the limit.
 	if stride > maxReadBytes/h {
@@ -330,10 +346,10 @@ func (t *texture3D) Read(r image.Rectangle, stride int) ([]byte, error) {
 
 	rowPitch := int(mapped.RowPitch)
 	// The last row ends with its texels, so the mapped slice needs no padding after it.
-	src := unsafe.Slice((*byte)(mapped.pData), rowPitch*(h-1)+4*w)
+	src := unsafe.Slice((*byte)(mapped.pData), rowPitch*(h-1)+row)
 	out := make([]byte, stride*h)
 	for y := 0; y < h; y++ {
-		copy(out[y*stride:y*stride+4*w], src[y*rowPitch:y*rowPitch+4*w])
+		copy(out[y*stride:y*stride+row], src[y*rowPitch:y*rowPitch+row])
 	}
 	if unusedAlpha(t.desc.Format) {
 		for y := 0; y < h; y++ {
@@ -345,8 +361,12 @@ func (t *texture3D) Read(r image.Rectangle, stride int) ([]byte, error) {
 	return out, nil
 }
 
-// Close releases the render target view and the texture. A second call does nothing.
+// Close releases the views and the texture. A second call does nothing.
 func (t *texture3D) Close() {
+	if t.srv != nil {
+		t.srv.Release()
+		t.srv = nil
+	}
 	if t.rtv != nil {
 		t.rtv.Release()
 		t.rtv = nil

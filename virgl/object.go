@@ -96,12 +96,6 @@ type vertexElementsObject struct{ elements []vertexElement }
 // surfaceObject is a SURFACE object. The level and layers words hold a texture surface.
 type surfaceObject struct{ resource, format, level, layers uint32 }
 
-// samplerViewObject is a SAMPLER_VIEW object. The decoder keeps none of its state.
-type samplerViewObject struct{}
-
-// samplerStateObject is a SAMPLER_STATE object. The decoder keeps none of its state.
-type samplerStateObject struct{}
-
 // objectCounts holds the share of the decoder limits that the stored objects use. The counts of a
 // decoder also add to the counts of its family, which hold the family limits.
 type objectCounts struct {
@@ -163,10 +157,11 @@ type subContext struct {
 	viewportSet                            bool                          // SET_VIEWPORT_STATE has set viewport 0
 	scissor                                image.Rectangle               // scissor 0, kept when scissorSet is true
 	scissorSet                             bool
-	vertexBuffers                          []vertexBufferBinding // SET_VERTEX_BUFFERS, indexed by buffer
-	indexBuffer                            indexBufferBinding    // SET_INDEX_BUFFER
-	constants                              [2][]byte             // vertex and fragment constants
-	sampleMask                             uint32                // SET_SAMPLE_MASK, all ones until it is set
+	vertexBuffers                          []vertexBufferBinding      // SET_VERTEX_BUFFERS, indexed by buffer
+	indexBuffer                            indexBufferBinding         // SET_INDEX_BUFFER
+	constants                              [2][]byte                  // vertex and fragment constants
+	views, samplers                        [2][maxSamplerSlots]uint32 // view and sampler state handles by stage and slot, 0 is none
+	sampleMask                             uint32                     // SET_SAMPLE_MASK, all ones until it is set
 }
 
 // contextTable holds the sub-contexts of one decoder, the current one, and the totals of the decoder.
@@ -370,12 +365,20 @@ func decodeObject(obj uint8, args []uint32) (any, error) {
 		if len(args) != samplerViewWords {
 			return nil, countError(name, args, samplerViewWords)
 		}
-		return samplerViewObject{}, nil
+		v := decodeSamplerView(args)
+		if err := v.validate(args[0]); err != nil {
+			return nil, err
+		}
+		return v, nil
 	case proto.ObjectSamplerState:
 		if len(args) != samplerStateWords {
 			return nil, countError(name, args, samplerStateWords)
 		}
-		return samplerStateObject{}, nil
+		s := decodeSamplerState(args)
+		if err := s.validate(args[0]); err != nil {
+			return nil, err
+		}
+		return s, nil
 	case proto.ObjectVertexElements:
 		ve, err := decodeVertexElements(args)
 		if err != nil {
@@ -706,7 +709,7 @@ func (c *subContext) destroyObject(obj uint8, args []uint32) error {
 	return nil
 }
 
-// unbind clears each bound slot and each shader stage that hold handle.
+// unbind clears each bound slot, each shader stage, and each view and sampler slot that hold handle.
 func (c *subContext) unbind(handle uint32) {
 	for _, obj := range []uint8{proto.ObjectBlend, proto.ObjectRasterizer, proto.ObjectDSA, proto.ObjectVertexElements} {
 		if slot := c.bindSlot(obj); *slot == handle {
@@ -716,6 +719,15 @@ func (c *subContext) unbind(handle uint32) {
 	for i, h := range c.shaders {
 		if h == handle {
 			c.shaders[i] = 0
+		}
+	}
+	for _, slots := range []*[2][maxSamplerSlots]uint32{&c.views, &c.samplers} {
+		for stage := range slots {
+			for i, h := range slots[stage] {
+				if h == handle {
+					slots[stage][i] = 0
+				}
+			}
 		}
 	}
 }

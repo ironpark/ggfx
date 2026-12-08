@@ -152,6 +152,9 @@ func TestSiblingRecordings(t *testing.T) {
 		"testdata/limited/scene.stream": func(t *testing.T, _ string, got []byte, want [][]byte) {
 			verifyDrawReplies(t, got, want, d.AdapterName())
 		},
+		"testdata/limited/texture.stream": func(t *testing.T, _ string, got []byte, want [][]byte) {
+			verifyTextureReplies(t, got, want, d.AdapterName())
+		},
 	}
 	if len(verifiers) != len(decoderRecordings) {
 		t.Fatalf("%d verifiers for %d recordings", len(verifiers), len(decoderRecordings))

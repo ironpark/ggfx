@@ -178,7 +178,10 @@ const (
 type _D3D11_FILTER int32
 
 const (
-	_D3D11_FILTER_MIN_MAG_MIP_POINT _D3D11_FILTER = 0
+	_D3D11_FILTER_MIN_MAG_MIP_POINT              _D3D11_FILTER = 0
+	_D3D11_FILTER_MIN_MAG_POINT_MIP_LINEAR       _D3D11_FILTER = 0x1
+	_D3D11_FILTER_MIN_POINT_MAG_LINEAR_MIP_POINT _D3D11_FILTER = 0x4
+	_D3D11_FILTER_MIN_LINEAR_MAG_MIP_POINT       _D3D11_FILTER = 0x10
 )
 
 type _D3D11_INPUT_CLASSIFICATION int32
@@ -1294,6 +1297,28 @@ func (i *_ID3D11DeviceContext) VSSetConstantBuffers(startSlot uint32, constantBu
 		uintptr(startSlot), uintptr(len(constantBuffers)), uintptr(unsafe.Pointer(ppConstantBuffers)),
 		0, 0)
 	runtime.KeepAlive(constantBuffers)
+}
+
+func (i *_ID3D11DeviceContext) VSSetSamplers(startSlot uint32, samplers []*_ID3D11SamplerState) {
+	var ppSamplers **_ID3D11SamplerState
+	if len(samplers) > 0 {
+		ppSamplers = &samplers[0]
+	}
+	_, _, _ = syscall.Syscall6(i.vtbl.VSSetSamplers, 4, uintptr(unsafe.Pointer(i)),
+		uintptr(startSlot), uintptr(len(samplers)), uintptr(unsafe.Pointer(ppSamplers)),
+		0, 0)
+	runtime.KeepAlive(samplers)
+}
+
+func (i *_ID3D11DeviceContext) VSSetShaderResources(startSlot uint32, shaderResourceViews []*_ID3D11ShaderResourceView) {
+	var ppShaderResourceViews **_ID3D11ShaderResourceView
+	if len(shaderResourceViews) > 0 {
+		ppShaderResourceViews = &shaderResourceViews[0]
+	}
+	_, _, _ = syscall.Syscall6(i.vtbl.VSSetShaderResources, 4, uintptr(unsafe.Pointer(i)),
+		uintptr(startSlot), uintptr(len(shaderResourceViews)), uintptr(unsafe.Pointer(ppShaderResourceViews)),
+		0, 0)
+	runtime.KeepAlive(shaderResourceViews)
 }
 
 func (i *_ID3D11DeviceContext) VSSetShader(pVertexShader *_ID3D11VertexShader, classInstances []*_ID3D11ClassInstance) {

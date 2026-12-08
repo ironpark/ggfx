@@ -18,7 +18,9 @@
 # Usage: RUNGV=<rungv program> [GVX_CACHE_DIR=<layer cache>] [CAPS=<caps file>] run.sh [DEST_DIR]
 # DEST_DIR defaults to the virgl/testdata directory, the parent of this directory.
 # The script copies clear.stream, triangle.stream, triangle.txt, and llvmpipe.txt to DEST_DIR.
-# It also copies scene.stream, scene.txt, and scene_llvmpipe.txt when the guest made them.
+# It also copies scene.stream, scene.txt, scene_llvmpipe.txt, texture.stream, texture.txt,
+# texture_llvmpipe.txt, probe.stream, and probe.txt when the guest made them.
+# CAPS applies to every run except the probe, which gets the capsets of virgl_test_server.
 # It keeps clear.txt in the work directory, which it prints.
 
 set -uo pipefail
@@ -29,7 +31,7 @@ dest=${1:-$(cd "$here/.." && pwd)} || exit 1
 
 work=$(mktemp -d) || exit 1
 mkdir -p "$work/out" "$dest" || exit 1
-cp "$here/guest.sh" "$here/triangle.c" "$work/" || exit 1
+cp "$here/guest.sh" "$here/triangle.c" "$here/probe.c" "$work/" || exit 1
 (cd "$here" && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$work/recorder" .) ||
 	{ echo "run.sh: build of the recorder failed" >&2; exit 1; }
 if [ -n "${CAPS:-}" ]; then
@@ -63,7 +65,7 @@ fi
 for f in clear.stream triangle.stream triangle.txt llvmpipe.txt; do
 	cp "$work/out/$f" "$dest/$f" || exit 1
 done
-for f in scene.stream scene.txt scene_llvmpipe.txt; do
+for f in scene.stream scene.txt scene_llvmpipe.txt texture.stream texture.txt texture_llvmpipe.txt probe.stream probe.txt; do
 	if [ -f "$work/out/$f" ]; then
 		cp "$work/out/$f" "$dest/$f" || exit 1
 	fi

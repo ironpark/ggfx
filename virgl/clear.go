@@ -89,7 +89,11 @@ func (d *Decoder) colorSurface(handle uint32) (gpu3d.Texture, *resource, error) 
 		return nil, nil, fmt.Errorf("virgl: SURFACE handle %d: resource %d: layers %d, want 0",
 			handle, surf.resource, surf.layers)
 	}
-	if _, ok := colorFormat(surf.format); !ok || surf.format != res.args.Format {
+	if _, ok := colorFormat(surf.format); !ok {
+		return nil, nil, fmt.Errorf("virgl: SURFACE handle %d: resource %d: format %d is not a render target format",
+			handle, surf.resource, surf.format)
+	}
+	if surf.format != res.args.Format {
 		return nil, nil, fmt.Errorf("virgl: SURFACE handle %d: resource %d: format %d does not match the resource format %d",
 			handle, surf.resource, surf.format, res.args.Format)
 	}

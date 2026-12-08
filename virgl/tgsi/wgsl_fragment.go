@@ -22,8 +22,9 @@ import (
 // FragmentWGSL writes the WGSL text of a fragment shader. The linked inputs of s must equal
 // l.Fragment. The input structure holds every varying of the vertex shader, also the unread ones.
 // Direct3D 11 needs the same register order in both stages up to the last register that
-// the pixel shader reads, so the two structures must list the same varyings.
-func FragmentWGSL(s *Shader, l Linkage) (string, error) {
+// the pixel shader reads, so the two structures must list the same varyings. Element u of views is
+// the swizzle of the sampler view at unit u. A unit without an element keeps each component.
+func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	if err := requireStage(s, false, "FragmentWGSL"); err != nil {
 		return "", err
 	}
@@ -31,6 +32,9 @@ func FragmentWGSL(s *Shader, l Linkage) (string, error) {
 		return "", err
 	}
 	if err := validateFragmentProperties(s); err != nil {
+		return "", err
+	}
+	if err := validateSamplers(s, views); err != nil {
 		return "", err
 	}
 	if err := validateFragmentInputs(s); err != nil {
@@ -46,7 +50,7 @@ func FragmentWGSL(s *Shader, l Linkage) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	code, err := codeText(s, "fc")
+	code, err := codeText(s, "fc", views)
 	if err != nil {
 		return "", err
 	}
@@ -58,6 +62,7 @@ func FragmentWGSL(s *Shader, l Linkage) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "struct FSConst { c: array<vec4<f32>, %d> }\n", ConstCount(s))
 	b.WriteString("@group(0) @binding(0) var<uniform> fc: FSConst;\n")
+	b.WriteString(samplerText(s))
 	b.WriteString(inputStruct)
 	fmt.Fprintf(&b, "@fragment fn fs_main(%s) -> @location(0) vec4<f32> {\n", param)
 	b.WriteString(fsInputLets(s, l))

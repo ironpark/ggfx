@@ -31,11 +31,12 @@ type Device3D struct {
 	context *_ID3D11DeviceContext
 	name    string
 
-	// rasterizers, blends, and depthStencils cache the states by value. Each cache holds at most
+	// rasterizers, blends, depthStencils, and samplers cache the states by value. Each cache holds at most
 	// maxStateCache objects.
 	rasterizers   map[_D3D11_RASTERIZER_DESC]*_ID3D11RasterizerState
 	blends        map[_D3D11_BLEND_DESC]*_ID3D11BlendState
 	depthStencils map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState
+	samplers      map[_D3D11_SAMPLER_DESC]*_ID3D11SamplerState
 
 	// vsConstants and fsConstants are the constant buffers of the vertex and pixel stages.
 	vsConstants constantBuffer3D
@@ -98,6 +99,7 @@ func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
 		rasterizers:   map[_D3D11_RASTERIZER_DESC]*_ID3D11RasterizerState{},
 		blends:        map[_D3D11_BLEND_DESC]*_ID3D11BlendState{},
 		depthStencils: map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState{},
+		samplers:      map[_D3D11_SAMPLER_DESC]*_ID3D11SamplerState{},
 	}, nil
 }
 

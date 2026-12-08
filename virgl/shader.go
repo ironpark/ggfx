@@ -15,7 +15,10 @@
 package virgl
 
 import (
+	"errors"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"github.com/gogpu/naga/backend"
 	"github.com/gogpu/naga/hlsl"
@@ -40,17 +43,18 @@ type shaderPair struct {
 // nagaTranslate runs the naga calls of compileHLSL. A test replaces it to force a panic.
 var nagaTranslate = translateNaga
 
-// translatePair links vs and fs, writes the WGSL of both stages, and translates them to HLSL.
-func translatePair(vs, fs *tgsi.Shader) (shaderPair, error) {
+// translatePair links vs and fs, writes the WGSL of both stages, and translates them to HLSL. Element u
+// of vsViews and fsViews is the swizzle of the view at sampler unit u of the stage.
+func translatePair(vs, fs *tgsi.Shader, vsViews, fsViews []tgsi.Swizzle) (shaderPair, error) {
 	l, err := tgsi.LinkStages(vs, fs)
 	if err != nil {
 		return shaderPair{}, fmt.Errorf("virgl: shader: %w", err)
 	}
-	vsSrc, err := tgsi.VertexWGSL(vs, l)
+	vsSrc, err := tgsi.VertexWGSL(vs, l, vsViews...)
 	if err != nil {
 		return shaderPair{}, fmt.Errorf("virgl: shader: %w", err)
 	}
-	fsSrc, err := tgsi.FragmentWGSL(fs, l)
+	fsSrc, err := tgsi.FragmentWGSL(fs, l, fsViews...)
 	if err != nil {
 		return shaderPair{}, fmt.Errorf("virgl: shader: %w", err)
 	}
@@ -98,7 +102,7 @@ func compileHLSL(src string, stage ir.ShaderStage, entry string) (text, name str
 }
 
 // translateNaga parses, validates, and writes HLSL for one WGSL stage. It returns the text and
-// the names of the entry points.
+// the names of the entry points. The texture and the sampler of sampler unit u use register u.
 func translateNaga(src string, stage ir.ShaderStage, entry string) (string, map[string]string, error) {
 	m, _, err := wgsl.Parse(src, wgsl.ParseOptions{})
 	if err != nil {
@@ -109,12 +113,52 @@ func translateNaga(src string, stage ir.ShaderStage, entry string) (string, map[
 	}
 	o := hlsl.DefaultOptions()
 	o.ShaderModel = backend.ShaderModel{Major: 5, Minor: 0}
-	o.BindingMap = map[ir.ResourceBinding]hlsl.BindTarget{{Group: 0, Binding: 0}: {Register: 0}}
+	o.BindingMap = shaderBindings()
 	o.FakeMissingBindings = true
 	o.EntryPoint = &backend.EntryPointSelector{Stage: stage, Name: entry}
 	text, info, err := hlsl.Compile(m, o)
 	if err != nil {
 		return "", nil, err
 	}
+	text, err = rewriteSamplers(text)
+	if err != nil {
+		return "", nil, err
+	}
 	return text, info.EntryPointNames, nil
+}
+
+// shaderBindings maps the constant buffer of binding 0 to register 0. It maps the texture and the
+// sampler of each sampler unit u to register u.
+func shaderBindings() map[ir.ResourceBinding]hlsl.BindTarget {
+	m := map[ir.ResourceBinding]hlsl.BindTarget{{Group: 0, Binding: 0}: {Register: 0}}
+	for u := range tgsi.MaxSamplerUnits {
+		m[ir.ResourceBinding{Group: 0, Binding: tgsi.TextureBinding(u)}] = hlsl.BindTarget{Register: uint32(u)}
+		m[ir.ResourceBinding{Group: 0, Binding: tgsi.SamplerBinding(u)}] = hlsl.BindTarget{Register: uint32(u)}
+	}
+	return m
+}
+
+// Lines of the sampler heap of naga. naga reads each sampler from a heap through an index buffer, as
+// Direct3D 12 does. Direct3D 11 has no sampler heap, so rewriteSamplers binds each sampler to a register.
+var (
+	heapLines    = regexp.MustCompile(`(?m)^(SamplerState nagaSamplerHeap|SamplerComparisonState nagaComparisonSamplerHeap)\[\d+\]: register\(s\d+, space\d+\);\n`)
+	indexLines   = regexp.MustCompile(`(?m)^StructuredBuffer<uint> \w*SamplerIndexArray\w* : register\(t\d+, space\d+\);\n`)
+	samplerLines = regexp.MustCompile(`(?m)^static const SamplerState (\w+) = nagaSamplerHeap\[\w+\[(\d+)\]\];$`)
+)
+
+// errSamplerHeap is the error for a sampler heap that rewriteSamplers cannot remove. compileHLSL adds
+// the prefix of the package.
+var errSamplerHeap = errors.New("the HLSL text keeps a sampler heap")
+
+// rewriteSamplers removes the sampler heap from the HLSL text of naga. Each sampler that reads index N
+// of the heap becomes a sampler of register sN. A comparison sampler keeps its heap, so the function
+// fails for it.
+func rewriteSamplers(text string) (string, error) {
+	text = heapLines.ReplaceAllString(text, "")
+	text = indexLines.ReplaceAllString(text, "")
+	text = samplerLines.ReplaceAllString(text, "SamplerState $1 : register(s$2);")
+	if strings.Contains(text, "SamplerHeap") || strings.Contains(text, "SamplerIndexArray") {
+		return "", errSamplerHeap
+	}
+	return text, nil
 }
