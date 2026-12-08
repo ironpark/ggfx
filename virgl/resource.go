@@ -37,15 +37,17 @@ const (
 type resourceKind uint8
 
 const (
-	kindBuffer  resourceKind = iota // bytes in Go memory and a GPU buffer
-	kindTexture                     // a color texture with a GPU object
-	kindDepth                       // a depth record without a GPU object
+	kindBuffer       resourceKind = iota // bytes in Go memory and a GPU buffer
+	kindTexture                          // a color texture with a GPU object
+	kindDepth                            // a depth record without a GPU object
+	kindDepthTexture                     // a depth and stencil texture with a GPU object
 )
 
-// resource is one guest resource: a buffer, a color texture, or a depth record without a GPU object.
+// resource is one guest resource: a buffer, a color texture, a depth texture, or a depth record without
+// a GPU object.
 type resource struct {
 	args vtest.ResourceArgs
-	kind resourceKind // kindBuffer, kindTexture, kindDepth
+	kind resourceKind // kindBuffer, kindTexture, kindDepth, kindDepthTexture
 	data []byte       // the bytes of a buffer
 	buf  gpu3d.Buffer // nil before the first use
 	tex  gpu3d.Texture
@@ -101,6 +103,17 @@ func (t *resourceTable) create(a vtest.ResourceArgs) error {
 		})
 		if err != nil {
 			return fmt.Errorf("virgl: resource %d: new texture: %w", a.Handle, err)
+		}
+		r.tex = tex
+	case kindDepthTexture:
+		tex, err := t.dev.NewTexture(gpu3d.TextureDesc{
+			Width:  int(a.Width),
+			Height: int(a.Height),
+			Format: gpu3d.FormatD24S8,
+			Usage:  depthUsage(a.Bind),
+		})
+		if err != nil {
+			return fmt.Errorf("virgl: resource %d: new depth texture: %w", a.Handle, err)
 		}
 		r.tex = tex
 	}
@@ -208,6 +221,34 @@ func (t *resourceTable) colorTexture(handle uint32) (gpu3d.Texture, *resource, e
 	return r.tex, r, nil
 }
 
+// depthResource returns the record of a depth resource and its GPU texture. The texture is nil for a
+// depth record.
+func (t *resourceTable) depthResource(handle uint32) (gpu3d.Texture, *resource, error) {
+	r, err := t.lookup(handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	if r.kind != kindDepth && r.kind != kindDepthTexture {
+		return nil, nil, fmt.Errorf("virgl: resource %d: not a depth resource", handle)
+	}
+	return r.tex, r, nil
+}
+
+// sampledTexture returns the GPU texture and the record of a color texture or a depth texture.
+func (t *resourceTable) sampledTexture(handle uint32) (gpu3d.Texture, *resource, error) {
+	r, err := t.lookup(handle)
+	if err != nil {
+		return nil, nil, err
+	}
+	switch r.kind {
+	case kindTexture, kindDepthTexture:
+		return r.tex, r, nil
+	case kindDepth:
+		return nil, nil, fmt.Errorf("virgl: resource %d: depth record has no GPU object", handle)
+	}
+	return nil, nil, fmt.Errorf("virgl: resource %d: not a color texture or a depth texture", handle)
+}
+
 // close closes every GPU object and empties the table. A second call does nothing.
 func (t *resourceTable) close() {
 	for _, r := range t.items {
@@ -217,7 +258,8 @@ func (t *resourceTable) close() {
 	t.total = 0
 }
 
-// transferRecord returns the record of a transfer. It rejects an unknown handle, a depth record, and a level other than 0.
+// transferRecord returns the record of a transfer. It rejects an unknown handle, a depth record, a depth
+// texture, and a level other than 0.
 func (t *resourceTable) transferRecord(x vtest.Transfer) (*resource, error) {
 	r, err := t.lookup(x.Handle)
 	if err != nil {
@@ -225,6 +267,9 @@ func (t *resourceTable) transferRecord(x vtest.Transfer) (*resource, error) {
 	}
 	if r.kind == kindDepth {
 		return nil, fmt.Errorf("virgl: resource %d: depth record has no data to transfer", x.Handle)
+	}
+	if r.kind == kindDepthTexture {
+		return nil, fmt.Errorf("virgl: resource %d: depth texture has no data to transfer", x.Handle)
 	}
 	if x.Level != 0 {
 		return nil, fmt.Errorf("virgl: resource %d: level %d, want 0", x.Handle, x.Level)
@@ -236,7 +281,8 @@ func (t *resourceTable) transferRecord(x vtest.Transfer) (*resource, error) {
 const depthTexelBytes = 4
 
 // texelSize returns the bytes of one texel of a resource of the given kind and format. A buffer has
-// one byte for each texel, a color texture has the size of its format, and a depth record has four.
+// one byte for each texel, a color texture has the size of its format, and a depth texture and a depth
+// record have four.
 func texelSize(kind resourceKind, format uint32) uint32 {
 	switch kind {
 	case kindBuffer:
@@ -404,8 +450,9 @@ func validateBufferArgs(a vtest.ResourceArgs) error {
 	return validateLayers(a)
 }
 
-// validateTextureArgs verifies the arguments of a 2D texture. It returns kindTexture for a sampled
-// format and kindDepth for a depth format. A texture of a sampled format holds at most 256 MiB.
+// validateTextureArgs verifies the arguments of a 2D texture. It returns kindTexture for a color or
+// sampled format, kindDepthTexture for the depth format that the decoder backs, and kindDepth for each
+// other depth format. A texture with a GPU object holds at most 256 MiB.
 func validateTextureArgs(a vtest.ResourceArgs) (resourceKind, error) {
 	if a.Width < 1 || a.Width > maxTextureSide {
 		return 0, fmt.Errorf("virgl: resource %d: texture width %d is outside 1 to %d", a.Handle, a.Width, maxTextureSide)
@@ -421,6 +468,12 @@ func validateTextureArgs(a vtest.ResourceArgs) (resourceKind, error) {
 			return 0, fmt.Errorf("virgl: resource %d: texture is %d bytes, the limit is %d", a.Handle, size, maxTextureBytes)
 		}
 		return kindTexture, nil
+	}
+	if a.Format == proto.FormatS8UintZ24Unorm {
+		if size := int64(a.Width) * int64(a.Height) * depthTexelBytes; size > maxTextureBytes {
+			return 0, fmt.Errorf("virgl: resource %d: texture is %d bytes, the limit is %d", a.Handle, size, maxTextureBytes)
+		}
+		return kindDepthTexture, nil
 	}
 	if isDepthFormat(a.Format) {
 		return kindDepth, nil
@@ -461,7 +514,8 @@ func textureUsage(bind uint32) gpu3d.Usage {
 	return u
 }
 
-// isDepthFormat reports whether f is a depth or stencil format of the records without a GPU object.
+// isDepthFormat reports whether f is a depth or stencil format. Format 20 (S8_UINT_Z24_UNORM) makes a
+// depth texture, and the other formats make records without a GPU object.
 func isDepthFormat(f uint32) bool {
 	return f >= proto.FormatZ32Float && f <= proto.FormatZ24X8Unorm
 }
@@ -480,6 +534,24 @@ func colorFormat(f uint32) (gpu3d.Format, bool) {
 		return gpu3d.FormatRGBX8, true
 	}
 	return gpu3d.FormatUnknown, false
+}
+
+// depthUsage maps the bind flags of a depth texture to the usage bits of the device. Each depth texture
+// can be a depth surface, so the device creates its depth view and clears it. The sampler view flag adds
+// the sampled use.
+func depthUsage(bind uint32) gpu3d.Usage {
+	u := gpu3d.UsageDepthStencil
+	if bind&proto.BindSamplerView != 0 {
+		u |= gpu3d.UsageSampled
+	}
+	return u
+}
+
+// sampledFormat reports whether a sampler view of format f can read a texture: a sampled format or the
+// depth format that the decoder backs.
+func sampledFormat(f uint32) bool {
+	_, ok := textureFormat(f)
+	return ok || f == proto.FormatS8UintZ24Unorm
 }
 
 // textureFormat maps a virgl format of a 2D texture to a gpu3d format. It returns false for any

@@ -71,6 +71,9 @@ func (d *fakeDevice) NewBuffer(desc gpu3d.BufferDesc) (gpu3d.Buffer, error) {
 
 func (d *fakeDevice) NewTexture(desc gpu3d.TextureDesc) (gpu3d.Texture, error) {
 	d.record("new-texture %+v", desc)
+	if err := desc.Validate(); err != nil {
+		return nil, err
+	}
 	if err := d.failure("new-texture"); err != nil {
 		return nil, err
 	}
@@ -116,6 +119,12 @@ func (t *fakeTexture) Update(r image.Rectangle, p []byte, stride int) error {
 func (t *fakeTexture) Clear(c [4]float32) error {
 	t.dev.record("%s clear %v", t.name, c)
 	return t.dev.failure("texture-clear")
+}
+
+// ClearDepthStencil records the parts and the values of the call.
+func (t *fakeTexture) ClearDepthStencil(c gpu3d.DepthStencilClear) error {
+	t.dev.record("%s clear-depth-stencil %+v", t.name, c)
+	return t.dev.failure("texture-clear-depth-stencil")
 }
 
 // Read returns the bytes that the test prepared, or zeros of the wanted length.
@@ -770,14 +779,14 @@ func TestResourceTextureReadLength(t *testing.T) {
 
 func TestResourceDepth(t *testing.T) {
 	tbl, dev := newTestTable(t)
-	// Depth formats 18 to 21 make records without a GPU object.
-	for i, f := range []uint32{proto.FormatZ32Float, proto.FormatZ24UnormS8Uint, proto.FormatS8UintZ24Unorm, proto.FormatZ24X8Unorm} {
+	// Depth formats 18, 19, and 21 make records without a GPU object. Format 20 makes a depth texture.
+	for i, f := range []uint32{proto.FormatZ32Float, proto.FormatZ24UnormS8Uint, proto.FormatZ24X8Unorm} {
 		a := depthArgs(uint32(i+1), 2, 2)
 		a.Format = f
 		mustCreate(t, tbl, a)
 	}
-	if len(tbl.items) != 4 || tbl.total != 4*16 {
-		t.Fatalf("%d records and total %d, want 4 and 64", len(tbl.items), tbl.total)
+	if len(tbl.items) != 3 || tbl.total != 3*16 {
+		t.Fatalf("%d records and total %d, want 3 and 48", len(tbl.items), tbl.total)
 	}
 	wantCalls(t, dev)
 
@@ -792,8 +801,8 @@ func TestResourceDepth(t *testing.T) {
 	if err := tbl.unref(1); err != nil {
 		t.Fatal(err)
 	}
-	if tbl.total != 3*16 {
-		t.Fatalf("total %d after unref, want 48", tbl.total)
+	if tbl.total != 2*16 {
+		t.Fatalf("total %d after unref, want 32", tbl.total)
 	}
 	wantCalls(t, dev)
 }

@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"runtime"
+	"structs"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/gpu3d"
@@ -51,6 +52,7 @@ type texture3D struct {
 	tex  *_ID3D11Texture2D
 	rtv  *_ID3D11RenderTargetView   // nil unless the texture is a render target
 	srv  *_ID3D11ShaderResourceView // nil unless the texture is sampled
+	dsv  *_ID3D11DepthStencilView   // nil unless the texture has UsageDepthStencil
 }
 
 // ready returns an error when the device is closed or removed.
@@ -155,10 +157,29 @@ func (b *buffer3D) Close() {
 	}
 }
 
-// dxgiTextureFormat returns the DXGI format of a color format. It returns false for a format
-// that is not a color format.
+// _D3D11_TEX2D_SRV_DESC is _D3D11_SHADER_RESOURCE_VIEW_DESC with the union member Texture2D. The
+// union of _D3D11_SHADER_RESOURCE_VIEW_DESC has no field names, so a view of a format that differs
+// from the texture format uses this layout.
+type _D3D11_TEX2D_SRV_DESC struct {
+	_               structs.HostLayout
+	Format          _DXGI_FORMAT
+	ViewDimension   _D3D11_SRV_DIMENSION
+	MostDetailedMip uint32
+	MipLevels       uint32
+	_               [2]uint32
+}
+
+// The two layouts have the same size, so a pointer to one can pass as a pointer to the other.
+var _ [unsafe.Sizeof(_D3D11_TEX2D_SRV_DESC{}) - unsafe.Sizeof(_D3D11_SHADER_RESOURCE_VIEW_DESC{})]byte
+var _ [unsafe.Sizeof(_D3D11_SHADER_RESOURCE_VIEW_DESC{}) - unsafe.Sizeof(_D3D11_TEX2D_SRV_DESC{})]byte
+
+// dxgiTextureFormat returns the DXGI format of the texture of a format. A depth format has a typeless
+// texture, and its views have the formats of depthViewFormats. It returns false for a format that is
+// not a color format or a depth format.
 func dxgiTextureFormat(f gpu3d.Format) (_DXGI_FORMAT, bool) {
 	switch f {
+	case gpu3d.FormatD24S8:
+		return _DXGI_FORMAT_R24G8_TYPELESS, true
 	case gpu3d.FormatRGBA8, gpu3d.FormatRGBX8:
 		return _DXGI_FORMAT_R8G8B8A8_UNORM, true
 	case gpu3d.FormatBGRA8, gpu3d.FormatBGRX8:
@@ -170,6 +191,23 @@ func dxgiTextureFormat(f gpu3d.Format) (_DXGI_FORMAT, bool) {
 	}
 	return _DXGI_FORMAT_UNKNOWN, false
 }
+
+// The typeless DXGI formats of a FormatD24S8 texture and of its shader view.
+const (
+	_DXGI_FORMAT_R24G8_TYPELESS        _DXGI_FORMAT = 44
+	_DXGI_FORMAT_R24_UNORM_X8_TYPELESS _DXGI_FORMAT = 46
+)
+
+// The views of a FormatD24S8 texture. The depth view reads and writes the depth and the stencil, and
+// the shader view reads the depth as (D, 0, 0, 1).
+const (
+	depthViewFormat = _DXGI_FORMAT_D24_UNORM_S8_UINT
+	depthReadFormat = _DXGI_FORMAT_R24_UNORM_X8_TYPELESS
+)
+
+// newDepthClear is the first clear of a depth target. A new depth target holds the depth 0 and the
+// stencil 0.
+var newDepthClear = gpu3d.DepthStencilClear{Depth: true, Stencil: true}
 
 // unusedAlpha reports whether the alpha byte of f is not used.
 func unusedAlpha(f gpu3d.Format) bool {
@@ -203,17 +241,22 @@ func (d *Device3D) NewTexture(desc gpu3d.TextureDesc) (gpu3d.Texture, error) {
 
 	var bind uint32
 	isTarget := desc.Usage&gpu3d.UsageRenderTarget != 0
+	isDepth := desc.Usage&gpu3d.UsageDepthStencil != 0
 	if isTarget {
 		bind |= uint32(_D3D11_BIND_RENDER_TARGET)
+	}
+	if isDepth {
+		bind |= uint32(_D3D11_BIND_DEPTH_STENCIL)
 	}
 	if desc.Usage&gpu3d.UsageSampled != 0 {
 		bind |= uint32(_D3D11_BIND_SHADER_RESOURCE)
 	}
 
-	// A render target is cleared through its view. Any other texture gets zeros as initial data.
+	// A render target and a depth target are cleared through their views. Any other texture gets
+	// zeros as initial data.
 	var initial *_D3D11_SUBRESOURCE_DATA
 	var zero []byte
-	if !isTarget {
+	if !isTarget && !isDepth {
 		zero = make([]byte, desc.Width*desc.Height*desc.Format.Size())
 		initial = &_D3D11_SUBRESOURCE_DATA{
 			pSysMem:     unsafe.Pointer(&zero[0]),
@@ -245,9 +288,23 @@ func (d *Device3D) NewTexture(desc gpu3d.TextureDesc) (gpu3d.Texture, error) {
 		t.rtv = rtv
 		d.context.ClearRenderTargetView(rtv, &[4]float32{})
 	}
+	if isDepth {
+		dsv, err := d.device.CreateDepthStencilView(unsafe.Pointer(tex), &_D3D11_DEPTH_STENCIL_VIEW_DESC{
+			Format:        depthViewFormat,
+			ViewDimension: _D3D11_DSV_DIMENSION_TEXTURE2D,
+		})
+		if err != nil {
+			t.Close()
+			return nil, err
+		}
+		t.dsv = dsv
+		if err := d.clearDepthStencil(t, newDepthClear); err != nil {
+			t.Close()
+			return nil, err
+		}
+	}
 	if desc.Usage&gpu3d.UsageSampled != 0 {
-		// A view without a description covers the one level with the format of the texture.
-		srv, err := d.device.CreateShaderResourceView(unsafe.Pointer(tex), nil)
+		srv, err := d.newShaderView(tex, desc.Format)
 		if err != nil {
 			t.Close()
 			return nil, err
@@ -257,11 +314,29 @@ func (d *Device3D) NewTexture(desc gpu3d.TextureDesc) (gpu3d.Texture, error) {
 	return t, nil
 }
 
+// newShaderView returns the shader resource view of a texture of the format f. A view of a color
+// format has no description, so it covers the one level with the format of the texture. A view of a
+// depth format reads the depth bits.
+func (d *Device3D) newShaderView(tex *_ID3D11Texture2D, f gpu3d.Format) (*_ID3D11ShaderResourceView, error) {
+	if !f.Depth() {
+		return d.device.CreateShaderResourceView(unsafe.Pointer(tex), nil)
+	}
+	desc := _D3D11_TEX2D_SRV_DESC{
+		Format:        depthReadFormat,
+		ViewDimension: _D3D11_SRV_DIMENSION_TEXTURE2D,
+		MipLevels:     1,
+	}
+	return d.device.CreateShaderResourceView(unsafe.Pointer(tex), (*_D3D11_SHADER_RESOURCE_VIEW_DESC)(unsafe.Pointer(&desc)))
+}
+
 // Update copies the rectangle r of p to the texture. The rows of p are stride bytes apart. An
 // empty rectangle changes nothing.
 func (t *texture3D) Update(r image.Rectangle, p []byte, stride int) error {
 	if err := t.ready(); err != nil {
 		return err
+	}
+	if t.desc.Format.Depth() {
+		return errors.New("directx: Update of a depth texture is not supported")
 	}
 	if r.Empty() {
 		return nil
@@ -297,11 +372,28 @@ func (t *texture3D) Clear(c [4]float32) error {
 	return nil
 }
 
+// ClearDepthStencil sets the parts of every texel that c selects. The texture needs UsageDepthStencil.
+func (t *texture3D) ClearDepthStencil(c gpu3d.DepthStencilClear) error {
+	if err := c.Validate(); err != nil {
+		return err
+	}
+	if err := t.ready(); err != nil {
+		return err
+	}
+	if t.dsv == nil {
+		return errors.New("directx: ClearDepthStencil needs a texture with UsageDepthStencil")
+	}
+	return t.dev.clearDepthStencil(t, c)
+}
+
 // Read returns the rectangle r of the texture with rows of stride bytes. The padding is 0. For
 // a format without alpha, the alpha byte is 255.
 func (t *texture3D) Read(r image.Rectangle, stride int) ([]byte, error) {
 	if err := t.ready(); err != nil {
 		return nil, err
+	}
+	if t.desc.Format.Depth() {
+		return nil, errors.New("directx: Read of a depth texture is not supported")
 	}
 	if r.Empty() {
 		return []byte{}, nil
@@ -370,6 +462,10 @@ func (t *texture3D) Close() {
 	if t.rtv != nil {
 		t.rtv.Release()
 		t.rtv = nil
+	}
+	if t.dsv != nil {
+		t.dsv.Release()
+		t.dsv = nil
 	}
 	if t.tex != nil {
 		t.tex.Release()

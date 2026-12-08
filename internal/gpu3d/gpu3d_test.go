@@ -34,6 +34,7 @@ type fakeTexture struct{}
 func (fakeTexture) Update(r image.Rectangle, p []byte, stride int) error { return nil }
 func (fakeTexture) Clear(c [4]float32) error                             { return nil }
 func (fakeTexture) Read(r image.Rectangle, stride int) ([]byte, error)   { return nil, nil }
+func (fakeTexture) ClearDepthStencil(DepthStencilClear) error            { return nil }
 func (fakeTexture) Close()                                               {}
 
 type fakePipeline struct{}
@@ -216,6 +217,7 @@ func TestFormatSize(t *testing.T) {
 		{"rgba8 vertex", FormatRGBA8Vertex, 4},
 		{"r8", FormatR8, 1},
 		{"rgba16f", FormatRGBA16F, 8},
+		{"d24s8", FormatD24S8, 4},
 		{"invalid 255", Format(255), 0},
 	}
 	for _, tc := range tests {
@@ -234,20 +236,22 @@ func TestFormatClasses(t *testing.T) {
 		f      Format
 		color  bool
 		vertex bool
+		depth  bool
 	}{
-		{"unknown", FormatUnknown, false, false},
-		{"rgba8", FormatRGBA8, true, false},
-		{"bgra8", FormatBGRA8, true, false},
-		{"rgbx8", FormatRGBX8, true, false},
-		{"bgrx8", FormatBGRX8, true, false},
-		{"r32f", FormatR32F, false, true},
-		{"rg32f", FormatRG32F, false, true},
-		{"rgb32f", FormatRGB32F, false, true},
-		{"rgba32f", FormatRGBA32F, false, true},
-		{"rgba8 vertex", FormatRGBA8Vertex, false, true},
-		{"r8", FormatR8, true, false},
-		{"rgba16f", FormatRGBA16F, true, false},
-		{"invalid 255", Format(255), false, false},
+		{"unknown", FormatUnknown, false, false, false},
+		{"rgba8", FormatRGBA8, true, false, false},
+		{"bgra8", FormatBGRA8, true, false, false},
+		{"rgbx8", FormatRGBX8, true, false, false},
+		{"bgrx8", FormatBGRX8, true, false, false},
+		{"r32f", FormatR32F, false, true, false},
+		{"rg32f", FormatRG32F, false, true, false},
+		{"rgb32f", FormatRGB32F, false, true, false},
+		{"rgba32f", FormatRGBA32F, false, true, false},
+		{"rgba8 vertex", FormatRGBA8Vertex, false, true, false},
+		{"r8", FormatR8, true, false, false},
+		{"rgba16f", FormatRGBA16F, true, false, false},
+		{"d24s8", FormatD24S8, false, false, true},
+		{"invalid 255", Format(255), false, false, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -256,6 +260,9 @@ func TestFormatClasses(t *testing.T) {
 			}
 			if got := tc.f.Vertex(); got != tc.vertex {
 				t.Errorf("Format(%d).Vertex() = %v, want %v", tc.f, got, tc.vertex)
+			}
+			if got := tc.f.Depth(); got != tc.depth {
+				t.Errorf("Format(%d).Depth() = %v, want %v", tc.f, got, tc.depth)
 			}
 		})
 	}
@@ -307,7 +314,69 @@ func TestTextureDescValidate(t *testing.T) {
 		{name: "usage vertex", edit: func(d *TextureDesc) { d.Usage = UsageVertex }, field: "TextureDesc.Usage"},
 		{name: "usage index", edit: func(d *TextureDesc) { d.Usage = UsageIndex }, field: "TextureDesc.Usage"},
 		{name: "usage constant", edit: func(d *TextureDesc) { d.Usage = UsageConstant }, field: "TextureDesc.Usage"},
-		{name: "usage bit above sampled", edit: func(d *TextureDesc) { d.Usage = 0x20 }, field: "TextureDesc.Usage"},
+		{name: "usage depth stencil of a color format", edit: func(d *TextureDesc) { d.Usage = UsageDepthStencil }, field: "TextureDesc.Usage"},
+		{name: "usage bit above depth stencil", edit: func(d *TextureDesc) { d.Usage = 0x40 }, field: "TextureDesc.Usage"},
+		{name: "usage top bit", edit: func(d *TextureDesc) { d.Usage = 0x80 }, field: "TextureDesc.Usage"},
+	})
+}
+
+// TestTextureDescDepth tests the usages of the depth format. A depth texture is a depth target, a
+// sampled texture, or both. It is never a color target.
+func TestTextureDescDepth(t *testing.T) {
+	runEditCases(t, TextureDesc{Width: 64, Height: 64, Format: FormatD24S8, Usage: UsageDepthStencil}, []editCase[TextureDesc]{
+		{name: "base"},
+		{name: "depth and sampled", edit: func(d *TextureDesc) { d.Usage = UsageDepthStencil | UsageSampled }},
+		{name: "sampled only", edit: func(d *TextureDesc) { d.Usage = UsageSampled }},
+		{name: "render target", edit: func(d *TextureDesc) { d.Usage = UsageRenderTarget }, field: "TextureDesc.Usage"},
+		{name: "render target and depth", edit: func(d *TextureDesc) { d.Usage = UsageRenderTarget | UsageDepthStencil }, field: "TextureDesc.Usage"},
+		{name: "vertex", edit: func(d *TextureDesc) { d.Usage = UsageVertex }, field: "TextureDesc.Usage"},
+		{name: "usage zero", edit: func(d *TextureDesc) { d.Usage = 0 }, field: "TextureDesc.Usage"},
+		{name: "largest", edit: func(d *TextureDesc) { d.Width = 8192; d.Height = 8192 }},
+		{name: "width above largest", edit: func(d *TextureDesc) { d.Width = 8193 }, field: "TextureDesc.Width"},
+	})
+}
+
+// validDepthStencil returns a state with both tests on that passes Validate.
+func validDepthStencil() DepthStencil {
+	face := StencilFace{Func: CompareAlways, FailOp: StencilKeep, DepthFailOp: StencilKeep, PassOp: StencilReplace}
+	return DepthStencil{
+		DepthTest: true, DepthWrite: true, DepthFunc: CompareLess,
+		StencilTest: true, Front: face, Back: face, ReadMask: 0xff, WriteMask: 0xff, StencilRef: 0x5a,
+	}
+}
+
+func TestDepthStencilValidate(t *testing.T) {
+	runEditCases(t, validDepthStencil(), []editCase[DepthStencil]{
+		{name: "base"},
+		{name: "zero", edit: func(d *DepthStencil) { *d = DepthStencil{} }},
+		{name: "depth func never", edit: func(d *DepthStencil) { d.DepthFunc = CompareNever }},
+		{name: "depth func always", edit: func(d *DepthStencil) { d.DepthFunc = CompareAlways }},
+		{name: "depth func 8", edit: func(d *DepthStencil) { d.DepthFunc = 8 }, field: "DepthStencil.DepthFunc"},
+		{name: "depth func 8 with the test off", edit: func(d *DepthStencil) { d.DepthTest = false; d.DepthFunc = 8 }, field: "DepthStencil.DepthFunc"},
+		{name: "front func 8", edit: func(d *DepthStencil) { d.Front.Func = 8 }, field: "DepthStencil.Front.Func"},
+		{name: "back func 8", edit: func(d *DepthStencil) { d.Back.Func = 8 }, field: "DepthStencil.Back.Func"},
+		{name: "front fail op invert", edit: func(d *DepthStencil) { d.Front.FailOp = StencilInvert }},
+		{name: "front fail op 8", edit: func(d *DepthStencil) { d.Front.FailOp = 8 }, field: "DepthStencil.Front.FailOp"},
+		{name: "front depth fail op 8", edit: func(d *DepthStencil) { d.Front.DepthFailOp = 8 }, field: "DepthStencil.Front.DepthFailOp"},
+		{name: "front pass op 8", edit: func(d *DepthStencil) { d.Front.PassOp = 8 }, field: "DepthStencil.Front.PassOp"},
+		{name: "back fail op 8", edit: func(d *DepthStencil) { d.Back.FailOp = 8 }, field: "DepthStencil.Back.FailOp"},
+		{name: "back depth fail op 8", edit: func(d *DepthStencil) { d.Back.DepthFailOp = 8 }, field: "DepthStencil.Back.DepthFailOp"},
+		{name: "back pass op 8", edit: func(d *DepthStencil) { d.Back.PassOp = 8 }, field: "DepthStencil.Back.PassOp"},
+	})
+}
+
+func TestDepthStencilClearValidate(t *testing.T) {
+	runEditCases(t, DepthStencilClear{Depth: true, Stencil: true, Z: 0.25, S: 0x5a}, []editCase[DepthStencilClear]{
+		{name: "base"},
+		{name: "depth only", edit: func(c *DepthStencilClear) { c.Stencil = false }},
+		{name: "stencil only", edit: func(c *DepthStencilClear) { c.Depth = false }},
+		{name: "z smallest", edit: func(c *DepthStencilClear) { c.Z = 0 }},
+		{name: "z largest", edit: func(c *DepthStencilClear) { c.Z = 1 }},
+		{name: "no part", edit: func(c *DepthStencilClear) { c.Depth = false; c.Stencil = false }, field: "DepthStencilClear"},
+		{name: "z negative", edit: func(c *DepthStencilClear) { c.Z = -0.25 }, field: "DepthStencilClear.Z"},
+		{name: "z above 1", edit: func(c *DepthStencilClear) { c.Z = 1.5 }, field: "DepthStencilClear.Z"},
+		{name: "z NaN", edit: func(c *DepthStencilClear) { c.Z = float32(math.NaN()) }, field: "DepthStencilClear.Z"},
+		{name: "z NaN without the depth part", edit: func(c *DepthStencilClear) { c.Depth = false; c.Z = float32(math.NaN()) }, field: "DepthStencilClear.Z"},
 	})
 }
 
@@ -738,5 +807,35 @@ func TestDrawCallValidate(t *testing.T) {
 		{name: "base vertex largest", edit: func(c *DrawCall) { c.BaseVertex = 16777216 }},
 		{name: "base vertex below smallest", edit: func(c *DrawCall) { c.BaseVertex = -16777217 }, field: "DrawCall.BaseVertex"},
 		{name: "base vertex above largest", edit: func(c *DrawCall) { c.BaseVertex = 16777217 }, field: "DrawCall.BaseVertex"},
+	})
+}
+
+// depthTexture is a depth target that differs from the fakeTexture color target of validDrawCall.
+type depthTexture struct{ fakeTexture }
+
+func TestDrawCallDepthStencil(t *testing.T) {
+	runEditCases(t, validDrawCall(), []editCase[DrawCall]{
+		{name: "depth target with the tests off", edit: func(c *DrawCall) { c.DepthTarget = depthTexture{} }},
+		{name: "depth target with both tests", edit: func(c *DrawCall) {
+			c.DepthTarget = depthTexture{}
+			c.DepthStencil = validDepthStencil()
+		}},
+		{name: "depth test without a depth target", edit: func(c *DrawCall) {
+			c.DepthStencil = DepthStencil{DepthTest: true, DepthFunc: CompareLess}
+		}, field: "DrawCall.DepthTarget"},
+		{name: "stencil test without a depth target", edit: func(c *DrawCall) {
+			c.DepthStencil = DepthStencil{StencilTest: true}
+		}, field: "DrawCall.DepthTarget"},
+		{name: "depth write without a depth target", edit: func(c *DrawCall) {
+			c.DepthStencil = DepthStencil{DepthWrite: true}
+		}, field: "DrawCall.DepthTarget"},
+		{name: "bad state", edit: func(c *DrawCall) {
+			c.DepthTarget = depthTexture{}
+			c.DepthStencil = validDepthStencil()
+			c.DepthStencil.Back.PassOp = 9
+		}, field: "DepthStencil.Back.PassOp"},
+		{name: "depth target is the color target", edit: func(c *DrawCall) {
+			c.DepthTarget = c.Target
+		}, field: "DrawCall.DepthTarget"},
 	})
 }

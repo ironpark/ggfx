@@ -16,13 +16,19 @@
 
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
- * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv]. The argument clear skips
+ * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|stencil|depth|dsclear|
+ * dsafields|stencilref|stencilref2|depthtex|offset|offset2]. The argument clear skips
  * the triangle. The argument scene draws the scene of draw_scene and prints its pixels. The argument
  * texture draws the scene of draw_textures and prints every fourth pixel. The arguments arith, integer,
  * kill, branch, loop, and deriv draw the scenes of draw_arith, draw_integer, draw_kill, draw_branch,
  * draw_loop, and draw_deriv, and print every fourth pixel. The kill scene also prints the pixels at the
  * edges of its discard. The kill and deriv scenes draw a second time into a pbuffer surface.
- * The program prints the renderer, the version, and five pixels.
+ * The arguments stencil, depth, dsclear, dsafields, stencilref, stencilref2, depthtex, offset, and
+ * offset2 draw the depth and stencil scenes of ds_scenes and print every fourth pixel. Each scene except
+ * stencilref2 and offset2 draws a second time into a pbuffer surface with depth 24 and stencil 8. The
+ * argument configs prints the EGL configs, the config that eglChooseConfig gives for RGBA 8 and stencil
+ * 8, and the names of GL_EXTENSIONS. It draws nothing.
+ * Without an argument, the program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
 
@@ -799,6 +805,572 @@ static void draw_deriv(void) {
 }
 
 /*
+ * The depth and stencil scenes draw quads of one color at one depth. The uniform z is the z of the quad
+ * in NDC, so the window depth is 0.5 + 0.5 * z with the default depth range. A quad covers whole pixels:
+ * ds_quad takes pixel coordinates, and 32 pixels are 1 unit of NDC.
+ */
+static const char ds_vertex_src[] =
+	"attribute vec2 a;\n"
+	"uniform float z;\n"
+	"void main() {\n"
+	"  gl_Position = vec4(a, z, 1.0);\n"
+	"}\n";
+
+static const char ds_fragment_src[] =
+	"precision mediump float;\n"
+	"uniform vec4 color;\n"
+	"void main() {\n"
+	"  gl_FragColor = color;\n"
+	"}\n";
+
+/* The program of the depth and stencil scenes and its uniforms. on_pbuffer is 1 while a scene draws into the pbuffer. */
+static GLuint ds_prog;
+static GLint ds_z, ds_color;
+static int on_pbuffer;
+
+/* Make the program and the vertex buffer of the depth and stencil scenes, and set the default state. */
+static void ds_setup(void) {
+	GLint linked = GL_FALSE;
+	ds_prog = glCreateProgram();
+	glAttachShader(ds_prog, compile(GL_VERTEX_SHADER, ds_vertex_src));
+	glAttachShader(ds_prog, compile(GL_FRAGMENT_SHADER, ds_fragment_src));
+	glBindAttribLocation(ds_prog, 0, "a");
+	glLinkProgram(ds_prog);
+	glGetProgramiv(ds_prog, GL_LINK_STATUS, &linked);
+	if (!linked) {
+		fprintf(stderr, "program: depth and stencil\n");
+		exit(1);
+	}
+	ds_z = glGetUniformLocation(ds_prog, "z");
+	ds_color = glGetUniformLocation(ds_prog, "color");
+	cell_buffer();
+	glUseProgram(ds_prog);
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_BLEND);
+	glDepthMask(GL_TRUE);
+	glStencilMask(0xff);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDepthRangef(0.0f, 1.0f);
+	gl_check("depth and stencil setup");
+}
+
+/*
+ * Draw the pixels x0 to x1-1 and y0 to y1-1 at the NDC z in the color (r, g, b, 1). The quad is front
+ * facing (counterclockwise) unless back is 1.
+ */
+static void ds_quad(int x0, int y0, int x1, int y1, float z, float r, float g, float b, int back) {
+	float fx0 = (float)x0 / 32.0f - 1.0f, fy0 = (float)y0 / 32.0f - 1.0f;
+	float fx1 = (float)x1 / 32.0f - 1.0f, fy1 = (float)y1 / 32.0f - 1.0f;
+	glUniform1f(ds_z, z);
+	glUniform4f(ds_color, r, g, b, 1.0f);
+	if (back) {
+		draw_rect(fx1, fy0, fx0, fy1, 0.0f, 0.0f);
+	} else {
+		draw_rect(fx0, fy0, fx1, fy1, 0.0f, 0.0f);
+	}
+}
+
+/*
+ * Attach a new 64 x 64 renderbuffer of the internal format to the bound framebuffer object, at the depth
+ * point, at the stencil point, or at both. The pbuffer has the depth and stencil buffer of its config, so
+ * the function does nothing on the pbuffer.
+ */
+static void attach_depth(GLenum internal, int depth_point, int stencil_point) {
+	GLuint rb;
+	if (on_pbuffer) {
+		return;
+	}
+	glGenRenderbuffers(1, &rb);
+	glBindRenderbuffer(GL_RENDERBUFFER, rb);
+	glRenderbufferStorage(GL_RENDERBUFFER, internal, 64, 64);
+	if (depth_point) {
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb);
+	}
+	if (stencil_point) {
+		glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, rb);
+	}
+	gl_check("depth renderbuffer");
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		fprintf(stderr, "framebuffer with renderbuffer 0x%x is not complete\n", internal);
+		exit(1);
+	}
+}
+
+/* Set the stencil function and the three operations of both faces. */
+static void stencil_state(GLenum func, GLint ref, GLuint mask, GLenum fail, GLenum zfail, GLenum zpass) {
+	glStencilFunc(func, ref, mask);
+	glStencilOp(fail, zfail, zpass);
+}
+
+/* Disable the tests and restore the masks after a depth or stencil scene. */
+static void ds_finish(void) {
+	glDisable(GL_DEPTH_TEST);
+	glDisable(GL_STENCIL_TEST);
+	glDisable(GL_BLEND);
+	glDepthMask(GL_TRUE);
+	glStencilMask(0xff);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDepthRangef(0.0f, 1.0f);
+	gl_check("depth and stencil scene");
+}
+
+/*
+ * The stencil scene clips in the style of HWUI. It writes clip 1 into the stencil with the color writes
+ * off, then clip 2 inside clip 1 with INCR. Then it draws a red quad where the stencil is 1 and a green
+ * quad where it is 2. The framebuffer object has a STENCIL_INDEX8 renderbuffer.
+ */
+static void draw_stencil(void) {
+	ds_setup();
+	attach_depth(GL_STENCIL_INDEX8, 0, 1);
+	glClearStencil(0);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_STENCIL_TEST);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	stencil_state(GL_ALWAYS, 1, 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+	ds_quad(8, 8, 40, 40, 0.0f, 1.0f, 1.0f, 1.0f, 0);
+	stencil_state(GL_EQUAL, 1, 0xff, GL_KEEP, GL_KEEP, GL_INCR);
+	ds_quad(24, 24, 56, 56, 0.0f, 1.0f, 1.0f, 1.0f, 0);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	stencil_state(GL_EQUAL, 1, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(0, 0, 64, 64, 0.0f, 1.0f, 0.0f, 0.0f, 0);
+	stencil_state(GL_EQUAL, 2, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(0, 0, 64, 64, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	ds_finish();
+}
+
+/*
+ * The depth scene draws three overlapping quads with LESS and the depth write on: red at depth 0.5, green
+ * at 0.25, and blue at 0.75. A yellow quad at 0.5 follows with GEQUAL and the depth write off, and a
+ * magenta quad at 0.4 on the right half with LESS shows that the yellow quad wrote no depth. A cyan quad
+ * on the left half has the depth range 0 to 0.5 and the NDC z 0.6, so its depth is 0.4. The framebuffer
+ * object has a DEPTH_COMPONENT16 renderbuffer.
+ */
+static void draw_depth(void) {
+	ds_setup();
+	attach_depth(GL_DEPTH_COMPONENT16, 1, 0);
+	glClearDepthf(1.0f);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	ds_quad(0, 0, 40, 40, 0.0f, 1.0f, 0.0f, 0.0f, 0);
+	ds_quad(24, 24, 64, 64, -0.5f, 0.0f, 1.0f, 0.0f, 0);
+	ds_quad(16, 16, 48, 48, 0.5f, 0.0f, 0.0f, 1.0f, 0);
+	glDepthFunc(GL_GEQUAL);
+	glDepthMask(GL_FALSE);
+	ds_quad(0, 0, 64, 64, 0.0f, 1.0f, 1.0f, 0.0f, 0);
+	glDepthFunc(GL_LESS);
+	glDepthMask(GL_TRUE);
+	ds_quad(32, 0, 64, 64, -0.2f, 1.0f, 0.0f, 1.0f, 0);
+	glDepthRangef(0.0f, 0.5f);
+	ds_quad(0, 0, 32, 64, 0.6f, 0.0f, 1.0f, 1.0f, 0);
+	ds_finish();
+}
+
+/*
+ * The clear scene clears the depth to 0.25 and the stencil to 0x5a. The lower half has four columns of
+ * 16 pixels that test both values: LESS at 0.2 with EQUAL 0x5a, LESS at 0.3, EQUAL 0x5b, and GREATER at
+ * 0.3. Then it clears the stencil alone to 0x33 and the depth alone to 0.75. The upper half tests these
+ * values in the same way: LESS at 0.6 with EQUAL 0x33, LESS at 0.8, EQUAL 0x5a, and GREATER at 0.8.
+ */
+static void draw_dsclear(void) {
+	ds_setup();
+	attach_depth(0x88F0 /* GL_DEPTH24_STENCIL8_OES */, 1, 1);
+	glClearDepthf(0.25f);
+	glClearStencil(0x5a);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glEnable(GL_STENCIL_TEST);
+	glDepthFunc(GL_LESS);
+	stencil_state(GL_EQUAL, 0x5a, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(0, 0, 16, 32, -0.6f, 1.0f, 0.0f, 0.0f, 0);
+	ds_quad(16, 0, 32, 32, -0.4f, 1.0f, 0.0f, 0.0f, 0);
+	stencil_state(GL_EQUAL, 0x5b, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(32, 0, 48, 32, -0.6f, 1.0f, 0.0f, 0.0f, 0);
+	glDepthFunc(GL_GREATER);
+	stencil_state(GL_EQUAL, 0x5a, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(48, 0, 64, 32, -0.4f, 0.0f, 1.0f, 0.0f, 0);
+	glClearStencil(0x33);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glClearDepthf(0.75f);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glDepthFunc(GL_LESS);
+	stencil_state(GL_EQUAL, 0x33, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(0, 32, 16, 64, 0.2f, 0.0f, 0.0f, 1.0f, 0);
+	ds_quad(16, 32, 32, 64, 0.6f, 0.0f, 0.0f, 1.0f, 0);
+	stencil_state(GL_EQUAL, 0x5a, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(32, 32, 48, 64, 0.2f, 0.0f, 0.0f, 1.0f, 0);
+	glDepthFunc(GL_GREATER);
+	stencil_state(GL_EQUAL, 0x33, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(48, 32, 64, 64, 0.6f, 1.0f, 1.0f, 1.0f, 0);
+	ds_finish();
+}
+
+/*
+ * gl_funcs holds the GL functions in the order of their GL numbers, 0x0200 to 0x0207. gl_ops holds the
+ * GL stencil operations in the order of the cells of rows 2 to 4 of the field scene. That order is
+ * KEEP, ZERO, REPLACE, INCR, DECR, INVERT, INCR_WRAP, and DECR_WRAP. That is not the order of their GL numbers,
+ * and it is not the order of the table of the glStencilOp page.
+ */
+static const GLenum gl_funcs[8] = {GL_NEVER, GL_LESS, GL_EQUAL, GL_LEQUAL, GL_GREATER, GL_NOTEQUAL, GL_GEQUAL, GL_ALWAYS};
+static const GLenum gl_ops[8] = {GL_KEEP, GL_ZERO, GL_REPLACE, GL_INCR, GL_DECR, GL_INVERT, GL_INCR_WRAP, GL_DECR_WRAP};
+
+/*
+ * Show the stencil value of each pixel in red. Pass k adds (2^k)/255 to red where bit k of the stencil is
+ * set, with the stencil function EQUAL, the reference 2^k, the value mask 2^k, and the blend ONE, ONE.
+ */
+static void show_stencil(void) {
+	int k;
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_STENCIL_TEST);
+	glEnable(GL_BLEND);
+	glBlendFunc(GL_ONE, GL_ONE);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	for (k = 0; k < 8; k++) {
+		stencil_state(GL_EQUAL, 1 << k, (GLuint)(1 << k), GL_KEEP, GL_KEEP, GL_KEEP);
+		glUniform1f(ds_z, 0.0f);
+		glUniform4f(ds_color, (float)(1 << k) / 255.0f, 0.0f, 0.0f, 0.0f);
+		draw_rect(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 0.0f);
+	}
+	glDisable(GL_BLEND);
+}
+
+/*
+ * The field scene draws one test for each value of each field of the DSA state in a grid of 8 x 8 cells
+ * of 8 x 8 pixels. Cell (c, r) covers the pixels 8c to 8c+7 and 8r to 8r+7. A test that passes writes
+ * green. At the end, red shows the stencil value of each pixel.
+ * Row 0: the depth functions in GL order against the depths 0.75, 0.5, and 0.25 in the bands of rows
+ *        0 to 2, 3 to 4, and 5 to 7 of a cell. Each test draws at 0.5 with the depth write off.
+ * Row 1: the stencil functions in GL order with the reference 0x80 against 0x81, 0x80, and 0x7f in
+ *        the same bands.
+ * Row 2: the stencil operations in the order of gl_ops as the fail operation, with the function NEVER.
+ * Row 3: the operations as the depth fail operation, with the depth function NEVER.
+ * Row 4: the operations as the pass operation. In rows 2 to 4, rows 0 to 3 of a cell start at 0x00,
+ *        rows 4 to 7 start at 0xff, and the reference is 0x5a.
+ * Row 5: cells 0 to 3 test EQUAL with the reference and value mask 0x0f and 0xff, 0xff and 0xf0, 0x00
+ *        and 0x00, and 0xff and 0x0f. Cells 4 to 7 replace with 0x5a and the write masks 0xff, 0x0f,
+ *        0xf0, and 0x00. Rows 0 to 3 of a cell start at 0x0f, and rows 4 to 7 start at 0xf0.
+ * Row 6: a front face over cells 0 to 3 and a back face over cells 4 to 7. The front face has ALWAYS
+ *        and REPLACE on pass. The back face has NEVER and INVERT on fail. The reference is 0x5a.
+ * Row 7: cell 0 writes the depth 0.25 and cell 1 does not. Then LESS at 0.4 draws over both cells.
+ */
+static void draw_dsafields(void) {
+	static const float band_z[3] = {0.5f, 0.0f, -0.5f};
+	static const GLint band_ref[3] = {0x81, 0x80, 0x7f};
+	static const int band_y[4] = {0, 3, 5, 8};
+	static const GLint row5_ref[4] = {0x0f, 0xff, 0x00, 0xff};
+	static const GLuint row5_mask[4] = {0xff, 0xf0, 0x00, 0x0f};
+	static const GLuint row5_write[4] = {0xff, 0x0f, 0xf0, 0x00};
+	int i, b, r;
+
+	ds_setup();
+	attach_depth(0x88F0 /* GL_DEPTH24_STENCIL8_OES */, 1, 1);
+	glClearDepthf(1.0f);
+	glClearStencil(0);
+	glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+
+	/* Row 0: store the depths of the bands, then test each function. */
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	glDepthFunc(GL_ALWAYS);
+	for (b = 0; b < 3; b++) {
+		ds_quad(0, band_y[b], 64, band_y[b + 1], band_z[b], 0.0f, 0.0f, 0.0f, 0);
+	}
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDepthMask(GL_FALSE);
+	for (i = 0; i < 8; i++) {
+		glDepthFunc(gl_funcs[i]);
+		ds_quad(8 * i, 0, 8 * i + 8, 8, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	}
+	glDepthMask(GL_TRUE);
+	glDepthFunc(GL_ALWAYS);
+
+	/* Row 1: store the stencil values of the bands, then test each function. */
+	glEnable(GL_STENCIL_TEST);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	for (b = 0; b < 3; b++) {
+		stencil_state(GL_ALWAYS, band_ref[b], 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+		ds_quad(0, 8 + band_y[b], 64, 8 + band_y[b + 1], 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	for (i = 0; i < 8; i++) {
+		stencil_state(gl_funcs[i], 0x80, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+		ds_quad(8 * i, 8, 8 * i + 8, 16, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	}
+
+	/* Rows 2 to 4: set rows 4 to 7 of each cell to 0xff, then apply each operation in each position. */
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	stencil_state(GL_ALWAYS, 0xff, 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+	for (r = 2; r <= 4; r++) {
+		ds_quad(0, 8 * r + 4, 64, 8 * r + 8, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+	for (i = 0; i < 8; i++) {
+		stencil_state(GL_NEVER, 0x5a, 0xff, gl_ops[i], GL_KEEP, GL_KEEP);
+		ds_quad(8 * i, 16, 8 * i + 8, 24, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+	glDepthFunc(GL_NEVER);
+	for (i = 0; i < 8; i++) {
+		stencil_state(GL_ALWAYS, 0x5a, 0xff, GL_KEEP, gl_ops[i], GL_KEEP);
+		ds_quad(8 * i, 24, 8 * i + 8, 32, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+	glDepthFunc(GL_ALWAYS);
+	for (i = 0; i < 8; i++) {
+		stencil_state(GL_ALWAYS, 0x5a, 0xff, GL_KEEP, GL_KEEP, gl_ops[i]);
+		ds_quad(8 * i, 32, 8 * i + 8, 40, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+
+	/* Row 5: set the starting values, then test the value masks and the write masks. */
+	stencil_state(GL_ALWAYS, 0x0f, 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+	ds_quad(0, 40, 64, 44, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	stencil_state(GL_ALWAYS, 0xf0, 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+	ds_quad(0, 44, 64, 48, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	for (i = 0; i < 4; i++) {
+		stencil_state(GL_EQUAL, row5_ref[i], row5_mask[i], GL_KEEP, GL_KEEP, GL_KEEP);
+		ds_quad(8 * i, 40, 8 * i + 8, 48, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	}
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	for (i = 0; i < 4; i++) {
+		glStencilMask(row5_write[i]);
+		stencil_state(GL_ALWAYS, 0x5a, 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+		ds_quad(32 + 8 * i, 40, 40 + 8 * i, 48, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+	glStencilMask(0xff);
+
+	/* Row 6: the two faces have other functions and operations, and the same reference and masks. */
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glStencilFuncSeparate(GL_FRONT, GL_ALWAYS, 0x5a, 0xff);
+	glStencilFuncSeparate(GL_BACK, GL_NEVER, 0x5a, 0xff);
+	glStencilOpSeparate(GL_FRONT, GL_KEEP, GL_KEEP, GL_REPLACE);
+	glStencilOpSeparate(GL_BACK, GL_INVERT, GL_KEEP, GL_KEEP);
+	ds_quad(0, 48, 32, 56, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	ds_quad(32, 48, 64, 56, 0.0f, 0.0f, 1.0f, 0.0f, 1);
+	glDisable(GL_STENCIL_TEST);
+
+	/* Row 7: the depth write on and off. */
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	ds_quad(0, 56, 8, 64, -0.5f, 0.0f, 0.0f, 0.0f, 0);
+	glDepthMask(GL_FALSE);
+	ds_quad(8, 56, 16, 64, -0.5f, 0.0f, 0.0f, 0.0f, 0);
+	glDepthMask(GL_TRUE);
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	glDepthFunc(GL_LESS);
+	ds_quad(0, 56, 16, 64, -0.2f, 0.0f, 1.0f, 0.0f, 0);
+
+	show_stencil();
+	ds_finish();
+}
+
+/*
+ * The reference scene writes the references 1, 2, 3, and 4 into four columns of 16 pixels with REPLACE.
+ * Then the lower half draws one color with EQUAL and each reference. The upper half draws white with
+ * LESS and the reference 2, so it passes where the stencil is 3 or 4. Both faces have the same reference.
+ */
+static void draw_stencilref(void) {
+	static const float colors[4][3] = {{1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}, {0.0f, 0.0f, 1.0f}, {1.0f, 1.0f, 0.0f}};
+	int i;
+	ds_setup();
+	attach_depth(0x88F0 /* GL_DEPTH24_STENCIL8_OES */, 1, 1);
+	glClearStencil(0);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_STENCIL_TEST);
+	glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+	for (i = 0; i < 4; i++) {
+		stencil_state(GL_ALWAYS, i + 1, 0xff, GL_KEEP, GL_KEEP, GL_REPLACE);
+		ds_quad(16 * i, 0, 16 * i + 16, 64, 0.0f, 0.0f, 0.0f, 0.0f, 0);
+	}
+	glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+	for (i = 0; i < 4; i++) {
+		stencil_state(GL_EQUAL, i + 1, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+		ds_quad(0, 0, 64, 32, 0.0f, colors[i][0], colors[i][1], colors[i][2], 0);
+	}
+	stencil_state(GL_LESS, 2, 0xff, GL_KEEP, GL_KEEP, GL_KEEP);
+	ds_quad(0, 32, 64, 64, 0.0f, 1.0f, 1.0f, 1.0f, 0);
+	ds_finish();
+}
+
+/*
+ * The second reference scene gives the front face the reference 1 and the back face the reference 2.
+ * It draws a front face on the left half and a back face on the right half with ALWAYS and REPLACE.
+ * Then it shows the stencil in red. Direct3D 11 has one reference for both faces, so the decoder
+ * refuses the first draw.
+ */
+static void draw_stencilref2(void) {
+	ds_setup();
+	attach_depth(0x88F0 /* GL_DEPTH24_STENCIL8_OES */, 1, 1);
+	glClearStencil(0);
+	glClear(GL_STENCIL_BUFFER_BIT);
+	glEnable(GL_STENCIL_TEST);
+	glStencilFuncSeparate(GL_FRONT, GL_ALWAYS, 1, 0xff);
+	glStencilFuncSeparate(GL_BACK, GL_ALWAYS, 2, 0xff);
+	glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+	ds_quad(0, 0, 32, 64, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	ds_quad(32, 0, 64, 64, 0.0f, 0.0f, 0.0f, 1.0f, 1);
+	show_stencil();
+	ds_finish();
+}
+
+/*
+ * The depth texture scene draws the depths 0.2, 0.4, 0.6, and 0.8 into the four quadrants of a 64 x 64
+ * DEPTH_COMPONENT texture of its own framebuffer object. Then it samples the texture with NEAREST
+ * filters on a quad over the target. The sample is (d, d, d, 1).
+ */
+static void draw_depthtex(void) {
+	static const float quad_z[4] = {-0.6f, -0.2f, 0.2f, 0.6f};
+	GLint target_fb = 0;
+	GLuint color, depth, fb, prog;
+	int i;
+
+	glGetIntegerv(GL_FRAMEBUFFER_BINDING, &target_fb);
+	ds_setup();
+	glGenTextures(1, &color);
+	glBindTexture(GL_TEXTURE_2D, color);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	glGenTextures(1, &depth);
+	glBindTexture(GL_TEXTURE_2D, depth);
+	glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT, 64, 64, 0, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+	tex_params(GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE);
+	glGenFramebuffers(1, &fb);
+	glBindFramebuffer(GL_FRAMEBUFFER, fb);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, color, 0);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, depth, 0);
+	gl_check("depth texture");
+	if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+		fprintf(stderr, "framebuffer with a depth texture is not complete\n");
+		exit(1);
+	}
+	glViewport(0, 0, 64, 64);
+	glClearDepthf(1.0f);
+	glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_ALWAYS);
+	for (i = 0; i < 4; i++) {
+		ds_quad(32 * (i % 2), 32 * (i / 2), 32 * (i % 2) + 32, 32 * (i / 2) + 32, quad_z[i], 1.0f, 1.0f, 1.0f, 0);
+	}
+	glDisable(GL_DEPTH_TEST);
+
+	glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)target_fb);
+	prog = tex_program(tex_fragment_src);
+	glUseProgram(prog);
+	glBindTexture(GL_TEXTURE_2D, depth);
+	draw_rect(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f);
+	ds_finish();
+}
+
+/*
+ * The offset scene clears the depth to 1 and draws a red quad at the depth 0.5 with LESS. Then it turns
+ * the depth test off and GL_POLYGON_OFFSET_FILL on. A green quad on the left half has glPolygonOffset(-1,
+ * -1), and a blue quad on the upper right quarter has glPolygonOffset(2, 0.5). Without the depth test,
+ * the offset changes no pixel. The framebuffer object has a DEPTH_COMPONENT16 renderbuffer.
+ */
+static void draw_offset(void) {
+	ds_setup();
+	attach_depth(GL_DEPTH_COMPONENT16, 1, 0);
+	glClearDepthf(1.0f);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	ds_quad(0, 0, 64, 64, 0.0f, 1.0f, 0.0f, 0.0f, 0);
+	glDisable(GL_DEPTH_TEST);
+	glEnable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(-1.0f, -1.0f);
+	ds_quad(0, 0, 32, 64, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	glPolygonOffset(2.0f, 0.5f);
+	ds_quad(32, 32, 64, 64, 0.0f, 0.0f, 0.0f, 1.0f, 0);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(0.0f, 0.0f);
+	ds_finish();
+}
+
+/*
+ * The second offset scene draws a decal. It clears the depth to 1 and draws a red quad at the depth 0.5
+ * with LESS. Then a green quad on the left half has the same depth, GL_POLYGON_OFFSET_FILL, and
+ * glPolygonOffset(-1, -1). The offset moves the green quad to the front, so LESS passes. The decoder does
+ * not give the offset to Direct3D 11, so it refuses the green draw.
+ */
+static void draw_offset2(void) {
+	ds_setup();
+	attach_depth(GL_DEPTH_COMPONENT16, 1, 0);
+	glClearDepthf(1.0f);
+	glClear(GL_DEPTH_BUFFER_BIT);
+	glEnable(GL_DEPTH_TEST);
+	glDepthFunc(GL_LESS);
+	ds_quad(0, 0, 64, 64, 0.0f, 1.0f, 0.0f, 0.0f, 0);
+	glEnable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(-1.0f, -1.0f);
+	ds_quad(0, 0, 32, 64, 0.0f, 0.0f, 1.0f, 0.0f, 0);
+	glDisable(GL_POLYGON_OFFSET_FILL);
+	glPolygonOffset(0.0f, 0.0f);
+	ds_finish();
+}
+
+/* Print each name of GL_EXTENSIONS on its own line. */
+static void print_extensions(void) {
+	const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+	const char *p;
+	size_t n;
+	gl_check("glGetString(GL_EXTENSIONS)");
+	if (ext == NULL) {
+		fprintf(stderr, "glGetString(GL_EXTENSIONS): NULL\n");
+		exit(1);
+	}
+	for (p = ext; *p != '\0'; p += n) {
+		while (*p == ' ') {
+			p++;
+		}
+		n = strcspn(p, " ");
+		if (n > 0) {
+			printf("extension %.*s\n", (int)n, p);
+		}
+	}
+}
+
+/* The configs scene prints each EGL config of the display and the config that eglChooseConfig gives for RGBA 8 and stencil 8. */
+static void print_configs(EGLDisplay display) {
+	static const EGLint names[9] = {
+		EGL_CONFIG_ID, EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE, EGL_ALPHA_SIZE,
+		EGL_DEPTH_SIZE, EGL_STENCIL_SIZE, EGL_SURFACE_TYPE, EGL_RENDERABLE_TYPE,
+	};
+	static const EGLint want[] = {
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_STENCIL_SIZE, 8,
+		EGL_NONE,
+	};
+	EGLConfig *list, chosen;
+	EGLint n = 0, got = 0, i, k, v[9], id = 0;
+	if (!eglGetConfigs(display, NULL, 0, &n)) {
+		egl_fail("eglGetConfigs");
+	}
+	list = calloc((size_t)(n > 0 ? n : 1), sizeof *list);
+	if (list == NULL) {
+		fprintf(stderr, "calloc: out of memory\n");
+		exit(1);
+	}
+	if (!eglGetConfigs(display, list, n, &n)) {
+		egl_fail("eglGetConfigs");
+	}
+	printf("configs %d\n", n);
+	for (i = 0; i < n; i++) {
+		for (k = 0; k < 9; k++) {
+			if (!eglGetConfigAttrib(display, list[i], names[k], &v[k])) {
+				egl_fail("eglGetConfigAttrib");
+			}
+		}
+		printf("config %d: rgba %d %d %d %d, depth %d, stencil %d, surface 0x%x, renderable 0x%x\n",
+		       v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
+	}
+	free(list);
+	if (!eglChooseConfig(display, want, &chosen, 1, &got)) {
+		egl_fail("eglChooseConfig");
+	}
+	if (got > 0 && !eglGetConfigAttrib(display, chosen, EGL_CONFIG_ID, &id)) {
+		egl_fail("eglGetConfigAttrib");
+	}
+	printf("choose rgba 8 8 8 8, stencil 8, pbuffer, OpenGL ES 2: %d configs, first config %d\n", got, id);
+}
+
+/*
  * Read the whole target once. Print every fourth pixel, from (2, 2) to (62, 62), then the n pixels of
  * the list extra.
  */
@@ -852,7 +1424,39 @@ static void pbuffer_scene(EGLDisplay display, EGLConfig config, EGLContext ctx, 
 	print();
 }
 
+/* A depth or stencil scene: its argument, its draw function, and 1 when it also draws into the pbuffer. */
+struct ds_scene {
+	const char *name;
+	void (*draw)(void);
+	int pbuffer;
+};
+
+static const struct ds_scene ds_scenes[] = {
+	{"stencil", draw_stencil, 1},
+	{"depth", draw_depth, 1},
+	{"dsclear", draw_dsclear, 1},
+	{"dsafields", draw_dsafields, 1},
+	{"stencilref", draw_stencilref, 1},
+	{"stencilref2", draw_stencilref2, 0},
+	{"depthtex", draw_depthtex, 1},
+	{"offset", draw_offset, 1},
+	{"offset2", draw_offset2, 0},
+};
+
+/* Return the depth or stencil scene of the argument, or NULL. */
+static const struct ds_scene *find_ds_scene(const char *name) {
+	size_t i;
+	for (i = 0; i < sizeof ds_scenes / sizeof ds_scenes[0]; i++) {
+		if (strcmp(ds_scenes[i].name, name) == 0) {
+			return &ds_scenes[i];
+		}
+	}
+	return NULL;
+}
+
 int main(int argc, char **argv) {
+	int configs_only = 0;
+	const struct ds_scene *ds = NULL;
 	int clear_only = 0;
 	int scene_only = 0;
 	int texture_only = 0;
@@ -877,9 +1481,21 @@ int main(int argc, char **argv) {
 		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
 		EGL_NONE
 	};
+	/* The depth and stencil scenes draw into a pbuffer with depth 24 and stencil 8. */
+	static const EGLint ds_config_attribs[] = {
+		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
+		EGL_DEPTH_SIZE, 24, EGL_STENCIL_SIZE, 8,
+		EGL_NONE
+	};
 	static const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
 
-	if (argc == 2 && strcmp(argv[1], "clear") == 0) {
+	if (argc == 2 && strcmp(argv[1], "configs") == 0) {
+		configs_only = 1;
+	} else if (argc == 2 && (ds = find_ds_scene(argv[1])) != NULL) {
+		/* ds names the scene. */
+	} else if (argc == 2 && strcmp(argv[1], "clear") == 0) {
 		clear_only = 1;
 	} else if (argc == 2 && strcmp(argv[1], "scene") == 0) {
 		scene_only = 1;
@@ -898,7 +1514,8 @@ int main(int argc, char **argv) {
 	} else if (argc == 2 && strcmp(argv[1], "deriv") == 0) {
 		deriv_only = 1;
 	} else if (argc != 1) {
-		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv]\n");
+		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|"
+		                "stencil|depth|dsclear|dsafields|stencilref|stencilref2|depthtex|offset|offset2]\n");
 		return 1;
 	}
 
@@ -917,7 +1534,10 @@ int main(int argc, char **argv) {
 	if (!eglBindAPI(EGL_OPENGL_ES_API)) {
 		egl_fail("eglBindAPI");
 	}
-	if (!eglChooseConfig(display, config_attribs, &config, 1, &config_count)) {
+	if (configs_only) {
+		print_configs(display);
+	}
+	if (!eglChooseConfig(display, ds != NULL ? ds_config_attribs : config_attribs, &config, 1, &config_count)) {
 		egl_fail("eglChooseConfig");
 	}
 	if (config_count < 1) {
@@ -941,6 +1561,11 @@ int main(int argc, char **argv) {
 	}
 	printf("GL_RENDERER: %s\n", renderer);
 	printf("GL_VERSION: %s\n", version);
+	if (configs_only) {
+		print_extensions();
+		printf("glError 0\n");
+		return 0;
+	}
 
 	glGenTextures(1, &tex);
 	glBindTexture(GL_TEXTURE_2D, tex);
@@ -956,7 +1581,8 @@ int main(int argc, char **argv) {
 	}
 
 	glViewport(0, 0, 64, 64);
-	if (scene_only || texture_only || arith_only || integer_only || kill_only || branch_only || loop_only || deriv_only) {
+	if (scene_only || texture_only || arith_only || integer_only || kill_only || branch_only || loop_only || deriv_only ||
+	    ds != NULL) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	} else {
 		glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
@@ -980,6 +1606,8 @@ int main(int argc, char **argv) {
 		draw_loop();
 	} else if (deriv_only) {
 		draw_deriv();
+	} else if (ds != NULL) {
+		ds->draw();
 	} else if (!clear_only) {
 		draw_triangle();
 	}
@@ -994,6 +1622,12 @@ int main(int argc, char **argv) {
 	} else if (deriv_only) {
 		print_texture_pixels();
 		pbuffer_scene(display, config, ctx, draw_deriv, print_texture_pixels);
+	} else if (ds != NULL) {
+		print_texture_pixels();
+		if (ds->pbuffer) {
+			on_pbuffer = 1;
+			pbuffer_scene(display, config, ctx, ds->draw, print_texture_pixels);
+		}
 	} else {
 		print_pixel(2, 2);
 		print_pixel(32, 20);

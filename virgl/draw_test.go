@@ -227,6 +227,9 @@ func blendCmd(handle, s0 uint32, targets ...uint32) []uint32 {
 	return cmdWords(proto.CmdCreateObject, proto.ObjectBlend, words...)
 }
 
+// dsaDepthLessWrite is the S0 word of a DSA with the depth test on, the depth write on, and the function LESS.
+const dsaDepthLessWrite = 1 | 1<<1 | 1<<2
+
 // dsaCmd returns CREATE_OBJECT of a DSA with the words s0 and s1, and zero words after them.
 func dsaCmd(handle, s0, s1 uint32) []uint32 {
 	return cmdWords(proto.CmdCreateObject, proto.ObjectDSA, handle, s0, s1, 0, 0)
@@ -478,9 +481,9 @@ func TestDrawViewportAndSign(t *testing.T) {
 			gpu3d.Viewport{X: 0, Y: 0, W: 64, H: 64, MinZ: 0, MaxZ: 1}, [2]float32{-1, 1}},
 		{"negative sy", [6]float32{32, -16, 0.5, 40, 24, 0.5}, 0,
 			gpu3d.Viewport{X: 8, Y: 8, W: 64, H: 32, MinZ: 0, MaxZ: 1}, [2]float32{1, 1}},
-		{"clip half z", [6]float32{32, 32, 0.5, 32, 32, 0.5}, 1 << 2,
+		{"clip half z", [6]float32{32, 32, 1, 32, 32, 0}, 1 << 2,
 			gpu3d.Viewport{X: 0, Y: 0, W: 64, H: 64, MinZ: 0, MaxZ: 1}, [2]float32{-1, 0}},
-		{"negative sy and clip half z", [6]float32{32, -16, 0.5, 40, 24, 0.5}, 1 << 2,
+		{"negative sy and clip half z", [6]float32{32, -16, 1, 40, 24, 0}, 1 << 2,
 			gpu3d.Viewport{X: 8, Y: 8, W: 64, H: 32, MinZ: 0, MaxZ: 1}, [2]float32{1, 0}},
 	}
 	for _, c := range cases {
@@ -739,7 +742,9 @@ func TestDrawBlendRules(t *testing.T) {
 	})
 }
 
-// TestDrawDepthRules checks that the depth test or the stencil test is an error only with a depth surface.
+// TestDrawDepthRules draws with a Z32_FLOAT depth record, which has no GPU object and no stencil bits.
+// The depth test needs the record and is refused. The stencil test is off for the record, so the draw
+// runs. The tests of the DSA do nothing without a depth surface.
 func TestDrawDepthRules(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -748,9 +753,10 @@ func TestDrawDepthRules(t *testing.T) {
 		text  string
 	}{
 		{"depth test without surface", false, dsaCmd(8, 1, 0), ""},
-		{"depth test with surface", true, dsaCmd(8, 1, 0), "depth is not supported"},
-		{"stencil with surface", true, dsaCmd(8, 0, 1), "depth is not supported"},
-		{"back stencil with surface", true, cmdWords(proto.CmdCreateObject, proto.ObjectDSA, 8, 0, 0, 1, 0), "depth is not supported"},
+		{"depth test with surface", true, dsaCmd(8, 1, 0), "depth record of format 18 has no GPU object"},
+		{"stencil with surface", true, dsaCmd(8, 0, 1), ""},
+		{"back stencil with surface", true, cmdWords(proto.CmdCreateObject, proto.ObjectDSA, 8, 0, 0, 1, 0),
+			"back stencil test is on and the front one is off"},
 		{"all off with surface", true, dsaCmd(8, 0, 0), ""},
 	}
 	for _, c := range cases {

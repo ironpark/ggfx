@@ -51,6 +51,11 @@ const (
 	rsPolyStippleBit  = 22 // VIRGL_OBJ_RS_S0_POLY_STIPPLE_ENABLE in S0 of RASTERIZER
 	rsWordS3          = 3  // index of S3 in the words after the handle of RASTERIZER
 	rsClipPlaneShift  = 24 // VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE, eight bits from bit 24
+
+	// The polygon offset of RASTERIZER. offset.stream of testdata/limited proves each position.
+	rsOffsetTriBit    = 20 // S0 bit of GL_POLYGON_OFFSET_FILL, the offset of filled triangles
+	rsWordOffsetUnits = 5  // index of the units of glPolygonOffset, a float32, in the words after the handle
+	rsWordOffsetScale = 6  // index of the factor of glPolygonOffset, a float32, in the words after the handle
 )
 
 // vertexBufferBinding is one vertex buffer of SET_VERTEX_BUFFERS. Resource 0 is an unbound slot.
@@ -86,15 +91,18 @@ type drawArgs struct {
 	bias         int32
 }
 
-// drawState holds the bound objects and the target of one draw.
+// drawState holds the bound objects and the targets of one draw.
 type drawState struct {
 	target gpu3d.Texture
 	bounds image.Rectangle
-	vs, fs *tgsi.Shader
-	elems  []vertexElement
-	rs     rasterizerObject
-	blend  blendObject
-	dsa    dsaObject
+	// the depth surface: depthRes is nil without one, and depth is nil for a depth record
+	depth    gpu3d.Texture
+	depthRes *resource
+	vs, fs   *tgsi.Shader
+	elems    []vertexElement
+	rs       rasterizerObject
+	blend    blendObject
+	dsa      dsaObject
 }
 
 // setVertexBuffers stores the vertex buffer bindings of the current sub-context. The new list
@@ -274,6 +282,10 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	if err := st.checkState(sub); err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
+	ds, depthTarget, err := st.depthStencil(sub)
+	if err != nil {
+		return gpu3d.DrawCall{}, false, err
+	}
 	if st.rs.discard || st.rs.cullFace == cullAll {
 		return gpu3d.DrawCall{}, false, nil
 	}
@@ -281,7 +293,10 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	if err != nil || !ok {
 		return gpu3d.DrawCall{}, false, err
 	}
-	vp := viewportOf(sub.viewport)
+	vp, err := viewportOf(sub.viewport, st.rs.clipHalfZ)
+	if err != nil {
+		return gpu3d.DrawCall{}, false, err
+	}
 	if err := vp.Validate(); err != nil {
 		return gpu3d.DrawCall{}, false, fmt.Errorf("virgl: viewport: %w", err)
 	}
@@ -289,11 +304,11 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
-	vsTex, err := d.stageTextures(sub, st.vs, proto.StageVertex, st.target, &key.vsViews)
+	vsTex, err := d.stageTextures(sub, st.vs, proto.StageVertex, st.target, depthTarget, &key.vsViews)
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
-	fsTex, err := d.stageTextures(sub, st.fs, proto.StageFragment, st.target, &key.fsViews)
+	fsTex, err := d.stageTextures(sub, st.fs, proto.StageFragment, st.target, depthTarget, &key.fsViews)
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
@@ -326,11 +341,14 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 		BaseVertex:    int(p.bias),
 		VSTextures:    vsTex,
 		FSTextures:    fsTex,
+		DepthTarget:   depthTarget,
+		DepthStencil:  ds,
 	}, true, nil
 }
 
 // loadDrawState returns the bound objects of the current sub-context. The checks run in the order:
-// color, shaders, vertex elements, rasterizer, blend, DSA, and viewport.
+// color, depth, shaders, vertex elements, rasterizer, blend, DSA, and viewport. A depth surface must
+// have the size of the color surface.
 func (d *Decoder) loadDrawState() (drawState, error) {
 	sub := d.ctx.cur()
 	var st drawState
@@ -342,6 +360,11 @@ func (d *Decoder) loadDrawState() (drawState, error) {
 		return st, err
 	}
 	st.target, st.bounds = tex, bounds
+	if sub.framebuffer.depth != 0 {
+		if st.depth, st.depthRes, err = d.drawDepth(sub.framebuffer.depth, bounds); err != nil {
+			return st, err
+		}
+	}
 	vs, err := boundObject[*shaderObject](sub, sub.shaders[proto.StageVertex], "vertex shader")
 	if err != nil {
 		return st, err
@@ -395,8 +418,7 @@ func (d *Decoder) drawTarget(handle uint32) (gpu3d.Texture, image.Rectangle, err
 }
 
 // checkState returns an error for a state that a draw does not support. Each fill mode must be fill,
-// flat shading needs a fragment with no COLOR input, the logic op is refused, and the depth or the
-// stencil test needs no depth surface.
+// flat shading needs a fragment with no COLOR input, and the logic op is refused.
 func (st drawState) checkState(sub *subContext) error {
 	if sub.viewport[0] < 0 {
 		return fmt.Errorf("virgl: viewport x scale %g is not supported", sub.viewport[0])
@@ -412,9 +434,6 @@ func (st drawState) checkState(sub *subContext) error {
 	}
 	if st.blend.logicOp {
 		return errors.New("virgl: logic op is not supported")
-	}
-	if sub.framebuffer.depth != 0 && depthOrStencil(st.dsa) {
-		return errors.New("virgl: depth is not supported")
 	}
 	return st.checkPicture(sub)
 }
@@ -447,11 +466,6 @@ func readsColor(s *tgsi.Shader) bool {
 	return false
 }
 
-// depthOrStencil reports whether the DSA object enables the depth test or the front or back stencil test.
-func depthOrStencil(d dsaObject) bool {
-	return bitSet(d.raw[0], 0) || bitSet(d.raw[1], 0) || bitSet(d.raw[2], 0)
-}
-
 // scissorOf returns the scissor of a draw and whether the draw paints a pixel. Without the rasterizer
 // scissor the rectangle is zero. With it, the stored scissor is cut to the target bounds.
 func scissorOf(sub *subContext, on bool, bounds image.Rectangle) (image.Rectangle, bool, error) {
@@ -466,11 +480,48 @@ func scissorOf(sub *subContext, on bool, bounds image.Rectangle) (image.Rectangl
 }
 
 // viewportOf returns the Direct3D viewport of the scale and translate values v. The viewport holds the
-// box of the scale and translate with depth 0 to 1, and its origin is at the top left.
-func viewportOf(v [6]float32) gpu3d.Viewport {
+// box of the scale and translate, and its origin is at the top left. The depth range is tz - sz to
+// tz + sz. With clipHalfZ, the shader does not change z, and the range is tz to tz + sz. A range that is
+// reversed or outside 0 to 1 is an error, because Direct3D 11 refuses it.
+func viewportOf(v [6]float32, clipHalfZ bool) (gpu3d.Viewport, error) {
 	sx := float32(math.Abs(float64(v[0])))
 	sy := float32(math.Abs(float64(v[1])))
-	return gpu3d.Viewport{X: v[3] - sx, Y: v[4] - sy, W: 2 * sx, H: 2 * sy, MinZ: 0, MaxZ: 1}
+	sz, tz := v[2], v[5]
+	lo, hi := tz-sz, tz+sz
+	if clipHalfZ {
+		lo = tz
+	}
+	lo, hi = snapDepth(lo), snapDepth(hi)
+	switch {
+	case !finite(lo) || !finite(hi):
+		return gpu3d.Viewport{}, fmt.Errorf("virgl: viewport depth range %g to %g is not finite", lo, hi)
+	case lo > hi:
+		return gpu3d.Viewport{}, fmt.Errorf("virgl: viewport depth range %g to %g is reversed", lo, hi)
+	case lo < 0 || hi > 1:
+		return gpu3d.Viewport{}, fmt.Errorf("virgl: viewport depth range %g to %g is outside 0 to 1", lo, hi)
+	}
+	return gpu3d.Viewport{X: v[3] - sx, Y: v[4] - sy, W: 2 * sx, H: 2 * sy, MinZ: lo, MaxZ: hi}, nil
+}
+
+// depthRangeSlack is the largest distance below 0 or above 1 that snapDepth moves to 0 or 1. Mesa sends
+// float32 values of the scale and the translate, so tz - sz and tz + sz can miss 0 and 1 by a rounding step.
+const depthRangeSlack = 1e-6
+
+// snapDepth returns 0 for a depth in -depthRangeSlack to 0, 1 for a depth in 1 to 1 + depthRangeSlack,
+// and z for any other value.
+func snapDepth(z float32) float32 {
+	switch {
+	case z < 0 && z >= -depthRangeSlack:
+		return 0
+	case z > 1 && z <= 1+depthRangeSlack:
+		return 1
+	}
+	return z
+}
+
+// finite reports whether f is not NaN and not infinite.
+func finite(f float32) bool {
+	return !math.IsNaN(float64(f)) && !math.IsInf(float64(f), 0)
 }
 
 // sysVector returns the sys vector of the vertex stage: the flip, the depth change, and two zeros.

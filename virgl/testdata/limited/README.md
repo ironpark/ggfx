@@ -34,10 +34,38 @@ This directory holds Mesa streams that were recorded with the capability set of 
 | `deriv.stream` | Stream of a run that draws the derivative scene of section "Derivative scene" below, into a framebuffer object and into a pbuffer. |
 | `deriv.txt` | Output of the derivative scene over the recorder. |
 | `deriv_llvmpipe.txt` | Output of the derivative scene on llvmpipe in the same guest. |
+| `configs.txt` | Output of the `configs` argument: the EGL configs of `Caps("ggfx")` and the names of `GL_EXTENSIONS`. The run draws nothing, so it keeps no stream. |
+| `stencil.stream` | Stream of a run that draws the `stencil` scene of section "Stencil scene" below, into a framebuffer object and into a pbuffer. |
+| `stencil.txt` | Output of the `stencil` scene over the recorder. |
+| `stencil_llvmpipe.txt` | Output of the `stencil` scene on llvmpipe in the same guest. |
+| `depth.stream` | Stream of a run that draws the `depth` scene of section "Depth scene" below, into a framebuffer object and into a pbuffer. |
+| `depth.txt` | Output of the `depth` scene over the recorder. |
+| `depth_llvmpipe.txt` | Output of the `depth` scene on llvmpipe in the same guest. |
+| `dsclear.stream` | Stream of a run that draws the `dsclear` scene of section "Clear scene" below, into a framebuffer object and into a pbuffer. |
+| `dsclear.txt` | Output of the `dsclear` scene over the recorder. |
+| `dsclear_llvmpipe.txt` | Output of the `dsclear` scene on llvmpipe in the same guest. |
+| `dsafields.stream` | Stream of a run that draws the `dsafields` scene of section "Field scene" below, into a framebuffer object and into a pbuffer. |
+| `dsafields.txt` | Output of the `dsafields` scene over the recorder. |
+| `dsafields_llvmpipe.txt` | Output of the `dsafields` scene on llvmpipe in the same guest. |
+| `stencilref.stream` | Stream of a run that draws the `stencilref` scene of section "Reference scenes" below, into a framebuffer object and into a pbuffer. |
+| `stencilref.txt` | Output of the `stencilref` scene over the recorder. |
+| `stencilref_llvmpipe.txt` | Output of the `stencilref` scene on llvmpipe in the same guest. |
+| `stencilref2.stream` | Stream of a run that draws the `stencilref2` scene of section "Reference scenes" below, into a framebuffer object only. |
+| `stencilref2.txt` | Output of the `stencilref2` scene over the recorder. |
+| `stencilref2_llvmpipe.txt` | Output of the `stencilref2` scene on llvmpipe in the same guest. |
+| `depthtex.stream` | Stream of a run that draws the `depthtex` scene of section "Depth texture scene" below, into a framebuffer object and into a pbuffer. |
+| `depthtex.txt` | Output of the `depthtex` scene over the recorder. |
+| `depthtex_llvmpipe.txt` | Output of the `depthtex` scene on llvmpipe in the same guest. |
+| `offset.stream` | Stream of a run that draws the `offset` scene of section "Offset scenes" below, into a framebuffer object and into a pbuffer. |
+| `offset.txt` | Output of the `offset` scene over the recorder. |
+| `offset_llvmpipe.txt` | Output of the `offset` scene on llvmpipe in the same guest. |
+| `offset2.stream` | Stream of a run that draws the `offset2` scene of section "Offset scenes" below, into a framebuffer object only. |
+| `offset2.txt` | Output of the `offset2` scene over the recorder. |
+| `offset2_llvmpipe.txt` | Output of the `offset2` scene on llvmpipe in the same guest. |
 | `probe.stream` | Stream of the probe program `record/probe.c`, recorded with the capabilities of `virgl_test_server`. |
 | `probe.txt` | Output of the probe over the recorder. It names each step. |
 
-`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions".
+`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It counts the same values for the streams of section "Depth and stencil scenes". It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions". `TestDepthStencilStreams`, `TestStencilRef2Refused`, and `TestOffset2Refused` replay the streams of section "Depth and stencil scenes". `TestDSAFieldPositions` decodes the DSA objects of `dsafields.stream`, and `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`. `TestCapsMasksAccepted` gives each format of each mask of `Caps("ggfx")` to the decoder for the use of that mask.
 
 ## Command
 
@@ -45,7 +73,7 @@ This directory holds Mesa streams that were recorded with the capability set of 
 CAPS=<path of caps_v2.bin> RUNGV=<path to rungv> GVX_CACHE_DIR=<layer cache directory> bash virgl/testdata/record/run.sh <destination directory>
 ```
 
-The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Do not copy `llvmpipe.txt`.
+The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Also copy `configs.txt`. Also copy the `.stream`, `.txt`, and `_llvmpipe.txt` files of each scene of section "Depth and stencil scenes". Do not copy `llvmpipe.txt`. A change of `Caps("ggfx")` changes the capability replies, so record each stream again after it.
 
 ## Versions
 
@@ -847,4 +875,197 @@ SET_SAMPLER_VIEWS (command 10) and BIND_SAMPLER_STATES (command 18) have the wor
 | R16G16B16A16_FLOAT | 94 | RES_CREATE of resource 5 (`GL_RGBA16F`) has format 94. The view of step 23 has word 2 0x200005e. Resource 5 of `texture.stream` also has format 94. |
 | R8_UNORM | 64 | RES_CREATE of resource 8 (`GL_R8`) has format 64. The view of step 36 is [0x33 0x8 0x2000040 0x0 0x0 0xb20]. |
 
-The decoder ignores S0 bits 19 to 31 and word 4 bits 16 to 31, because no step sets them. BIND_SAMPLER_STATES accepts only start slot 0, because no recording has another value. A draw refuses a depth texture, so the compare mode and the compare function have no effect.
+The decoder ignores S0 bits 19 to 31 and word 4 bits 16 to 31, because no step sets them. BIND_SAMPLER_STATES accepts only start slot 0, because no recording has another value. A draw drops the compare mode of a view of a color texture. It refuses the compare mode of a view of a depth texture, as section "Limits of the depth and stencil state" gives.
+
+## Depth and stencil scenes
+
+The arguments `stencil`, `depth`, `dsclear`, `dsafields`, `stencilref`, `stencilref2`, `depthtex`, `offset`, and `offset2` of the triangle program draw the scenes of this section. Each scene draws quads of one color at one depth into a framebuffer object first. Then it draws the scene again into a 64 x 64 pbuffer surface with depth 24 and stencil 8, as the kill scene does. The `stencilref2` and `offset2` scenes draw into the framebuffer object only. The program prints every fourth pixel, and the line `pbuffer` starts the second list.
+
+The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file. The two lists of each file are equal. `TestDepthStencilStreams` replays `stencil.stream`, `depth.stream`, `dsclear.stream`, `dsafields.stream`, `stencilref.stream`, `depthtex.stream`, and `offset.stream` on WARP and on the hardware device. Each pixel of both reads must be equal, with the tolerance 0. `TestStencilRef2Refused` replays `stencilref2.stream` and expects the refusal of section "Limits of the depth and stencil state". `TestOffset2Refused` replays `offset2.stream` and expects its refusal of the same section.
+
+### Masks and formats
+
+`Caps("ggfx")` claims one depth format: 20 (S8_UINT_Z24_UNORM). The decoder backs it with a typeless 24-bit depth and 8-bit stencil texture. The texture has a depth-stencil view, and the sampler view bind adds a shader resource view of the depth bits.
+
+| Mask | Formats |
+| :--- | :--- |
+| Sampler | 1, 2, 20, 64, 67, 94, 134 |
+| Render | 1, 2, 67, 134 |
+| Depth and stencil | 20 |
+| Readback and scanout | none |
+
+Mesa picks format 20 for each depth and stencil resource of the scenes:
+
+| GL object | Scene | RESOURCE_CREATE line of the stream |
+| :--- | :--- | :--- |
+| `GL_STENCIL_INDEX8` renderbuffer | stencil | `handle 2 target 2 format 20 bind 0x1 size 64x64x1` |
+| `GL_DEPTH_COMPONENT16` renderbuffer | depth | `handle 2 target 2 format 20 bind 0x1 size 64x64x1` |
+| `GL_DEPTH24_STENCIL8_OES` renderbuffer | dsclear | `handle 2 target 2 format 20 bind 0x1 size 64x64x1` |
+| `GL_DEPTH_COMPONENT` texture of `GL_UNSIGNED_INT` | depthtex | `handle 3 target 2 format 20 bind 0x9 size 64x64x1` |
+| Depth buffer of the pbuffer | each scene except stencilref2 and offset2 | `handle 10 target 2 format 20 bind 0x1 size 64x64x1` in depth.stream |
+
+The argument `configs` prints the EGL configs of these masks to `configs.txt`, and it draws nothing. The display has four configs. Configs 1 and 2 are RGBA 8 8 8 8, and configs 3 and 4 are RGBX 8 8 8 0. Configs 2 and 4 have depth 24 and stencil 8. `eglChooseConfig` for RGBA 8 8 8 8, stencil 8, a pbuffer, and OpenGL ES 2 gives config 2, which has depth 24 and stencil 8.
+
+The `configs` argument also prints the names of `GL_EXTENSIONS`, one name on each line. The list has 66 names. It holds `GL_OES_depth_texture`, `GL_OES_packed_depth_stencil`, and `GL_EXT_shadow_samplers`. So a guest can sample a depth texture with a compare mode, which the decoder refuses. Section "Limits of the depth and stencil state" gives the refusal.
+
+### Streams recorded again for the masks
+
+The new masks change two bytes of each capability reply. So the streams of the earlier sections were recorded again with the new `caps_v2.bin`. The table gives each changed file and the reason.
+
+| File | Change |
+| :--- | :--- |
+| `caps_v2.bin` | Byte 6 changes from 0x00 to 0x10: word 0 of the sampler mask gets bit 20. Byte 134 changes from 0x3c to 0x10: word 0 of the depth and stencil mask keeps bit 20 only. |
+| `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, `deriv.stream` | The GET_CAPS2 reply (record 4) and the GET_CAPS reply (record 6) hold the new bytes, at bytes 14 and 142 of each reply. Every other byte of each stream is equal. |
+
+The `.txt` files, the `_llvmpipe.txt` files, and `probe.stream` did not change. `probe.stream` uses the capabilities of `virgl_test_server`.
+
+The offset scenes and the extension names came later. After them, each scene was recorded again with the same `caps_v2.bin`. Each earlier `.stream` file and `.txt` file stayed equal, byte for byte. Only `configs.txt` changed: it gained the extension names.
+
+### Stencil scene
+
+The `stencil` argument clips in the style of HWUI. The framebuffer object has a `GL_STENCIL_INDEX8` renderbuffer. With the color writes off, the scene writes the stencil value 1 in the pixels 8 to 39 with ALWAYS and REPLACE. Then it draws the pixels 24 to 55 with EQUAL 1 and INCR, so the overlap holds 2. A red quad draws where the stencil is 1, and a green quad draws where it is 2.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 0 0 0 255 | Stencil 0 |
+| 10 10 | 255 0 0 255 | Clip 1 only: stencil 1 |
+| 30 30 | 0 255 0 255 | Clip 2 inside clip 1: INCR gives 2 |
+| 50 50 | 0 0 0 255 | Clip 2 outside clip 1: EQUAL 1 fails, so INCR does not run |
+
+### Depth scene
+
+The `depth` argument draws into a framebuffer object with a `GL_DEPTH_COMPONENT16` renderbuffer, which Mesa makes as format 20. It clears the depth to 1. Then it draws three quads with LESS and the depth write on. The red quad has the depth 0.5 and covers the pixels 0 to 39. The green quad has the depth 0.25 and covers the pixels 24 to 63. The blue quad has the depth 0.75 and covers the pixels 16 to 47. A yellow quad at 0.5 follows with GEQUAL and the depth write off. A magenta quad at 0.4 on the right half follows with LESS. A cyan quad on the left half has the depth range 0 to 0.5 and the NDC z 0.6, so its depth is 0.4.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 0 255 255 255 | Cyan over red: the depth range 0 to 0.5 gives 0.4, below 0.5 |
+| 34 2 | 255 0 255 255 | Magenta over red: the yellow quad wrote no depth, so 0.5 stays |
+| 30 30 | 255 255 0 255 | Yellow over green: GEQUAL passes at 0.25, and cyan at 0.4 fails |
+| 18 42 | 0 255 255 255 | Cyan over blue at 0.75 |
+
+### Clear scene
+
+The `dsclear` argument clears the color, the depth to 0.25, and the stencil to 0x5a with one CLEAR. Four columns of 16 pixels in the lower half test both values. The columns have LESS at 0.2 with EQUAL 0x5a, LESS at 0.3, EQUAL 0x5b, and GREATER at 0.3. Then the scene clears the stencil alone to 0x33 and the depth alone to 0.75. The upper half tests these values: LESS at 0.6 with EQUAL 0x33, LESS at 0.8, EQUAL 0x5a, and GREATER at 0.8.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 255 0 0 255 | Depth 0.25 and stencil 0x5a pass |
+| 18 2 | 0 0 0 255 | LESS at 0.3 fails against 0.25 |
+| 34 2 | 0 0 0 255 | EQUAL 0x5b fails against 0x5a |
+| 50 2 | 0 255 0 255 | GREATER at 0.3 passes against 0.25 |
+| 2 34 | 0 0 255 255 | Depth 0.75 and stencil 0x33 pass |
+| 34 34 | 0 0 0 255 | EQUAL 0x5a fails: the stencil clear wrote 0x33 |
+| 50 34 | 255 255 255 255 | GREATER at 0.8 passes against 0.75 |
+
+### Field scene
+
+The `dsafields` argument draws one test for each value of each field of the DSA state. The tests fill a grid of 8 x 8 cells of 8 x 8 pixels. A test that passes writes green. At the end, eight draws with EQUAL, the value mask 2^k, and the blend ONE, ONE show the stencil value of each pixel in red. The comment of `draw_dsafields` in `record/triangle.c` gives the eight rows.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 14 2 | 0 255 0 255 | Row 0, LESS at 0.5 passes against 0.75 |
+| 14 6 | 0 0 0 255 | Row 0, LESS at 0.5 fails against 0.25 |
+| 18 10 | 129 0 0 255 | Row 1, EQUAL 0x80 fails against 0x81 |
+| 42 18 | 255 0 0 255 | Row 2, INVERT as the fail operation changes 0x00 to 0xff |
+| 46 30 | 0 0 0 255 | Row 3, INVERT as the depth fail operation changes 0xff to 0x00 |
+| 2 42 | 15 255 0 255 | Row 5, EQUAL 0x0f with the value mask 0xff passes against 0x0f |
+| 38 42 | 90 0 0 255 | Row 5, REPLACE with the write mask 0xff writes 0x5a |
+| 6 50 | 90 255 0 255 | Row 6, the front face: ALWAYS and REPLACE |
+| 38 50 | 255 0 0 255 | Row 6, the back face: NEVER and INVERT on fail |
+| 2 58 | 0 0 0 255 | Row 7, the depth write was on, so LESS at 0.4 fails against 0.25 |
+| 10 58 | 0 255 0 255 | Row 7, the depth write was off, so LESS at 0.4 passes against 1 |
+
+### Reference scenes
+
+The `stencilref` argument writes the references 1, 2, 3, and 4 into four columns of 16 pixels with REPLACE. Then the lower half draws red, green, blue, and yellow with EQUAL and each reference. The upper half draws white with LESS and the reference 2, so it passes where the stencil is 3 or 4. Both faces have the same reference.
+
+The `stencilref2` argument gives the front face the reference 1 and the back face the reference 2 with `glStencilFuncSeparate`. It draws a front face on the left half and a back face on the right half, with ALWAYS and REPLACE. Then it shows the stencil in red.
+
+| Stream | Pixel | Value | What it shows |
+| :--- | :--- | :--- | :--- |
+| stencilref | 2 2 | 255 0 0 255 | EQUAL 1 in column 0 |
+| stencilref | 50 2 | 255 255 0 255 | EQUAL 4 in column 3 |
+| stencilref | 18 34 | 0 0 0 255 | LESS 2 fails against the stencil 2 |
+| stencilref | 34 34 | 255 255 255 255 | LESS 2 passes against the stencil 3 |
+| stencilref2 | 2 2 | 1 255 0 255 | The front face wrote the reference 1 |
+| stencilref2 | 34 2 | 2 0 255 255 | The back face wrote the reference 2 |
+
+### Depth texture scene
+
+The `depthtex` argument draws the depths 0.2, 0.4, 0.6, and 0.8 into the four quadrants of a 64 x 64 `GL_DEPTH_COMPONENT` texture. The texture is the depth attachment of its own framebuffer object, and the DSA has ALWAYS with the depth write on. Then the scene samples the texture on a quad over the target, with NEAREST filters. The view has format 20 and the swizzle 0xa00, which gives (R, R, R, ONE). So the sample is (d, d, d, 1).
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 51 51 51 255 | Depth 0.2 |
+| 34 2 | 102 102 102 255 | Depth 0.4 |
+| 2 34 | 153 153 153 255 | Depth 0.6 |
+| 34 34 | 204 204 204 255 | Depth 0.8 |
+
+### Offset scenes
+
+The `offset` argument draws into a framebuffer object with a `GL_DEPTH_COMPONENT16` renderbuffer. It clears the depth to 1 and draws a red quad at the depth 0.5 with LESS. Then it turns the depth test off and `GL_POLYGON_OFFSET_FILL` on. A green quad on the left half has `glPolygonOffset(-1, -1)`. A blue quad on the upper right quarter has `glPolygonOffset(2, 0.5)`. Without the depth test, the offset changes no pixel, so the decoder draws both quads.
+
+The `offset2` argument draws a decal. It clears the depth to 1 and draws a red quad at the depth 0.5 with LESS. A green quad on the left half follows at the same depth, with `GL_POLYGON_OFFSET_FILL` and `glPolygonOffset(-1, -1)`. The offset moves the green quad to the front, so LESS passes. The decoder does not give the offset to Direct3D 11, so it refuses the green draw.
+
+| Stream | Pixel | Value | What it shows |
+| :--- | :--- | :--- | :--- |
+| offset | 2 2 | 0 255 0 255 | The green quad with the offset and without the depth test |
+| offset | 34 2 | 255 0 0 255 | The red quad |
+| offset | 34 34 | 0 0 255 255 | The blue quad with the offset and without the depth test |
+| offset2 | 2 2 | 0 255 0 255 | The decal: LESS passes at the same depth with the offset |
+| offset2 | 34 2 | 255 0 0 255 | The red quad without the decal |
+
+### Fields of the depth and stencil commands
+
+Each field below has a recording that changes only that field, or a line that holds its value. `TestDSAFieldPositions` decodes 47 DSA objects of `dsafields.stream` and compares each one with the state that the scene gives. The DSA object has the words [handle, S0, S1, S2, alpha reference]. S1 is the front face, and S2 is the back face.
+
+| Command | Field | Word and bits | Scene | Line of the stream |
+| :--- | :--- | :--- | :--- | :--- |
+| SURFACE | Depth surface of format 20 | Words 1 and 2 | each scene | `CREATE SURFACE 0x4 0x2 0x14 0x0 0x0` |
+| SET_FRAMEBUFFER_STATE | Depth surface handle | Word 1 | each scene | `FB 0x1 0x4 0x1` |
+| CLEAR | Depth, stencil, and color 0 | Word 0 bits 0, 1, and 2 | dsclear | `CLEAR 0x7`, then `CLEAR 0x2` and `CLEAR 0x1` |
+| CLEAR | Depth value | Words 5 and 6, a float64, low word first | dsclear | `CLEAR 0x7 0x0 0x0 0x0 0x3f800000 0x0 0x3fd00000 0x5a` (0.25) |
+| CLEAR | Stencil value | Word 7 | dsclear | `CLEAR 0x2 0x0 0x0 0x0 0x3f800000 0x0 0x3fd00000 0x33` (0x33) |
+| DSA | Depth test | S0 bit 0 | dsafields row 0 | `CREATE DSA 0x9 0x1 0x0 0x0 0x0` (NEVER) |
+| DSA | Depth write | S0 bit 1 | dsafields row 7 | `CREATE DSA 0x37 0x7 0x0 0x0 0x0` (LESS with the write) |
+| DSA | Depth function | S0 bits 2 to 4 | dsafields row 0 | S0 0x1, 0x5, 0x9, 0xd, 0x11, 0x15, 0x19, and 0x1d: NEVER to ALWAYS |
+| DSA | Stencil test | S1 bit 0 | stencil | `CREATE DSA 0x5 0x0 0x1fffe10f 0x1fffe10e 0x0` |
+| DSA | Stencil function | S1 bits 1 to 3 | dsafields row 1 | S1 0x1fffe001 to 0x1fffe00f: NEVER to ALWAYS |
+| DSA | Fail operation | S1 bits 4 to 6 | dsafields row 2 | S1 0x1fffe011 (ZERO) and 0x1fffe071 (INVERT) |
+| DSA | Pass operation | S1 bits 7 to 9 | dsafields row 4 | S1 0x1fffe08f (ZERO) and 0x1fffe38f (INVERT) |
+| DSA | Depth fail operation | S1 bits 10 to 12 | dsafields row 3 | S1 0x1fffe40f (ZERO) and 0x1ffffc0f (INVERT) |
+| DSA | Value mask | S1 bits 13 to 20 | dsafields row 5 | S1 0x1ffe0005 (0xf0), 0x1fe00005 (0x00), and 0x1fe1e005 (0x0f) |
+| DSA | Write mask | S1 bits 21 to 28 | dsafields row 5 | S1 0x1ffe10f (0x0f), 0x1e1fe10f (0xf0), and 0x1fe10f (0x00) |
+| DSA | Back face | S2, with the bits of S1 | dsafields row 6 | `CREATE DSA 0x36 0x1f 0x1fffe10f 0x1fffe071 0x0` |
+| DSA | One face for both | S2 bit 0 is 0, and S2 copies S1 | stencil | `CREATE DSA 0x5 0x0 0x1fffe10f 0x1fffe10e 0x0` |
+| SET_STENCIL_REF | Front reference | Word 0 bits 0 to 7 | stencilref2 | `SREF 0x201` (1) |
+| SET_STENCIL_REF | Back reference | Word 0 bits 8 to 15 | stencilref2 | `SREF 0x201` (2) |
+| SET_VIEWPORT_STATE | Depth scale and translate | Words 3 and 6 | depth | `VIEWPORT 0x0 0x42000000 0x42000000 0x3e800000 0x42000000 0x42000000 0x3e800000` (0.25 and 0.25 for the range 0 to 0.5) |
+| SAMPLER_VIEW | Depth view | Word 2 0x14 and word 5 0xa00 | depthtex | `CREATE SVIEW 0xd 0x3 0x14 0x0 0x0 0xa00` |
+| SAMPLER_STATE | Compare mode off | S0 bit 15 | depthtex | `CREATE SSTATE 0xe 0x31012 0x0 0x0 0x447a0000 0x0 0x0 0x0 0x0` |
+| RASTERIZER | Polygon offset of filled triangles | S0 bit 20 | offset | `CREATE RS 0x7 0x200000c2 0x3f800000 0x0 0xffff 0x3f800000 0x0 0x0 0x0` (off) and `CREATE RS 0xa 0x201000c2 0x3f800000 0x0 0xffff 0x3f800000 0xbf800000 0xbf800000 0x0` (on) |
+| RASTERIZER | Units of `glPolygonOffset` | Word 6, a float32 | offset | `CREATE RS 0xb 0x201000c2 0x3f800000 0x0 0xffff 0x3f800000 0x3f000000 0x40000000 0x0` (0.5) |
+| RASTERIZER | Factor of `glPolygonOffset` | Word 7, a float32 | offset | `CREATE RS 0xb 0x201000c2 0x3f800000 0x0 0xffff 0x3f800000 0x3f000000 0x40000000 0x0` (2) |
+
+The functions use the numbers NEVER 0, LESS 1, EQUAL 2, LEQUAL 3, GREATER 4, NOTEQUAL 5, GEQUAL 6, and ALWAYS 7. The operations use KEEP 0, ZERO 1, REPLACE 2, INCR 3, DECR 4, INCR_WRAP 5, DECR_WRAP 6, and INVERT 7. INCR and DECR stop at 255 and 0. The decoder ignores the alpha reference and S0 bits 5 to 31, except the alpha test bit 8, which it refuses.
+
+The RASTERIZER words count the handle as word 0. `glPolygonOffset(2, 0.5)` proves the order of words 6 and 7. The pbuffer draws of the scene give the same bit and words in `CREATE RS 0x11` and `CREATE RS 0x12`. OpenGL ES 2.0 has `GL_POLYGON_OFFSET_FILL` only, so no scene shows an offset bit of points or lines. The decoder draws filled triangles only, so such a bit changes no picture of a draw that it runs. `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`.
+
+### Limits of the depth and stencil state
+
+Direct3D 11 cannot run some states that GL ES accepts. The decoder refuses each of these draws with a reason, and it does not change the picture.
+
+| State | Rule of the decoder |
+| :--- | :--- |
+| Two stencil faces | Direct3D 11 has one reference, one value mask, and one write mask. When S2 bit 0 is 1, the two faces must have the same reference and masks. The functions and the operations can differ. `stencilref2.stream` has the references 1 and 2, and the decoder refuses its first draw. |
+| Back face without the front face | A DSA with S2 bit 0 and without S1 bit 0 is refused. |
+| Size of the depth surface | A draw needs a depth surface of the size of the color surface. GL limits a draw to the intersection of the attachments, so the decoder refuses another size also when the DSA turns on no test. |
+| Viewport depth range | The range is tz - sz to tz + sz. With the rasterizer bit `clip_halfz`, it is tz to tz + sz. The decoder refuses a reversed range and a range outside 0 to 1. It moves a value within 1e-6 of 0 or 1 to 0 or 1. |
+| Depth formats 18, 19, and 21 | These formats make records without a GPU object. A test on such a record is refused. Formats 18 and 21 have no stencil bits, so their stencil test is off. |
+| Depth transfers | TRANSFER_PUT and TRANSFER_GET of a depth texture or a depth record are refused. No stream transfers a depth resource. |
+| Compare mode | A sampler state with S0 bit 15 is refused for a view of a depth texture. The `GL_EXTENSIONS` list of `configs.txt` holds `GL_EXT_shadow_samplers`, so a guest can ask for this mode. |
+| Polygon offset | A draw with S0 bit 20 of the RASTERIZER and the depth test is refused. The decoder does not give the offset to Direct3D 11. Without the depth test, the offset changes no pixel, so the draw runs. `offset2.stream` is refused at its second draw. |
+| View of the depth target | A draw that tests the depth or the stencil cannot sample its depth surface. |
+| BLIT | The decoder refuses BLIT. |
+
+A depth and stencil clear selects its parts with word 0 of CLEAR. The clear of a depth record does nothing, because the record has no data.

@@ -41,6 +41,9 @@ type Device3D struct {
 	// vsConstants and fsConstants are the constant buffers of the vertex and pixel stages.
 	vsConstants constantBuffer3D
 	fsConstants constantBuffer3D
+
+	// depthClear holds the shaders of a depth and stencil clear.
+	depthClear depthClearShaders
 }
 
 // NewDevice3D creates a Direct3D 11 device with its immediate context.

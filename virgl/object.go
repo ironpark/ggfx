@@ -68,13 +68,32 @@ type blendObject struct {
 // rasterizerObject is a RASTERIZER object.
 type rasterizerObject struct {
 	clipHalfZ, scissor, frontCCW, discard, flatShade bool
+	offsetTri                                        bool // the polygon offset of filled triangles
 	cullFace                                         uint8
 	fillFront, fillBack                              uint8
 	raw                                              [8]uint32 // the words after the handle
 }
 
-// dsaObject is a DSA object. Its words are kept as they arrive.
-type dsaObject struct{ raw [4]uint32 }
+// stencilFace is one stencil word of a DSA object: S1 for the front face or S2 for the back face. The
+// functions and the operations use the numbers of gpu3d.
+type stencilFace struct {
+	enabled     bool  // bit 0
+	fn          uint8 // bits 1 to 3
+	failOp      uint8 // bits 4 to 6, the operation when the stencil test fails
+	passOp      uint8 // bits 7 to 9, the operation when both tests pass
+	depthFailOp uint8 // bits 10 to 12, the operation when the depth test fails
+	valueMask   uint8 // bits 13 to 20
+	writeMask   uint8 // bits 21 to 28
+}
+
+// dsaObject is a DSA object. The alpha test is not decoded, and the draw reads it from the raw words.
+type dsaObject struct {
+	depthTest  bool           // S0 bit 0
+	depthWrite bool           // S0 bit 1
+	depthFunc  uint8          // S0 bits 2 to 4
+	stencil    [2]stencilFace // the front face from S1 and the back face from S2
+	raw        [4]uint32      // the words after the handle, as they arrive
+}
 
 // shaderObject is a SHADER object. Its text arrives in parts until it is complete.
 type shaderObject struct {
@@ -162,6 +181,7 @@ type subContext struct {
 	constants                              [2][]byte                  // vertex and fragment constants
 	views, samplers                        [2][maxSamplerSlots]uint32 // view and sampler state handles by stage and slot, 0 is none
 	sampleMask                             uint32                     // SET_SAMPLE_MASK, all ones until it is set
+	stencilRef                             uint32                     // SET_STENCIL_REF: the front reference in bits 0 to 7, the back one in bits 8 to 15
 }
 
 // contextTable holds the sub-contexts of one decoder, the current one, and the totals of the decoder.
@@ -435,16 +455,37 @@ func decodeRasterizer(args []uint32) rasterizerObject {
 		fillBack:  uint8(field(s0, 12, 2)),
 		scissor:   bitSet(s0, 14),
 		frontCCW:  bitSet(s0, 15),
+		offsetTri: bitSet(s0, rsOffsetTriBit),
 	}
 	copy(r.raw[:], args[1:])
 	return r
 }
 
-// decodeDSA reads a DSA object. args holds the handle, then four state words.
+// decodeDSA reads a DSA object. args holds the handle, then four state words. The README of
+// testdata/limited names the recording that proves the position of each field.
 func decodeDSA(args []uint32) dsaObject {
-	var d dsaObject
+	s0 := args[1]
+	d := dsaObject{
+		depthTest:  bitSet(s0, 0),
+		depthWrite: bitSet(s0, 1),
+		depthFunc:  uint8(field(s0, 2, 3)),
+		stencil:    [2]stencilFace{decodeStencilFace(args[2]), decodeStencilFace(args[3])},
+	}
 	copy(d.raw[:], args[1:])
 	return d
+}
+
+// decodeStencilFace reads the S1 or the S2 word of a DSA object.
+func decodeStencilFace(w uint32) stencilFace {
+	return stencilFace{
+		enabled:     bitSet(w, 0),
+		fn:          uint8(field(w, 1, 3)),
+		failOp:      uint8(field(w, 4, 3)),
+		passOp:      uint8(field(w, 7, 3)),
+		depthFailOp: uint8(field(w, 10, 3)),
+		valueMask:   uint8(field(w, 13, 8)),
+		writeMask:   uint8(field(w, 21, 8)),
+	}
 }
 
 // decodeVertexElements reads a VERTEX_ELEMENTS object with 0 to 16 elements.

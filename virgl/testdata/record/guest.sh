@@ -150,6 +150,23 @@ for scene in arith integer kill branch loop deriv; do
 	cat "$OUT/$scene.txt"
 done
 
+# The EGL configs and the GL extensions that the capsets give. The run draws nothing, so run.sh keeps
+# only its text.
+echo "== configs"
+record configs /tmp/triangle configs caps
+cat "$OUT/configs.txt"
+
+# The depth and stencil scenes: the stencil clip, the depth test, the depth and stencil clear, the DSA
+# fields, the stencil references, the references of two faces, the depth texture, and the polygon offset
+# without and with the depth test.
+for scene in stencil depth dsclear dsafields stencilref stencilref2 depthtex offset offset2; do
+	echo "== $scene llvmpipe"
+	llvmpipe "${scene}_llvmpipe" /tmp/triangle "$scene"
+	echo "== $scene"
+	record "$scene" /tmp/triangle "$scene" caps
+	cat "$OUT/$scene.txt"
+done
+
 # The probe needs texture views and swizzles of desktop OpenGL, so it gets the capsets of the server.
 echo "== probe"
 record probe /tmp/probe "" nocaps

@@ -51,7 +51,6 @@ type wordRule struct{ min, max int }
 // The decoder accepts each of them and verifies only the word count.
 var ignoredCommands = map[uint8]wordRule{
 	proto.CmdNop:                         {0, anyWords},
-	proto.CmdSetStencilRef:               {1, 1},
 	proto.CmdSetBlendColor:               {4, 4},
 	proto.CmdSetPolygonStipple:           {32, 32},
 	proto.CmdSetClipState:                {32, 32},
@@ -314,6 +313,8 @@ func (d *Decoder) stateCommand(cmd, obj uint8, args []uint32) error {
 		return d.setConstantBuffer(args)
 	case proto.CmdSetSampleMask:
 		return d.setSampleMask(args)
+	case proto.CmdSetStencilRef:
+		return d.setStencilRef(args)
 	case proto.CmdSetSamplerViews:
 		return d.ctx.cur().setSamplerViews(args)
 	case proto.CmdBindSamplerStates:

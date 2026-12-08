@@ -316,7 +316,7 @@ func TestDecoderClearColor(t *testing.T) {
 func TestDecoderClearBits(t *testing.T) {
 	dec, dev := clearSetup(t)
 	color := [4]float32{0.2, 0.4, 0.6, 1}
-	// Depth (bit 0) and stencil (bit 1) have no object, so they do not clear color 0.
+	// Depth (bit 0) and stencil (bit 1) need a depth surface, and the fixture has none. They do not clear color 0.
 	mustSubmit(t, dec, clearCmd(1, color))
 	mustSubmit(t, dec, clearCmd(2, color))
 	mustSubmit(t, dec, clearCmd(0, color))
@@ -467,7 +467,6 @@ func TestDecoderNoOpCounts(t *testing.T) {
 		bad []int
 	}{
 		{proto.CmdNop, []int{0, 3}, nil},
-		{proto.CmdSetStencilRef, []int{1}, []int{0, 2}},
 		{proto.CmdSetBlendColor, []int{4}, []int{3, 5}},
 		{proto.CmdSetPolygonStipple, []int{32}, []int{31, 33}},
 		{proto.CmdSetClipState, []int{32}, []int{31}},

@@ -78,8 +78,8 @@ The decoder refuses or changes the states below. Each limit comes from the code.
 
 - A `CONSTANT` input is refused. Direct3D 11 and Mesa pick different vertices for it (`virgl/tgsi/link.go`).
 - Flat shading of a `COLOR` input is refused (`virgl/draw.go`).
-- The viewport depth is always 0 to 1. The depth change applies only when the rasterizer state lacks `CLIP_HALFZ` (`virgl/draw.go`).
-- A depth or stencil test is refused when a depth surface is bound (`virgl/draw.go`).
-- A shader that samples a texture is refused. The TGSI parser has no entry for the sampler opcodes, so it reports an unknown opcode (`virgl/tgsi/parse.go`).
+- The viewport depth range comes from the scale and the translate of z. A reversed range or a range outside 0 to 1 is refused. The depth change applies only when the rasterizer state lacks `CLIP_HALFZ` (`virgl/draw.go`).
+- A depth or stencil state that Direct3D 11 cannot run is refused. Examples are two stencil faces with different references or masks, a depth surface of another size, and a polygon offset with the depth test (`virgl/depth.go`).
+- A shader samples a texture only with `TEX` and `TXB` on a 2D target. The translation refuses other texture opcodes and targets (`virgl/tgsi/wgsl_texture.go`).
 - Pixels on a triangle edge can differ from Mesa, because the decoder rasterizes with Direct3D 11. The gate samples interior pixels only.
 - The decoder also refuses the alpha test, the polygon stipple, clip planes, logic ops, fill modes other than fill, a sample mask with a lowest bit of 0, and 1-byte indexes (`virgl/draw.go`).

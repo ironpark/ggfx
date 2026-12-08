@@ -112,8 +112,8 @@ func releaseCache[K comparable, V stateObject](cache map[K]V) {
 	clear(cache)
 }
 
-// releaseCaches releases the cached states and the constant buffers. Close calls it while the
-// context is open, because the caches exist only for a ready device.
+// releaseCaches releases the cached states, the constant buffers, and the shaders of the depth clear.
+// Close calls it while the context is open, because the caches exist only for a ready device.
 func (d *Device3D) releaseCaches() {
 	releaseCache(d.rasterizers)
 	releaseCache(d.blends)
@@ -121,6 +121,7 @@ func (d *Device3D) releaseCaches() {
 	releaseCache(d.samplers)
 	d.vsConstants.release()
 	d.fsConstants.release()
+	d.depthClear.release()
 }
 
 // NewPipeline compiles the shaders of desc and creates the input layout. The compiler text is part of
@@ -308,6 +309,7 @@ func (p *pipeline3D) checkSlots(buffers int) error {
 // drawBinding holds the objects that one draw binds.
 type drawBinding struct {
 	target *texture3D
+	depth  *texture3D // nil for a draw without a depth target
 	pipe   *pipeline3D
 	vbs    []*buffer3D
 	ib     *buffer3D // nil for a draw without indexes
@@ -338,6 +340,10 @@ func (d *Device3D) Draw(c gpu3d.DrawCall) error {
 	if err != nil {
 		return err
 	}
+	depth, err := d.openDepthTarget(c.DepthTarget, target)
+	if err != nil {
+		return err
+	}
 	pipe, err := d.openPipeline(c.Pipeline)
 	if err != nil {
 		return err
@@ -350,11 +356,11 @@ func (d *Device3D) Draw(c gpu3d.DrawCall) error {
 	if err != nil {
 		return err
 	}
-	vsViews, err := d.openTextures("DrawCall.VSTextures", c.VSTextures, target)
+	vsViews, err := d.openTextures("DrawCall.VSTextures", c.VSTextures, target, depth)
 	if err != nil {
 		return err
 	}
-	fsViews, err := d.openTextures("DrawCall.FSTextures", c.FSTextures, target)
+	fsViews, err := d.openTextures("DrawCall.FSTextures", c.FSTextures, target, depth)
 	if err != nil {
 		return err
 	}
@@ -368,7 +374,27 @@ func (d *Device3D) Draw(c gpu3d.DrawCall) error {
 	if err := checkRanges(c, pipe, vbs, ib); err != nil {
 		return err
 	}
-	return d.runDraw(c, drawBinding{target: target, pipe: pipe, vbs: vbs, ib: ib, rect: rect, vsViews: vsViews, fsViews: fsViews})
+	return d.runDraw(c, drawBinding{target: target, depth: depth, pipe: pipe, vbs: vbs, ib: ib, rect: rect, vsViews: vsViews, fsViews: fsViews})
+}
+
+// openDepthTarget returns the texture of t when it is an open depth target of d with the size of the
+// color target. It returns nil when t is nil. Direct3D 11 needs one size for the two targets.
+func (d *Device3D) openDepthTarget(t gpu3d.Texture, target *texture3D) (*texture3D, error) {
+	if t == nil {
+		return nil, nil
+	}
+	tex, ok := t.(*texture3D)
+	if !ok || tex == nil || tex.dev != d || tex.tex == nil {
+		return nil, errors.New("directx: DrawCall.DepthTarget is not an open texture of this device")
+	}
+	if tex.dsv == nil {
+		return nil, errors.New("directx: DrawCall.DepthTarget has no UsageDepthStencil")
+	}
+	if tex.desc.Width != target.desc.Width || tex.desc.Height != target.desc.Height {
+		return nil, fmt.Errorf("directx: DrawCall.DepthTarget is %d x %d, DrawCall.Target is %d x %d",
+			tex.desc.Width, tex.desc.Height, target.desc.Width, target.desc.Height)
+	}
+	return tex, nil
 }
 
 // openTarget returns the texture of t when it is an open render target of d.
@@ -428,9 +454,9 @@ func (d *Device3D) openIndexBuffer(b gpu3d.Buffer) (*buffer3D, error) {
 }
 
 // openTextures returns the shader resource views of the bindings of one stage. An empty slot gets a
-// nil view. A bound texture is an open sampled texture of d, and it is not the target of the draw,
-// because Direct3D cannot read and write a texture in one draw.
-func (d *Device3D) openTextures(field string, list []gpu3d.TextureBinding, target *texture3D) ([]*_ID3D11ShaderResourceView, error) {
+// nil view. A bound texture is an open sampled texture of d, and it is not the target or the depth
+// target of the draw, because Direct3D cannot read and write a texture in one draw.
+func (d *Device3D) openTextures(field string, list []gpu3d.TextureBinding, target, depth *texture3D) ([]*_ID3D11ShaderResourceView, error) {
 	views := make([]*_ID3D11ShaderResourceView, len(list))
 	for i, b := range list {
 		if b.Texture == nil {
@@ -443,6 +469,9 @@ func (d *Device3D) openTextures(field string, list []gpu3d.TextureBinding, targe
 		}
 		if tex == target {
 			return nil, fmt.Errorf("directx: %s is DrawCall.Target", name)
+		}
+		if tex == depth {
+			return nil, fmt.Errorf("directx: %s is DrawCall.DepthTarget", name)
 		}
 		if tex.srv == nil {
 			return nil, fmt.Errorf("directx: %s has no UsageSampled", name)
@@ -510,7 +539,7 @@ func (d *Device3D) runDraw(c gpu3d.DrawCall, b drawBinding) error {
 	if b.fsCB, err = d.updateConstants(&d.fsConstants, c.FSConstants); err != nil {
 		return err
 	}
-	if b.rs, b.bs, b.ds, err = d.stateObjects(b.pipe.state, hasAlpha3D(b.target.desc.Format)); err != nil {
+	if b.rs, b.bs, b.ds, err = d.stateObjects(b.pipe.state, hasAlpha3D(b.target.desc.Format), c.DepthStencil); err != nil {
 		return err
 	}
 	if b.vsSamplers, b.fsSamplers, err = d.drawSamplers(c); err != nil {
@@ -573,9 +602,9 @@ func (d *Device3D) updateConstants(cb *constantBuffer3D, data []byte) (*_ID3D11B
 	return cb.buf, nil
 }
 
-// stateObjects returns the rasterizer, blend, and depth-stencil states of the pipeline state st for a
-// target with or without alpha.
-func (d *Device3D) stateObjects(st pipelineState, targetAlpha bool) (*_ID3D11RasterizerState, *_ID3D11BlendState, *_ID3D11DepthStencilState, error) {
+// stateObjects returns the rasterizer and blend states of the pipeline state st for a target with or
+// without alpha, and the depth-stencil state of ds.
+func (d *Device3D) stateObjects(st pipelineState, targetAlpha bool, ds gpu3d.DepthStencil) (*_ID3D11RasterizerState, *_ID3D11BlendState, *_ID3D11DepthStencilState, error) {
 	rs, err := d.cachedRasterizer(rasterizerDesc(st))
 	if err != nil {
 		return nil, nil, nil, err
@@ -584,11 +613,11 @@ func (d *Device3D) stateObjects(st pipelineState, targetAlpha bool) (*_ID3D11Ras
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	ds, err := d.cachedDepthStencil(depthStencilDesc())
+	dss, err := d.cachedDepthStencil(depthStencilDesc(ds))
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	return rs, bs, ds, nil
+	return rs, bs, dss, nil
 }
 
 // cachedRasterizer returns the rasterizer state of desc from the cache.
@@ -814,22 +843,75 @@ func blendDesc(b gpu3d.Blend, targetAlpha bool) _D3D11_BLEND_DESC {
 	return _D3D11_BLEND_DESC{RenderTarget: [8]_D3D11_RENDER_TARGET_BLEND_DESC{rt}}
 }
 
-// depthStencilDesc returns the depth-stencil state with depth and stencil off. Zero is not a valid
-// comparison or stencil operation, so those fields get valid values.
-func depthStencilDesc() _D3D11_DEPTH_STENCIL_DESC {
+// depthStencilDesc returns the depth-stencil state of s. A test that is off gets the values of the
+// state with both tests off, so equal states share one cache entry. Zero is not a valid comparison or
+// stencil operation, so those fields always get valid values. The depth write needs the depth test,
+// as in OpenGL.
+func depthStencilDesc(s gpu3d.DepthStencil) _D3D11_DEPTH_STENCIL_DESC {
 	keep := _D3D11_DEPTH_STENCILOP_DESC{
 		StencilFailOp:      _D3D11_STENCIL_OP_KEEP,
 		StencilDepthFailOp: _D3D11_STENCIL_OP_KEEP,
 		StencilPassOp:      _D3D11_STENCIL_OP_KEEP,
 		StencilFunc:        _D3D11_COMPARISON_ALWAYS,
 	}
-	return _D3D11_DEPTH_STENCIL_DESC{
+	desc := _D3D11_DEPTH_STENCIL_DESC{
 		DepthWriteMask:   _D3D11_DEPTH_WRITE_MASK_ZERO,
 		DepthFunc:        _D3D11_COMPARISON_ALWAYS,
 		StencilReadMask:  _D3D11_DEFAULT_STENCIL_READ_MASK,
 		StencilWriteMask: _D3D11_DEFAULT_STENCIL_WRITE_MASK,
 		FrontFace:        keep,
 		BackFace:         keep,
+	}
+	if s.DepthTest {
+		desc.DepthEnable = 1
+		desc.DepthFunc = compare3D(s.DepthFunc)
+		if s.DepthWrite {
+			desc.DepthWriteMask = _D3D11_DEPTH_WRITE_MASK_ALL
+		}
+	}
+	if s.StencilTest {
+		desc.StencilEnable = 1
+		desc.StencilReadMask = s.ReadMask
+		desc.StencilWriteMask = s.WriteMask
+		desc.FrontFace = stencilFace3D(s.Front)
+		desc.BackFace = stencilFace3D(s.Back)
+	}
+	return desc
+}
+
+// compare3D returns the Direct3D comparison of a virgl compare function. The Direct3D number is the
+// virgl number plus 1.
+func compare3D(fn uint8) _D3D11_COMPARISON_FUNC {
+	return _D3D11_COMPARISON_FUNC(fn) + _D3D11_COMPARISON_NEVER
+}
+
+// stencilOps3D maps the virgl stencil operations to Direct3D. The virgl INCR and DECR stop at the
+// ends of the range, as the Direct3D INCR_SAT and DECR_SAT do. The virgl INCR_WRAP and DECR_WRAP
+// wrap, as the Direct3D INCR and DECR do.
+var stencilOps3D = [...]_D3D11_STENCIL_OP{
+	gpu3d.StencilKeep:     _D3D11_STENCIL_OP_KEEP,
+	gpu3d.StencilZero:     _D3D11_STENCIL_OP_ZERO,
+	gpu3d.StencilReplace:  _D3D11_STENCIL_OP_REPLACE,
+	gpu3d.StencilIncr:     _D3D11_STENCIL_OP_INCR_SAT,
+	gpu3d.StencilDecr:     _D3D11_STENCIL_OP_DECR_SAT,
+	gpu3d.StencilIncrWrap: _D3D11_STENCIL_OP_INCR,
+	gpu3d.StencilDecrWrap: _D3D11_STENCIL_OP_DECR,
+	gpu3d.StencilInvert:   _D3D11_STENCIL_OP_INVERT,
+}
+
+// stencilOp3D returns the Direct3D operation of a virgl stencil operation. DepthStencil.Validate
+// limits op to the map.
+func stencilOp3D(op uint8) _D3D11_STENCIL_OP {
+	return stencilOps3D[op]
+}
+
+// stencilFace3D returns the Direct3D stencil test of one face.
+func stencilFace3D(f gpu3d.StencilFace) _D3D11_DEPTH_STENCILOP_DESC {
+	return _D3D11_DEPTH_STENCILOP_DESC{
+		StencilFailOp:      stencilOp3D(f.FailOp),
+		StencilDepthFailOp: stencilOp3D(f.DepthFailOp),
+		StencilPassOp:      stencilOp3D(f.PassOp),
+		StencilFunc:        compare3D(f.Func),
 	}
 }
 
@@ -893,10 +975,14 @@ func (d *Device3D) bind(c gpu3d.DrawCall, b drawBinding) {
 
 	ctx.RSSetState(b.rs)
 	ctx.OMSetBlendState(b.bs, nil, 0xffffffff)
-	ctx.OMSetDepthStencilState(b.ds, 0)
+	ctx.OMSetDepthStencilState(b.ds, uint32(c.DepthStencil.StencilRef))
 	ctx.RSSetViewports([]_D3D11_VIEWPORT{viewport3D(c.Viewport)})
 	ctx.RSSetScissorRects([]_D3D11_RECT{rect3D(b.rect)})
-	ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{b.target.rtv}, nil)
+	var dsv *_ID3D11DepthStencilView
+	if b.depth != nil {
+		dsv = b.depth.dsv
+	}
+	ctx.OMSetRenderTargets([]*_ID3D11RenderTargetView{b.target.rtv}, dsv)
 }
 
 // bindVertexBuffers binds the buffers of vbs to the slots 0 to len(vbs)-1. Direct3D needs one slot,

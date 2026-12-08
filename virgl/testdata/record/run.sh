@@ -20,7 +20,9 @@
 # The script copies clear.stream, triangle.stream, triangle.txt, and llvmpipe.txt to DEST_DIR.
 # It also copies scene.stream, scene.txt, scene_llvmpipe.txt, texture.stream, texture.txt,
 # texture_llvmpipe.txt, probe.stream, and probe.txt when the guest made them. The same holds for the
-# stream, the text, and the llvmpipe text of the scenes arith, integer, kill, branch, loop, and deriv.
+# stream, the text, and the llvmpipe text of the scenes arith, integer, kill, branch, loop, and deriv,
+# and of the depth and stencil scenes stencil, depth, dsclear, dsafields, stencilref, stencilref2,
+# depthtex, offset, and offset2. It copies configs.txt, the EGL configs and the GL extensions of the capsets.
 # CAPS applies to every run except the probe, which gets the capsets of virgl_test_server.
 # It keeps clear.txt in the work directory, which it prints.
 
@@ -69,7 +71,12 @@ done
 for f in scene.stream scene.txt scene_llvmpipe.txt texture.stream texture.txt texture_llvmpipe.txt probe.stream probe.txt \
 	arith.stream arith.txt arith_llvmpipe.txt integer.stream integer.txt integer_llvmpipe.txt \
 	kill.stream kill.txt kill_llvmpipe.txt branch.stream branch.txt branch_llvmpipe.txt \
-	loop.stream loop.txt loop_llvmpipe.txt deriv.stream deriv.txt deriv_llvmpipe.txt; do
+	loop.stream loop.txt loop_llvmpipe.txt deriv.stream deriv.txt deriv_llvmpipe.txt configs.txt \
+	stencil.stream stencil.txt stencil_llvmpipe.txt depth.stream depth.txt depth_llvmpipe.txt \
+	dsclear.stream dsclear.txt dsclear_llvmpipe.txt dsafields.stream dsafields.txt dsafields_llvmpipe.txt \
+	stencilref.stream stencilref.txt stencilref_llvmpipe.txt stencilref2.stream stencilref2.txt stencilref2_llvmpipe.txt \
+	depthtex.stream depthtex.txt depthtex_llvmpipe.txt offset.stream offset.txt offset_llvmpipe.txt \
+	offset2.stream offset2.txt offset2_llvmpipe.txt; do
 	if [ -f "$work/out/$f" ]; then
 		cp "$work/out/$f" "$dest/$f" || exit 1
 	fi

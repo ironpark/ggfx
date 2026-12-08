@@ -24,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/ggfx/virgl/proto"
+	"github.com/ironpark/ggfx/virgl/vtest"
 )
 
 // limitedDir holds the recordings made with the capability set of this server.
@@ -179,9 +180,9 @@ func TestCapsMaskBits(t *testing.T) {
 		off  int
 		want []uint32
 	}{
-		{"sampler", 4, []uint32{1, 2, 64, 67, 94, 134}},
+		{"sampler", 4, []uint32{1, 2, 20, 64, 67, 94, 134}},
 		{"render", 68, []uint32{1, 2, 67, 134}},
-		{"depthstencil", 132, []uint32{18, 19, 20, 21}},
+		{"depthstencil", 132, []uint32{20}},
 		{"vertexbuffer", 196, []uint32{28, 29, 30, 31, 67}},
 	}
 	for _, tt := range tests {
@@ -191,22 +192,80 @@ func TestCapsMaskBits(t *testing.T) {
 	}
 }
 
-func TestCapsFormatsAccepted(t *testing.T) {
+// TestCapsMasksAccepted uses each format of each mask in the way that the mask claims. A guest picks a
+// format from these masks, so the decoder must accept each format for its use:
+//   - a sampler format: a texture with the sampler view bind and a sampler view in a draw;
+//   - a render format: a color surface in a draw;
+//   - a depth and stencil format: a depth surface in a draw with the depth test on;
+//   - a vertex buffer format: a vertex element in a draw.
+//
+// A texture of a depth format also has the depth and stencil bind, as Mesa makes it.
+func TestCapsMasksAccepted(t *testing.T) {
 	_, v2 := Caps("ggfx")
-	for _, f := range maskFormats(t, v2, 4) { // sampler mask
-		if _, ok := textureFormat(f); !ok {
-			t.Errorf("format %d of the sampler mask is not accepted by textureFormat", f)
-		}
+	for _, f := range maskFormats(t, v2, 4) {
+		t.Run(fmt.Sprintf("sampler %d", f), func(t *testing.T) {
+			dec, dev := newTextureFixture(t)
+			args := texArgs(20, f, 4, 4)
+			args.Bind = proto.BindSamplerView
+			if isDepthFormat(f) {
+				args.Bind |= proto.BindDepthStencil
+			}
+			mustCreateTexture(t, dec, dev.fakeDevice, args)
+			mustSubmit(t, dec, flat(samplerViewCmd(21, 20, f, identitySwizzleWord), setViewsCmd(1, 0, 21), plainDraw(3)))
+			wantCounts(t, dev, 1, 1)
+			if n := len(dev.draws[0].FSTextures); n != 1 {
+				t.Fatalf("%d fragment textures, want 1", n)
+			}
+			if got, want := texName(t, dev.draws[0].FSTextures[0].Texture), fmt.Sprintf("texture%d", dev.textures); got != want {
+				t.Errorf("fragment texture %s, want %s", got, want)
+			}
+		})
 	}
-	for _, f := range maskFormats(t, v2, 68) { // render mask
-		if _, ok := colorFormat(f); !ok {
-			t.Errorf("format %d of the render mask is not accepted by colorFormat", f)
-		}
+	for _, f := range maskFormats(t, v2, 68) {
+		t.Run(fmt.Sprintf("render %d", f), func(t *testing.T) {
+			dec, dev := newDrawFixture(t, "color")
+			mustCreateTexture(t, dec, dev.fakeDevice, texArgs(20, f, 64, 64))
+			mustSubmit(t, dec, flat(surfaceCmd(21, 20, f), framebufferCmd(0, 21), plainDraw(3)))
+			wantCounts(t, dev, 1, 1)
+			if got, want := texName(t, dev.draws[0].Target), fmt.Sprintf("texture%d", dev.textures); got != want {
+				t.Errorf("target %s, want %s", got, want)
+			}
+		})
 	}
-	for _, f := range maskFormats(t, v2, 196) { // vertexbuffer mask
-		if _, ok := vertexFormat(f); !ok {
-			t.Errorf("format %d of the vertexbuffer mask is not accepted by vertexFormat", f)
-		}
+	for _, f := range maskFormats(t, v2, 132) {
+		t.Run(fmt.Sprintf("depthstencil %d", f), func(t *testing.T) {
+			dec, dev := newDrawFixture(t, "")
+			args := texArgs(20, f, 64, 64)
+			args.Bind = proto.BindDepthStencil
+			mustCreateTexture(t, dec, dev.fakeDevice, args)
+			mustSubmit(t, dec, flat(surfaceCmd(21, 20, f), framebufferCmd(21, 1),
+				dsaCmd(22, dsaDepthLessWrite, 0), bindObjCmd(proto.ObjectDSA, 22), plainDraw(3)))
+			wantCounts(t, dev, 1, 1)
+			if tex := dev.draws[0].DepthTarget; tex == nil || texName(t, tex) != fmt.Sprintf("texture%d", dev.textures) {
+				t.Errorf("depth target %v, want texture%d", tex, dev.textures)
+			}
+		})
+	}
+	for _, f := range maskFormats(t, v2, 196) {
+		t.Run(fmt.Sprintf("vertexbuffer %d", f), func(t *testing.T) {
+			dec, dev := newDrawFixture(t, "")
+			mustSubmit(t, dec, flat(vertexElementsCmd(20,
+				[4]uint32{0, 0, 0, proto.FormatR32G32Float},
+				[4]uint32{8, 0, 0, f}),
+				bindObjCmd(proto.ObjectVertexElements, 20), plainDraw(3)))
+			wantCounts(t, dev, 1, 1)
+		})
+	}
+}
+
+// mustCreateTexture creates a resource and fails the test unless it made one GPU texture. A format
+// that the decoder keeps without a GPU object makes no texture.
+func mustCreateTexture(t *testing.T, dec *Decoder, dev *fakeDevice, a vtest.ResourceArgs) {
+	t.Helper()
+	before := dev.textures
+	mustCreateResource(t, dec, a)
+	if dev.textures != before+1 {
+		t.Fatalf("format %d made %d textures, want 1", a.Format, dev.textures-before)
 	}
 }
 
@@ -409,6 +468,42 @@ func TestLimitedRecordings(t *testing.T) {
 			map[uint8]int{1: 14, 2: 5, 4: 2, 5: 2, 6: 4, 7: 2, 8: 4, 10: 2, 12: 4, 14: 1, 18: 2, 22: 1, 28: 2, 29: 1, 31: 4},
 			map[uint8]int{1: 1, 2: 2, 3: 1, 4: 4, 5: 1, 6: 2, 7: 1, 8: 2},
 			map[uint32]int{1: 1, 2: 7, 4: 2, 5: 6, 6: 2, 7: 8, 8: 1, 9: 1}},
+		{"stencil.stream",
+			map[uint8]int{1: 16, 2: 13, 4: 2, 5: 3, 6: 8, 7: 4, 8: 8, 12: 8, 13: 4, 14: 1, 22: 1, 28: 2, 29: 1, 31: 4},
+			map[uint8]int{1: 2, 2: 2, 3: 3, 4: 4, 5: 1, 8: 4},
+			map[uint32]int{1: 1, 2: 9, 4: 2, 5: 8, 6: 2, 7: 8, 8: 1, 9: 1}},
+		{"depth.stream",
+			map[uint8]int{1: 14, 2: 9, 4: 4, 5: 3, 6: 12, 7: 4, 8: 12, 12: 24, 14: 1, 22: 1, 28: 2, 29: 1, 31: 4},
+			map[uint8]int{1: 1, 2: 2, 3: 2, 4: 4, 5: 1, 8: 4},
+			map[uint32]int{1: 1, 2: 11, 4: 2, 5: 12, 6: 2, 7: 10, 8: 1, 9: 1}},
+		{"dsclear.stream",
+			map[uint8]int{1: 14, 2: 12, 4: 2, 5: 3, 6: 16, 7: 8, 8: 16, 12: 24, 13: 12, 14: 1, 22: 1, 28: 2, 29: 1, 31: 4},
+			map[uint8]int{1: 1, 2: 2, 3: 2, 4: 4, 5: 1, 8: 4},
+			map[uint32]int{1: 1, 2: 13, 4: 2, 5: 16, 6: 2, 7: 12, 8: 1, 9: 1}},
+		{"dsafields.stream",
+			map[uint8]int{1: 69, 2: 153, 4: 2, 5: 3, 6: 144, 7: 4, 8: 144, 12: 50, 13: 45, 14: 1, 22: 1, 28: 2, 29: 1, 31: 4},
+			map[uint8]int{1: 3, 2: 2, 3: 55, 4: 4, 5: 1, 8: 4},
+			map[uint32]int{1: 1, 2: 77, 4: 2, 5: 144, 6: 2, 7: 76, 8: 1, 9: 1}},
+		{"stencilref.stream",
+			map[uint8]int{1: 16, 2: 13, 4: 2, 5: 3, 6: 18, 7: 4, 8: 18, 12: 14, 13: 18, 14: 1, 22: 1, 28: 2, 29: 1, 31: 4},
+			map[uint8]int{1: 2, 2: 2, 3: 3, 4: 4, 5: 1, 8: 4},
+			map[uint32]int{1: 1, 2: 14, 4: 2, 5: 18, 6: 2, 7: 13, 8: 1, 9: 1}},
+		{"stencilref2.stream",
+			map[uint8]int{1: 17, 2: 13, 4: 1, 5: 2, 6: 10, 7: 2, 8: 10, 12: 11, 13: 9, 14: 1, 22: 1, 28: 1, 29: 1, 31: 2},
+			map[uint8]int{1: 2, 2: 1, 3: 9, 4: 2, 5: 1, 8: 2},
+			map[uint32]int{1: 1, 2: 12, 4: 1, 5: 10, 6: 1, 7: 3, 8: 1, 9: 1}},
+		{"depthtex.stream",
+			map[uint8]int{1: 25, 2: 11, 4: 2, 5: 6, 6: 10, 7: 4, 8: 10, 10: 2, 12: 14, 14: 1, 18: 2, 22: 1, 28: 2, 29: 1, 31: 8},
+			map[uint8]int{1: 1, 2: 2, 3: 2, 4: 8, 5: 2, 6: 2, 7: 1, 8: 7},
+			map[uint32]int{1: 1, 2: 13, 4: 2, 5: 10, 6: 2, 7: 9, 8: 1, 9: 1}},
+		{"offset.stream",
+			map[uint8]int{1: 18, 2: 12, 4: 2, 5: 3, 6: 6, 7: 4, 8: 6, 12: 8, 14: 1, 22: 1, 28: 2, 29: 1, 31: 4},
+			map[uint8]int{1: 1, 2: 6, 3: 2, 4: 4, 5: 1, 8: 4},
+			map[uint32]int{1: 1, 2: 8, 4: 2, 5: 6, 6: 2, 7: 7, 8: 1, 9: 1}},
+		{"offset2.stream",
+			map[uint8]int{1: 9, 2: 5, 4: 1, 5: 2, 6: 2, 7: 2, 8: 2, 12: 3, 14: 1, 22: 1, 28: 1, 29: 1, 31: 2},
+			map[uint8]int{1: 1, 2: 2, 3: 1, 4: 2, 5: 1, 8: 2},
+			map[uint32]int{1: 1, 2: 4, 4: 1, 5: 2, 6: 1, 7: 3, 8: 1, 9: 1}},
 	}
 	for _, tt := range tests {
 		path := limitedDir + "/" + tt.file

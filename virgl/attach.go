@@ -148,3 +148,20 @@ func (v *resourceView) colorTexture(handle uint32) (gpu3d.Texture, *resource, er
 	}
 	return v.fam.table.colorTexture(handle)
 }
+
+// depthResource returns the record and the GPU texture of a depth resource of the view. The texture is
+// nil for a depth record.
+func (v *resourceView) depthResource(handle uint32) (gpu3d.Texture, *resource, error) {
+	if err := v.require(handle); err != nil {
+		return nil, nil, err
+	}
+	return v.fam.table.depthResource(handle)
+}
+
+// sampledTexture returns the GPU texture and the record of a color texture or a depth texture of the view.
+func (v *resourceView) sampledTexture(handle uint32) (gpu3d.Texture, *resource, error) {
+	if err := v.require(handle); err != nil {
+		return nil, nil, err
+	}
+	return v.fam.table.sampledTexture(handle)
+}

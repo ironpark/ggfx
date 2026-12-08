@@ -91,12 +91,13 @@ func decodeSamplerView(args []uint32) samplerViewObject {
 }
 
 // validate refuses a view that no draw can use: a target other than 2D, a format that no texture
-// samples, or a swizzle value above SwizzleOne. A draw verifies the resource, the levels, and the layers.
+// samples, or a swizzle value above SwizzleOne. The depth format 20 is a sampled format. A draw
+// verifies the resource, the levels, and the layers.
 func (v samplerViewObject) validate(handle uint32) error {
 	if v.target != viewTargetOfRes && v.target != viewTarget2D {
 		return fmt.Errorf("virgl: SAMPLER_VIEW handle %d: target %d is not supported, only 2D", handle, v.target)
 	}
-	if _, ok := textureFormat(v.format); !ok {
+	if !sampledFormat(v.format) {
 		return fmt.Errorf("virgl: SAMPLER_VIEW handle %d: format %d is not a sampled format", handle, v.format)
 	}
 	for i, c := range v.swizzle {
@@ -181,7 +182,7 @@ func (s samplerStateObject) validate(handle uint32) error {
 
 // desc returns the gpu3d sampler of a valid state. A texture has one level, so the mip filter none
 // reads it as the nearest level does. The LOD bias is cut to the range of gpu3d. The compare mode is
-// dropped: a draw samples only color textures, and the compare mode applies to depth textures only.
+// dropped. It applies to depth textures only, and a draw refuses it for a view of a depth texture.
 func (s samplerStateObject) desc() gpu3d.SamplerDesc {
 	mip := gpu3d.FilterNearest
 	if s.mipFilter == filterLinear {
@@ -277,8 +278,9 @@ func (c *subContext) verifySlotHandles(stage uint32, handles []uint32, obj uint8
 }
 
 // stageTextures returns the texture bindings of the sampler units of s and puts the swizzle of each
-// unit in sw. Binding u serves unit u, and a binding without a unit stays empty.
-func (d *Decoder) stageTextures(sub *subContext, s *tgsi.Shader, stage uint32, target gpu3d.Texture,
+// unit in sw. Binding u serves unit u, and a binding without a unit stays empty. target and depth are
+// the color target and the depth target of the draw. The depth target is nil when the draw has none.
+func (d *Decoder) stageTextures(sub *subContext, s *tgsi.Shader, stage uint32, target, depth gpu3d.Texture,
 	sw *[maxSamplerSlots]tgsi.Swizzle) ([]gpu3d.TextureBinding, error) {
 	units := tgsi.SamplerUnits(s)
 	if len(units) == 0 {
@@ -290,7 +292,7 @@ func (d *Decoder) stageTextures(sub *subContext, s *tgsi.Shader, stage uint32, t
 	}
 	out := make([]gpu3d.TextureBinding, last+1)
 	for _, u := range units {
-		b, swizzle, err := d.unitBinding(sub, stage, u, target)
+		b, swizzle, err := d.unitBinding(sub, stage, u, target, depth)
 		if err != nil {
 			return nil, err
 		}
@@ -300,8 +302,9 @@ func (d *Decoder) stageTextures(sub *subContext, s *tgsi.Shader, stage uint32, t
 }
 
 // unitBinding returns the texture binding and the swizzle of sampler unit u of a stage. The slot u of
-// the stage needs a view and a sampler state.
-func (d *Decoder) unitBinding(sub *subContext, stage uint32, u int, target gpu3d.Texture) (gpu3d.TextureBinding, tgsi.Swizzle, error) {
+// the stage needs a view and a sampler state. A view of a depth texture needs a sampler state without
+// the compare mode.
+func (d *Decoder) unitBinding(sub *subContext, stage uint32, u int, target, depth gpu3d.Texture) (gpu3d.TextureBinding, tgsi.Swizzle, error) {
 	vh, sh := sub.views[stage][u], sub.samplers[stage][u]
 	if vh == 0 {
 		return gpu3d.TextureBinding{}, tgsi.Swizzle{}, fmt.Errorf("virgl: no sampler view in slot %d of the %s stage", u, stageNames[stage])
@@ -315,18 +318,22 @@ func (d *Decoder) unitBinding(sub *subContext, stage uint32, u int, target gpu3d
 	if !viewOK || !stateOK {
 		return gpu3d.TextureBinding{}, tgsi.Swizzle{}, fmt.Errorf("virgl: slot %d of the %s stage names a removed object", u, stageNames[stage])
 	}
-	tex, err := d.viewTexture(vh, view, target)
+	tex, err := d.viewTexture(vh, view, target, depth)
 	if err != nil {
 		return gpu3d.TextureBinding{}, tgsi.Swizzle{}, err
+	}
+	if state.compare && isDepthFormat(view.format) {
+		return gpu3d.TextureBinding{}, tgsi.Swizzle{}, fmt.Errorf(
+			"virgl: SAMPLER_STATE handle %d: the compare mode of a depth view is not supported", sh)
 	}
 	return gpu3d.TextureBinding{Texture: tex, Sampler: state.desc()}, view.sampledSwizzle(), nil
 }
 
-// viewTexture returns the texture of a view. The view must name level 0 and layer 0 of a color
-// texture with the format of the view and a bind that textureUsage maps to UsageSampled. The texture
-// must not be the target of the draw.
-func (d *Decoder) viewTexture(handle uint32, v samplerViewObject, target gpu3d.Texture) (gpu3d.Texture, error) {
-	tex, res, err := d.res.colorTexture(v.resource)
+// viewTexture returns the texture of a view. The view must name level 0 and layer 0 of a color texture
+// or a depth texture with the format of the view and the sampler view bind flag. The texture must not
+// be the color target or the depth target of the draw.
+func (d *Decoder) viewTexture(handle uint32, v samplerViewObject, target, depth gpu3d.Texture) (gpu3d.Texture, error) {
+	tex, res, err := d.res.sampledTexture(v.resource)
 	if err != nil {
 		return nil, fmt.Errorf("virgl: SAMPLER_VIEW handle %d: %s", handle, strings.TrimPrefix(err.Error(), "virgl: "))
 	}
@@ -337,13 +344,25 @@ func (d *Decoder) viewTexture(handle uint32, v samplerViewObject, target gpu3d.T
 		err = fmt.Errorf("layers %d to %d, only layer 0 is supported", v.firstLayer, v.lastLayer)
 	case v.format != res.args.Format:
 		err = fmt.Errorf("format %d does not match the format %d of resource %d", v.format, res.args.Format, v.resource)
-	case textureUsage(res.args.Bind)&gpu3d.UsageSampled == 0:
+	case !sampledBind(res):
 		err = fmt.Errorf("resource %d has no sampler view bind flag", v.resource)
 	case tex == target:
 		err = fmt.Errorf("resource %d is the color surface of the draw", v.resource)
+	case depth != nil && tex == depth:
+		err = fmt.Errorf("resource %d is the depth surface of the draw", v.resource)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("virgl: SAMPLER_VIEW handle %d: %w", handle, err)
 	}
 	return tex, nil
+}
+
+// sampledBind reports whether a texture resource has the bind flags of a sampled texture. A color
+// texture without a render target or sampler view flag is sampled. A depth texture needs the sampler
+// view flag.
+func sampledBind(r *resource) bool {
+	if r.kind == kindDepthTexture {
+		return depthUsage(r.args.Bind)&gpu3d.UsageSampled != 0
+	}
+	return textureUsage(r.args.Bind)&gpu3d.UsageSampled != 0
 }

@@ -82,6 +82,9 @@ const (
 	FormatR8
 	// FormatRGBA16F is four 16-bit floats in R, G, B, A order.
 	FormatRGBA16F
+	// FormatD24S8 is a 24-bit normalized depth and an 8-bit stencil in one 32-bit texel. A shader that
+	// samples it reads the depth as (D, 0, 0, 1).
+	FormatD24S8
 )
 
 // Size returns the number of bytes of one element of f, or 0 for an unknown format.
@@ -89,7 +92,7 @@ func (f Format) Size() int {
 	switch f {
 	case FormatR8:
 		return 1
-	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR32F, FormatRGBA8Vertex:
+	case FormatRGBA8, FormatBGRA8, FormatRGBX8, FormatBGRX8, FormatR32F, FormatRGBA8Vertex, FormatD24S8:
 		return 4
 	case FormatRG32F, FormatRGBA16F:
 		return 8
@@ -109,6 +112,11 @@ func (f Format) Color() bool {
 		return true
 	}
 	return false
+}
+
+// Depth reports whether f is a depth and stencil format.
+func (f Format) Depth() bool {
+	return f == FormatD24S8
 }
 
 // Vertex reports whether f is a format that a vertex attribute can use.
@@ -134,6 +142,8 @@ const (
 	UsageRenderTarget
 	// UsageSampled lets a shader read a texture.
 	UsageSampled
+	// UsageDepthStencil lets a draw test and write the depth and the stencil of a texture.
+	UsageDepthStencil
 )
 
 // BufferDesc describes a buffer.
@@ -145,8 +155,8 @@ type BufferDesc struct {
 // TextureDesc describes a 2D texture with one mip level.
 type TextureDesc struct {
 	Width, Height int    // size in texels
-	Format        Format // a color format
-	Usage         Usage  // render target and sampled bits only
+	Format        Format // a color format or a depth format
+	Usage         Usage  // render target and sampled bits of a color format; depth and sampled bits of a depth format
 }
 
 // Wrap is the address mode of one texture coordinate.
@@ -216,6 +226,59 @@ type PipelineDesc struct {
 	Scissor                    bool        // scissor in rows of the target
 }
 
+// Compare functions of the depth and stencil tests. The numbers are the virgl numbers.
+const (
+	CompareNever    uint8 = iota // the test never passes
+	CompareLess                  // the new value is less than the stored value
+	CompareEqual                 // the new value equals the stored value
+	CompareLEqual                // the new value is less than or equal to the stored value
+	CompareGreater               // the new value is greater than the stored value
+	CompareNotEqual              // the new value differs from the stored value
+	CompareGEqual                // the new value is greater than or equal to the stored value
+	CompareAlways                // the test always passes
+)
+
+// Stencil operations. The numbers are the virgl numbers.
+const (
+	StencilKeep     uint8 = iota // keep the stored value
+	StencilZero                  // write 0
+	StencilReplace               // write the reference
+	StencilIncr                  // add 1, and stop at 255
+	StencilDecr                  // subtract 1, and stop at 0
+	StencilIncrWrap              // add 1, and wrap from 255 to 0
+	StencilDecrWrap              // subtract 1, and wrap from 0 to 255
+	StencilInvert                // invert each bit
+)
+
+// StencilFace is the stencil test of one face: a compare function and three stencil operations.
+type StencilFace struct {
+	Func        uint8 // compare function of the reference and the stored value, CompareNever to CompareAlways
+	FailOp      uint8 // operation when the stencil test fails
+	DepthFailOp uint8 // operation when the stencil test passes and the depth test fails
+	PassOp      uint8 // operation when both tests pass
+}
+
+// DepthStencil is the depth and stencil state of a draw. The zero value turns off both tests and the
+// depth write. The two faces share one reference, one value mask, and one write mask.
+type DepthStencil struct {
+	DepthTest   bool        // the depth test is on
+	DepthWrite  bool        // a fragment that passes writes its depth
+	DepthFunc   uint8       // compare function of the depth test
+	StencilTest bool        // the stencil test is on
+	Front, Back StencilFace // stencil test of the front and the back faces
+	ReadMask    uint8       // mask of the reference and the stored value before the compare
+	WriteMask   uint8       // bits of the stored value that an operation can change
+	StencilRef  uint8       // reference of the stencil test
+}
+
+// DepthStencilClear selects the parts of a depth and stencil clear and holds their values.
+type DepthStencilClear struct {
+	Depth   bool    // set the depth of each texel to Z
+	Stencil bool    // set the stencil of each texel to S
+	Z       float32 // depth value, 0 to 1
+	S       uint8   // stencil value
+}
+
 // Viewport maps clip space to the target.
 type Viewport struct {
 	X, Y       float32 // origin, -32768 to 32767
@@ -246,6 +309,8 @@ type DrawCall struct {
 	BaseVertex    int              // added to each index
 	VSTextures    []TextureBinding // slot i binds texture i and sampler i of the vertex shader, at most 16
 	FSTextures    []TextureBinding // slot i binds texture i and sampler i of the fragment shader, at most 16
+	DepthTarget   Texture          // depth and stencil target with UsageDepthStencil, or nil
+	DepthStencil  DepthStencil     // tests of the draw; a test or the depth write needs DepthTarget
 }
 
 // Buffer is a GPU buffer.
@@ -262,6 +327,9 @@ type Texture interface {
 	Update(r image.Rectangle, p []byte, stride int) error
 	// Clear sets every texel to the color c.
 	Clear(c [4]float32) error
+	// ClearDepthStencil sets the parts of every texel that c selects. Only a texture with
+	// UsageDepthStencil accepts it.
+	ClearDepthStencil(c DepthStencilClear) error
 	// Read returns the rectangle r with rows of stride bytes.
 	Read(r image.Rectangle, stride int) ([]byte, error)
 	// Close releases the texture.
@@ -312,20 +380,67 @@ func (d TextureDesc) Validate() error {
 	if err := validateRange("TextureDesc.Height", d.Height, 1, maxTextureSide); err != nil {
 		return err
 	}
-	if !d.Format.Color() {
-		return fmt.Errorf("gpu3d: TextureDesc.Format %d is not a color format", d.Format)
+	allowed := UsageRenderTarget | UsageSampled
+	switch {
+	case d.Format.Depth():
+		allowed = UsageDepthStencil | UsageSampled
+	case !d.Format.Color():
+		return fmt.Errorf("gpu3d: TextureDesc.Format %d is not a color format or a depth format", d.Format)
 	}
 	if d.Usage == 0 {
 		return errors.New("gpu3d: TextureDesc.Usage is 0, set at least one bit")
 	}
-	if d.Usage&^(UsageRenderTarget|UsageSampled) != 0 {
-		return fmt.Errorf("gpu3d: TextureDesc.Usage %#x has a bit that a texture cannot use", d.Usage)
+	if d.Usage&^allowed != 0 {
+		return fmt.Errorf("gpu3d: TextureDesc.Usage %#x has a bit that a texture of format %d cannot use", d.Usage, d.Format)
 	}
 	texel := d.Format.Size()
 	if size := d.Width * d.Height * texel; size > maxTextureBytes {
 		return fmt.Errorf("gpu3d: TextureDesc.Width*Height*%d is %d bytes, the limit is %d", texel, size, maxTextureBytes)
 	}
 	return nil
+}
+
+// Validate reports whether d is a valid depth and stencil state.
+// It validates the functions and the operations also when their test is off.
+func (d DepthStencil) Validate() error {
+	fields := []struct {
+		field string
+		value uint8
+		max   uint8
+	}{
+		{"DepthStencil.DepthFunc", d.DepthFunc, CompareAlways},
+		{"DepthStencil.Front.Func", d.Front.Func, CompareAlways},
+		{"DepthStencil.Front.FailOp", d.Front.FailOp, StencilInvert},
+		{"DepthStencil.Front.DepthFailOp", d.Front.DepthFailOp, StencilInvert},
+		{"DepthStencil.Front.PassOp", d.Front.PassOp, StencilInvert},
+		{"DepthStencil.Back.Func", d.Back.Func, CompareAlways},
+		{"DepthStencil.Back.FailOp", d.Back.FailOp, StencilInvert},
+		{"DepthStencil.Back.DepthFailOp", d.Back.DepthFailOp, StencilInvert},
+		{"DepthStencil.Back.PassOp", d.Back.PassOp, StencilInvert},
+	}
+	for _, f := range fields {
+		if err := validateRange(f.field, int(f.value), 0, int(f.max)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// active reports whether d turns on a test or the depth write.
+func (d DepthStencil) active() bool {
+	return d.DepthTest || d.DepthWrite || d.StencilTest
+}
+
+// Validate reports whether c is a valid clear.
+// It validates Z also when the depth part is off.
+func (c DepthStencilClear) Validate() error {
+	if !c.Depth && !c.Stencil {
+		return errors.New("gpu3d: DepthStencilClear selects no part, set Depth or Stencil")
+	}
+	if math.IsNaN(float64(c.Z)) || math.IsInf(float64(c.Z), 0) {
+		return fmt.Errorf("gpu3d: DepthStencilClear.Z %g is not finite", c.Z)
+	}
+	return validateFloat("DepthStencilClear.Z", c.Z, 0, 1)
 }
 
 // Validate reports whether s is a valid sampler state.
@@ -592,6 +707,9 @@ func (c DrawCall) Validate() error {
 	if err := validateScissor(c.Scissor); err != nil {
 		return err
 	}
+	if err := c.validateDepth(); err != nil {
+		return err
+	}
 	if err := validateRange("DrawCall.Count", c.Count, 0, maxDrawCount); err != nil {
 		return err
 	}
@@ -603,6 +721,24 @@ func (c DrawCall) Validate() error {
 		return fmt.Errorf("gpu3d: DrawCall.First %d plus DrawCall.Count %d is above %d", c.First, c.Count, maxFirstPlusCount)
 	}
 	return validateRange("DrawCall.BaseVertex", c.BaseVertex, -maxBaseVertex, maxBaseVertex)
+}
+
+// validateDepth returns an error when the depth target or the depth and stencil state is not valid.
+// A test or the depth write needs a depth target, and the depth target is not the color target.
+func (c DrawCall) validateDepth() error {
+	if err := c.DepthStencil.Validate(); err != nil {
+		return err
+	}
+	if c.DepthTarget == nil {
+		if c.DepthStencil.active() {
+			return errors.New("gpu3d: DrawCall.DepthStencil turns on a test or the depth write, and DrawCall.DepthTarget is nil")
+		}
+		return nil
+	}
+	if c.DepthTarget == c.Target {
+		return errors.New("gpu3d: DrawCall.DepthTarget is the color target")
+	}
+	return nil
 }
 
 // validateRange returns an error that names field when v is outside lo to hi.
