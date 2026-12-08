@@ -27,6 +27,7 @@ import (
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/ironpark/ggfx/internal/color"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/ca"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/mtl"
 )
@@ -72,6 +73,17 @@ type swapChain struct {
 	dropped       bool
 	released      bool
 	idleTimer     *time.Timer
+	loops         loopManager
+}
+
+// setLoops records the compositor-driven NativeLoops to apply atomically with
+// the next present's CATransaction.
+func (c *swapChain) setLoops(loops []graphicsdriver.NativeLoop) {
+	c.mu.Lock()
+	if !c.released {
+		c.loops.setPending(loops)
+	}
+	c.mu.Unlock()
 }
 
 var (
@@ -350,6 +362,7 @@ func (c *swapChain) present(cb mtl.CommandBuffer, onMainThread func(func())) {
 			objc.ID(class_CATransaction).Send(sel_begin)
 			objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 			layer.Send(sel_setContents, surface)
+			c.loops.applyLocked(layer, c.width, c.height, c.colorSpace)
 			objc.ID(class_CATransaction).Send(sel_commit)
 		}
 		c.mu.Unlock()
@@ -400,6 +413,7 @@ func (c *swapChain) drop() {
 		objc.ID(class_CATransaction).Send(sel_begin)
 		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 		c.layer.Send(sel_setContents, uintptr(0))
+		c.loops.clearLocked()
 		objc.ID(class_CATransaction).Send(sel_commit)
 		flushedLayer = true
 	}
@@ -425,6 +439,7 @@ func (c *swapChain) release() {
 	c.freeLocked(1)
 	c.front, c.drawing = -1, -1
 	if c.layer != 0 {
+		c.loops.clearLocked()
 		c.layer.Send(sel_release)
 		c.layer = 0
 	}

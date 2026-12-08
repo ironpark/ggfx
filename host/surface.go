@@ -176,6 +176,26 @@ func (s *Surface) Kept() bool { return s.surface.Kept() }
 // of the frame; a driver that cannot present a part does so too.
 func (s *Surface) SetDamage(rects []image.Rectangle) { s.surface.SetDamage(rects) }
 
+// NativeLoopKind identifies the compositor-side animation attached to a NativeLoop.
+type NativeLoopKind = graphicsdriver.NativeLoopKind
+
+const (
+	NativeLoopRotate = graphicsdriver.NativeLoopRotate
+	NativeLoopPulse  = graphicsdriver.NativeLoopPulse
+	NativeLoopHop    = graphicsdriver.NativeLoopHop
+)
+
+// NativeLoop describes a system-composited looping visual presented as a
+// compositor sublayer over the surface.
+type NativeLoop = graphicsdriver.NativeLoop
+
+// SupportsLoops reports whether s supports compositor-driven NativeLoops.
+func (s *Surface) SupportsLoops() bool { return s.surface.SupportsLoops() }
+
+// SetLoops sets the compositor-driven NativeLoops presented atomically with
+// the current frame. Returns false when s does not support native loops.
+func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(loops) }
+
 // Dispose deallocates the screen and releases s after the commands queued before it. A window
 // system disposes a window's surface before it destroys the window.
 func (s *Surface) Dispose() {

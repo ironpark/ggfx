@@ -207,6 +207,23 @@ func (s *Surface) SetDamage(rects []image.Rectangle) {
 	}
 }
 
+// SupportsLoops reports whether s can present compositor-driven NativeLoops.
+func (s *Surface) SupportsLoops() bool {
+	if l, ok := s.surface.(graphicsdriver.LoopedSurface); ok {
+		return l.SupportsLoops()
+	}
+	return false
+}
+
+// SetLoops sets the compositor-driven NativeLoops presented atomically with the
+// current frame, returning false when the driver does not support them.
+func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
+	if l, ok := s.surface.(graphicsdriver.LoopedSurface); ok {
+		return l.SetLoops(loops)
+	}
+	return false
+}
+
 // FramebufferSize returns the size of the drawing buffer behind s, and whether the driver knows
 // it. Only WebGL does, whose canvas decides it.
 func (s *Surface) FramebufferSize() (width, height int, ok bool) {

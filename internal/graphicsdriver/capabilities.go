@@ -16,6 +16,8 @@ package graphicsdriver
 
 import (
 	"image"
+	"image/color"
+	"time"
 
 	"github.com/ironpark/ggfx/internal/graphics"
 )
@@ -112,6 +114,58 @@ type WindowStateSurface interface {
 // sampled as a rendering source within the same frame.
 type ReadableSurface interface {
 	Readable() bool
+}
+
+// NativeLoopKind identifies the compositor-side animation attached to a NativeLoop.
+type NativeLoopKind uint8
+
+const (
+	// NativeLoopRotate spins the content continuously clockwise by 2π per Period.
+	NativeLoopRotate NativeLoopKind = iota
+	// NativeLoopPulse breathes opacity smoothly between 1 and MinOpacity over Period.
+	NativeLoopPulse
+	// NativeLoopHop translates vertically by HopPx and back over Period.
+	NativeLoopHop
+)
+
+// NativeLoop describes a system-composited looping visual (such as a spinner or
+// pulsing placeholder) presented as a compositor sublayer over the surface so
+// the app submits no GPU work while only loops animate. Coordinates are in
+// physical pixels with origin at top-left, matching SetDamage.
+type NativeLoop struct {
+	// ID stably identifies this loop across frames so existing sublayers and
+	// animations can be updated in place on scroll or resize without hitching.
+	ID uint64
+
+	// Bounds is the visual's rectangle in physical pixels.
+	Bounds image.Rectangle
+	// Clip is the visible clip rectangle in physical pixels. Empty clips only to the surface bounds.
+	Clip image.Rectangle
+	// ClipRadius is the optional uniform corner radius of Clip in physical pixels.
+	ClipRadius float32
+	// Scale is physical pixels per logical point.
+	Scale float64
+
+	// Content is either a tinted alpha/RGBA sprite (when Sprite != nil, cached by
+	// SpriteID + pixel size + Color) or a solid rounded rectangle (when Sprite == nil).
+	SpriteID     uint64
+	Sprite       *image.RGBA
+	Color        color.NRGBA
+	CornerRadius float32
+
+	// Motion parameters.
+	Kind       NativeLoopKind
+	Period     time.Duration
+	Phase      time.Duration
+	MinOpacity float32
+	HopPx      float32
+}
+
+// LoopedSurface is an optional capability for a surface that presents
+// compositor-driven NativeLoops atomically with each frame.
+type LoopedSurface interface {
+	SupportsLoops() bool
+	SetLoops(loops []NativeLoop) bool
 }
 
 // Optional capabilities implemented by Image instances.
