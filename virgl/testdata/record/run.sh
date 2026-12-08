@@ -19,7 +19,8 @@
 # DEST_DIR defaults to the virgl/testdata directory, the parent of this directory.
 # The script copies clear.stream, triangle.stream, triangle.txt, and llvmpipe.txt to DEST_DIR.
 # It also copies scene.stream, scene.txt, scene_llvmpipe.txt, texture.stream, texture.txt,
-# texture_llvmpipe.txt, probe.stream, and probe.txt when the guest made them.
+# texture_llvmpipe.txt, probe.stream, and probe.txt when the guest made them. The same holds for the
+# stream, the text, and the llvmpipe text of the scenes arith, integer, and kill.
 # CAPS applies to every run except the probe, which gets the capsets of virgl_test_server.
 # It keeps clear.txt in the work directory, which it prints.
 
@@ -65,7 +66,9 @@ fi
 for f in clear.stream triangle.stream triangle.txt llvmpipe.txt; do
 	cp "$work/out/$f" "$dest/$f" || exit 1
 done
-for f in scene.stream scene.txt scene_llvmpipe.txt texture.stream texture.txt texture_llvmpipe.txt probe.stream probe.txt; do
+for f in scene.stream scene.txt scene_llvmpipe.txt texture.stream texture.txt texture_llvmpipe.txt probe.stream probe.txt \
+	arith.stream arith.txt arith_llvmpipe.txt integer.stream integer.txt integer_llvmpipe.txt \
+	kill.stream kill.txt kill_llvmpipe.txt; do
 	if [ -f "$work/out/$f" ]; then
 		cp "$work/out/$f" "$dest/$f" || exit 1
 	fi

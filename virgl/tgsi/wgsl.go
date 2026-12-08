@@ -58,6 +58,8 @@ func regName(file File, index int, constName string) (string, error) {
 		return fmt.Sprintf("imm%d", index), nil
 	case FileConst:
 		return fmt.Sprintf("%s.c[%d]", constName, index), nil
+	case FileAddr:
+		return fmt.Sprintf("a%d", index), nil
 	}
 	return "", fmt.Errorf("tgsi: register %s[%d] has no WGSL name", file, index)
 }
@@ -68,19 +70,87 @@ func swizzleText(sw [4]uint8) string {
 	return string([]byte{letters[sw[0]], letters[sw[1]], letters[sw[2]], letters[sw[3]]})
 }
 
-// operandText returns the WGSL text of a source operand in parentheses.
-// The swizzle applies first, then abs, then neg: "-(abs(t0.xyzw))".
-func operandText(o Operand, constName string) (string, error) {
-	name, err := regName(o.File, o.Index, constName)
-	if err != nil {
-		return "", err
+// writer holds what the statements of one shader need: the stage, the name and the number of
+// vectors of its constant buffer, the swizzle of each sampler view, and the declarations.
+type writer struct {
+	vertex    bool
+	constName string
+	consts    int
+	views     []Swizzle
+	decls     []Decl
+}
+
+// validateIndirect refuses an indirect operand that Parse does not make: a file other than CONST,
+// a component above w, an ADDR register without a declaration, or an offset above maxIndex.
+func (w writer) validateIndirect(o Operand) error {
+	if o.File != FileConst {
+		return fmt.Errorf("tgsi: indirect addressing of %s is not supported", o.File)
 	}
-	for _, c := range o.Swizzle {
-		if c > 3 {
-			return "", fmt.Errorf("tgsi: swizzle component %d of %s is not x, y, z or w", c, name)
+	if o.AddrComp > 3 {
+		return fmt.Errorf("tgsi: component %d of ADDR[%d] is not x, y, z or w", o.AddrComp, o.AddrIndex)
+	}
+	declared := false
+	for _, d := range w.decls {
+		if d.File == FileAddr && d.First <= o.AddrIndex && o.AddrIndex <= d.Last {
+			declared = true
 		}
 	}
-	s := name + "." + swizzleText(o.Swizzle)
+	if !declared {
+		return fmt.Errorf("tgsi: ADDR[%d] is not declared", o.AddrIndex)
+	}
+	if o.Index < -maxIndex || o.Index > maxIndex {
+		return fmt.Errorf("tgsi: indirect offset %d is outside -%d to %d", o.Index, maxIndex, maxIndex)
+	}
+	return nil
+}
+
+// indirectText returns the vec4<u32> that an indirect operand reads. An index at or above the
+// number of constant vectors reads (0, 0, 0, 0). The index is unsigned, so a negative index is
+// above the number too.
+func (w writer) indirectText(o Operand) string {
+	index := fmt.Sprintf("a%d.%c", o.AddrIndex, "xyzw"[o.AddrComp])
+	switch {
+	case o.Index > 0:
+		index += fmt.Sprintf(" + %du", o.Index)
+	case o.Index < 0:
+		index += fmt.Sprintf(" - %du", -o.Index)
+	}
+	return fmt.Sprintf("select(vec4<u32>(), %s.c[min(%s, %du)], %s < %du)", w.constName, index, w.consts-1, index, w.consts)
+}
+
+// operandText returns the WGSL text of a source operand of type typ in parentheses. The swizzle
+// applies first, then abs, then neg: "-(abs(in0.xyzw))". An IN register holds floats. Each other
+// register holds the 32 bits of each component, and the text reads them as typ.
+func (w writer) operandText(o Operand, typ valueType) (string, error) {
+	for _, c := range o.Swizzle {
+		if c > 3 {
+			return "", fmt.Errorf("tgsi: swizzle component %d of %s[%d] is not x, y, z or w", c, o.File, o.Index)
+		}
+	}
+	if typ != typeFloat && (o.Neg || o.Abs) {
+		return "", fmt.Errorf("tgsi: %s[%d] is an integer with a sign or an absolute value", o.File, o.Index)
+	}
+	var base string
+	if o.Indirect {
+		if err := w.validateIndirect(o); err != nil {
+			return "", err
+		}
+		base = w.indirectText(o)
+	} else {
+		name, err := regName(o.File, o.Index, w.constName)
+		if err != nil {
+			return "", err
+		}
+		base = name
+	}
+	s := base + "." + swizzleText(o.Swizzle)
+	from := "u32"
+	if o.File == FileIn {
+		from = "f32"
+	}
+	if to := typeName(typ); to != from {
+		s = "bitcast<vec4<" + to + ">>(" + s + ")"
+	}
 	if o.Abs {
 		s = "abs(" + s + ")"
 	}
@@ -88,6 +158,17 @@ func operandText(o Operand, constName string) (string, error) {
 		s = "-(" + s + ")"
 	}
 	return "(" + s + ")", nil
+}
+
+// typeName returns the WGSL name of the component type of typ.
+func typeName(typ valueType) string {
+	switch typ {
+	case typeUint:
+		return "u32"
+	case typeInt:
+		return "i32"
+	}
+	return "f32"
 }
 
 // dotText returns the dot product of the leading components of a and b, splatted to a vector.
@@ -101,8 +182,19 @@ func compareText(a, b, op string) string {
 	return "select(vec4<f32>(0.0), vec4<f32>(1.0), " + a + " " + op + " " + b + ")"
 }
 
-// exprText returns the WGSL expression of an opcode. Each argument is one parenthesized operand.
-func exprText(op string, a []string) (string, error) {
+// maskText returns all bits set where the comparison of a and b holds, and 0 elsewhere.
+func maskText(a, b, op string) string {
+	return "select(vec4<u32>(0u), vec4<u32>(4294967295u), " + a + " " + op + " " + b + ")"
+}
+
+// shiftText shifts a by the low 5 bits of b, as the TGSI page defines SHL and USHR.
+func shiftText(a, b, op string) string {
+	return a + " " + op + " (" + b + " & vec4<u32>(31u))"
+}
+
+// floatExpr returns the WGSL expression of an opcode with a float result. Each argument is one
+// parenthesized operand of the type of the opcode.
+func floatExpr(op string, a []string) (string, error) {
 	switch op {
 	case "MOV":
 		return a[0], nil
@@ -138,6 +230,47 @@ func exprText(op string, a []string) (string, error) {
 		return compareText(a[0], a[1], ">="), nil
 	case "CMP":
 		return "select(" + a[2] + ", " + a[1] + ", " + a[0] + " < vec4<f32>(0.0))", nil
+	case "SSG":
+		return "select(select(vec4<f32>(0.0), vec4<f32>(-1.0), " + a[0] + " < vec4<f32>(0.0)), vec4<f32>(1.0), " +
+			a[0] + " > vec4<f32>(0.0))", nil
+	case "DIV":
+		return a[0] + " / " + a[1], nil
+	case "POW":
+		return "vec4<f32>(pow(" + a[0] + ".x, " + a[1] + ".x))", nil
+	case "EX2":
+		return "vec4<f32>(exp2(" + a[0] + ".x))", nil
+	case "I2F":
+		return "vec4<f32>(" + a[0] + ")", nil
+	}
+	return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", op)
+}
+
+// uintExpr returns the WGSL expression of an opcode with a vec4<u32> result. Each argument is one
+// parenthesized operand of the type of the opcode.
+func uintExpr(op string, a []string) (string, error) {
+	switch op {
+	case "MOV", "UARL":
+		return a[0], nil
+	case "FSLT", "ISLT":
+		return maskText(a[0], a[1], "<"), nil
+	case "FSEQ":
+		return maskText(a[0], a[1], "=="), nil
+	case "FSGE", "ISGE":
+		return maskText(a[0], a[1], ">="), nil
+	case "FSNE":
+		return maskText(a[0], a[1], "!="), nil
+	case "UCMP":
+		return "select(" + a[2] + ", " + a[1] + ", " + a[0] + " != vec4<u32>(0u))", nil
+	case "AND":
+		return a[0] + " & " + a[1], nil
+	case "OR":
+		return a[0] + " | " + a[1], nil
+	case "UADD":
+		return a[0] + " + " + a[1], nil
+	case "SHL":
+		return shiftText(a[0], a[1], "<<"), nil
+	case "USHR":
+		return shiftText(a[0], a[1], ">>"), nil
 	}
 	return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", op)
 }
@@ -162,10 +295,15 @@ func storeText(dst string, mask uint8) string {
 	return fmt.Sprintf("  %s = select(%s, r, vec4<bool>(%s));\n", dst, dst, boolList(mask))
 }
 
-// instText writes the statements of one instruction: the value in r, the clamp, and the store. A
-// texture instruction applies the swizzle of its unit before the clamp. The vertex flag selects the
-// sample of a vertex shader.
-func instText(in Inst, vertex bool, constName string, views []Swizzle) (string, error) {
+// killText writes the statement of KILL_IF: it discards the pixel when one component of a is below 0.
+func killText(a string) string {
+	return "  if (any(" + a + " < vec4<f32>(0.0))) { discard; }\n"
+}
+
+// instText writes the statements of one instruction. An opcode with a float result computes f, applies
+// the swizzle of a texture unit and the clamp, and moves the bits of f to r. An opcode with an integer
+// result computes r. Then the instruction stores r.
+func (w writer) instText(in Inst) (string, error) {
 	want, ok := opSources[in.Op]
 	if !ok {
 		return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", in.Op)
@@ -173,36 +311,49 @@ func instText(in Inst, vertex bool, constName string, views []Swizzle) (string, 
 	if want != len(in.Src) {
 		return "", fmt.Errorf("tgsi: %s needs %d sources, got %d", in.Op, want, len(in.Src))
 	}
-	if in.Dst.File != FileOut && in.Dst.File != FileTemp {
-		return "", fmt.Errorf("tgsi: %s destination %s must be OUT or TEMP", in.Op, in.Dst.File)
+	if err := validateInst(in, w.vertex); err != nil {
+		return "", fmt.Errorf("tgsi: %w", err)
+	}
+	srcType, dstType := typesOf(in)
+	if dstType != typeNone && in.Dst.File != FileOut && in.Dst.File != FileTemp && in.Dst.File != FileAddr {
+		return "", fmt.Errorf("tgsi: %s destination %s must be OUT, TEMP, or ADDR", in.Op, in.Dst.File)
 	}
 	args := make([]string, len(in.Src))
 	for i, o := range in.Src {
-		text, err := operandText(o, constName)
+		text, err := w.operandText(o, srcType)
 		if err != nil {
 			return "", err
 		}
 		args[i] = text
 	}
-	var expr, swizzle string
-	if textureOps[in.Op] {
-		expr = textureExpr(in, vertex, args[0])
-		swizzle = swizzleLine(viewSwizzle(views, in.Unit))
-	} else {
-		var err error
-		if expr, err = exprText(in.Op, args); err != nil {
-			return "", err
-		}
+	if dstType == typeNone {
+		return killText(args[0]), nil
 	}
-	dst, err := regName(in.Dst.File, in.Dst.Index, constName)
+	dst, err := regName(in.Dst.File, in.Dst.Index, w.constName)
 	if err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "  r = %s;\n", expr)
-	b.WriteString(swizzle)
-	if in.Sat {
-		b.WriteString("  r = clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));\n")
+	if dstType == typeFloat {
+		var expr, swizzle string
+		if textureOps[in.Op] {
+			expr = textureExpr(in, w.vertex, args[0])
+			swizzle = swizzleLine(viewSwizzle(w.views, in.Unit))
+		} else if expr, err = floatExpr(in.Op, args); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "  f = %s;\n", expr)
+		b.WriteString(swizzle)
+		if in.Sat {
+			b.WriteString("  f = clamp(f, vec4<f32>(0.0), vec4<f32>(1.0));\n")
+		}
+		b.WriteString("  r = bitcast<vec4<u32>>(f);\n")
+	} else {
+		expr, err := uintExpr(in.Op, args)
+		if err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "  r = %s;\n", expr)
 	}
 	b.WriteString(storeText(dst, in.Dst.Mask))
 	return b.String(), nil
@@ -211,12 +362,13 @@ func instText(in Inst, vertex bool, constName string, views []Swizzle) (string, 
 // codeText writes the statements of the instructions of s. END writes nothing. Element u of views is
 // the swizzle of the view at sampler unit u.
 func codeText(s *Shader, constName string, views []Swizzle) (string, error) {
+	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls}
 	var b strings.Builder
 	for _, in := range s.Code {
 		if in.Op == "END" {
 			continue
 		}
-		text, err := instText(in, s.Vertex, constName, views)
+		text, err := w.instText(in)
 		if err != nil {
 			return "", err
 		}
@@ -238,24 +390,26 @@ func bitsList(v [4]float32) string {
 func immText(s *Shader) string {
 	var b strings.Builder
 	for i, v := range s.Imms {
-		fmt.Fprintf(&b, "  let imm%d = bitcast<vec4<f32>>(vec4<u32>(%s));\n", i, bitsList(v))
+		fmt.Fprintf(&b, "  let imm%d = vec4<u32>(%s);\n", i, bitsList(v))
 	}
 	return b.String()
 }
 
-// varText declares one variable for each OUT and TEMP register, and the scratch variable r.
+// varText declares one variable for each OUT, TEMP, and ADDR register, and the scratch variables r
+// and f. Each register holds the 32 bits of each component.
 func varText(s *Shader) (string, error) {
 	var b strings.Builder
-	for _, file := range []File{FileOut, FileTemp} {
+	for _, file := range []File{FileOut, FileTemp, FileAddr} {
 		for _, r := range registers(s, file) {
 			name, err := regName(file, r.reg, "")
 			if err != nil {
 				return "", err
 			}
-			fmt.Fprintf(&b, "  var %s = vec4<f32>();\n", name)
+			fmt.Fprintf(&b, "  var %s = vec4<u32>();\n", name)
 		}
 	}
-	b.WriteString("  var r = vec4<f32>();\n")
+	b.WriteString("  var r = vec4<u32>();\n")
+	b.WriteString("  var f = vec4<f32>();\n")
 	return b.String(), nil
 }
 
@@ -342,7 +496,7 @@ func VertexWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 		return "", err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "struct VSConst { c: array<vec4<f32>, %d>, sys: vec4<f32> }\n", ConstCount(s))
+	fmt.Fprintf(&b, "struct VSConst { c: array<vec4<u32>, %d>, sys: vec4<f32> }\n", ConstCount(s))
 	b.WriteString("@group(0) @binding(0) var<uniform> vc: VSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(vsOutText(l.Vertex))
@@ -351,11 +505,11 @@ func VertexWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	b.WriteString(vars)
 	b.WriteString("  var out: VSOut;\n")
 	b.WriteString(code)
-	fmt.Fprintf(&b, "  out.pos = %s;\n", outName(positionReg(s)))
+	fmt.Fprintf(&b, "  out.pos = bitcast<vec4<f32>>(%s);\n", outName(positionReg(s)))
 	b.WriteString("  out.pos.y *= vc.sys.x;\n")
 	b.WriteString("  if (vc.sys.y == 1.0) { out.pos.z = (out.pos.z + out.pos.w) * 0.5; }\n")
 	for i, r := range varyingOuts(s) {
-		fmt.Fprintf(&b, "  out.v%d = %s;\n", i, outName(r.reg))
+		fmt.Fprintf(&b, "  out.v%d = bitcast<vec4<f32>>(%s);\n", i, outName(r.reg))
 	}
 	b.WriteString("  return out;\n}\n")
 	return b.String(), nil

@@ -53,8 +53,11 @@ DCL OUT[0], COLOR
   1: END
 `
 
-// fragCoordFS writes the window position of the pixel, scaled by 1/64, to red and green.
+// fragCoordFS writes the window position of the pixel, scaled by 1/64, to red and green. It declares
+// the coordinate properties that Mesa writes for gl_FragCoord.
 const fragCoordFS = `FRAG
+PROPERTY FS_COORD_ORIGIN LOWER_LEFT
+PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER
 DCL IN[0], POSITION, LINEAR
 DCL OUT[0], COLOR
 IMM[0] FLT32 {0.015625, 0.015625, 0, 1}
@@ -531,6 +534,35 @@ var opcodeCases = []opCase{
 		want: func(c [3][4]float32) [4]float32 { return opSplat(0) }},
 	{name: "SGE at equality", body: []string{"SGE RESULT, CONST[0], CONST[0]"}, consts: baseConsts,
 		want: func(c [3][4]float32) [4]float32 { return opSplat(1) }},
+	{name: "SSG", body: []string{"ADD TEMP[0], CONST[0], -CONST[1]", "SSG TEMP[1], TEMP[0]",
+		"MAD RESULT, TEMP[1], CONST[2].yyyy, CONST[2].xxxx"}, consts: baseConsts,
+		want: func(c [3][4]float32) [4]float32 {
+			return opEach(func(i int) float32 { return opSign(c[0][i]-c[1][i])*c[2][1] + c[2][0] })
+		}},
+	{name: "SSG of zero", body: []string{"ADD TEMP[0], CONST[0], -CONST[0]", "SSG TEMP[1], -TEMP[0]",
+		"MAD RESULT, TEMP[1], CONST[2].yyyy, CONST[2].yyyy"}, consts: baseConsts,
+		want: func(c [3][4]float32) [4]float32 { return opSplat(c[2][1]) }},
+	{name: "DIV", body: []string{"DIV RESULT, CONST[0], CONST[2]"}, consts: baseConsts,
+		want: func(c [3][4]float32) [4]float32 {
+			return opEach(func(i int) float32 { return c[0][i] / c[2][i] })
+		}},
+	{name: "POW", body: []string{"POW RESULT, CONST[2].yxzw, CONST[1].zxyw"}, consts: baseConsts,
+		want: func(c [3][4]float32) [4]float32 {
+			return opSplat(float32(math.Pow(float64(c[2][1]), float64(c[1][2]))))
+		}},
+	{name: "EX2", body: []string{"EX2 RESULT, -CONST[2].zyxw"}, consts: baseConsts,
+		want: func(c [3][4]float32) [4]float32 { return opSplat(float32(math.Exp2(float64(-c[2][2])))) }},
+}
+
+// opSign returns 1 for a value above 0, -1 for a value below 0, and 0 for 0, as SSG does.
+func opSign(v float32) float32 {
+	switch {
+	case v > 0:
+		return 1
+	case v < 0:
+		return -1
+	}
+	return 0
 }
 
 // shaderText joins the lines of a shader, then its numbered instructions and END. RESULT in an

@@ -16,9 +16,11 @@
 
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
- * Usage: triangle [clear|scene|texture]. The argument clear skips the triangle. The argument scene
- * draws the scene of draw_scene and prints its pixels. The argument texture draws the scene of
- * draw_textures and prints every fourth pixel.
+ * Usage: triangle [clear|scene|texture|arith|integer|kill]. The argument clear skips the triangle. The
+ * argument scene draws the scene of draw_scene and prints its pixels. The argument texture draws the
+ * scene of draw_textures and prints every fourth pixel. The arguments arith, integer, and kill draw the
+ * scenes of draw_arith, draw_integer, and draw_kill, and print every fourth pixel. The kill scene also
+ * prints the pixels at the edges of its discard, and it draws a second time into a pbuffer surface.
  * The program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
@@ -290,16 +292,20 @@ static GLuint tex_program(const char *fs_src) {
 	return prog;
 }
 
-/* Draw cell (c, r) with the texture coordinates t0 to t1 in both directions. */
-static void draw_cell(int c, int r, float t0, float t1) {
-	float x0 = -1.0f + 0.5f * (float)c, y0 = -1.0f + 0.5f * (float)r;
-	float x1 = x0 + 0.5f, y1 = y0 + 0.5f;
+/* Draw the rectangle from (x0, y0) to (x1, y1) in NDC with the texture coordinates t0 to t1 in both directions. */
+static void draw_rect(float x0, float y0, float x1, float y1, float t0, float t1) {
 	float v[] = {
 		x0, y0, t0, t0, x1, y0, t1, t0, x1, y1, t1, t1,
 		x0, y0, t0, t0, x1, y1, t1, t1, x0, y1, t0, t1,
 	};
 	glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STREAM_DRAW);
 	glDrawArrays(GL_TRIANGLES, 0, 6);
+}
+
+/* Draw cell (c, r) with the texture coordinates t0 to t1 in both directions. */
+static void draw_cell(int c, int r, float t0, float t1) {
+	float x0 = -1.0f + 0.5f * (float)c, y0 = -1.0f + 0.5f * (float)r;
+	draw_rect(x0, y0, x0 + 0.5f, y0 + 0.5f, t0, t1);
 }
 
 /* Set the filters and the wraps of the bound 2D texture. */
@@ -404,10 +410,166 @@ static void draw_textures(void) {
 	gl_check("cells without bias");
 }
 
-/* Print every fourth pixel of the texture scene, from (2, 2) to (62, 62). */
-static void print_texture_pixels(void) {
+/* Create a vertex buffer with the attributes of tex_vertex_src: a position and a coordinate. */
+static void cell_buffer(void) {
+	GLuint vb;
+	glGenBuffers(1, &vb);
+	glBindBuffer(GL_ARRAY_BUFFER, vb);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)0);
+	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof(float), (void *)(2 * sizeof(float)));
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+}
+
+/*
+ * The arithmetic scene uses compares in conditional expressions, sign, a division, pow, and exp2.
+ * Each cell has the coordinates 0 to 1 and its own uniform k.
+ */
+static const char compare_fragment_src[] =
+	"precision highp float;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  float a = uv.x < k.x ? 1.0 : 0.2;\n"
+	"  float b = uv.y >= k.y ? 0.8 : 0.0;\n"
+	"  float c = floor(uv.x * 4.0) == k.z ? 0.6 : 0.4;\n"
+	"  float d = floor(uv.y * 4.0) != k.w ? 1.0 : 0.2;\n"
+	"  gl_FragColor = vec4(a, b, c, d);\n"
+	"}\n";
+
+static const char sign_fragment_src[] =
+	"precision highp float;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  vec4 s = sign(vec4(uv.x - k.x, k.y - uv.y, k.z, k.w));\n"
+	"  gl_FragColor = s * 0.4 + 0.6;\n"
+	"}\n";
+
+static const char power_fragment_src[] =
+	"precision highp float;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  float p = pow(uv.x, k.x);\n"
+	"  float e = exp2(uv.y * k.y) * 0.125;\n"
+	"  float d = k.z / (uv.x + k.w);\n"
+	"  gl_FragColor = vec4(p, e, d, 1.0);\n"
+	"}\n";
+
+/* Draw row r of four cells with the program prog. Row k[c] is the uniform k of cell c. */
+static void draw_k_row(GLuint prog, int r, const float k[4][4]) {
+	GLint loc = glGetUniformLocation(prog, "k");
+	int c;
+	glUseProgram(prog);
+	for (c = 0; c < 4; c++) {
+		glUniform4fv(loc, 1, k[c]);
+		draw_cell(c, r, 0.0f, 1.0f);
+	}
+}
+
+/* Draw the arithmetic scene. Row 0 holds the compares, row 1 sign, and row 2 pow, exp2, and the division. */
+static void draw_arith(void) {
+	static const float compare_k[4][4] = {
+		{0.5f, 0.5f, 2.0f, 1.0f}, {0.25f, 0.75f, 0.0f, 3.0f}, {0.75f, 0.25f, 3.0f, 0.0f}, {1.5f, -0.5f, 5.0f, 2.0f},
+	};
+	static const float sign_k[4][4] = {
+		{0.5f, 0.5f, 0.0f, 1.0f}, {0.25f, 0.75f, -2.0f, 0.0f}, {0.75f, 0.25f, 3.0f, -1.0f}, {2.0f, -1.0f, 0.0f, 0.0f},
+	};
+	static const float power_k[4][4] = {
+		{2.0f, 3.0f, 0.25f, 0.25f}, {0.5f, 1.0f, 0.5f, 1.0f}, {3.0f, 2.0f, 0.125f, 0.125f}, {1.0f, 0.0f, 1.0f, 1.0f},
+	};
+	cell_buffer();
+	draw_k_row(tex_program(compare_fragment_src), 0, compare_k);
+	draw_k_row(tex_program(sign_fragment_src), 1, sign_k);
+	draw_k_row(tex_program(power_fragment_src), 2, power_k);
+	gl_check("arith cells");
+}
+
+/*
+ * The integer scene uses int arithmetic on the uniform n, and a uniform array with an index that the
+ * shader computes. Each cell has its own n.
+ */
+static const char int_fragment_src[] =
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform int n;\n"
+	"void main() {\n"
+	"  int j = n + 3;\n"
+	"  bool lo = j < 2;\n"
+	"  bool hi = j >= 4;\n"
+	"  bool mid = j < 5 && n >= -2;\n"
+	"  gl_FragColor = vec4(float(j) * 0.0625, lo || hi ? 0.8 : 0.2, mid ? 1.0 : 0.4, 1.0);\n"
+	"}\n";
+
+static const char index_fragment_src[] =
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform int n;\n"
+	"uniform vec4 arr[6];\n"
+	"void main() {\n"
+	"  gl_FragColor = arr[n + 3];\n"
+	"}\n";
+
+/* Draw the cells of prog with the values of n from -3 to 2, from the first cell of row r. */
+static void draw_n_cells(GLuint prog, int r) {
+	GLint loc = glGetUniformLocation(prog, "n");
+	int i;
+	glUseProgram(prog);
+	for (i = 0; i < 6; i++) {
+		glUniform1i(loc, i - 3);
+		draw_cell(i % 4, r + i / 4, 0.0f, 1.0f);
+	}
+}
+
+/* Draw the integer scene. Rows 0 and 1 hold the int arithmetic, and rows 2 and 3 the uniform array. */
+static void draw_integer(void) {
+	GLuint idx = tex_program(index_fragment_src);
+	float arr[6][4];
+	int i;
+	for (i = 0; i < 6; i++) {
+		arr[i][0] = (float)(20 + 30 * i) / 255.0f;
+		arr[i][1] = (float)(200 - 30 * i) / 255.0f;
+		arr[i][2] = (float)(10 * i) / 255.0f;
+		arr[i][3] = (float)(50 + 40 * i) / 255.0f;
+	}
+	cell_buffer();
+	draw_n_cells(tex_program(int_fragment_src), 0);
+	glUseProgram(idx);
+	glUniform4fv(glGetUniformLocation(idx, "arr"), 6, &arr[0][0]);
+	draw_n_cells(idx, 2);
+	gl_check("integer cells");
+}
+
+/*
+ * The kill scene discards the pixels with x below k.x or y at or above k.y. The other pixels show
+ * gl_FragCoord. One quad covers the target.
+ */
+static const char kill_fragment_src[] =
+	"precision highp float;\n"
+	"uniform vec4 k;\n"
+	"void main() {\n"
+	"  if (gl_FragCoord.x < k.x || gl_FragCoord.y >= k.y) discard;\n"
+	"  gl_FragColor = vec4(gl_FragCoord.x / 64.0, gl_FragCoord.y / 64.0, 0.25, 1.0);\n"
+	"}\n";
+
+/* Draw the kill scene. The value of k puts pixel 20 and row 40 at the edges of the discard. */
+static void draw_kill(void) {
+	GLuint prog = tex_program(kill_fragment_src);
+	cell_buffer();
+	glUseProgram(prog);
+	glUniform4f(glGetUniformLocation(prog, "k"), 20.5f, 40.5f, 0.0f, 0.0f);
+	draw_rect(-1.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f);
+	gl_check("kill quad");
+}
+
+/*
+ * Read the whole target once. Print every fourth pixel, from (2, 2) to (62, 62), then the n pixels of
+ * the list extra.
+ */
+static void print_grid_pixels(const int (*extra)[2], int n) {
 	unsigned char p[64 * 64 * 4];
-	int x, y;
+	int x, y, i;
 	glReadPixels(0, 0, 64, 64, GL_RGBA, GL_UNSIGNED_BYTE, p);
 	gl_check("glReadPixels");
 	for (y = 2; y < 64; y += 4) {
@@ -416,12 +578,52 @@ static void print_texture_pixels(void) {
 			printf("pixel %d %d: %d %d %d %d\n", x, y, q[0], q[1], q[2], q[3]);
 		}
 	}
+	for (i = 0; i < n; i++) {
+		const unsigned char *q = p + 4 * (64 * extra[i][1] + extra[i][0]);
+		printf("pixel %d %d: %d %d %d %d\n", extra[i][0], extra[i][1], q[0], q[1], q[2], q[3]);
+	}
+}
+
+/* Print every fourth pixel of the texture scene, from (2, 2) to (62, 62). */
+static void print_texture_pixels(void) {
+	print_grid_pixels(NULL, 0);
+}
+
+/* Print every fourth pixel of the kill scene, and the pixels at the edges of the discard. */
+static void print_kill_pixels(void) {
+	static const int edges[][2] = {{19, 10}, {20, 10}, {21, 10}, {30, 39}, {30, 40}, {30, 41}, {0, 0}, {63, 0}};
+	print_grid_pixels(edges, (int)(sizeof edges / sizeof edges[0]));
+}
+
+/*
+ * Draw the kill scene again into a 64 x 64 pbuffer surface, the window system buffer of EGL, and print
+ * its pixels. Mesa draws a window system buffer upside down, so this draw has the other viewport sign.
+ */
+static void kill_pbuffer(EGLDisplay display, EGLConfig config, EGLContext ctx) {
+	static const EGLint attribs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
+	EGLSurface pb = eglCreatePbufferSurface(display, config, attribs);
+	if (pb == EGL_NO_SURFACE) {
+		egl_fail("eglCreatePbufferSurface");
+	}
+	if (!eglMakeCurrent(display, pb, pb, ctx)) {
+		egl_fail("eglMakeCurrent");
+	}
+	glBindFramebuffer(GL_FRAMEBUFFER, 0);
+	glViewport(0, 0, 64, 64);
+	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+	glClear(GL_COLOR_BUFFER_BIT);
+	draw_kill();
+	printf("pbuffer\n");
+	print_kill_pixels();
 }
 
 int main(int argc, char **argv) {
 	int clear_only = 0;
 	int scene_only = 0;
 	int texture_only = 0;
+	int arith_only = 0;
+	int integer_only = 0;
+	int kill_only = 0;
 	PFNEGLGETPLATFORMDISPLAYEXTPROC get_display;
 	EGLDisplay display;
 	EGLConfig config;
@@ -434,6 +636,7 @@ int main(int argc, char **argv) {
 	static const EGLint config_attribs[] = {
 		EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
 		EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+		EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
 		EGL_NONE
 	};
 	static const EGLint context_attribs[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
@@ -444,8 +647,14 @@ int main(int argc, char **argv) {
 		scene_only = 1;
 	} else if (argc == 2 && strcmp(argv[1], "texture") == 0) {
 		texture_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "arith") == 0) {
+		arith_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "integer") == 0) {
+		integer_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "kill") == 0) {
+		kill_only = 1;
 	} else if (argc != 1) {
-		fprintf(stderr, "usage: triangle [clear|scene|texture]\n");
+		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill]\n");
 		return 1;
 	}
 
@@ -503,7 +712,7 @@ int main(int argc, char **argv) {
 	}
 
 	glViewport(0, 0, 64, 64);
-	if (scene_only || texture_only) {
+	if (scene_only || texture_only || arith_only || integer_only || kill_only) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	} else {
 		glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
@@ -515,14 +724,23 @@ int main(int argc, char **argv) {
 		draw_scene();
 	} else if (texture_only) {
 		draw_textures();
+	} else if (arith_only) {
+		draw_arith();
+	} else if (integer_only) {
+		draw_integer();
+	} else if (kill_only) {
+		draw_kill();
 	} else if (!clear_only) {
 		draw_triangle();
 	}
 
 	if (scene_only) {
 		print_scene_pixels();
-	} else if (texture_only) {
+	} else if (texture_only || arith_only || integer_only) {
 		print_texture_pixels();
+	} else if (kill_only) {
+		print_kill_pixels();
+		kill_pbuffer(display, config, ctx);
 	} else {
 		print_pixel(2, 2);
 		print_pixel(32, 20);

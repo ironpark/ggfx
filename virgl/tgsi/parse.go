@@ -55,10 +55,11 @@ const (
 	FileSysVal
 	FileSamp
 	FileSview
+	FileAddr
 )
 
 // fileNames holds the TGSI name of each File, in the order of the constants.
-var fileNames = [...]string{"IN", "OUT", "TEMP", "CONST", "IMM", "SV", "SAMP", "SVIEW"}
+var fileNames = [...]string{"IN", "OUT", "TEMP", "CONST", "IMM", "SV", "SAMP", "SVIEW", "ADDR"}
 
 // fileByName maps each TGSI file name to its File.
 var fileByName = func() map[string]File {
@@ -99,13 +100,18 @@ type Decl struct {
 	Return   string
 }
 
-// Operand is a source register with its swizzle and its sign.
+// Operand is a source register with its swizzle and its sign. An indirect operand reads CONST at an
+// index that a program computes: the component AddrComp of ADDR[AddrIndex] plus Index. Only an
+// indirect operand can have an Index below 0.
 type Operand struct {
-	File    File
-	Index   int
-	Swizzle [4]uint8 // component of each output: 0 for x to 3 for w
-	Neg     bool
-	Abs     bool
+	File      File
+	Index     int
+	Swizzle   [4]uint8 // component of each output: 0 for x to 3 for w
+	Neg       bool
+	Abs       bool
+	Indirect  bool
+	AddrIndex int
+	AddrComp  uint8
 }
 
 // Dst is a destination register with its write mask. Bit 0 is x and bit 3 is w.
@@ -115,8 +121,9 @@ type Dst struct {
 	Mask  uint8
 }
 
-// Inst is one instruction. END has no operands. A texture instruction, TEX or TXB, has one source,
-// the coordinates. It also names the sampler unit, the index of its SAMP register, and the target.
+// Inst is one instruction. END has no operands. KILL_IF has one source and no destination, so its
+// Dst is zero. A texture instruction, TEX or TXB, has one source, the coordinates. It also names
+// the sampler unit, the index of its SAMP register, and the target.
 type Inst struct {
 	Op  string
 	Sat bool
@@ -133,6 +140,10 @@ var opSources = map[string]int{
 	"ADD": 2, "MUL": 2, "DP2": 2, "DP3": 2, "DP4": 2, "MIN": 2, "MAX": 2, "SLT": 2, "SGE": 2,
 	"MAD": 3, "LRP": 3, "CMP": 3,
 	"TEX": 1, "TXB": 1,
+	"FSLT": 2, "FSEQ": 2, "FSGE": 2, "FSNE": 2, "UCMP": 3,
+	"SSG": 1, "DIV": 2, "POW": 2, "EX2": 1,
+	"AND": 2, "OR": 2, "UADD": 2, "I2F": 1, "ISLT": 2, "ISGE": 2, "SHL": 2, "USHR": 2,
+	"UARL": 1, "KILL_IF": 1,
 	"END": 0,
 }
 
@@ -659,6 +670,9 @@ func (p *parser) inst(text string) error {
 	if op == "END" {
 		return p.end(sat, operands)
 	}
+	if reason, ok := refusedOps[op]; ok {
+		return fmt.Errorf("opcode %s is %s, which the translation does not support", op, reason)
+	}
 	nsrc, ok := opSources[op]
 	if !ok {
 		return fmt.Errorf("unknown opcode %q", op)
@@ -667,30 +681,38 @@ func (p *parser) inst(text string) error {
 	if err != nil {
 		return err
 	}
-	want := nsrc + 1
+	first := 1 // the first source operand
+	if noDestination[op] {
+		first = 0
+	}
+	want := first + nsrc
 	if textureOps[op] {
 		want += 2 // the SAMP register and the target
 	}
 	if len(ops) != want {
 		return fmt.Errorf("%s needs %d operands, got %d", op, want, len(ops))
 	}
-	dst, err := p.dst(ops[0])
-	if err != nil {
-		return err
+	in := Inst{Op: op, Sat: sat}
+	if first == 1 {
+		if in.Dst, err = p.dst(ops[0]); err != nil {
+			return err
+		}
 	}
-	srcs := make([]Operand, 0, nsrc)
-	for _, s := range ops[1 : 1+nsrc] {
+	in.Src = make([]Operand, 0, nsrc)
+	for _, s := range ops[first : first+nsrc] {
 		o, err := p.src(s)
 		if err != nil {
 			return err
 		}
-		srcs = append(srcs, o)
+		in.Src = append(in.Src, o)
 	}
-	in := Inst{Op: op, Sat: sat, Dst: dst, Src: srcs}
 	if textureOps[op] {
-		if in.Unit, in.Target, err = p.texOperands(op, ops[1+nsrc], ops[2+nsrc]); err != nil {
+		if in.Unit, in.Target, err = p.texOperands(op, ops[first+nsrc], ops[first+nsrc+1]); err != nil {
 			return err
 		}
+	}
+	if err := validateInst(in, p.sh.Vertex); err != nil {
+		return err
 	}
 	p.sh.Code = append(p.sh.Code, in)
 	return nil
@@ -763,7 +785,8 @@ func splitSat(word string) (string, bool) {
 	return word, false
 }
 
-// dst reads a destination operand, which must be OUT or TEMP.
+// dst reads a destination operand, which must be OUT, TEMP, or ADDR. validateInst limits ADDR to
+// UARL.
 func (p *parser) dst(s string) (Dst, error) {
 	name, groups, rest, err := splitReg(s)
 	if err != nil {
@@ -773,8 +796,8 @@ func (p *parser) dst(s string) (Dst, error) {
 	if err != nil {
 		return Dst{}, err
 	}
-	if file != FileOut && file != FileTemp {
-		return Dst{}, fmt.Errorf("destination %s must be OUT or TEMP", name)
+	if file != FileOut && file != FileTemp && file != FileAddr {
+		return Dst{}, fmt.Errorf("destination %s must be OUT, TEMP, or ADDR", name)
 	}
 	index, err := regIndex(file, groups)
 	if err != nil {
@@ -809,22 +832,103 @@ func (p *parser) src(s string) (Operand, error) {
 	if err != nil {
 		return Operand{}, err
 	}
-	index, err := regIndex(file, groups)
+	index, err := lastGroup(file, groups)
 	if err != nil {
 		return Operand{}, err
 	}
-	swizzle, err := swizzleSuffix(rest)
+	o.File = file
+	if strings.Contains(index, "[") {
+		err = p.indirect(&o, index)
+	} else {
+		o.Index, err = parseIndex(index)
+	}
 	if err != nil {
 		return Operand{}, err
 	}
-	if !p.known(file, index) {
-		return Operand{}, fmt.Errorf("%s[%d] is not declared", file, index)
+	if o.Swizzle, err = swizzleSuffix(rest); err != nil {
+		return Operand{}, err
 	}
-	o.File, o.Index, o.Swizzle = file, index, swizzle
+	if !o.Indirect && !p.known(file, o.Index) {
+		return Operand{}, fmt.Errorf("%s[%d] is not declared", file, o.Index)
+	}
 	return o, nil
 }
 
-// sourceFile returns the file of a source register. OUT, SAMP, and SVIEW are not readable here.
+// indirect reads the index of an indirect operand, such as ADDR[0].x+3, into o. Only CONST takes
+// such an index. The ADDR register and a CONST range must be declared. The CONST register that the
+// index names at run time need not be declared.
+func (p *parser) indirect(o *Operand, index string) error {
+	if o.File != FileConst {
+		return fmt.Errorf("indirect addressing of %s is not supported", o.File)
+	}
+	addr, comp, offset, err := indirectIndex(index)
+	if err != nil {
+		return err
+	}
+	if !p.known(FileAddr, addr) {
+		return fmt.Errorf("ADDR[%d] is not declared", addr)
+	}
+	if !p.declares(FileConst) {
+		return errors.New("CONST is not declared for the indirect read")
+	}
+	o.Indirect, o.AddrIndex, o.AddrComp, o.Index = true, addr, comp, offset
+	return nil
+}
+
+// indirectIndex reads the index ADDR[n].c, ADDR[n].c+k, or ADDR[n].c-k. It returns n, the component
+// c, and the offset k with its sign.
+func indirectIndex(s string) (int, uint8, int, error) {
+	bad := fmt.Errorf("indirect index %q is not ADDR[n].c, ADDR[n].c+k, or ADDR[n].c-k", s)
+	inner, ok := strings.CutPrefix(s, "ADDR[")
+	if !ok {
+		return 0, 0, 0, bad
+	}
+	digits, rest, ok := strings.Cut(inner, "]")
+	if !ok || !isDigits(digits) || len(rest) < 2 || rest[0] != '.' {
+		return 0, 0, 0, bad
+	}
+	addr, err := parseIndex(digits)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	comp, err := componentOf(rest[1])
+	if err != nil {
+		return 0, 0, 0, bad
+	}
+	rest = rest[2:]
+	if rest == "" {
+		return addr, comp, 0, nil
+	}
+	sign := 1
+	switch rest[0] {
+	case '+':
+	case '-':
+		sign = -1
+	default:
+		return 0, 0, 0, bad
+	}
+	if !isDigits(rest[1:]) {
+		return 0, 0, 0, bad
+	}
+	offset, err := parseIndex(rest[1:])
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	return addr, comp, sign * offset, nil
+}
+
+// declares reports whether a DCL line before this line declares a register of file.
+func (p *parser) declares(file File) bool {
+	for _, d := range p.sh.Decls {
+		if d.File == file {
+			return true
+		}
+	}
+	return false
+}
+
+// sourceFile returns the file of a source register. OUT, SAMP, SVIEW, and ADDR are not readable here.
+// An indirect operand reads ADDR in its index.
 func sourceFile(name string) (File, error) {
 	file, err := fileNamed(name)
 	if err != nil {
@@ -833,7 +937,7 @@ func sourceFile(name string) (File, error) {
 	switch file {
 	case FileOut:
 		return 0, errors.New("OUT is not readable")
-	case FileSamp, FileSview:
+	case FileSamp, FileSview, FileAddr:
 		return 0, fmt.Errorf("%s is not a source file", file)
 	}
 	return file, nil
@@ -863,6 +967,7 @@ func fileNamed(name string) (File, error) {
 
 // splitReg reads a register name with one or two bracketed indexes, such as
 // "CONST[0][3]". It returns the name, the texts of the brackets, and the text after them.
+// A bracket can hold brackets, such as "CONST[ADDR[0].x]". The callers read the text of each bracket.
 func splitReg(s string) (string, []string, string, error) {
 	n := 0
 	for n < len(s) && s[n] >= 'A' && s[n] <= 'Z' {
@@ -874,15 +979,12 @@ func splitReg(s string) (string, []string, string, error) {
 	}
 	var groups []string
 	for strings.HasPrefix(rest, "[") {
-		end := strings.IndexAny(rest[1:], "[]")
+		end := closingBracket(rest)
 		if end < 0 {
 			return "", nil, "", fmt.Errorf("register %s is missing ]", name)
 		}
-		if rest[1+end] == '[' {
-			return "", nil, "", errors.New("indirect addressing is not supported")
-		}
-		groups = append(groups, rest[1:1+end])
-		rest = rest[2+end:]
+		groups = append(groups, rest[1:end])
+		rest = rest[end+1:]
 	}
 	if len(groups) == 0 {
 		return "", nil, "", fmt.Errorf("register %s needs an index in brackets", name)
@@ -891,6 +993,23 @@ func splitReg(s string) (string, []string, string, error) {
 		return "", nil, "", fmt.Errorf("register %s has more than two indexes", name)
 	}
 	return name, groups, rest, nil
+}
+
+// closingBracket returns the position of the ] that closes the [ at the start of s, or -1.
+func closingBracket(s string) int {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // lastGroup returns the index that a register names. A CONST takes a first index of 0 and a second index.

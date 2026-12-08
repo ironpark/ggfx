@@ -148,7 +148,7 @@ func textureExpr(in Inst, vertex bool, coord string) string {
 	return fmt.Sprintf("textureSample(%s, %s, %s.xy)", tex, samp, coord)
 }
 
-// swizzleLine writes the statement that applies the swizzle sw to the sampled value in r. The
+// swizzleLine writes the statement that applies the swizzle sw to the sampled value in f. The
 // identity writes nothing.
 func swizzleLine(sw Swizzle) string {
 	if sw == IdentitySwizzle {
@@ -162,8 +162,8 @@ func swizzleLine(sw Swizzle) string {
 		case SwizzleOne:
 			parts[i] = "1.0"
 		default:
-			parts[i] = "r." + string("xyzw"[c])
+			parts[i] = "f." + string("xyzw"[c])
 		}
 	}
-	return "  r = vec4<f32>(" + strings.Join(parts, ", ") + ");\n"
+	return "  f = vec4<f32>(" + strings.Join(parts, ", ") + ");\n"
 }

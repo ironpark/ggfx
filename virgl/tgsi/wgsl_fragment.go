@@ -60,7 +60,7 @@ func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	}
 	inputStruct, param := fsInputStruct(s, l)
 	var b strings.Builder
-	fmt.Fprintf(&b, "struct FSConst { c: array<vec4<f32>, %d> }\n", ConstCount(s))
+	fmt.Fprintf(&b, "struct FSConst { c: array<vec4<u32>, %d> }\n", ConstCount(s))
 	b.WriteString("@group(0) @binding(0) var<uniform> fc: FSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(inputStruct)
@@ -70,20 +70,31 @@ func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	b.WriteString(vars)
 	b.WriteString(code)
 	if found {
-		fmt.Fprintf(&b, "  return %s;\n}\n", outName(color))
+		fmt.Fprintf(&b, "  return bitcast<vec4<f32>>(%s);\n}\n", outName(color))
 	} else {
 		b.WriteString("  return vec4<f32>();\n}\n")
 	}
 	return b.String(), nil
 }
 
-// validateFragmentProperties refuses a coordinate property with a value other than 0.
-// Other properties, such as FS_COLOR0_WRITES_ALL_CBUFS, are ignored.
+// validateFragmentProperties refuses a coordinate property that the writer does not support.
+// FS_COORD_ORIGIN can be UPPER_LEFT (0) or LOWER_LEFT (1). A shader without the property has 0.
+// A shader that reads the POSITION input must declare LOWER_LEFT, and the writer reads the position
+// as it is. The kill recording shows that with LOWER_LEFT, the y of the position is the row of the
+// resource plus 0.5, for both signs of the viewport scale y. Mesa puts the flip of y in the program,
+// with constants. No recording reads the position with UPPER_LEFT, so the writer refuses that pair.
+// FS_COORD_PIXEL_CENTER must be HALF_INTEGER (0). Other properties, such as
+// FS_COLOR0_WRITES_ALL_CBUFS, are ignored.
 func validateFragmentProperties(s *Shader) error {
-	for _, name := range []string{"FS_COORD_ORIGIN", "FS_COORD_PIXEL_CENTER"} {
-		if v, ok := s.Properties[name]; ok && v != 0 {
-			return fmt.Errorf("tgsi: property %s is %d, only 0 is supported", name, v)
-		}
+	origin, ok := s.Properties["FS_COORD_ORIGIN"]
+	if ok && origin != 0 && origin != 1 {
+		return fmt.Errorf("tgsi: property FS_COORD_ORIGIN is %d, only 0 and 1 are supported", origin)
+	}
+	if origin != 1 && hasPosition(registers(s, FileIn)) {
+		return fmt.Errorf("tgsi: the POSITION input needs the property FS_COORD_ORIGIN LOWER_LEFT, the origin is %d", origin)
+	}
+	if v, ok := s.Properties["FS_COORD_PIXEL_CENTER"]; ok && v != 0 {
+		return fmt.Errorf("tgsi: property FS_COORD_PIXEL_CENTER is %d, only 0 is supported", v)
 	}
 	return nil
 }

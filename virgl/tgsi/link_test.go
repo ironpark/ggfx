@@ -26,6 +26,9 @@ func vertexWith(extra ...string) string {
 	return strings.Join(append(lines, "0: END"), "\n")
 }
 
+// lowerLeft is the origin property that a shader with the POSITION input needs.
+const lowerLeft = "PROPERTY FS_COORD_ORIGIN LOWER_LEFT"
+
 // fragmentWith returns a fragment shader with a COLOR output and the extra lines.
 func fragmentWith(extra ...string) string {
 	lines := append([]string{"FRAG", "DCL OUT[0], COLOR"}, extra...)
@@ -73,7 +76,7 @@ func TestLinkIgnoredOutputs(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireWGSL(t, text)
-	requireLine(t, text, "  out.v0 = o5;")
+	requireLine(t, text, "  out.v0 = bitcast<vec4<f32>>(o5);")
 	if strings.Contains(text, "@location(1)") {
 		t.Errorf("an ignored output became a varying:\n%s", text)
 	}
@@ -211,7 +214,7 @@ func TestLinkFifteenVaryings(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireWGSL(t, text)
-	requireLine(t, text, "  out.v14 = o15;")
+	requireLine(t, text, "  out.v14 = bitcast<vec4<f32>>(o15);")
 
 	over := parseText(t, vertexWith("DCL OUT[1..16], GENERIC[0]"))
 	_, err = LinkStages(over, partnerFragment(t))
@@ -223,7 +226,7 @@ func TestLinkFifteenVaryings(t *testing.T) {
 // TestLinkFragmentPositionInput verifies that a POSITION input is a built-in and not a link.
 func TestLinkFragmentPositionInput(t *testing.T) {
 	vs := parseText(t, vertexWith("DCL OUT[1], GENERIC[0]"))
-	fs := parseText(t, fragmentWith("DCL IN[0], POSITION", "DCL IN[1], GENERIC[0], PERSPECTIVE"))
+	fs := parseText(t, fragmentWith(lowerLeft, "DCL IN[0], POSITION", "DCL IN[1], GENERIC[0], PERSPECTIVE"))
 	l, err := LinkStages(vs, fs)
 	if err != nil {
 		t.Fatal(err)
@@ -252,7 +255,7 @@ func TestLinkPositionInterpolation(t *testing.T) {
 		{"CONSTANT", ", CONSTANT"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fs := parseText(t, fragmentWith("DCL IN[0], POSITION"+tc.interp))
+			fs := parseText(t, fragmentWith(lowerLeft, "DCL IN[0], POSITION"+tc.interp))
 			l, err := LinkStages(vs, fs)
 			if err != nil {
 				t.Fatal(err)

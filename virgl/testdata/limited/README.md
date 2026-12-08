@@ -16,10 +16,19 @@ This directory holds Mesa streams that were recorded with the capability set of 
 | `texture.stream` | Stream of a run that draws the texture scene of section "Texture scene" below. |
 | `texture.txt` | Output of the texture scene over the recorder. |
 | `texture_llvmpipe.txt` | Output of the texture scene on llvmpipe in the same guest. |
+| `arith.stream` | Stream of a run that draws the arithmetic scene of section "Arithmetic scene" below. |
+| `arith.txt` | Output of the arithmetic scene over the recorder. |
+| `arith_llvmpipe.txt` | Output of the arithmetic scene on llvmpipe in the same guest. |
+| `integer.stream` | Stream of a run that draws the integer scene of section "Integer scene" below. |
+| `integer.txt` | Output of the integer scene over the recorder. |
+| `integer_llvmpipe.txt` | Output of the integer scene on llvmpipe in the same guest. |
+| `kill.stream` | Stream of a run that draws the kill scene of section "Kill scene" below, into a framebuffer object and into a pbuffer. |
+| `kill.txt` | Output of the kill scene over the recorder. |
+| `kill_llvmpipe.txt` | Output of the kill scene on llvmpipe in the same guest. |
 | `probe.stream` | Stream of the probe program `record/probe.c`, recorded with the capabilities of `virgl_test_server`. |
 | `probe.txt` | Output of the probe over the recorder. It names each step. |
 
-`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, and `texture.stream`. It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions".
+`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, and `kill.stream`. It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, and `TestKillStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions".
 
 ## Command
 
@@ -27,7 +36,7 @@ This directory holds Mesa streams that were recorded with the capability set of 
 CAPS=<path of caps_v2.bin> RUNGV=<path to rungv> GVX_CACHE_DIR=<layer cache directory> bash virgl/testdata/record/run.sh <destination directory>
 ```
 
-The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Do not copy `llvmpipe.txt`.
+The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, and `kill`. Do not copy `llvmpipe.txt`.
 
 ## Versions
 
@@ -186,7 +195,7 @@ The table counts the client messages by ID. The recorder does not record ID 10.
 | 8 | CREATE_RENDERER | 1 |
 | 9 | GET_CAPS2 | 1 |
 
-The three RESOURCE_CREATE messages make resource 1, a 64 x 64 texture with format 67, resource 2, a buffer of 64 bytes with bind 16 (vertex buffer), and resource 3, a buffer of 24 bytes with bind 32 (index buffer). The three TRANSFER_PUT messages write 64 bytes to resource 2, 24 bytes to resource 3, and 32 bytes to resource 2 at offset 32.
+The three RESOURCE_CREATE messages make three resources. Resource 1 is a 64 x 64 texture with format 67. Resource 2 is a buffer of 64 bytes with bind 16 (vertex buffer). Resource 3 is a buffer of 24 bytes with bind 32 (index buffer). The three TRANSFER_PUT messages write 64 bytes to resource 2, 24 bytes to resource 3, and 32 bytes to resource 2 at offset 32.
 
 ### Pixels of scene.txt
 
@@ -369,6 +378,193 @@ The 256 pixels of `texture.txt` equal the 256 pixels of `texture_llvmpipe.txt`. 
 | 34 18 | 51 102 153 204 | Half float texel 0 |
 | 2 34 | 0 255 64 255 | TXB with a bias, nearest min filter |
 | 2 50 | 10 245 69 255 | TEX without a bias, linear mag filter |
+
+## Opcode scenes
+
+The arguments `arith`, `integer`, and `kill` of the triangle program draw the scenes of this section. Mesa writes the opcodes of section "Opcodes" for them. The arithmetic scene and the integer scene use the grid of 4 x 4 cells of section "Texture scene". Each cell draws one quad with the coordinates `uv` from 0 to 1. The program prints every fourth pixel, from (2, 2) to (62, 62). The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file.
+
+`TestArithStream`, `TestIntegerStream`, and `TestKillStream` compare all 4096 pixels of each TRANSFER_GET reply with the recorded reply. Each pixel must be equal, with one exception. In row 2 of the arithmetic scene, each channel may differ by 2/255, because the devices round POW, EX2, and DIV in different ways.
+
+### Arithmetic scene
+
+Row 0 draws the compares, row 1 draws `sign`, and row 2 draws `pow`, `exp2`, and a division. Row 3 has no draw, so it keeps the clear color 0 0 0 255. Each cell has its own uniform `k`. The fragment shader of each row writes this color:
+
+```text
+row 0: vec4(uv.x < k.x ? 1.0 : 0.2, uv.y >= k.y ? 0.8 : 0.0, floor(uv.x * 4.0) == k.z ? 0.6 : 0.4, floor(uv.y * 4.0) != k.w ? 1.0 : 0.2)
+row 1: sign(vec4(uv.x - k.x, k.y - uv.y, k.z, k.w)) * 0.4 + 0.6
+row 2: vec4(pow(uv.x, k.x), exp2(uv.y * k.y) * 0.125, k.z / (uv.x + k.w), 1.0)
+```
+
+| Row | k of cell 0 | k of cell 1 | k of cell 2 | k of cell 3 |
+| ---: | :--- | :--- | :--- | :--- |
+| 0 | (0.5, 0.5, 2, 1) | (0.25, 0.75, 0, 3) | (0.75, 0.25, 3, 0) | (1.5, -0.5, 5, 2) |
+| 1 | (0.5, 0.5, 0, 1) | (0.25, 0.75, -2, 0) | (0.75, 0.25, 3, -1) | (2, -1, 0, 0) |
+| 2 | (2, 3, 0.25, 0.25) | (0.5, 1, 0.5, 1) | (3, 2, 0.125, 0.125) | (1, 0, 1, 1) |
+
+Mesa writes each conditional expression of row 0 as a float compare and UCMP. The vertex shader of row 1 computes `uv.x - k.x` and `k.y - uv.y`, so the fragment shader of row 1 reads them from IN[0].
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 255 0 102 255 | Compares of cell (0, 0): red 1.0, green 0.0, blue 0.4, alpha 1.0 |
+| 34 2 | 255 0 102 51 | Cell (2, 0): `floor(uv.y * 4.0)` is 0 and equals `k.w`, so alpha is 0.2 |
+| 2 18 | 51 255 153 255 | Sign of cell (0, 1): -1, 1, 0, and 1 |
+| 2 34 | 6 44 157 255 | Cell (0, 2): pow(0.15625, 2), exp2(0.46875) / 8, and 0.25 / 0.40625 |
+| 2 50 | 0 0 0 255 | Row 3, no draw |
+
+### Integer scene
+
+The `integer` argument draws two programs with the uniform `int n`. Each program draws six cells. Cell i of a program has n = i - 3 and lies at (i mod 4, r + i / 4). The first program has r = 0, and the second program has r = 2. Cells (2, 1), (3, 1), (2, 3), and (3, 3) have no draw. The fragment shaders write these colors:
+
+```text
+rows 0 and 1: vec4(float(j) * 0.0625, lo || hi ? 0.8 : 0.2, mid ? 1.0 : 0.4, 1.0)
+              with j = n + 3, lo = j < 2, hi = j >= 4, and mid = j < 5 && n >= -2
+rows 2 and 3: arr[n + 3] with uniform vec4 arr[6]
+```
+
+Element i of `arr` holds the bytes 20 + 30i, 200 - 30i, 10i, and 50 + 40i, divided by 255. The second program reads n from CONST[0].x and `arr` from CONST[1..6]. Mesa computes the index (64 + (n << 4)) >> 4, which is n + 4, with SHL, UADD, and USHR. Then UARL writes the index to ADDR[0].x.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 0 204 102 255 | n = -3: j is 0, lo is true, mid is false |
+| 18 2 | 16 204 255 255 | n = -2: j is 1, lo is true, mid is true |
+| 34 2 | 32 51 255 255 | n = -1: j is 2, lo and hi are false |
+| 18 18 | 80 204 102 255 | n = 2: j is 5, hi is true, mid is false |
+| 34 18 | 0 0 0 255 | No draw |
+| 2 34 | 20 200 0 50 | n = -3 reads `arr[0]` |
+| 18 50 | 170 50 50 250 | n = 2 reads `arr[5]` |
+
+### Kill scene
+
+The `kill` argument draws one quad over the whole target. The fragment shader discards a pixel when `gl_FragCoord.x < 20.5` or `gl_FragCoord.y >= 40.5`. Each other pixel has the color `vec4(gl_FragCoord.x / 64.0, gl_FragCoord.y / 64.0, 0.25, 1.0)`. The program draws the scene into a framebuffer object first. Then it draws the scene into a 64 x 64 pbuffer surface of EGL. For each draw, it prints every fourth pixel and 8 pixels at the edges of the discard. The line `pbuffer` starts the second list.
+
+Mesa sends the same shader for the two draws. It declares `PROPERTY FS_COORD_ORIGIN LOWER_LEFT`, `PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER`, and `DCL IN[0], POSITION, LINEAR`. The shader computes the y of `gl_FragCoord` as IN[0].y * CONST[1].x + CONST[1].y. The two draws differ in the viewport and in CONST[1].
+
+| Draw | Surface resource | Format | Viewport scale y | CONST[1] | y of `gl_FragCoord` | Black rows of the reply at x = 30 |
+| :--- | ---: | :--- | ---: | :--- | :--- | :--- |
+| Framebuffer object | 1 | 67 R8G8B8A8_UNORM | 32 | (1, 0, -1, 64) | IN[0].y | 40 to 63 |
+| Pbuffer | 3 | 2 B8G8R8X8_UNORM | -32 | (-1, 64, 1, 0) | 64 - IN[0].y | 0 to 23 |
+
+Both replies fit the shader only when IN[0].y is the row of the resource plus 0.5. This holds for both signs of the viewport scale y. So the decoder reads IN POSITION as it is with FS_COORD_ORIGIN LOWER_LEFT (1). No recording reads IN POSITION with UPPER_LEFT (0), so the decoder refuses a shader that reads IN POSITION without LOWER_LEFT. It accepts only FS_COORD_PIXEL_CENTER HALF_INTEGER (0). `TestShaderLowerLeft` draws a triangle over half of the target with both signs and verifies the rows and the positions. The pbuffer reply holds the bytes B, G, R, and X. Its row 24 at x = 30 is 64 157 122 255.
+
+The 264 pixels of the two lists are equal. The y of a pixel in `kill.txt` is the y of `glReadPixels`.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 19 10 | 0 0 0 255 | x is 19.5, below 20.5, so KILL_IF discards the pixel |
+| 20 10 | 82 42 64 255 | x is 20.5: red 20.5/64, green 10.5/64 |
+| 30 39 | 122 157 64 255 | y is 39.5 |
+| 30 40 | 0 0 0 255 | y is 40.5, so KILL_IF discards the pixel |
+| 63 0 | 253 2 64 255 | Last pixel of row 0 |
+
+### Counts of the opcode streams
+
+The tables count the commands, the objects, and the client messages of the three streams. The recorder does not record ID 10.
+
+| Number | Command | arith.stream | integer.stream | kill.stream |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | CREATE_OBJECT | 11 | 9 | 11 |
+| 2 | BIND_OBJECT | 4 | 4 | 5 |
+| 4 | SET_VIEWPORT_STATE | 1 | 1 | 2 |
+| 5 | SET_FRAMEBUFFER_STATE | 1 | 1 | 2 |
+| 6 | SET_VERTEX_BUFFERS | 12 | 12 | 2 |
+| 7 | CLEAR | 1 | 1 | 2 |
+| 8 | DRAW_VBO | 12 | 12 | 2 |
+| 12 | SET_CONSTANT_BUFFER | 20 | 12 | 2 |
+| 14 | SET_BLEND_COLOR | 1 | 1 | 1 |
+| 22 | SET_POLYGON_STIPPLE | 1 | 1 | 1 |
+| 28 | SET_SUB_CTX | 1 | 1 | 2 |
+| 29 | CREATE_SUB_CTX | 1 | 1 | 1 |
+| 31 | BIND_SHADER | 6 | 4 | 4 |
+| | Total | 72 | 60 | 37 |
+
+| Number | Object type | arith.stream | integer.stream | kill.stream |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | BLEND | 1 | 1 | 1 |
+| 2 | RASTERIZER | 1 | 1 | 2 |
+| 3 | DSA | 1 | 1 | 1 |
+| 4 | SHADER | 6 | 4 | 4 |
+| 5 | VERTEX_ELEMENTS | 1 | 1 | 1 |
+| 8 | SURFACE | 1 | 1 | 2 |
+| | Total | 11 | 9 | 11 |
+
+| ID | Request | arith.stream | integer.stream | kill.stream |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | GET_CAPS | 1 | 1 | 1 |
+| 2 | RESOURCE_CREATE | 13 | 13 | 4 |
+| 4 | TRANSFER_GET | 1 | 1 | 2 |
+| 5 | TRANSFER_PUT | 12 | 12 | 2 |
+| 6 | SUBMIT_CMD | 1 | 1 | 2 |
+| 7 | RESOURCE_BUSY_WAIT | 3 | 3 | 5 |
+| 8 | CREATE_RENDERER | 1 | 1 | 1 |
+| 9 | GET_CAPS2 | 1 | 1 | 1 |
+
+## Opcodes
+
+This section lists the opcodes of the opcode scenes and the rules of their translation. The column "Scene" names the stream that holds the shader line. The TGSI page is the page "TGSI" of the Gallium documentation on docs.mesa3d.org. It gives the result of each opcode.
+
+| Opcode | Scene | Shader line | Result |
+| :--- | :--- | :--- | :--- |
+| FSLT | arith row 0, kill | `0: FSLT TEMP[0].x, IN[0].xxxx, CONST[0].xxxx` | All 32 bits set when src0 < src1, else 0 |
+| FSGE | arith row 0, kill | `3: FSGE TEMP[1].x, IN[0].yxxx, CONST[0].yxxx` | All 32 bits set when src0 >= src1, else 0 |
+| FSEQ | arith row 0 | `8: FSEQ TEMP[4].x, TEMP[3].xxxx, CONST[0].zxxx` | All 32 bits set when src0 == src1, else 0. The compare is ordered, so a NaN gives 0. |
+| FSNE | arith row 0 | `11: FSNE TEMP[5].x, TEMP[3].yxxx, CONST[0].wxxx` | All 32 bits set when src0 != src1, else 0. The compare is unordered, so a NaN gives all bits set. |
+| SLT, SGE | none, TGSI page | `SLT TEMP[0], CONST[0].xxxx, CONST[0].yyyy` in `TestShaderCompareOpcodes` | 1.0 or 0.0 |
+| UCMP | arith row 0, integer rows 0 and 1 | `1: UCMP TEMP[6].x, TEMP[0].xxxx, IMM[0].xxxx, IMM[0].yyyy` | src1 when the 32 bits of src0 are not 0, else src2 |
+| SSG | arith row 1 | `2: SSG TEMP[1], TEMP[0]` | -1.0, 0.0, or 1.0 for each component |
+| POW | arith row 2 | `0: POW OUT[0].x, IN[0].xxxx, CONST[0].xxxx` | src0.x to the power src1.x, in each component |
+| EX2 | arith row 2 | `1: EX2 TEMP[0].x, IN[0].yyyy` | 2 to the power src.x, in each component |
+| DIV | arith row 2, kill | `4: DIV OUT[0].z, CONST[0].zzzz, TEMP[1].xxxx` | src0 / src1 |
+| UADD | integer, all rows | `0: UADD TEMP[0].x, CONST[0].xxxx, IMM[0].xxxx` | Sum of the 32 bits, with wrap |
+| ISGE | integer rows 0 and 1 | `1: ISGE TEMP[1].x, CONST[0].xxxx, IMM[0].yyyy` | Signed compare, all bits set or 0 |
+| ISLT | integer rows 0 and 1 | `2: ISLT TEMP[2].xy, TEMP[0].xxxx, IMM[0].zwzz` | Signed compare, all bits set or 0 |
+| AND | integer rows 0 and 1, kill | `3: AND TEMP[3].x, TEMP[2].yxxx, TEMP[1].xxxx` | Bitwise and |
+| OR | integer rows 0 and 1, kill | `5: OR TEMP[5].x, TEMP[2].xxxx, TEMP[4].xxxx` | Bitwise or |
+| I2F | integer rows 0 and 1 | `10: I2F TEMP[6].x, TEMP[0].xxxx` | Signed integer to float |
+| SHL | integer rows 2 and 3 | `0: SHL TEMP[0].x, CONST[0].xxxx, IMM[0].xxxx` | Shift left by the low 5 bits of src1 |
+| USHR | integer rows 2 and 3 | `2: USHR TEMP[2].x, TEMP[1].xxxx, IMM[0].xxxx` | Shift right by the low 5 bits of src1, with zeros from the left |
+| DCL ADDR | integer rows 2 and 3 | `DCL ADDR[0]` | One address register |
+| UARL | integer rows 2 and 3 | `3: UARL ADDR[0].x, TEMP[2].xxxx` | The 32 bits of src0 in ADDR |
+| `CONST[ADDR[0].x]` | integer rows 2 and 3 | `4: MOV OUT[0], CONST[ADDR[0].x]` | Section "Indirect CONST reads" |
+| `CONST[ADDR[0].x+3]` | none | `MOV TEMP[0], CONST[ADDR[0].x+3].yyyy` in `TestShaderAddress` | Section "Indirect CONST reads" |
+| KILL_IF | kill | `6: KILL_IF -TEMP[5].xxxx` | Discard when one component is below 0. The values -0.0 and NaN are not below 0. |
+| IN POSITION | kill | `DCL IN[0], POSITION, LINEAR` with FS_COORD_ORIGIN LOWER_LEFT | Section "Kill scene" |
+
+No recording holds SLT, SGE, or an indirect index with an offset. Mesa writes FSLT and FSGE for the compares of OpenGL ES 2.0 on `Caps("ggfx")`.
+
+### Register bits
+
+Each TEMP, OUT, and ADDR register and each immediate holds 32 bits in each component, as `vec4<u32>`. The constant buffer holds `vec4<u32>` too. A float opcode reads its sources with `bitcast<vec4<f32>>` and writes its result with `bitcast<vec4<u32>>`. An integer opcode reads and writes the bits as they are. A MOV without a sign, an absolute value, or `_SAT` copies the bits. So an integer, a NaN, a subnormal float, and -0.0 keep their bits through MOV, a partial write mask, and the constant buffer. An IN register holds floats. `TestShaderBits` verifies these rules in both stages.
+
+### Indirect CONST reads
+
+The decoder accepts the indexes `CONST[ADDR[n].c]`, `CONST[ADDR[n].c+k]`, and `CONST[ADDR[n].c-k]`, also after a first dimension, as in `CONST[0][ADDR[0].x+1]`. The index is ADDR[n].c plus k, as a 32-bit integer with wrap. Let N be the last declared CONST register plus 1.
+
+| Index | Value |
+| :--- | :--- |
+| 0 to N - 1 | The CONST register of the index |
+| Below 0 or at N and above | (0, 0, 0, 0) |
+
+A read outside the range does not fault, and the draw continues. With `DCL CONST[0..7]`, the indexes -1 and 10000 read (0, 0, 0, 0). `TestShaderAddress` verifies these values, the offsets +3 and -3, ADDR[0].y, and ADDR[1] in both stages. The vertex shader keeps its system vector after the last CONST register, and an indirect read never reads it.
+
+### Refusals
+
+The parser refuses these opcodes with a reason. The CREATE_OBJECT of the shader fails, and the context continues. `TestShaderRefusals` creates and draws a valid shader after each refusal.
+
+| Opcode | Reason |
+| :--- | :--- |
+| UIF, ELSE, ENDIF, BGNLOOP, BRK, ENDLOOP | `opcode UIF is flow control, which the translation does not support` |
+| DDX, DDY | `opcode DDX is a derivative, which the translation does not support` |
+| An opcode outside the table of the parser, such as F2I | `unknown opcode "F2I"` |
+
+The parser also refuses these forms:
+
+* A sign or an absolute value on an integer source. All three sources of UCMP are integers.
+* `_SAT` on an opcode with an integer result.
+* An ADDR destination on an opcode other than UARL, and a UARL destination other than ADDR.
+* KILL_IF in a vertex shader.
+* An indirect index on a file other than CONST, and ADDR as a direct source.
+
+The writer refuses a fragment shader that reads IN POSITION without the property FS_COORD_ORIGIN LOWER_LEFT. It gives the refusal when a draw translates the shader.
 
 ## Probe
 

@@ -21,6 +21,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -330,6 +331,7 @@ var instPreamble = []string{
 	"DCL SV[0..1]",
 	"DCL SAMP[0..1]",
 	"DCL SVIEW[0..1], 2D, FLOAT",
+	"DCL ADDR[0]",
 	"IMM[0] FLT32 {1, 0.5, 0, 0}",
 	"IMM[1] UINT32 {0, 1, 2, 3}",
 }
@@ -480,6 +482,47 @@ var instRows = []struct {
 	{"saturated texture sample of a 2D array", "TEX_SAT TEMP[0], -TEMP[1], SAMP[1], 2D_ARRAY",
 		Inst{Op: "TEX", Sat: true, Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
 			Src: []Operand{{File: FileTemp, Index: 1, Swizzle: [4]uint8{0, 1, 2, 3}, Neg: true}}, Unit: 1, Target: "2D_ARRAY"}},
+	{"float compare with a negated source", "FSLT TEMP[0].x, -IN[0].yyyy, CONST[1].xxxx",
+		Inst{Op: "FSLT", Dst: Dst{File: FileTemp, Index: 0, Mask: 0x1},
+			Src: []Operand{
+				{File: FileIn, Index: 0, Swizzle: [4]uint8{1, 1, 1, 1}, Neg: true},
+				{File: FileConst, Index: 1, Swizzle: [4]uint8{0, 0, 0, 0}}}}},
+	{"unsigned select", "UCMP TEMP[0], TEMP[1].xxxx, IMM[1], TEMP[2]",
+		Inst{Op: "UCMP", Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{
+				{File: FileTemp, Index: 1, Swizzle: [4]uint8{0, 0, 0, 0}},
+				{File: FileImm, Index: 1, Swizzle: [4]uint8{0, 1, 2, 3}},
+				{File: FileTemp, Index: 2, Swizzle: [4]uint8{0, 1, 2, 3}}}}},
+	{"saturated power", "POW_SAT TEMP[0], IN[0].xxxx, |IN[1].yyyy|",
+		Inst{Op: "POW", Sat: true, Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{
+				{File: FileIn, Index: 0, Swizzle: [4]uint8{0, 0, 0, 0}},
+				{File: FileIn, Index: 1, Swizzle: [4]uint8{1, 1, 1, 1}, Abs: true}}}},
+	{"integer to float", "I2F TEMP[0].y, TEMP[1].xxxx",
+		Inst{Op: "I2F", Dst: Dst{File: FileTemp, Index: 0, Mask: 0x2},
+			Src: []Operand{{File: FileTemp, Index: 1, Swizzle: [4]uint8{0, 0, 0, 0}}}}},
+	{"shift left", "SHL TEMP[0].x, CONST[0].xxxx, IMM[1].zzzz",
+		Inst{Op: "SHL", Dst: Dst{File: FileTemp, Index: 0, Mask: 0x1},
+			Src: []Operand{
+				{File: FileConst, Index: 0, Swizzle: [4]uint8{0, 0, 0, 0}},
+				{File: FileImm, Index: 1, Swizzle: [4]uint8{2, 2, 2, 2}}}}},
+	{"address load", "UARL ADDR[0].x, TEMP[2].xxxx",
+		Inst{Op: "UARL", Dst: Dst{File: FileAddr, Index: 0, Mask: 0x1},
+			Src: []Operand{{File: FileTemp, Index: 2, Swizzle: [4]uint8{0, 0, 0, 0}}}}},
+	{"indirect constant", "MOV TEMP[0], CONST[ADDR[0].x]",
+		Inst{Op: "MOV", Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{{File: FileConst, Index: 0, Swizzle: [4]uint8{0, 1, 2, 3}, Indirect: true}}}},
+	{"indirect constant with an offset", "MOV TEMP[0], CONST[ADDR[0].x+3].yyyy",
+		Inst{Op: "MOV", Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{{File: FileConst, Index: 3, Swizzle: [4]uint8{1, 1, 1, 1}, Indirect: true}}}},
+	{"indirect constant with a negative offset", "ADD TEMP[0], -CONST[ADDR[0].w-2], IN[0]",
+		Inst{Op: "ADD", Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{
+				{File: FileConst, Index: -2, Swizzle: [4]uint8{0, 1, 2, 3}, Neg: true, Indirect: true, AddrComp: 3},
+				{File: FileIn, Index: 0, Swizzle: [4]uint8{0, 1, 2, 3}}}}},
+	{"indirect constant with two indexes", "MOV TEMP[0], CONST[0][ADDR[0].x+1]",
+		Inst{Op: "MOV", Dst: Dst{File: FileTemp, Index: 0, Mask: 0xf},
+			Src: []Operand{{File: FileConst, Index: 1, Swizzle: [4]uint8{0, 1, 2, 3}, Indirect: true}}}},
 }
 
 // declRows lists single DCL lines and the declaration that each one makes.
@@ -521,6 +564,7 @@ var declRows = []struct {
 	{"sampler view of a 2D shadow", "DCL SVIEW[0], SHADOW2D, FLOAT", Decl{File: FileSview, First: 0, Last: 0, Target: "SHADOW2D", Return: "FLOAT"}},
 	{"sampler view of unsigned texels", "DCL SVIEW[2], 2D, UINT", Decl{File: FileSview, First: 2, Last: 2, Target: "2D", Return: "UINT"}},
 	{"single mask component", "DCL IN[0].x", Decl{File: FileIn, First: 0, Last: 0}},
+	{"address register", "DCL ADDR[0]", Decl{File: FileAddr, First: 0, Last: 0}},
 }
 
 // immRows lists single IMM lines and the bit pattern of each value.
@@ -680,6 +724,11 @@ func texBody(inst string) string {
 	return "FRAG\nDCL IN[0]\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0]\n" + inst + "\n1: END"
 }
 
+// addrBody returns inBody with a DCL ADDR[0] line before the body. Body line k is on line bodyLine(k+1).
+func addrBody(body ...string) string {
+	return inBody(append([]string{"DCL ADDR[0]"}, body...)...)
+}
+
 // bodyLine returns the line number of body line k, counted from 0.
 func bodyLine(k int) int {
 	return len(errPreamble) + 1 + k
@@ -714,6 +763,31 @@ var errorCases = []errorCase{
 	{"lower case opcode", inBody("0: mov OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "mov"`},
 	{"bad saturate suffix", inBody("0: MOV_sat OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "MOV_sat"`},
 	{"saturate on END", inBody("0: END_SAT"), bodyLine(0), "END takes no _SAT"},
+	{"UIF", inBody("0: UIF TEMP[0].xxxx :2", "1: ENDIF", "2: END"), bodyLine(0), "opcode UIF is flow control"},
+	{"ELSE", inBody("0: ELSE :1", "1: END"), bodyLine(0), "opcode ELSE is flow control"},
+	{"ENDIF", inBody("0: ENDIF", "1: END"), bodyLine(0), "opcode ENDIF is flow control"},
+	{"BGNLOOP", inBody("0: BGNLOOP :2", "1: ENDLOOP :0", "2: END"), bodyLine(0), "opcode BGNLOOP is flow control"},
+	{"BRK", inBody("0: BRK", "1: END"), bodyLine(0), "opcode BRK is flow control"},
+	{"ENDLOOP", inBody("0: ENDLOOP :0", "1: END"), bodyLine(0), "opcode ENDLOOP is flow control"},
+	{"DDX", inBody("0: DDX TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "opcode DDX is a derivative"},
+	{"DDY", inBody("0: DDY TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "opcode DDY is a derivative"},
+	{"opcode outside the table", inBody("0: F2I TEMP[0], TEMP[1]", "1: END"), bodyLine(0), `unknown opcode "F2I"`},
+	{"KILL_IF in a vertex shader", inBody("0: KILL_IF TEMP[0]", "1: END"), bodyLine(0), "KILL_IF is only for a fragment shader"},
+	{"KILL_IF with a destination", "FRAG\nDCL TEMP[0..1]\n0: KILL_IF TEMP[0], TEMP[1]\n1: END", 3, "KILL_IF needs 1 operands, got 2"},
+	{"saturated KILL_IF", "FRAG\nDCL TEMP[0]\n0: KILL_IF_SAT TEMP[0]\n1: END", 3, "KILL_IF_SAT is not supported"},
+	{"negated integer source", inBody("0: UADD TEMP[0], -TEMP[1], TEMP[2]", "1: END"), bodyLine(0),
+		"UADD takes no sign or absolute value on source 0"},
+	{"absolute integer source", inBody("0: AND TEMP[0], TEMP[1], |TEMP[2]|", "1: END"), bodyLine(0),
+		"AND takes no sign or absolute value on source 1"},
+	{"negated source of I2F", inBody("0: I2F TEMP[0], -TEMP[1]", "1: END"), bodyLine(0), "I2F takes no sign or absolute value"},
+	{"negated value of UCMP", inBody("0: UCMP TEMP[0], TEMP[1], -TEMP[2], TEMP[3]", "1: END"), bodyLine(0),
+		"UCMP takes no sign or absolute value on source 1"},
+	{"saturated integer result", inBody("0: AND_SAT TEMP[0], TEMP[1], TEMP[2]", "1: END"), bodyLine(0),
+		"AND_SAT is not supported, the result is not a float"},
+	{"saturated compare result", inBody("0: FSLT_SAT TEMP[0], TEMP[1], TEMP[2]", "1: END"), bodyLine(0), "FSLT_SAT is not supported"},
+	{"UARL into a temporary", inBody("0: UARL TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "UARL needs an ADDR destination"},
+	{"MOV into an address register", addrBody("0: MOV ADDR[0].x, TEMP[1].xxxx", "1: END"), bodyLine(1),
+		"destination ADDR is only for UARL"},
 	{"END with an operand", inBody("0: END OUT[0]"), bodyLine(0), "END takes no operands"},
 	{"too many sources", inBody("0: MOV OUT[0], IN[0], IN[1]", "1: END"), bodyLine(0), "MOV needs 2 operands, got 3"},
 	{"too few sources", inBody("0: ADD OUT[0], IN[0]", "1: END"), bodyLine(0), "ADD needs 3 operands, got 2"},
@@ -723,8 +797,8 @@ var errorCases = []errorCase{
 	{"empty operand", inBody("0: MOV TEMP[0],, IN[0]", "1: END"), bodyLine(0), "empty operand"},
 
 	// Destinations.
-	{"destination IN", inBody("0: MOV IN[0], IN[1]", "1: END"), bodyLine(0), "destination IN must be OUT or TEMP"},
-	{"destination IMM", inBody("0: MOV IMM[0], IN[0]", "1: END"), bodyLine(0), "destination IMM must be OUT or TEMP"},
+	{"destination IN", inBody("0: MOV IN[0], IN[1]", "1: END"), bodyLine(0), "destination IN must be OUT, TEMP, or ADDR"},
+	{"destination IMM", inBody("0: MOV IMM[0], IN[0]", "1: END"), bodyLine(0), "destination IMM must be OUT, TEMP, or ADDR"},
 	{"negated destination", inBody("0: MOV -OUT[0], IN[0]", "1: END"), bodyLine(0), "needs a file name"},
 	{"absolute destination", inBody("0: MOV |OUT[0]|, IN[0]", "1: END"), bodyLine(0), "needs a file name"},
 	{"destination mask out of order", inBody("0: MOV OUT[0].yx, IN[0]", "1: END"), bodyLine(0), "not in xyzw order"},
@@ -738,7 +812,19 @@ var errorCases = []errorCase{
 	// Sources.
 	{"read of OUT", inBody("0: MOV TEMP[0], OUT[0]", "1: END"), bodyLine(0), "OUT is not readable"},
 	{"read of SAMP", inBody("0: MOV TEMP[0], SAMP[0]", "1: END"), bodyLine(0), "SAMP is not a source file"},
-	{"indirect addressing", inBody("0: MOV TEMP[0], CONST[ADDR[0].x]", "1: END"), bodyLine(0), "indirect addressing is not supported"},
+	{"undeclared ADDR", inBody("0: MOV TEMP[0], CONST[ADDR[0].x]", "1: END"), bodyLine(0), "ADDR[0] is not declared"},
+	{"read of ADDR", addrBody("0: MOV TEMP[0], ADDR[0].xxxx", "1: END"), bodyLine(1), "ADDR is not a source file"},
+	{"indirect temporary", addrBody("0: MOV TEMP[0], TEMP[ADDR[0].x]", "1: END"), bodyLine(1), "indirect addressing of TEMP is not supported"},
+	{"indirect input", addrBody("0: MOV TEMP[0], IN[ADDR[0].x+1]", "1: END"), bodyLine(1), "indirect addressing of IN is not supported"},
+	{"indirect destination", addrBody("0: MOV TEMP[ADDR[0].x], TEMP[1]", "1: END"), bodyLine(1), "is not a number"},
+	{"indirect index without a component", addrBody("0: MOV TEMP[0], CONST[ADDR[0]]", "1: END"), bodyLine(1), "indirect index"},
+	{"indirect index with two components", addrBody("0: MOV TEMP[0], CONST[ADDR[0].xy]", "1: END"), bodyLine(1), "indirect index"},
+	{"indirect index with a product", addrBody("0: MOV TEMP[0], CONST[ADDR[0].x*2]", "1: END"), bodyLine(1), "indirect index"},
+	{"indirect index from a temporary", addrBody("0: MOV TEMP[0], CONST[TEMP[0].x]", "1: END"), bodyLine(1), "indirect index"},
+	{"nested indirect index", addrBody("0: MOV TEMP[0], CONST[ADDR[ADDR[0].x].x]", "1: END"), bodyLine(1), "indirect index"},
+	{"indirect offset above the limit", addrBody("0: MOV TEMP[0], CONST[ADDR[0].x+4096]", "1: END"), bodyLine(1), "above 4095"},
+	{"indirect constant without a declaration", "VERT\nDCL TEMP[0]\nDCL ADDR[0]\n0: MOV TEMP[0], CONST[ADDR[0].x]\n1: END", 4,
+		"CONST is not declared"},
 	{"swizzle of two letters", inBody("0: MOV TEMP[0], IN[0].xy", "1: END"), bodyLine(0), "has 2 letters, want 1 or 4"},
 	{"swizzle of three letters", inBody("0: MOV TEMP[0], IN[0].xyz", "1: END"), bodyLine(0), "has 3 letters, want 1 or 4"},
 	{"swizzle letter q", inBody("0: MOV TEMP[0], IN[0].xyzq", "1: END"), bodyLine(0), "not x, y, z or w"},
@@ -808,7 +894,7 @@ var errorCases = []errorCase{
 	{"TEX negated sampler", texBody("0: TEX OUT[0], IN[0], -SAMP[0], 2D"), 7, "needs a file name"},
 	{"TEX unknown target", texBody("0: TEX OUT[0], IN[0], SAMP[0], 4D"), 7, `unknown texture target "4D"`},
 	{"TEX coordinate from a sampler", texBody("0: TEX OUT[0], SAMP[0], SAMP[0], 2D"), 7, "SAMP is not a source file"},
-	{"TEX into an input", texBody("0: TEX IN[0], IN[0], SAMP[0], 2D"), 7, "destination IN must be OUT or TEMP"},
+	{"TEX into an input", texBody("0: TEX IN[0], IN[0], SAMP[0], 2D"), 7, "destination IN must be OUT, TEMP, or ADDR"},
 	{"TXL stays unknown", texBody("0: TXL OUT[0], IN[0], SAMP[0], 2D"), 7, `unknown opcode "TXL"`},
 	{"TXP stays unknown", texBody("0: TXP OUT[0], IN[0], SAMP[0], 2D"), 7, `unknown opcode "TXP"`},
 
@@ -837,6 +923,18 @@ var errorCases = []errorCase{
 	{"PROPERTY negative value", "VERT\nPROPERTY FOO -1\n0: END", 2, `property value "-1"`},
 	{"PROPERTY unknown word", "VERT\nPROPERTY FOO FLAT\n0: END", 2, `property value "FLAT"`},
 	{"PROPERTY given twice", "VERT\nPROPERTY FOO 1\nPROPERTY FOO 2\n0: END", 3, "given twice"},
+}
+
+// TestParseKill reads KILL_IF in a fragment shader. It has one source and no destination.
+func TestParseKill(t *testing.T) {
+	s, err := Parse("FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\n0: KILL_IF -IN[0].wwww\n1: END")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Inst{Op: "KILL_IF", Src: []Operand{{File: FileIn, Index: 0, Swizzle: [4]uint8{3, 3, 3, 3}, Neg: true}}}
+	if len(s.Code) != 2 || !reflect.DeepEqual(s.Code[0], want) {
+		t.Fatalf("got %#v, want %#v and END", s.Code, want)
+	}
 }
 
 func TestParseErrors(t *testing.T) {
@@ -983,10 +1081,19 @@ func verifyShader(t *testing.T, s *Shader) {
 		if want, ok := opSources[in.Op]; !ok || len(in.Src) != want {
 			t.Fatalf("instruction %d: %s with %d sources", i, in.Op, len(in.Src))
 		}
-		if in.Dst.Mask == 0 || (in.Dst.File != FileOut && in.Dst.File != FileTemp) {
-			t.Fatalf("instruction %d: destination %+v", i, in.Dst)
+		if err := validateInst(in, s.Vertex); err != nil {
+			t.Fatalf("instruction %d: %v", i, err)
 		}
-		verifyDeclared(t, s, in.Dst.File, in.Dst.Index)
+		switch {
+		case noDestination[in.Op]:
+			if in.Dst != (Dst{}) {
+				t.Fatalf("instruction %d: %s has the destination %+v", i, in.Op, in.Dst)
+			}
+		case in.Dst.Mask == 0 || (in.Dst.File != FileOut && in.Dst.File != FileTemp && in.Dst.File != FileAddr):
+			t.Fatalf("instruction %d: destination %+v", i, in.Dst)
+		default:
+			verifyDeclared(t, s, in.Dst.File, in.Dst.Index)
+		}
 		if textureOps[in.Op] {
 			verifyDeclared(t, s, FileSamp, in.Unit)
 			if !textureTargets[in.Target] {
@@ -994,7 +1101,17 @@ func verifyShader(t *testing.T, s *Shader) {
 			}
 		}
 		for _, o := range in.Src {
-			verifyDeclared(t, s, o.File, o.Index)
+			if o.Indirect {
+				// The index is ADDR[AddrIndex] plus the offset in Index, so only the ADDR register and a
+				// CONST range must be declared.
+				verifyDeclared(t, s, FileAddr, o.AddrIndex)
+				if o.File != FileConst || o.AddrComp > 3 || o.Index < -maxIndex || o.Index > maxIndex ||
+					!slices.ContainsFunc(s.Decls, func(d Decl) bool { return d.File == FileConst }) {
+					t.Fatalf("instruction %d: indirect operand %+v", i, o)
+				}
+			} else {
+				verifyDeclared(t, s, o.File, o.Index)
+			}
 			for _, c := range o.Swizzle {
 				if c > 3 {
 					t.Fatalf("instruction %d: swizzle component %d", i, c)

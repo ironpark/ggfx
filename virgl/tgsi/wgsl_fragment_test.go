@@ -23,23 +23,24 @@ import (
 )
 
 // wantTriangleFS is the WGSL text of the recorded triangle fragment shader.
-const wantTriangleFS = `struct FSConst { c: array<vec4<f32>, 1> }
+const wantTriangleFS = `struct FSConst { c: array<vec4<u32>, 1> }
 @group(0) @binding(0) var<uniform> fc: FSConst;
 struct FSIn { @location(0) v0: vec4<f32> }
 @fragment fn fs_main(fin: FSIn) -> @location(0) vec4<f32> {
   let in0 = fin.v0;
-  let imm0 = bitcast<vec4<f32>>(vec4<u32>(1065353216u, 0u, 0u, 0u));
-  var o0 = vec4<f32>();
-  var t0 = vec4<f32>();
-  var t1 = vec4<f32>();
-  var t2 = vec4<f32>();
-  var t3 = vec4<f32>();
-  var r = vec4<f32>();
-  r = (in0.xyzx);
+  let imm0 = vec4<u32>(1065353216u, 0u, 0u, 0u);
+  var o0 = vec4<u32>();
+  var t0 = vec4<u32>();
+  var t1 = vec4<u32>();
+  var t2 = vec4<u32>();
+  var t3 = vec4<u32>();
+  var r = vec4<u32>();
+  var f = vec4<f32>();
+  r = (bitcast<vec4<u32>>(in0.xyzx));
   o0 = select(o0, r, vec4<bool>(true, true, true, false));
   r = (imm0.xxxx);
   o0 = select(o0, r, vec4<bool>(false, false, false, true));
-  return o0;
+  return bitcast<vec4<f32>>(o0);
 }
 `
 
@@ -140,11 +141,67 @@ func opcodeFragment(inst string) string {
 		"DCL OUT[0], COLOR",
 		"DCL CONST[0..1]",
 		"DCL TEMP[0..3]",
+		"DCL ADDR[0]",
 		"IMM[0] FLT32 {1, 0.5, -1, 0}",
 		"0: " + inst,
 		"1: MOV OUT[0], TEMP[0]",
 		"2: END",
 	}, "\n")
+}
+
+// TestFragmentKill verifies the text of KILL_IF. It discards the pixel when one component is below 0.
+func TestFragmentKill(t *testing.T) {
+	fs := parseText(t, strings.Join([]string{
+		"FRAG",
+		"DCL IN[0], GENERIC[0], PERSPECTIVE",
+		"DCL OUT[0], COLOR",
+		"DCL TEMP[0]",
+		"0: KILL_IF -TEMP[0].xxxx",
+		"1: KILL_IF IN[0]",
+		"2: MOV OUT[0], IN[0]",
+		"3: END",
+	}, "\n"))
+	text, err := fragmentPipeline(partnerVertex(t), fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireWGSL(t, text)
+	requireLine(t, text, "  if (any((-(bitcast<vec4<f32>>(t0.xxxx))) < vec4<f32>(0.0))) { discard; }")
+	requireLine(t, text, "  if (any((in0.xyzw) < vec4<f32>(0.0))) { discard; }")
+}
+
+// TestFragmentOrigin verifies that a shader without the POSITION input accepts the origin UPPER_LEFT,
+// LOWER_LEFT, or no origin property.
+func TestFragmentOrigin(t *testing.T) {
+	for _, origin := range []string{"", "PROPERTY FS_COORD_ORIGIN UPPER_LEFT", lowerLeft} {
+		fs := parseText(t, fragmentWith(origin, "DCL IN[0], GENERIC[0], PERSPECTIVE"))
+		text, err := fragmentPipeline(partnerVertex(t), fs)
+		if err != nil {
+			t.Fatalf("%q: %v", origin, err)
+		}
+		requireWGSL(t, text)
+	}
+}
+
+// TestFragmentLowerLeft verifies that a shader with the origin LOWER_LEFT reads the position of the
+// pixel as it is. The kill recording shows that the y of that position is the row of the resource plus 0.5.
+func TestFragmentLowerLeft(t *testing.T) {
+	fs := parseText(t, strings.Join([]string{
+		"FRAG",
+		"PROPERTY FS_COORD_ORIGIN LOWER_LEFT",
+		"PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER",
+		"DCL IN[0], POSITION, LINEAR",
+		"DCL OUT[0], COLOR",
+		"0: MOV OUT[0], IN[0]",
+		"1: END",
+	}, "\n"))
+	text, err := fragmentPipeline(partnerVertex(t), fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireWGSL(t, text)
+	requireLine(t, text, "  let in0 = fin.pos;")
+	requireLine(t, text, "  return bitcast<vec4<f32>>(o0);")
 }
 
 // TestFragmentRecorded writes the recorded fragment shaders and validates the text with naga.
@@ -192,10 +249,10 @@ func TestFragmentText(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireWGSL(t, text)
-		requireLine(t, text, "struct FSConst { c: array<vec4<f32>, 4> }")
+		requireLine(t, text, "struct FSConst { c: array<vec4<u32>, 4> }")
 		requireLine(t, text, "@fragment fn fs_main() -> @location(0) vec4<f32> {")
-		requireLine(t, text, "  var o0 = vec4<f32>();")
-		requireLine(t, text, "  return o0;")
+		requireLine(t, text, "  var o0 = vec4<u32>();")
+		requireLine(t, text, "  return bitcast<vec4<f32>>(o0);")
 		if strings.Contains(text, "FSIn") {
 			t.Errorf("a shader without input declares FSIn:\n%s", text)
 		}
@@ -207,8 +264,8 @@ func TestFragmentText(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireWGSL(t, text)
-		requireLine(t, text, "  var o0 = vec4<f32>();")
-		requireLine(t, text, "  return o1;")
+		requireLine(t, text, "  var o0 = vec4<u32>();")
+		requireLine(t, text, "  return bitcast<vec4<f32>>(o1);")
 	})
 	t.Run("color interpolation is perspective", func(t *testing.T) {
 		vs := parseText(t, vertexWith("DCL OUT[1], COLOR[0]"))
@@ -246,7 +303,7 @@ func TestFragmentColorIndex(t *testing.T) {
 			t.Fatal(err)
 		}
 		requireWGSL(t, text)
-		requireLine(t, text, "  return o0;")
+		requireLine(t, text, "  return bitcast<vec4<f32>>(o0);")
 	})
 	t.Run("COLOR 4 alone gives zero", func(t *testing.T) {
 		fs := parseText(t, "FRAG\nDCL OUT[0], COLOR[4]\n0: END")
@@ -274,13 +331,17 @@ var fragmentErrorCases = []struct {
 	{"LINEAR interpolation", "FRAG\nDCL IN[0], GENERIC[0], LINEAR\nDCL OUT[0], COLOR\n0: END", "interpolation LINEAR is not supported"},
 	{"CONSTANT interpolation", "FRAG\nDCL IN[0], GENERIC[0], CONSTANT\nDCL OUT[0], COLOR\n0: END", "IN[0] interpolation CONSTANT is not supported"},
 	{"input declared twice", "FRAG\nDCL IN[0], GENERIC[0]\nDCL IN[1], GENERIC[0]\nDCL OUT[0], COLOR\n0: END", "GENERIC[0] is declared twice"},
-	{"POSITION input with index 1", "FRAG\nDCL IN[0], POSITION[1]\nDCL OUT[0], COLOR\n0: END", "POSITION[1] input is not supported"},
+	{"POSITION input with index 1", "FRAG\nPROPERTY FS_COORD_ORIGIN LOWER_LEFT\nDCL IN[0], POSITION[1]\nDCL OUT[0], COLOR\n0: END", "POSITION[1] input is not supported"},
+	{"POSITION input without an origin", "FRAG\nDCL IN[0], POSITION, LINEAR\nDCL OUT[0], COLOR\n0: END",
+		"the POSITION input needs the property FS_COORD_ORIGIN LOWER_LEFT, the origin is 0"},
+	{"POSITION input with UPPER_LEFT", "FRAG\nPROPERTY FS_COORD_ORIGIN UPPER_LEFT\nDCL IN[0], POSITION, LINEAR\nDCL OUT[0], COLOR\n0: END",
+		"the POSITION input needs the property FS_COORD_ORIGIN LOWER_LEFT, the origin is 0"},
 	{"COLOR 0 declared twice", "FRAG\nDCL OUT[0], COLOR\nDCL OUT[1], COLOR[0]\n0: END", "COLOR[0] is declared twice"},
 	{"POSITION output", "FRAG\nDCL OUT[0], COLOR\nDCL OUT[1], POSITION\n0: END", "OUT semantic POSITION is not supported"},
 	{"STENCIL output", "FRAG\nDCL OUT[0], COLOR\nDCL OUT[1], STENCIL\n0: END", "OUT semantic STENCIL is not supported"},
 	{"output without semantic", "FRAG\nDCL OUT[0], COLOR\nDCL OUT[1]\n0: END", "OUT[1] has no semantic"},
 	{"generic output", "FRAG\nDCL OUT[0], COLOR\nDCL OUT[1], GENERIC[0]\n0: END", "OUT semantic GENERIC is not supported"},
-	{"FS_COORD_ORIGIN", "FRAG\nPROPERTY FS_COORD_ORIGIN LOWER_LEFT\nDCL OUT[0], COLOR\n0: END", "property FS_COORD_ORIGIN is 1"},
+	{"FS_COORD_ORIGIN", "FRAG\nPROPERTY FS_COORD_ORIGIN 2\nDCL OUT[0], COLOR\n0: END", "property FS_COORD_ORIGIN is 2"},
 	{"FS_COORD_PIXEL_CENTER", "FRAG\nPROPERTY FS_COORD_PIXEL_CENTER INTEGER\nDCL OUT[0], COLOR\n0: END", "property FS_COORD_PIXEL_CENTER is 1"},
 }
 
@@ -312,8 +373,8 @@ func TestFragmentImmediateNames(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireWGSL(t, text)
-	requireContains(t, text, "  let imm32 = bitcast<vec4<f32>>(")
-	requireContains(t, text, "  let imm69 = bitcast<vec4<f32>>(")
+	requireContains(t, text, "  let imm32 = vec4<u32>(")
+	requireContains(t, text, "  let imm69 = vec4<u32>(")
 }
 
 // TestFragmentConstantLimit verifies that a fragment shader accepts 4096 constant vectors.
@@ -324,7 +385,7 @@ func TestFragmentConstantLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireWGSL(t, text)
-	requireLine(t, text, "struct FSConst { c: array<vec4<f32>, 4096> }")
+	requireLine(t, text, "struct FSConst { c: array<vec4<u32>, 4096> }")
 }
 
 // TestFragmentRegisterLimit verifies that 1024 IN, OUT, and TEMP registers pass and 1025 are refused.

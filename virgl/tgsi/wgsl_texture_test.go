@@ -26,8 +26,9 @@ const (
 	probeStream   = "../testdata/limited/probe.stream"
 )
 
-// swizzlePrefix starts the line that applies the swizzle of a view. The declaration of r differs.
-const swizzlePrefix = "\n  r = vec4<f32>("
+// swizzlePrefix starts the line that applies the swizzle of a view. The shaders of these tests have no
+// other line that starts so.
+const swizzlePrefix = "\n  f = vec4<f32>("
 
 // recordedText returns the shader text at position i of the CREATE_OBJECT SHADER commands of a
 // recording.
@@ -91,8 +92,8 @@ func TestTextureRecordedScene(t *testing.T) {
 		index int
 		want  string
 	}{
-		{"TEX", 1, "  r = textureSample(tex0, samp0, (in0.xyyy).xy);"},
-		{"TXB", 3, "  r = textureSampleBias(tex0, samp0, (t0.xyzw).xy, (t0.xyzw).w);"},
+		{"TEX", 1, "  f = textureSample(tex0, samp0, (in0.xyyy).xy);"},
+		{"TXB", 3, "  f = textureSampleBias(tex0, samp0, (bitcast<vec4<f32>>(t0.xyzw)).xy, (bitcast<vec4<f32>>(t0.xyzw)).w);"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -135,10 +136,10 @@ func TestTextureSwizzle(t *testing.T) {
 	}{
 		{"no view", nil, ""},
 		{"identity", []Swizzle{IdentitySwizzle}, ""},
-		{"luminance", []Swizzle{{0, 0, 0, SwizzleOne}}, "  r = vec4<f32>(r.x, r.x, r.x, 1.0);"},
-		{"alpha", []Swizzle{{SwizzleZero, SwizzleZero, SwizzleZero, 3}}, "  r = vec4<f32>(0.0, 0.0, 0.0, r.w);"},
-		{"red", []Swizzle{{0, SwizzleZero, SwizzleZero, SwizzleOne}}, "  r = vec4<f32>(r.x, 0.0, 0.0, 1.0);"},
-		{"reverse", []Swizzle{{3, 2, 1, 0}}, "  r = vec4<f32>(r.w, r.z, r.y, r.x);"},
+		{"luminance", []Swizzle{{0, 0, 0, SwizzleOne}}, "  f = vec4<f32>(f.x, f.x, f.x, 1.0);"},
+		{"alpha", []Swizzle{{SwizzleZero, SwizzleZero, SwizzleZero, 3}}, "  f = vec4<f32>(0.0, 0.0, 0.0, f.w);"},
+		{"red", []Swizzle{{0, SwizzleZero, SwizzleZero, SwizzleOne}}, "  f = vec4<f32>(f.x, 0.0, 0.0, 1.0);"},
+		{"reverse", []Swizzle{{3, 2, 1, 0}}, "  f = vec4<f32>(f.w, f.z, f.y, f.x);"},
 		{"view of another unit", []Swizzle{IdentitySwizzle, {3, 2, 1, 0}}, ""},
 	}
 	for _, tc := range tests {
@@ -155,7 +156,7 @@ func TestTextureSwizzle(t *testing.T) {
 				return
 			}
 			// The swizzle comes right after the sample and before the store.
-			requireContains(t, text, "  r = textureSample(tex0, samp0, (in0.xyyy).xy);\n"+tc.want+"\n  o0 = r;\n")
+			requireContains(t, text, "  f = textureSample(tex0, samp0, (in0.xyyy).xy);\n"+tc.want+"\n  r = bitcast<vec4<u32>>(f);\n  o0 = r;\n")
 		})
 	}
 }
@@ -168,7 +169,7 @@ func TestTextureSwizzleSaturate(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireWGSL(t, text)
-	requireContains(t, text, "  r = vec4<f32>(1.0, r.x, r.x, r.x);\n  r = clamp(r, vec4<f32>(0.0), vec4<f32>(1.0));\n")
+	requireContains(t, text, "  f = vec4<f32>(1.0, f.x, f.x, f.x);\n  f = clamp(f, vec4<f32>(0.0), vec4<f32>(1.0));\n")
 }
 
 // TestTextureVertexStage reads level 0 in a vertex shader, as the probe shader of step 35 does.
@@ -184,8 +185,8 @@ func TestTextureVertexStage(t *testing.T) {
 	requireWGSL(t, text)
 	requireLine(t, text, "@group(0) @binding(1) var tex0: texture_2d<f32>;")
 	requireLine(t, text, "@group(0) @binding(2) var samp0: sampler;")
-	requireLine(t, text, "  r = textureSampleLevel(tex0, samp0, (t1.xyxx).xy, 0.0);")
-	requireLine(t, text, "  r = vec4<f32>(r.x, r.y, r.z, 1.0);")
+	requireLine(t, text, "  f = textureSampleLevel(tex0, samp0, (bitcast<vec4<f32>>(t1.xyxx)).xy, 0.0);")
+	requireLine(t, text, "  f = vec4<f32>(f.x, f.y, f.z, 1.0);")
 }
 
 // TestTextureUnits declares two units, as the probe shader of step 33 does.
@@ -204,8 +205,8 @@ func TestTextureUnits(t *testing.T) {
 		"@group(0) @binding(2) var samp0: sampler;",
 		"@group(0) @binding(3) var tex1: texture_2d<f32>;",
 		"@group(0) @binding(4) var samp1: sampler;",
-		"  r = textureSample(tex1, samp1, (in0.xyyy).xy);",
-		"  r = vec4<f32>(r.x, r.x, r.x, r.x);",
+		"  f = textureSample(tex1, samp1, (in0.xyyy).xy);",
+		"  f = vec4<f32>(f.x, f.x, f.x, f.x);",
 	} {
 		requireLine(t, text, line)
 	}

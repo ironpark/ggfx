@@ -30,7 +30,9 @@ import (
 const rendererField = 64
 
 // bsetBlendEqSep is the bset bit blend_eq_sep of virgl_caps_bool_set1.
-// The bit fragment_coord_conventions (bit 15) stays 0, so Mesa sends no coordinate properties.
+// The bit fragment_coord_conventions (bit 15) stays 0. Mesa still writes the properties
+// FS_COORD_ORIGIN LOWER_LEFT and FS_COORD_PIXEL_CENTER HALF_INTEGER for gl_FragCoord, as the
+// recording limited/kill.stream shows.
 const bsetBlendEqSep = 1 << 7
 
 // primTriangles is the bit of PIPE_PRIM_TRIANGLES in prim_mask.

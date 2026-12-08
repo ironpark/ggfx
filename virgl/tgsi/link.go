@@ -25,7 +25,7 @@ const maxInputLocation = 15
 // maxVaryings is the largest number of varyings that one vertex shader writes.
 const maxVaryings = 15
 
-// maxRegisters is the largest number of IN, OUT, and TEMP registers of one shader, together.
+// maxRegisters is the largest number of IN, OUT, TEMP, and ADDR registers of one shader, together.
 const maxRegisters = 1024
 
 // Link is one varying of a vertex shader, or one fragment input that reads it.
@@ -227,11 +227,11 @@ func validateVertex(s *Shader) error {
 	return validateVertexOutputs(s)
 }
 
-// validateRegisterCount refuses a shader with more than 1024 IN, OUT, and TEMP registers together.
+// validateRegisterCount refuses a shader with more than 1024 IN, OUT, TEMP, and ADDR registers together.
 func validateRegisterCount(s *Shader) error {
 	n := 0
 	for _, d := range s.Decls {
-		if d.File == FileIn || d.File == FileOut || d.File == FileTemp {
+		if d.File == FileIn || d.File == FileOut || d.File == FileTemp || d.File == FileAddr {
 			n += d.Last - d.First + 1
 		}
 	}

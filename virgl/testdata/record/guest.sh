@@ -140,6 +140,15 @@ echo "== texture"
 record texture /tmp/triangle texture caps
 cat "$OUT/texture.txt"
 
+# The scenes of the shader opcodes: compares and arithmetic, integers, and discard with gl_FragCoord.
+for scene in arith integer kill; do
+	echo "== $scene llvmpipe"
+	llvmpipe "${scene}_llvmpipe" /tmp/triangle "$scene"
+	echo "== $scene"
+	record "$scene" /tmp/triangle "$scene" caps
+	cat "$OUT/$scene.txt"
+done
+
 # The probe needs texture views and swizzles of desktop OpenGL, so it gets the capsets of the server.
 echo "== probe"
 record probe /tmp/probe "" nocaps
