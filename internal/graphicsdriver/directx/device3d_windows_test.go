@@ -152,6 +152,56 @@ func TestDevice3DHardware(t *testing.T) {
 	t.Logf("hardware adapter: %q", d.AdapterName())
 }
 
+// TestDevice3DLost verifies that Lost reports no loss on a live WARP device and on a live hardware device,
+// and no loss after Close. The hardware adapter has no safe removal, because a forced reset stops the GPU
+// of the whole host. TestDevice3DLostAfterRemoval removes a WARP device.
+func TestDevice3DLost(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts Device3DOptions
+	}{
+		{"WARP", Device3DOptions{WARP: true}},
+		{"hardware", Device3DOptions{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, err := NewDevice3D(tc.opts)
+			if err != nil {
+				t.Skipf("%s device is not available: %v", tc.name, err)
+			}
+			defer d.Close()
+			if err := d.Lost(); err != nil {
+				t.Fatalf("Lost() of a live %s device %q = %v, want nil", tc.name, d.AdapterName(), err)
+			}
+			d.Close()
+			if err := d.Lost(); err != nil {
+				t.Fatalf("Lost() after Close = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestDevice3DLostAfterRemoval removes a WARP device with the out-of-range update of removeWARPDevice.
+// Lost must name the removal, and give the DXGI code in hex and by name. A removed device does not
+// recover, so a second query gives the same text. Only WARP is removed on purpose.
+func TestDevice3DLostAfterRemoval(t *testing.T) {
+	d := openResourceDevice(t, Device3DOptions{WARP: true})
+	removeWARPDevice(t, d)
+
+	err := d.Lost()
+	if err == nil {
+		t.Fatal("Lost() of a removed WARP device = nil, want an error")
+	}
+	t.Logf("Lost() of a removed WARP device: %v", err)
+	for _, want := range []string{"the device is removed", "0x887A0005", "DXGI_ERROR_DEVICE_REMOVED"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("Lost() = %q, want the text %q", err, want)
+		}
+	}
+	if again := d.Lost(); again == nil || again.Error() != err.Error() {
+		t.Fatalf("second Lost() = %v, want %q", again, err)
+	}
+}
+
 func TestDevice3DIgnoresEnv(t *testing.T) {
 	warp := newTestDevice3D(t)
 	defer warp.Close()

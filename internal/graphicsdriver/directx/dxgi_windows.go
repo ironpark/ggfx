@@ -111,6 +111,45 @@ const (
 	_DXGI_MWA_NO_WINDOW_CHANGES = 0x1
 )
 
+// removedReason is a result of ID3D11Device::GetDeviceRemovedReason. Its text gives the code in hex, so
+// an operator can tell a hung device from a reset device.
+type removedReason uint32
+
+// The DXGI codes that name the reason of a device removal, from the DXGI_ERROR page of Microsoft.
+const (
+	removedInvalidCall         removedReason = 0x887A0001
+	removedDeviceRemoved       removedReason = 0x887A0005
+	removedDeviceHung          removedReason = 0x887A0006
+	removedDeviceReset         removedReason = 0x887A0007
+	removedDriverInternalError removedReason = 0x887A0020
+)
+
+// Error returns the code in hex, followed by its name for a DXGI removal code.
+func (r removedReason) Error() string {
+	code := fmt.Sprintf("0x%08X", uint32(r))
+	if name := r.name(); name != "" {
+		return code + " " + name
+	}
+	return code
+}
+
+// name returns the name of a DXGI removal code, or "" for another code.
+func (r removedReason) name() string {
+	switch r {
+	case removedInvalidCall:
+		return "DXGI_ERROR_INVALID_CALL"
+	case removedDeviceRemoved:
+		return "DXGI_ERROR_DEVICE_REMOVED"
+	case removedDeviceHung:
+		return "DXGI_ERROR_DEVICE_HUNG"
+	case removedDeviceReset:
+		return "DXGI_ERROR_DEVICE_RESET"
+	case removedDriverInternalError:
+		return "DXGI_ERROR_DRIVER_INTERNAL_ERROR"
+	}
+	return ""
+}
+
 var (
 	_IID_IDXGIAdapter1   = windows.GUID{Data1: 0x29038f61, Data2: 0x3839, Data3: 0x4626, Data4: [...]byte{0x91, 0xfd, 0x08, 0x68, 0x79, 0x01, 0x1a, 0x05}}
 	_IID_IDXGIDevice     = windows.GUID{Data1: 0x54ec77fa, Data2: 0x1377, Data3: 0x44e6, Data4: [...]byte{0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c}}

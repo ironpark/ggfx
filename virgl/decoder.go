@@ -236,6 +236,20 @@ func (d *Decoder) Get(t vtest.Transfer) ([]byte, error) {
 	return d.res.get(t)
 }
 
+// DeviceLost returns the result of Lost of the device of the family. It returns nil while the device
+// works. After the GPU removed or reset the device, it returns an error that names the reason. The
+// decoders of one family share one device, so each of them gives the same result. A caller that gets an
+// error must not expect the device to recover. It fails after Close.
+//
+// DeviceLost runs on the goroutine of the family, like every other call. See the concurrency rule of
+// Decoder.
+func (d *Decoder) DeviceLost() error {
+	if d.closed {
+		return errClosed
+	}
+	return d.dev.Lost()
+}
+
 // Close closes the pipelines of the decoder, gives back its share of the family limits, and detaches
 // its resources. A resource that no other decoder has attached is removed. The last open decoder of a
 // family also closes the device that NewDeviceDecoder made. A second call does nothing.

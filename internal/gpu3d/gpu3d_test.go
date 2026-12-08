@@ -49,6 +49,7 @@ func (fakeDevice) NewTexture(TextureDesc) (Texture, error)    { return fakeTextu
 func (fakeDevice) NewPipeline(PipelineDesc) (Pipeline, error) { return fakePipeline{}, nil }
 func (fakeDevice) Draw(DrawCall) error                        { return nil }
 func (fakeDevice) CopyTexture(TextureCopy) error              { return nil }
+func (fakeDevice) Lost() error                                { return nil }
 func (fakeDevice) Close()                                     {}
 
 // The compiler confirms that the fakes implement the interfaces.

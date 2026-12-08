@@ -16,6 +16,7 @@ package virgl
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 
 	"github.com/ironpark/ggfx/virgl/proto"
@@ -242,5 +243,39 @@ func TestSiblingCaps(t *testing.T) {
 	again1, _ := root.Caps()
 	if !bytes.Equal(again1, want1) {
 		t.Fatal("a change of the sibling copy changed the root")
+	}
+}
+
+// TestDeviceLostIsTheLossOfTheFamilyDevice verifies that the root and a sibling report the loss of the
+// device that the family shares, and no loss while that device works. A closed decoder gives an error,
+// as each other method does after Close.
+func TestDeviceLostIsTheLossOfTheFamilyDevice(t *testing.T) {
+	root, dev := newFakeDecoder(t)
+	sib := mustSibling(t, root)
+	decoders := []struct {
+		name string
+		dec  *Decoder
+	}{{"root", root}, {"sibling", sib}}
+	for _, d := range decoders {
+		if err := d.dec.DeviceLost(); err != nil {
+			t.Fatalf("DeviceLost() of the %s with a working device = %v, want nil", d.name, err)
+		}
+	}
+
+	reason := errors.New("the device is removed: test reason")
+	dev.lost = reason
+	for _, d := range decoders {
+		if err := d.dec.DeviceLost(); !errors.Is(err, reason) {
+			t.Fatalf("DeviceLost() of the %s with a lost device = %v, want %v", d.name, err, reason)
+		}
+	}
+
+	dev.lost = nil
+	sib.Close()
+	if err := sib.DeviceLost(); !errors.Is(err, errClosed) {
+		t.Fatalf("DeviceLost() of a closed sibling = %v, want %v", err, errClosed)
+	}
+	if err := root.DeviceLost(); err != nil {
+		t.Fatalf("DeviceLost() of the root after the close of a sibling = %v, want nil", err)
 	}
 }

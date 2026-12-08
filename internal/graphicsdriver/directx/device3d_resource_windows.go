@@ -60,6 +60,16 @@ func (d *Device3D) ready() error {
 	if d.context == nil {
 		return errors.New("directx: device is closed")
 	}
+	return d.Lost()
+}
+
+// Lost returns nil while the device works. After the GPU removed or reset the device, it returns the
+// reason that ID3D11Device::GetDeviceRemovedReason gives. A closed device has no reason, so Lost returns
+// nil after Close. Lost runs on the thread of the device, like every other method.
+func (d *Device3D) Lost() error {
+	if d.device == nil {
+		return nil
+	}
 	if err := d.device.GetDeviceRemovedReason(); err != nil {
 		return fmt.Errorf("directx: the device is removed: %w", err)
 	}

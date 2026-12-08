@@ -379,6 +379,9 @@ type Device interface {
 	Draw(DrawCall) error
 	// CopyTexture copies the texels of the descriptor. Both rectangles must be inside their textures.
 	CopyTexture(TextureCopy) error
+	// Lost returns nil while the device works. After the GPU removed or reset the device, it returns an
+	// error that names the reason. Lost runs on the goroutine of the device, like every other call.
+	Lost() error
 	// Close releases the device.
 	Close()
 }

@@ -39,6 +39,7 @@ type fakeDevice struct {
 	readOut  []byte          // bytes that Read returns when not nil
 	buffers  int             // buffers created so far
 	textures int             // textures created so far
+	lost     error           // the result of Lost, nil for a device that works
 }
 
 var _ gpu3d.Device = (*fakeDevice)(nil)
@@ -107,6 +108,9 @@ func fakeName(tex gpu3d.Texture) string {
 	}
 	return fmt.Sprintf("%T", tex)
 }
+
+// Lost returns the loss that the test set, or nil.
+func (d *fakeDevice) Lost() error { return d.lost }
 
 func (d *fakeDevice) Close() { d.record("device close") }
 

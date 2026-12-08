@@ -201,6 +201,26 @@ func TestD3D11WrappersDeviceRemovedReason(t *testing.T) {
 	}
 }
 
+// TestRemovedReasonText verifies the text of each DXGI removal code: the code in hex and its name from
+// the DXGI_ERROR page of Microsoft. Another code gives the hex only.
+func TestRemovedReasonText(t *testing.T) {
+	for _, tc := range []struct {
+		code removedReason
+		want string
+	}{
+		{0x887A0006, "0x887A0006 DXGI_ERROR_DEVICE_HUNG"},
+		{0x887A0005, "0x887A0005 DXGI_ERROR_DEVICE_REMOVED"},
+		{0x887A0007, "0x887A0007 DXGI_ERROR_DEVICE_RESET"},
+		{0x887A0020, "0x887A0020 DXGI_ERROR_DRIVER_INTERNAL_ERROR"},
+		{0x887A0001, "0x887A0001 DXGI_ERROR_INVALID_CALL"},
+		{0x8007000E, "0x8007000E"},
+	} {
+		if got := tc.code.Error(); got != tc.want {
+			t.Errorf("removedReason(%d).Error() = %q, want %q", uint32(tc.code), got, tc.want)
+		}
+	}
+}
+
 func TestD3D11WrappersDraw(t *testing.T) {
 	device, ctx := newWARPDevice(t)
 	target, view := newWrapperTarget(t, device)

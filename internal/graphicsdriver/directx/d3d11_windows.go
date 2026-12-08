@@ -892,13 +892,14 @@ func (i *_ID3D11Device) CreateVertexShader(pShaderBytecode unsafe.Pointer, bytec
 	return vertexShader, nil
 }
 
-// GetDeviceRemovedReason returns nil when the device is not removed.
+// GetDeviceRemovedReason returns nil when the device is not removed. Otherwise the error wraps a
+// removedReason, whose text gives the code in hex and the name of a DXGI removal code.
 func (i *_ID3D11Device) GetDeviceRemovedReason() error {
 	r, _, _ := syscall.Syscall(i.vtbl.GetDeviceRemovedReason, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	if uint32(r) == uint32(windows.S_OK) {
 		return nil
 	}
-	return fmt.Errorf("directx: ID3D11Device::GetDeviceRemovedReason: %w", handleError(windows.Handle(uint32(r))))
+	return fmt.Errorf("directx: ID3D11Device::GetDeviceRemovedReason: %w", removedReason(uint32(r)))
 }
 
 func (i *_ID3D11Device) QueryInterface(riid *windows.GUID) (unsafe.Pointer, error) {
