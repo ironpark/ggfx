@@ -304,6 +304,9 @@ var vertexRows = []vertexRow{
 	}},
 	{"SHL", "SHL TEMP[0], TEMP[1], TEMP[2].xxxx", []string{"  r = (t1.xyzw) << ((t2.xxxx) & vec4<u32>(31u));"}},
 	{"USHR", "USHR TEMP[0], TEMP[1], TEMP[2].xxxx", []string{"  r = (t1.xyzw) >> ((t2.xxxx) & vec4<u32>(31u));"}},
+	{"IMIN", "IMIN TEMP[0], TEMP[1], IN[0]", []string{
+		"  r = bitcast<vec4<u32>>(min((bitcast<vec4<i32>>(t1.xyzw)), (bitcast<vec4<i32>>(in0.xyzw))));",
+	}},
 }
 
 // TestVertexAddress verifies the text of UARL and of each form of an indirect constant. An index
@@ -779,6 +782,7 @@ var opcodeInsts = []string{
 	"ISGE TEMP[0], IN[0], TEMP[1]",
 	"SHL TEMP[0], TEMP[1], IMM[0]",
 	"USHR TEMP[0], TEMP[1], CONST[1].wwww",
+	"IMIN TEMP[0], TEMP[1], CONST[1].xxxx",
 	"UARL ADDR[0].x, CONST[1].xxxx",
 	"MOV TEMP[0], CONST[ADDR[0].x+1]",
 }

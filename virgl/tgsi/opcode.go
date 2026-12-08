@@ -42,20 +42,29 @@ var opTypes = map[string]opType{
 	"UCMP": {typeUint, typeUint},
 	"AND":  {typeUint, typeUint}, "OR": {typeUint, typeUint}, "UADD": {typeUint, typeUint},
 	"SHL": {typeUint, typeUint}, "USHR": {typeUint, typeUint}, "UARL": {typeUint, typeUint},
-	"ISLT": {typeInt, typeUint}, "ISGE": {typeInt, typeUint},
+	"ISLT": {typeInt, typeUint}, "ISGE": {typeInt, typeUint}, "IMIN": {typeInt, typeUint},
 	"I2F":     {typeInt, typeFloat},
 	"KILL_IF": {typeFloat, typeNone},
+	"UIF":     {typeUint, typeNone},
+	"ELSE":    {typeNone, typeNone}, "ENDIF": {typeNone, typeNone},
+	"BGNLOOP": {typeNone, typeNone}, "BRK": {typeNone, typeNone}, "ENDLOOP": {typeNone, typeNone},
 }
 
-// refusedOps lists the opcodes that Mesa writes and that the translation refuses, with the reason.
+// refusedOps lists opcodes of the TGSI page that the translation refuses, with the reason. No
+// recording and no shader of the corpus holds IF or CONT.
 var refusedOps = map[string]string{
-	"UIF": "flow control", "ELSE": "flow control", "ENDIF": "flow control",
-	"BGNLOOP": "flow control", "BRK": "flow control", "ENDLOOP": "flow control",
-	"DDX": "a derivative", "DDY": "a derivative",
+	"IF":   "a branch on a float value",
+	"CONT": "a jump to the next iteration",
 }
 
 // noDestination lists the opcodes without a destination operand.
-var noDestination = map[string]bool{"KILL_IF": true}
+var noDestination = map[string]bool{
+	"KILL_IF": true, "UIF": true, "ELSE": true, "ENDIF": true, "BGNLOOP": true, "BRK": true, "ENDLOOP": true,
+}
+
+// fragmentOnly lists the opcodes that only a fragment shader runs. A vertex shader has no pixel to
+// discard and no neighbor pixels for a derivative.
+var fragmentOnly = map[string]bool{"KILL_IF": true, "DDX": true, "DDY": true}
 
 // typesOf returns the type of the sources and of the result of in. MOV without a sign, an absolute
 // value, or _SAT moves the 32 bits of each component as they are.
@@ -81,8 +90,11 @@ func hasModifier(srcs []Operand) bool {
 
 // validateInst refuses an instruction that the recordings and the TGSI page do not define. A sign
 // or an absolute value applies only to a float source. _SAT applies only to a float result. Only
-// UARL writes ADDR, and UARL writes only ADDR. KILL_IF is only for a fragment shader.
+// UARL writes ADDR, and UARL writes only ADDR. KILL_IF, DDX, and DDY are only for a fragment shader.
 func validateInst(in Inst, vertex bool) error {
+	if vertex && fragmentOnly[in.Op] {
+		return fmt.Errorf("%s is only for a fragment shader", in.Op)
+	}
 	src, dst := typesOf(in)
 	if in.Sat && dst != typeFloat {
 		return fmt.Errorf("%s_SAT is not supported, the result is not a float", in.Op)
@@ -95,9 +107,6 @@ func validateInst(in Inst, vertex bool) error {
 		}
 	}
 	if noDestination[in.Op] {
-		if vertex {
-			return fmt.Errorf("%s is only for a fragment shader", in.Op)
-		}
 		return nil
 	}
 	switch {

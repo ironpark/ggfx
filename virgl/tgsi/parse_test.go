@@ -763,15 +763,54 @@ var errorCases = []errorCase{
 	{"lower case opcode", inBody("0: mov OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "mov"`},
 	{"bad saturate suffix", inBody("0: MOV_sat OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "MOV_sat"`},
 	{"saturate on END", inBody("0: END_SAT"), bodyLine(0), "END takes no _SAT"},
-	{"UIF", inBody("0: UIF TEMP[0].xxxx :2", "1: ENDIF", "2: END"), bodyLine(0), "opcode UIF is flow control"},
-	{"ELSE", inBody("0: ELSE :1", "1: END"), bodyLine(0), "opcode ELSE is flow control"},
-	{"ENDIF", inBody("0: ENDIF", "1: END"), bodyLine(0), "opcode ENDIF is flow control"},
-	{"BGNLOOP", inBody("0: BGNLOOP :2", "1: ENDLOOP :0", "2: END"), bodyLine(0), "opcode BGNLOOP is flow control"},
-	{"BRK", inBody("0: BRK", "1: END"), bodyLine(0), "opcode BRK is flow control"},
-	{"ENDLOOP", inBody("0: ENDLOOP :0", "1: END"), bodyLine(0), "opcode ENDLOOP is flow control"},
-	{"DDX", inBody("0: DDX TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "opcode DDX is a derivative"},
-	{"DDY", inBody("0: DDY TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "opcode DDY is a derivative"},
 	{"opcode outside the table", inBody("0: F2I TEMP[0], TEMP[1]", "1: END"), bodyLine(0), `unknown opcode "F2I"`},
+	{"IF", inBody("0: IF TEMP[0].xxxx :2", "1: ENDIF", "2: END"), bodyLine(0),
+		"opcode IF is a branch on a float value, which the translation does not support"},
+	{"CONT", inBody("0: BGNLOOP :2", "1: CONT", "2: ENDLOOP :0", "3: END"), bodyLine(1),
+		"opcode CONT is a jump to the next iteration, which the translation does not support"},
+	{"DDX in a vertex shader", inBody("0: DDX TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "DDX is only for a fragment shader"},
+	{"DDY in a vertex shader", inBody("0: DDY TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "DDY is only for a fragment shader"},
+	{"DDX without a destination", "FRAG\nDCL TEMP[0]\n0: DDX TEMP[0]\n1: END", 3, "DDX needs 2 operands, got 1"},
+	{"DDX inside a loop", "FRAG\nDCL TEMP[0..1]\n0: BGNLOOP :0\n1: DDX TEMP[0].x, TEMP[1].xxxx\n2: BRK\n3: ENDLOOP :0\n4: END", 4,
+		"DDX inside the BGNLOOP of instruction 0"},
+	{"DDY inside a branch of an inner loop", "FRAG\nDCL TEMP[0..1]\n0: BGNLOOP :0\n1: BGNLOOP :0\n2: UIF TEMP[1].xxxx :4\n" +
+		"3: DDY_SAT TEMP[0].x, TEMP[1].xxxx\n4: ENDIF\n5: BRK\n6: ENDLOOP :0\n7: BRK\n8: ENDLOOP :0\n9: END", 6,
+		"DDY inside the BGNLOOP of instruction 1"},
+
+	// Blocks of UIF, ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP.
+	{"ELSE without UIF", inBody("0: ELSE :1", "1: END"), bodyLine(0), "ELSE has no open UIF"},
+	{"ENDIF without UIF", inBody("0: ENDIF", "1: END"), bodyLine(0), "ENDIF has no open UIF"},
+	{"ENDLOOP without BGNLOOP", inBody("0: ENDLOOP :0", "1: END"), bodyLine(0), "ENDLOOP has no open BGNLOOP"},
+	{"BRK outside a loop", inBody("0: BRK", "1: END"), bodyLine(0), "BRK is outside a loop"},
+	{"BRK in a branch outside a loop", inBody("0: UIF TEMP[0].xxxx :2", "1: BRK", "2: ENDIF", "3: END"), bodyLine(1),
+		"BRK is outside a loop"},
+	{"BRK after its loop", inBody("0: BGNLOOP :0", "1: ENDLOOP :0", "2: BRK", "3: END"), bodyLine(2), "BRK is outside a loop"},
+	{"second ELSE", inBody("0: UIF TEMP[0].xxxx :1", "1: ELSE :3", "2: ELSE :3", "3: ENDIF", "4: END"), bodyLine(2),
+		"the UIF of instruction 0 has a second ELSE"},
+	{"ENDIF closes a loop", inBody("0: UIF TEMP[0].xxxx :3", "1: BGNLOOP :0", "2: ENDIF", "3: END"), bodyLine(2),
+		"ENDIF does not match the BGNLOOP of instruction 1"},
+	{"ELSE inside a loop of a branch", inBody("0: UIF TEMP[0].xxxx :2", "1: BGNLOOP :0", "2: ELSE :3", "3: END"), bodyLine(2),
+		"ELSE does not match the BGNLOOP of instruction 1"},
+	{"ENDLOOP closes a branch", inBody("0: BGNLOOP :0", "1: UIF TEMP[0].xxxx :2", "2: ENDLOOP :0", "3: END"), bodyLine(2),
+		"ENDLOOP does not match the UIF of instruction 1"},
+	{"END inside a branch", inBody("0: UIF TEMP[0].xxxx :1", "1: END"), bodyLine(1), "END leaves the UIF of instruction 0 open"},
+	{"END inside a loop", inBody("0: BGNLOOP :0", "1: UIF TEMP[0].xxxx :2", "2: ENDIF", "3: END"), bodyLine(3),
+		"END leaves the BGNLOOP of instruction 0 open"},
+	{"UIF without a source", inBody("0: UIF :1", "1: ENDIF", "2: END"), bodyLine(0), "UIF needs 1 operands, got 0"},
+	{"UIF with a destination", inBody("0: UIF TEMP[0], TEMP[1].xxxx :1", "1: ENDIF", "2: END"), bodyLine(0),
+		"UIF needs 1 operands, got 2"},
+	{"negated UIF source", inBody("0: UIF -TEMP[0].xxxx :1", "1: ENDIF", "2: END"), bodyLine(0),
+		"UIF takes no sign or absolute value on source 0"},
+	{"saturated UIF", inBody("0: UIF_SAT TEMP[0].xxxx :1", "1: ENDIF", "2: END"), bodyLine(0), "UIF_SAT is not supported"},
+	{"ELSE with an operand", inBody("0: UIF TEMP[0].xxxx :1", "1: ELSE TEMP[0] :2", "2: ENDIF", "3: END"), bodyLine(1),
+		"ELSE needs 0 operands, got 1"},
+	{"BRK with an operand", inBody("0: BGNLOOP :0", "1: BRK TEMP[0]", "2: ENDLOOP :0", "3: END"), bodyLine(1),
+		"BRK needs 0 operands, got 1"},
+	{"ENDIF with a label", inBody("0: UIF TEMP[0].xxxx :1", "1: ENDIF :2", "2: END"), bodyLine(1), "ENDIF needs 0 operands, got 1"},
+	{"label not a number", inBody("0: BGNLOOP :x", "1: ENDLOOP :0", "2: END"), bodyLine(0), `label ":x" is not a number`},
+	{"empty label", inBody("0: BGNLOOP :", "1: ENDLOOP :0", "2: END"), bodyLine(0), `label ":" is not a number`},
+	{"label above the limit", inBody("0: BGNLOOP :4096", "1: ENDLOOP :0", "2: END"), bodyLine(0), "above 4095"},
+	{"label on MOV", inBody("0: MOV TEMP[0], IN[0] :1", "1: END"), bodyLine(0), `unexpected " :1" after the register`},
 	{"KILL_IF in a vertex shader", inBody("0: KILL_IF TEMP[0]", "1: END"), bodyLine(0), "KILL_IF is only for a fragment shader"},
 	{"KILL_IF with a destination", "FRAG\nDCL TEMP[0..1]\n0: KILL_IF TEMP[0], TEMP[1]\n1: END", 3, "KILL_IF needs 1 operands, got 2"},
 	{"saturated KILL_IF", "FRAG\nDCL TEMP[0]\n0: KILL_IF_SAT TEMP[0]\n1: END", 3, "KILL_IF_SAT is not supported"},
@@ -1071,9 +1110,13 @@ func verifyShader(t *testing.T, s *Shader) {
 			t.Fatalf("declaration %+v is out of range", d)
 		}
 	}
+	var open blocks
 	for i, in := range s.Code {
 		if (in.Op == "END") != (i == n-1) {
 			t.Fatalf("END at instruction %d of %d", i, n)
+		}
+		if err := open.step(i, in.Op); err != nil {
+			t.Fatalf("instruction %d: %v", i, err)
 		}
 		if in.Op == "END" {
 			continue
@@ -1181,6 +1224,8 @@ func FuzzParse(f *testing.F) {
 	for _, r := range propRows {
 		f.Add(declProgram(r.line))
 	}
+	f.Add(flowFragment)
+	f.Add(nestedBlocks(true, maxDepth))
 	f.Fuzz(func(t *testing.T, text string) {
 		s, err := Parse(text)
 		if err != nil {

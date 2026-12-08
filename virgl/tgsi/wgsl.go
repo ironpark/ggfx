@@ -78,6 +78,7 @@ type writer struct {
 	consts    int
 	views     []Swizzle
 	decls     []Decl
+	loops     int // the number of open loops at the instruction that instText writes
 }
 
 // validateIndirect refuses an indirect operand that Parse does not make: a file other than CONST,
@@ -241,6 +242,10 @@ func floatExpr(op string, a []string) (string, error) {
 		return "vec4<f32>(exp2(" + a[0] + ".x))", nil
 	case "I2F":
 		return "vec4<f32>(" + a[0] + ")", nil
+	case "DDX":
+		return "dpdx(" + a[0] + ")", nil
+	case "DDY":
+		return "dpdy(" + a[0] + ")", nil
 	}
 	return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", op)
 }
@@ -271,6 +276,8 @@ func uintExpr(op string, a []string) (string, error) {
 		return shiftText(a[0], a[1], "<<"), nil
 	case "USHR":
 		return shiftText(a[0], a[1], ">>"), nil
+	case "IMIN":
+		return "bitcast<vec4<u32>>(min(" + a[0] + ", " + a[1] + "))", nil
 	}
 	return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", op)
 }
@@ -302,7 +309,8 @@ func killText(a string) string {
 
 // instText writes the statements of one instruction. An opcode with a float result computes f, applies
 // the swizzle of a texture unit and the clamp, and moves the bits of f to r. An opcode with an integer
-// result computes r. Then the instruction stores r.
+// result computes r. Then the instruction stores r. KILL_IF and the block opcodes write their own
+// statement.
 func (w writer) instText(in Inst) (string, error) {
 	want, ok := opSources[in.Op]
 	if !ok {
@@ -326,8 +334,13 @@ func (w writer) instText(in Inst) (string, error) {
 		}
 		args[i] = text
 	}
-	if dstType == typeNone {
+	switch {
+	case in.Op == "KILL_IF":
 		return killText(args[0]), nil
+	case in.Op == "UIF":
+		return flowText(in.Op, args[0]), nil
+	case noDestination[in.Op]:
+		return flowText(in.Op, ""), nil
 	}
 	dst, err := regName(in.Dst.File, in.Dst.Index, w.constName)
 	if err != nil {
@@ -337,7 +350,7 @@ func (w writer) instText(in Inst) (string, error) {
 	if dstType == typeFloat {
 		var expr, swizzle string
 		if textureOps[in.Op] {
-			expr = textureExpr(in, w.vertex, args[0])
+			expr = textureExpr(in, w.vertex || w.loops > 0, args[0])
 			swizzle = swizzleLine(viewSwizzle(w.views, in.Unit))
 		} else if expr, err = floatExpr(in.Op, args); err != nil {
 			return "", err
@@ -360,19 +373,28 @@ func (w writer) instText(in Inst) (string, error) {
 }
 
 // codeText writes the statements of the instructions of s. END writes nothing. Element u of views is
-// the swizzle of the view at sampler unit u.
+// the swizzle of the view at sampler unit u. The blocks must nest as Parse requires them to. The
+// statements inside a block stand two blanks deeper than the block.
 func codeText(s *Shader, constName string, views []Swizzle) (string, error) {
 	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls}
 	var b strings.Builder
-	for _, in := range s.Code {
+	var open blocks
+	for i, in := range s.Code {
+		if err := open.step(i, in.Op); err != nil {
+			return "", fmt.Errorf("tgsi: %w", err)
+		}
 		if in.Op == "END" {
 			continue
 		}
+		w.loops = open.loops
 		text, err := w.instText(in)
 		if err != nil {
 			return "", err
 		}
-		b.WriteString(text)
+		b.WriteString(indentText(text, open.indent(in.Op)))
+	}
+	if err := open.closed(); err != nil {
+		return "", fmt.Errorf("tgsi: %w", err)
 	}
 	return b.String(), nil
 }
@@ -395,8 +417,9 @@ func immText(s *Shader) string {
 	return b.String()
 }
 
-// varText declares one variable for each OUT, TEMP, and ADDR register, and the scratch variables r
-// and f. Each register holds the 32 bits of each component.
+// varText declares one variable for each OUT, TEMP, and ADDR register, and the scratch variables r and
+// f. Each register holds the 32 bits of each component. A shader with a loop also gets the iteration
+// counter that all its loops share, with the value 0.
 func varText(s *Shader) (string, error) {
 	var b strings.Builder
 	for _, file := range []File{FileOut, FileTemp, FileAddr} {
@@ -407,6 +430,9 @@ func varText(s *Shader) (string, error) {
 			}
 			fmt.Fprintf(&b, "  var %s = vec4<u32>();\n", name)
 		}
+	}
+	if hasLoop(s) {
+		fmt.Fprintf(&b, "  var %s = 0u;\n", loopCounter)
 	}
 	b.WriteString("  var r = vec4<u32>();\n")
 	b.WriteString("  var f = vec4<f32>();\n")

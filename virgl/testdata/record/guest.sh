@@ -140,8 +140,9 @@ echo "== texture"
 record texture /tmp/triangle texture caps
 cat "$OUT/texture.txt"
 
-# The scenes of the shader opcodes: compares and arithmetic, integers, and discard with gl_FragCoord.
-for scene in arith integer kill; do
+# The scenes of the shader opcodes: compares and arithmetic, integers, discard with gl_FragCoord,
+# branches, loops, and derivatives.
+for scene in arith integer kill branch loop deriv; do
 	echo "== $scene llvmpipe"
 	llvmpipe "${scene}_llvmpipe" /tmp/triangle "$scene"
 	echo "== $scene"

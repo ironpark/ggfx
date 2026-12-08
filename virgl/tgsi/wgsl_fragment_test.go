@@ -499,6 +499,9 @@ func FuzzWGSL(f *testing.F) {
 	for _, r := range instRows {
 		f.Add(instProgram(r.op), uint8(0))
 	}
+	f.Add(flowFragment, uint8(0))
+	f.Add(nestedBlocks(false, maxDepth), uint8(0))
+	f.Add(nestedBlocks(true, maxDepth), uint8(0))
 	f.Fuzz(func(t *testing.T, text string, immediates uint8) {
 		s, err := Parse(text)
 		if err != nil {

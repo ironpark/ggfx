@@ -121,9 +121,10 @@ type Dst struct {
 	Mask  uint8
 }
 
-// Inst is one instruction. END has no operands. KILL_IF has one source and no destination, so its
-// Dst is zero. A texture instruction, TEX or TXB, has one source, the coordinates. It also names
-// the sampler unit, the index of its SAMP register, and the target.
+// Inst is one instruction. END has no operands. KILL_IF and UIF have one source and no destination,
+// so their Dst is zero. ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP have no operands. A texture
+// instruction, TEX or TXB, has one source, the coordinates. It also names the sampler unit, the index
+// of its SAMP register, and the target.
 type Inst struct {
 	Op  string
 	Sat bool
@@ -142,8 +143,10 @@ var opSources = map[string]int{
 	"TEX": 1, "TXB": 1,
 	"FSLT": 2, "FSEQ": 2, "FSGE": 2, "FSNE": 2, "UCMP": 3,
 	"SSG": 1, "DIV": 2, "POW": 2, "EX2": 1,
-	"AND": 2, "OR": 2, "UADD": 2, "I2F": 1, "ISLT": 2, "ISGE": 2, "SHL": 2, "USHR": 2,
+	"AND": 2, "OR": 2, "UADD": 2, "I2F": 1, "ISLT": 2, "ISGE": 2, "SHL": 2, "USHR": 2, "IMIN": 2,
 	"UARL": 1, "KILL_IF": 1,
+	"UIF": 1, "ELSE": 0, "ENDIF": 0, "BGNLOOP": 0, "BRK": 0, "ENDLOOP": 0,
+	"DDX": 1, "DDY": 1,
 	"END": 0,
 }
 
@@ -245,8 +248,9 @@ func newError(num int, raw, msg string) error {
 // parser holds the state of one Parse call.
 type parser struct {
 	sh     *Shader
-	header bool // the stage line is read
-	ended  bool // the END line is read
+	header bool   // the stage line is read
+	ended  bool   // the END line is read
+	blocks blocks // the open UIF and BGNLOOP blocks
 }
 
 // finish returns the shader when the stage line and the END line exist.
@@ -677,6 +681,11 @@ func (p *parser) inst(text string) error {
 	if !ok {
 		return fmt.Errorf("unknown opcode %q", op)
 	}
+	if labelOps[op] {
+		if operands, err = cutLabel(operands); err != nil {
+			return err
+		}
+	}
 	ops, err := splitOperands(operands)
 	if err != nil {
 		return err
@@ -714,6 +723,9 @@ func (p *parser) inst(text string) error {
 	if err := validateInst(in, p.sh.Vertex); err != nil {
 		return err
 	}
+	if err := p.blocks.step(len(p.sh.Code), op); err != nil {
+		return err
+	}
 	p.sh.Code = append(p.sh.Code, in)
 	return nil
 }
@@ -748,13 +760,16 @@ func (p *parser) texOperands(op, samp, target string) (int, string, error) {
 	return unit, target, nil
 }
 
-// end reads the END instruction. It must be the last line.
+// end reads the END instruction. It must be the last line, and it must close no block.
 func (p *parser) end(sat bool, operands string) error {
 	if sat {
 		return errors.New("END takes no _SAT")
 	}
 	if operands != "" {
 		return errors.New("END takes no operands")
+	}
+	if err := p.blocks.step(len(p.sh.Code), "END"); err != nil {
+		return err
 	}
 	p.sh.Code = append(p.sh.Code, Inst{Op: "END"})
 	p.ended = true

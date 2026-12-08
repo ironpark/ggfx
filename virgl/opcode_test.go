@@ -33,26 +33,65 @@ func refusedFS(body ...string) string {
 	return b.String()
 }
 
-// TestShaderRefusals creates a fragment shader with flow control, a derivative, and an opcode that the
-// decoder does not know. Each CREATE_OBJECT fails with the reason. After each failure, the context
-// creates and binds a valid shader and draws with it.
+// refusedVS returns drawVS with the instructions of body before its first ADD. The body uses OUT[1].
+func refusedVS(body ...string) string {
+	var b strings.Builder
+	b.WriteString("VERT\nDCL IN[0]\nDCL IN[1]\nDCL CONST[0]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\n")
+	b.WriteString("IMM[0] FLT32 {0, 1, 0, 0}\n")
+	insts := append(append([]string(nil), body...), "ADD OUT[0].xy, IN[0].xyxx, CONST[0].xyxx",
+		"MOV OUT[0].z, IMM[0].xxxx", "MOV OUT[0].w, IMM[0].yyyy", "MOV OUT[1], IN[1]", "END")
+	for i, in := range insts {
+		fmt.Fprintf(&b, "  %d: %s\n", i, in)
+	}
+	return b.String()
+}
+
+// nestedLoops returns n BGNLOOP lines and then n pairs of BRK and ENDLOOP lines.
+func nestedLoops(n int) []string {
+	var lines []string
+	for range n {
+		lines = append(lines, "BGNLOOP :0")
+	}
+	for range n {
+		lines = append(lines, "BRK", "ENDLOOP :0")
+	}
+	return lines
+}
+
+// TestShaderRefusals creates shaders that the decoder refuses. They hold a branch on a float value, a
+// jump to the next iteration, blocks that do not nest, or blocks nested too deep. Others hold a
+// derivative in a vertex shader or inside a loop, or an opcode that the decoder does not know. Each
+// CREATE_OBJECT fails with the reason. After each failure, the context creates and binds a valid
+// shader and draws with it.
 func TestShaderRefusals(t *testing.T) {
 	cases := []struct {
 		name   string
+		stage  uint32
 		text   string
 		reason string
 	}{
-		{"UIF", refusedFS("UIF TEMP[0].xxxx :2", "MOV TEMP[0], IN[0]", "ENDIF"), "opcode UIF is flow control"},
-		{"BGNLOOP", refusedFS("BGNLOOP :2", "BRK", "ENDLOOP :0"), "opcode BGNLOOP is flow control"},
-		{"DDX", refusedFS("DDX TEMP[0].x, IN[0].xxxx"), "opcode DDX is a derivative"},
-		{"opcode outside the table", refusedFS("F2I TEMP[0], IN[0]"), `unknown opcode "F2I"`},
+		{"IF", proto.StageFragment, refusedFS("IF IN[0].xxxx :2", "MOV TEMP[0], IN[0]", "ENDIF"),
+			"opcode IF is a branch on a float value"},
+		{"CONT", proto.StageFragment, refusedFS("BGNLOOP :2", "CONT", "ENDLOOP :0"), "opcode CONT is a jump to the next iteration"},
+		{"ELSE without UIF", proto.StageFragment, refusedFS("ELSE :1"), "ELSE has no open UIF"},
+		{"ENDLOOP closes a branch", proto.StageFragment, refusedFS("UIF IN[0].xxxx :1", "ENDLOOP :0"),
+			"ENDLOOP does not match the UIF of instruction 0"},
+		{"BRK outside a loop", proto.StageVertex, refusedVS("BRK"), "BRK is outside a loop"},
+		{"open branch", proto.StageFragment, refusedFS("UIF IN[0].xxxx :1"), "END leaves the UIF of instruction 0 open"},
+		{"33 nested loops", proto.StageFragment, refusedFS(nestedLoops(33)...), "nesting depth 33 is above 32"},
+		{"DDX in a vertex shader", proto.StageVertex, refusedVS("DDX OUT[1], IN[1]"), "DDX is only for a fragment shader"},
+		{"DDX inside a loop", proto.StageFragment, refusedFS("BGNLOOP :0", "DDX TEMP[0], IN[0]", "BRK", "ENDLOOP :0"),
+			"DDX inside the BGNLOOP of instruction 0"},
+		{"DDY inside a branch of a loop", proto.StageFragment, refusedFS("BGNLOOP :0", "UIF IN[0].xxxx :3",
+			"DDY TEMP[0], IN[0]", "ENDIF", "BRK", "ENDLOOP :0"), "DDY inside the BGNLOOP of instruction 0"},
+		{"opcode outside the table", proto.StageFragment, refusedFS("F2I TEMP[0], IN[0]"), `unknown opcode "F2I"`},
 	}
 	dec, dev := newDrawFixture(t, "fs")
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			bad := uint32(10 + i)
-			wantCommandErr(t, dec.Submit(shaderCmd(bad, proto.StageFragment, c.text)), 0, "CREATE_OBJECT", c.reason)
-			good := uint32(20 + i)
+			bad := uint32(100 + i)
+			wantCommandErr(t, dec.Submit(shaderCmd(bad, c.stage, c.text)), 0, "CREATE_OBJECT", c.reason)
+			good := uint32(200 + i)
 			mustSubmit(t, dec, flat(shaderCmd(good, proto.StageFragment, drawFS), bindStageCmd(good, proto.StageFragment), plainDraw(3)))
 			if len(dev.draws) != i+1 {
 				t.Fatalf("%d draws, want %d", len(dev.draws), i+1)

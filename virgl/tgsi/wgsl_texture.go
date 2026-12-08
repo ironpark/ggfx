@@ -135,12 +135,15 @@ func viewSwizzle(views []Swizzle, u int) Swizzle {
 }
 
 // textureExpr returns the WGSL sample of a texture instruction with the coordinate operand coord. A
-// fragment shader samples with the derivatives of the coordinates, and TXB adds the bias in w. A
-// vertex shader has no derivatives, so it reads level 0.
-func textureExpr(in Inst, vertex bool, coord string) string {
+// fragment shader samples with the derivatives of the coordinates, and TXB adds the bias in w. When
+// level0 is true, the sample reads level 0 and TXB ignores the bias. A vertex shader has no
+// derivatives. Inside a loop, the HLSL compiler refuses a sample with derivatives when the number of
+// iterations can differ between pixels. Level 0 differs from the derivatives only when the minifying
+// and the magnifying filters differ, because each view has one level.
+func textureExpr(in Inst, level0 bool, coord string) string {
 	tex, samp := fmt.Sprintf("tex%d", in.Unit), fmt.Sprintf("samp%d", in.Unit)
 	switch {
-	case vertex:
+	case level0:
 		return fmt.Sprintf("textureSampleLevel(%s, %s, %s.xy, 0.0)", tex, samp, coord)
 	case in.Op == "TXB":
 		return fmt.Sprintf("textureSampleBias(%s, %s, %s.xy, %s.w)", tex, samp, coord, coord)

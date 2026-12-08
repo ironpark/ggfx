@@ -16,11 +16,12 @@
 
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
- * Usage: triangle [clear|scene|texture|arith|integer|kill]. The argument clear skips the triangle. The
- * argument scene draws the scene of draw_scene and prints its pixels. The argument texture draws the
- * scene of draw_textures and prints every fourth pixel. The arguments arith, integer, and kill draw the
- * scenes of draw_arith, draw_integer, and draw_kill, and print every fourth pixel. The kill scene also
- * prints the pixels at the edges of its discard, and it draws a second time into a pbuffer surface.
+ * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv]. The argument clear skips
+ * the triangle. The argument scene draws the scene of draw_scene and prints its pixels. The argument
+ * texture draws the scene of draw_textures and prints every fourth pixel. The arguments arith, integer,
+ * kill, branch, loop, and deriv draw the scenes of draw_arith, draw_integer, draw_kill, draw_branch,
+ * draw_loop, and draw_deriv, and print every fourth pixel. The kill scene also prints the pixels at the
+ * edges of its discard. The kill and deriv scenes draw a second time into a pbuffer surface.
  * The program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
@@ -564,6 +565,240 @@ static void draw_kill(void) {
 }
 
 /*
+ * The branch scene uses if and else with a uniform and with a varying condition, discard inside a
+ * branch, and texture samples inside branches. Each cell has the coordinates 0 to 1 and its own k.
+ */
+static const char uniform_branch_fragment_src[] =
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  vec4 c;\n"
+	"  if (k.x > 0.5) {\n"
+	"    c = texture2D(s, uv * k.y, k.z);\n"
+	"  } else {\n"
+	"    c = vec4(uv.x, uv.y, k.w, 1.0);\n"
+	"  }\n"
+	"  gl_FragColor = c;\n"
+	"}\n";
+
+static const char varying_branch_fragment_src[] =
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  vec4 c;\n"
+	"  if (uv.x < k.x) {\n"
+	"    c = texture2D(s, uv);\n"
+	"  } else {\n"
+	"    if (uv.y > k.y) discard;\n"
+	"    c = vec4(uv.y, k.z, uv.x, 1.0);\n"
+	"  }\n"
+	"  gl_FragColor = c;\n"
+	"}\n";
+
+static const char nested_branch_fragment_src[] =
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  vec4 c;\n"
+	"  if (uv.x < k.x) {\n"
+	"    if (uv.y < k.y) {\n"
+	"      c = texture2D(s, uv);\n"
+	"    } else {\n"
+	"      c = texture2D(s, uv.yx).bgra;\n"
+	"    }\n"
+	"  } else {\n"
+	"    c = vec4(k.z, uv.y, uv.x, 1.0);\n"
+	"  }\n"
+	"  gl_FragColor = c;\n"
+	"}\n";
+
+/* Create the RGBA texture of the texture scene: texel i is red 16i, green 255 - 16i, blue 64 + 8i, alpha 255. */
+static GLuint rgba_texture(void) {
+	unsigned char rgba[4 * 4 * 4];
+	int i;
+	for (i = 0; i < 16; i++) {
+		rgba[4 * i + 0] = (unsigned char)(16 * i);
+		rgba[4 * i + 1] = (unsigned char)(255 - 16 * i);
+		rgba[4 * i + 2] = (unsigned char)(64 + 8 * i);
+		rgba[4 * i + 3] = 255;
+	}
+	return new_texture(GL_RGBA, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+}
+
+/* Draw cell (c, r) with prog, the uniform k, and the filters of the bound texture. */
+static void draw_k_cell(GLuint prog, int c, int r, const float k[4], GLint min, GLint mag) {
+	glUseProgram(prog);
+	glUniform4fv(glGetUniformLocation(prog, "k"), 1, k);
+	tex_params(min, mag, GL_REPEAT, GL_REPEAT);
+	draw_cell(c, r, 0.0f, 1.0f);
+}
+
+/*
+ * Draw the branch scene. Row 0 has a uniform condition, and cell (1, 0) needs the level of detail of
+ * the sample inside the branch. Row 1 has a varying condition and a discard. Row 2 nests two branches.
+ */
+static void draw_branch(void) {
+	static const float uniform_k[4][4] = {
+		{1.0f, 1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 4.0f, 0.0f}, {0.0f, 1.0f, 0.0f, 0.25f}, {1.0f, 2.0f, 0.0f, 0.0f},
+	};
+	static const float varying_k[4][4] = {
+		{0.5f, 0.75f, 0.25f, 0.0f}, {0.25f, 0.5f, 0.75f, 0.0f}, {1.5f, 0.5f, 0.5f, 0.0f}, {-1.0f, 2.0f, 0.25f, 0.0f},
+	};
+	static const float nested_k[2][4] = {{0.5f, 0.5f, 0.25f, 0.0f}, {0.75f, 0.25f, 0.75f, 0.0f}};
+	GLuint uniform_prog = tex_program(uniform_branch_fragment_src);
+	GLuint varying_prog = tex_program(varying_branch_fragment_src);
+	GLuint nested_prog = tex_program(nested_branch_fragment_src);
+	int c;
+
+	cell_buffer();
+	rgba_texture();
+	draw_k_cell(uniform_prog, 0, 0, uniform_k[0], GL_NEAREST, GL_NEAREST);
+	draw_k_cell(uniform_prog, 1, 0, uniform_k[1], GL_LINEAR, GL_NEAREST);
+	draw_k_cell(uniform_prog, 2, 0, uniform_k[2], GL_NEAREST, GL_NEAREST);
+	draw_k_cell(uniform_prog, 3, 0, uniform_k[3], GL_NEAREST, GL_NEAREST);
+	for (c = 0; c < 4; c++) {
+		draw_k_cell(varying_prog, c, 1, varying_k[c], GL_NEAREST, GL_NEAREST);
+	}
+	for (c = 0; c < 2; c++) {
+		draw_k_cell(nested_prog, c, 2, nested_k[c], GL_NEAREST, GL_NEAREST);
+	}
+	gl_check("branch cells");
+}
+
+/*
+ * The loop scene uses loops with break. The first program nests two loops with uniform bounds. The
+ * second program has a bound that depends on uv and samples a texture inside the loop. The third
+ * program discards inside a loop.
+ */
+static const char uniform_loop_fragment_src[] =
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform int n;\n"
+	"uniform int m;\n"
+	"uniform vec4 k;\n"
+	"void main() {\n"
+	"  vec4 acc = vec4(0.0);\n"
+	"  for (int i = 0; i < 64; i++) {\n"
+	"    if (i >= n) break;\n"
+	"    for (int j = 0; j < 64; j++) {\n"
+	"      if (j >= m) break;\n"
+	"      acc += k;\n"
+	"    }\n"
+	"  }\n"
+	"  gl_FragColor = acc;\n"
+	"}\n";
+
+static const char varying_loop_fragment_src[] =
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  vec4 acc = vec4(0.0);\n"
+	"  float x = 0.0;\n"
+	"  for (int i = 0; i < 64; i++) {\n"
+	"    if (x > uv.x) break;\n"
+	"    acc += texture2D(s, vec2(x + 0.125, uv.y)) * 0.2;\n"
+	"    x += 0.25;\n"
+	"  }\n"
+	"  gl_FragColor = acc;\n"
+	"}\n";
+
+static const char discard_loop_fragment_src[] =
+	"precision highp float;\n"
+	"precision highp int;\n"
+	"uniform int n;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  float a = 0.0;\n"
+	"  for (int i = 0; i < 64; i++) {\n"
+	"    if (i >= n) break;\n"
+	"    a += 0.0625;\n"
+	"    if (uv.x < a * k.x) discard;\n"
+	"  }\n"
+	"  gl_FragColor = vec4(a, uv.x, uv.y, 1.0);\n"
+	"}\n";
+
+/*
+ * Draw the loop scene. Row 0 runs n * m iterations of the nested loops, and the bound 64 limits the
+ * last cell. Row 1 samples the RGBA texture inside the loop. Row 2 discards inside the loop.
+ */
+static void draw_loop(void) {
+	static const int counts[4][2] = {{0, 5}, {1, 1}, {3, 2}, {100, 3}};
+	static const float loop_k[4] = {0.0078125f, 0.01171875f, 0.00390625f, 0.03125f};
+	static const float discard_k[4] = {2.0f, 0.0f, 0.0f, 0.0f};
+	GLuint uniform_prog = tex_program(uniform_loop_fragment_src);
+	GLuint varying_prog = tex_program(varying_loop_fragment_src);
+	GLuint discard_prog = tex_program(discard_loop_fragment_src);
+	int c;
+
+	cell_buffer();
+	glUseProgram(uniform_prog);
+	glUniform4fv(glGetUniformLocation(uniform_prog, "k"), 1, loop_k);
+	for (c = 0; c < 4; c++) {
+		glUniform1i(glGetUniformLocation(uniform_prog, "n"), counts[c][0]);
+		glUniform1i(glGetUniformLocation(uniform_prog, "m"), counts[c][1]);
+		draw_cell(c, 0, 0.0f, 1.0f);
+	}
+	rgba_texture();
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	glUseProgram(varying_prog);
+	draw_cell(0, 1, 0.0f, 1.0f);
+	draw_cell(1, 1, -0.5f, 1.5f);
+	glUseProgram(discard_prog);
+	glUniform4fv(glGetUniformLocation(discard_prog, "k"), 1, discard_k);
+	for (c = 0; c < 2; c++) {
+		glUniform1i(glGetUniformLocation(discard_prog, "n"), 2 + 3 * c);
+		draw_cell(c, 2, 0.0f, 1.0f);
+	}
+	gl_check("loop cells");
+}
+
+/*
+ * The derivative scene draws dFdx and dFdy of two linear functions of uv. The derivatives of q are
+ * inside a branch with a uniform condition. The texture sample keeps the branch, and its alpha is 1,
+ * so q equals p.y. The left half takes the branch, and the right half does not. The alpha of the
+ * color stays 1, because the pbuffer has no alpha channel.
+ */
+static const char deriv_fragment_src[] =
+	"#extension GL_OES_standard_derivatives : enable\n"
+	"precision highp float;\n"
+	"uniform sampler2D s;\n"
+	"uniform vec4 k;\n"
+	"varying vec2 uv;\n"
+	"void main() {\n"
+	"  vec2 p = vec2(uv.x + 2.0 * uv.y, 3.0 * uv.x - uv.y);\n"
+	"  vec4 c = vec4(0.5 + dFdx(p.x) * k.x, 0.5 + dFdy(p.x) * k.x, 0.25, 1.0);\n"
+	"  if (k.y > 0.5) {\n"
+	"    vec4 t = texture2D(s, uv);\n"
+	"    float q = p.y * t.a;\n"
+	"    c.z = 0.5 + (dFdx(q) * 0.5 + dFdy(q)) * k.x;\n"
+	"  }\n"
+	"  gl_FragColor = c;\n"
+	"}\n";
+
+/* Draw the derivative scene: each half of the target has uv from 0 to 1. */
+static void draw_deriv(void) {
+	GLuint prog = tex_program(deriv_fragment_src);
+	GLint loc = glGetUniformLocation(prog, "k");
+	cell_buffer();
+	rgba_texture();
+	tex_params(GL_NEAREST, GL_NEAREST, GL_REPEAT, GL_REPEAT);
+	glUseProgram(prog);
+	glUniform4f(loc, 2.0f, 1.0f, 0.0f, 0.0f);
+	draw_rect(-1.0f, -1.0f, 0.0f, 1.0f, 0.0f, 1.0f);
+	glUniform4f(loc, 2.0f, 0.0f, 0.0f, 0.0f);
+	draw_rect(0.0f, -1.0f, 1.0f, 1.0f, 0.0f, 1.0f);
+	gl_check("deriv quads");
+}
+
+/*
  * Read the whole target once. Print every fourth pixel, from (2, 2) to (62, 62), then the n pixels of
  * the list extra.
  */
@@ -596,10 +831,10 @@ static void print_kill_pixels(void) {
 }
 
 /*
- * Draw the kill scene again into a 64 x 64 pbuffer surface, the window system buffer of EGL, and print
- * its pixels. Mesa draws a window system buffer upside down, so this draw has the other viewport sign.
+ * Draw a scene again into a 64 x 64 pbuffer surface, the window system buffer of EGL, and print its
+ * pixels. Mesa draws a window system buffer upside down, so this draw has the other viewport sign.
  */
-static void kill_pbuffer(EGLDisplay display, EGLConfig config, EGLContext ctx) {
+static void pbuffer_scene(EGLDisplay display, EGLConfig config, EGLContext ctx, void (*draw)(void), void (*print)(void)) {
 	static const EGLint attribs[] = {EGL_WIDTH, 64, EGL_HEIGHT, 64, EGL_NONE};
 	EGLSurface pb = eglCreatePbufferSurface(display, config, attribs);
 	if (pb == EGL_NO_SURFACE) {
@@ -612,9 +847,9 @@ static void kill_pbuffer(EGLDisplay display, EGLConfig config, EGLContext ctx) {
 	glViewport(0, 0, 64, 64);
 	glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	glClear(GL_COLOR_BUFFER_BIT);
-	draw_kill();
+	draw();
 	printf("pbuffer\n");
-	print_kill_pixels();
+	print();
 }
 
 int main(int argc, char **argv) {
@@ -624,6 +859,9 @@ int main(int argc, char **argv) {
 	int arith_only = 0;
 	int integer_only = 0;
 	int kill_only = 0;
+	int branch_only = 0;
+	int loop_only = 0;
+	int deriv_only = 0;
 	PFNEGLGETPLATFORMDISPLAYEXTPROC get_display;
 	EGLDisplay display;
 	EGLConfig config;
@@ -653,8 +891,14 @@ int main(int argc, char **argv) {
 		integer_only = 1;
 	} else if (argc == 2 && strcmp(argv[1], "kill") == 0) {
 		kill_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "branch") == 0) {
+		branch_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "loop") == 0) {
+		loop_only = 1;
+	} else if (argc == 2 && strcmp(argv[1], "deriv") == 0) {
+		deriv_only = 1;
 	} else if (argc != 1) {
-		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill]\n");
+		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv]\n");
 		return 1;
 	}
 
@@ -712,7 +956,7 @@ int main(int argc, char **argv) {
 	}
 
 	glViewport(0, 0, 64, 64);
-	if (scene_only || texture_only || arith_only || integer_only || kill_only) {
+	if (scene_only || texture_only || arith_only || integer_only || kill_only || branch_only || loop_only || deriv_only) {
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 	} else {
 		glClearColor(0.2f, 0.4f, 0.6f, 1.0f);
@@ -730,17 +974,26 @@ int main(int argc, char **argv) {
 		draw_integer();
 	} else if (kill_only) {
 		draw_kill();
+	} else if (branch_only) {
+		draw_branch();
+	} else if (loop_only) {
+		draw_loop();
+	} else if (deriv_only) {
+		draw_deriv();
 	} else if (!clear_only) {
 		draw_triangle();
 	}
 
 	if (scene_only) {
 		print_scene_pixels();
-	} else if (texture_only || arith_only || integer_only) {
+	} else if (texture_only || arith_only || integer_only || branch_only || loop_only) {
 		print_texture_pixels();
 	} else if (kill_only) {
 		print_kill_pixels();
-		kill_pbuffer(display, config, ctx);
+		pbuffer_scene(display, config, ctx, draw_kill, print_kill_pixels);
+	} else if (deriv_only) {
+		print_texture_pixels();
+		pbuffer_scene(display, config, ctx, draw_deriv, print_texture_pixels);
 	} else {
 		print_pixel(2, 2);
 		print_pixel(32, 20);

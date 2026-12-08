@@ -117,11 +117,11 @@ func corpusPair(t *testing.T, s *tgsi.Shader) (vs, fs *tgsi.Shader) {
 // fails when fewer shaders of that file compile. Another corpus file has no minimum.
 const (
 	corpusFile        = "shaders-g0k.txt"
-	corpusMinCompiled = 113
+	corpusMinCompiled = 168
 )
 
 // writerRefusals lists the reasons of the WGSL writer that refuse a shader that Parse accepts.
-// Parse refuses flow control and derivatives itself, and each error of Parse counts as a refusal.
+// Each error of Parse, such as an opcode outside the table, counts as a refusal too.
 var writerRefusals = []string{
 	"tgsi: the POSITION input needs the property FS_COORD_ORIGIN LOWER_LEFT",
 }

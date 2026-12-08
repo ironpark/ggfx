@@ -25,10 +25,19 @@ This directory holds Mesa streams that were recorded with the capability set of 
 | `kill.stream` | Stream of a run that draws the kill scene of section "Kill scene" below, into a framebuffer object and into a pbuffer. |
 | `kill.txt` | Output of the kill scene over the recorder. |
 | `kill_llvmpipe.txt` | Output of the kill scene on llvmpipe in the same guest. |
+| `branch.stream` | Stream of a run that draws the branch scene of section "Branch scene" below. |
+| `branch.txt` | Output of the branch scene over the recorder. |
+| `branch_llvmpipe.txt` | Output of the branch scene on llvmpipe in the same guest. |
+| `loop.stream` | Stream of a run that draws the loop scene of section "Loop scene" below. |
+| `loop.txt` | Output of the loop scene over the recorder. |
+| `loop_llvmpipe.txt` | Output of the loop scene on llvmpipe in the same guest. |
+| `deriv.stream` | Stream of a run that draws the derivative scene of section "Derivative scene" below, into a framebuffer object and into a pbuffer. |
+| `deriv.txt` | Output of the derivative scene over the recorder. |
+| `deriv_llvmpipe.txt` | Output of the derivative scene on llvmpipe in the same guest. |
 | `probe.stream` | Stream of the probe program `record/probe.c`, recorded with the capabilities of `virgl_test_server`. |
 | `probe.txt` | Output of the probe over the recorder. It names each step. |
 
-`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, and `kill.stream`. It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, and `TestKillStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions".
+`TestCapsFile` compares `caps_v2.bin` with the code. `TestLimitedRecordings` counts the commands, the objects, and the messages of `clear.stream`, `triangle.stream`, `scene.stream`, `texture.stream`, `arith.stream`, `integer.stream`, `kill.stream`, `branch.stream`, `loop.stream`, and `deriv.stream`. It also compares their capability replies with the code. `TestDrawScene` replays `scene.stream` on each device, and `TestTextureStream` replays `texture.stream`. `TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` replay the streams of section "Opcode scenes". `TestSamplerFieldPositions` decodes the objects of `probe.stream` and finds the fields of section "Field positions".
 
 ## Command
 
@@ -36,7 +45,7 @@ This directory holds Mesa streams that were recorded with the capability set of 
 CAPS=<path of caps_v2.bin> RUNGV=<path to rungv> GVX_CACHE_DIR=<layer cache directory> bash virgl/testdata/record/run.sh <destination directory>
 ```
 
-The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, and `kill`. Do not copy `llvmpipe.txt`.
+The script replaces the body of the reply to GET_CAPS2 with `caps_v2.bin`. It replaces the body of the reply to GET_CAPS with the first 308 bytes of the same file. The probe run is an exception: the recorder sends the replies of `virgl_test_server` to it. Copy `clear.stream`, `triangle.stream`, `triangle.txt`, `scene.stream`, `scene.txt`, and `scene_llvmpipe.txt` from the destination directory into this directory. Also copy `texture.stream`, `texture.txt`, `texture_llvmpipe.txt`, `probe.stream`, and `probe.txt`. Also copy the `.stream` file, the `.txt` file, and the `_llvmpipe.txt` file of `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv`. Do not copy `llvmpipe.txt`.
 
 ## Versions
 
@@ -381,9 +390,9 @@ The 256 pixels of `texture.txt` equal the 256 pixels of `texture_llvmpipe.txt`. 
 
 ## Opcode scenes
 
-The arguments `arith`, `integer`, and `kill` of the triangle program draw the scenes of this section. Mesa writes the opcodes of section "Opcodes" for them. The arithmetic scene and the integer scene use the grid of 4 x 4 cells of section "Texture scene". Each cell draws one quad with the coordinates `uv` from 0 to 1. The program prints every fourth pixel, from (2, 2) to (62, 62). The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file.
+The arguments `arith`, `integer`, `kill`, `branch`, `loop`, and `deriv` of the triangle program draw the scenes of this section. Mesa writes the opcodes of section "Opcodes" for them. The arithmetic, integer, branch, and loop scenes use the grid of 4 x 4 cells of section "Texture scene". Each cell draws one quad with the coordinates `uv` from 0 to 1, unless a section gives other coordinates. The program prints every fourth pixel, from (2, 2) to (62, 62). The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file, with one exception in section "Loop scene".
 
-`TestArithStream`, `TestIntegerStream`, and `TestKillStream` compare all 4096 pixels of each TRANSFER_GET reply with the recorded reply. Each pixel must be equal, with one exception. In row 2 of the arithmetic scene, each channel may differ by 2/255, because the devices round POW, EX2, and DIV in different ways.
+`TestArithStream`, `TestIntegerStream`, `TestKillStream`, `TestBranchStream`, `TestLoopStream`, and `TestDerivStream` compare all 4096 pixels of each TRANSFER_GET reply with the recorded reply. They run on WARP and on the hardware device. Each pixel must be equal, with one exception. In row 2 of the arithmetic scene, each channel may differ by 2/255, because the devices round POW, EX2, and DIV in different ways. The branch, loop, and derivative scenes have the tolerance 0 on both devices.
 
 ### Arithmetic scene
 
@@ -456,6 +465,77 @@ The 264 pixels of the two lists are equal. The y of a pixel in `kill.txt` is the
 | 30 40 | 0 0 0 255 | y is 40.5, so KILL_IF discards the pixel |
 | 63 0 | 253 2 64 255 | Last pixel of row 0 |
 
+### Branch scene
+
+The `branch` argument clears the target to 0 0 0 255 and draws three programs with `if` and `else`. Each cell has its own uniform `k` and samples the RGBA texture of section "Texture scene". The filters are NEAREST with REPEAT, with one exception: cell (1, 0) has the min filter LINEAR and the mag filter NEAREST. The fragment shaders write these colors:
+
+```text
+row 0: k.x > 0.5 ? texture2D(s, uv * k.y, k.z) : vec4(uv.x, uv.y, k.w, 1.0)
+row 1: uv.x < k.x ? texture2D(s, uv) : (uv.y > k.y ? discard : vec4(uv.y, k.z, uv.x, 1.0))
+row 2: uv.x < k.x ? (uv.y < k.y ? texture2D(s, uv) : texture2D(s, uv.yx).bgra) : vec4(k.z, uv.y, uv.x, 1.0)
+```
+
+| Row | k of cell 0 | k of cell 1 | k of cell 2 | k of cell 3 |
+| ---: | :--- | :--- | :--- | :--- |
+| 0 | (1, 1, 0, 0) | (1, 1, 4, 0) | (0, 1, 0, 0.25) | (1, 2, 0, 0) |
+| 1 | (0.5, 0.75, 0.25, 0) | (0.25, 0.5, 0.75, 0) | (1.5, 0.5, 0.5, 0) | (-1, 2, 0.25, 0) |
+| 2 | (0.5, 0.5, 0.25, 0) | (0.75, 0.25, 0.75, 0) | no draw | no draw |
+
+Row 0 has a uniform condition, and row 1 has a varying condition. Mesa writes UIF, ELSE, and ENDIF for each `if`. The sample of row 0 is TXB. A texture of 4 x 4 texels on a cell of 16 pixels has a level of detail of -2. The bias of 4 of cell (1, 0) gives a level of detail of 2. So the sample uses the min filter inside the branch. Row 2 nests a UIF inside a UIF.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 0 255 64 255 | Row 0, texel 0, nearest |
+| 18 2 | 10 245 69 255 | Cell (1, 0): the linear min filter inside a branch |
+| 34 2 | 40 40 64 255 | Cell (2, 0): the ELSE block |
+| 10 18 | 40 64 167 255 | Cell (0, 1): the ELSE block with a varying condition |
+| 10 30 | 0 0 0 255 | Cell (0, 1): KILL_IF inside the ELSE block discards the pixel |
+| 2 46 | 88 207 48 255 | Cell (0, 2): the inner ELSE block, `texture2D(s, uv.yx).bgra` |
+| 14 46 | 64 231 231 255 | Cell (0, 2): the outer ELSE block |
+
+### Loop scene
+
+The `loop` argument clears the target to 0 0 0 255 and draws three programs with `for` and `break`. The fragment shaders run these loops:
+
+```text
+row 0: for (i = 0; i < 64; i++) { if (i >= n) break; for (j = 0; j < 64; j++) { if (j >= m) break; acc += k; } }
+row 1: for (i = 0; i < 64; i++) { if (x > uv.x) break; acc += texture2D(s, vec2(x + 0.125, uv.y)) * 0.2; x += 0.25; }
+row 2: for (i = 0; i < 64; i++) { if (i >= n) break; a += 0.0625; if (uv.x < a * k.x) discard; }
+```
+
+Row 0 writes `acc` with k = (0.0078125, 0.01171875, 0.00390625, 0.03125). Its cells have (n, m) = (0, 5), (1, 1), (3, 2), and (100, 3). The bound 64 ends the outer loop of cell (3, 0). Row 1 has two cells. Cell (0, 1) has `uv` from 0 to 1, and cell (1, 1) has `uv` from -0.5 to 1.5. The number of iterations of row 1 differs between pixels, and each iteration samples the RGBA texture with NEAREST filters. Row 2 writes `vec4(a, uv.x, uv.y, 1.0)` with k.x = 2, and its cells have n = 2 and n = 5. Mesa writes the bound 64 of `i < 64` as IMIN of n and 64.
+
+| Pixel | Value | What it shows |
+| :--- | :--- | :--- |
+| 2 2 | 0 0 0 0 | n = 0: no iteration |
+| 34 2 | 12 18 6 48 | 6 iterations of k |
+| 50 2 | 255 255 191 255 | 64 * 3 iterations of k, clamped |
+| 14 18 | 19 185 61 204 | Four samples inside the loop |
+| 18 18 | 0 0 0 0 | uv.x below 0: BRK before the first sample |
+| 2 34 | 0 0 0 255 | KILL_IF inside the loop discards the pixel |
+| 26 34 | 80 167 40 255 | n = 5: five iterations, no discard |
+
+Three pixels of row 1 differ by 1 in green between `loop.txt` and `loop_llvmpipe.txt`: (14, 22), (26, 22), and (26, 30). The reply holds the value of `loop.txt`, and the replay on both devices gives the same value.
+
+### Derivative scene
+
+The `deriv` argument draws one program with `dFdx` and `dFdy` of the extension `GL_OES_standard_derivatives`. The left half of the target and the right half each have `uv` from 0 to 1. So `uv.x` grows by 1/32 for each pixel, and `uv.y` grows by 1/64 for each row. The fragment shader writes this color:
+
+```text
+p = vec2(uv.x + 2.0 * uv.y, 3.0 * uv.x - uv.y)
+c = vec4(0.5 + dFdx(p.x) * k.x, 0.5 + dFdy(p.x) * k.x, 0.25, 1.0)
+if (k.y > 0.5) { t = texture2D(s, uv); q = p.y * t.a; c.z = 0.5 + (dFdx(q) * 0.5 + dFdy(q)) * k.x; }
+```
+
+The left half has k = (2, 1, 0, 0), and the right half has k = (2, 0, 0, 0). The texture is the RGBA texture with alpha 1, so q equals p.y. The sample keeps the UIF: without it, Mesa writes the branch as UCMP. The program draws the scene into a framebuffer object first. Then it draws the scene into a 64 x 64 pbuffer surface, as the kill scene does. The color keeps alpha 1, because the pbuffer has no alpha channel.
+
+| Draw | Viewport scale y | CONST[1] | Pixel 2 2 | Pixel 34 2 |
+| :--- | ---: | :--- | :--- | :--- |
+| Framebuffer object | 32 | (1, 0, -1, 64) | 143 143 143 255 | 143 143 64 255 |
+| Pbuffer | -32 | (-1, 64, 1, 0) | 143 143 143 255 | 143 143 64 255 |
+
+Each pixel of each half has the same value. Red is 0.5 + 2/32, and green is 0.5 + 2 * 2/64. Blue of the left half is 0.5 + 2 * (3/32 * 0.5 - 1/64). Mesa multiplies the operand of each DDY by CONST[1].x, as in `6: MUL TEMP[9].x, TEMP[3].xxxx, CONST[1].xxxx` and `7: DDY TEMP[10].x, TEMP[9].xxxx`. Section "DDY" gives the rule that follows from these values.
+
 ### Counts of the opcode streams
 
 The tables count the commands, the objects, and the client messages of the three streams. The recorder does not record ID 10.
@@ -498,6 +578,50 @@ The tables count the commands, the objects, and the client messages of the three
 | 8 | CREATE_RENDERER | 1 | 1 | 1 |
 | 9 | GET_CAPS2 | 1 | 1 | 1 |
 
+These tables count the streams of the branch, loop, and derivative scenes in the same way.
+
+| Number | Command | branch.stream | loop.stream | deriv.stream |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | CREATE_OBJECT | 14 | 14 | 14 |
+| 2 | BIND_OBJECT | 4 | 5 | 5 |
+| 4 | SET_VIEWPORT_STATE | 1 | 1 | 2 |
+| 5 | SET_FRAMEBUFFER_STATE | 1 | 1 | 2 |
+| 6 | SET_VERTEX_BUFFERS | 10 | 8 | 4 |
+| 7 | CLEAR | 1 | 1 | 2 |
+| 8 | DRAW_VBO | 10 | 8 | 4 |
+| 10 | SET_SAMPLER_VIEWS | 5 | 1 | 2 |
+| 12 | SET_CONSTANT_BUFFER | 10 | 7 | 4 |
+| 14 | SET_BLEND_COLOR | 1 | 1 | 1 |
+| 18 | BIND_SAMPLER_STATES | 5 | 1 | 2 |
+| 22 | SET_POLYGON_STIPPLE | 1 | 1 | 1 |
+| 28 | SET_SUB_CTX | 1 | 1 | 2 |
+| 29 | CREATE_SUB_CTX | 1 | 1 | 1 |
+| 31 | BIND_SHADER | 6 | 6 | 4 |
+| | Total | 71 | 57 | 50 |
+
+| Number | Object type | branch.stream | loop.stream | deriv.stream |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | BLEND | 1 | 1 | 1 |
+| 2 | RASTERIZER | 1 | 1 | 2 |
+| 3 | DSA | 1 | 1 | 1 |
+| 4 | SHADER | 6 | 6 | 4 |
+| 5 | VERTEX_ELEMENTS | 1 | 2 | 1 |
+| 6 | SAMPLER_VIEW | 1 | 1 | 2 |
+| 7 | SAMPLER_STATE | 2 | 1 | 1 |
+| 8 | SURFACE | 1 | 1 | 2 |
+| | Total | 14 | 14 | 14 |
+
+| ID | Request | branch.stream | loop.stream | deriv.stream |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | GET_CAPS | 1 | 1 | 1 |
+| 2 | RESOURCE_CREATE | 12 | 10 | 7 |
+| 4 | TRANSFER_GET | 1 | 1 | 2 |
+| 5 | TRANSFER_PUT | 11 | 9 | 6 |
+| 6 | SUBMIT_CMD | 1 | 1 | 2 |
+| 7 | RESOURCE_BUSY_WAIT | 4 | 4 | 8 |
+| 8 | CREATE_RENDERER | 1 | 1 | 1 |
+| 9 | GET_CAPS2 | 1 | 1 | 1 |
+
 ## Opcodes
 
 This section lists the opcodes of the opcode scenes and the rules of their translation. The column "Scene" names the stream that holds the shader line. The TGSI page is the page "TGSI" of the Gallium documentation on docs.mesa3d.org. It gives the result of each opcode.
@@ -528,8 +652,70 @@ This section lists the opcodes of the opcode scenes and the rules of their trans
 | `CONST[ADDR[0].x+3]` | none | `MOV TEMP[0], CONST[ADDR[0].x+3].yyyy` in `TestShaderAddress` | Section "Indirect CONST reads" |
 | KILL_IF | kill | `6: KILL_IF -TEMP[5].xxxx` | Discard when one component is below 0. The values -0.0 and NaN are not below 0. |
 | IN POSITION | kill | `DCL IN[0], POSITION, LINEAR` with FS_COORD_ORIGIN LOWER_LEFT | Section "Kill scene" |
+| UIF | branch rows 0 to 2, loop, deriv | `1: UIF TEMP[2].xxxx :5` | Runs the block when the 32 bits of src0.x are not 0. Section "Blocks" |
+| ELSE | branch rows 0 to 2 | `5: ELSE :10` | Runs the block when the UIF does not |
+| ENDIF | branch rows 0 to 2, loop, deriv | `10: ENDIF` | Ends the block of UIF or ELSE |
+| BGNLOOP | loop rows 0 to 2 | `2: BGNLOOP :0` | Starts a loop. Section "Blocks" |
+| BRK | loop rows 0 to 2 | `6: BRK` inside `5: UIF TEMP[4].xxxx :7` | Ends the inner loop |
+| ENDLOOP | loop rows 0 to 2 | `17: ENDLOOP :0` | Goes back to the BGNLOOP |
+| IMIN | loop rows 0 and 2 | `3: IMIN TEMP[3].x, CONST[0].xxxx, IMM[0].yyyy` | Signed minimum |
+| TXB in a branch | branch row 0 | `4: TXB OUT[0], TEMP[1], SAMP[0], 2D` inside `1: UIF` | Keeps the level of detail of the derivatives |
+| TEX in a branch | branch rows 1 and 2, deriv | `2: TEX OUT[0], IN[0].xyyy, SAMP[0], 2D` inside `1: UIF` | Keeps the level of detail of the derivatives |
+| TEX in a loop | loop row 1 | `13: TEX TEMP[8], TEMP[0], SAMP[0], 2D` inside `3: BGNLOOP` | Reads level 0. Section "Samples inside a loop" |
+| KILL_IF in a branch | branch row 1 | `6: KILL_IF -TEMP[3].xxxx` inside `3: ELSE` | As KILL_IF |
+| KILL_IF in a loop | loop row 2 | `12: KILL_IF -TEMP[6].xxxx` inside `2: BGNLOOP` | As KILL_IF |
+| DDX | deriv | `3: DDX TEMP[6].x, TEMP[3].xxxx`, and `18: DDX TEMP[16].x, TEMP[15].xxxx` inside `15: UIF` | Derivative along the x of the target. Section "DDY" |
+| DDY | deriv | `7: DDY TEMP[10].x, TEMP[9].xxxx`, and `21: DDY TEMP[19].x, TEMP[18].xxxx` inside `15: UIF` | Derivative along the rows of the target. Section "DDY" |
 
-No recording holds SLT, SGE, or an indirect index with an offset. Mesa writes FSLT and FSGE for the compares of OpenGL ES 2.0 on `Caps("ggfx")`.
+The shader lines of UIF, ELSE, ENDIF, and TXB come from the program of branch row 0. The lines of BGNLOOP, BRK, ENDLOOP, and IMIN come from the program of loop row 0. No recording holds SLT, SGE, or an indirect index with an offset. Mesa writes FSLT and FSGE for the compares of OpenGL ES 2.0 on `Caps("ggfx")`. No recording and no shader of the corpus of `TestShaderCorpus` holds IF or CONT.
+
+### Blocks
+
+UIF, ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP make blocks. UIF reads the 32 bits of src0.x as an integer, as the TGSI page gives it. So 1, which is a subnormal float, takes the branch, and the sign bit, which is -0.0, takes the branch too. Mesa writes a label after UIF, ELSE, BGNLOOP, and ENDLOOP, such as `:5`. The label is the number of an instruction. The parser reads it as a number from 0 to 4095 and does not use it, because the blocks give the structure.
+
+| Opcode | WGSL text |
+| :--- | :--- |
+| UIF | `if ((t0.xxxx).x != 0u) {` |
+| ELSE | `} else {` |
+| ENDIF, ENDLOOP | `}` |
+| BGNLOOP | `loop { if (lc >= 65536u) { break; } lc += 1u;` |
+| BRK | `break;` |
+
+Each shader invocation has a budget of 65536 loop iterations. All loops of the invocation share one counter, `lc`. The shader declares it with the value 0, and no BGNLOOP sets it again. Each iteration of any loop starts with `if (lc >= 65536u) { break; }` and then adds 1 to `lc`. When the budget is spent, each open loop ends at the start of its next iteration, as BRK ends it. So one invocation runs at most 65536 loop iterations in all, and a guest loop without a BRK cannot stop the GPU for longer.
+
+GL defines no result for a loop that does not end, so this rule is the oracle of the loop tests that spend the budget. `TestShaderLoops` draws these programs in both stages:
+
+| Program | Result |
+| :--- | :--- |
+| A loop without BRK | 65536 iterations |
+| An outer loop with a BRK after 2 iterations, and an inner loop without BRK | The inner loop runs 65535 iterations, and the outer loop runs 1 |
+| A loop without BRK, and then a loop with a BRK after 3 iterations | 65536 iterations of the first loop and 0 of the second |
+| Three nested loops without BRK, each with a count in each iteration | 65536 iterations of the three loops together |
+
+With a counter that BGNLOOP sets to 0, the inner loop of the second program runs 65536 iterations, and the three nested loops run 65538.
+
+The parser and the writer refuse a structure that does not nest:
+
+* ELSE or ENDIF without an open UIF, ENDLOOP without an open BGNLOOP
+* A block end that does not close the inner block, such as ENDIF for an open BGNLOOP
+* A second ELSE for one UIF
+* BRK outside a loop
+* END with an open block
+* A nesting depth of UIF and BGNLOOP blocks above 32
+
+The limit bounds the size of the WGSL text and the work of the compilers. `TestParseFlowDepth` accepts 32 nested blocks in both stages and refuses 33.
+
+### Samples inside a loop
+
+The HLSL compiler (D3DCompile) refuses a sample with derivatives inside a loop whose number of iterations differs between pixels. A loop with a TEX and a BRK on a varying value gave `error X3511: unable to unroll loop, loop does not appear to terminate in a timely manner`. So TEX and TXB inside a loop read level 0 with `textureSampleLevel`, and TXB ignores its bias there. Outside a loop and inside a branch, TEX and TXB keep the level of detail of the derivatives.
+
+Each view has one level, so level 0 differs from OpenGL only in the choice between the min filter and the mag filter. Level 0 uses the mag filter. OpenGL uses the min filter when the texture is smaller on the screen than in texels. So the two differ only when the min filter and the mag filter differ. `TestShaderSampleLevel` draws a 16 x 16 texture into an 8 x 8 target with the min filter LINEAR and the mag filter NEAREST. Outside a loop and inside a branch, the pixel is the linear value 150. Inside a loop, it is the nearest texel 200, and OpenGL gives 150. With equal filters, all three give the same pixel. The samples of the loop scene use NEAREST filters, so they are equal to OpenGL.
+
+The parser and the writer refuse a DDX or a DDY inside a loop, also inside a branch of a loop. A derivative reads the values of the other pixels of a 2 x 2 quad. The pixels of a quad can leave a loop after different iterations, so a neighbor can have no value to read. The reason is `DDX inside the BGNLOOP of instruction 0 is not supported: the pixels of a quad can leave a loop after different iterations`. A DDX or a DDY after the end of a loop is accepted. No recording and no shader of the corpus of `TestShaderCorpus` holds a derivative inside a loop.
+
+### DDY
+
+DDX is `dpdx` and DDY is `dpdy` of WGSL. The TGSI page leaves open the direction of DDY. The derivative scene gives it. In the framebuffer object, the viewport scale y is 32, so `uv.y` grows by 1/64 for each row of the resource. CONST[1].x is 1, and green is 0.5 + 2 * DDY(p.x) = 143, so DDY(p.x) is 2/64. In the pbuffer, the viewport scale y is -32, so `uv.y` falls by 1/64 for each row. CONST[1].x is -1, and DDY(-p.x) gives the same green 143. So DDY is the derivative along the growing rows of the resource, for both signs. On Direct3D, `dpdy` is the derivative along the growing rows of the render target. `TestDerivStream` compares both reads with tolerance 0. With DDY written as `-dpdy`, green is 112 and blue is 159.
 
 ### Register bits
 
@@ -552,17 +738,20 @@ The parser refuses these opcodes with a reason. The CREATE_OBJECT of the shader 
 
 | Opcode | Reason |
 | :--- | :--- |
-| UIF, ELSE, ENDIF, BGNLOOP, BRK, ENDLOOP | `opcode UIF is flow control, which the translation does not support` |
-| DDX, DDY | `opcode DDX is a derivative, which the translation does not support` |
+| IF | `opcode IF is a branch on a float value, which the translation does not support` |
+| CONT | `opcode CONT is a jump to the next iteration, which the translation does not support` |
 | An opcode outside the table of the parser, such as F2I | `unknown opcode "F2I"` |
 
 The parser also refuses these forms:
 
-* A sign or an absolute value on an integer source. All three sources of UCMP are integers.
-* `_SAT` on an opcode with an integer result.
+* A sign or an absolute value on an integer source. All three sources of UCMP are integers, and the source of UIF is an integer.
+* `_SAT` on an opcode with an integer result or without a result, such as UIF.
 * An ADDR destination on an opcode other than UARL, and a UARL destination other than ADDR.
-* KILL_IF in a vertex shader.
+* KILL_IF, DDX, and DDY in a vertex shader.
+* DDX and DDY inside a loop. Section "Samples inside a loop" gives the reason.
 * An indirect index on a file other than CONST, and ADDR as a direct source.
+* A structure of blocks that section "Blocks" refuses, with the reason, such as `ELSE has no open UIF` or `nesting depth 33 is above 32`.
+* A label that is not a number from 0 to 4095, and a label after an opcode other than UIF, ELSE, BGNLOOP, and ENDLOOP.
 
 The writer refuses a fragment shader that reads IN POSITION without the property FS_COORD_ORIGIN LOWER_LEFT. It gives the refusal when a draw translates the shader.
 
