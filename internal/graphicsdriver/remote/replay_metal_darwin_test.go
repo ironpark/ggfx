@@ -79,8 +79,9 @@ fn fragment(v: Vertex) -> vec4f {
 	}
 
 	var e enc
-	e.header(Header{Screen: 1, Width: side, Height: side})
+	e.startBatch()
 	e.u8(opNewScreenImage)
+	e.u32(1) // surfaceID
 	e.u32(1)
 	e.u32(side)
 	e.u32(side)
@@ -137,7 +138,7 @@ fn fragment(v: Vertex) -> vec4f {
 	defer r.Dispose()
 
 	target := &Target{Image: targetImg, Width: side, Height: side, InternalWidth: internalSide, InternalHeight: internalSide}
-	if _, err := r.Replay(g, e.b, target); err != nil {
+	if _, err := r.Replay(g, v2Batch(&e, Header{Screen: 1, Width: side, Height: side}), target); err != nil {
 		t.Fatal(err)
 	}
 	got := make([]byte, 4*side*side)

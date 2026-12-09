@@ -276,10 +276,13 @@ func TestRetarget(t *testing.T) {
 	if got := math.Float32frombits(u[graphics.DstTextureSizeUniformDwordIndex]); got != 208 {
 		t.Errorf("destination width: got %v", got)
 	}
-	if r.internalVersion(3, 1, true) == r.internalVersion(3, 1, false) {
+	if r.internalVersion(3, 1, 1) == r.internalVersion(3, 1, 0) {
 		t.Error("a rewritten block shares its version with an unrewritten one")
 	}
-	if NewReplayer().internalVersion(3, 1, false) == r.internalVersion(3, 1, false) {
+	if r.internalVersion(3, 1, 1) == r.internalVersion(3, 1, 2) {
+		t.Error("two distinct screen surfaces share an internal uniform version")
+	}
+	if NewReplayer().internalVersion(3, 1, 0) == r.internalVersion(3, 1, 0) {
 		t.Error("two apps share a version")
 	}
 }
@@ -383,13 +386,22 @@ func TestTruncatedBatches(t *testing.T) {
 	}
 }
 
+// v2Batch appends the v2 screen trailer for h (surface 1 if h.Screen != 0) to a copy of e.b.
+func v2Batch(e *enc, h Header) []byte {
+	b := slices.Clone(e.b)
+	if h.Screen == 0 {
+		return appendTrailer(b, nil)
+	}
+	return appendTrailer(b, []ScreenDesc{{SurfaceID: 1, ScreenID: h.Screen, Width: h.Width, Height: h.Height}})
+}
+
 // edit encodes the scenario, changes it with f, and replays it.
 func edit(t *testing.T, f func(e *enc)) error {
 	t.Helper()
 	var e enc
-	e.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	e.startBatch()
 	f(&e)
-	return replayChecked(t, e.b)
+	return replayChecked(t, v2Batch(&e, Header{Screen: 1, Width: screenW, Height: screenH}))
 }
 
 func TestReplayRejects(t *testing.T) {
@@ -529,6 +541,7 @@ func encodeTestShaderAndDraw(t *testing.T, e *enc, withSetup bool, region image.
 	}
 	if withSetup {
 		e.u8(opNewScreenImage)
+		e.u32(1) // surfaceID
 		e.u32(1)
 		e.u32(screenW)
 		e.u32(screenH)
@@ -573,8 +586,9 @@ func TestReplayResetsVerticesBetweenBatches(t *testing.T) {
 	r := NewReplayer()
 
 	var b1 enc
-	b1.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	b1.startBatch()
 	b1.u8(opNewScreenImage)
+	b1.u32(1) // surfaceID
 	b1.u32(1)
 	b1.u32(screenW)
 	b1.u32(screenH)
@@ -586,15 +600,15 @@ func TestReplayResetsVerticesBetweenBatches(t *testing.T) {
 	b1.u8(opSetVertices)
 	b1.f32s(vs)
 	b1.u32s(is)
-	if _, err := r.Replay(g, b1.b, target); err != nil {
+	if _, err := r.Replay(g, v2Batch(&b1, Header{Screen: 1, Width: screenW, Height: screenH}), target); err != nil {
 		t.Fatal(err)
 	}
 
 	// Second batch draws without setting vertices; must fail rather than reusing batch 1's counts.
 	var b2 enc
-	b2.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	b2.startBatch()
 	encodeTestShaderAndDraw(t, &b2, false, image.Rect(0, 0, 10, 10), 6)
-	if _, err := r.Replay(g, b2.b, target); err == nil {
+	if _, err := r.Replay(g, v2Batch(&b2, Header{Screen: 1, Width: screenW, Height: screenH}), target); err == nil {
 		t.Error("Replay drew using stale vertices/indices from a previous batch")
 	}
 }
@@ -624,12 +638,13 @@ func TestReadPixelsScreenPaddingRejected(t *testing.T) {
 	target.InternalWidth, target.InternalHeight = 256, 128
 	r := NewReplayer()
 	var e enc
-	e.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	e.startBatch()
 	e.u8(opNewScreenImage)
+	e.u32(1) // surfaceID
 	e.u32(1)
 	e.u32(screenW)
 	e.u32(screenH)
-	if _, err := r.Replay(g, e.b, target); err != nil {
+	if _, err := r.Replay(g, v2Batch(&e, Header{Screen: 1, Width: screenW, Height: screenH}), target); err != nil {
 		t.Fatal(err)
 	}
 	dst := make([]byte, 4)
@@ -658,8 +673,9 @@ func TestReplayBindsEmptyTextureForUnboundShaderSlot(t *testing.T) {
 		t.Fatal(err)
 	}
 	var e enc
-	e.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	e.startBatch()
 	e.u8(opNewScreenImage)
+	e.u32(1) // surfaceID
 	e.u32(1)
 	e.u32(screenW)
 	e.u32(screenH)
@@ -694,7 +710,7 @@ func TestReplayBindsEmptyTextureForUnboundShaderSlot(t *testing.T) {
 
 	drv := &versionCaptureDriver{Graphics: fakedriver.New()}
 	r := NewReplayer()
-	if _, err := r.Replay(drv, e.b, newTarget(drv.Graphics)); err != nil {
+	if _, err := r.Replay(drv, v2Batch(&e, Header{Screen: 1, Width: screenW, Height: screenH}), newTarget(drv.Graphics)); err != nil {
 		t.Fatal(err)
 	}
 	if len(drv.seenSrcs) != 1 {
@@ -740,7 +756,7 @@ func TestReplayBindsEmptyTextureForUnboundShaderSlot(t *testing.T) {
 func TestReplayClearsNewImageFullBacking(t *testing.T) {
 	// 17x9 has internal size 32x16; verify opNewImage zeroes the full 32x16 backing texture.
 	var e enc
-	e.header(Header{})
+	e.startBatch()
 	e.u8(opNewImage)
 	e.u32(1)
 	e.u32(17)
@@ -754,7 +770,7 @@ func TestReplayClearsNewImageFullBacking(t *testing.T) {
 
 	g := fakedriver.New()
 	r := NewReplayer()
-	if _, err := r.Replay(g, e.b, nil); err != nil {
+	if _, err := r.Replay(g, v2Batch(&e, Header{}), nil); err != nil {
 		t.Fatal(err)
 	}
 	var sawRGBA, sawA8 bool
@@ -791,8 +807,9 @@ fn fragment(v: Vertex) -> vec4f { return v.color * u.Tint; }
 	}
 
 	var e enc
-	e.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	e.startBatch()
 	e.u8(opNewScreenImage)
+	e.u32(1) // surfaceID
 	e.u32(1)
 	e.u32(screenW)
 	e.u32(screenH)
@@ -841,7 +858,7 @@ fn fragment(v: Vertex) -> vec4f { return v.color * u.Tint; }
 
 	drv := &versionCaptureDriver{Graphics: fakedriver.New()}
 	r := NewReplayer()
-	if _, err := r.Replay(drv, e.b, newTarget(drv.Graphics)); err != nil {
+	if _, err := r.Replay(drv, v2Batch(&e, Header{Screen: 1, Width: screenW, Height: screenH}), newTarget(drv.Graphics)); err != nil {
 		t.Fatal(err)
 	}
 	if len(drv.seen) != 4 {
@@ -868,7 +885,7 @@ func TestReplayResourceLimits(t *testing.T) {
 		r.SetLimits(Limits{MaxImages: 2})
 
 		var okBatch enc
-		okBatch.header(Header{})
+		okBatch.startBatch()
 		for _, id := range []uint32{1, 2} {
 			okBatch.u8(opNewImage)
 			okBatch.u32(id)
@@ -876,25 +893,25 @@ func TestReplayResourceLimits(t *testing.T) {
 			okBatch.u32(16)
 			okBatch.u8(0)
 		}
-		if _, err := r.Replay(g, okBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&okBatch, Header{}), nil); err != nil {
 			t.Fatalf("within MaxImages failed: %v", err)
 		}
 
 		var over enc
-		over.header(Header{})
+		over.startBatch()
 		over.u8(opNewImage)
 		over.u32(3)
 		over.u32(16)
 		over.u32(16)
 		over.u8(0)
-		if _, err := r.Replay(g, over.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&over, Header{}), nil); err == nil {
 			t.Fatal("exceeding MaxImages succeeded, want error")
 		}
 
 		// Disposing and creating in the SAME Replay while already at cap must fail because the
 		// disposed GPU texture remains pinned until the GPU retires the frame.
 		var sameBatch enc
-		sameBatch.header(Header{})
+		sameBatch.startBatch()
 		sameBatch.u8(opDisposeImage)
 		sameBatch.u32(1)
 		sameBatch.u8(opNewImage)
@@ -902,17 +919,18 @@ func TestReplayResourceLimits(t *testing.T) {
 		sameBatch.u32(16)
 		sameBatch.u32(16)
 		sameBatch.u8(0)
-		if _, err := r.Replay(g, sameBatch.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&sameBatch, Header{}), nil); err == nil {
 			t.Fatal("DisposeImage + NewImage in the same Replay at MaxImages cap succeeded, want error")
 		}
 
 		var nextBatch enc
-		nextBatch.header(Header{})
+		nextBatch.startBatch()
 		nextBatch.u8(opNewImage)
 		nextBatch.u32(3)
 		nextBatch.u32(16)
 		nextBatch.u32(16)
 		nextBatch.u8(0)
+		nextBatch.finishBatch()
 		// Without Retire, the disposed image's charge still holds across Replay calls.
 		if _, err := r.Replay(g, nextBatch.b, nil); err == nil {
 			t.Fatal("NewImage in next Replay without Retire succeeded, want error")
@@ -937,7 +955,7 @@ func TestReplayResourceLimits(t *testing.T) {
 		r.SetLimits(Limits{MaxPixels: 2048})
 
 		var okBatch enc
-		okBatch.header(Header{})
+		okBatch.startBatch()
 		for _, id := range []uint32{1, 2} {
 			okBatch.u8(opNewImage)
 			okBatch.u32(id)
@@ -945,35 +963,36 @@ func TestReplayResourceLimits(t *testing.T) {
 			okBatch.u32(32)
 			okBatch.u8(0)
 		}
-		if _, err := r.Replay(g, okBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&okBatch, Header{}), nil); err != nil {
 			t.Fatalf("within MaxPixels failed: %v", err)
 		}
 
 		var over enc
-		over.header(Header{})
+		over.startBatch()
 		over.u8(opNewImage)
 		over.u32(3)
 		over.u32(16)
 		over.u32(16)
 		over.u8(0)
-		if _, err := r.Replay(g, over.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&over, Header{}), nil); err == nil {
 			t.Fatal("exceeding MaxPixels succeeded, want error")
 		}
 
 		var disposeBatch enc
-		disposeBatch.header(Header{})
+		disposeBatch.startBatch()
 		disposeBatch.u8(opDisposeImage)
 		disposeBatch.u32(1)
-		if _, err := r.Replay(g, disposeBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&disposeBatch, Header{}), nil); err != nil {
 			t.Fatalf("DisposeImage failed: %v", err)
 		}
 		var reuse enc
-		reuse.header(Header{})
+		reuse.startBatch()
 		reuse.u8(opNewImage)
 		reuse.u32(3)
 		reuse.u32(32)
 		reuse.u32(32)
 		reuse.u8(0)
+		reuse.finishBatch()
 		if _, err := r.Replay(g, reuse.b, nil); err == nil {
 			t.Fatal("NewImage without Retire succeeded, want error")
 		}
@@ -994,40 +1013,41 @@ func TestReplayResourceLimits(t *testing.T) {
 		r.SetLimits(Limits{MaxShaders: 2})
 
 		var okBatch enc
-		okBatch.header(Header{})
+		okBatch.startBatch()
 		for _, id := range []uint32{1, 2} {
 			okBatch.u8(opNewShader)
 			okBatch.u32(id)
 			okBatch.u32(graphics.ShaderSrcImageCount)
 			okBatch.bytes([]byte(userShader))
 		}
-		if _, err := r.Replay(g, okBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&okBatch, Header{}), nil); err != nil {
 			t.Fatalf("within MaxShaders failed: %v", err)
 		}
 
 		var over enc
-		over.header(Header{})
+		over.startBatch()
 		over.u8(opNewShader)
 		over.u32(3)
 		over.u32(graphics.ShaderSrcImageCount)
 		over.bytes([]byte(userShader))
-		if _, err := r.Replay(g, over.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&over, Header{}), nil); err == nil {
 			t.Fatal("exceeding MaxShaders succeeded, want error")
 		}
 
 		var disposeBatch enc
-		disposeBatch.header(Header{})
+		disposeBatch.startBatch()
 		disposeBatch.u8(opDisposeShader)
 		disposeBatch.u32(1)
-		if _, err := r.Replay(g, disposeBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&disposeBatch, Header{}), nil); err != nil {
 			t.Fatalf("DisposeShader failed: %v", err)
 		}
 		var reuse enc
-		reuse.header(Header{})
+		reuse.startBatch()
 		reuse.u8(opNewShader)
 		reuse.u32(3)
 		reuse.u32(graphics.ShaderSrcImageCount)
 		reuse.bytes([]byte(userShader))
+		reuse.finishBatch()
 		if _, err := r.Replay(g, reuse.b, nil); err == nil {
 			t.Fatal("NewShader without Retire succeeded, want error")
 		}
@@ -1049,38 +1069,39 @@ func TestReplayResourceLimits(t *testing.T) {
 		r.SetLimits(Limits{MaxShaderSourceBytes: srcLen + 10})
 
 		var okBatch enc
-		okBatch.header(Header{})
+		okBatch.startBatch()
 		okBatch.u8(opNewShader)
 		okBatch.u32(1)
 		okBatch.u32(graphics.ShaderSrcImageCount)
 		okBatch.bytes([]byte(userShader))
-		if _, err := r.Replay(g, okBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&okBatch, Header{}), nil); err != nil {
 			t.Fatalf("within MaxShaderSourceBytes failed: %v", err)
 		}
 
 		var over enc
-		over.header(Header{})
+		over.startBatch()
 		over.u8(opNewShader)
 		over.u32(2)
 		over.u32(graphics.ShaderSrcImageCount)
 		over.bytes([]byte(userShader))
-		if _, err := r.Replay(g, over.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&over, Header{}), nil); err == nil {
 			t.Fatal("exceeding MaxShaderSourceBytes succeeded, want error")
 		}
 
 		var disposeBatch enc
-		disposeBatch.header(Header{})
+		disposeBatch.startBatch()
 		disposeBatch.u8(opDisposeShader)
 		disposeBatch.u32(1)
-		if _, err := r.Replay(g, disposeBatch.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&disposeBatch, Header{}), nil); err != nil {
 			t.Fatalf("DisposeShader failed: %v", err)
 		}
 		var reuse enc
-		reuse.header(Header{})
+		reuse.startBatch()
 		reuse.u8(opNewShader)
 		reuse.u32(2)
 		reuse.u32(graphics.ShaderSrcImageCount)
 		reuse.bytes([]byte(userShader))
+		reuse.finishBatch()
 		if _, err := r.Replay(g, reuse.b, nil); err == nil {
 			t.Fatal("NewShader without Retire succeeded, want error")
 		}
@@ -1102,18 +1123,18 @@ func TestReplayResourceLimits(t *testing.T) {
 		r.SetLimits(Limits{MaxUploadBytes: 2048})
 
 		var create enc
-		create.header(Header{})
+		create.startBatch()
 		create.u8(opNewImage)
 		create.u32(1)
 		create.u32(16)
 		create.u32(16)
 		create.u8(0)
-		if _, err := r.Replay(g, create.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&create, Header{}), nil); err != nil {
 			t.Fatalf("NewImage within MaxUploadBytes failed: %v", err)
 		}
 
 		var write enc
-		write.header(Header{})
+		write.startBatch()
 		write.u8(opWritePixels)
 		write.u32(1)
 		write.u32(1) // 1 region
@@ -1122,13 +1143,13 @@ func TestReplayResourceLimits(t *testing.T) {
 		write.u32(16)
 		write.u32(16)
 		write.bytes(make([]byte, 16*16*4))
-		if _, err := r.Replay(g, write.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&write, Header{}), nil); err != nil {
 			t.Fatalf("WritePixels hitting exact MaxUploadBytes failed: %v", err)
 		}
 
 		// Any further upload (even 1 pixel) must fail until two Retire calls pass.
 		var smallWrite enc
-		smallWrite.header(Header{})
+		smallWrite.startBatch()
 		smallWrite.u8(opWritePixels)
 		smallWrite.u32(1)
 		smallWrite.u32(1)
@@ -1137,18 +1158,19 @@ func TestReplayResourceLimits(t *testing.T) {
 		smallWrite.u32(1)
 		smallWrite.u32(1)
 		smallWrite.bytes(make([]byte, 4))
+		smallWrite.finishBatch()
 		if _, err := r.Replay(g, smallWrite.b, nil); err == nil {
 			t.Fatal("WritePixels exceeding MaxUploadBytes succeeded, want error")
 		}
 		// Another opNewImage (synthetic clear = 1024 bytes) must also fail.
 		var secondImg enc
-		secondImg.header(Header{})
+		secondImg.startBatch()
 		secondImg.u8(opNewImage)
 		secondImg.u32(2)
 		secondImg.u32(16)
 		secondImg.u32(16)
 		secondImg.u8(0)
-		if _, err := r.Replay(g, secondImg.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&secondImg, Header{}), nil); err == nil {
 			t.Fatal("NewImage synthetic clear exceeding MaxUploadBytes succeeded, want error")
 		}
 		r.Retire()
@@ -1173,7 +1195,7 @@ func TestReplayResourceLimits(t *testing.T) {
 		}
 
 		var setup enc
-		setup.header(Header{})
+		setup.startBatch()
 		setup.u8(opNewImage)
 		setup.u32(1)
 		setup.u32(16)
@@ -1183,14 +1205,14 @@ func TestReplayResourceLimits(t *testing.T) {
 		setup.u32(10)
 		setup.u32(uint32(pUser.TextureCount))
 		setup.bytes(pUser.Source)
-		if _, err := r.Replay(g, setup.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&setup, Header{}), nil); err != nil {
 			t.Fatalf("setup failed: %v", err)
 		}
 
 		vs, is := quads(1)
 		drawWithBlend := func(shaderID uint32, blend graphicsdriver.Blend) []byte {
 			var b enc
-			b.header(Header{})
+			b.startBatch()
 			b.u8(opSetVertices)
 			b.f32s(vs)
 			b.u32s(is)
@@ -1213,6 +1235,7 @@ func TestReplayResourceLimits(t *testing.T) {
 			b.u64(1) // internal version
 			b.u64(1) // user version
 			b.u32s(uniformsFor(pUser, 16, 16, 1))
+			b.finishBatch()
 			return b.b
 		}
 
@@ -1235,14 +1258,14 @@ func TestReplayResourceLimits(t *testing.T) {
 
 		// Dispose shader 10 and create shader 11; pipeline charges release only after 2 Retire calls.
 		var swap enc
-		swap.header(Header{})
+		swap.startBatch()
 		swap.u8(opDisposeShader)
 		swap.u32(10)
 		swap.u8(opNewShader)
 		swap.u32(11)
 		swap.u32(uint32(pUser.TextureCount))
 		swap.bytes(pUser.Source)
-		if _, err := r.Replay(g, swap.b, nil); err != nil {
+		if _, err := r.Replay(g, v2Batch(&swap, Header{}), nil); err != nil {
 			t.Fatalf("swap shader failed: %v", err)
 		}
 		if _, err := r.Replay(g, drawWithBlend(11, graphicsdriver.BlendCopy), nil); err == nil {
@@ -1268,7 +1291,7 @@ func TestReplayResourceLimits(t *testing.T) {
 
 		// Subcase A: single Replay create->dispose loop fails at cap.
 		var loopBatch enc
-		loopBatch.header(Header{})
+		loopBatch.startBatch()
 		for range 10 {
 			loopBatch.u8(opNewImage)
 			loopBatch.u32(1)
@@ -1278,7 +1301,7 @@ func TestReplayResourceLimits(t *testing.T) {
 			loopBatch.u8(opDisposeImage)
 			loopBatch.u32(1)
 		}
-		if _, err := r.Replay(g, loopBatch.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&loopBatch, Header{}), nil); err == nil {
 			t.Fatal("single Replay create->dispose loop exceeding limits succeeded, want error")
 		}
 		peakImgs, _, peakPx := g.PeakPinned()
@@ -1303,7 +1326,7 @@ func TestReplayResourceLimits(t *testing.T) {
 		// Subcase B: many small Replay calls in one host frame (with intermediate flushes, no Retire)
 		// must still hit the cap and keep pinned GPU memory bounded.
 		var oneChurn enc
-		oneChurn.header(Header{})
+		oneChurn.startBatch()
 		oneChurn.u8(opNewImage)
 		oneChurn.u32(1)
 		oneChurn.u32(32)
@@ -1311,6 +1334,7 @@ func TestReplayResourceLimits(t *testing.T) {
 		oneChurn.u8(0)
 		oneChurn.u8(opDisposeImage)
 		oneChurn.u32(1)
+		oneChurn.finishBatch()
 
 		hitErr := false
 		for i := range 10 {
@@ -1343,16 +1367,17 @@ func TestReplayResourceLimits(t *testing.T) {
 			MaxShaderSourceBytes: 2 * len(userShader),
 		})
 		var shaderChurn enc
-		shaderChurn.header(Header{})
+		shaderChurn.startBatch()
 		shaderChurn.u8(opNewShader)
 		shaderChurn.u32(1)
 		shaderChurn.u32(graphics.ShaderSrcImageCount)
 		shaderChurn.bytes([]byte(userShader))
 		shaderChurn.u8(opDisposeShader)
 		shaderChurn.u32(1)
+		shaderChurn.finishBatch()
 
 		var shaderLoop enc
-		shaderLoop.header(Header{})
+		shaderLoop.startBatch()
 		for range 5 {
 			shaderLoop.u8(opNewShader)
 			shaderLoop.u32(1)
@@ -1361,7 +1386,7 @@ func TestReplayResourceLimits(t *testing.T) {
 			shaderLoop.u8(opDisposeShader)
 			shaderLoop.u32(1)
 		}
-		if _, err := r.Replay(g, shaderLoop.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&shaderLoop, Header{}), nil); err == nil {
 			t.Fatal("single-Replay shader churn exceeding MaxShaders succeeded, want error")
 		}
 		_, peakShaders, _ := g.PeakPinned()
@@ -1404,15 +1429,15 @@ func TestReplayResourceLimits(t *testing.T) {
 		rTiny := NewReplayer()
 		rTiny.SetLimits(Limits{MaxPixels: 256})
 		var s16 enc
-		s16.header(Header{Screen: 1, Width: 16, Height: 16})
-		if _, _, err := rTiny.ScreenSize(s16.b, g.MaxImageSize()); err == nil {
+		s16.startBatch()
+		if _, _, err := rTiny.ScreenSize(v2Batch(&s16, Header{Screen: 1, Width: 16, Height: 16}), g.MaxImageSize()); err == nil {
 			t.Fatal("ScreenSize accepted 16x16 screen (32x32=1024 backing px) under MaxPixels=256")
 		}
 
 		// Overflow safety: MaxInt32 x MaxInt32 with maxImageSize=0 must return error cleanly.
 		var overflowScreen enc
-		overflowScreen.header(Header{Screen: 1, Width: math.MaxInt32, Height: math.MaxInt32})
-		if _, _, err := rTiny.ScreenSize(overflowScreen.b, 0); err == nil {
+		overflowScreen.startBatch()
+		if _, _, err := rTiny.ScreenSize(v2Batch(&overflowScreen, Header{Screen: 1, Width: math.MaxInt32, Height: math.MaxInt32}), 0); err == nil {
 			t.Fatal("ScreenSize accepted MaxInt32xMaxInt32 with maxImageSize=0")
 		}
 
@@ -1421,37 +1446,40 @@ func TestReplayResourceLimits(t *testing.T) {
 
 		// Non-multiple-of-16 maxImageSize: logical 96x16 <= 100, but rounded backing 112x32 > 100.
 		var nonMult16 enc
-		nonMult16.header(Header{Screen: 1, Width: 96, Height: 16})
-		if _, _, err := r.ScreenSize(nonMult16.b, 100); err == nil {
+		nonMult16.startBatch()
+		if _, _, err := r.ScreenSize(v2Batch(&nonMult16, Header{Screen: 1, Width: 96, Height: 16}), 100); err == nil {
 			t.Fatal("ScreenSize accepted 96x16 screen whose rounded backing width 112 exceeds maxImageSize 100")
 		}
 
 		// Oversize screen exceeding MaxPixels rejected by preflight and by Replay.
 		var bigScreen enc
-		bigScreen.header(Header{Screen: 1, Width: 64, Height: 64})
+		bigScreen.startBatch()
 		bigScreen.u8(opNewScreenImage)
+		bigScreen.u32(1) // surfaceID
 		bigScreen.u32(1)
 		bigScreen.u32(64)
 		bigScreen.u32(64)
-		if _, _, err := r.ScreenSize(bigScreen.b, g.MaxImageSize()); err == nil {
+		bigScreenB := v2Batch(&bigScreen, Header{Screen: 1, Width: 64, Height: 64})
+		if _, _, err := r.ScreenSize(bigScreenB, g.MaxImageSize()); err == nil {
 			t.Fatal("ScreenSize accepted screen exceeding MaxPixels")
 		}
 		bigTarget := newTargetForSize(g, 64, 64)
-		if _, err := r.Replay(g, bigScreen.b, bigTarget); err == nil {
+		if _, err := r.Replay(g, bigScreenB, bigTarget); err == nil {
 			t.Fatal("Replay accepted screen exceeding MaxPixels when preflight was skipped")
 		}
 		bigTarget.Image.Dispose()
 
 		// Oversize screen exceeding device maxImageSize rejected by preflight and by Replay.
 		var hugeScreen enc
-		hugeScreen.header(Header{Screen: 1, Width: fakedriver.MaxImageSize + 1, Height: 1})
-		if _, _, err := r.ScreenSize(hugeScreen.b, g.MaxImageSize()); err == nil {
+		hugeScreen.startBatch()
+		hugeScreenB := v2Batch(&hugeScreen, Header{Screen: 1, Width: fakedriver.MaxImageSize + 1, Height: 1})
+		if _, _, err := r.ScreenSize(hugeScreenB, g.MaxImageSize()); err == nil {
 			t.Fatal("ScreenSize accepted screen exceeding maxImageSize")
 		}
 		rHuge := NewReplayer()
 		rHuge.SetLimits(Limits{MaxPixels: 1 << 30})
 		fakeBigTarget := &Target{Image: g.NewTarget(16, 16), Width: fakedriver.MaxImageSize + 1, Height: 1, InternalWidth: fakedriver.MaxImageSize + 16, InternalHeight: 16}
-		if _, err := rHuge.Replay(g, hugeScreen.b, fakeBigTarget); err == nil {
+		if _, err := rHuge.Replay(g, hugeScreenB, fakeBigTarget); err == nil {
 			t.Fatal("Replay accepted screen exceeding g.MaxImageSize()")
 		}
 		fakeBigTarget.Image.Dispose()
@@ -1459,8 +1487,9 @@ func TestReplayResourceLimits(t *testing.T) {
 		// Invalid Target (InternalWidth < Width) rejected by Replay.
 		badTarget := &Target{Image: g.NewTarget(16, 16), Width: 32, Height: 32, InternalWidth: 16, InternalHeight: 32}
 		var okBatch enc
-		okBatch.header(Header{Screen: 1, Width: 32, Height: 32})
+		okBatch.startBatch()
 		okBatch.u8(opNewScreenImage)
+		okBatch.u32(1) // surfaceID
 		okBatch.u32(1)
 		okBatch.u32(32)
 		okBatch.u32(32)
@@ -1469,49 +1498,51 @@ func TestReplayResourceLimits(t *testing.T) {
 		okBatch.u32(32)
 		okBatch.u32(32)
 		okBatch.u8(0)
-		if _, err := r.Replay(g, okBatch.b, badTarget); err == nil {
+		okBatchB := v2Batch(&okBatch, Header{Screen: 1, Width: 32, Height: 32})
+		if _, err := r.Replay(g, okBatchB, badTarget); err == nil {
 			t.Fatal("Replay accepted Target with InternalWidth < Width")
 		}
 		badTarget.Image.Dispose()
 
 		// Screen (32x32 -> 48x48 = 2304 px) + offscreen image (32x32 = 1024 px) fits exactly.
-		w, h, err := r.ScreenSize(okBatch.b, g.MaxImageSize())
+		w, h, err := r.ScreenSize(okBatchB, g.MaxImageSize())
 		if err != nil || w != 32 || h != 32 {
 			t.Fatalf("ScreenSize(32x32) = (%d, %d, %v), want (32, 32, nil)", w, h, err)
 		}
 		t32 := newTargetForSize(g, 32, 32)
-		if _, err := r.Replay(g, okBatch.b, t32); err != nil {
+		if _, err := r.Replay(g, okBatchB, t32); err != nil {
 			t.Fatalf("Replay(32x32 screen + 32x32 image) failed: %v", err)
 		}
 
 		// End-of-batch header claiming an unknown screen ID must be rejected.
 		var badHeader enc
-		badHeader.header(Header{Screen: 99, Width: 32, Height: 32})
-		if _, err := r.Replay(g, badHeader.b, t32); err == nil {
+		badHeader.startBatch()
+		if _, err := r.Replay(g, v2Batch(&badHeader, Header{Screen: 99, Width: 32, Height: 32}), t32); err == nil {
 			t.Fatal("Replay accepted header naming an inactive screen ID")
 		}
 
 		// opPresent targeting an offscreen image ID must be rejected.
 		var badPresent enc
-		badPresent.header(Header{Screen: 1, Width: 32, Height: 32})
+		badPresent.startBatch()
 		badPresent.u8(opPresent)
+		badPresent.u32(1) // surfaceID
 		badPresent.u32(2) // offscreen image, not active screen
 		badPresent.u32(allDamaged)
-		if _, err := r.Replay(g, badPresent.b, t32); err == nil {
+		if _, err := r.Replay(g, v2Batch(&badPresent, Header{Screen: 1, Width: 32, Height: 32}), t32); err == nil {
 			t.Fatal("Replay accepted opPresent on offscreen image ID")
 		}
 
-		// A malformed no-screen batch while screen 1 is still active must NOT drop screen 1's pixel
-		// charge during prefix opNewImage allocations before the end-of-batch header check runs.
+		// A no-screen batch while screen 1 is still active must NOT drop screen 1's pixel
+		// charge during opNewImage allocations.
 		var bogusNoScreen enc
-		bogusNoScreen.header(Header{})
+		bogusNoScreen.startBatch()
 		bogusNoScreen.u8(opNewImage)
 		bogusNoScreen.u32(3)
 		bogusNoScreen.u32(16)
 		bogusNoScreen.u32(16)
 		bogusNoScreen.u8(0)
 		liveBefore, _ := g.Live()
-		if _, err := r.Replay(g, bogusNoScreen.b, nil); err == nil {
+		if _, err := r.Replay(g, v2Batch(&bogusNoScreen, Header{}), nil); err == nil {
 			t.Fatal("Replay accepted no-screen batch allocating past MaxPixels while screen 1 was active")
 		}
 		if liveAfter, _ := g.Live(); liveAfter != liveBefore {
@@ -1520,23 +1551,24 @@ func TestReplayResourceLimits(t *testing.T) {
 
 		// Adding another 16x16 offscreen image pushes screen + offscreen over MaxPixels.
 		var overImg enc
-		overImg.header(Header{Screen: 1, Width: 32, Height: 32})
+		overImg.startBatch()
 		overImg.u8(opNewImage)
 		overImg.u32(3)
 		overImg.u32(16)
 		overImg.u32(16)
 		overImg.u8(0)
-		if _, err := r.Replay(g, overImg.b, t32); err == nil {
+		if _, err := r.Replay(g, v2Batch(&overImg, Header{Screen: 1, Width: 32, Height: 32}), t32); err == nil {
 			t.Fatal("Replay accepted offscreen image pushing screen + images over MaxPixels")
 		}
 		t32.Image.Dispose()
 
 		// Resizing to a smaller screen (16x16 -> 32x32 = 1024 px) frees 1280 px, allowing a 32x32 (1024 px) image.
 		var shrink enc
-		shrink.header(Header{Screen: 4, Width: 16, Height: 16})
+		shrink.startBatch()
 		shrink.u8(opDisposeImage)
 		shrink.u32(1)
 		shrink.u8(opNewScreenImage)
+		shrink.u32(1) // surfaceID
 		shrink.u32(4)
 		shrink.u32(16)
 		shrink.u32(16)
@@ -1545,32 +1577,35 @@ func TestReplayResourceLimits(t *testing.T) {
 		shrink.u32(32)
 		shrink.u32(32)
 		shrink.u8(0)
-		w, h, err = r.ScreenSize(shrink.b, g.MaxImageSize())
+		shrinkB := v2Batch(&shrink, Header{Screen: 4, Width: 16, Height: 16})
+		w, h, err = r.ScreenSize(shrinkB, g.MaxImageSize())
 		if err != nil || w != 16 || h != 16 {
 			t.Fatalf("ScreenSize(16x16) = (%d, %d, %v), want (16, 16, nil)", w, h, err)
 		}
 		t16 := newTargetForSize(g, 16, 16)
-		if _, err := r.Replay(g, shrink.b, t16); err != nil {
+		if _, err := r.Replay(g, shrinkB, t16); err != nil {
 			t.Fatalf("Replay after shrinking screen failed: %v", err)
 		}
 
 		// Create a second screen ID 6 of the same size (16x16) WITHOUT disposing screen 4: screen 4
 		// remains live and same-sized, yet inactive, so opPresent on screen 4 must be rejected.
 		var replaceLive enc
-		replaceLive.header(Header{Screen: 6, Width: 16, Height: 16})
+		replaceLive.startBatch()
 		replaceLive.u8(opNewScreenImage)
+		replaceLive.u32(1) // surfaceID
 		replaceLive.u32(6)
 		replaceLive.u32(16)
 		replaceLive.u32(16)
-		if _, err := r.Replay(g, replaceLive.b, t16); err != nil {
+		if _, err := r.Replay(g, v2Batch(&replaceLive, Header{Screen: 6, Width: 16, Height: 16}), t16); err != nil {
 			t.Fatalf("creating replacement screen 6 failed: %v", err)
 		}
 		var inactivePresent enc
-		inactivePresent.header(Header{Screen: 6, Width: 16, Height: 16})
+		inactivePresent.startBatch()
 		inactivePresent.u8(opPresent)
+		inactivePresent.u32(1) // surfaceID
 		inactivePresent.u32(4) // still live and 16x16, but no longer activeScreenID
 		inactivePresent.u32(allDamaged)
-		if _, err := r.Replay(g, inactivePresent.b, t16); err == nil {
+		if _, err := r.Replay(g, v2Batch(&inactivePresent, Header{Screen: 6, Width: 16, Height: 16}), t16); err == nil {
 			t.Fatal("Replay accepted opPresent on still-live inactive screen ID of matching size")
 		}
 		t16.Image.Dispose()
@@ -1694,8 +1729,9 @@ func TestReplayZeroCountDrawWithoutSetVertices(t *testing.T) {
 
 	// Setup screen and shader, but emit NO SetVertices.
 	var setup enc
-	setup.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	setup.startBatch()
 	setup.u8(opNewScreenImage)
+	setup.u32(1) // surfaceID
 	setup.u32(1)
 	setup.u32(screenW)
 	setup.u32(screenH)
@@ -1703,15 +1739,15 @@ func TestReplayZeroCountDrawWithoutSetVertices(t *testing.T) {
 	setup.u32(2)
 	setup.u32(uint32(prog.TextureCount))
 	setup.bytes(prog.Source)
-	if _, err := r.Replay(drv, setup.b, target); err != nil {
+	if _, err := r.Replay(drv, v2Batch(&setup, Header{Screen: 1, Width: screenW, Height: screenH}), target); err != nil {
 		t.Fatal(err)
 	}
 
 	// Valid all-zero-count draw without SetVertices must short-circuit without calling DrawTriangles.
 	var zeroDraw enc
-	zeroDraw.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	zeroDraw.startBatch()
 	encodeTestShaderAndDraw(t, &zeroDraw, false, image.Rect(0, 0, 10, 10), 0)
-	res, err := r.Replay(drv, zeroDraw.b, target)
+	res, err := r.Replay(drv, v2Batch(&zeroDraw, Header{Screen: 1, Width: screenW, Height: screenH}), target)
 	if err != nil {
 		t.Fatalf("valid zero-count draw failed: %v", err)
 	}
@@ -1721,17 +1757,17 @@ func TestReplayZeroCountDrawWithoutSetVertices(t *testing.T) {
 
 	// Invalid all-zero-count draw (out-of-bounds scissor) must still be rejected.
 	var badZeroDraw enc
-	badZeroDraw.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	badZeroDraw.startBatch()
 	encodeTestShaderAndDraw(t, &badZeroDraw, false, image.Rect(screenW+1, 0, screenW+5, 5), 0)
-	if _, err := r.Replay(drv, badZeroDraw.b, target); err == nil {
+	if _, err := r.Replay(drv, v2Batch(&badZeroDraw, Header{Screen: 1, Width: screenW, Height: screenH}), target); err == nil {
 		t.Fatal("invalid zero-count draw with out-of-bounds scissor was accepted")
 	}
 
 	// Non-zero-count draw without SetVertices must be rejected.
 	var posDraw enc
-	posDraw.header(Header{Screen: 1, Width: screenW, Height: screenH})
+	posDraw.startBatch()
 	encodeTestShaderAndDraw(t, &posDraw, false, image.Rect(0, 0, 10, 10), 6)
-	if _, err := r.Replay(drv, posDraw.b, target); err == nil {
+	if _, err := r.Replay(drv, v2Batch(&posDraw, Header{Screen: 1, Width: screenW, Height: screenH}), target); err == nil {
 		t.Fatal("non-zero-count draw without SetVertices was accepted")
 	}
 }
@@ -1924,10 +1960,10 @@ func TestSetDamageCoalescedAndOffscreenSchedules(t *testing.T) {
 	}
 
 	// No damage state may be left behind or growing.
-	g.damageM.Lock()
-	leftLen, leftCap := len(g.damage), cap(g.damage)
-	leftFlags := g.damaged || g.damageAll || g.pendingKept
-	g.damageM.Unlock()
+	surf.damageM.Lock()
+	leftLen, leftCap := len(surf.damage), cap(surf.damage)
+	leftFlags := surf.damaged || surf.damageAll || surf.pendingKept
+	surf.damageM.Unlock()
 	if leftLen != 0 || leftCap > 64 || leftFlags {
 		t.Errorf("residual damage state after final flushes: len=%d cap=%d flags=%v", leftLen, leftCap, leftFlags)
 	}
@@ -2028,13 +2064,13 @@ func TestClearImageMultiStripAndFailureSafety(t *testing.T) {
 		drv := &failingWriteDriver{Graphics: fakedriver.New(), err: errors.New("upload failed")}
 		r := NewReplayer()
 		var e enc
-		e.header(Header{})
+		e.startBatch()
 		e.u8(opNewImage)
 		e.u32(1)
 		e.u32(16)
 		e.u32(16)
 		e.u8(0)
-		if _, err := r.Replay(drv, e.b, nil); err == nil {
+		if _, err := r.Replay(drv, v2Batch(&e, Header{}), nil); err == nil {
 			t.Fatal("opNewImage with failing clear succeeded, want error")
 		}
 		if imgs, shaders := drv.Live(); imgs != 0 || shaders != 0 {
@@ -2049,13 +2085,13 @@ func TestClearImageMultiStripAndFailureSafety(t *testing.T) {
 		drv := &failingWriteDriver{Graphics: fakedriver.New(), panicMsg: "driver boom"}
 		r := NewReplayer()
 		var e enc
-		e.header(Header{})
+		e.startBatch()
 		e.u8(opNewImage)
 		e.u32(1)
 		e.u32(16)
 		e.u32(16)
 		e.u8(0)
-		if _, err := r.Replay(drv, e.b, nil); err == nil {
+		if _, err := r.Replay(drv, v2Batch(&e, Header{}), nil); err == nil {
 			t.Fatal("opNewImage with panicking clear succeeded, want recovered error")
 		}
 		if imgs, shaders := drv.Live(); imgs != 0 || shaders != 0 {
@@ -2214,7 +2250,7 @@ func TestReplayerRetireConcurrent(t *testing.T) {
 	g := fakedriver.New()
 	r := NewReplayer()
 	var batch enc
-	batch.header(Header{})
+	batch.startBatch()
 	batch.u8(opNewImage)
 	batch.u32(1)
 	batch.u32(16)
@@ -2222,6 +2258,7 @@ func TestReplayerRetireConcurrent(t *testing.T) {
 	batch.u8(0)
 	batch.u8(opDisposeImage)
 	batch.u32(1)
+	batch.finishBatch()
 
 	done := make(chan struct{})
 	var wg sync.WaitGroup
@@ -2266,7 +2303,7 @@ fn fragment(v: Vertex) -> vec4f { return v.color * u.Data[0]; }
 	}
 
 	var e enc
-	e.header(Header{})
+	e.startBatch()
 	e.u8(opNewShader)
 	e.u32(1)
 	e.u32(graphics.ShaderSrcImageCount)
@@ -2275,7 +2312,7 @@ fn fragment(v: Vertex) -> vec4f { return v.color * u.Data[0]; }
 	g := fakedriver.New()
 	r := NewReplayer()
 	defer r.Dispose()
-	if _, err := r.Replay(g, e.b, nil); err == nil {
+	if _, err := r.Replay(g, v2Batch(&e, Header{}), nil); err == nil {
 		t.Fatal("Replay accepted shader with 16,400-byte user uniform block, want error")
 	}
 	if _, shaders := g.Live(); shaders != 0 {
@@ -2345,7 +2382,8 @@ fn fragment(v: Fragment3D) -> vec4f { return v.color; }
 func FuzzReplay(f *testing.F) {
 	f.Add(encode(f))
 	var e enc
-	e.header(Header{})
+	e.startBatch()
+	e.finishBatch()
 	f.Add(e.b)
 	f.Fuzz(func(t *testing.T, b []byte) {
 		_ = replayChecked(t, b)

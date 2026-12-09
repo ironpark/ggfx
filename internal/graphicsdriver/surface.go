@@ -92,6 +92,7 @@ type SurfaceDescriptor struct {
 	Wayland     WaylandSurface
 	GLPresenter GLPresenter
 	Canvas      Canvas
+	RemoteID    uint32
 }
 
 // Validate checks that d carries a known Kind and that the handle fields required for that Kind

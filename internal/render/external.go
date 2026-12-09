@@ -15,7 +15,9 @@
 package render
 
 import (
+	"cmp"
 	"errors"
+	"slices"
 
 	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
@@ -46,6 +48,21 @@ func SetDriver(g graphicsdriver.Graphics, lib GraphicsLibrary) error {
 // its target; what f draws to it replaces what this side knew of its pixels and its mipmaps. It
 // must be called inside a frame.
 func DrawExternally(dst *Image, f func(g graphicsdriver.Graphics, target *atlas.ExternalTarget) error) error {
+	if dst == nil {
+		return DrawExternallyMulti(nil, func(g graphicsdriver.Graphics, _ []*atlas.ExternalTarget) error {
+			return f(g, nil)
+		})
+	}
+	return DrawExternallyMulti([]*Image{dst}, func(g graphicsdriver.Graphics, targets []*atlas.ExternalTarget) error {
+		return f(g, targets[0])
+	})
+}
+
+// DrawExternallyMulti runs f on the render thread with the driver and multiple distinct unmanaged
+// RGBA8 destination images. It acquires lifecycleM.RLock followed by each destination's mu in
+// ascending Image.id order (matching Image.DrawQuads) to avoid AB-BA deadlocks, flushes pending
+// CPU pixel caches beforehand, and invalidates all caches and mipmaps afterward.
+func DrawExternallyMulti(dsts []*Image, f func(g graphicsdriver.Graphics, targets []*atlas.ExternalTarget) error) error {
 	// Acquire lifecycleM.RLock outside dst.mu to preserve the lock hierarchy
 	// (lifecycleM -> img.mu) and serialize against Terminate closing/clearing driver.
 	lifecycleM.RLock()
@@ -58,27 +75,58 @@ func DrawExternally(dst *Image, f func(g graphicsdriver.Graphics, target *atlas.
 		return errors.New("render: DrawExternally is called before graphics driver is ready")
 	}
 	g := driver
-	if dst == nil {
-		return atlas.DrawExternally(g, nil, f)
+	if len(dsts) == 0 {
+		return atlas.DrawExternallyMulti(g, nil, f)
 	}
-	if dst.format != graphicsdriver.PixelFormatRGBA8 {
-		return errors.New("render: DrawExternally draws to an RGBA image alone")
+	for _, dst := range dsts {
+		if dst == nil {
+			return errors.New("render: DrawExternallyMulti destination image is nil")
+		}
+		if dst.format != graphicsdriver.PixelFormatRGBA8 {
+			return errors.New("render: DrawExternally draws to an RGBA image alone")
+		}
 	}
-	// Pixels written to dst but not yet to the GPU go first, as for any draw.
-	dst.mu.Lock()
-	defer dst.mu.Unlock()
-	if dst.disposed.Load() {
-		return errors.New("render: destination image is disposed")
+
+	// Lock destinations in strictly ascending Image.id order to match Image.DrawQuads and prevent
+	// both AB-BA and self-deadlock on duplicate destinations.
+	sorted := slices.Clone(dsts)
+	slices.SortFunc(sorted, func(a, b *Image) int { return cmp.Compare(a.id, b.id) })
+	for i := 1; i < len(sorted); i++ {
+		if sorted[i] == sorted[i-1] {
+			return errors.New("render: DrawExternallyMulti duplicate destination image")
+		}
 	}
-	dst.cache.writeBackPixelsIfNeeded(dst.img)
+	for _, dst := range sorted {
+		dst.mu.Lock()
+	}
 	defer func() {
-		// Invalidate CPU pixel cache and mipmaps regardless of whether atlas.DrawExternally
-		// succeeded or failed, since f may have partially mutated dst.
-		dst.cache.reset()
-		dst.markLevelsDirty()
+		for _, dst := range slices.Backward(sorted) {
+			dst.mu.Unlock()
+		}
+	}()
+	for _, dst := range sorted {
+		if dst.disposed.Load() {
+			return errors.New("render: destination image is disposed")
+		}
+	}
+	// Pixels written to each dst but not yet to the GPU go first, as for any draw.
+	for _, dst := range sorted {
+		dst.cache.writeBackPixelsBeforeReset(dst.img)
+	}
+	defer func() {
+		// Invalidate CPU pixel cache and mipmaps regardless of whether atlas.DrawExternallyMulti
+		// succeeded or failed, since f may have partially mutated any dst.
+		for _, dst := range sorted {
+			dst.cache.reset()
+			dst.markLevelsDirty()
+		}
 	}()
 
-	return atlas.DrawExternally(g, dst.img, f)
+	atlasDsts := make([]*atlas.Image, len(dsts))
+	for i, dst := range dsts {
+		atlasDsts[i] = dst.img
+	}
+	return atlas.DrawExternallyMulti(g, atlasDsts, f)
 }
 
 // DriverLimits returns the largest image the driver makes, and whether it makes A8 images,

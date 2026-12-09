@@ -31,29 +31,33 @@
 //	"GGFI" | version u16 | color space u8 | flags u8 (1: FlipsY, 2: A8 images) | max image size u32
 //
 // The app then sends batches, one for each frame it ends and one before each read of pixels. A
-// batch is a header of 20 bytes and operations up to its end:
+// batch is a fixed 20-byte header, a stream of operations, and a screen trailer:
 //
-//	"GGFX" | version u16 | reserved u16 (0) | screen id u32 | screen width u32 | screen height u32
+//	Header:  "GGFX" | version u16 | reserved 14 bytes (0)
+//	Ops:     ...
+//	Trailer: N × (surface id u32 | screen id u32 | width u32 | height u32) | N u32 | "GGSC"
 //
-// The screen fields are the app's screen as of the end of the batch, all 0 when it has none, so
-// that the viewer can give the replay a target of that size before it runs. Each operation is
-// an opcode byte and its fields:
+// The trailer lists every surface referenced by the batch (sorted strictly ascending by non-zero
+// surface id), with its active screen id and logical size as of the end of the batch. Background
+// batches have N = 0; untouched sibling surfaces are omitted so the viewer neither locks nor
+// flushes idle window targets. Each operation is an opcode byte and its fields:
 //
-//	1 SetVertices      vertices (float32 array), indices (uint32 array)
-//	2 NewImage         id, width u32, height u32, format u8
-//	3 NewScreenImage   id, width u32, height u32
-//	4 DisposeImage     id
-//	5 NewShader        id, texture count u32, source (byte array: the shader's own source,
-//	                   without the prelude; the viewer compiles it again, as the IR has no wire form)
-//	6 DisposeShader    id
-//	7 WritePixels      image id, count u32, count × (rectangle, pixels byte array)
-//	8 DrawTriangles    dst id, 4 × source id, shader id, count u32, count × (rectangle, index
-//	                   count u32), index offset u32, 6 × blend u8 (source RGB, source alpha,
-//	                   destination RGB, destination alpha factors, RGB and alpha operations),
-//	                   internal uniform version u64, user uniform version u64, uniforms
-//	                   (uint32 array)
-//	9 Present          screen id, count u32, count × rectangle: what changed; a count of
-//	                   0xffffffff is all of the screen
+//	1  SetVertices      vertices (float32 array), indices (uint32 array)
+//	2  NewImage         id, width u32, height u32, format u8
+//	3  NewScreenImage   surface id, id, width u32, height u32
+//	4  DisposeImage     id
+//	5  NewShader        id, texture count u32, source (byte array: the shader's own source,
+//	                    without the prelude; the viewer compiles it again, as the IR has no wire form)
+//	6  DisposeShader    id
+//	7  WritePixels      image id, count u32, count × (rectangle, pixels byte array)
+//	8  DrawTriangles    dst id, 4 × source id, shader id, count u32, count × (rectangle, index
+//	                    count u32), index offset u32, 6 × blend u8 (source RGB, source alpha,
+//	                    destination RGB, destination alpha factors, RGB and alpha operations),
+//	                    internal uniform version u64, user uniform version u64, uniforms
+//	                    (uint32 array)
+//	9  Present          surface id, screen id, count u32, count × rectangle: what changed; a count
+//	                    of 0xffffffff is all of the screen
+//	10 DisposeSurface   surface id
 //
 // Begin and End are not sent: the replay runs inside a command batch of the viewer's own, and the
 // end of a frame is the end of a batch.

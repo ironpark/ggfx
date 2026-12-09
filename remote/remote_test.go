@@ -46,7 +46,7 @@ type viewer struct {
 	mu         sync.Mutex
 	g          *fakedriver.Graphics
 	r          *rd.Replayer
-	target     *rd.Target
+	targets    map[uint32]*rd.Target
 	batches    int
 	present    int
 	lastDamage []image.Rectangle
@@ -54,15 +54,28 @@ type viewer struct {
 	err        error
 }
 
-func (v *viewer) replay(batch []byte) (rd.Result, error) {
-	h, err := rd.ParseHeader(batch)
+func (v *viewer) replay(batch []byte) (rd.MultiResult, error) {
+	screens, _, err := rd.ParseBatch(batch)
 	if err != nil {
-		return rd.Result{}, err
+		return rd.MultiResult{}, err
 	}
-	if h.Screen != 0 && (v.target == nil || v.target.Width != h.Width || v.target.Height != h.Height) {
-		v.target = &rd.Target{Image: v.g.NewTarget(h.Width, h.Height), Width: h.Width, Height: h.Height, InternalWidth: h.Width, InternalHeight: h.Height}
+	if v.targets == nil {
+		v.targets = map[uint32]*rd.Target{}
 	}
-	return v.r.Replay(v.g, batch, v.target)
+	batchTargets := make(map[uint32]*rd.Target, len(screens))
+	for _, sd := range screens {
+		t := v.targets[sd.SurfaceID]
+		if t == nil || t.Width != sd.Width || t.Height != sd.Height {
+			t = &rd.Target{Image: v.g.NewTarget(sd.Width, sd.Height), Width: sd.Width, Height: sd.Height, InternalWidth: sd.Width, InternalHeight: sd.Height}
+			v.targets[sd.SurfaceID] = t
+		}
+		batchTargets[sd.SurfaceID] = t
+	}
+	res, err := v.r.ReplayMulti(v.g, batch, batchTargets)
+	for _, id := range res.Disposed {
+		delete(v.targets, id)
+	}
+	return res, err
 }
 
 func (v *viewer) Send(batch []byte, present bool) error {
@@ -85,8 +98,8 @@ func (v *viewer) Send(batch []byte, present bool) error {
 		v.err = err
 		return err
 	}
-	if present {
-		v.lastDamage = slices.Clone(res.Damage)
+	if present && len(res.Presents) > 0 {
+		v.lastDamage = slices.Clone(res.Presents[len(res.Presents)-1].Damage)
 	}
 	return nil
 }
@@ -97,7 +110,7 @@ func (v *viewer) ReadPixels(batch []byte, id uint32, regions []image.Rectangle, 
 	if _, err := v.replay(batch); err != nil {
 		return err
 	}
-	return v.r.ReadPixels(id, regions, dsts, v.target)
+	return v.r.ReadPixelsMulti(id, regions, dsts, v.targets)
 }
 
 func (v *viewer) setOnSend(fn func(present bool) error) {

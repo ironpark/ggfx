@@ -27,16 +27,39 @@ import (
 // operation of an intermediate flush: it may set vertices of its own, as no command of the queue
 // runs after it in that batch.
 func RunExternal(graphicsDriver graphicsdriver.Graphics, dst *Image, f func(graphicsdriver.Graphics, graphicsdriver.Image) error) error {
-	if dst != nil {
-		dst.flushBufferedWritePixels()
+	if dst == nil {
+		return RunExternalMulti(graphicsDriver, nil, func(g graphicsdriver.Graphics, _ []graphicsdriver.Image) error {
+			return f(g, nil)
+		})
+	}
+	return RunExternalMulti(graphicsDriver, []*Image{dst}, func(g graphicsdriver.Graphics, imgs []graphicsdriver.Image) error {
+		return f(g, imgs[0])
+	})
+}
+
+// RunExternalMulti is like RunExternal for multiple destination images in one command-queue flush.
+// Each non-nil entry in dsts has its buffered pixel writes flushed ahead of f, is verified to be
+// live on the render thread, and has its driver image passed at the same index in imgs.
+func RunExternalMulti(graphicsDriver graphicsdriver.Graphics, dsts []*Image, f func(graphicsdriver.Graphics, []graphicsdriver.Image) error) error {
+	for _, dst := range dsts {
+		if dst != nil {
+			dst.flushBufferedWritePixels()
+		}
 	}
 	return theCommandQueueManager.flushWithBorrowed(graphicsDriver, func(g graphicsdriver.Graphics) error {
-		if dst == nil {
+		if len(dsts) == 0 {
 			return f(g, nil)
 		}
-		if dst.state != proxyLive || dst.image == nil {
-			return fmt.Errorf("%w: run-external dst image is not live", ErrInvalidProxyState)
+		imgs := make([]graphicsdriver.Image, len(dsts))
+		for i, dst := range dsts {
+			if dst == nil {
+				continue
+			}
+			if dst.state != proxyLive || dst.image == nil {
+				return fmt.Errorf("%w: run-external dst image is not live", ErrInvalidProxyState)
+			}
+			imgs[i] = dst.image
 		}
-		return f(g, dst.image)
+		return f(g, imgs)
 	})
 }

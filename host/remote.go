@@ -16,12 +16,15 @@ package host
 
 import "github.com/ironpark/ggfx/internal/graphicsdriver"
 
-// RemoteTarget is the target of a surface of the remote driver: the window of the viewer an app
-// installed with ggfx/remote draws to. Such an app has one surface.
-type RemoteTarget struct{}
+// RemoteTarget is the target of a surface of the remote driver: a window of the viewer an app
+// installed with ggfx/remote draws to. ID identifies the surface (0 defaults to 1).
+type RemoteTarget struct {
+	ID uint32
+}
 
-func (RemoteTarget) surfaceDescriptor() graphicsdriver.SurfaceDescriptor {
+func (t RemoteTarget) surfaceDescriptor() graphicsdriver.SurfaceDescriptor {
 	return graphicsdriver.SurfaceDescriptor{
-		Kind: graphicsdriver.SurfaceKindRemote,
+		Kind:     graphicsdriver.SurfaceKindRemote,
+		RemoteID: t.ID,
 	}
 }

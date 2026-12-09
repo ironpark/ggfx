@@ -37,6 +37,19 @@ type ExternalTarget struct {
 // nil or an image off the atlas, which stays where it is: a page would move it under f's draws.
 // It must be called inside a frame.
 func DrawExternally(graphicsDriver graphicsdriver.Graphics, dst *Image, f func(g graphicsdriver.Graphics, target *ExternalTarget) error) error {
+	if dst == nil {
+		return DrawExternallyMulti(graphicsDriver, nil, func(g graphicsdriver.Graphics, _ []*ExternalTarget) error {
+			return f(g, nil)
+		})
+	}
+	return DrawExternallyMulti(graphicsDriver, []*Image{dst}, func(g graphicsdriver.Graphics, targets []*ExternalTarget) error {
+		return f(g, targets[0])
+	})
+}
+
+// DrawExternallyMulti is like DrawExternally for multiple unmanaged destination images in one
+// render-thread command-queue flush. targets matches dsts index-for-index.
+func DrawExternallyMulti(graphicsDriver graphicsdriver.Graphics, dsts []*Image, f func(g graphicsdriver.Graphics, targets []*ExternalTarget) error) error {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 
@@ -45,23 +58,40 @@ func DrawExternally(graphicsDriver graphicsdriver.Graphics, dst *Image, f func(g
 	}
 	flushDeferred()
 
-	var b *graphicscommand.Image
-	var origin image.Point
-	var w, h int
-	if dst != nil {
-		if dst.imageType != ImageTypeUnmanaged {
+	if len(dsts) == 0 {
+		return graphicscommand.RunExternalMulti(graphicsDriver, nil, func(g graphicsdriver.Graphics, _ []graphicsdriver.Image) error {
+			return f(g, nil)
+		})
+	}
+
+	for _, dst := range dsts {
+		if dst != nil && dst.imageType != ImageTypeUnmanaged {
 			return errors.New("atlas: DrawExternally draws to an unmanaged image alone")
+		}
+	}
+	backends := make([]*graphicscommand.Image, len(dsts))
+	origins := make([]image.Point, len(dsts))
+	ws := make([]int, len(dsts))
+	hs := make([]int, len(dsts))
+	for i, dst := range dsts {
+		if dst == nil {
+			continue
 		}
 		// Allocated now if it is not yet, as a draw to it would be.
 		dst.ensureIsolatedFromSource(nil)
-		b = dst.backend.backendImage
-		origin = dst.regionWithPadding().Min
-		w, h = b.InternalSize()
+		b := dst.backend.backendImage
+		backends[i] = b
+		origins[i] = dst.regionWithPadding().Min
+		ws[i], hs[i] = b.InternalSize()
 	}
-	return graphicscommand.RunExternal(graphicsDriver, b, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
-		if img == nil {
-			return f(g, nil)
+	return graphicscommand.RunExternalMulti(graphicsDriver, backends, func(g graphicsdriver.Graphics, imgs []graphicsdriver.Image) error {
+		targets := make([]*ExternalTarget, len(imgs))
+		for i, img := range imgs {
+			if img == nil {
+				continue
+			}
+			targets[i] = &ExternalTarget{Image: img, Origin: origins[i], InternalWidth: ws[i], InternalHeight: hs[i]}
 		}
-		return f(g, &ExternalTarget{Image: img, Origin: origin, InternalWidth: w, InternalHeight: h})
+		return f(g, targets)
 	})
 }

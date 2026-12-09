@@ -25,7 +25,7 @@ import (
 )
 
 // Version is the version of the wire format the package doc describes.
-const Version = 1
+const Version = 2
 
 // The operations of a batch.
 const (
@@ -38,21 +38,37 @@ const (
 	opWritePixels
 	opDrawTriangles
 	opPresent
+	opDisposeSurface
 )
 
 const (
-	batchMagic = "GGFX"
-	infoMagic  = "GGFI"
+	batchMagic   = "GGFX"
+	infoMagic    = "GGFI"
+	trailerMagic = "GGSC"
 
-	// HeaderSize is the size of a batch's header.
+	// HeaderSize is the size of a batch's fixed header.
 	HeaderSize = 20
 
 	// InfoSize is the size of an encoded Info.
 	InfoSize = 12
 
+	screenHeaderSize  = 16
+	trailerFooterSize = 8 // uint32 screenCount + 4-byte trailerMagic
+
 	// allDamaged is the damage count of a present that changed all of the screen.
 	allDamaged = math.MaxUint32
 )
+
+// ErrMultiSurface reports that a single-surface helper was given a batch referencing more than
+// one surface.
+var ErrMultiSurface = errors.New("remote: batch references multiple surfaces")
+
+// ScreenDesc describes one surface's active screen image referenced by a batch.
+type ScreenDesc struct {
+	SurfaceID     uint32
+	ScreenID      uint32
+	Width, Height int
+}
 
 // Info is what the viewer's driver answers to the queries an app's driver is asked, so that the
 // app draws as it would on that driver: which way a projection goes, how large an image can be,
@@ -134,36 +150,88 @@ type Header struct {
 	Width, Height int
 }
 
-// ParseHeader returns the header of batch. It returns a *VersionError for a batch of another
-// version of the format. ParseHeader performs wire-format validation only and does not check
-// device MaxImageSize or Replayer resource limits; viewers should call (*Replayer).ScreenSize
-// before allocating a screen target.
-func ParseHeader(batch []byte) (Header, error) {
+// ParseBatch validates batch's fixed header and end-of-batch screen trailer, returning the
+// referenced screens (sorted strictly ascending by SurfaceID) and the byte offset where the
+// opcode stream ends. It returns a *VersionError for a batch of another wire version.
+// ParseBatch performs wire-format validation only and does not check device MaxImageSize or
+// Replayer resource limits; viewers should call (*Replayer).ScreenSizes before allocating targets.
+func ParseBatch(batch []byte) (screens []ScreenDesc, opsEnd int, err error) {
 	if len(batch) < 6 || string(batch[:4]) != batchMagic {
-		return Header{}, errors.New("remote: not a batch")
+		return nil, 0, errors.New("remote: not a batch")
 	}
 	if v := int(binary.LittleEndian.Uint16(batch[4:])); v != Version {
-		return Header{}, &VersionError{Got: v, Want: Version}
+		return nil, 0, &VersionError{Got: v, Want: Version}
 	}
-	if len(batch) < HeaderSize {
-		return Header{}, errors.New("remote: the batch's header is cut short")
+	if len(batch) < HeaderSize+trailerFooterSize {
+		return nil, 0, errors.New("remote: the batch's header is cut short")
 	}
-	if binary.LittleEndian.Uint16(batch[6:]) != 0 {
-		return Header{}, errors.New("remote: the batch's reserved header field is not 0")
+	if binary.LittleEndian.Uint16(batch[6:]) != 0 ||
+		binary.LittleEndian.Uint32(batch[8:]) != 0 ||
+		binary.LittleEndian.Uint32(batch[12:]) != 0 ||
+		binary.LittleEndian.Uint32(batch[16:]) != 0 {
+		return nil, 0, errors.New("remote: the batch's reserved header field is not 0")
 	}
-	h := Header{
-		Screen: binary.LittleEndian.Uint32(batch[8:]),
-		Width:  int(binary.LittleEndian.Uint32(batch[12:])),
-		Height: int(binary.LittleEndian.Uint32(batch[16:])),
+	n := len(batch)
+	if string(batch[n-4:]) != trailerMagic {
+		return nil, 0, errors.New("remote: the batch's screen trailer is missing")
 	}
-	if (h.Screen == 0) != (h.Width == 0 && h.Height == 0) || h.Width < 0 || h.Height < 0 ||
-		h.Width > math.MaxInt32 || h.Height > math.MaxInt32 {
-		return Header{}, fmt.Errorf("remote: invalid screen in the batch's header: %d, %dx%d", h.Screen, h.Width, h.Height)
+	count := binary.LittleEndian.Uint32(batch[n-8 : n-4])
+	avail := uint64(n - HeaderSize - trailerFooterSize)
+	if uint64(count)*screenHeaderSize > avail {
+		return nil, 0, errors.New("remote: the batch's screen trailer is cut short")
 	}
-	if h.Screen != 0 && (h.Width == 0 || h.Height == 0) {
-		return Header{}, fmt.Errorf("remote: invalid screen size in the batch's header: %dx%d", h.Width, h.Height)
+	opsEnd = n - trailerFooterSize - int(count)*screenHeaderSize
+	if count == 0 {
+		return nil, opsEnd, nil
 	}
-	return h, nil
+	screens = make([]ScreenDesc, count)
+	var prevSurface uint32
+	for i := range screens {
+		off := opsEnd + i*screenHeaderSize
+		surfaceID := binary.LittleEndian.Uint32(batch[off:])
+		screenID := binary.LittleEndian.Uint32(batch[off+4:])
+		w := int(binary.LittleEndian.Uint32(batch[off+8:]))
+		h := int(binary.LittleEndian.Uint32(batch[off+12:]))
+		if surfaceID == 0 || surfaceID <= prevSurface {
+			return nil, 0, fmt.Errorf("remote: invalid or unsorted surface id %d in screen trailer", surfaceID)
+		}
+		if screenID == 0 || w <= 0 || h <= 0 || w > math.MaxInt32 || h > math.MaxInt32 {
+			return nil, 0, fmt.Errorf("remote: invalid screen in the batch's trailer: surface %d, screen %d, %dx%d", surfaceID, screenID, w, h)
+		}
+		for j := range i {
+			if screens[j].ScreenID == screenID {
+				return nil, 0, fmt.Errorf("remote: duplicate screen id %d in screen trailer", screenID)
+			}
+		}
+		prevSurface = surfaceID
+		screens[i] = ScreenDesc{
+			SurfaceID: surfaceID,
+			ScreenID:  screenID,
+			Width:     w,
+			Height:    h,
+		}
+	}
+	return screens, opsEnd, nil
+}
+
+// ParseHeader returns the single-surface header of batch. It returns ErrMultiSurface if the batch
+// references more than one surface, and a *VersionError for another wire version.
+func ParseHeader(batch []byte) (Header, error) {
+	screens, _, err := ParseBatch(batch)
+	if err != nil {
+		return Header{}, err
+	}
+	if len(screens) == 0 {
+		return Header{}, nil
+	}
+	if len(screens) > 1 {
+		return Header{}, ErrMultiSurface
+	}
+	return Header{
+		Screen: screens[0].ScreenID,
+		Width:  screens[0].Width,
+		Height: screens[0].Height,
+	}, nil
 }
 
 // enc appends to a batch.
@@ -210,25 +278,37 @@ func (e *enc) u32s(v []uint32) {
 	e.bytes(unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), 4*len(v)))
 }
 
-// writeHeader writes h into dst[:HeaderSize] without allocating.
-func writeHeader(dst []byte, h Header) {
+// writeHeader writes the fixed v2 batch header into dst[:HeaderSize] without allocating.
+func writeHeader(dst []byte) {
 	_ = dst[HeaderSize-1]
 	copy(dst[:4], batchMagic)
 	binary.LittleEndian.PutUint16(dst[4:6], Version)
-	binary.LittleEndian.PutUint16(dst[6:8], 0)
-	binary.LittleEndian.PutUint32(dst[8:12], h.Screen)
-	binary.LittleEndian.PutUint32(dst[12:16], uint32(h.Width))
-	binary.LittleEndian.PutUint32(dst[16:20], uint32(h.Height))
+	clear(dst[6:HeaderSize])
 }
 
-// header starts a batch.
-func (e *enc) header(h Header) {
-	e.b = append(e.b[:0], batchMagic...)
-	e.b = binary.LittleEndian.AppendUint16(e.b, Version)
-	e.b = binary.LittleEndian.AppendUint16(e.b, 0)
-	e.u32(h.Screen)
-	e.u32(uint32(h.Width))
-	e.u32(uint32(h.Height))
+// appendTrailer appends the v2 screen trailer to dst and returns the extended slice.
+func appendTrailer(dst []byte, screens []ScreenDesc) []byte {
+	dst = slices.Grow(dst, len(screens)*screenHeaderSize+trailerFooterSize)
+	for _, s := range screens {
+		dst = binary.LittleEndian.AppendUint32(dst, s.SurfaceID)
+		dst = binary.LittleEndian.AppendUint32(dst, s.ScreenID)
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(s.Width))
+		dst = binary.LittleEndian.AppendUint32(dst, uint32(s.Height))
+	}
+	dst = binary.LittleEndian.AppendUint32(dst, uint32(len(screens)))
+	dst = append(dst, trailerMagic...)
+	return dst
+}
+
+// startBatch writes the fixed v2 header into e.b.
+func (e *enc) startBatch() {
+	e.b = slices.Grow(e.b[:0], HeaderSize)[:HeaderSize]
+	writeHeader(e.b)
+}
+
+// finishBatch appends the v2 screen trailer for screens to e.b.
+func (e *enc) finishBatch(screens ...ScreenDesc) {
+	e.b = appendTrailer(e.b, screens)
 }
 
 // errShort is the error of a batch that ends in the middle of an operation.

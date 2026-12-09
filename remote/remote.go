@@ -82,10 +82,10 @@ const (
 //
 //   - MaxImages: maximum number of live image IDs tracked by the Replayer (both offscreen images
 //     and logical screen image IDs) plus disposed offscreen images awaiting retirement.
-//   - MaxPixels: maximum backing pixel area of the active screen target (counted once, via
-//     unmanaged backing size with edge padding rounded up to 16 in [Replayer.ScreenSize] preflight
-//     and using the target's actual internal backing size in [Replayer.Replay]) plus live and
-//     pending-retirement offscreen images.
+//   - MaxPixels: maximum combined backing pixel area of all active screen targets (via unmanaged
+//     backing size with edge padding rounded up to 16 in [Replayer.ScreenSize]/[Replayer.ScreenSizes]
+//     preflight and using each target's actual internal backing size in
+//     [Replayer.Replay]/[Replayer.ReplayMulti]) plus live and pending-retirement offscreen images.
 //   - MaxShaders and MaxShaderSourceBytes: live shaders plus disposed shaders awaiting retirement.
 //     MaxShaderSourceBytes (default 1 MiB) is the total WGSL source bytes across all live and
 //     pending-retirement shaders combined, not a per-shader cap; there is no compile-time deadline
@@ -126,8 +126,21 @@ type VersionError = rd.VersionError
 // Transport carries the app's batches to the viewer. See the methods for what each must do.
 type Transport = rd.Transport
 
-// Result is what a replayed batch did.
+// Result is what a single-surface replayed batch did.
 type Result = rd.Result
+
+// ScreenDesc describes one surface's active screen image referenced by a batch.
+type ScreenDesc = rd.ScreenDesc
+
+// SurfacePresent describes one surface presented by a multi-surface batch.
+type SurfacePresent = rd.SurfacePresent
+
+// MultiResult is what a multi-surface replayed batch did.
+type MultiResult = rd.MultiResult
+
+// ErrMultiSurface reports that a single-surface helper was given a batch referencing more than
+// one surface.
+var ErrMultiSurface = rd.ErrMultiSurface
 
 var (
 	liveReplayersM sync.Mutex
@@ -199,12 +212,21 @@ func LocalInfo() (Info, error) {
 	}, nil
 }
 
+// ScreenSizes parses batch's header and screen trailer and returns every referenced surface's
+// active screen description, sorted by SurfaceID. It performs wire-format validation only and does
+// not check device limits or a [Replayer]'s pixel budget.
+func ScreenSizes(batch []byte) ([]ScreenDesc, error) {
+	screens, _, err := rd.ParseBatch(batch)
+	return screens, err
+}
+
 // ScreenSize parses batch's header and returns the size of the app's screen as of the end of
-// batch, or 0, 0 when the app has none.
+// batch, or 0, 0 when the app has none. It returns [ErrMultiSurface] if batch references more than
+// one surface.
 //
 // ScreenSize performs wire-format validation only and does not check the device's maximum image
 // size or a [Replayer]'s pixel budget. A viewer replaying untrusted apps must use
-// [Replayer.ScreenSize] before allocating a screen target.
+// [Replayer.ScreenSize] or [Replayer.ScreenSizes] before allocating screen targets.
 func ScreenSize(batch []byte) (width, height int, err error) {
 	h, err := rd.ParseHeader(batch)
 	if err != nil {
@@ -271,11 +293,25 @@ func (p *Replayer) Limits() Limits {
 	return p.r.Limits()
 }
 
+// ScreenSizes parses batch's header and screen trailer and validates every referenced screen's
+// size against the local graphics driver's maximum image size and p's remaining live pixel budget.
+// Callers should call this before allocating screen targets for [Replayer.ReplayMulti].
+func (p *Replayer) ScreenSizes(batch []byte) ([]ScreenDesc, error) {
+	maxImageSize, _, err := render.DriverLimits()
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.syncRetireLocked()
+	return p.r.ScreenSizes(batch, maxImageSize)
+}
+
 // ScreenSize parses batch's header and validates its screen size against the local graphics
 // driver's maximum image size and p's remaining live pixel budget (together with p's live and
 // pending-retirement offscreen images, using the target's physical backing size). Callers should
 // call this before allocating a screen image for [Replayer.Replay]. It returns 0, 0, nil when the
-// batch names no screen.
+// batch names no screen, and [ErrMultiSurface] if the batch references more than one surface.
 //
 // Like [LocalInfo], ScreenSize must be called after host.Init (and on desktop OpenGL after
 // host.SetGLContext, on the renderer's thread when host.Options.SingleThread is set); if no frame
@@ -291,28 +327,69 @@ func (p *Replayer) ScreenSize(batch []byte) (width, height int, err error) {
 	return p.r.ScreenSize(batch, maxImageSize)
 }
 
-// Replay runs batch, after every draw the viewer has made so far, and waits for it. screen is the
-// image the app's screen is: an unmanaged image of ScreenSize(batch), or nil when that is 0, 0. A
-// batch that fails a check, being malformed, cut short or not of this version, returns an error;
-// the viewer should then drop the app. Replay is called inside a frame.
+// Replay runs a single-surface batch, after every draw the viewer has made so far, and waits for
+// it. screen is the image the app's screen is: an unmanaged image of ScreenSize(batch), or nil
+// when that is 0, 0. It returns [ErrMultiSurface] if batch references more than one surface.
 func (p *Replayer) Replay(batch []byte, screen *ggfx.Image) (Result, error) {
-	var res Result
-	err := p.run(batch, screen, func(g graphicsdriver.Graphics, target *rd.Target) error {
+	screens, _, err := rd.ParseBatch(batch)
+	if err != nil {
+		return Result{}, err
+	}
+	if len(screens) > 1 {
+		return Result{}, ErrMultiSurface
+	}
+	var targets map[uint32]*ggfx.Image
+	if len(screens) == 1 && screen != nil {
+		targets = map[uint32]*ggfx.Image{screens[0].SurfaceID: screen}
+	}
+	mr, err := p.ReplayMulti(batch, targets)
+	res := Result{Draws: mr.Draws}
+	if len(mr.Presents) > 0 {
+		last := mr.Presents[len(mr.Presents)-1]
+		res.Presented = true
+		res.Damage = last.Damage
+	}
+	return res, err
+}
+
+// ReplayMulti runs a multi-surface batch against targets (keyed by SurfaceID) in one command-queue
+// flush and waits for it. Each referenced surface in [Replayer.ScreenSizes] must have a distinct
+// unmanaged RGBA8 image of its exact size in targets. ReplayMulti is called inside a frame.
+func (p *Replayer) ReplayMulti(batch []byte, targets map[uint32]*ggfx.Image) (MultiResult, error) {
+	var res MultiResult
+	err := p.runMulti(batch, targets, func(g graphicsdriver.Graphics, rdTargets map[uint32]*rd.Target) error {
 		var err error
-		res, err = p.r.Replay(g, batch, target)
+		res, err = p.r.ReplayMulti(g, batch, rdTargets)
 		return err
 	})
 	return res, err
 }
 
-// ReadPixels runs batch, as Replay does, and then reads regions of the app's image id into dsts,
-// as the app's driver asked with it.
+// ReadPixels runs a single-surface batch, as Replay does, and then reads regions of the app's
+// image id into dsts, as the app's driver asked with it.
 func (p *Replayer) ReadPixels(batch []byte, screen *ggfx.Image, id uint32, regions []image.Rectangle, dsts [][]byte) error {
-	return p.run(batch, screen, func(g graphicsdriver.Graphics, target *rd.Target) error {
-		if _, err := p.r.Replay(g, batch, target); err != nil {
+	screens, _, err := rd.ParseBatch(batch)
+	if err != nil {
+		return err
+	}
+	if len(screens) > 1 {
+		return ErrMultiSurface
+	}
+	var targets map[uint32]*ggfx.Image
+	if len(screens) == 1 && screen != nil {
+		targets = map[uint32]*ggfx.Image{screens[0].SurfaceID: screen}
+	}
+	return p.ReadPixelsMulti(batch, targets, id, regions, dsts)
+}
+
+// ReadPixelsMulti runs batch, as ReplayMulti does, and then reads regions of the app's image id
+// into dsts.
+func (p *Replayer) ReadPixelsMulti(batch []byte, targets map[uint32]*ggfx.Image, id uint32, regions []image.Rectangle, dsts [][]byte) error {
+	return p.runMulti(batch, targets, func(g graphicsdriver.Graphics, rdTargets map[uint32]*rd.Target) error {
+		if _, err := p.r.ReplayMulti(g, batch, rdTargets); err != nil {
 			return err
 		}
-		return p.r.ReadPixels(id, regions, dsts, target)
+		return p.r.ReadPixelsMulti(id, regions, dsts, rdTargets)
 	})
 }
 
@@ -335,7 +412,7 @@ func (p *Replayer) Live() (images, shaders int) {
 	return p.r.Live()
 }
 
-func (p *Replayer) run(batch []byte, screen *ggfx.Image, f func(graphicsdriver.Graphics, *rd.Target) error) error {
+func (p *Replayer) runMulti(batch []byte, targets map[uint32]*ggfx.Image, f func(graphicsdriver.Graphics, map[uint32]*rd.Target) error) error {
 	maxImageSize, _, err := render.DriverLimits()
 	if err != nil {
 		return err
@@ -344,33 +421,54 @@ func (p *Replayer) run(batch []byte, screen *ggfx.Image, f func(graphicsdriver.G
 	defer p.mu.Unlock()
 	p.syncRetireLocked()
 
-	w, h, err := p.r.ScreenSize(batch, maxImageSize)
+	screens, err := p.r.ScreenSizes(batch, maxImageSize)
 	if err != nil {
 		return err
 	}
-	if w == 0 {
-		return render.DrawExternally(nil, func(g graphicsdriver.Graphics, _ *atlas.ExternalTarget) error {
+	if len(screens) == 0 {
+		return render.DrawExternallyMulti(nil, func(g graphicsdriver.Graphics, _ []*atlas.ExternalTarget) error {
 			// Consume any frame that finished on the render thread just before this callback.
 			p.syncRetireLocked()
 			return f(g, nil)
 		})
 	}
-	if screen == nil {
-		return fmt.Errorf("remote: the batch draws to a screen of %dx%d, and no image is given for it", w, h)
-	}
 	hooks := bridge.Image[*ggfx.Image]()
-	if hooks.Original(screen) != screen || screen.Bounds() != image.Rect(0, 0, w, h) {
-		return fmt.Errorf("remote: the screen must be an image of %v, not a sub-image or an image of %v", image.Rect(0, 0, w, h), screen.Bounds())
+	renderImgs := make([]*render.Image, len(screens))
+	seen := make(map[*ggfx.Image]struct{}, len(screens))
+	for i, sd := range screens {
+		screen := targets[sd.SurfaceID]
+		if screen == nil {
+			return fmt.Errorf("remote: the batch draws to surface %d screen of %dx%d, and no image is given for it", sd.SurfaceID, sd.Width, sd.Height)
+		}
+		if _, dup := seen[screen]; dup {
+			return fmt.Errorf("remote: duplicate screen image provided for surface %d", sd.SurfaceID)
+		}
+		seen[screen] = struct{}{}
+		if hooks.Original(screen) != screen || screen.Bounds() != image.Rect(0, 0, sd.Width, sd.Height) {
+			return fmt.Errorf("remote: the screen for surface %d must be an image of %v, not a sub-image or an image of %v", sd.SurfaceID, image.Rect(0, 0, sd.Width, sd.Height), screen.Bounds())
+		}
+		// Fills of the viewer's own to the image run first, as before any draw to it.
+		if pending := hooks.Pending(screen); pending != nil {
+			pending.FlushPending(screen)
+		}
+		renderImgs[i] = hooks.Render(screen)
 	}
-	// Fills of the viewer's own to the image run first, as before any draw to it.
-	if pending := hooks.Pending(screen); pending != nil {
-		pending.FlushPending(screen)
-	}
-	return render.DrawExternally(hooks.Render(screen), func(g graphicsdriver.Graphics, t *atlas.ExternalTarget) error {
-		if t.Image == nil || t.Origin != (image.Point{}) {
-			return errors.New("remote: the screen image is not an image of its own")
+	return render.DrawExternallyMulti(renderImgs, func(g graphicsdriver.Graphics, extTargets []*atlas.ExternalTarget) error {
+		rdTargets := make(map[uint32]*rd.Target, len(screens))
+		for i, sd := range screens {
+			t := extTargets[i]
+			if t == nil || t.Image == nil || t.Origin != (image.Point{}) {
+				return fmt.Errorf("remote: the screen image for surface %d is not an image of its own", sd.SurfaceID)
+			}
+			rdTargets[sd.SurfaceID] = &rd.Target{
+				Image:          t.Image,
+				Width:          sd.Width,
+				Height:         sd.Height,
+				InternalWidth:  t.InternalWidth,
+				InternalHeight: t.InternalHeight,
+			}
 		}
 		p.syncRetireLocked()
-		return f(g, &rd.Target{Image: t.Image, Width: w, Height: h, InternalWidth: t.InternalWidth, InternalHeight: t.InternalHeight})
+		return f(g, rdTargets)
 	})
 }
