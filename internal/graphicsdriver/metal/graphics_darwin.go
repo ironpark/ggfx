@@ -963,7 +963,11 @@ func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat
 		PixelFormat: mtlPixelFormat(format),
 		Width:       iw,
 		Height:      ih,
-		StorageMode: textureStorageMode(g.device),
+		// Offscreen textures are written via CopyFromBuffer and read back via
+		// CopyFromTextureToBuffer, so Private storage lets Apple Silicon use
+		// lossless framebuffer compression and avoids Managed shadow copies on
+		// discrete GPUs.
+		StorageMode: mtl.StorageModePrivate,
 		Usage:       mtl.TextureUsageShaderRead | mtl.TextureUsageRenderTarget,
 	}
 	if format == graphicsdriver.PixelFormatA8 {
@@ -1889,7 +1893,26 @@ func (i *Image) Dispose() {
 	i.pendingDepthClear = false
 }
 
-func (i *Image) syncTexture() error {
+func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
+	if i.screen {
+		return fmt.Errorf("metal: ReadPixels cannot be called on the screen")
+	}
+	if i.texture == (mtl.Texture{}) {
+		return fmt.Errorf("metal: ReadPixels on a disposed image")
+	}
+
+	bpp := i.format.BytesPerPixel()
+	var totalLen uintptr
+	for _, arg := range args {
+		if got, want := len(arg.Pixels), bpp*arg.Region.Dx()*arg.Region.Dy(); got != want {
+			return fmt.Errorf("metal: len(buf) must be %d but %d at ReadPixels", want, got)
+		}
+		if arg.Region.Empty() {
+			continue
+		}
+		totalLen += alignUploadOffset(uintptr(len(arg.Pixels)))
+	}
+
 	g := i.graphics
 	var errs []error
 	if g.cbErr != nil {
@@ -1899,14 +1922,11 @@ func (i *Image) syncTexture() error {
 	if err := g.flushCommandBufferIfNeeded(false); err != nil {
 		errs = append(errs, err)
 	}
-
 	if g.cb != (mtl.CommandBuffer{}) {
-		panic("metal: command buffer must be empty at syncTexture")
+		panic("metal: command buffer must be empty at ReadPixels")
 	}
 
-	if g.device.HasUnifiedMemory {
-		// Textures use MTLStorageModeShared on unified memory, so no blit
-		// synchronization is needed; wait for any in-flight GPU work to finish.
+	if totalLen == 0 {
 		for _, r := range g.inFlight {
 			for _, cb := range r.cbs {
 				if g.commandBufferStatus(cb) < mtl.CommandBufferStatusCompleted {
@@ -1920,47 +1940,68 @@ func (i *Image) syncTexture() error {
 		return errors.Join(errs...)
 	}
 
-	// Calling SynchronizeTexture is ignored on iOS (see mtl.m), but it looks like committing BlitCommandEncoder
-	// is necessary (#1337).
+	buf := g.device.NewBufferWithLength(totalLen, mtl.ResourceStorageModeShared)
+	if buf == (mtl.Buffer{}) {
+		errs = append(errs, fmt.Errorf("metal: NewBufferWithLength(%d) failed at ReadPixels", totalLen))
+		return errors.Join(errs...)
+	}
+	defer buf.Release()
+
 	cb := g.cq.CommandBuffer()
+	if cb == (mtl.CommandBuffer{}) {
+		errs = append(errs, fmt.Errorf("metal: CommandBuffer returned nil at ReadPixels"))
+		return errors.Join(errs...)
+	}
 	bce := cb.BlitCommandEncoder()
-	bce.SynchronizeTexture(i.texture, 0, 0)
-	bce.EndEncoding()
-
-	cb.Commit()
-	// TODO: Are fences available here?
-	cb.WaitUntilCompleted()
-	if err := g.commandBufferError(cb); err != nil {
-		errs = append(errs, err)
-	}
-	return errors.Join(errs...)
-}
-
-func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
-	if i.screen {
-		return fmt.Errorf("metal: ReadPixels cannot be called on the screen")
-	}
-	if i.texture == (mtl.Texture{}) {
-		return fmt.Errorf("metal: ReadPixels on a disposed image")
-	}
-	if err := i.syncTexture(); err != nil {
-		return err
-	}
-
-	bpp := i.format.BytesPerPixel()
+	var o uintptr
 	for _, arg := range args {
-		if got, want := len(arg.Pixels), bpp*arg.Region.Dx()*arg.Region.Dy(); got != want {
-			return fmt.Errorf("metal: len(buf) must be %d but %d at ReadPixels", want, got)
-		}
 		if arg.Region.Empty() {
 			continue
 		}
-		if err := i.texture.GetBytes(arg.Pixels, bpp*arg.Region.Dx(), mtl.Region{
-			Origin: mtl.Origin{X: arg.Region.Min.X, Y: arg.Region.Min.Y},
-			Size:   mtl.Size{Width: arg.Region.Dx(), Height: arg.Region.Dy(), Depth: 1},
-		}, 0); err != nil {
-			return err
+		dx, dy := arg.Region.Dx(), arg.Region.Dy()
+		bpr := bpp * dx
+		bce.CopyFromTextureToBuffer(
+			i.texture,
+			0,
+			0,
+			mtl.Origin{X: arg.Region.Min.X, Y: arg.Region.Min.Y},
+			mtl.Size{Width: dx, Height: dy, Depth: 1},
+			buf,
+			int(o),
+			bpr,
+			0,
+		)
+		o += alignUploadOffset(uintptr(len(arg.Pixels)))
+	}
+	bce.EndEncoding()
+	cb.Commit()
+	cb.WaitUntilCompleted()
+
+	for _, r := range g.inFlight {
+		for _, inFlightCB := range r.cbs {
+			if g.commandBufferStatus(inFlightCB) < mtl.CommandBufferStatusCompleted {
+				inFlightCB.WaitUntilCompleted()
+			}
+			if err := g.commandBufferError(inFlightCB); err != nil {
+				errs = append(errs, err)
+			}
 		}
+	}
+	if err := g.commandBufferError(cb); err != nil {
+		errs = append(errs, err)
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+
+	src := unsafe.Slice((*byte)(buf.Contents()), totalLen)
+	o = 0
+	for _, arg := range args {
+		if arg.Region.Empty() {
+			continue
+		}
+		copy(arg.Pixels, src[o:o+uintptr(len(arg.Pixels))])
+		o += alignUploadOffset(uintptr(len(arg.Pixels)))
 	}
 	return nil
 }

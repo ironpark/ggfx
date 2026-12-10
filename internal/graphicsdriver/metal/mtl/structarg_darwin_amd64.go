@@ -41,3 +41,14 @@ func (bce BlitCommandEncoder) CopyFromBuffer(sourceBuffer Buffer, sourceOffset, 
 	bce.commandEncoder.Send(sel_copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin,
 		sourceBuffer.buffer, sourceOffset, sourceBytesPerRow, sourceBytesPerImage, sourceSize, destinationTexture.texture, destinationSlice, destinationLevel, destinationOrigin)
 }
+
+// CopyFromTextureToBuffer encodes a command that copies image data from a texture into a buffer.
+//
+// On amd64, MTLOrigin and MTLSize are passed on the stack, which MsgSend cannot do, so the call
+// goes through objc.ID.Send.
+//
+// Reference: https://developer.apple.com/documentation/metal/mtlblitcommandencoder/1400756-copyfromtexture?language=objc.
+func (bce BlitCommandEncoder) CopyFromTextureToBuffer(sourceTexture Texture, sourceSlice, sourceLevel int, sourceOrigin Origin, sourceSize Size, destinationBuffer Buffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage int) {
+	bce.commandEncoder.Send(sel_copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage,
+		sourceTexture.texture, sourceSlice, sourceLevel, sourceOrigin, sourceSize, destinationBuffer.buffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage)
+}

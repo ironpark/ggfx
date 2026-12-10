@@ -1017,6 +1017,34 @@ pub const BlitCommandEncoder = struct {
             dst_origin,
         );
     }
+
+    pub inline fn copyFromTextureToBuffer(
+        self: BlitCommandEncoder,
+        src_tex: Texture,
+        src_slice: usize,
+        src_level: usize,
+        src_origin: Origin,
+        src_size: Size,
+        dst_buf: Buffer,
+        dst_offset: usize,
+        dst_bytes_per_row: usize,
+        dst_bytes_per_image: usize,
+    ) void {
+        const rt = objc.get();
+        objc.send(*const fn (Id, Sel, Id, usize, usize, Origin, Size, Id, usize, usize, usize) callconv(.c) void)(
+            self.id,
+            rt.sels.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage,
+            src_tex.id,
+            src_slice,
+            src_level,
+            src_origin,
+            src_size,
+            dst_buf.id,
+            dst_offset,
+            dst_bytes_per_row,
+            dst_bytes_per_image,
+        );
+    }
 };
 
 pub const Library = struct {

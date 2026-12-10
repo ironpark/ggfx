@@ -77,3 +77,17 @@ func (bce BlitCommandEncoder) CopyFromBuffer(sourceBuffer Buffer, sourceOffset, 
 		uintptr(unsafe.Pointer(&arg.origin)))
 	copyFromBufferArgsPool.Put(arg)
 }
+
+// CopyFromTextureToBuffer encodes a command that copies image data from a texture into a buffer.
+//
+// Reference: https://developer.apple.com/documentation/metal/mtlblitcommandencoder/1400756-copyfromtexture?language=objc.
+func (bce BlitCommandEncoder) CopyFromTextureToBuffer(sourceTexture Texture, sourceSlice, sourceLevel int, sourceOrigin Origin, sourceSize Size, destinationBuffer Buffer, destinationOffset, destinationBytesPerRow, destinationBytesPerImage int) {
+	arg := copyFromBufferArgsPool.Get().(*copyFromBufferArgs)
+	arg.origin = sourceOrigin
+	arg.size = sourceSize
+	cocoa.MsgSend9(bce.commandEncoder, sel_copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage,
+		uintptr(sourceTexture.texture), uintptr(sourceSlice), uintptr(sourceLevel),
+		uintptr(unsafe.Pointer(&arg.origin)), uintptr(unsafe.Pointer(&arg.size)),
+		uintptr(destinationBuffer.buffer), uintptr(destinationOffset), uintptr(destinationBytesPerRow), uintptr(destinationBytesPerImage))
+	copyFromBufferArgsPool.Put(arg)
+}

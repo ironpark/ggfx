@@ -731,12 +731,16 @@ pub const Backend = struct {
         var usage: usize = mtl.texture_usage_shader_read | mtl.texture_usage_render_target;
         if (fmt == .a8) usage |= mtl.texture_usage_pixel_format_view;
 
+        // Offscreen textures are uploaded via copyFromBuffer and read back via
+        // copyFromTextureToBuffer, so Private storage lets Apple Silicon use
+        // lossless framebuffer compression and avoids Managed shadow copies on
+        // discrete GPUs.
         const tex = self.device.newTextureWithDescriptor(.{
             .texture_type = .type_2d,
             .pixel_format = pix_fmt,
             .width = tex_w,
             .height = tex_h,
-            .storage_mode = self.device.textureStorageMode(),
+            .storage_mode = .private,
             .usage = usage,
         });
         if (tex.isNull()) {
@@ -1587,47 +1591,77 @@ pub const Backend = struct {
         );
         if (!summary.has_non_empty) return;
 
+        var total_aligned: usize = 0;
+        for (regions) |r| {
+            const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
+            const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
+            if (dx == 0 or dy == 0) continue;
+            total_aligned += buffers.alignUploadOffset(bpp * dx * dy);
+        }
+
         // Flush any open encoder and commit pending CB without presenting.
         self.flushBlitCommandEncoderIfNeeded();
         try self.flushCommandBufferIfNeeded(false, null);
 
-        var had_err = false;
-        if (self.device.has_unified_memory) {
-            // Shared storage on Apple Silicon / unified memory: just wait for in-flight CBs.
-            had_err = self.ring.waitAllInFlightChecked();
-        } else {
-            // Discrete GPU with Managed storage: synchronize texture GPU -> CPU via blit encoder.
-            const cb = self.cq.commandBuffer();
-            if (cb.isNull()) {
-                diag.set("metal: commandBuffer returned nil in readPixels");
-                return error.Internal;
-            }
-            const bce = cb.blitCommandEncoder();
-            bce.synchronizeTexture(img.texture, 0, 0);
-            bce.endEncoding();
-            cb.commit();
-            cb.waitUntilCompleted();
-            had_err = cb.hasError() or self.ring.waitAllInFlightChecked();
+        const read_buf = self.device.newBufferWithLength(total_aligned, .storage_mode_shared);
+        if (read_buf.isNull()) {
+            diag.print("metal: readPixels newBufferWithLength({d}) failed", .{total_aligned});
+            return error.OutOfMemory;
         }
+        defer read_buf.release();
+
+        const cb = self.cq.commandBuffer();
+        if (cb.isNull()) {
+            diag.set("metal: commandBuffer returned nil in readPixels");
+            return error.Internal;
+        }
+        const bce = cb.blitCommandEncoder();
+        if (bce.isNull()) {
+            diag.set("metal: blitCommandEncoder returned nil in readPixels");
+            return error.Internal;
+        }
+
+        var o: usize = 0;
+        for (regions) |r| {
+            const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
+            const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
+            if (dx == 0 or dy == 0) continue;
+            const bpr = bpp * dx;
+            bce.copyFromTextureToBuffer(
+                img.texture,
+                0,
+                0,
+                .{ .x = @intCast(r.rect.x0), .y = @intCast(r.rect.y0), .z = 0 },
+                .{ .width = dx, .height = dy, .depth = 1 },
+                read_buf,
+                o,
+                bpr,
+                0, // Apple Metal 2D texture spec: destinationBytesPerImage must be 0.
+            );
+            o += buffers.alignUploadOffset(bpr * dy);
+        }
+        bce.endEncoding();
+        cb.commit();
+        cb.waitUntilCompleted();
+        const had_err = cb.hasError() or self.ring.waitAllInFlightChecked();
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
             diag.set("metal: command buffer execution failed");
             return error.DeviceLost;
         }
 
+        const src_base = read_buf.contents() orelse {
+            diag.set("metal: readPixels buffer contents() returned null");
+            return error.Internal;
+        };
+        o = 0;
         for (regions) |r| {
             const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
             const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
             if (dx == 0 or dy == 0) continue;
-            img.texture.getBytes(
-                r.dst.?,
-                bpp * dx,
-                .{
-                    .origin = .{ .x = @intCast(r.rect.x0), .y = @intCast(r.rect.y0), .z = 0 },
-                    .size = .{ .width = dx, .height = dy, .depth = 1 },
-                },
-                0,
-            );
+            const raw_len = bpp * dx * dy;
+            @memcpy(r.dst.?[0..raw_len], src_base[o .. o + raw_len]);
+            o += buffers.alignUploadOffset(raw_len);
         }
     }
 
