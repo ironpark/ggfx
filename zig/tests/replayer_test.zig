@@ -9,6 +9,7 @@ const Error = errors.Error;
 
 const legacy_golden_v1_bytes = @embedFile("golden/batch_v1.bin");
 const golden_v3_bytes = @embedFile("golden/batch_v3.bin");
+const golden_quads_v3_bytes = @embedFile("golden/batch_quads_v3.bin");
 
 const Recorder = struct {
     set_vertices_calls: usize = 0,
@@ -81,6 +82,30 @@ const Recorder = struct {
     dc_region_count: usize = 0,
     dc_r0: abi.DrawRegion = undefined,
     dc_r1: abi.DrawRegion = undefined,
+
+    set_quads_calls: usize = 0,
+    last_quads_len: usize = 0,
+    set_quads_shared_calls: usize = 0,
+    last_quads_shared: abi.QuadsShared = undefined,
+    draw_quads_calls: usize = 0,
+
+    pub fn setQuads(self: *Recorder, quads: []const abi.QuadInstance, diag: *Diag) Error!void {
+        _ = diag;
+        self.set_quads_calls += 1;
+        self.last_quads_len = quads.len;
+    }
+
+    pub fn setQuadsShared(self: *Recorder, arena_id: u32, offset: u32, bytes: u32, diag: *Diag) Error!void {
+        _ = diag;
+        self.set_quads_shared_calls += 1;
+        self.last_quads_shared = .{ .arena_id = arena_id, .offset = offset, .bytes = bytes };
+    }
+
+    /// Records into the same dc_* fields as drawTriangles.
+    pub fn drawQuads(self: *Recorder, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
+        self.draw_quads_calls += 1;
+        try self.drawTriangles(dc, diag);
+    }
 
     pub fn setVertices(self: *Recorder, vertices: []const f32, indices: []const u32, diag: *Diag) Error!void {
         _ = diag;
@@ -548,6 +573,40 @@ const BatchBuilder = struct {
         self.cmd_count += 1;
     }
 
+    fn appendSetQuads(self: *BatchBuilder, quads: []const abi.QuadInstance) !void {
+        try self.appendStruct(abi.CmdSetQuads{
+            .hdr = .{
+                .op = @backingInt(abi.Op.set_quads),
+                .flags = 0,
+                .aux = 0,
+                .size = @sizeOf(abi.CmdSetQuads),
+            },
+            .quad_count = @intCast(quads.len),
+            .data = .{ .host = .{ .quads = if (quads.len == 0) null else quads.ptr } },
+        });
+        self.cmd_count += 1;
+    }
+
+    /// Appends OP_DRAW_QUADS: `cmd_in.index_offset` is the first quad and each region's
+    /// `index_count` its quad count.
+    fn appendDrawQuads(
+        self: *BatchBuilder,
+        cmd_in: abi.CmdDrawQuads,
+        regions: []const abi.DrawRegion,
+    ) !void {
+        var cmd = cmd_in;
+        cmd.hdr = .{
+            .op = @backingInt(abi.Op.draw_quads),
+            .flags = 0,
+            .aux = 0,
+            .size = @intCast(@sizeOf(abi.CmdDrawQuads) + regions.len * @sizeOf(abi.DrawRegion)),
+        };
+        cmd.region_count = @intCast(regions.len);
+        try self.appendStruct(cmd);
+        for (regions) |r| try self.appendStruct(r);
+        self.cmd_count += 1;
+    }
+
     fn appendSetDamage(self: *BatchBuilder, surface_handle: u64, rects: ?[]const abi.Rect) !void {
         if (rects) |rs| {
             try self.appendStruct(abi.CmdSetDamage{
@@ -770,6 +829,23 @@ const NullDeviceFixture = struct {
             .texture_count = 2,
             .user_uniform_dwords = 4,
             .flags = abi.shader_fragment_reads_internal | abi.shader_is_3d,
+            .reserved = 0,
+            .vertex = .{ .code = vs.ptr, .code_len = vs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+            .fragment = .{ .code = fs.ptr, .code_len = fs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+        };
+        return ggfx.ggfx_create_shader(self.dev, id, &desc, &self.err_buf, self.err_buf.len);
+    }
+
+    /// Creates a 2D shader (instanced quads are 2D only).
+    fn createShader2D(self: *NullDeviceFixture, id: u32) abi.Status {
+        const vs = "vs";
+        const fs = "fs";
+        const desc = abi.ShaderDesc{
+            .struct_size = @sizeOf(abi.ShaderDesc),
+            .format = @backingInt(abi.ShaderFormat.spirv),
+            .texture_count = 1,
+            .user_uniform_dwords = 0,
+            .flags = abi.shader_fragment_reads_internal,
             .reserved = 0,
             .vertex = .{ .code = vs.ptr, .code_len = vs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
             .fragment = .{ .code = fs.ptr, .code_len = fs.len, .entry = "main", .entry_len = 4, .reserved = 0 },
@@ -1153,6 +1229,10 @@ test "cross-language golden batch_v3.bin decodes byte-exact and replays on NullD
     );
     try std.testing.expectEqual(@as(u32, 1), arena.arena_id);
 
+    // The golden's shared SET_VERTICES binds 1 vertex and 24 indices at arena offset 48; as Go
+    // would, write valid (zero) indices there, since Pass 1 checks shared index values.
+    @memset(arena.ptr.?[48 .. 48 + 24 * @sizeOf(u32)], 0);
+
     // Unmodified golden/batch_v3.bin passes Pass 1 validation and replays end-to-end.
     var res: abi.SubmitResult = undefined;
     try std.testing.expectEqual(
@@ -1196,7 +1276,7 @@ test "Pass 1 hardening: HOST_PTR overflow, SHARED_ARENA bounds, Blend, dims, WRI
     var bb = BatchBuilder.init(gpa);
     defer bb.deinit();
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const verts: [4 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
 
     // 1. HOST_PTR SET_VERTICES u32 byte-length overflow and usize addr + bytes overflow.
@@ -1459,7 +1539,7 @@ test "HandleUndo restores prev_screen_image_id, rollback error latches device_lo
 
     var bb = BatchBuilder.init(gpa);
     defer bb.deinit();
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2 };
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
 
@@ -1614,7 +1694,7 @@ test "replayer validates malformed batches" {
 
 test "replayer SET_VERTICES non-empty HOST_PTR and SHARED_ARENA slices" {
     const gpa = std.testing.allocator;
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2 };
     var bb = BatchBuilder.init(gpa);
     defer bb.deinit();
@@ -1626,7 +1706,7 @@ test "replayer SET_VERTICES non-empty HOST_PTR and SHARED_ARENA slices" {
     var diag = Diag.none();
     try replayer.replay(gpa, &rec, &batch, &diag);
     try std.testing.expectEqual(@as(usize, 1), rec.set_vertices_calls);
-    try std.testing.expectEqual(@as(usize, 6), rec.last_verts_len);
+    try std.testing.expectEqual(verts.len, rec.last_verts_len);
     try std.testing.expectEqual(@as(usize, 3), rec.last_indices_len);
     try std.testing.expectEqual(@as(usize, 1), rec.set_vertices_shared_calls);
     try std.testing.expectEqual(@as(u32, 7), rec.last_shared_arena);
@@ -1712,7 +1792,7 @@ test "Pass 1 zero-mutation validation rejects bad suffix before beginBatch" {
     var bb = BatchBuilder.init(gpa);
     defer bb.deinit();
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2 };
 
     // 1. Valid prefix NEW_IMAGE(10) + invalid RenderState in suffix -> zero beginBatch calls, image 10 not created!
@@ -1934,7 +2014,7 @@ test "64-bit generational surface handle ABA protection, kept/reset_kept, and tr
     // Draw & present onto h1 -> surface becomes kept; reset_kept clears it.
     var bb = BatchBuilder.init(gpa);
     defer bb.deinit();
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2 };
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
     const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
@@ -1982,7 +2062,9 @@ test "64-bit generational surface handle ABA protection, kept/reset_kept, and tr
         ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &arena, &fix.err_buf, fix.err_buf.len),
     );
     bb.reset();
-    try bb.appendSetVerticesShared(arena.arena_id, 0, 6, 32, 3);
+    // 3 vertices at 0, indices {0, 0, 0} (zeroed) at 160.
+    @memset(arena.ptr.?[160..172], 0);
+    try bb.appendSetVerticesShared(arena.arena_id, 0, 3 * abi.vertex_floats, 160, 3);
     b = bb.asBatch(4);
     try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .intermediate));
     try std.testing.expect(fix.dev.?.vertices_valid);
@@ -2622,7 +2704,7 @@ test "deterministic mutation: inverted/negative GgfxRect, handle errors, and mis
 
     // Indexed draw without prior SetVertices must fail with InvalidArgument.
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const verts: [4 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
     {
         bb.reset();
@@ -2723,7 +2805,7 @@ test "deterministic PRNG mutation campaign on ABI v3 seed leaves zero leaks" {
     var prng = std.Random.DefaultPrng.init(0x6675_7A7A_3230_3236);
     const rng = prng.random();
 
-    const safe_verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const safe_verts: [4 * abi.vertex_floats]f32 = @splat(0);
     const safe_indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
 
     const cmds_work = try gpa.alignedAlloc(u8, .@"16", seed.cmds.items.len);
@@ -2813,7 +2895,7 @@ fn fuzzRawReplayerOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var seed = try buildSeedBatchV3(gpa, handles.packSurfaceHandle(1, 1));
     defer seed.deinit();
 
-    const safe_verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const safe_verts: [4 * abi.vertex_floats]f32 = @splat(0);
     const safe_indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
     var cmds_storage: [1024]u8 align(16) = @splat(0);
     var payload_storage: [1024]u8 align(16) = @splat(0);
@@ -2924,7 +3006,7 @@ fn fuzzStructuredDeviceOne(_: void, smith: *std.testing.Smith) anyerror!void {
     var bb = BatchBuilder.init(gpa);
     defer bb.deinit();
 
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const verts: [4 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
     const user_u = [_]u32{ 1, 2, 3, 4 };
@@ -3114,4 +3196,199 @@ test "fuzz C ABI device submit lifecycle has zero leaks" {
             "\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00",
         },
     });
+}
+
+test "failed read_pixels clears the quad binding: DRAW_QUADS without SET_QUADS is rejected in Pass 1" {
+    const gpa = std.testing.allocator;
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+    try std.testing.expectEqual(abi.Status.ok, fix.createShader2D(7));
+
+    var bb = BatchBuilder.init(gpa);
+    defer bb.deinit();
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const quads: [2]abi.QuadInstance = @splat(std.mem.zeroes(abi.QuadInstance));
+    const region = [_]abi.DrawRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 },
+        .index_count = 2,
+        .reserved = 0,
+    }};
+
+    // An intermediate batch leaves 2 quads bound for the next batch.
+    const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+    try bb.appendNewImage(1, 16, 16, 16, 16, .rgba8);
+    try bb.appendSetQuads(&quads);
+    try bb.appendDrawQuads(defaultDrawCmd(1, 7, .{ 0, 0, 0, 0 }, ioff), &region);
+    var b = bb.asBatch(1);
+    try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .intermediate));
+    try std.testing.expectEqual(@as(u32, 2), fix.dev.?.active_quad_count);
+
+    // A failed read_pixels aborts the batch, and with it the backend's quad binding.
+    var dst_buf: [16]u8 = @splat(0);
+    const read = [_]abi.ReadRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 },
+        .dst = &dst_buf,
+        .dst_len = dst_buf.len,
+    }};
+    try std.testing.expectEqual(
+        abi.Status.err_unknown_handle,
+        ggfx.ggfx_read_pixels(fix.dev, 999, &read, read.len, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u32, 0), fix.dev.?.active_quad_count);
+    try std.testing.expectEqual(@as(u32, 0), fix.dev.?.active_index_count);
+    try std.testing.expect(!fix.dev.?.vertices_valid);
+
+    // Drawing the stale quads must fail in Pass 1, before beginBatch.
+    bb.reset();
+    const ioff2 = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+    try bb.appendDrawQuads(defaultDrawCmd(1, 7, .{ 0, 0, 0, 0 }, ioff2), &region);
+    b = bb.asBatch(2);
+    const before = fix.dev.?.impl.begin_batch_calls;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b, .intermediate));
+    try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+    try std.testing.expect(std.mem.indexOf(u8, fix.errSlice(), "no active quads set") != null);
+
+    // The failure is recoverable: binding quads again draws.
+    bb.reset();
+    const ioff3 = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+    try bb.appendSetQuads(&quads);
+    try bb.appendDrawQuads(defaultDrawCmd(1, 7, .{ 0, 0, 0, 0 }, ioff3), &region);
+    b = bb.asBatch(3);
+    try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .end_frame));
+    try fix.destroyExpectClean();
+}
+
+test "Pass 1 rejects SET_VERTICES indices past the last vertex, HOST_PTR and SHARED_ARENA" {
+    const gpa = std.testing.allocator;
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+
+    var bb = BatchBuilder.init(gpa);
+    defer bb.deinit();
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
+
+    const Case = struct { vertex_floats: usize, indices: []const u32, ok: bool };
+    const cases = [_]Case{
+        .{ .vertex_floats = verts.len, .indices = &.{ 0, 1, 2 }, .ok = true },
+        .{ .vertex_floats = verts.len, .indices = &.{ 0, 1, 3 }, .ok = false },
+        .{ .vertex_floats = verts.len, .indices = &.{ 0xFFFF_FFFF, 0, 0 }, .ok = false },
+        // A partial trailing vertex is not a vertex: 2 * 12 - 1 floats hold 1 vertex.
+        .{ .vertex_floats = 2 * abi.vertex_floats - 1, .indices = &.{ 0, 0, 1 }, .ok = false },
+        .{ .vertex_floats = 2 * abi.vertex_floats - 1, .indices = &.{ 0, 0, 0 }, .ok = true },
+        // The vectorized scan must see an offender in its tail too.
+        .{ .vertex_floats = verts.len, .indices = &(@as([17]u32, @splat(2)) ++ [_]u32{ 0, 0, 3 }), .ok = false },
+    };
+
+    var arena: abi.UploadArena = undefined;
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &arena, &fix.err_buf, fix.err_buf.len),
+    );
+    const i_off: u32 = 256;
+    const arena_indices: [*]u32 = @ptrCast(@alignCast(arena.ptr.? + i_off));
+
+    var seq: u64 = 1;
+    for (cases) |c| {
+        for ([_]bool{ false, true }) |shared| {
+            bb.reset();
+            if (shared) {
+                @memcpy(arena_indices[0..c.indices.len], c.indices);
+                try bb.appendSetVerticesShared(arena.arena_id, 0, @intCast(c.vertex_floats), i_off, @intCast(c.indices.len));
+            } else {
+                try bb.appendSetVertices(verts[0..c.vertex_floats], c.indices);
+            }
+            const b = bb.asBatch(seq);
+            seq += 1;
+            const before = fix.dev.?.impl.begin_batch_calls;
+            if (c.ok) {
+                try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .intermediate));
+                try std.testing.expectEqual(@as(u32, @intCast(c.indices.len)), fix.dev.?.active_index_count);
+            } else {
+                try std.testing.expectEqual(abi.Status.err_invalid_argument, fix.submit(&b, .intermediate));
+                try std.testing.expectEqual(before, fix.dev.?.impl.begin_batch_calls);
+                try std.testing.expect(std.mem.indexOf(u8, fix.errSlice(), "out of range for") != null);
+                try std.testing.expect(!fix.dev.?.isLost());
+            }
+        }
+    }
+    try fix.expectStillAlive();
+    try fix.destroyExpectClean();
+}
+
+test "cross-language golden batch_quads_v3.bin decodes byte-exact and replays on NullDeviceFixture" {
+    const gpa = std.testing.allocator;
+    const bytes = golden_quads_v3_bytes;
+    try std.testing.expect(bytes.len >= 48);
+    try std.testing.expectEqualSlices(u8, "GGFXB3\x00\x00", bytes[0..8]);
+
+    const cmd_count = std.mem.readInt(u32, bytes[8..12], .little);
+    const cmds_len: usize = @intCast(std.mem.readInt(u64, bytes[16..24], .little));
+    const payload_len: usize = @intCast(std.mem.readInt(u64, bytes[24..32], .little));
+    const cmds_aligned = (cmds_len + 15) & ~@as(usize, 15);
+    const pay_start = 48 + cmds_aligned;
+    try std.testing.expectEqual(@as(u32, 4), cmd_count);
+    try std.testing.expect(pay_start + payload_len <= bytes.len);
+
+    const cmds_buf = try gpa.alignedAlloc(u8, .@"16", cmds_len);
+    defer gpa.free(cmds_buf);
+    @memcpy(cmds_buf, bytes[48 .. 48 + cmds_len]);
+    const payload_buf = try gpa.alignedAlloc(u8, .@"16", payload_len);
+    defer gpa.free(payload_buf);
+    @memcpy(payload_buf, bytes[pay_start .. pay_start + payload_len]);
+
+    const raw_batch = abi.Batch{
+        .struct_size = @sizeOf(abi.Batch),
+        .cmd_count = cmd_count,
+        .cmds = cmds_buf.ptr,
+        .cmds_len = cmds_len,
+        .payload = payload_buf.ptr,
+        .payload_len = payload_len,
+        .sequence = std.mem.readInt(u64, bytes[32..40], .little),
+    };
+
+    // 1. Byte-exact decode of the Go-encoded records.
+    var rec = Recorder{};
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    try replayer.replay(gpa, &rec, &raw_batch, &diag);
+
+    try std.testing.expectEqual(@as(usize, 1), rec.new_image_calls);
+    try std.testing.expectEqual(@as(u32, 1), rec.new_images[0].id);
+    try std.testing.expectEqual(@as(usize, 1), rec.set_quads_calls);
+    try std.testing.expectEqual(@as(usize, 0), rec.last_quads_len);
+    try std.testing.expectEqual(@as(usize, 1), rec.set_quads_shared_calls);
+    try std.testing.expectEqual(abi.QuadsShared{ .arena_id = 1, .offset = 64, .bytes = 3 * @sizeOf(abi.QuadInstance) }, rec.last_quads_shared);
+    try std.testing.expectEqual(@as(usize, 1), rec.draw_quads_calls);
+    try std.testing.expectEqual(@as(u32, 1), rec.dc_dst);
+    try std.testing.expectEqual(@as(u32, 7), rec.dc_shader);
+    try std.testing.expectEqual(@as(u32, 1), rec.dc_index_offset); // quad_offset
+    try std.testing.expectEqual(@as(u64, 303), rec.dc_internal_version);
+    try std.testing.expectEqual(@as(u32, 0x10000000), rec.dc_internal_0);
+    try std.testing.expectEqual(@as(u32, 0x10000000 + 71), rec.dc_internal_71);
+    try std.testing.expectEqual(@as(usize, 2), rec.dc_region_count);
+    try std.testing.expectEqual(abi.Rect{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 16 }, rec.dc_r0.rect);
+    try std.testing.expectEqual(@as(u32, 1), rec.dc_r0.index_count); // quad_count
+    try std.testing.expectEqual(abi.Rect{ .x0 = 8, .y0 = 0, .x1 = 16, .y1 = 16 }, rec.dc_r1.rect);
+
+    // 2. Full C ABI replay on the null backend with shader 7 (2D) and shared arena 1.
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+    try std.testing.expectEqual(abi.Status.ok, fix.createShader2D(7));
+    var arena: abi.UploadArena = undefined;
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_acquire_upload_arena(fix.dev, 4096, &arena, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u32, 1), arena.arena_id);
+
+    var res: abi.SubmitResult = undefined;
+    try std.testing.expectEqual(
+        abi.Status.ok,
+        ggfx.ggfx_submit(fix.dev, &raw_batch, @backingInt(abi.FlushMode.intermediate), &res, &fix.err_buf, fix.err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u32, 3), fix.dev.?.active_quad_count);
+    var st: abi.DebugStats = undefined;
+    try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_debug_stats(fix.dev, &st));
+    try std.testing.expectEqual(@as(u64, 2), st.draws);
+    try fix.destroyExpectClean();
 }

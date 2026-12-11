@@ -103,6 +103,25 @@ const Surface = struct {
     }
 };
 
+const FenceWaitState = enum { done, pending, device_lost };
+
+/// Classifies a fence observation. ID3D12Fence::GetCompletedValue returns UINT64_MAX once the
+/// device has been removed, and that value is >= any target, so it must be rejected before the
+/// `>= target` comparison; a removed device reported by GetDeviceRemovedReason is likewise
+/// terminal even if the fence value looks plausible.
+fn classifyFenceWait(completed: u64, target: u64, device_removed: bool) FenceWaitState {
+    if (device_removed or completed == std.math.maxInt(u64)) return .device_lost;
+    return if (completed >= target) .done else .pending;
+}
+
+test "classifyFenceWait rejects device removal wake-ups and re-waits short ones" {
+    try std.testing.expectEqual(FenceWaitState.done, classifyFenceWait(10, 10, false));
+    try std.testing.expectEqual(FenceWaitState.done, classifyFenceWait(11, 10, false));
+    try std.testing.expectEqual(FenceWaitState.pending, classifyFenceWait(9, 10, false));
+    try std.testing.expectEqual(FenceWaitState.device_lost, classifyFenceWait(std.math.maxInt(u64), 10, false));
+    try std.testing.expectEqual(FenceWaitState.device_lost, classifyFenceWait(10, 10, true));
+}
+
 fn dredBreadcrumbOpName(op: i32) []const u8 {
     return switch (op) {
         3 => "DrawInstanced",
@@ -619,6 +638,7 @@ pub const Backend = struct {
         self.active_vbv = .{};
         self.active_ibv = .{};
         const cur_slot = &self.slots_unguarded[self.frame_index];
+        cur_slot.upload_ring.onAborted();
         if (cur_slot.ready) {
             cur_slot.upload_ring.clearUniformCache();
         }
@@ -809,7 +829,14 @@ pub const Backend = struct {
                 }
                 self.reclaimRetiredShared();
                 const cur_slot = &self.slots_unguarded[self.frame_index];
-                // Guard against unbounded retired upload buffer growth during long intermediate-only sequences.
+                // The upload ring reclaims its own space and retired buffers by completed serial, so
+                // its growth is bounded by in-flight data even without frame boundaries; release
+                // retired ring buffers whose command lists already finished (non-blocking).
+                if (cur_slot.ready) {
+                    cur_slot.upload_ring.reclaimRetired(self.last_completed_serial, &self.activeGeometryRanges());
+                }
+                // Backstop against unbounded retired buffer / deferred-disposal growth during long
+                // intermediate-only sequences.
                 if ((cur_slot.ready and cur_slot.upload_ring.retiredCount() >= 16) or self.retired_shared.count() >= 16) {
                     self.waitForQueueIdle(diag) catch |err| {
                         self.markDeviceLost();
@@ -817,8 +844,7 @@ pub const Backend = struct {
                     };
                     if (cur_slot.ready) {
                         self.releaseDeferredForFrame(cur_slot.index);
-                        const keep_addrs = self.activeBoundAddrs();
-                        cur_slot.upload_ring.releaseRetiredExcept(&keep_addrs);
+                        cur_slot.upload_ring.releaseRetiredExcept(&self.activeGeometryRanges());
                     }
                 }
             },
@@ -908,20 +934,28 @@ pub const Backend = struct {
                     try self.closeAndExecuteCmdList(diag);
                 }
 
+                // The command list has executed: this batch is committed from here on. Every
+                // image it created and every command it recorded is live on the GPU, so no
+                // per-window failure below may be reported as a batch error (the caller would roll
+                // back already-committed handles). Only device loss is returned, and it is terminal.
+
                 // 3. Present drawn swapchains with surfaces_lock completely released so blocking
                 // DXGI Present() cannot deadlock against window-thread message handling.
-                // Continue across remaining windows even if one Present fails.
+                // Continue across remaining windows even if one Present fails. A non-device-lost
+                // Present failure is latched on that surface (back buffers invalidated); its next
+                // screen draw recreates the buffers via ResizeBuffers, and only that surface reports
+                // the error (GGFX_ERR_SURFACE_LOST or the ResizeBuffers failure) if recovery fails.
                 var presented: u32 = 0;
                 var all_occluded = true;
                 var waited = false;
-                var first_present_err: ?Error = null;
+                var device_lost_err: ?Error = null;
                 var scratch_diag = Diag.none();
 
                 for (self.present_snapshot.items) |surf| {
                     surf.drawn = false;
                     if (surf.swapchain) |*sc| {
                         const was_occluded = sc.occluded;
-                        const target_diag = if (first_present_err == null) diag else &scratch_diag;
+                        const target_diag = if (device_lost_err == null) diag else &scratch_diag;
                         if (sc.present(!waited, target_diag)) |visible| {
                             if (visible) {
                                 all_occluded = false;
@@ -931,8 +965,10 @@ pub const Backend = struct {
                             }
                             presented += 1;
                         } else |err| {
-                            if (first_present_err == null) {
-                                first_present_err = err;
+                            if (err == error.DeviceLost or win32.failed(self.device.getDeviceRemovedReason())) {
+                                if (device_lost_err == null) device_lost_err = error.DeviceLost;
+                            } else {
+                                sc.invalidateBackBuffers();
                             }
                         }
                     }
@@ -955,10 +991,9 @@ pub const Backend = struct {
                 if (adv_res) |_| {
                     self.completed_frames += 1;
                 } else |adv_err| {
-                    if (first_present_err) |p_err| {
-                        if (p_err == error.DeviceLost) {
-                            return self.checkDeviceRemovedOr(p_err, "Present", diag);
-                        }
+                    if (device_lost_err) |p_err| {
+                        self.markDeviceLost();
+                        return self.checkDeviceRemovedOr(p_err, "Present", diag);
                     }
                     if (adv_diag.len > 0) {
                         diag.set(adv_diag.slice());
@@ -966,7 +1001,8 @@ pub const Backend = struct {
                     return self.checkDeviceRemovedOr(adv_err, "advanceFrameSlot", diag);
                 }
 
-                if (first_present_err) |p_err| {
+                if (device_lost_err) |p_err| {
+                    self.markDeviceLost();
                     return self.checkDeviceRemovedOr(p_err, "Present", diag);
                 }
             },
@@ -989,10 +1025,10 @@ pub const Backend = struct {
 
         const slot = try self.readySlot(diag);
         const ring = &slot.upload_ring;
-        const v_alloc = try ring.alloc(self.gpa, self.device, v_bytes.len, upload.vb_ib_alignment, diag);
+        const v_alloc = try ring.alloc(self.gpa, self.device, v_bytes.len, upload.vb_ib_alignment, self.ringSync(), diag);
         @memcpy(v_alloc.cpu_ptr[0..v_bytes.len], v_bytes);
 
-        const i_alloc = try ring.alloc(self.gpa, self.device, i_bytes.len, upload.vb_ib_alignment, diag);
+        const i_alloc = try ring.alloc(self.gpa, self.device, i_bytes.len, upload.vb_ib_alignment, self.ringSync(), diag);
         @memcpy(i_alloc.cpu_ptr[0..i_bytes.len], i_bytes);
 
         self.active_vbv = .{
@@ -1457,6 +1493,7 @@ pub const Backend = struct {
                 self.device,
                 fp.total_bytes,
                 upload.texture_placement_alignment,
+                self.ringSync(),
                 diag,
             );
 
@@ -1727,8 +1764,10 @@ pub const Backend = struct {
             self.binds_skipped += 1;
         }
 
-        // Vertex & Index buffers (stamp any shared upload chunk referenced by active geometry).
+        // Vertex & Index buffers (stamp any shared upload chunk or upload-ring range referenced by
+        // active geometry, which may have been allocated by an earlier command list).
         self.markSharedBuffersPendingForActiveGeometry();
+        for (self.activeGeometryRanges()) |g| slot.upload_ring.markUsed(g.addr, g.size);
         if (!self.bound_vbv.eql(self.active_vbv)) {
             const vbvs = [1]d3d12.D3D12_VERTEX_BUFFER_VIEW{self.active_vbv};
             self.cmd_list.iaSetVertexBuffers(0, &vbvs);
@@ -1768,6 +1807,7 @@ pub const Backend = struct {
         const internal_cb_size: usize = comptime std.mem.alignForward(usize, abi.internal_uniform_bytes, upload.cbv_alignment);
         const internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (dc.internal_version != 0 and ring.last_internal_version == dc.internal_version) blk: {
             self.markSharedBuffersPendingForAddr(ring.last_internal_gpu);
+            ring.markUsed(ring.last_internal_gpu, internal_cb_size);
             break :blk ring.last_internal_gpu;
         } else blk: {
             const src_bytes = std.mem.asBytes(dc.internal);
@@ -1777,7 +1817,7 @@ pub const Backend = struct {
                 self.uploaded_bytes += src_bytes.len;
                 break :blk gpu_addr;
             }
-            const alloc = try ring.alloc(self.gpa, self.device, internal_cb_size, upload.cbv_alignment, diag);
+            const alloc = try ring.alloc(self.gpa, self.device, internal_cb_size, upload.cbv_alignment, self.ringSync(), diag);
             @memcpy(alloc.cpu_ptr[0..src_bytes.len], src_bytes);
             ring.last_internal_version = dc.internal_version;
             ring.last_internal_gpu = alloc.gpu_addr;
@@ -1797,6 +1837,7 @@ pub const Backend = struct {
             self.dummy_cbv_gpu
         else if (dc.user_version != 0 and ring.last_user_version == dc.user_version and ring.last_user_size == user_cb_aligned) blk: {
             self.markSharedBuffersPendingForAddr(ring.last_user_gpu);
+            ring.markUsed(ring.last_user_gpu, user_cb_aligned);
             break :blk ring.last_user_gpu;
         } else blk: {
             const src_bytes = std.mem.sliceAsBytes(dc.user);
@@ -1807,7 +1848,7 @@ pub const Backend = struct {
                 self.uploaded_bytes += src_bytes.len;
                 break :blk gpu_addr;
             }
-            const alloc = try ring.alloc(self.gpa, self.device, user_cb_aligned, upload.cbv_alignment, diag);
+            const alloc = try ring.alloc(self.gpa, self.device, user_cb_aligned, upload.cbv_alignment, self.ringSync(), diag);
             @memcpy(alloc.cpu_ptr[0..src_bytes.len], src_bytes);
             ring.last_user_version = dc.user_version;
             ring.last_user_gpu = alloc.gpu_addr;
@@ -2310,6 +2351,33 @@ pub const Backend = struct {
         return slot;
     }
 
+    /// Active vertex/index views: later draws (possibly in later command lists) may bind them, so
+    /// the upload ring must not reuse their bytes.
+    fn activeGeometryRanges(self: *const Backend) [2]upload.GpuRange {
+        if (!self.active_buffers_valid) return .{ .{}, .{} };
+        return .{
+            .{ .addr = self.active_vbv.BufferLocation, .size = self.active_vbv.SizeInBytes },
+            .{ .addr = self.active_ibv.BufferLocation, .size = self.active_ibv.SizeInBytes },
+        };
+    }
+
+    const RingSync = struct {
+        backend: *Backend,
+
+        pub fn completedSerial(self: RingSync) u64 {
+            self.backend.pollCompletedSerial();
+            return self.backend.last_completed_serial;
+        }
+
+        pub fn pins(self: RingSync) [2]upload.GpuRange {
+            return self.backend.activeGeometryRanges();
+        }
+    };
+
+    fn ringSync(self: *Backend) RingSync {
+        return .{ .backend = self };
+    }
+
     fn activeBoundAddrs(self: *const Backend) [2]d3d12.D3D12_GPU_VIRTUAL_ADDRESS {
         if (!self.active_buffers_valid) return .{ 0, 0 };
         return .{ self.active_vbv.BufferLocation, self.active_ibv.BufferLocation };
@@ -2502,6 +2570,7 @@ pub const Backend = struct {
                 return self.diagnoseError(sig_hr, "CommandQueue::Signal", diag);
             }
             self.retired_shared.onCommandListSubmitted(active_ptr, serial);
+            self.slots_unguarded[self.frame_index].upload_ring.onSubmitted(serial);
             self.slots_unguarded[self.frame_index].submitted_serial = serial;
         } else {
             self.retired_shared.onCommandListAborted(active_ptr);
@@ -2528,6 +2597,11 @@ pub const Backend = struct {
     }
 
     /// Blocks until `fence` has reached `target`. `what` names the wait in diagnostics.
+    ///
+    /// Device removal also signals fences (their completed value jumps to UINT64_MAX), so waking
+    /// up is not proof the GPU work completed: the fence state and the device removed reason are
+    /// re-checked after every wake-up, and removal latches the device lost instead of letting
+    /// callers such as readPixels consume results the GPU never produced.
     fn waitForFence(
         self: *Backend,
         fence: *d3d12.ID3D12Fence,
@@ -2535,19 +2609,28 @@ pub const Backend = struct {
         comptime what: []const u8,
         diag: *Diag,
     ) Error!void {
-        const completed = fence.getCompletedValue();
-        if (completed == std.math.maxInt(u64)) {
-            return self.checkDeviceRemovedOr(error.DeviceLost, "Fence::GetCompletedValue", diag);
-        }
-        if (completed >= target) return;
+        var removed = false;
+        while (true) {
+            switch (classifyFenceWait(fence.getCompletedValue(), target, removed)) {
+                .done => return,
+                .device_lost => {
+                    self.markDeviceLost();
+                    // Overwritten with the removal reason / DRED details when the device reports one.
+                    diag.set("directx: device removed during fence wait (" ++ what ++ ")");
+                    return self.checkDeviceRemovedOr(error.DeviceLost, "fence wait (" ++ what ++ ")", diag);
+                },
+                .pending => {},
+            }
 
-        const ev_hr = fence.setEventOnCompletion(target, self.fence_event);
-        if (win32.failed(ev_hr)) {
-            return self.diagnoseError(ev_hr, "Fence::SetEventOnCompletion", diag);
-        }
-        if (!win32.waitForSingleObject(self.fence_event, win32.INFINITE)) {
-            diag.set("directx: WaitForSingleObject(" ++ what ++ ") failed");
-            return error.Internal;
+            const ev_hr = fence.setEventOnCompletion(target, self.fence_event);
+            if (win32.failed(ev_hr)) {
+                return self.diagnoseError(ev_hr, "Fence::SetEventOnCompletion", diag);
+            }
+            if (!win32.waitForSingleObject(self.fence_event, win32.INFINITE)) {
+                diag.set("directx: WaitForSingleObject(" ++ what ++ ") failed");
+                return error.Internal;
+            }
+            removed = win32.failed(self.device.getDeviceRemovedReason());
         }
     }
 

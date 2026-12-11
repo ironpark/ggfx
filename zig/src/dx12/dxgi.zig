@@ -610,6 +610,17 @@ pub const DxgiLib = struct {
 
 comptime {
     std.debug.assert(@sizeOf(DXGI_SAMPLE_DESC) == 8);
+    std.debug.assert(@sizeOf(DXGI_RATIONAL) == 8);
+    // Width, Height, DXGI_RATIONAL (@8), Format, ScanlineOrdering, Scaling (4-byte enums) -> 28.
+    std.debug.assert(@sizeOf(DXGI_MODE_DESC) == 28);
+    std.debug.assert(@offsetOf(DXGI_MODE_DESC, "Format") == 16);
+    // DXGI_RATIONAL + ScanlineOrdering, Scaling, BOOL Windowed -> 20.
+    std.debug.assert(@sizeOf(DXGI_SWAP_CHAIN_FULLSCREEN_DESC) == 20);
+    // DXGI_MODE_DESC (28) + DXGI_SAMPLE_DESC (@28) + BufferUsage (@36) + BufferCount (@40),
+    // HWND OutputWindow 8-aligned (@48), Windowed (@56), SwapEffect (@60), Flags (@64) -> 72.
+    std.debug.assert(@sizeOf(DXGI_SWAP_CHAIN_DESC) == 72);
+    std.debug.assert(@offsetOf(DXGI_SWAP_CHAIN_DESC, "OutputWindow") == 48);
+    std.debug.assert(@offsetOf(DXGI_SWAP_CHAIN_DESC, "Flags") == 64);
     std.debug.assert(@sizeOf(DXGI_SWAP_CHAIN_DESC1) == 48);
     std.debug.assert(@offsetOf(DXGI_SWAP_CHAIN_DESC1, "AlphaMode") == 40);
     std.debug.assert(@offsetOf(DXGI_SWAP_CHAIN_DESC1, "Flags") == 44);

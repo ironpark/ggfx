@@ -181,7 +181,7 @@ const SurfaceSnapshot = struct {
     spill: std.ArrayList(*Surface) = .empty,
     len: usize = 0,
 
-    fn take(self: *SurfaceSnapshot, be: *Backend) Error!void {
+    fn take(self: *SurfaceSnapshot, be: *Backend, diag: *Diag) Error!void {
         be.surfaces_lock.lock();
         defer be.surfaces_lock.unlock();
         var it = be.surfaces.iterator();
@@ -191,12 +191,17 @@ const SurfaceSnapshot = struct {
                 self.stack[self.len] = s;
             } else {
                 if (self.spill.items.len == 0) {
-                    self.spill.appendSlice(be.gpa, &self.stack) catch return error.OutOfMemory;
+                    self.spill.appendSlice(be.gpa, &self.stack) catch return oomSnapshot(diag);
                 }
-                self.spill.append(be.gpa, s) catch return error.OutOfMemory;
+                self.spill.append(be.gpa, s) catch return oomSnapshot(diag);
             }
             self.len += 1;
         }
+    }
+
+    fn oomSnapshot(diag: *Diag) Error {
+        diag.set("metal: out of memory snapshotting the surface list");
+        return error.OutOfMemory;
     }
 
     fn items(self: *SurfaceSnapshot) []*Surface {
@@ -260,7 +265,8 @@ pub const Backend = struct {
     last_dst_id: u32 = 0,
     last_dst_surface_handle: u64 = 0,
 
-    // Current vertex & index buffer sub-allocations (owned by ring's current FrameResources).
+    // Current vertex & index buffer sub-allocations (owned by the ring's submission records,
+    // carried forward across intermediate commits while bound).
     vb: mtl.Buffer = .{},
     vb_offset: usize = 0,
     ib: mtl.Buffer = .{},
@@ -281,6 +287,11 @@ pub const Backend = struct {
     shared_upload_ptr: ?[*]u8 = null,
     shared_arena_id: u32 = 0,
     next_arena_id: u32 = 0,
+
+    /// Grow-only shared readback buffer reused by every `readPixels` call. `readPixels` waits
+    /// for its copy to complete before returning, so no GPU work still writes it on reuse.
+    /// Released on `trim` and `deinit`.
+    readback_buf: mtl.Buffer = .{},
 
     ring: buffers.ResourceRing,
     vertex_cache: pipeline.VertexStageCache = .{},
@@ -316,7 +327,6 @@ pub const Backend = struct {
     hk_thread: ?std.Thread = null,
 
     main_thread_mode: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
-    occluded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     device_lost: std.atomic.Value(bool) = .init(false),
 
     // DebugStats counters.
@@ -348,7 +358,11 @@ pub const Backend = struct {
         errdefer dev.release();
 
         // Cap max command buffers to 16 (Apple default is 64) to keep the AGX driver's
-        // per-queue command buffer pool tight; ggfx has at most 2-3 frames in flight.
+        // per-queue command buffer pool tight; ggfx has at most 2-3 frames in flight. The cap
+        // counts uncompleted command buffers only: retained-but-completed ones (the ring keeps
+        // them until `gc`) do not hold a slot, so a frame committing more than 16 (readback
+        // loops, target switches, encoder rollover) just waits for the GPU to drain, never
+        // deadlocks.
         const max_command_buffer_count: usize = 16;
         const cq = dev.newCommandQueueWithMaxCommandBufferCount(max_command_buffer_count);
         if (cq.isNull()) {
@@ -451,6 +465,7 @@ pub const Backend = struct {
             self.shared_upload_buf = .{};
             self.shared_upload_ptr = null;
         }
+        self.releaseReadbackBuffer();
 
         // 5. Release all live images.
         for (self.images.items.items) |*slot| {
@@ -603,7 +618,7 @@ pub const Backend = struct {
         const mode = self.main_thread_mode.load(.acquire);
         var snapshot: SurfaceSnapshot = .{};
         defer snapshot.deinit(self.gpa);
-        try snapshot.take(self);
+        try snapshot.take(self, diag);
         const surfs = snapshot.items();
 
         for (surfs) |surf| {
@@ -627,7 +642,8 @@ pub const Backend = struct {
         // mid-batch command buffers are preserved.
         var snapshot: SurfaceSnapshot = .{};
         defer snapshot.deinit(self.gpa);
-        if (snapshot.take(self)) |_| {
+        var no_diag = Diag.none();
+        if (snapshot.take(self, &no_diag)) |_| {
             for (snapshot.items()) |s| {
                 s.rollbackUncommitted();
             }
@@ -694,6 +710,8 @@ pub const Backend = struct {
             .arena_id = self.shared_arena_id,
             .capacity = self.shared_upload_buf.length,
             .vertex_alignment = upload_arena.default_vertex_alignment,
+            // Shared storage with the default CPU cache mode: Pass 1 can read the indices.
+            .cpu_base = self.shared_upload_ptr,
         };
     }
 
@@ -714,10 +732,15 @@ pub const Backend = struct {
             const target_handle = if (surface_handle != 0) surface_handle else img.surface_handle;
             if (self.getSurfacePtr(target_handle)) |surf| {
                 if (surf.screen_image_id == id) {
-                    surf.screen_image_id = if (prev_screen_image_id != 0 and self.images.contains(prev_screen_image_id))
-                        prev_screen_image_id
+                    const prev: ?*const Image = if (prev_screen_image_id != 0)
+                        self.images.get(prev_screen_image_id) catch null
                     else
-                        0;
+                        null;
+                    if (prev) |p| {
+                        surf.rollbackScreenImage(prev_screen_image_id, p.width, p.height, self);
+                    } else {
+                        surf.rollbackScreenImage(0, 0, 0, self);
+                    }
                 }
             }
             return;
@@ -741,29 +764,31 @@ pub const Backend = struct {
         self.submits += 1;
         res.* = std.mem.zeroes(abi.SubmitResult);
 
-        self.flushCommandBufferIfNeeded(mode == .present, res) catch |err| {
-            if (err == error.DeviceLost) {
-                diag.set("metal: command buffer execution failed");
-            }
-            return err;
-        };
+        try self.flushCommandBufferIfNeeded(mode == .present, res, diag);
 
-        if (mode != .intermediate) {
+        // Everything this batch encoded is committed now, so no surface state it touched can
+        // be rolled back by a later batch's abort.
+        {
             var snapshot: SurfaceSnapshot = .{};
             defer snapshot.deinit(self.gpa);
-            if (snapshot.take(self)) |_| {
+            var no_diag = Diag.none();
+            if (snapshot.take(self, &no_diag)) |_| {
                 for (snapshot.items()) |s| {
-                    s.endFrameWithoutPresent();
+                    s.onBatchEnded();
+                    if (mode != .intermediate) s.endFrameWithoutPresent();
                 }
             } else |_| {
                 self.surfaces_lock.lock();
                 var it = self.surfaces.iterator();
                 while (it.next()) |entry| {
-                    entry.value.*.endFrameWithoutPresent();
+                    entry.value.*.onBatchEnded();
+                    if (mode != .intermediate) entry.value.*.endFrameWithoutPresent();
                 }
                 self.surfaces_lock.unlock();
             }
+        }
 
+        if (mode != .intermediate) {
             self.vb = .{};
             self.vb_offset = 0;
             self.ib = .{};
@@ -783,15 +808,13 @@ pub const Backend = struct {
         }
 
         res.completed_frames = self.completed_frames;
-        if (self.occluded.load(.acquire)) {
-            res.flags |= abi.result_occluded;
-        }
+        // `result_occluded` is never set: see `isOccluded`.
     }
 
     pub fn setVertices(self: *Backend, vertices: []const f32, indices: []const u32, diag: *Diag) Error!void {
         if (vertices.len == 0 or indices.len == 0) return;
 
-        try self.ensureCommandBuffer();
+        try self.ensureCommandBuffer(diag);
 
         const v_bytes = std.mem.sliceAsBytes(vertices);
         const i_bytes = std.mem.sliceAsBytes(indices);
@@ -843,7 +866,7 @@ pub const Backend = struct {
             diag.set("metal: shared index slice misaligned or out of arena bounds");
             return error.InvalidArgument;
         }
-        try self.ensureCommandBuffer();
+        try self.ensureCommandBuffer(diag);
         self.shared_upload_buf.didModifyRange(v_offset, v_bytes);
         self.shared_upload_buf.didModifyRange(i_offset, i_bytes);
         self.vb = self.shared_upload_buf;
@@ -856,7 +879,7 @@ pub const Backend = struct {
     pub fn setQuads(self: *Backend, quads: []const abi.QuadInstance, diag: *Diag) Error!void {
         if (quads.len == 0) return;
 
-        try self.ensureCommandBuffer();
+        try self.ensureCommandBuffer(diag);
 
         const q_bytes = std.mem.sliceAsBytes(quads);
         if (quads.len <= metal_max_inline_quads) {
@@ -905,7 +928,7 @@ pub const Backend = struct {
             diag.set("metal: shared quad slice misaligned or out of arena bounds");
             return error.InvalidArgument;
         }
-        try self.ensureCommandBuffer();
+        try self.ensureCommandBuffer(diag);
         self.shared_upload_buf.didModifyRange(offset, bytes);
         self.qb = self.shared_upload_buf;
         self.qb_offset = offset;
@@ -947,10 +970,10 @@ pub const Backend = struct {
         var usage: usize = mtl.texture_usage_shader_read | mtl.texture_usage_render_target;
         if (fmt == .a8) usage |= mtl.texture_usage_pixel_format_view;
 
-        // Offscreen textures are uploaded via copyFromBuffer and read back via
-        // copyFromTextureToBuffer, so Private storage lets Apple Silicon use
-        // lossless framebuffer compression and avoids Managed shadow copies on
-        // discrete GPUs.
+        // Offscreen textures are only touched by the GPU: uploaded through a render pass
+        // (`uploadRegionsViaRenderPass`) and read back with a blit `copyFromTexture:toBuffer:`
+        // (`readPixels`), so Private storage lets Apple Silicon use lossless framebuffer
+        // compression and avoids Managed shadow copies on discrete GPUs.
         const tex = self.device.newTextureWithDescriptor(.{
             .texture_type = .type_2d,
             .pixel_format = pix_fmt,
@@ -995,10 +1018,10 @@ pub const Backend = struct {
         if (with_depth) {
             self.flushBlitCommandEncoderIfNeeded();
             if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
-                try self.flushCommandBufferIfNeeded(false, null);
+                try self.flushCommandBufferIfNeeded(false, null, diag);
             }
             self.flushRenderCommandEncoderIfNeeded();
-            const cb = try self.encoderCommandBuffer();
+            const cb = try self.encoderCommandBuffer(diag);
             const clear_rce = self.reusable_rpd.beginEncoder(cb, tex, .clear, .{
                 .texture = depth_tex,
                 .load_action = .clear,
@@ -1110,7 +1133,9 @@ pub const Backend = struct {
     pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
         if (!self.hasSurface(handle)) return error.UnknownHandle;
         if (self.last_dst_surface_handle == handle) {
-            self.flushCommandBufferIfNeeded(false, null) catch {};
+            // A non-present flush only commits; it cannot fail.
+            var no_diag = Diag.none();
+            self.flushCommandBufferIfNeeded(false, null, &no_diag) catch {};
             self.last_dst_surface_handle = 0;
             self.last_dst_id = 0;
         }
@@ -1207,7 +1232,7 @@ pub const Backend = struct {
         }
 
         // Fallback staging path: copy into per-frame upload ring buffer, then unpack via render pass.
-        try self.ensureCommandBuffer();
+        try self.ensureCommandBuffer(diag);
         const alloc = self.ring.uploadSpace(self.gpa, total_aligned) catch {
             diag.print("metal: writePixels uploadSpace({d}) failed", .{total_aligned});
             return error.OutOfMemory;
@@ -1246,7 +1271,7 @@ pub const Backend = struct {
 
         self.flushBlitCommandEncoderIfNeeded();
         self.flushRenderCommandEncoderIfNeeded();
-        const cb = try self.encoderCommandBuffer();
+        const cb = try self.encoderCommandBuffer(diag);
 
         var load_action: mtl.LoadAction = .load;
         if (regions.len == 1) {
@@ -1335,9 +1360,9 @@ pub const Backend = struct {
         dst_w: u32,
         dst_h: u32,
         copies: []const abi.Rect,
+        diag: *Diag,
     ) Error!void {
-        var diag = Diag.init(null, 0);
-        const rps = try self.getOrCreateTexCopyPipeline(&diag);
+        const rps = try self.getOrCreateTexCopyPipeline(diag);
 
         const wi: i32 = @intCast(dst_w);
         const hi: i32 = @intCast(dst_h);
@@ -1350,7 +1375,10 @@ pub const Backend = struct {
         }
 
         const rce = self.reusable_rpd.beginEncoder(cb, dst, load_action, .{});
-        if (rce.isNull()) return error.Internal;
+        if (rce.isNull()) {
+            diag.set("metal: renderCommandEncoderWithDescriptor(kept surface copy) returned nil");
+            return error.Internal;
+        }
         defer rce.endEncoding();
 
         rce.setViewport(.{
@@ -1420,7 +1448,7 @@ pub const Backend = struct {
                 diag.print("metal: drawTriangles unknown src image {d}", .{src_id});
                 return error.UnknownHandle;
             };
-            const stex = try self.sampledTexture(src_img);
+            const stex = try self.sampledTexture(src_img, diag);
             src_textures[i] = stex;
             if (src_img.is_screen) {
                 if (stex.isNull()) {
@@ -1431,7 +1459,7 @@ pub const Backend = struct {
                 src_screen_surfs[i] = surf;
                 if (!surf.cleared) {
                     self.flushRenderCommandEncoderIfNeeded();
-                    const cb = try self.encoderCommandBuffer();
+                    const cb = try self.encoderCommandBuffer(diag);
                     const clear_rce = self.reusable_rpd.beginEncoder(cb, stex, .clear, .{});
                     if (clear_rce.isNull()) {
                         diag.set("metal: renderCommandEncoderWithDescriptor(src clear) returned nil");
@@ -1454,7 +1482,7 @@ pub const Backend = struct {
         // Separate command buffers when switching between screen surfaces or offscreen <-> screen.
         const dst_surface_handle: u64 = if (dst.is_screen) dst.surface_handle else 0;
         if (self.last_dst_id != 0 and self.last_dst_surface_handle != dst_surface_handle) {
-            try self.flushCommandBufferIfNeeded(false, null);
+            try self.flushCommandBufferIfNeeded(false, null, diag);
         }
 
         // A render pass has one destination.
@@ -1465,7 +1493,7 @@ pub const Backend = struct {
         self.last_dst_surface_handle = dst_surface_handle;
 
         if (self.rce.isNull()) {
-            const dst_tex = try self.imageTexture(dst);
+            const dst_tex = try self.imageTexture(dst, diag);
             if (dst_tex.isNull()) {
                 // No drawable available for screen destination: skip draw cleanly.
                 self.last_dst_id = 0;
@@ -1490,7 +1518,7 @@ pub const Backend = struct {
                 .store_action = .store,
             } else .{};
 
-            const cb = try self.encoderCommandBuffer();
+            const cb = try self.encoderCommandBuffer(diag);
             const rce = self.reusable_rpd.beginEncoder(cb, dst_tex, load_action, depth_cfg);
             if (rce.isNull()) {
                 diag.set("metal: renderCommandEncoderWithDescriptor returned nil");
@@ -1792,14 +1820,14 @@ pub const Backend = struct {
 
         self.flushBlitCommandEncoderIfNeeded();
         if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
-            try self.flushCommandBufferIfNeeded(false, null);
+            try self.flushCommandBufferIfNeeded(false, null, diag);
         }
 
         if (is_full_clear) {
             // Issue a color-load + depth-clear render pass and leave it open so subsequent draws
             // targeting the same image coalesce into the same pass without an extra round-trip.
             self.flushRenderCommandEncoderIfNeeded();
-            const cb = try self.encoderCommandBuffer();
+            const cb = try self.encoderCommandBuffer(diag);
             const rce = self.reusable_rpd.beginEncoder(cb, img.texture, .load, .{
                 .texture = img.depth_texture,
                 .load_action = .clear,
@@ -1830,7 +1858,7 @@ pub const Backend = struct {
         self.last_dst_surface_handle = 0;
 
         if (self.rce.isNull()) {
-            const cb = try self.encoderCommandBuffer();
+            const cb = try self.encoderCommandBuffer(diag);
             const rce = self.reusable_rpd.beginEncoder(cb, img.texture, .load, .{
                 .texture = img.depth_texture,
                 .load_action = .load,
@@ -2000,15 +2028,13 @@ pub const Backend = struct {
 
         // Flush any open encoder and commit pending CB without presenting.
         self.flushBlitCommandEncoderIfNeeded();
-        try self.flushCommandBufferIfNeeded(false, null);
+        try self.flushCommandBufferIfNeeded(false, null, diag);
 
-        const read_buf = self.device.newBufferWithLength(total_aligned, .storage_mode_shared);
-        if (read_buf.isNull()) {
-            diag.print("metal: readPixels newBufferWithLength({d}) failed", .{total_aligned});
-            return error.OutOfMemory;
-        }
-        defer read_buf.release();
+        const read_buf = try self.ensureReadbackBuffer(total_aligned, diag);
 
+        // Texture -> buffer readback stays on a blit encoder: the render-pass copy paths
+        // (`uploadRegionsViaRenderPass`, `copyTextureRegions`) only write textures, and an
+        // occasional readback does not justify a fragment-shader buffer-write path.
         const cb = self.cq.commandBuffer();
         if (cb.isNull()) {
             diag.set("metal: commandBuffer returned nil in readPixels");
@@ -2065,7 +2091,7 @@ pub const Backend = struct {
     }
 
     pub fn finishForcedFrame(self: *Backend, diag: *Diag) Error!void {
-        try self.flushCommandBufferIfNeeded(false, null);
+        try self.flushCommandBufferIfNeeded(false, null, diag);
         const had_err = self.ring.waitAllInFlightChecked();
         self.gcBuffers();
         if (had_err or self.isDeviceLost()) {
@@ -2159,18 +2185,23 @@ pub const Backend = struct {
     }
 
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
-        try self.flushCommandBufferIfNeeded(false, null);
+        try self.flushCommandBufferIfNeeded(false, null, diag);
         const had_err = self.ring.trim(self.gpa);
         if (!self.shared_upload_buf.isNull()) {
             self.shared_upload_buf.release();
             self.shared_upload_buf = .{};
             self.shared_upload_ptr = null;
         }
+        self.releaseReadbackBuffer();
         self.shared_arena_id = 0;
         self.vb = .{};
         self.vb_offset = 0;
         self.ib = .{};
         self.ib_offset = 0;
+        self.qb = .{};
+        self.qb_offset = 0;
+        self.inline_quad_count = 0;
+        self.using_inline_quads = false;
         self.bound_vb_offset = 0;
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
@@ -2183,8 +2214,14 @@ pub const Backend = struct {
         self.main_thread_mode.store(mode, .release);
     }
 
+    /// Always false. Occlusion means "the present returned without waiting for the display"
+    /// (DXGI_STATUS_OCCLUDED). Metal has no such status: every drawable acquire waits for the
+    /// surface's CVDisplayLink refresh (and, on CAMetalLayer, `nextDrawable`), visible or not.
+    /// This matches the Go Metal driver, which does not report occlusion at all, and
+    /// `host.FlushResult.Occluded`, documented as known only to DirectX.
     pub fn isOccluded(self: *Backend) bool {
-        return self.occluded.load(.acquire);
+        _ = self;
+        return false;
     }
 
     pub fn acquireUploadArena(
@@ -2204,23 +2241,24 @@ pub const Backend = struct {
         // Flush any open command buffer so commands referencing the previous shared arena
         // are committed and tracked before we retire the buffer.
         if (!self.cb.isNull()) {
-            try self.flushCommandBufferIfNeeded(false, null);
+            try self.flushCommandBufferIfNeeded(false, null, diag);
         }
 
-        // If active VB/IB still references the previous shared buffer across an intermediate
-        // flush, pre-reserve its slot in the current FrameResources before allocating the
-        // replacement so retiring it cannot fail with OOM after rotation.
+        // If active VB/IB/quads still reference the previous shared buffer across an intermediate
+        // flush, pre-reserve its slot in the ring's open submission record before allocating
+        // the replacement so retiring it cannot fail with OOM after rotation. The ring carries
+        // it forward for as long as VB/IB keep pointing at it.
         const old_buf = self.shared_upload_buf;
         const old_still_bound = !old_buf.isNull() and
-            (self.vb.id == old_buf.id or self.ib.id == old_buf.id);
+            (self.vb.id == old_buf.id or self.ib.id == old_buf.id or self.qb.id == old_buf.id);
         if (old_still_bound) {
-            const cur = try self.ring.currentFrame(self.gpa);
+            const cur = try self.ring.openRecord(self.gpa);
             cur.buffers.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         }
 
         // Allocate and map the replacement buffer before retiring the previous one so a
         // failed rotation never leaves Go holding a mapping to an already-retired buffer.
-        // acquireStandaloneBuffer reclaims completed frames first and reports a reclaimed
+        // acquireStandaloneBuffer reclaims completed submissions first and reports a reclaimed
         // command buffer's execution error as terminal DeviceLost.
         const req: usize = @intCast(@max(min_bytes, upload_arena.default_size));
         const buf = self.ring.acquireStandaloneBuffer(self.gpa, req) catch |err| switch (err) {
@@ -2342,6 +2380,27 @@ pub const Backend = struct {
         return vs;
     }
 
+    /// Returns the pooled readback buffer, growing it (to the next power of two) when it is
+    /// smaller than `len`.
+    fn ensureReadbackBuffer(self: *Backend, len: usize, diag: *Diag) Error!mtl.Buffer {
+        if (!self.readback_buf.isNull() and self.readback_buf.length >= len) return self.readback_buf;
+        const alloc_len = buffers.nextPowerOf2(@max(len, buffers.upload_alignment));
+        const buf = self.device.newBufferWithLength(alloc_len, .storage_mode_shared);
+        if (buf.isNull()) {
+            diag.print("metal: readPixels newBufferWithLength({d}) failed", .{alloc_len});
+            return error.OutOfMemory;
+        }
+        self.releaseReadbackBuffer();
+        self.readback_buf = buf;
+        return buf;
+    }
+
+    fn releaseReadbackBuffer(self: *Backend) void {
+        if (self.readback_buf.isNull()) return;
+        self.readback_buf.release();
+        self.readback_buf = .{};
+    }
+
     fn ensureBlitRenderLib(self: *Backend, diag: *Diag) Error!mtl.Library {
         if (!self.blit_render_lib.isNull()) return self.blit_render_lib;
         const lib = try self.device.newLibraryWithSource(blit_render_msl, diag);
@@ -2430,15 +2489,15 @@ pub const Backend = struct {
         return p.*;
     }
 
-    fn sampledTexture(self: *Backend, img: *const Image) Error!mtl.Texture {
+    fn sampledTexture(self: *Backend, img: *const Image, diag: *Diag) Error!mtl.Texture {
         if (!img.sampled.isNull()) return img.sampled;
-        return self.imageTexture(img);
+        return self.imageTexture(img, diag);
     }
 
-    fn imageTexture(self: *Backend, img: *const Image) Error!mtl.Texture {
+    fn imageTexture(self: *Backend, img: *const Image, diag: *Diag) Error!mtl.Texture {
         if (img.is_screen) {
             const surf = self.getSurfacePtr(img.surface_handle) orelse return .{};
-            return surf.acquireTexture(self.main_thread_mode.load(.acquire), self);
+            return surf.acquireTexture(self.main_thread_mode.load(.acquire), self, diag);
         }
         return img.texture;
     }
@@ -2447,11 +2506,17 @@ pub const Backend = struct {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
     }
 
-    fn ensureCommandBuffer(self: *Backend) Error!void {
+    fn ensureCommandBuffer(self: *Backend, diag: *Diag) Error!void {
         if (!self.cb.isNull()) return;
         const cb = self.cq.commandBuffer();
-        if (cb.isNull()) return error.Internal;
-        try self.ring.trackCommandBuffer(self.gpa, cb);
+        if (cb.isNull()) {
+            diag.set("metal: MTLCommandQueue commandBuffer returned nil");
+            return error.Internal;
+        }
+        self.ring.trackCommandBuffer(self.gpa, cb) catch |err| {
+            diag.set("metal: out of memory tracking a command buffer");
+            return err;
+        };
         self.cb = cb;
         self.cb_gen += 1;
         self.encoders = 0;
@@ -2462,12 +2527,12 @@ pub const Backend = struct {
         return upload_arena.offsetWithin(self.shared_upload_ptr, self.shared_upload_buf.length, slice);
     }
 
-    pub fn encoderCommandBuffer(self: *Backend) Error!mtl.CommandBuffer {
+    pub fn encoderCommandBuffer(self: *Backend, diag: *Diag) Error!mtl.CommandBuffer {
         std.debug.assert(self.bce.isNull());
         if (!self.cb.isNull() and self.encoders >= max_encoders_per_command_buffer) {
-            try self.flushCommandBufferIfNeeded(false, null);
+            try self.flushCommandBufferIfNeeded(false, null, diag);
         }
-        try self.ensureCommandBuffer();
+        try self.ensureCommandBuffer(diag);
         self.encoders += 1;
         return self.cb;
     }
@@ -2504,7 +2569,7 @@ pub const Backend = struct {
     fn ensureBlitCommandEncoder(self: *Backend, diag: *Diag) Error!mtl.BlitCommandEncoder {
         self.flushRenderCommandEncoderIfNeeded();
         if (!self.bce.isNull()) return self.bce;
-        const cb = try self.encoderCommandBuffer();
+        const cb = try self.encoderCommandBuffer(diag);
         const bce = cb.blitCommandEncoder();
         if (bce.isNull()) {
             diag.set("metal: blitCommandEncoder returned nil");
@@ -2563,10 +2628,11 @@ pub const Backend = struct {
         }
     }
 
-    /// Single commit boundary for `self.cb`: commits the command buffer and promotes
-    /// `committed_cleared` / clears `batch_acquired` on every live surface so mid-batch
-    /// commits (target switches, readPixels, encoder cap, arena rotation) stay consistent
-    /// with `abortBatch()` rollback.
+    /// Single commit boundary for `self.cb`: commits the command buffer, seals its submission
+    /// record in the ring (so it is recycled once it completes, whether or not the frame ends),
+    /// and promotes `committed_cleared` / clears `batch_acquired` on every live surface so
+    /// mid-batch commits (target switches, readPixels, encoder cap, arena rotation) stay
+    /// consistent with `abortBatch()` rollback.
     fn commitActiveCommandBuffer(self: *Backend) mtl.CommandBuffer {
         const cb = self.cb;
         const committed_gen = self.cb_gen;
@@ -2574,6 +2640,9 @@ pub const Backend = struct {
         cb.commit();
         self.cb = .{};
         self.encoders = 0;
+        // Vertex/index/quad bindings survive intermediate flushes, so later command buffers
+        // of this frame may still read them.
+        self.ring.sealSubmission(self.gpa, &.{ self.vb, self.ib, self.qb });
 
         self.surfaces_lock.lock();
         var it = self.surfaces.iterator();
@@ -2584,7 +2653,7 @@ pub const Backend = struct {
         return cb;
     }
 
-    fn flushCommandBufferIfNeeded(self: *Backend, present: bool, out_res: ?*abi.SubmitResult) Error!void {
+    fn flushCommandBufferIfNeeded(self: *Backend, present: bool, out_res: ?*abi.SubmitResult, diag: *Diag) Error!void {
         self.flushBlitCommandEncoderIfNeeded();
         self.flushRenderCommandEncoderIfNeeded();
         self.reusable_rpd.clearTexture();
@@ -2597,7 +2666,7 @@ pub const Backend = struct {
 
         var snapshot: SurfaceSnapshot = .{};
         defer snapshot.deinit(self.gpa);
-        try snapshot.take(self);
+        try snapshot.take(self, diag);
         const surfs = snapshot.items();
 
         if (self.cb.isNull()) {
@@ -2609,7 +2678,7 @@ pub const Backend = struct {
                 }
             }
             if (!has_pending) return;
-            try self.ensureCommandBuffer();
+            try self.ensureCommandBuffer(diag);
         }
 
         const mode = self.main_thread_mode.load(.acquire);
@@ -2738,6 +2807,7 @@ pub const Backend = struct {
         }
         if (cb_failed or cb.hasError()) {
             self.markDeviceLost();
+            diag.set("metal: command buffer execution failed");
             return error.DeviceLost;
         }
     }
@@ -2746,4 +2816,71 @@ pub const Backend = struct {
 test {
     _ = buffers;
     _ = pipeline;
+}
+
+test "intermediate submits and readbacks stay bounded without a frame boundary (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const w = 8;
+    const h = 4;
+    try be.newImage(1, w, h, 0, 0, .rgba8, false, &diag);
+
+    // Like a headless ReadPixels loop: every iteration uploads (an intermediate submit, which
+    // takes a fresh upload buffer since each upload exceeds the minimum size) and reads back,
+    // more times than the queue's 16 command buffers, with no frame ever ending.
+    const iterations = 40;
+    var payload: [w * h * 4]u8 = undefined;
+    var got: [w * h * 4]u8 = undefined;
+    const regions = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+        .payload_offset = 0,
+        .payload_len = payload.len,
+    }};
+    var readback_id: objc.Id = null;
+    var max_retained: usize = 0;
+    for (0..iterations) |i| {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+
+        @memset(&payload, @truncate(i));
+        try be.beginBatch(&diag);
+        // Pin a large upload in the same submission so each one owns its own upload buffer.
+        _ = try be.ring.uploadSpace(gpa, buffers.min_upload_buffer_bytes);
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.intermediate, &res, &diag);
+
+        @memset(&got, 0xAA);
+        const reads = [_]abi.ReadRegion{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+            .dst = &got,
+            .dst_len = got.len,
+        }};
+        try be.readPixels(1, &reads, &diag);
+        try std.testing.expectEqualSlices(u8, &payload, &got);
+
+        if (i == 0) readback_id = be.readback_buf.id;
+        try std.testing.expectEqual(readback_id, be.readback_buf.id);
+
+        var retained: usize = 0;
+        for (be.ring.in_flight.items) |r| retained += r.cbs.items.len;
+        max_retained = @max(max_retained, retained);
+    }
+    try std.testing.expectEqual(@as(u64, 0), be.ring.frame);
+    // The readback waited for everything, so the next submit's gc recycles every earlier
+    // submission: at most the one committed since then is still tracked.
+    try std.testing.expect(max_retained <= 1);
+    try std.testing.expect(!be.isDeviceLost());
+
+    try be.trim(&diag);
+    try std.testing.expect(be.readback_buf.isNull());
 }

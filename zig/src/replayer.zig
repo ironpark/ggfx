@@ -314,6 +314,33 @@ fn isNonNegativeOrderedRect(r: abi.Rect) bool {
     return r.x0 >= 0 and r.y0 >= 0 and r.x1 >= r.x0 and r.y1 >= r.y0;
 }
 
+/// Returns the largest of `indices` (0 if empty). Vectorized: it runs once per vertex binding
+/// over data the backend is about to copy or read anyway.
+pub fn maxIndex(indices: []const u32) u32 {
+    const lanes = 16;
+    var acc: @Vector(lanes, u32) = @splat(0);
+    var i: usize = 0;
+    while (i + lanes <= indices.len) : (i += lanes) {
+        const v: @Vector(lanes, u32) = indices[i..][0..lanes].*;
+        acc = @max(acc, v);
+    }
+    var max = @reduce(.Max, acc);
+    for (indices[i..]) |x| max = @max(max, x);
+    return max;
+}
+
+test maxIndex {
+    try std.testing.expectEqual(@as(u32, 0), maxIndex(&.{}));
+    try std.testing.expectEqual(@as(u32, 7), maxIndex(&.{ 3, 7, 1 }));
+    var big: [37]u32 = undefined;
+    for (&big, 0..) |*x, i| x.* = @intCast(i);
+    try std.testing.expectEqual(@as(u32, 36), maxIndex(&big));
+    big[5] = 1000;
+    try std.testing.expectEqual(@as(u32, 1000), maxIndex(&big));
+    big[36] = 0xFFFF_FFFF;
+    try std.testing.expectEqual(@as(u32, 0xFFFF_FFFF), maxIndex(&big));
+}
+
 fn fail(diag: *Diag, cmd_idx: u32, op_name: []const u8, byte_off: usize, msg: []const u8) Error {
     diag.print("op #{d} ({s}) at byte {d}: {s}", .{ cmd_idx, op_name, byte_off, msg });
     return error.MalformedBatch;
@@ -448,6 +475,8 @@ pub fn validateBatchEx(
                     return fail(diag, cmd_idx, op_name, offset, "unknown SET_VERTICES flags");
                 }
                 const cmd: *const RawCmdSetVertices = @ptrCast(rec_ptr);
+                // The indices to check against the vertex count, when the CPU can read them.
+                var indices: ?[]const u32 = null;
                 if ((hdr.flags & abi.vertices_shared_arena) == 0) {
                     if (cmd.vertex_float_count > 0) {
                         if (cmd.data.host.vertices_addr == 0) {
@@ -476,6 +505,8 @@ pub fn validateBatchEx(
                         _ = std.math.add(usize, cmd.data.host.indices_addr, i_bytes) catch {
                             return fail(diag, cmd_idx, op_name, offset, "indices pointer address overflow");
                         };
+                        const p: [*]const u32 = @ptrFromInt(cmd.data.host.indices_addr);
+                        indices = p[0..cmd.index_count];
                     }
                 } else {
                     const sh = cmd.data.shared;
@@ -517,9 +548,26 @@ pub fn validateBatchEx(
                             diag.set("SET_VERTICES: shared index slice misaligned or out of arena bounds");
                             return error.InvalidArgument;
                         }
+                        if (arena.cpu_base) |base| {
+                            if (@intFromPtr(base) % @alignOf(u32) == 0) {
+                                const p: [*]const u32 = @ptrCast(@alignCast(base + sh.i_offset));
+                                indices = p[0..cmd.index_count];
+                            }
+                        }
                     }
                 }
                 if (cmd.vertex_float_count > 0 and cmd.index_count > 0) {
+                    // Draw ranges are checked against index_count, so every index a draw can
+                    // reach is checked here, once per binding: an index past the last vertex
+                    // would make the GPU fetch outside the vertex buffer.
+                    if (indices) |idx| {
+                        const vertex_count = cmd.vertex_float_count / abi.vertex_floats;
+                        const max = maxIndex(idx);
+                        if (max >= vertex_count) {
+                            diag.print("SET_VERTICES: index {d} out of range for {d} vertices", .{ max, vertex_count });
+                            return error.InvalidArgument;
+                        }
+                    }
                     if (sim_index_count != null) sim_index_count = cmd.index_count;
                 }
             },

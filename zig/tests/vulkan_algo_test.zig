@@ -587,6 +587,12 @@ const MockVk = struct {
     missing_wait_idle_violation: bool = false,
     last_old_swapchain_arg: vk.SwapchainKHR = .null_handle,
 
+    // vkAcquireNextImageKHR result injection (.success, .suboptimal_khr, .timeout, .not_ready)
+    // and call counter.
+    acquire_result: vk.Result = .success,
+    acquire_calls: usize = 0,
+    create_swapchain_calls: usize = 0,
+
     // Per-handle state tables.
     memories: std.AutoHashMapUnmanaged(u64, MemRecord) = .empty,
     buffers: std.AutoHashMapUnmanaged(u64, bool) = .empty,
@@ -808,6 +814,7 @@ const MockVk = struct {
             }
         }
         self.saw_wait_idle_since_last_create = false;
+        self.create_swapchain_calls += 1;
 
         if (self.maybeFail()) |err| {
             out.* = .null_handle;
@@ -876,6 +883,7 @@ const MockVk = struct {
         out_idx: *u32,
     ) callconv(.c) vk.Result {
         const self = fromDev(d);
+        self.acquire_calls += 1;
         const rec = self.swapchains.getPtr(@backingInt(sc)) orelse {
             self.retired_access_violation = true;
             return .error_out_of_date_khr;
@@ -883,6 +891,11 @@ const MockVk = struct {
         if (rec.state != .alive) {
             self.retired_access_violation = true;
             return .error_out_of_date_khr;
+        }
+        switch (self.acquire_result) {
+            // VUID-07783: the semaphore is not signaled when no image is acquired.
+            .timeout, .not_ready => return self.acquire_result,
+            else => {},
         }
         if (sem != .null_handle) {
             if (self.semaphores.getPtr(@backingInt(sem))) |srec| {
@@ -896,7 +909,12 @@ const MockVk = struct {
             }
         }
         out_idx.* = 0;
-        return .success;
+        return self.acquire_result;
+    }
+
+    /// Simulates a queue submit waiting on (consuming) a signaled binary semaphore.
+    fn consumeSemaphore(self: *MockVk, sem: vk.Semaphore) void {
+        if (self.semaphores.getPtr(@backingInt(sem))) |rec| rec.signaled = false;
     }
 
     fn vkCreateImageView(
@@ -1501,7 +1519,7 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 and VUID-01286
         // Acquire image on slot 0 -> signals acquire_sems[0] and sets acquire_wait_pending = true.
         try std.testing.expectEqual(
             swapchain_mod.AcquireResult.newly_acquired,
-            try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, null, &diag),
+            try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 0, null, &diag),
         );
         try std.testing.expect(surf.acquire_wait_pending);
         const old_acq_sem = surf.acquire_sems[0];
@@ -1533,7 +1551,7 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 and VUID-01286
             // Subsequent acquire on slot 0 must obey VUID-01286 (unsignaled semaphore).
             try std.testing.expectEqual(
                 swapchain_mod.AcquireResult.newly_acquired,
-                try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, null, &diag),
+                try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 0, null, &diag),
             );
         } else |_| {
             // If vkCreateSwapchainKHR was reached (retiring sc1), active state must be completely detached
@@ -1558,7 +1576,7 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 and VUID-01286
                 try std.testing.expectEqual(@as(usize, 13), mock.liveSwapchainResources());
                 try std.testing.expectEqual(
                     swapchain_mod.AcquireResult.newly_acquired,
-                    try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, null, &diag),
+                    try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 0, null, &diag),
                 );
             } else {
                 // Failed before vkCreateSwapchainKHR (get_caps, get_formats, waitIdleChecked,
@@ -1575,7 +1593,7 @@ test "ensureSwapchain N-th API failure injection obeys VUID-01285 and VUID-01286
                 try std.testing.expectEqual(@as(usize, 13), mock.liveSwapchainResources());
                 try std.testing.expectEqual(
                     swapchain_mod.AcquireResult.newly_acquired,
-                    try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, null, &diag),
+                    try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 0, null, &diag),
                 );
             }
         }
@@ -2385,11 +2403,11 @@ test "ensureSwapchain defers old render_sems and acquireNextImage distinguishes 
     // First acquire returns .newly_acquired; repeated acquire in the same batch returns .already_acquired.
     try std.testing.expectEqual(
         swapchain_mod.AcquireResult.newly_acquired,
-        try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, &deferred_sems, &diag),
+        try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 0, &deferred_sems, &diag),
     );
     try std.testing.expectEqual(
         swapchain_mod.AcquireResult.already_acquired,
-        try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, &deferred_sems, &diag),
+        try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 0, &deferred_sems, &diag),
     );
 
     // Recreating swapchain with deferred_sems moves old render_sems into deferred_sems (still alive)
@@ -2557,4 +2575,381 @@ test "DescriptorPoolRing.evictImageView drops stale sets so a reused VkImageView
     ring.evictImageView(.null_handle);
     ring.evictImageView(@fromBackingInt(0xdead));
     try std.testing.expectEqual(@as(u32, 2), ring.cache.count());
+}
+
+// =============================================================================
+// Swapchain acquire / present bookkeeping (Surface decision logic on MockVk)
+// =============================================================================
+
+fn createTestSurface(gpa: std.mem.Allocator, dev: *const device_mod.Device) !*swapchain_mod.Surface {
+    const surf = try gpa.create(swapchain_mod.Surface);
+    surf.* = .{
+        .vk_surface = @fromBackingInt(@intCast(777)),
+        .transparent = false,
+        .is_wayland = false,
+    };
+    const sem_ci = vk.SemaphoreCreateInfo{};
+    for (&surf.acquire_sems) |*sem| {
+        try std.testing.expectEqual(vk.Result.success, dev.disp.vkCreateSemaphore(dev.handle, &sem_ci, null, sem));
+    }
+    return surf;
+}
+
+fn expectNoSwapchainViolations(mock: *const MockVk) !void {
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
+    try std.testing.expect(!mock.vuid_01285_violation);
+    try std.testing.expect(!mock.vuid_01286_violation);
+    try std.testing.expect(!mock.retired_access_violation);
+    try std.testing.expect(!mock.child_order_violation);
+    try std.testing.expect(!mock.missing_wait_idle_violation);
+}
+
+test "pickCompositeAlpha only returns a supported bit, preferring opaque, inherit, pre, post" {
+    const ca = vk.CompositeAlphaKHR;
+    const pick = swapchain_mod.pickCompositeAlpha;
+    const all = ca.opaque_bit_khr | ca.pre_multiplied_bit_khr | ca.post_multiplied_bit_khr | ca.inherit_bit_khr;
+
+    try std.testing.expectEqual(@as(?vk.Flags, ca.opaque_bit_khr), pick(all, false));
+    try std.testing.expectEqual(@as(?vk.Flags, ca.inherit_bit_khr), pick(ca.inherit_bit_khr | ca.pre_multiplied_bit_khr, false));
+    // Compositors exposing only the multiplied modes (VUID-VkSwapchainCreateInfoKHR-compositeAlpha-01280).
+    try std.testing.expectEqual(@as(?vk.Flags, ca.pre_multiplied_bit_khr), pick(ca.pre_multiplied_bit_khr | ca.post_multiplied_bit_khr, false));
+    try std.testing.expectEqual(@as(?vk.Flags, ca.post_multiplied_bit_khr), pick(ca.post_multiplied_bit_khr, false));
+    try std.testing.expectEqual(@as(?vk.Flags, null), pick(0, false));
+
+    // Transparent surfaces need PRE_MULTIPLIED and nothing else.
+    try std.testing.expectEqual(@as(?vk.Flags, ca.pre_multiplied_bit_khr), pick(all, true));
+    try std.testing.expectEqual(@as(?vk.Flags, null), pick(ca.opaque_bit_khr | ca.post_multiplied_bit_khr | ca.inherit_bit_khr, true));
+
+    // Every non-null result is a single supported bit, for every subset of the four bits.
+    var mask: vk.Flags = 0;
+    while (mask < 16) : (mask += 1) {
+        for ([_]bool{ false, true }) |transparent| {
+            if (pick(mask, transparent)) |bit| {
+                try std.testing.expect((mask & bit) == bit);
+                try std.testing.expectEqual(@as(u32, 1), @popCount(bit));
+            } else {
+                try std.testing.expect(if (transparent) (mask & ca.pre_multiplied_bit_khr) == 0 else mask == 0);
+            }
+        }
+    }
+}
+
+test "isOutdatedFor and mustRebuildFor: rebuild on size or flags, defer a suboptimal rebuild while an image is held" {
+    var surf = swapchain_mod.Surface{
+        .vk_surface = @fromBackingInt(@intCast(1)),
+        .transparent = false,
+        .is_wayland = true,
+        .swapchain = @fromBackingInt(@intCast(2)),
+        .extent = .{ .width = 640, .height = 480 },
+        .built_width = 640,
+        .built_height = 480,
+    };
+    try std.testing.expect(!surf.isOutdatedFor(640, 480));
+    try std.testing.expect(!surf.mustRebuildFor(640, 480));
+    // A new requested size is a rebuild even though Wayland never reports OUT_OF_DATE for it.
+    try std.testing.expect(surf.isOutdatedFor(800, 600));
+    try std.testing.expect(surf.mustRebuildFor(800, 600));
+    // The built size, not the (clamped / compositor-chosen) extent, is the comparison basis.
+    surf.extent = .{ .width = 512, .height = 480 };
+    try std.testing.expect(!surf.isOutdatedFor(640, 480));
+    // An X11 OUT_OF_DATE rebuild adopted currentExtent ahead of the request: no second rebuild.
+    surf.extent = .{ .width = 800, .height = 600 };
+    try std.testing.expect(!surf.isOutdatedFor(800, 600));
+    try std.testing.expect(surf.isOutdatedFor(1024, 768));
+    surf.extent = .{ .width = 640, .height = 480 };
+
+    // SUBOPTIMAL with no acquired image: rebuild now.
+    surf.suboptimal = true;
+    try std.testing.expect(surf.isOutdatedFor(640, 480));
+    try std.testing.expect(surf.mustRebuildFor(640, 480));
+    // SUBOPTIMAL with an acquired image (drawn this frame): keep it until presented.
+    surf.acquired_index = 1;
+    surf.drawn = true;
+    try std.testing.expect(surf.isOutdatedFor(640, 480));
+    try std.testing.expect(!surf.mustRebuildFor(640, 480));
+    // A size change or an OUT_OF_DATE flag still rebuilds now.
+    try std.testing.expect(surf.mustRebuildFor(800, 600));
+    surf.needs_recreate = true;
+    try std.testing.expect(surf.mustRebuildFor(640, 480));
+    // No swapchain at all is always a (first) build.
+    surf.needs_recreate = false;
+    surf.swapchain = .null_handle;
+    try std.testing.expect(surf.mustRebuildFor(640, 480));
+}
+
+test "acquireNextImage latches a skipped acquire for the rest of the frame" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+    const inst = mock.makeInstance();
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+    const surf = try createTestSurface(gpa, &dev);
+    defer surf.deinit(gpa, &inst, &dev);
+    var diag = Diag.none();
+
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, null, &diag));
+
+    // Frame 7: the first acquire times out; later screen draws in the frame must not call
+    // vkAcquireNextImageKHR again (each would block up to 50 ms), even once an image would be
+    // available, so a partially drawn frame is never presented.
+    mock.acquire_result = .timeout;
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.skipped, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 7, null, &diag));
+    try std.testing.expectEqual(@as(usize, 1), mock.acquire_calls);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.skipped, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 7, null, &diag));
+    mock.acquire_result = .success;
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.skipped, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 7, null, &diag));
+    try std.testing.expectEqual(@as(usize, 1), mock.acquire_calls);
+    try std.testing.expectEqual(@as(?u32, null), surf.acquired_index);
+    try std.testing.expect(!surf.acquire_wait_pending);
+
+    // Frame 8 acquires again.
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 8, null, &diag));
+    try std.testing.expectEqual(@as(usize, 2), mock.acquire_calls);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.already_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 8, null, &diag));
+    try std.testing.expectEqual(@as(usize, 2), mock.acquire_calls);
+
+    // A hidden window also skips the whole frame, even if it is shown mid-frame.
+    surf.acquired_index = null;
+    surf.acquire_wait_pending = false;
+    mock.consumeSemaphore(surf.acquire_sems[0]);
+    surf.window_state.store(abi.window_hidden, .release);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.skipped, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 9, null, &diag));
+    surf.window_state.store(0, .release);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.skipped, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 9, null, &diag));
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 10, null, &diag));
+    try expectNoSwapchainViolations(&mock);
+}
+
+test "acquireNextImage rebuilds for a size requested while hidden, once, even when the extent is clamped" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+    const inst = mock.makeInstance();
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+    const surf = try createTestSurface(gpa, &dev);
+    defer surf.deinit(gpa, &inst, &dev);
+    var diag = Diag.none();
+
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, null, &diag));
+    try std.testing.expectEqual(@as(usize, 1), mock.create_swapchain_calls);
+
+    // newScreenImage while hidden only records the size (Backend.newScreenImage hidden path).
+    surf.window_state.store(abi.window_hidden, .release);
+    surf.requested_width = 800;
+    surf.requested_height = 600;
+    surf.window_state.store(0, .release);
+
+    // Shown again: the first acquire rebuilds at the new size although nothing reported OUT_OF_DATE.
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 1, null, &diag));
+    try std.testing.expectEqual(@as(usize, 2), mock.create_swapchain_calls);
+    try std.testing.expectEqual(@as(u32, 800), surf.extent.width);
+    try std.testing.expectEqual(@as(u32, 600), surf.extent.height);
+
+    // A request above maxImageExtent (4096) yields a clamped extent; that persistent mismatch
+    // between extent and request must not rebuild the swapchain on every later acquire.
+    surf.acquired_index = null;
+    surf.acquire_wait_pending = false;
+    mock.consumeSemaphore(surf.acquire_sems[0]);
+    surf.requested_width = 5000;
+    surf.requested_height = 600;
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 2, null, &diag));
+    try std.testing.expectEqual(@as(usize, 3), mock.create_swapchain_calls);
+    try std.testing.expectEqual(@as(u32, 4096), surf.extent.width);
+    for (3..6) |frame| {
+        surf.acquired_index = null;
+        surf.acquire_wait_pending = false;
+        mock.consumeSemaphore(surf.acquire_sems[0]);
+        try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, frame, null, &diag));
+    }
+    try std.testing.expectEqual(@as(usize, 3), mock.create_swapchain_calls);
+    try expectNoSwapchainViolations(&mock);
+}
+
+test "endFrameUnpresented keeps a consumed acquire without a rebuild and discards an unconsumed one" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+    const inst = mock.makeInstance();
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+    const surf = try createTestSurface(gpa, &dev);
+    defer surf.deinit(gpa, &inst, &dev);
+    var diag = Diag.none();
+
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, null, &diag));
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 1, null, &diag));
+    // Drawn and submitted (the submit waited on the acquire semaphore), then `.end_frame`.
+    surf.drawn = true;
+    surf.cleared = true;
+    surf.images.items[surf.acquired_index.?].layout = .color_attachment_optimal;
+    surf.acquire_wait_pending = false;
+    mock.consumeSemaphore(surf.acquire_sems[0]);
+    const idle_before = mock.wait_idle_calls;
+    const sc = surf.swapchain;
+    try surf.endFrameUnpresented(&dev, &diag);
+    try std.testing.expectEqual(@as(?u32, 0), surf.acquired_index);
+    try std.testing.expect(!surf.needs_recreate);
+    try std.testing.expect(!surf.drawn);
+    try std.testing.expect(!surf.cleared); // The next frame's first draw clears it again.
+
+    // Next frame reuses the image: no idle wait, no rebuild, no new acquire.
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.already_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 1, 2, null, &diag));
+    try std.testing.expectEqual(idle_before, mock.wait_idle_calls);
+    try std.testing.expectEqual(sc, surf.swapchain);
+    try std.testing.expectEqual(@as(usize, 1), mock.acquire_calls);
+
+    // A kept image with nothing drawn into it yet is released by a rebuild for a new size.
+    surf.requested_width = 800;
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 1, 2, null, &diag));
+    try std.testing.expect(surf.swapchain != sc);
+    try std.testing.expectEqual(@as(u32, 800), surf.extent.width);
+    // ...but one drawn this frame is kept until presented.
+    surf.drawn = true;
+    surf.requested_width = 1024;
+    const sc2 = surf.swapchain;
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.already_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 1, 2, null, &diag));
+    try std.testing.expectEqual(sc2, surf.swapchain);
+
+    // An acquire that no submit waited on is discarded: idle wait, fresh unsignaled semaphore,
+    // and a rebuild before the next acquire.
+    try std.testing.expect(surf.acquire_wait_pending);
+    const pending_sem = surf.acquire_sems[1];
+    try surf.endFrameUnpresented(&dev, &diag);
+    try std.testing.expectEqual(@as(?u32, null), surf.acquired_index);
+    try std.testing.expect(!surf.acquire_wait_pending);
+    try std.testing.expect(surf.needs_recreate);
+    try std.testing.expect(surf.acquire_sems[1] != pending_sem);
+    try std.testing.expect(!mock.semaphores.get(@backingInt(pending_sem)).?.alive);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 1, 3, null, &diag));
+    try std.testing.expect(surf.swapchain != sc2);
+    try expectNoSwapchainViolations(&mock);
+}
+
+test "abandonAfterFailedPresent makes the next acquire rebuild instead of re-presenting the image" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+    const inst = mock.makeInstance();
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+    const surf = try createTestSurface(gpa, &dev);
+    defer surf.deinit(gpa, &inst, &dev);
+    var diag = Diag.none();
+
+    var deferred_sems: std.ArrayList(vk.Semaphore) = .empty;
+    defer {
+        for (deferred_sems.items) |sem| dev.disp.vkDestroySemaphore(dev.handle, sem, null);
+        deferred_sems.deinit(gpa);
+    }
+
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, &deferred_sems, &diag));
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 1, &deferred_sems, &diag));
+    // Submitted with the render semaphore signaled and transitioned to PRESENT_SRC, then
+    // vkQueuePresentKHR returned VK_ERROR_OUT_OF_HOST_MEMORY.
+    surf.acquire_wait_pending = false;
+    mock.consumeSemaphore(surf.acquire_sems[0]);
+    const render_sem = surf.currentRenderSemaphore();
+    surf.images.items[surf.acquired_index.?].layout = .present_src_khr;
+    const sc = surf.swapchain;
+    surf.abandonAfterFailedPresent();
+
+    // Next frame: a rebuild (after an idle wait) retires the image and its possibly still
+    // signaled render semaphore rather than `.already_acquired` re-signaling it.
+    const idle_before = mock.wait_idle_calls;
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 1, 2, &deferred_sems, &diag));
+    try std.testing.expect(surf.swapchain != sc);
+    try std.testing.expect(mock.wait_idle_calls > idle_before);
+    try std.testing.expect(std.mem.indexOfScalar(vk.Semaphore, surf.render_sems.items, render_sem) == null);
+    try std.testing.expect(std.mem.indexOfScalar(vk.Semaphore, deferred_sems.items, render_sem) != null);
+    try std.testing.expectEqual(vk.ImageLayout.undefined, surf.currentSwapchainImage().?.layout);
+    try expectNoSwapchainViolations(&mock);
+}
+
+test "snapshotRecorded/restoreRecorded roll back recorded swapchain-image state, never across a rebuild" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+    const inst = mock.makeInstance();
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+    const surf = try createTestSurface(gpa, &dev);
+    defer surf.deinit(gpa, &inst, &dev);
+    var diag = Diag.none();
+
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, null, &diag));
+    try std.testing.expectEqual(@as(?swapchain_mod.RecordedState, null), surf.snapshotRecorded());
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 1, null, &diag));
+
+    // First screen draw records UNDEFINED -> COLOR_ATTACHMENT_OPTIMAL and a clear; aborted.
+    const before_draw = surf.snapshotRecorded().?;
+    surf.currentSwapchainImage().?.layout = .color_attachment_optimal;
+    surf.cleared = true;
+    surf.drawn = true;
+    surf.restoreRecorded(before_draw);
+    try std.testing.expectEqual(vk.ImageLayout.undefined, surf.currentSwapchainImage().?.layout);
+    try std.testing.expect(!surf.cleared);
+    try std.testing.expect(!surf.drawn);
+
+    // Present path records COLOR_ATTACHMENT_OPTIMAL -> PRESENT_SRC, then vkEndCommandBuffer fails.
+    surf.currentSwapchainImage().?.layout = .color_attachment_optimal;
+    surf.cleared = true;
+    surf.drawn = true;
+    const before_present = surf.snapshotRecorded().?;
+    surf.currentSwapchainImage().?.layout = .present_src_khr;
+    surf.restoreRecorded(before_present);
+    try std.testing.expectEqual(vk.ImageLayout.color_attachment_optimal, surf.currentSwapchainImage().?.layout);
+    try std.testing.expect(surf.cleared and surf.drawn);
+
+    // A snapshot from before a rebuild never touches the new swapchain's images.
+    surf.needs_recreate = true;
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, null, &diag));
+    mock.consumeSemaphore(surf.acquire_sems[0]);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 2, null, &diag));
+    surf.restoreRecorded(before_present);
+    try std.testing.expectEqual(vk.ImageLayout.undefined, surf.currentSwapchainImage().?.layout);
+    try std.testing.expect(!surf.cleared and !surf.drawn);
+    try expectNoSwapchainViolations(&mock);
+}
+
+test "discardAcquired recovers an unconsumed acquire; only a failed idle wait is DeviceLost" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+    const inst = mock.makeInstance();
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+    const surf = try createTestSurface(gpa, &dev);
+    defer surf.deinit(gpa, &inst, &dev);
+    var diag = Diag.none();
+
+    try std.testing.expect(try surf.ensureSwapchain(gpa, &inst, &dev, &rp_cache, 640, 480, null, &diag));
+
+    // Abort after acquire with semaphore re-creation failing (OOM): not an error; the slot is
+    // re-created by the next acquire, which obeys VUID-01286.
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 1, null, &diag));
+    mock.api_calls = 0;
+    mock.fail_on_call = 2; // 1 = vkDeviceWaitIdle, 2 = vkCreateSemaphore
+    try surf.discardAcquired(&dev, &diag);
+    mock.fail_on_call = 0;
+    try std.testing.expectEqual(vk.Semaphore.null_handle, surf.acquire_sems[0]);
+    try std.testing.expect(!surf.acquire_wait_pending);
+    try std.testing.expectEqual(@as(?u32, null), surf.acquired_index);
+    try std.testing.expect(surf.needs_recreate);
+    try std.testing.expectEqual(swapchain_mod.AcquireResult.newly_acquired, try surf.acquireNextImage(gpa, &inst, &dev, &rp_cache, 0, 2, null, &diag));
+    try std.testing.expect(surf.acquire_sems[0] != .null_handle);
+
+    // A failed idle wait leaves GPU completion unknown: terminal.
+    mock.api_calls = 0;
+    mock.fail_on_call = 1;
+    try std.testing.expectError(error.DeviceLost, surf.discardAcquired(&dev, &diag));
+    mock.fail_on_call = 0;
+    try expectNoSwapchainViolations(&mock);
 }

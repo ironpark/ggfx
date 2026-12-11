@@ -321,6 +321,9 @@ enum {
 #define GGFX_INTERNAL_UNIFORM_DWORDS 72u
 #define GGFX_MAX_USER_UNIFORM_DWORDS 16384u
 #define GGFX_MAX_SRC_IMAGES          4u
+/* Floats per vertex in GGFX_OP_SET_VERTICES (48-byte stride: dst xy, src uv,
+ * color rgba, custom xyzw). */
+#define GGFX_VERTEX_FLOAT_COUNT      12u
 
 /* Opaque device handle */
 typedef struct GgfxDevice GgfxDevice;
@@ -482,6 +485,14 @@ typedef struct GgfxVerticesShared {
     uint32_t reserved;
 } GgfxVerticesShared;
 
+/* GGFX_OP_SET_VERTICES: binds vertices and 32-bit indices for subsequent
+ * GGFX_OP_DRAW_TRIANGLES records, in this batch and in later batches until the
+ * next binding, a non-intermediate flush, a failed ggfx_submit or
+ * ggfx_read_pixels, or ggfx_device_trim. A record with vertex_float_count == 0 or
+ * index_count == 0 binds nothing. Every index must be less than
+ * vertex_float_count / GGFX_VERTEX_FLOAT_COUNT; Pass 1 rejects the batch with
+ * GGFX_ERR_INVALID_ARGUMENT otherwise (for GGFX_VERTICES_SHARED_ARENA records,
+ * on backends whose arena the CPU can read cheaply). */
 typedef struct GgfxCmdSetVertices {
     GgfxCmdHeader hdr;
     uint32_t      vertex_float_count;
@@ -510,6 +521,11 @@ typedef struct GgfxQuadsShared {
     uint32_t reserved;
 } GgfxQuadsShared;
 
+/* GGFX_OP_SET_QUADS (backends advertising GGFX_CAP_INSTANCED_QUADS): binds
+ * quad_count GgfxQuadInstance records, by host pointer or, with
+ * GGFX_QUADS_SHARED_ARENA, from the shared upload arena (bytes must equal
+ * quad_count * sizeof(GgfxQuadInstance)), for subsequent GGFX_OP_DRAW_QUADS
+ * records. The binding lasts as long as a GGFX_OP_SET_VERTICES binding does. */
 typedef struct GgfxCmdSetQuads {
     GgfxCmdHeader hdr;
     uint32_t      quad_count;
@@ -592,6 +608,35 @@ typedef struct GgfxCmdDrawTriangles {
     GgfxRenderState render_state;
     /* Followed by GgfxDrawRegion[region_count] */
 } GgfxCmdDrawTriangles;
+
+/* GGFX_OP_DRAW_QUADS (backends advertising GGFX_CAP_INSTANCED_QUADS): draws
+ * instanced quads from the GGFX_OP_SET_QUADS binding with a 2D shader. The
+ * record has the GgfxCmdDrawTriangles layout, counted in quads instead of
+ * indices: quads [quad_offset, quad_offset + sum of the regions' quad_count)
+ * must lie within the bound quad_count, else GGFX_ERR_INVALID_ARGUMENT. */
+typedef struct GgfxQuadRegion {
+    GgfxRect rect;
+    uint32_t quad_count;
+    uint32_t reserved;
+} GgfxQuadRegion;
+
+typedef struct GgfxCmdDrawQuads {
+    GgfxCmdHeader   hdr;
+    uint32_t        dst_id;
+    uint32_t        shader_id;
+    uint32_t        src_ids[4];
+    uint32_t        quad_offset;
+    uint32_t        region_count;
+    GgfxBlend       blend;
+    uint16_t        reserved0;
+    uint64_t        internal_version;
+    uint64_t        user_version;
+    uint32_t        internal_offset;
+    uint32_t        user_offset;
+    uint32_t        user_dwords;
+    GgfxRenderState render_state;
+    /* Followed by GgfxQuadRegion[region_count] */
+} GgfxCmdDrawQuads;
 
 typedef struct GgfxCmdSetDamage {
     GgfxCmdHeader hdr;

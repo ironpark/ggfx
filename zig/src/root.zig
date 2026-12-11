@@ -32,6 +32,16 @@ pub const Device = struct {
     pub fn markLost(self: *Device) void {
         self.lost.store(true, .release);
     }
+
+    /// Forgets every binding a batch leaves behind for the next one (SET_VERTICES and SET_QUADS
+    /// state). Called wherever the backend's bindings are discarded — `abortBatch`, a
+    /// non-intermediate flush, `trim` — so Pass 1 of the next batch never validates a draw
+    /// against a binding the backend no longer holds.
+    pub fn resetBatchBindings(self: *Device) void {
+        self.vertices_valid = false;
+        self.active_index_count = 0;
+        self.active_quad_count = 0;
+    }
 };
 
 inline fn enterAutoreleasePool() ?*anyopaque {
@@ -79,9 +89,7 @@ fn runBatch(
         return err;
     };
     replayer.executeBatchEx(dev.impl, &validated, &dev.active_index_count, &dev.active_quad_count, &undo, diag) catch |err| {
-        dev.vertices_valid = false;
-        dev.active_index_count = 0;
-        dev.active_quad_count = 0;
+        dev.resetBatchBindings();
         const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
         if (terminal) {
             dev.markLost();
@@ -91,9 +99,7 @@ fn runBatch(
         return if (dev.isLost()) error.DeviceLost else err;
     };
     dev.impl.endBatch(mode, out_res, diag) catch |err| {
-        dev.vertices_valid = false;
-        dev.active_index_count = 0;
-        dev.active_quad_count = 0;
+        dev.resetBatchBindings();
         const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
         if (terminal) {
             dev.markLost();
@@ -103,9 +109,7 @@ fn runBatch(
         return if (dev.isLost()) error.DeviceLost else err;
     };
     if (mode != .intermediate) {
-        dev.vertices_valid = false;
-        dev.active_index_count = 0;
-        dev.active_quad_count = 0;
+        dev.resetBatchBindings();
     } else {
         dev.vertices_valid = dev.active_index_count > 0;
     }
@@ -188,9 +192,7 @@ pub export fn ggfx_device_create(
     };
     dev.alloc_state = .init;
     dev.lost = .init(false);
-    dev.vertices_valid = false;
-    dev.active_index_count = 0;
-    dev.active_quad_count = 0;
+    dev.resetBatchBindings();
 
     out_caps.* = std.mem.zeroes(abi.DriverCaps);
     const impl = backend.Impl.init(dev.alloc_state.allocator(), opts, out_caps, &diag) catch |err| {
@@ -251,9 +253,7 @@ pub export fn ggfx_device_trim(
         return .err_invalid_argument;
     };
     if (!checkNotLost(dev, &diag)) return .err_device_lost;
-    dev.vertices_valid = false;
-    dev.active_index_count = 0;
-    dev.active_quad_count = 0;
+    dev.resetBatchBindings();
     dev.impl.trim(&diag) catch |err| {
         if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
             dev.markLost();
@@ -366,8 +366,7 @@ pub export fn ggfx_read_pixels(
     };
 
     dev.impl.readPixels(image_id, regions, &diag) catch |err| {
-        dev.vertices_valid = false;
-        dev.active_index_count = 0;
+        dev.resetBatchBindings();
         if (dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost()) {
             dev.markLost();
             return .err_device_lost;
@@ -696,7 +695,7 @@ test "read_pixels error clears vertices_valid to match abortBatch" {
     try std.testing.expectEqual(abi.Status.ok, ggfx_device_create(&opts, &dev, &caps, &err_buf, err_buf.len));
     errdefer _ = ggfx_device_destroy(dev, &err_buf, err_buf.len);
 
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1 };
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2 };
     var sv: abi.CmdSetVertices align(8) = .{
         .hdr = .{

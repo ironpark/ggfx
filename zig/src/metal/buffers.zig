@@ -217,8 +217,11 @@ pub fn GenericBufferPool(comptime Buf: type) type {
 pub const BufferPool = GenericBufferPool(mtl.Buffer);
 pub const PooledBuffer = BufferPool.Entry;
 
-/// Command buffers and transient GPU buffers owned by a single in-flight frame.
+/// Command buffers and transient GPU buffers owned by one submission: the work encoded into a
+/// single command buffer, from the moment it opens until it is committed. `epoch` identifies the
+/// submission; `frame` is the frame it was sealed in, used to age its buffers in the idle pool.
 pub const FrameResources = struct {
+    epoch: u64 = 0,
     frame: u64 = 0,
     cbs: std.ArrayList(mtl.CommandBuffer) = .empty,
     buffers: std.ArrayList(mtl.Buffer) = .empty,
@@ -236,10 +239,23 @@ pub const FrameResources = struct {
     }
 };
 
-/// Manages per-frame command buffers, transient buffer pooling, and upload staging.
+/// Manages per-submission command buffers, transient buffer pooling, and upload staging.
+///
+/// Every tracked command buffer and every transient buffer belongs to a submission record.
+/// The newest record is open while its command buffer is being encoded; `sealSubmission`
+/// closes it when the command buffer is committed, so `gc` can recycle it as soon as it and
+/// every earlier record completed on the GPU. Retention is therefore bounded by the work in
+/// flight, not by frame boundaries: a headless loop of intermediate submits (ReadPixels,
+/// target switches) that never ends a frame reclaims as it goes. Buffers that later commands
+/// of the same frame may still read (the upload buffer being sub-allocated, the bound
+/// vertex/index/quad buffers) are carried forward into the next open record instead.
 pub const ResourceRing = struct {
     device: mtl.Device,
+    /// Frame counter: advances on every non-intermediate batch end and on trim. Ages idle
+    /// pooled buffers and scopes upload-buffer sub-allocation.
     frame: u64 = 0,
+    /// Submission counter: advances each time the open record is sealed.
+    epoch: u64 = 0,
     in_flight: std.ArrayList(*FrameResources) = .empty,
     spare_frames: std.ArrayList(*FrameResources) = .empty,
     unused_buffers: BufferPool = .{},
@@ -272,33 +288,93 @@ pub const ResourceRing = struct {
         self.upload_offset = 0;
     }
 
-    pub fn currentFrame(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
+    fn takeSpareRecord(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
+        if (self.spare_frames.pop()) |r| return r;
+        const r = gpa.create(FrameResources) catch return error.OutOfMemory;
+        r.* = .{};
+        return r;
+    }
+
+    fn recycleRecord(self: *ResourceRing, gpa: Allocator, rec: *FrameResources) void {
+        rec.clearKeepingCapacity();
+        self.spare_frames.append(gpa, rec) catch {
+            rec.deinit(gpa);
+            gpa.destroy(rec);
+        };
+    }
+
+    /// Returns the open submission record, opening one if the newest record was sealed.
+    pub fn openRecord(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
         const len = self.in_flight.items.len;
-        if (len > 0 and self.in_flight.items[len - 1].frame == self.frame) {
+        if (len > 0 and self.in_flight.items[len - 1].epoch == self.epoch) {
             return self.in_flight.items[len - 1];
         }
-        const rec: *FrameResources = if (self.spare_frames.items.len > 0)
-            self.spare_frames.pop().?
-        else blk: {
-            const r = gpa.create(FrameResources) catch return error.OutOfMemory;
-            r.* = .{};
-            break :blk r;
-        };
+        self.in_flight.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+        const rec = try self.takeSpareRecord(gpa);
+        rec.epoch = self.epoch;
         rec.frame = self.frame;
-        self.in_flight.append(gpa, rec) catch {
-            self.spare_frames.append(gpa, rec) catch {
-                rec.deinit(gpa);
-                gpa.destroy(rec);
-            };
-            return error.OutOfMemory;
-        };
+        self.in_flight.appendAssumeCapacity(rec);
         return rec;
     }
 
     pub fn trackCommandBuffer(self: *ResourceRing, gpa: Allocator, cb: mtl.CommandBuffer) Error!void {
-        const rec = try self.currentFrame(gpa);
+        const rec = try self.openRecord(gpa);
         rec.cbs.append(gpa, cb) catch return error.OutOfMemory;
         cb.retain();
+    }
+
+    fn isLive(self: *const ResourceRing, buf: mtl.Buffer, live: []const mtl.Buffer) bool {
+        if (self.upload_frame == self.frame and !self.upload_buffer.isNull() and buf.id == self.upload_buffer.id) {
+            return true;
+        }
+        for (live) |l| {
+            if (!l.isNull() and l.id == buf.id) return true;
+        }
+        return false;
+    }
+
+    /// Seals the open submission record once its command buffer has been committed, so `gc`
+    /// may recycle it once it completes. Buffers that commands encoded after the commit may
+    /// still read — the current frame's upload buffer and the caller's `live` bindings
+    /// (vertex/index/quad buffers that survive an intermediate flush) — are carried forward
+    /// into a fresh open record. On OOM the record simply stays open (retention grows, never
+    /// unsafe).
+    pub fn sealSubmission(self: *ResourceRing, gpa: Allocator, live: []const mtl.Buffer) void {
+        const len = self.in_flight.items.len;
+        if (len == 0) return;
+        const open = self.in_flight.items[len - 1];
+        if (open.epoch != self.epoch) return;
+
+        var n_live: usize = 0;
+        for (open.buffers.items) |b| {
+            if (self.isLive(b, live)) n_live += 1;
+        }
+        if (n_live == 0) {
+            open.frame = self.frame;
+            self.epoch += 1;
+            return;
+        }
+
+        self.in_flight.ensureUnusedCapacity(gpa, 1) catch return;
+        const next = self.takeSpareRecord(gpa) catch return;
+        next.buffers.ensureUnusedCapacity(gpa, n_live) catch {
+            self.recycleRecord(gpa, next);
+            return;
+        };
+        var i: usize = 0;
+        while (i < open.buffers.items.len) {
+            const b = open.buffers.items[i];
+            if (self.isLive(b, live)) {
+                next.buffers.appendAssumeCapacity(open.buffers.swapRemove(i));
+            } else {
+                i += 1;
+            }
+        }
+        open.frame = self.frame;
+        self.epoch += 1;
+        next.epoch = self.epoch;
+        next.frame = self.frame;
+        self.in_flight.appendAssumeCapacity(next);
     }
 
     pub fn untrackCommandBuffer(self: *ResourceRing, cb: mtl.CommandBuffer) void {
@@ -317,7 +393,7 @@ pub const ResourceRing = struct {
     }
 
     pub fn acquireBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
-        const rec = try self.currentFrame(gpa);
+        const rec = try self.openRecord(gpa);
         rec.buffers.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
         const req = if (length == 0) 16 else length;
         const buf: mtl.Buffer = self.unused_buffers.get(req) orelse blk: {
@@ -331,7 +407,7 @@ pub const ResourceRing = struct {
     }
 
     /// Acquires a buffer with standalone ownership (not attached to FrameResources).
-    /// Reclaims completed frames first so recently retired arenas can be reused immediately.
+    /// Reclaims completed submissions first so recently retired arenas can be reused immediately.
     /// Returns `error.DeviceLost` if a reclaimed command buffer completed with an execution error.
     pub fn acquireStandaloneBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
         try self.gc(gpa);
@@ -346,13 +422,14 @@ pub const ResourceRing = struct {
     }
 
     /// Retires a standalone shared upload buffer so it is only returned to the pool after
-    /// the most recently submitted command buffer (or the entire current frame when
-    /// `pin_to_current_frame` is true, e.g., active VB/IB bindings across intermediate flushes)
-    /// finishes executing on the serial queue.
-    pub fn retireSharedBuffer(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer, pin_to_current_frame: bool) void {
+    /// the most recently submitted command buffer finishes executing on the serial queue.
+    /// With `pin_to_open_record` (active VB/IB bindings that survive intermediate flushes) it
+    /// joins the open record instead, and `sealSubmission` carries it forward for as long as
+    /// the caller reports it live.
+    pub fn retireSharedBuffer(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer, pin_to_open_record: bool) void {
         if (buf.isNull()) return;
-        if (pin_to_current_frame) {
-            if (self.currentFrame(gpa)) |cur| {
+        if (pin_to_open_record) {
+            if (self.openRecord(gpa)) |cur| {
                 cur.buffers.append(gpa, buf) catch {
                     self.waitAllInFlight();
                     buf.release();
@@ -427,6 +504,7 @@ pub const ResourceRing = struct {
         self.upload_buffer = .{};
         self.upload_offset = 0;
         self.frame += 1;
+        self.epoch += 1;
         return had_error;
     }
 
@@ -454,7 +532,7 @@ pub const ResourceRing = struct {
         _ = self.waitAllInFlightChecked();
     }
 
-    /// Reclaims buffers from the completed FIFO prefix of past frames and evicts old pooled buffers.
+    /// Reclaims the completed FIFO prefix of sealed submissions and evicts old pooled buffers.
     /// Returns `error.DeviceLost` if any reclaimed command buffer completed with `.@"error"`
     /// (GPU execution failure is terminal, matching the Go Metal driver); the reclamation itself
     /// always runs to completion first.
@@ -463,6 +541,7 @@ pub const ResourceRing = struct {
             FrameResources,
             BufferPool,
             gpa,
+            self.epoch,
             self.frame,
             &self.in_flight,
             &self.spare_frames,
@@ -471,53 +550,42 @@ pub const ResourceRing = struct {
     }
 };
 
-/// Reclaims the longest completed FIFO prefix of past frames from `in_flight`, returning
-/// buffers to `unused_buffers` and moving emptied frame records to `spare_frames`.
-/// Stops at the first frame that belongs to `current_frame` or still has an incomplete
-/// command buffer so a later frame's retired shared buffer is never recycled while an
-/// earlier frame may still be reading it on the GPU.
+/// Reclaims the longest completed FIFO prefix of sealed submission records from `in_flight`,
+/// returning buffers to `unused_buffers` and moving emptied records to `spare_frames`.
+/// Stops at the open record (`open_epoch`) and at the first record with a command buffer that
+/// has not completed, so a later record's buffer is never recycled while an earlier one may
+/// still be reading it on the GPU. Only `.completed` and `.@"error"` count as done: a sealed
+/// record never holds an uncommitted command buffer, and treating one as done would recycle
+/// buffers it is about to read.
 /// Returns true if any reclaimed command buffer completed with `.@"error"`.
 fn reclaimCompletedPrefix(
     comptime FrameRec: type,
     comptime Pool: type,
     gpa: Allocator,
+    open_epoch: u64,
     current_frame: u64,
     in_flight: *std.ArrayList(*FrameRec),
     spare_frames: *std.ArrayList(*FrameRec),
     unused_buffers: *Pool,
 ) bool {
     var had_error = false;
-    var blocked = false;
-    var keep_idx: usize = 0;
+    var reclaimed: usize = 0;
     for (in_flight.items) |r| {
-        if (blocked or r.frame == current_frame) {
-            blocked = true;
-            in_flight.items[keep_idx] = r;
-            keep_idx += 1;
-            continue;
-        }
+        if (r.epoch == open_epoch) break;
         var all_done = true;
-        var frame_error = false;
+        var rec_error = false;
         for (r.cbs.items) |cb| {
-            const st = cb.status();
-            const raw = @backingInt(st);
-            if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
-                raw < @backingInt(mtl.CommandBufferStatus.completed))
-            {
-                all_done = false;
-                break;
-            }
-            if (st == .@"error") {
-                frame_error = true;
+            switch (cb.status()) {
+                .completed => {},
+                .@"error" => rec_error = true,
+                else => {
+                    all_done = false;
+                    break;
+                },
             }
         }
-        if (!all_done) {
-            blocked = true;
-            in_flight.items[keep_idx] = r;
-            keep_idx += 1;
-            continue;
-        }
-        if (frame_error) had_error = true;
+        if (!all_done) break;
+        if (rec_error) had_error = true;
         for (r.cbs.items) |cb| cb.release();
         for (r.buffers.items) |b| {
             unused_buffers.put(gpa, b, r.frame);
@@ -527,8 +595,13 @@ fn reclaimCompletedPrefix(
             r.deinit(gpa);
             gpa.destroy(r);
         };
+        reclaimed += 1;
     }
-    in_flight.items.len = keep_idx;
+    if (reclaimed > 0) {
+        const rest = in_flight.items.len - reclaimed;
+        std.mem.copyForwards(*FrameRec, in_flight.items[0..rest], in_flight.items[reclaimed..]);
+        in_flight.items.len = rest;
+    }
     unused_buffers.evict(current_frame);
     return had_error;
 }
@@ -678,6 +751,7 @@ test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB err
         }
     };
     const MockFrame = struct {
+        epoch: u64 = 0,
         frame: u64 = 0,
         cbs: std.ArrayList(MockCB) = .empty,
         buffers: std.ArrayList(MockBuf) = .empty,
@@ -718,44 +792,184 @@ test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB err
     var cb2_state = MockCBState{ .st = .@"error" };
 
     const f0 = try gpa.create(MockFrame);
-    f0.* = .{ .frame = 1 };
+    f0.* = .{ .epoch = 1, .frame = 1 };
     try in_flight.append(gpa, f0);
     try f0.cbs.append(gpa, .{ .state = &cb0_state });
     try f0.buffers.append(gpa, .{ .id = 100, .length = 4096 });
 
     const f1 = try gpa.create(MockFrame);
-    f1.* = .{ .frame = 2 };
+    f1.* = .{ .epoch = 2, .frame = 1 };
     try in_flight.append(gpa, f1);
     try f1.cbs.append(gpa, .{ .state = &cb1_state });
     try f1.buffers.append(gpa, .{ .id = 101, .length = 8192 });
 
     const f2 = try gpa.create(MockFrame);
-    f2.* = .{ .frame = 3 };
+    f2.* = .{ .epoch = 3, .frame = 1 };
     try in_flight.append(gpa, f2);
     try f2.cbs.append(gpa, .{ .state = &cb2_state });
     try f2.buffers.append(gpa, .{ .id = 102, .length = 16384 });
 
-    // F0 is still scheduled while F1 is completed: gc must retain BOTH F0 and F1 (and current F2)
-    // and must NOT recycle F1's buffer into `pool` prematurely.
-    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, &in_flight, &spare_frames, &pool));
+    // F0 is still scheduled while F1 is completed: gc must retain BOTH F0 and F1 (and open F2)
+    // and must NOT recycle F1's buffer into `pool` prematurely. All three share frame 1: records
+    // are reclaimed per submission, not per frame.
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 3), in_flight.items.len);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
     try std.testing.expectEqual(@as(usize, 0), cb0_state.released);
     try std.testing.expectEqual(@as(usize, 0), cb1_state.released);
 
-    // Once F0 completes, gc reclaims both F0 and F1 while retaining current frame F2.
+    // A sealed record whose command buffer is not yet completed (here: never even enqueued)
+    // must block reclamation: only `.completed` / `.error` count as done.
+    cb0_state.st = .not_enqueued;
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, &in_flight, &spare_frames, &pool));
+    try std.testing.expectEqual(@as(usize, 3), in_flight.items.len);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+
+    // Once F0 completes, gc reclaims both F0 and F1 within the same frame while retaining open F2.
     cb0_state.st = .completed;
-    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, &in_flight, &spare_frames, &pool));
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 1), in_flight.items.len);
-    try std.testing.expectEqual(@as(u64, 3), in_flight.items[0].frame);
+    try std.testing.expectEqual(@as(u64, 3), in_flight.items[0].epoch);
     try std.testing.expectEqual(@as(usize, 2), pool.count);
     try std.testing.expectEqual(@as(usize, 2), spare_frames.items.len);
     try std.testing.expectEqual(@as(usize, 1), cb0_state.released);
     try std.testing.expectEqual(@as(usize, 1), cb1_state.released);
 
-    // Once current_frame advances past F2, gc reclaims F2 and surfaces its `.@"error"` status.
-    try std.testing.expect(reclaimCompletedPrefix(MockFrame, MockPool, gpa, 4, &in_flight, &spare_frames, &pool));
+    // Once F2 is sealed (the open epoch moves on), gc reclaims it and surfaces its `.@"error"`
+    // status even though the frame never advanced.
+    try std.testing.expect(reclaimCompletedPrefix(MockFrame, MockPool, gpa, 4, 1, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 0), in_flight.items.len);
     try std.testing.expectEqual(@as(usize, 3), pool.count);
     try std.testing.expectEqual(@as(usize, 1), cb2_state.released);
+}
+
+/// Loads the Objective-C runtime and the system default Metal device for real-device tests,
+/// or skips the test where there is none.
+fn testDevice() !mtl.Device {
+    if (@import("objc.zig").ensureLoaded() == null) return error.SkipZigTest;
+    return mtl.createSystemDefaultDevice() orelse error.SkipZigTest;
+}
+
+fn ringRetainedCommandBuffers(ring: *const ResourceRing) usize {
+    var n: usize = 0;
+    for (ring.in_flight.items) |r| n += r.cbs.items.len;
+    return n;
+}
+
+fn ringHoldsBuffer(ring: *const ResourceRing, buf: mtl.Buffer) bool {
+    for (ring.in_flight.items) |r| {
+        for (r.buffers.items) |b| {
+            if (b.id == buf.id) return true;
+        }
+    }
+    return false;
+}
+
+test "ResourceRing reclaims completed intermediate submits without a frame boundary (real Metal)" {
+    const objc = @import("objc.zig");
+    const gpa = std.testing.allocator;
+    const dev = try testDevice();
+    defer dev.release();
+    // Same cap as the backend's queue.
+    const cq = dev.newCommandQueueWithMaxCommandBufferCount(16);
+    defer cq.release();
+
+    var ring = ResourceRing.init(dev);
+    defer ring.deinit(gpa);
+
+    // A headless loop of intermediate submits (ReadPixels / target switches) never ends a frame.
+    // Each submit uploads more than the minimum upload buffer, so each takes a fresh buffer.
+    const submits = 48;
+    const upload_len = min_upload_buffer_bytes + 1;
+    var max_retained: usize = 0;
+    var allocated = std.AutoHashMapUnmanaged(usize, void).empty;
+    defer allocated.deinit(gpa);
+    for (0..submits) |_| {
+        const pool = objc.autoreleasePoolPush();
+        defer objc.autoreleasePoolPop(pool);
+        const cb = cq.commandBuffer();
+        try std.testing.expect(!cb.isNull());
+        try ring.trackCommandBuffer(gpa, cb);
+        const alloc = try ring.uploadSpace(gpa, upload_len);
+        try allocated.put(gpa, @intFromPtr(alloc.buf.id), {});
+        cb.commit();
+        ring.sealSubmission(gpa, &.{});
+        cb.waitUntilCompleted();
+        try ring.gc(gpa);
+        max_retained = @max(max_retained, ringRetainedCommandBuffers(&ring));
+    }
+    try std.testing.expectEqual(@as(u64, 0), ring.frame);
+    // Before per-submission records every one of the 48 command buffers stayed retained, and
+    // every upload buffer stayed pinned, until a frame boundary or trim.
+    try std.testing.expect(max_retained <= 1);
+    try std.testing.expect(allocated.count() <= 2);
+    try std.testing.expectEqual(@as(usize, 0), ringRetainedCommandBuffers(&ring));
+}
+
+test "ResourceRing carries live upload and vertex buffers across a sealed submission (real Metal)" {
+    const objc = @import("objc.zig");
+    const gpa = std.testing.allocator;
+    const dev = try testDevice();
+    defer dev.release();
+    const cq = dev.newCommandQueue();
+    defer cq.release();
+
+    var ring = ResourceRing.init(dev);
+    defer ring.deinit(gpa);
+
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    // Submission 1: vertices go to the upload buffer; a second, standalone buffer stays bound
+    // as the vertex buffer across the intermediate flush; a third is used only by this submit.
+    const cb1 = cq.commandBuffer();
+    try ring.trackCommandBuffer(gpa, cb1);
+    const upload = try ring.uploadSpace(gpa, 64);
+    const bound = try ring.acquireBuffer(gpa, 4096);
+    const transient = try ring.acquireBuffer(gpa, 8192);
+    cb1.commit();
+    ring.sealSubmission(gpa, &.{ bound, .{} });
+    cb1.waitUntilCompleted();
+    try ring.gc(gpa);
+
+    // Submission 1 completed and was reclaimed, but only its transient buffer returned to the
+    // pool: the upload buffer (still being sub-allocated this frame) and the bound vertex
+    // buffer were carried into the open record.
+    try std.testing.expect(ringHoldsBuffer(&ring, upload.buf));
+    try std.testing.expect(ringHoldsBuffer(&ring, bound));
+    try std.testing.expect(!ringHoldsBuffer(&ring, transient));
+    try std.testing.expectEqual(@as(usize, 1), ring.unused_buffers.count);
+
+    // Sub-allocation continues in the same upload buffer after the flush.
+    const cb2 = cq.commandBuffer();
+    try ring.trackCommandBuffer(gpa, cb2);
+    const upload2 = try ring.uploadSpace(gpa, 64);
+    try std.testing.expectEqual(upload.buf.id, upload2.buf.id);
+    try std.testing.expect(upload2.offset > upload.offset);
+
+    // A shared arena rotated while still bound (as quads) is pinned to the open record and
+    // carried for as long as it stays bound, even after the submission that read it completed.
+    const arena = try ring.acquireStandaloneBuffer(gpa, 1 << 20);
+    ring.retireSharedBuffer(gpa, arena, true);
+    cb2.commit();
+    ring.sealSubmission(gpa, &.{ bound, arena });
+    cb2.waitUntilCompleted();
+    try ring.gc(gpa);
+    try std.testing.expect(ringHoldsBuffer(&ring, arena));
+    try std.testing.expect(ringHoldsBuffer(&ring, bound));
+
+    // The frame ends and the bindings go away: the next seal leaves every buffer in the sealed
+    // record, which returns them to the pool once it completes.
+    ring.frame += 1;
+    const cb3 = cq.commandBuffer();
+    try ring.trackCommandBuffer(gpa, cb3);
+    cb3.commit();
+    ring.sealSubmission(gpa, &.{});
+    cb3.waitUntilCompleted();
+    try ring.gc(gpa);
+    try std.testing.expect(!ringHoldsBuffer(&ring, upload.buf));
+    try std.testing.expect(!ringHoldsBuffer(&ring, bound));
+    try std.testing.expect(!ringHoldsBuffer(&ring, arena));
+    try std.testing.expectEqual(@as(usize, 4), ring.unused_buffers.count);
+    try std.testing.expectEqual(@as(usize, 0), ringRetainedCommandBuffers(&ring));
 }

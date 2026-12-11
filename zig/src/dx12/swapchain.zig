@@ -392,6 +392,11 @@ pub const SwapChain = struct {
         }
 
         const hr = self.swapchain.present(sync_interval, flags);
+        // Re-read the back buffer index after every Present, whatever it returned: a flip-model
+        // swap chain may have rotated its buffers even when Present reports occlusion or failure,
+        // and a stale index would make the next frame record into (and track the state of) the
+        // wrong buffer. GetCurrentBackBufferIndex is a plain query valid on any live swap chain.
+        self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
         if (hr == win32.DXGI_STATUS_OCCLUDED) {
             self.occluded = true;
             return false;
@@ -401,8 +406,16 @@ pub const SwapChain = struct {
             return win32.hrToError(hr);
         }
         self.occluded = false;
-        self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
         return true;
+    }
+
+    /// Latches a non-device-lost Present failure on this swap chain: its back buffers are no longer
+    /// trusted, so nothing records into them until `resize()` (ResizeBuffers) recreates them on the
+    /// surface's next screen draw. The resource references are kept until that resize (or
+    /// `deinit`) releases them after the GPU is idle, since already-executed work may still target
+    /// them.
+    pub fn invalidateBackBuffers(self: *SwapChain) void {
+        self.buffers_valid = false;
     }
 };
 
@@ -452,6 +465,39 @@ test "SwapChain buffers_valid guards reuse and currentResource" {
     sc.back_buffer_index = 99;
     try std.testing.expectEqual(d3d12.D3D12_RESOURCE_STATE_PRESENT, sc.currentState());
     sc.setCurrentState(d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET);
+}
+
+test "SwapChain invalidateBackBuffers forces recreation but keeps references until resize" {
+    var dummy_sc: dxgi.IDXGISwapChain3 = undefined;
+    var dummy_heap: d3d12.ID3D12DescriptorHeap = undefined;
+    var dummy_dcomp: dcomp.IDCompositionDevice = undefined;
+    var dummy_res: d3d12.ID3D12Resource = undefined;
+
+    var sc = SwapChain{
+        .swapchain = &dummy_sc,
+        .dcomp_device = &dummy_dcomp,
+        .rtv_heap = &dummy_heap,
+        .rtv_start = .{ .ptr = 0 },
+        .rtv_stride = 32,
+        .buffer_count = 2,
+        .buffer_width = 1024,
+        .buffer_height = 1024,
+        .allow_tearing = false,
+        .buffers_valid = true,
+    };
+    sc.back_buffers[0] = &dummy_res;
+    sc.back_buffers[1] = &dummy_res;
+    try std.testing.expect(sc.canReuseBuffers(800, 600));
+
+    sc.invalidateBackBuffers();
+    // No recording into the failed swap chain, and newScreenImage / the next screen draw must
+    // take the ResizeBuffers path instead of reusing the buffers.
+    try std.testing.expect(!sc.hasValidBackBuffer());
+    try std.testing.expect(!sc.canReuseBuffers(800, 600));
+    try std.testing.expectError(error.SurfaceLost, sc.currentResource());
+    // References stay owned until resize()/deinit() release them after GPU idle.
+    try std.testing.expectEqual(@as(?*d3d12.ID3D12Resource, &dummy_res), sc.back_buffers[0]);
+    try std.testing.expectEqual(@as(?*d3d12.ID3D12Resource, &dummy_res), sc.back_buffers[1]);
 }
 
 test "SwapChain DirectComposition shrink scheduling and target dimensions" {

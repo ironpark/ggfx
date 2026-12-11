@@ -17,7 +17,12 @@ test {
         _ = @import("metal/buffers.zig");
         _ = @import("metal/pipeline.zig");
         _ = @import("metal/surface.zig");
+        _ = @import("metal/objc.zig");
+        _ = @import("metal/layer_surface.zig");
+        _ = @import("metal/backend.zig");
     }
+    // Plain chunk bookkeeping with no Windows types: runs on every host.
+    _ = @import("dx12/ring_space.zig");
     if (builtin.os.tag == .windows) {
         // Pulls in com/dxgi/d3d12/descriptors/upload/swapchain/pipeline via its test block.
         _ = @import("dx12/backend.zig");

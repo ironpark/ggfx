@@ -193,6 +193,9 @@ pub const internal_uniform_dwords: u32 = 72;
 pub const internal_uniform_bytes: u32 = internal_uniform_dwords * 4; // 288
 pub const max_user_uniform_dwords: u32 = 16384;
 pub const max_src_images: usize = 4;
+/// Floats per vertex in OP_SET_VERTICES: the fixed 48-byte layout every backend binds
+/// (dst xy, src uv, color rgba, custom xyzw), for 2D and 3D shaders alike.
+pub const vertex_floats: u32 = 12;
 
 pub const Rect = extern struct {
     x0: i32,

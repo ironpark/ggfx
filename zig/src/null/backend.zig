@@ -164,6 +164,7 @@ pub const Backend = struct {
             .arena_id = self.shared_arena_id,
             .capacity = self.shared_arena.len,
             .vertex_alignment = upload_arena.default_vertex_alignment,
+            .cpu_base = self.shared_arena.ptr,
         };
     }
 

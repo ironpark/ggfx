@@ -27,6 +27,7 @@ pub const RetainFn = *const fn (Id) callconv(.c) Id;
 pub const ReleaseFn = *const fn (Id) callconv(.c) void;
 pub const DispatchWorkFn = *const fn (?*anyopaque) callconv(.c) void;
 pub const DispatchSyncFFn = *const fn (?*anyopaque, ?*anyopaque, DispatchWorkFn) callconv(.c) void;
+pub const PthreadMainNpFn = *const fn () callconv(.c) c_int;
 
 pub const Classes = struct {
     NSString: Class = null,
@@ -185,6 +186,7 @@ pub const Runtime = struct {
     // Optional GCD main queue dispatch (libSystem.B.dylib).
     dispatch_main_q: ?*anyopaque,
     dispatch_sync_f: ?DispatchSyncFFn,
+    pthread_main_np: ?PthreadMainNpFn,
 
     // Framework handles kept loaded for process lifetime.
     lib_objc: dynlib.DynLib,
@@ -227,9 +229,11 @@ fn loadInternal() ?Runtime {
     var lib_system = dynlib.DynLib.openZ("/usr/lib/libSystem.B.dylib") catch null;
     var dispatch_main_q: ?*anyopaque = null;
     var dispatch_sync_f: ?DispatchSyncFFn = null;
+    var pthread_main_np: ?PthreadMainNpFn = null;
     if (lib_system) |*ls| {
         dispatch_main_q = ls.lookup(?*anyopaque, "_dispatch_main_q") orelse null;
         dispatch_sync_f = ls.lookup(DispatchSyncFFn, "dispatch_sync_f");
+        pthread_main_np = ls.lookup(PthreadMainNpFn, "pthread_main_np");
     }
 
     var rt = Runtime{
@@ -242,6 +246,7 @@ fn loadInternal() ?Runtime {
         .objc_release = release_fn,
         .dispatch_main_q = dispatch_main_q,
         .dispatch_sync_f = dispatch_sync_f,
+        .pthread_main_np = pthread_main_np,
         .lib_objc = lib_objc,
         .lib_foundation = lib_foundation,
         .lib_metal = lib_metal,
@@ -469,10 +474,24 @@ pub fn nsErrorDescription(ns_err: Id) []const u8 {
     return nsStringSlice(desc);
 }
 
-/// Synchronously runs `work(ctx)` on the GCD main queue if libSystem dispatch is available,
-/// otherwise executes inline.
+/// Reports whether the calling thread is the process's main thread, or null if libSystem's
+/// `pthread_main_np` could not be resolved.
+pub fn isMainThread() ?bool {
+    const f = get().pthread_main_np orelse return null;
+    return f() != 0;
+}
+
+/// Synchronously runs `work(ctx)` on the main thread: inline when the caller already is the
+/// main thread (a `dispatch_sync_f` onto the main queue from the main thread can never be
+/// serviced and would self-deadlock, e.g. MAIN_THREAD_MODE_DISPATCH with rendering on the main
+/// thread), otherwise via the GCD main queue. Executes inline as well if libSystem dispatch is
+/// unavailable.
 pub fn dispatchSyncMain(ctx: ?*anyopaque, work: DispatchWorkFn) void {
     const rt = get();
+    if (isMainThread() orelse false) {
+        work(ctx);
+        return;
+    }
     if (rt.dispatch_main_q) |q| {
         if (rt.dispatch_sync_f) |sync_f| {
             sync_f(q, ctx, work);
@@ -480,4 +499,50 @@ pub fn dispatchSyncMain(ctx: ?*anyopaque, work: DispatchWorkFn) void {
         }
     }
     work(ctx);
+}
+
+test "dispatchSyncMain runs inline on the main thread instead of self-deadlocking" {
+    if (ensureLoaded() == null) return error.SkipZigTest;
+    // The Zig test runner runs tests on the process's main thread, which nothing services as a
+    // GCD main queue: dispatch_sync_f onto it from here blocks forever.
+    try std.testing.expectEqual(@as(?bool, true), isMainThread());
+
+    const Watchdog = struct {
+        var done = std.atomic.Value(bool).init(false);
+        fn run() void {
+            var waited_ms: u64 = 0;
+            while (waited_ms < 5000) : (waited_ms += 10) {
+                if (done.load(.acquire)) return;
+                @import("../time.zig").sleepNs(10 * std.time.ns_per_ms);
+            }
+            std.debug.print("dispatchSyncMain self-deadlocked on the main thread\n", .{});
+            std.c.exit(1);
+        }
+    };
+    Watchdog.done.store(false, .release);
+    const t = try std.Thread.spawn(.{}, Watchdog.run, .{});
+
+    const Ctx = struct {
+        ran_on_main: ?bool = null,
+        fn work(raw: ?*anyopaque) callconv(.c) void {
+            const c: *@This() = @ptrCast(@alignCast(raw.?));
+            c.ran_on_main = isMainThread();
+        }
+    };
+    var ctx: Ctx = .{};
+    dispatchSyncMain(&ctx, Ctx.work);
+    Watchdog.done.store(true, .release);
+    t.join();
+    try std.testing.expectEqual(@as(?bool, true), ctx.ran_on_main);
+
+    // Off the main thread, the helper reports so.
+    const Off = struct {
+        var result: ?bool = null;
+        fn run() void {
+            result = isMainThread();
+        }
+    };
+    const t2 = try std.Thread.spawn(.{}, Off.run, .{});
+    t2.join();
+    try std.testing.expectEqual(@as(?bool, false), Off.result);
 }

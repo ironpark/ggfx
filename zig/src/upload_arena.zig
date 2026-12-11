@@ -13,6 +13,11 @@ pub const SharedArenaInfo = struct {
     arena_id: u32 = 0,
     capacity: usize = 0,
     vertex_alignment: u32 = default_vertex_alignment,
+    /// Start of the arena's CPU mapping, set only by a backend whose arena memory is cheap for
+    /// the CPU to read (cached, as on unified memory); Pass 1 then checks shared index values
+    /// against the vertex count in place. Null skips that check: reading write-combined or
+    /// uncached upload memory would cost far more than the check is worth.
+    cpu_base: ?[*]const u8 = null,
 };
 
 /// Validates that `[offset, offset + bytes)` does not overflow u32, meets `alignment`

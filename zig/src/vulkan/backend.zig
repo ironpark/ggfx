@@ -74,6 +74,13 @@ const ImgLayoutUndo = struct {
     is_depth: bool = false,
 };
 
+/// Undo-log entry for the swapchain-image bookkeeping of surface `handle` (see
+/// `swapchain_mod.RecordedState`), restored by `abortBatch`.
+const SwapchainUndo = struct {
+    handle: u64,
+    state: swapchain_mod.RecordedState,
+};
+
 const CmdEntry = struct {
     cb: vk.CommandBuffer,
     fence: vk.Fence,
@@ -244,7 +251,7 @@ const SubmitScratch = struct {
 const PresentScratch = struct {
     signal_sems: std.ArrayList(vk.Semaphore) = .empty,
     present_surfs: std.ArrayList(*swapchain_mod.Surface) = .empty,
-    discard_surfs: std.ArrayList(*swapchain_mod.Surface) = .empty,
+    unpresented_surfs: std.ArrayList(*swapchain_mod.Surface) = .empty,
     swapchains: std.ArrayList(vk.SwapchainKHR) = .empty,
     img_indices: std.ArrayList(u32) = .empty,
     results: std.ArrayList(vk.Result) = .empty,
@@ -252,7 +259,7 @@ const PresentScratch = struct {
     fn clear(self: *PresentScratch) void {
         self.signal_sems.clearRetainingCapacity();
         self.present_surfs.clearRetainingCapacity();
-        self.discard_surfs.clearRetainingCapacity();
+        self.unpresented_surfs.clearRetainingCapacity();
         self.swapchains.clearRetainingCapacity();
         self.img_indices.clearRetainingCapacity();
         self.results.clearRetainingCapacity();
@@ -261,7 +268,7 @@ const PresentScratch = struct {
     fn deinit(self: *PresentScratch, gpa: Allocator) void {
         self.signal_sems.deinit(gpa);
         self.present_surfs.deinit(gpa);
-        self.discard_surfs.deinit(gpa);
+        self.unpresented_surfs.deinit(gpa);
         self.swapchains.deinit(gpa);
         self.img_indices.deinit(gpa);
         self.results.deinit(gpa);
@@ -332,14 +339,17 @@ pub const Backend = struct {
     readback: upload_mod.ReadbackBuffer = .{},
     readback_in_flight: bool = false,
     readback_offsets: std.ArrayList(u64) = .empty,
+    /// Surfaces holding an acquired swapchain image this frame, in acquisition order. Entries
+    /// past `drawn_surfaces_committed` were added after the last submit and are dropped on abort.
     drawn_surfaces: std.ArrayList(u64) = .empty,
-    acquired_in_batch: bool = false,
+    drawn_surfaces_committed: usize = 0,
     batch_new_images: usize = 0,
     batch_had_submit: bool = false,
     deferred_images: std.ArrayList(DeferredImage) = .empty,
     deferred_shaders: std.ArrayList(DeferredShader) = .empty,
     device_lost: std.atomic.Value(bool) = .init(false),
     img_layout_undo: std.ArrayList(ImgLayoutUndo) = .empty,
+    sc_undo: std.ArrayList(SwapchainUndo) = .empty,
     submit_scratch: SubmitScratch = .{},
     present_scratch: PresentScratch = .{},
     copy_batcher: copy_batcher_mod.CopyBatcher = .{},
@@ -479,6 +489,7 @@ pub const Backend = struct {
 
         self.drawn_surfaces.deinit(gpa);
         self.img_layout_undo.deinit(gpa);
+        self.sc_undo.deinit(gpa);
         self.readback_offsets.deinit(gpa);
         self.submit_scratch.deinit(gpa);
         self.present_scratch.deinit(gpa);
@@ -817,8 +828,9 @@ pub const Backend = struct {
         frame.cmd_used = @max(frame.cmd_used, self.active_entry_idx + 1);
         self.shared.onSubmit(serial);
         self.active_cb = null;
-        self.acquired_in_batch = false;
         self.img_layout_undo.clearRetainingCapacity();
+        self.sc_undo.clearRetainingCapacity();
+        self.drawn_surfaces_committed = self.drawn_surfaces.items.len;
         self.resetBindState();
     }
 
@@ -1079,11 +1091,24 @@ pub const Backend = struct {
         self.cache.scissor_valid = false;
     }
 
-    fn addDrawnSurface(self: *Backend, surface_handle: u64) Error!void {
+    /// Caller reserves one `drawn_surfaces` slot first.
+    fn addDrawnSurfaceAssumeCapacity(self: *Backend, surface_handle: u64) void {
         for (self.drawn_surfaces.items) |sh| {
             if (sh == surface_handle) return;
         }
-        self.drawn_surfaces.append(self.gpa, surface_handle) catch return error.OutOfMemory;
+        self.drawn_surfaces.appendAssumeCapacity(surface_handle);
+    }
+
+    fn clearDrawnSurfaces(self: *Backend) void {
+        self.drawn_surfaces.clearRetainingCapacity();
+        self.drawn_surfaces_committed = 0;
+    }
+
+    /// Records the acquired image's bookkeeping of `surf` before recording changes it.
+    /// Caller reserves one `sc_undo` slot first.
+    fn recordSwapchainUndoAssumeCapacity(self: *Backend, handle: u64, surf: *const swapchain_mod.Surface) void {
+        const state = surf.snapshotRecorded() orelse return;
+        self.sc_undo.appendAssumeCapacity(.{ .handle = handle, .state = state });
     }
 
     fn lookupSurface(self: *Backend, surface_handle: u64) ?*swapchain_mod.Surface {
@@ -1190,7 +1215,6 @@ pub const Backend = struct {
         _ = try self.readySlot(diag);
         self.batch_new_images = 0;
         self.batch_had_submit = false;
-        self.acquired_in_batch = false;
         self.resetBindState();
     }
 
@@ -1239,12 +1263,33 @@ pub const Backend = struct {
         }
         self.img_layout_undo.clearRetainingCapacity();
 
-        // An unconsumed swapchain acquire leaves WSI semaphore state uncertain; offscreen-only
-        // aborts recover cleanly via CB reset and undo-log rollback.
-        if (self.acquired_in_batch) {
-            self.markDeviceLost();
-            self.acquired_in_batch = false;
+        // Roll back swapchain-image bookkeeping (layout, cleared, drawn) changed by the
+        // discarded commands.
+        var j: usize = self.sc_undo.items.len;
+        while (j > 0) {
+            j -= 1;
+            const u = self.sc_undo.items[j];
+            if (self.lookupSurface(u.handle)) |surf| surf.restoreRecorded(u.state);
         }
+        self.sc_undo.clearRetainingCapacity();
+
+        // A swapchain image whose acquire semaphore no submit has waited on (acquired in the
+        // aborted batch) is discarded: idle wait, acquire semaphore recreated unsignaled, and the
+        // swapchain rebuilt by the next acquire. That is a recoverable rejection; only a failed
+        // idle wait is terminal. Images whose acquire an earlier submit consumed stay acquired,
+        // with their bookkeeping restored above.
+        if (!self.isDeviceLost()) {
+            for (self.drawn_surfaces.items) |sid| {
+                const surf = self.lookupSurface(sid) orelse continue;
+                if (surf.acquired_index == null or !surf.acquire_wait_pending) continue;
+                var none_diag = Diag.none();
+                surf.discardAcquired(&self.dev, &none_diag) catch {
+                    self.markDeviceLost();
+                    break;
+                };
+            }
+        }
+        self.drawn_surfaces.shrinkRetainingCapacity(@min(self.drawn_surfaces_committed, self.drawn_surfaces.items.len));
 
         self.copy_batcher.reset();
         self.resetBindState();
@@ -1272,28 +1317,23 @@ pub const Backend = struct {
                     try self.submitActiveCommandBuffer(&.{}, diag);
                 }
                 self.resetFrameBindings();
-                if (self.drawn_surfaces.items.len == 0) {
-                    // Offscreen-only frame: advance to next slot and defer fence wait until that
-                    // slot is next touched via `readySlot(diag)` (non-blocking frame rotation).
-                    self.frame_index = (self.frame_index + 1) % self.frames_in_flight;
-                    self.slot_ready[self.frame_index] = false;
-                    self.reclaimCompletedSharedChunks();
-                    self.reclaimCompletedDeferred();
-                } else {
-                    // Drawn to swapchain images without presenting: preserve WSI semaphore
-                    // lifetime contract by waiting on the current slot before `discardAcquired`.
-                    try self.waitAndResetSlot(self.frame_index, diag);
-                    for (self.drawn_surfaces.items) |sid| {
-                        const surf = self.lookupSurface(sid) orelse continue;
-                        if (surf.acquired_index != null) {
-                            surf.discardAcquired(&self.dev, diag) catch |err| {
-                                self.markDeviceLost();
-                                return err;
-                            };
-                        }
-                    }
-                    self.drawn_surfaces.clearRetainingCapacity();
+                // Swapchain images drawn without presenting stay acquired for the next frame
+                // (the submit above waited on their acquire semaphores), so no swapchain rebuild
+                // or idle wait is forced. `endFrameUnpresented` fails only on a failed idle wait.
+                for (self.drawn_surfaces.items) |sid| {
+                    const surf = self.lookupSurface(sid) orelse continue;
+                    surf.endFrameUnpresented(&self.dev, diag) catch |err| {
+                        self.markDeviceLost();
+                        return err;
+                    };
                 }
+                self.clearDrawnSurfaces();
+                // Advance to the next slot and defer its fence wait until it is next touched via
+                // `readySlot(diag)` (non-blocking frame rotation).
+                self.frame_index = (self.frame_index + 1) % self.frames_in_flight;
+                self.slot_ready[self.frame_index] = false;
+                self.reclaimCompletedSharedChunks();
+                self.reclaimCompletedDeferred();
                 _ = self.mem.onFrameComplete();
                 self.completed_frames += 1;
             },
@@ -1308,17 +1348,18 @@ pub const Backend = struct {
                 const max_surfs = self.drawn_surfaces.items.len;
                 scratch.signal_sems.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 scratch.present_surfs.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
-                scratch.discard_surfs.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
+                scratch.unpresented_surfs.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 scratch.swapchains.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 scratch.img_indices.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 scratch.results.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 self.submit_scratch.wait_sems.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 self.submit_scratch.wait_stages.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 self.submit_scratch.pending_surfs.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
+                self.sc_undo.ensureUnusedCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
 
                 const signal_sems = &scratch.signal_sems;
                 const present_surfs = &scratch.present_surfs;
-                const discard_surfs = &scratch.discard_surfs;
+                const unpresented_surfs = &scratch.unpresented_surfs;
                 const swapchains = &scratch.swapchains;
                 const img_indices = &scratch.img_indices;
 
@@ -1330,11 +1371,14 @@ pub const Backend = struct {
                         continue;
                     };
                     if (surf.isHidden() or surf.swapchain == .null_handle) {
-                        discard_surfs.appendAssumeCapacity(surf);
+                        unpresented_surfs.appendAssumeCapacity(surf);
                         continue;
                     }
                     const sc_img = surf.currentSwapchainImage() orelse continue;
                     const cb = try self.ensureRecording(diag);
+                    // Undo entry so a failed vkEndCommandBuffer / vkResetFences restores the
+                    // layout the GPU actually leaves the image in.
+                    self.recordSwapchainUndoAssumeCapacity(sid, surf);
                     self.cmdTransitionImage(cb, sc_img.image, sc_img.layout, .present_src_khr, false);
                     sc_img.layout = .present_src_khr;
 
@@ -1348,8 +1392,8 @@ pub const Backend = struct {
                     try self.submitActiveCommandBuffer(signal_sems.items, diag);
                 }
 
-                for (discard_surfs.items) |surf| {
-                    surf.discardAcquired(&self.dev, diag) catch |err| {
+                for (unpresented_surfs.items) |surf| {
+                    surf.endFrameUnpresented(&self.dev, diag) catch |err| {
                         self.markDeviceLost();
                         return err;
                     };
@@ -1374,11 +1418,7 @@ pub const Backend = struct {
                         const overall = present_fn(self.dev.graphics_queue, &pi);
 
                         if (overall == .error_out_of_host_memory or overall == .error_out_of_device_memory) {
-                            for (present_surfs.items) |surf| {
-                                surf.needs_recreate = true;
-                                surf.drawn = false;
-                                surf.cleared = false;
-                            }
+                            for (present_surfs.items) |surf| surf.abandonAfterFailedPresent();
                         } else {
                             for (present_surfs.items, results) |surf, r| {
                                 surf.acquired_index = null;
@@ -1410,7 +1450,7 @@ pub const Backend = struct {
                         present_err = error.Unsupported;
                     }
                 }
-                self.drawn_surfaces.clearRetainingCapacity();
+                self.clearDrawnSurfaces();
 
                 // Detach active frame bindings and advance to the next slot unconditionally
                 // (even when vkQueuePresentKHR failed after submission); `readySlot(diag)`
@@ -1753,14 +1793,16 @@ pub const Backend = struct {
         if (self.in_render_pass and self.current_dst_is_screen and self.current_dst_surface_handle == surface_handle) {
             self.endRenderPass();
         }
-        if (surf.swapchain != .null_handle and (surf.extent.width != w or surf.extent.height != h or surf.needs_recreate or surf.suboptimal)) {
-            if (self.active_cb != null) {
-                try self.submitActiveCommandBuffer(&.{}, diag);
-            }
+        // Create (or resize) the swapchain now unless the window is hidden or an acquired image
+        // is only waiting on a suboptimal-swapchain rebuild (`mustRebuildFor`): rebuilding
+        // releases the acquired image and with it this frame's draws, so that rebuild waits for
+        // the next acquire after present. Otherwise only the requested size is stored and
+        // `acquireNextImage` rebuilds when it differs from the built size.
+        const rebuild = !surf.isHidden() and surf.mustRebuildFor(w, h);
+        if (rebuild and surf.swapchain != .null_handle and self.active_cb != null) {
+            try self.submitActiveCommandBuffer(&.{}, diag);
         }
-
-        // Create (or resize) swapchain on newScreenImage unless window is currently hidden.
-        if (!surf.isHidden()) {
+        if (rebuild) {
             _ = try surf.ensureSwapchain(
                 self.gpa,
                 &self.inst,
@@ -1872,7 +1914,7 @@ pub const Backend = struct {
         };
         self.surfaces_lock.unlock();
 
-        // Remove from drawn_surfaces if present.
+        // Remove from drawn_surfaces if present (all entries are committed after the submit).
         var i: usize = 0;
         while (i < self.drawn_surfaces.items.len) {
             if (self.drawn_surfaces.items[i] == handle) {
@@ -1881,6 +1923,7 @@ pub const Backend = struct {
                 i += 1;
             }
         }
+        self.drawn_surfaces_committed = @min(self.drawn_surfaces_committed, self.drawn_surfaces.items.len);
 
         surf.deinit(self.gpa, &self.inst, &self.dev);
     }
@@ -2138,6 +2181,12 @@ pub const Backend = struct {
         // has completed before acquiring a swapchain image or allocating upload memory.
         const frame = try self.readySlot(diag);
 
+        // Reserve undo-log and drawn-surface slots before acquiring or transitioning anything
+        // (up to 2 per source image + 1 destination color + 1 destination depth; 1 swapchain image).
+        self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 2) catch return error.OutOfMemory;
+        self.sc_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        self.drawn_surfaces.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+
         // Resolve destination target (if screen, lazily acquire swapchain image).
         var target_surf: ?*swapchain_mod.Surface = null;
         if (dst.is_screen) {
@@ -2151,19 +2200,16 @@ pub const Backend = struct {
                 &self.dev,
                 &self.rp_cache,
                 self.frame_index,
+                self.completed_frames,
                 &frame.deferred_semaphores,
                 diag,
             );
-            switch (acq) {
-                .skipped => {
-                    // Hidden, minimized, zero-extent, or timed-out acquire: skip draw cleanly.
-                    return;
-                },
-                .already_acquired => {},
-                .newly_acquired => {
-                    self.acquired_in_batch = true;
-                },
-            }
+            // Hidden, minimized, zero-extent, or timed-out acquire: skip the draw (and, via the
+            // surface's per-frame latch, every later screen draw of this frame).
+            if (acq == .skipped) return;
+            // Track the surface as soon as it holds an image so `abortBatch` finds an acquire
+            // that a later failure in this call leaves unconsumed.
+            self.addDrawnSurfaceAssumeCapacity(dst.surface_handle);
             target_surf = surf;
             dst.vk_format = surf.format;
         }
@@ -2172,10 +2218,6 @@ pub const Backend = struct {
         if (self.in_render_pass and (self.current_dst_id != dc.dst or need_src_barrier)) {
             self.endRenderPass();
         }
-
-        // Reserve undo-log slots up front before transitioning any source or destination layouts
-        // (up to 2 per source image + 1 destination color + 1 destination depth).
-        self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 2) catch return error.OutOfMemory;
 
         const cb = try self.ensureRecording(diag);
 
@@ -2203,6 +2245,7 @@ pub const Backend = struct {
                 const rp_fb = sc_img.framebuffer;
                 const rp_extent = surf.extent;
                 var load_op: vk.AttachmentLoadOp = .load;
+                self.recordSwapchainUndoAssumeCapacity(dst.surface_handle, surf);
                 if (sc_img.layout != .color_attachment_optimal) {
                     const is_acquire = (sc_img.layout == .undefined);
                     self.cmdTransitionImage(cb, sc_img.image, sc_img.layout, .color_attachment_optimal, is_acquire);
@@ -2213,7 +2256,6 @@ pub const Backend = struct {
                     surf.cleared = true;
                 }
                 surf.drawn = true;
-                try self.addDrawnSurface(dst.surface_handle);
 
                 const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
                     .format = rp_format,

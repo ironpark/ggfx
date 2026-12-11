@@ -49,7 +49,7 @@ fn expectDecl(comptime Self: type, comptime name: []const u8, comptime Expected:
 /// - `abortBatch`: discards any unsubmitted batch state; returns `true` if recovery cannot be
 ///   guaranteed and the shared layer must transition the device into a terminal device-lost state.
 /// - `isDeviceLost`: reports whether the backend entered an unrecoverable state (uncertain GPU
-///   submission, failed post-submit wait, or unconsumed screen acquire on abort).
+///   submission or failed post-submit wait).
 /// - `hasImage` / `hasShader` / `hasSurface`: read-only handle liveness queries used by the Pass 1
 ///   preflight validator before `beginBatch`.
 pub fn check(comptime Self: type) void {

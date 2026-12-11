@@ -24,6 +24,34 @@ pub const AcquireResult = enum {
     newly_acquired,
 };
 
+/// Picks a composite alpha mode from `supported` (`VkSurfaceCapabilitiesKHR.supportedCompositeAlpha`)
+/// that satisfies VUID-VkSwapchainCreateInfoKHR-compositeAlpha-01280. Transparent surfaces need
+/// PRE_MULTIPLIED (the renderer outputs premultiplied alpha). Opaque surfaces prefer OPAQUE, then
+/// INHERIT, then PRE_MULTIPLIED, then POST_MULTIPLIED; with the latter two, pixels whose alpha is
+/// below 1 (the screen clear is transparent black) are composited as transparent. Returns null
+/// when no usable bit is supported.
+pub fn pickCompositeAlpha(supported: vk.Flags, transparent: bool) ?vk.Flags {
+    const ca = vk.CompositeAlphaKHR;
+    if (transparent) {
+        return if ((supported & ca.pre_multiplied_bit_khr) != 0) ca.pre_multiplied_bit_khr else null;
+    }
+    for ([_]vk.Flags{ ca.opaque_bit_khr, ca.inherit_bit_khr, ca.pre_multiplied_bit_khr, ca.post_multiplied_bit_khr }) |bit| {
+        if ((supported & bit) != 0) return bit;
+    }
+    return null;
+}
+
+/// CPU-side bookkeeping of the acquired swapchain image that command recording changes before
+/// the commands are submitted. `Backend` snapshots it into its undo log before each change and
+/// restores it when the batch is aborted, so the bookkeeping matches what actually reached the GPU.
+pub const RecordedState = struct {
+    generation: u64,
+    image_index: u32,
+    layout: vk.ImageLayout,
+    cleared: bool,
+    drawn: bool,
+};
+
 pub const Surface = struct {
     vk_surface: vk.SurfaceKHR,
     transparent: bool,
@@ -34,6 +62,9 @@ pub const Surface = struct {
     format: vk.Format = .undefined,
     extent: vk.Extent2D = .{ .width = 0, .height = 0 },
     images: std.ArrayList(SwapchainImage) = .empty,
+    /// Bumped whenever the swapchain and its `images` are retired, so state recorded for an
+    /// image of a previous swapchain is never applied to a new one with a reused handle value.
+    generation: u64 = 0,
 
     // Acquire semaphores indexed by frame slot (up to 3); render semaphores indexed by swapchain image index.
     acquire_sems: [3]vk.Semaphore = @splat(.null_handle),
@@ -42,12 +73,22 @@ pub const Surface = struct {
     acquired_index: ?u32 = null,
     acquired_frame_slot: u32 = 0,
     acquire_wait_pending: bool = false,
+    /// Latest size requested by `newScreenImage` (also while hidden).
     requested_width: u32 = 0,
     requested_height: u32 = 0,
+    /// Requested size the live swapchain was built for. Compared against the requested size
+    /// instead of `extent`, which can differ permanently (X11 `currentExtent`, Wayland clamping)
+    /// and would otherwise force a rebuild on every check.
+    built_width: u32 = 0,
+    built_height: u32 = 0,
     suboptimal: bool = false,
     needs_recreate: bool = false,
     cleared: bool = false,
     drawn: bool = false,
+    /// Frame (`Backend.completed_frames`) in which acquiring was skipped (hidden, zero extent,
+    /// or acquire timeout). Later screen draws in that frame skip without another acquire, so
+    /// one slow acquire never stalls a frame N times or presents a partially drawn frame.
+    skipped_frame: ?u64 = null,
 
     pub fn init(
         gpa: Allocator,
@@ -214,14 +255,7 @@ pub const Surface = struct {
         self.requested_height = height;
 
         if (width == 0 or height == 0) return false;
-        if (self.swapchain != .null_handle and
-            !self.needs_recreate and
-            !self.suboptimal and
-            self.extent.width == width and
-            self.extent.height == height)
-        {
-            return true;
-        }
+        if (!self.isOutdatedFor(width, height)) return true;
 
         const get_caps = inst.disp.vkGetPhysicalDeviceSurfaceCapabilitiesKHR orelse return error.Unsupported;
         const create_sc = dev.disp.vkCreateSwapchainKHR orelse return error.Unsupported;
@@ -255,18 +289,14 @@ pub const Surface = struct {
             min_img_count = @min(min_img_count, scaps.maxImageCount);
         }
 
-        const composite_alpha: vk.Flags = if (self.transparent) blk: {
-            if ((scaps.supportedCompositeAlpha & vk.CompositeAlphaKHR.pre_multiplied_bit_khr) == 0) {
+        const composite_alpha = pickCompositeAlpha(scaps.supportedCompositeAlpha, self.transparent) orelse {
+            if (self.transparent) {
                 diag.set("vulkan: PRE_MULTIPLIED composite alpha unsupported for transparent surface");
-                return error.Unsupported;
+            } else {
+                diag.print("vulkan: surface reports no usable composite alpha (0x{x})", .{scaps.supportedCompositeAlpha});
             }
-            break :blk vk.CompositeAlphaKHR.pre_multiplied_bit_khr;
-        } else if ((scaps.supportedCompositeAlpha & vk.CompositeAlphaKHR.opaque_bit_khr) != 0)
-            vk.CompositeAlphaKHR.opaque_bit_khr
-        else if ((scaps.supportedCompositeAlpha & vk.CompositeAlphaKHR.inherit_bit_khr) != 0)
-            vk.CompositeAlphaKHR.inherit_bit_khr
-        else
-            vk.CompositeAlphaKHR.opaque_bit_khr;
+            return error.Unsupported;
+        };
 
         const pre_transform: vk.Flags = if ((scaps.supportedTransforms & vk.SurfaceTransformKHR.identity_bit_khr) != 0)
             vk.SurfaceTransformKHR.identity_bit_khr
@@ -314,6 +344,7 @@ pub const Surface = struct {
         var old_render_sems = self.render_sems;
         self.render_sems = .empty;
         self.swapchain = .null_handle;
+        self.generation +%= 1;
         self.extent = .{ .width = 0, .height = 0 };
         self.needs_recreate = true;
         self.suboptimal = false;
@@ -431,14 +462,53 @@ pub const Surface = struct {
         self.render_sems = staged_sems;
         self.format = fmt;
         self.extent = extent;
+        self.built_width = width;
+        self.built_height = height;
         self.needs_recreate = false;
         self.suboptimal = false;
         return true;
     }
 
-    /// Lazily acquires the next swapchain image for drawing. Returns `.skipped` when hidden,
-    /// zero-extent, or acquire times out / is not ready; `.already_acquired` when an image
-    /// was already acquired; `.newly_acquired` when `vkAcquireNextImageKHR` succeeds.
+    /// Whether the live swapchain already serves a `width` x `height` request: the request it
+    /// was built for, or its actual extent (an X11 OUT_OF_DATE rebuild adopts `currentExtent`
+    /// before the matching request arrives).
+    fn servesSize(self: *const Surface, width: u32, height: u32) bool {
+        return (self.built_width == width and self.built_height == height) or
+            (self.extent.width == width and self.extent.height == height);
+    }
+
+    /// Whether the live swapchain must be rebuilt before acquiring for a `width` x `height`
+    /// request: none exists, it was flagged out of date or suboptimal, or it serves another size
+    /// (Wayland never reports OUT_OF_DATE for a resize). A request that is clamped or overridden
+    /// by `currentExtent` still matches its built size, so it never forces a rebuild per frame.
+    pub fn isOutdatedFor(self: *const Surface, width: u32, height: u32) bool {
+        return self.swapchain == .null_handle or
+            self.needs_recreate or
+            self.suboptimal or
+            !self.servesSize(width, height);
+    }
+
+    /// Whether `newScreenImage(width, height)` must rebuild the swapchain now. An acquired image
+    /// keeps a merely suboptimal swapchain of the right size until it has been presented (the
+    /// next acquire rebuilds), so a mid-frame call never drops the frame's draws.
+    pub fn mustRebuildFor(self: *const Surface, width: u32, height: u32) bool {
+        if (!self.isOutdatedFor(width, height)) return false;
+        const flag_only = self.swapchain != .null_handle and
+            !self.needs_recreate and
+            self.servesSize(width, height);
+        return !(flag_only and self.acquired_index != null);
+    }
+
+    fn skipFrame(self: *Surface, frame_id: u64) AcquireResult {
+        self.skipped_frame = frame_id;
+        return .skipped;
+    }
+
+    /// Lazily acquires the next swapchain image for drawing in frame `frame_id`
+    /// (`Backend.completed_frames`). Returns `.skipped` when hidden, zero-extent, or the acquire
+    /// times out / is not ready, and keeps returning it for the rest of that frame without
+    /// acquiring again; `.already_acquired` when an image is already held; `.newly_acquired`
+    /// when `vkAcquireNextImageKHR` succeeds.
     pub fn acquireNextImage(
         self: *Surface,
         gpa: Allocator,
@@ -446,17 +516,24 @@ pub const Surface = struct {
         dev: *const device_mod.Device,
         rp_cache: *renderpass_mod.RenderPassCache,
         frame_slot: u32,
+        frame_id: u64,
         deferred_sems: ?*std.ArrayList(vk.Semaphore),
         diag: *Diag,
     ) Error!AcquireResult {
-        if (self.isHidden()) return .skipped;
-        if (self.acquired_index != null) return .already_acquired;
+        if (self.skipped_frame == frame_id) return .skipped;
+        if (self.isHidden()) return self.skipFrame(frame_id);
 
         const w = if (self.requested_width > 0) self.requested_width else self.extent.width;
         const h = if (self.requested_height > 0) self.requested_height else self.extent.height;
-        if (self.swapchain == .null_handle or self.needs_recreate or self.suboptimal) {
+        if (self.acquired_index != null) {
+            // An image drawn this frame is presented before any rebuild. One kept from an
+            // earlier frame (`endFrameUnpresented`) holds no draws yet, so an outdated
+            // swapchain (e.g. resized while hidden) is rebuilt now, releasing it.
+            if (self.drawn or !self.isOutdatedFor(w, h)) return .already_acquired;
+        }
+        if (self.isOutdatedFor(w, h)) {
             const ok = try self.ensureSwapchain(gpa, inst, dev, rp_cache, w, h, deferred_sems, diag);
-            if (!ok) return .skipped;
+            if (!ok) return self.skipFrame(frame_id);
         }
 
         const acquire_fn = dev.disp.vkAcquireNextImageKHR orelse return error.Unsupported;
@@ -464,33 +541,38 @@ pub const Surface = struct {
 
         var attempt: u32 = 0;
         while (attempt < 2) : (attempt += 1) {
+            // A semaphore whose recreation failed in `discardAcquired` is created here.
+            if (self.acquire_sems[frame_slot] == .null_handle) {
+                const sem_ci = vk.SemaphoreCreateInfo{};
+                try loader_mod.check(
+                    dev.disp.vkCreateSemaphore(dev.handle, &sem_ci, null, &self.acquire_sems[frame_slot]),
+                    diag,
+                    "vkCreateSemaphore(acquire)",
+                );
+            }
             const sem = self.acquire_sems[frame_slot];
             var img_idx: u32 = 0;
             const res = acquire_fn(dev.handle, self.swapchain, acquire_timeout_ns, sem, .null_handle, &img_idx);
             switch (res) {
-                .success => {
+                .success, .suboptimal_khr => {
                     self.acquired_index = img_idx;
                     self.acquired_frame_slot = frame_slot;
                     self.acquire_wait_pending = true;
-                    return .newly_acquired;
-                },
-                .suboptimal_khr => {
-                    self.acquired_index = img_idx;
-                    self.acquired_frame_slot = frame_slot;
-                    self.acquire_wait_pending = true;
-                    self.suboptimal = true;
+                    self.drawn = false;
+                    self.cleared = false;
+                    if (res == .suboptimal_khr) self.suboptimal = true;
                     return .newly_acquired;
                 },
                 .timeout, .not_ready => {
                     // Per Vulkan VUID-07783, sem is not signaled on timeout/not_ready.
-                    // Leave acquired_index and acquire_wait_pending untouched and skip drawing.
-                    return .skipped;
+                    // Leave acquired_index and acquire_wait_pending untouched and skip the frame.
+                    return self.skipFrame(frame_id);
                 },
                 .error_out_of_date_khr => {
                     if (attempt == 0) {
                         self.needs_recreate = true;
                         const ok = try self.ensureSwapchain(gpa, inst, dev, rp_cache, w, h, deferred_sems, diag);
-                        if (!ok) return .skipped;
+                        if (!ok) return self.skipFrame(frame_id);
                         continue;
                     }
                     diag.set("vulkan: swapchain out of date after recreate retry");
@@ -521,8 +603,33 @@ pub const Surface = struct {
         return self.render_sems.items[idx];
     }
 
+    /// Snapshot of the acquired image's recorded state, or null when no image is acquired.
+    pub fn snapshotRecorded(self: *const Surface) ?RecordedState {
+        const idx = self.acquired_index orelse return null;
+        if (idx >= self.images.items.len) return null;
+        return .{
+            .generation = self.generation,
+            .image_index = idx,
+            .layout = self.images.items[idx].layout,
+            .cleared = self.cleared,
+            .drawn = self.drawn,
+        };
+    }
+
+    /// Restores a `snapshotRecorded` result after the commands recorded since were discarded.
+    /// A swapchain rebuilt in the meantime already starts from fresh state and is left alone.
+    pub fn restoreRecorded(self: *Surface, s: RecordedState) void {
+        if (self.generation != s.generation or s.image_index >= self.images.items.len) return;
+        self.images.items[s.image_index].layout = s.layout;
+        if (self.acquired_index == s.image_index) {
+            self.cleared = s.cleared;
+            self.drawn = s.drawn;
+        }
+    }
+
     /// Recreates the signaled acquire semaphore for `acquired_frame_slot` in an unsignaled
-    /// state (Vulkan VUID-01286). Caller MUST ensure the device is idle first.
+    /// state (Vulkan VUID-01286). Caller MUST ensure the device is idle first. On failure the
+    /// slot is left null.
     fn recreateAcquireSemaphore(self: *Surface, dev: *const device_mod.Device, diag: *Diag) Error!void {
         const slot = self.acquired_frame_slot;
         if (self.acquire_sems[slot] != .null_handle) {
@@ -538,17 +645,45 @@ pub const Surface = struct {
         self.acquire_wait_pending = false;
     }
 
-    /// Discards an acquired-but-unpresented swapchain image cleanly:
-    /// if the acquire semaphore was never consumed by a queue submit, waits for device idle
-    /// and recreates that semaphore in an unsignaled state; always marks the swapchain for
-    /// recreation so acquired image slots are never exhausted.
+    /// Gives up the acquired image without presenting it. An image cannot be handed back to
+    /// the presentation engine except by presenting it or destroying the swapchain, so this
+    /// always marks the swapchain for recreation. If the acquire semaphore was never waited on
+    /// by a submit, waits for device idle and recreates it unsignaled (VUID-01286); only a failed
+    /// idle wait is an error, and it is `error.DeviceLost` (terminal per the failure taxonomy).
     pub fn discardAcquired(self: *Surface, dev: *const device_mod.Device, diag: *Diag) Error!void {
         self.needs_recreate = true;
         if (self.acquire_wait_pending) {
-            try dev.waitIdleChecked(diag);
-            try self.recreateAcquireSemaphore(dev, diag);
+            dev.waitIdleChecked(diag) catch return error.DeviceLost;
+            // The old semaphore is destroyed either way; a slot left null by a failed
+            // creation is created by the next `acquireNextImage` on it.
+            var sem_diag = Diag.none();
+            self.recreateAcquireSemaphore(dev, &sem_diag) catch {};
+            self.acquire_wait_pending = false;
         }
         self.acquired_index = null;
+        self.drawn = false;
+        self.cleared = false;
+    }
+
+    /// Ends a frame in which the acquired image was drawn but not presented (`.end_frame`, or a
+    /// surface hidden at present). Once a submit has waited on the acquire semaphore the image
+    /// stays acquired for the next frame, whose first draw clears it again, so no rebuild or
+    /// idle wait is needed. An acquire nothing waited on yet is discarded instead.
+    pub fn endFrameUnpresented(self: *Surface, dev: *const device_mod.Device, diag: *Diag) Error!void {
+        if (self.acquired_index == null) return;
+        if (self.acquire_wait_pending) return self.discardAcquired(dev, diag);
+        self.drawn = false;
+        self.cleared = false;
+    }
+
+    /// Bookkeeping after `vkQueuePresentKHR` failed without queuing the present (out of host or
+    /// device memory): whether it waited on the render semaphore or released the image is
+    /// unknown. The image is dropped and the next acquire rebuilds the swapchain after a device
+    /// idle wait, retiring the image and its render semaphores, instead of presenting it again
+    /// with a render semaphore that may still be signaled (VUID-vkQueueSubmit-pSignalSemaphores-00067).
+    pub fn abandonAfterFailedPresent(self: *Surface) void {
+        self.acquired_index = null;
+        self.needs_recreate = true;
         self.drawn = false;
         self.cleared = false;
     }

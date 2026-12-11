@@ -4,6 +4,7 @@ const upload_arena = @import("../upload_arena.zig");
 const win32 = @import("win32.zig");
 const d3d12 = @import("d3d12.zig");
 const dxgi = @import("dxgi.zig");
+const ring_space = @import("ring_space.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = errors.Error;
@@ -304,13 +305,32 @@ pub const ReadbackBuffer = struct {
     }
 };
 
+/// GPU virtual address range referenced by a pinned view (active vertex/index buffer).
+pub const GpuRange = struct {
+    addr: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = 0,
+    size: u64 = 0,
+};
+
 pub const RetiredBuffer = struct {
     resource: *d3d12.ID3D12Resource,
     gpu_base: d3d12.D3D12_GPU_VIRTUAL_ADDRESS,
     size: usize,
+    /// Last submitted command-list serial that referenced this buffer.
+    serial: u64 = 0,
+    /// Referenced by the open (not yet submitted) command list or by allocations made since the
+    /// last submit; stamped with the next submit's serial.
+    awaiting_submit: bool = false,
 
-    pub fn containsAny(self: RetiredBuffer, addrs: []const d3d12.D3D12_GPU_VIRTUAL_ADDRESS) bool {
-        return upload_arena.rangeContainsAny(self.gpu_base, @as(u64, self.size), addrs);
+    pub fn contains(self: RetiredBuffer, addr: d3d12.D3D12_GPU_VIRTUAL_ADDRESS) bool {
+        return addr >= self.gpu_base and addr - self.gpu_base < self.size;
+    }
+
+    pub fn overlapsAny(self: RetiredBuffer, pins: []const GpuRange) bool {
+        for (pins) |p| {
+            if (p.size == 0) continue;
+            if (p.addr < self.gpu_base + self.size and self.gpu_base < p.addr + p.size) return true;
+        }
+        return false;
     }
 };
 
@@ -323,78 +343,155 @@ pub const Allocation = struct {
 };
 
 /// Per-frame persistently mapped UPLOAD heap ring buffer.
-/// On overflow, the previous buffer is moved to `retired` so in-flight GPU commands
-/// referencing it remain valid until the frame fence completes and `reset()` is called.
+///
+/// Space inside the active buffer is reclaimed by GPU completion serial (see `ring_space.Space`),
+/// not only at frame boundaries, so a long `.intermediate`-only workload wraps around instead of
+/// growing. The buffer grows (the old one is retired) only when the bytes still referenced by
+/// in-flight command lists, the open command list, or pinned views do not leave room.
+///
+/// Callers keep the bookkeeping exact by calling `markUsed` whenever a command list binds data
+/// allocated earlier (active geometry, deduped uniforms), `onSubmitted` after every
+/// ExecuteCommandLists, and `onAborted` when an open command list is discarded.
 pub const UploadRing = struct {
     buffer: ?*d3d12.ID3D12Resource = null,
     gpu_base: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = 0,
     cpu_base: ?[*]u8 = null,
     size: usize = 0,
-    offset: usize = 0,
+    space: ring_space.Space = .{},
     retired: std.ArrayList(RetiredBuffer) = .empty,
 
-    // Frame-local uniform version dedupe cache (safe across growth because retired buffers stay alive).
+    // Uniform version dedupe cache. Entries are dropped whenever the bytes they point at may be
+    // reused: when the ring claims the chunk holding them, or when a retired buffer is released.
     last_internal_version: u64 = 0,
     last_internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = 0,
     last_user_version: u64 = 0,
     last_user_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = 0,
     last_user_size: u32 = 0,
 
+    /// `sync` supplies `completedSerial() u64` (polls the GPU timeline; only called on the slow
+    /// path when the allocation leaves the chunk the writer owns) and `pins() [2]GpuRange`
+    /// (views that later command lists may still bind).
     pub fn alloc(
         self: *UploadRing,
         gpa: Allocator,
         device: *d3d12.ID3D12Device,
         byte_size: usize,
         alignment: usize,
+        sync: anytype,
         diag: *Diag,
     ) Error!Allocation {
         const req_size = @max(byte_size, 1);
-        var aligned_off = std.mem.alignForward(usize, self.offset, alignment);
 
-        if (self.buffer == null or aligned_off + req_size > self.size) {
-            if (self.buffer) |old_buf| {
-                self.retired.append(gpa, .{
-                    .resource = old_buf,
-                    .gpu_base = self.gpu_base,
-                    .size = self.size,
-                }) catch return error.OutOfMemory;
-                self.buffer = null;
-                self.cpu_base = null;
-                self.gpu_base = 0;
-                self.offset = 0;
+        if (self.buffer != null) {
+            if (self.space.allocInCurrent(req_size, alignment)) |off| {
+                return self.allocationAt(off, req_size);
             }
-            const doubled = std.math.mul(usize, self.size, 2) catch self.size;
-            const target_size = @max(@max(doubled, std.mem.alignForward(usize, req_size, 65536)), min_ring_size);
-
-            const new_buf = try createBuffer(device, @intCast(target_size), d3d12.D3D12_HEAP_TYPE_UPLOAD, diag);
-            var mapped_raw: ?*anyopaque = null;
-            const read_range = d3d12.D3D12_RANGE{ .Begin = 0, .End = 0 };
-            const hr = new_buf.map(0, &read_range, &mapped_raw);
-            if (win32.failed(hr) or mapped_raw == null) {
-                _ = new_buf.release();
-                diag.print("directx: ID3D12Resource::Map(upload ring) failed (0x{x:0>8})", .{win32.hrHex(hr)});
-                return win32.hrToError(hr);
+            const completed = sync.completedSerial();
+            const gpu_pins = sync.pins();
+            var pins: [gpu_pins.len]ring_space.Range = undefined;
+            for (gpu_pins, &pins) |g, *p| p.* = self.physicalRange(g);
+            if (self.space.alloc(req_size, alignment, completed, &pins)) |placement| {
+                self.dropCacheIn(placement.claimed);
+                return self.allocationAt(placement.offset, req_size);
             }
-
-            self.buffer = new_buf;
-            self.gpu_base = new_buf.getGpuVirtualAddress();
-            self.cpu_base = @ptrCast(mapped_raw.?);
-            self.size = target_size;
-            self.offset = 0;
-            aligned_off = 0;
+            self.reclaimRetired(completed, &gpu_pins);
         }
 
-        const buf = self.buffer.?;
-        const cpu = self.cpu_base.?;
-        self.offset = aligned_off + req_size;
+        // Grow: in-flight + pinned data does not leave room in the active buffer.
+        self.retired.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
+        const doubled = std.math.mul(usize, self.size, 2) catch self.size;
+        const target_size = @max(@max(doubled, std.mem.alignForward(usize, req_size, 65536)), min_ring_size);
 
+        const new_buf = try createBuffer(device, @intCast(target_size), d3d12.D3D12_HEAP_TYPE_UPLOAD, diag);
+        var mapped_raw: ?*anyopaque = null;
+        const read_range = d3d12.D3D12_RANGE{ .Begin = 0, .End = 0 };
+        const hr = new_buf.map(0, &read_range, &mapped_raw);
+        if (win32.failed(hr) or mapped_raw == null) {
+            _ = new_buf.release();
+            diag.print("directx: ID3D12Resource::Map(upload ring) failed (0x{x:0>8})", .{win32.hrHex(hr)});
+            return win32.hrToError(hr);
+        }
+
+        if (self.buffer) |old_buf| {
+            self.retired.appendAssumeCapacity(.{
+                .resource = old_buf,
+                .gpu_base = self.gpu_base,
+                .size = self.size,
+                .serial = self.space.maxSerial(),
+                .awaiting_submit = self.space.anyDirty(),
+            });
+        }
+        self.buffer = new_buf;
+        self.gpu_base = new_buf.getGpuVirtualAddress();
+        self.cpu_base = @ptrCast(mapped_raw.?);
+        self.size = target_size;
+        self.space = ring_space.Space.init(target_size);
+
+        const placement = self.space.alloc(req_size, alignment, 0, &.{}).?;
+        return self.allocationAt(placement.offset, req_size);
+    }
+
+    fn allocationAt(self: *const UploadRing, off: u64, req_size: usize) Allocation {
         return .{
-            .resource = buf,
-            .offset = @intCast(aligned_off),
-            .gpu_addr = self.gpu_base + @as(u64, @intCast(aligned_off)),
-            .cpu_ptr = cpu + aligned_off,
+            .resource = self.buffer.?,
+            .offset = off,
+            .gpu_addr = self.gpu_base + off,
+            .cpu_ptr = self.cpu_base.? + @as(usize, @intCast(off)),
             .size = req_size,
         };
+    }
+
+    /// Maps a GPU range onto the active buffer (empty when it lies elsewhere).
+    fn physicalRange(self: *const UploadRing, g: GpuRange) ring_space.Range {
+        if (self.buffer == null or g.size == 0) return .{ .offset = 0, .size = 0 };
+        if (g.addr < self.gpu_base or g.addr - self.gpu_base >= self.size) return .{ .offset = 0, .size = 0 };
+        return .{ .offset = g.addr - self.gpu_base, .size = g.size };
+    }
+
+    fn dropCacheIn(self: *UploadRing, claimed: ring_space.Range) void {
+        if (claimed.size == 0) return;
+        const lo = self.gpu_base + claimed.offset;
+        const hi = lo + claimed.size;
+        if (self.last_internal_gpu >= lo and self.last_internal_gpu < hi) {
+            self.last_internal_version = 0;
+            self.last_internal_gpu = 0;
+        }
+        if (self.last_user_gpu >= lo and self.last_user_gpu < hi) {
+            self.last_user_version = 0;
+            self.last_user_gpu = 0;
+            self.last_user_size = 0;
+        }
+    }
+
+    /// Records that the open command list references `[addr, addr+size)`, which may have been
+    /// allocated by an earlier command list. Addresses outside this ring are ignored.
+    pub fn markUsed(self: *UploadRing, addr: d3d12.D3D12_GPU_VIRTUAL_ADDRESS, size: u64) void {
+        if (addr == 0 or size == 0) return;
+        const phys = self.physicalRange(.{ .addr = addr, .size = size });
+        if (phys.size != 0) {
+            self.space.markUsed(phys);
+            return;
+        }
+        for (self.retired.items) |*rb| {
+            if (rb.contains(addr)) rb.awaiting_submit = true;
+        }
+    }
+
+    /// Stamps everything referenced since the previous submit with `serial`.
+    pub fn onSubmitted(self: *UploadRing, serial: u64) void {
+        self.space.onSubmitted(serial);
+        for (self.retired.items) |*rb| {
+            if (rb.awaiting_submit) {
+                rb.serial = serial;
+                rb.awaiting_submit = false;
+            }
+        }
+    }
+
+    /// The open command list was discarded without executing.
+    pub fn onAborted(self: *UploadRing) void {
+        self.space.onAborted();
+        for (self.retired.items) |*rb| rb.awaiting_submit = false;
     }
 
     pub fn retiredCount(self: *const UploadRing) usize {
@@ -409,18 +506,32 @@ pub const UploadRing = struct {
         self.last_user_size = 0;
     }
 
-    /// Releases retired ring buffers whose GPU address ranges do not contain any
-    /// address in `keep_addrs` (such as live `active_vbv`/`active_ibv`) and clears
-    /// cached uniform GPU addresses.
+    /// Releases retired buffers whose last referencing command list has completed and that no
+    /// pinned view still points into. Non-blocking.
+    pub fn reclaimRetired(self: *UploadRing, completed_serial: u64, pins: []const GpuRange) void {
+        var keep_len: usize = 0;
+        var released = false;
+        for (self.retired.items) |rb| {
+            if (rb.awaiting_submit or rb.serial > completed_serial or rb.overlapsAny(pins)) {
+                self.retired.items[keep_len] = rb;
+                keep_len += 1;
+            } else {
+                rb.resource.unmap(0, null);
+                _ = rb.resource.release();
+                released = true;
+            }
+        }
+        self.retired.items.len = keep_len;
+        if (released) self.clearUniformCache();
+    }
+
+    /// Releases retired ring buffers that no pinned view points into, regardless of serials.
     /// The GPU must have finished every command that reads the released buffers.
-    pub fn releaseRetiredExcept(
-        self: *UploadRing,
-        keep_addrs: []const d3d12.D3D12_GPU_VIRTUAL_ADDRESS,
-    ) void {
+    pub fn releaseRetiredExcept(self: *UploadRing, pins: []const GpuRange) void {
         self.clearUniformCache();
         var keep_len: usize = 0;
         for (self.retired.items) |rb| {
-            if (rb.containsAny(keep_addrs)) {
+            if (rb.overlapsAny(pins)) {
                 self.retired.items[keep_len] = rb;
                 keep_len += 1;
             } else {
@@ -437,10 +548,11 @@ pub const UploadRing = struct {
         self.releaseRetiredExcept(&.{});
     }
 
-    /// Reclaims retired buffers and resets write offset after GPU completes this frame.
+    /// Reclaims retired buffers and the whole active buffer after the GPU completed every
+    /// command list of this frame slot (frame fence) with no view left bound.
     pub fn reset(self: *UploadRing) void {
         self.releaseRetired();
-        self.offset = 0;
+        self.space.reset();
     }
 
     /// Releases retired buffers AND the active ring buffer itself (called on `trim()` after GPU idle).
@@ -454,6 +566,7 @@ pub const UploadRing = struct {
         self.cpu_base = null;
         self.gpu_base = 0;
         self.size = 0;
+        self.space = .{};
     }
 
     pub fn deinit(self: *UploadRing, gpa: Allocator) void {
@@ -534,6 +647,10 @@ pub fn unpackRowsFromFootprint(
         const dst_off = row * row_bytes;
         @memcpy(dst[dst_off .. dst_off + row_bytes], src[src_off .. src_off + row_bytes]);
     }
+}
+
+test {
+    _ = ring_space;
 }
 
 test "ReadbackBuffer enforces 16 MiB retained cap and one-off threshold" {

@@ -13,6 +13,11 @@ _Static_assert(GGFX_SHADER_IS_3D == (1u << 1), "GGFX_SHADER_IS_3D must be bit 1"
 _Static_assert(GGFX_SHADER_VERTEX_READS_USER == (1u << 2), "GGFX_SHADER_VERTEX_READS_USER must be bit 2");
 _Static_assert(GGFX_IMAGE_FLAG_DEPTH == (1u << 0), "GGFX_IMAGE_FLAG_DEPTH must be bit 0");
 _Static_assert(GGFX_VERTICES_SHARED_ARENA == (1u << 0), "GGFX_VERTICES_SHARED_ARENA must be bit 0");
+_Static_assert(GGFX_QUADS_SHARED_ARENA == (1u << 0), "GGFX_QUADS_SHARED_ARENA must be bit 0");
+_Static_assert(GGFX_OP_SET_QUADS == 11, "GGFX_OP_SET_QUADS must be 11");
+_Static_assert(GGFX_OP_DRAW_QUADS == 12, "GGFX_OP_DRAW_QUADS must be 12");
+_Static_assert(GGFX_CAP_INSTANCED_QUADS == (1u << 9), "GGFX_CAP_INSTANCED_QUADS must be bit 9");
+_Static_assert(GGFX_VERTEX_FLOAT_COUNT == 12u, "GGFX_VERTEX_FLOAT_COUNT must be 12");
 
 /* GgfxRect: 16 B */
 CHECK_SIZE(GgfxRect, 16);
@@ -270,6 +275,30 @@ CHECK_OFF(GgfxCmdDrawTriangles, internal_offset, 64);
 CHECK_OFF(GgfxCmdDrawTriangles, user_offset, 68);
 CHECK_OFF(GgfxCmdDrawTriangles, user_dwords, 72);
 CHECK_OFF(GgfxCmdDrawTriangles, render_state, 76);
+
+/* GGFX_OP_DRAW_QUADS shares the GGFX_OP_DRAW_TRIANGLES wire layout. */
+CHECK_SIZE(GgfxQuadRegion, 24);
+CHECK_OFF(GgfxQuadRegion, rect, 0);
+CHECK_OFF(GgfxQuadRegion, quad_count, 16);
+CHECK_OFF(GgfxQuadRegion, reserved, 20);
+_Static_assert(sizeof(GgfxQuadRegion) == sizeof(GgfxDrawRegion), "GgfxQuadRegion must match GgfxDrawRegion");
+
+CHECK_SIZE(GgfxCmdDrawQuads, 80);
+CHECK_OFF(GgfxCmdDrawQuads, hdr, 0);
+CHECK_OFF(GgfxCmdDrawQuads, dst_id, 8);
+CHECK_OFF(GgfxCmdDrawQuads, shader_id, 12);
+CHECK_OFF(GgfxCmdDrawQuads, src_ids, 16);
+CHECK_OFF(GgfxCmdDrawQuads, quad_offset, 32);
+CHECK_OFF(GgfxCmdDrawQuads, region_count, 36);
+CHECK_OFF(GgfxCmdDrawQuads, blend, 40);
+CHECK_OFF(GgfxCmdDrawQuads, reserved0, 46);
+CHECK_OFF(GgfxCmdDrawQuads, internal_version, 48);
+CHECK_OFF(GgfxCmdDrawQuads, user_version, 56);
+CHECK_OFF(GgfxCmdDrawQuads, internal_offset, 64);
+CHECK_OFF(GgfxCmdDrawQuads, user_offset, 68);
+CHECK_OFF(GgfxCmdDrawQuads, user_dwords, 72);
+CHECK_OFF(GgfxCmdDrawQuads, render_state, 76);
+_Static_assert(sizeof(GgfxCmdDrawQuads) == sizeof(GgfxCmdDrawTriangles), "GgfxCmdDrawQuads must match GgfxCmdDrawTriangles");
 
 CHECK_SIZE(GgfxCmdSetDamage, 24);
 CHECK_OFF(GgfxCmdSetDamage, hdr, 0);

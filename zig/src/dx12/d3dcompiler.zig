@@ -156,6 +156,7 @@ pub const CompilerLib = struct {
 };
 
 comptime {
+    std.debug.assert(@sizeOf(D3D_SHADER_MACRO) == 2 * @sizeOf(usize)); // two LPCSTR
     com.expectVtblSlot(ID3DBlob.Vtbl, "QueryInterface", 0);
     com.expectVtblSlot(ID3DBlob.Vtbl, "AddRef", 1);
     com.expectVtblSlot(ID3DBlob.Vtbl, "Release", 2);

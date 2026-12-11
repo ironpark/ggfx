@@ -425,14 +425,18 @@ fn runNullBackendReplayerLifecycle(gpa: std.mem.Allocator) anyerror!void {
     var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
     internal_u[56] = 0x3f80_0000;
     const user_u = [_]u32{ 11, 22, 33, 44 };
-    const verts = [_]f32{ 0, 0, 1, 0, 0, 1, 1, 1 };
+    const verts: [4 * abi.vertex_floats]f32 = @splat(0);
     const indices = [_]u32{ 0, 1, 2, 0, 2, 3 };
 
     // Batch 1: exercises all ABI v3 ops 1..10 (including SHARED_ARENA vertices, depth image,
     // CLEAR_DEPTH, RenderState, 64-bit surface handles, present).
     var b1 = FixedBatchBuf{};
     b1.appendSetVertices(&verts, &indices);
-    b1.appendSetVerticesShared(arena.arena_id, 0, 8, 32, 6);
+    // Shared indices live in the arena, where Pass 1 checks them against the vertex count.
+    const shared_i_off: u32 = verts.len * @sizeOf(f32);
+    const arena_indices: [*]u32 = @ptrCast(@alignCast(arena.ptr.? + shared_i_off));
+    @memcpy(arena_indices[0..indices.len], &indices);
+    b1.appendSetVerticesShared(arena.arena_id, 0, verts.len, shared_i_off, indices.len);
     b1.appendNewImage(1, 8, 8, 16, 16, .rgba8, true);
     b1.appendNewImage(5, 4, 4, 16, 16, .a8, false);
     b1.appendNewScreenImage(12, sh2, 64, 64);

@@ -199,6 +199,19 @@ pub const Surface = struct {
         }
     }
 
+    /// Closes the batch-scoped rollback window after a batch ended successfully, when every
+    /// command buffer it encoded has been committed. `onCommandBufferCommitted` only clears
+    /// `batch_acquired` for a surface whose work was encoded into the committed buffer, so a
+    /// drawable acquired without encoding anything (sampled as a draw source through the
+    /// damage-covers shortcut, or by a draw that had no indices) would otherwise stay
+    /// "acquired in this batch" forever, and a later unrelated abort would discard it. Its
+    /// `cleared` state is final too, including a `coversLocked` clear that encoded nothing.
+    /// Render-thread only.
+    pub fn onBatchEnded(self: *Surface) void {
+        self.batch_acquired = false;
+        self.committed_cleared = self.cleared;
+    }
+
     /// Rolls back mutations from an aborted uncommitted command buffer.
     /// Discards drawables acquired only in the aborted CB; preserves already-committed
     /// drawables and restores `cleared` to `committed_cleared`.
@@ -233,6 +246,21 @@ pub const Surface = struct {
         self.keep = false;
         self.mu.unlock();
         self.setDrawableSize(w, h);
+    }
+
+    /// Undoes `newScreenImage` for a rolled-back batch: points `screen_image_id` back at the
+    /// previous screen image (0 if there is none) and, if creating the new image resized the
+    /// surface, resizes it back to the previous image's `prev_w x prev_h` so the restored image's
+    /// viewport matches the drawables acquired for it (drawable size, CAMetalLayer size and any
+    /// drawable acquired at the new size are all reverted by `prepareScreenImage`). The resize
+    /// already forgot `last` and its damage, which cannot be restored, so the surface restarts
+    /// un-kept: the next `kept()` reports false and the caller redraws in full.
+    pub fn rollbackScreenImage(self: *Surface, prev_id: u32, prev_w: u32, prev_h: u32, backend_ctx: anytype) void {
+        self.screen_image_id = prev_id;
+        if (prev_id == 0) return;
+        if (self.drawable_width != prev_w or self.drawable_height != prev_h) {
+            self.prepareScreenImage(prev_w, prev_h, backend_ctx);
+        }
     }
 
     /// Retires any pending drawable and invalidates `last` when a screen image is disposed.
@@ -343,7 +371,7 @@ pub const Surface = struct {
     /// Copies the last presented texture (or only `last_damage` when `previous` is true) into `tex`.
     /// Returns true if `tex` now holds valid kept contents and does NOT need clearing.
     /// Releases `self.mu` before encoding Metal commands to preserve lock order (`surfaces_lock -> mu`).
-    pub fn startFrom(self: *Surface, tex: mtl.Texture, previous: bool, backend_ctx: anytype) Error!bool {
+    pub fn startFrom(self: *Surface, tex: mtl.Texture, previous: bool, backend_ctx: anytype, diag: *Diag) Error!bool {
         var stack_copies: [16]abi.Rect = undefined;
         var heap_copies: std.ArrayList(abi.Rect) = .empty;
         defer heap_copies.deinit(backend_ctx.gpa);
@@ -405,8 +433,8 @@ pub const Surface = struct {
 
         if (copies.len > 0) {
             backend_ctx.flushRenderCommandEncoderIfNeeded();
-            const cb = try backend_ctx.encoderCommandBuffer();
-            try backend_ctx.copyTextureRegions(cb, src_last, tex, tex_w, tex_h, copies);
+            const cb = try backend_ctx.encoderCommandBuffer(diag);
+            try backend_ctx.copyTextureRegions(cb, src_last, tex, tex_w, tex_h, copies, diag);
             self.encoded_cb_gen = backend_ctx.cb_gen;
             self.cleared_cb_gen = backend_ctx.cb_gen;
         }
@@ -467,7 +495,7 @@ pub const Surface = struct {
         }
     }
 
-    pub fn acquireTexture(self: *Surface, main_thread_mode: u32, backend_ctx: anytype) Error!mtl.Texture {
+    pub fn acquireTexture(self: *Surface, main_thread_mode: u32, backend_ctx: anytype, diag: *Diag) Error!mtl.Texture {
         if (!self.drawable_tex.isNull() and
             (self.drawable_tex.width() != self.drawable_width or self.drawable_tex.height() != self.drawable_height))
         {
@@ -499,7 +527,7 @@ pub const Surface = struct {
                     self.pending_state = .fresh;
                     self.mu.unlock();
                 }
-                self.cleared = try self.startFrom(acq.tex, acq.previous, backend_ctx);
+                self.cleared = try self.startFrom(acq.tex, acq.previous, backend_ctx, diag);
                 self.batch_acquired = true;
                 backend_ctx.gcBuffers();
             }
@@ -526,7 +554,7 @@ pub const Surface = struct {
                     self.pending_state = .fresh;
                     self.mu.unlock();
                 }
-                self.cleared = try self.startFrom(self.drawable_tex, false, backend_ctx);
+                self.cleared = try self.startFrom(self.drawable_tex, false, backend_ctx, diag);
                 self.batch_acquired = true;
                 backend_ctx.gcBuffers();
             }
@@ -715,4 +743,103 @@ test "Surface cb_gen prevents rollover/target-switch commit from promoting newly
     try std.testing.expect(surf.cleared);
     try std.testing.expect(surf.committed_cleared);
     try std.testing.expectEqual(@as(i32, 2), surf.swap_chain.?.drawing);
+}
+
+test "Surface batch end closes the rollback window for a drawable acquired without encoding" {
+    var surf = Surface{ .handle = 3 };
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+    surf.swap_chain = .{
+        .layer = .{},
+        .device = .{},
+        .color_space = 1,
+        .drawing = 0,
+    };
+    defer surf.swap_chain.?.mu.deinit();
+
+    // Batch 1 acquires the screen only as a draw source through the damage-covers shortcut:
+    // `cleared` is set but nothing is encoded, so `encoded_cb_gen` stays 0 and the commit of
+    // the batch's command buffer (gen 1) cannot promote it.
+    surf.chained = true;
+    surf.cleared = true;
+    surf.committed_cleared = false;
+    surf.batch_acquired = true;
+    surf.encoded_cb_gen = 0;
+    surf.cleared_cb_gen = 0;
+    surf.pending_state = .from_last;
+    surf.onCommandBufferCommitted(1);
+    try std.testing.expect(surf.batch_acquired);
+
+    // Batch 1 ends successfully.
+    surf.onBatchEnded();
+    try std.testing.expect(!surf.batch_acquired);
+    try std.testing.expect(surf.committed_cleared);
+
+    // Batch 2 fails for an unrelated reason: the drawable from batch 1 survives with its state.
+    surf.rollbackUncommitted();
+    try std.testing.expect(surf.chained);
+    try std.testing.expect(surf.cleared);
+    try std.testing.expectEqual(DrawableState.from_last, surf.pending_state);
+    try std.testing.expectEqual(@as(i32, 0), surf.swap_chain.?.drawing);
+
+    // A surface that was not cleared stays uncleared after the batch ends.
+    surf.cleared = false;
+    surf.onBatchEnded();
+    try std.testing.expect(!surf.committed_cleared);
+}
+
+test "Surface screen image rollback reverts the resize made by the rolled-back image" {
+    var surf = Surface{ .handle = 4 };
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+    surf.layer_surf = .{ .ml = .{} };
+
+    const Ctx = struct {
+        discards: usize = 0,
+        pub fn onDiscardSurfaceTexture(self: *@This(), handle: u64, tex: mtl.Texture) void {
+            _ = handle;
+            _ = tex;
+            self.discards += 1;
+        }
+    };
+    var ctx: Ctx = .{};
+
+    // Screen image 1 at 100x50.
+    surf.prepareScreenImage(100, 50, &ctx);
+    surf.screen_image_id = 1;
+    surf.layer_surf.?.drawable_size_dirty = false;
+
+    // A batch creates screen image 2 at 200x80 (resizing the surface), then fails.
+    surf.prepareScreenImage(200, 80, &ctx);
+    surf.screen_image_id = 2;
+    surf.layer_surf.?.drawable_size_dirty = false;
+    const discards_before = ctx.discards;
+
+    surf.rollbackScreenImage(1, 100, 50, &ctx);
+    try std.testing.expectEqual(@as(u32, 1), surf.screen_image_id);
+    try std.testing.expectEqual(@as(u32, 100), surf.drawable_width);
+    try std.testing.expectEqual(@as(u32, 50), surf.drawable_height);
+    try std.testing.expectEqual(@as(u32, 100), surf.layer_surf.?.drawable_width);
+    try std.testing.expectEqual(@as(u32, 50), surf.layer_surf.?.drawable_height);
+    try std.testing.expect(surf.layer_surf.?.drawable_size_dirty);
+    // The drawable acquired at the rolled-back size is discarded; the surface restarts un-kept.
+    try std.testing.expectEqual(discards_before + 1, ctx.discards);
+    try std.testing.expect(!surf.keep);
+    try std.testing.expect(!surf.kept());
+
+    // Same-size rollback changes only the screen image id.
+    surf.screen_image_id = 3;
+    surf.layer_surf.?.drawable_size_dirty = false;
+    surf.rollbackScreenImage(1, 100, 50, &ctx);
+    try std.testing.expectEqual(@as(u32, 1), surf.screen_image_id);
+    try std.testing.expect(!surf.layer_surf.?.drawable_size_dirty);
+    try std.testing.expectEqual(discards_before + 1, ctx.discards);
+
+    // No previous screen image: the id is cleared and the size is left for the next one.
+    surf.screen_image_id = 4;
+    surf.rollbackScreenImage(0, 0, 0, &ctx);
+    try std.testing.expectEqual(@as(u32, 0), surf.screen_image_id);
+    try std.testing.expectEqual(@as(u32, 100), surf.drawable_width);
 }

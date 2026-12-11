@@ -425,10 +425,29 @@ pub const D3D12_SHADER_RESOURCE_VIEW_DESC = extern struct {
     },
 };
 
+pub const D3D12_BUFFER_RTV = extern struct {
+    FirstElement: UINT64 = 0,
+    NumElements: UINT = 0,
+};
+
+pub const D3D12_TEX2D_RTV = extern struct {
+    MipSlice: UINT = 0,
+    PlaneSlice: UINT = 0,
+};
+
+/// d3d12.h: `{ DXGI_FORMAT Format; D3D12_RTV_DIMENSION ViewDimension; union { ... }; }`. The
+/// union's largest/most-aligned members are D3D12_BUFFER_RTV (UINT64 + UINT -> 16 bytes,
+/// 8-aligned) and D3D12_TEX2D_ARRAY_RTV (4 x UINT = 16 bytes), so it starts at offset 8 and the
+/// struct is 24 bytes.
 pub const D3D12_RENDER_TARGET_VIEW_DESC = extern struct {
     Format: DXGI_FORMAT,
     ViewDimension: i32,
-    _union_pad: [3]u32 = .{ 0, 0, 0 },
+    u: extern union {
+        Buffer: D3D12_BUFFER_RTV,
+        Texture2D: D3D12_TEX2D_RTV,
+        /// D3D12_TEX2D_ARRAY_RTV { MipSlice, FirstArraySlice, ArraySize, PlaneSlice }.
+        Texture2DArray: [4]UINT,
+    } = .{ .Texture2DArray = .{ 0, 0, 0, 0 } },
 };
 
 pub const D3D12_DEPTH_STENCIL_VIEW_DESC = extern struct {
@@ -1614,6 +1633,70 @@ comptime {
     std.debug.assert(@sizeOf(D3D12_RASTERIZER_DESC) == 44);
     std.debug.assert(@sizeOf(D3D12_DEPTH_STENCIL_DESC) == 52);
     std.debug.assert(@sizeOf(D3D12_GRAPHICS_PIPELINE_STATE_DESC) == 656);
+
+    // Remaining d3d12.h structs declared above (64-bit Windows, the only D3D12 targets built).
+    // Sizes follow from C layout rules: UINT/INT/FLOAT/enums/BOOL are 4 bytes, UINT64,
+    // D3D12_GPU_VIRTUAL_ADDRESS, SIZE_T and pointers are 8 bytes and 8-aligned.
+    std.debug.assert(@sizeOf(D3D12_BOX) == 24); // 6 x UINT
+    std.debug.assert(@sizeOf(D3D12_RANGE) == 16); // 2 x SIZE_T
+    std.debug.assert(@sizeOf(D3D12_VIEWPORT) == 24); // 6 x FLOAT
+    std.debug.assert(@sizeOf(D3D12_COMMAND_QUEUE_DESC) == 16); // Type, Priority, Flags, NodeMask
+    std.debug.assert(@sizeOf(D3D12_DESCRIPTOR_HEAP_DESC) == 16); // Type, NumDescriptors, Flags, NodeMask
+    std.debug.assert(@sizeOf(D3D12_RESOURCE_ALLOCATION_INFO) == 16); // 2 x UINT64
+    std.debug.assert(@sizeOf(D3D12_DEPTH_STENCIL_VALUE) == 8); // FLOAT + UINT8, padded to 4
+    std.debug.assert(@sizeOf(D3D12_CONSTANT_BUFFER_VIEW_DESC) == 16); // GPU VA + UINT, padded to 8
+    std.debug.assert(@sizeOf(D3D12_BUFFER_SRV) == 24); // UINT64 + 3 x 4 bytes, padded to 8
+    std.debug.assert(@sizeOf(D3D12_TEX2D_SRV) == 16);
+    std.debug.assert(@sizeOf(D3D12_BUFFER_RTV) == 16); // UINT64 + UINT, padded to 8
+    std.debug.assert(@sizeOf(D3D12_TEX2D_RTV) == 8);
+    std.debug.assert(@sizeOf(D3D12_RENDER_TARGET_VIEW_DESC) == 24);
+    std.debug.assert(@offsetOf(D3D12_RENDER_TARGET_VIEW_DESC, "u") == 8);
+    // Format, ViewDimension, Flags, then a union of at most 3 x UINT (D3D12_TEX2D_ARRAY_DSV).
+    std.debug.assert(@sizeOf(D3D12_DEPTH_STENCIL_VIEW_DESC) == 24);
+    std.debug.assert(@offsetOf(D3D12_DEPTH_STENCIL_VIEW_DESC, "_union_pad") == 12);
+    std.debug.assert(@sizeOf(D3D12_DESCRIPTOR_RANGE) == 20); // 5 x 4 bytes
+    std.debug.assert(@sizeOf(D3D12_ROOT_DESCRIPTOR_TABLE) == 16); // UINT + pointer
+    std.debug.assert(@offsetOf(D3D12_ROOT_DESCRIPTOR_TABLE, "pDescriptorRanges") == 8);
+    std.debug.assert(@sizeOf(D3D12_ROOT_CONSTANTS) == 12);
+    std.debug.assert(@sizeOf(D3D12_ROOT_DESCRIPTOR) == 8);
+    std.debug.assert(@sizeOf(D3D12_STATIC_SAMPLER_DESC) == 52); // 13 x 4 bytes
+    std.debug.assert(@offsetOf(D3D12_STATIC_SAMPLER_DESC, "ShaderVisibility") == 48);
+    std.debug.assert(@offsetOf(D3D12_ROOT_SIGNATURE_DESC, "pParameters") == 8);
+    std.debug.assert(@offsetOf(D3D12_ROOT_SIGNATURE_DESC, "pStaticSamplers") == 24);
+    std.debug.assert(@offsetOf(D3D12_ROOT_SIGNATURE_DESC, "Flags") == 32);
+    std.debug.assert(@sizeOf(D3D12_SHADER_BYTECODE) == 16);
+    // UINT Stream; LPCSTR SemanticName (@8); UINT SemanticIndex (@16); 3 x BYTE (@20..22) -> 24.
+    std.debug.assert(@sizeOf(D3D12_SO_DECLARATION_ENTRY) == 24);
+    std.debug.assert(@offsetOf(D3D12_SO_DECLARATION_ENTRY, "SemanticName") == 8);
+    std.debug.assert(@offsetOf(D3D12_SO_DECLARATION_ENTRY, "OutputSlot") == 22);
+    // pointer, UINT (@8), pointer (@16), UINT (@24), UINT (@28) -> 32.
+    std.debug.assert(@sizeOf(D3D12_STREAM_OUTPUT_DESC) == 32);
+    std.debug.assert(@offsetOf(D3D12_STREAM_OUTPUT_DESC, "pBufferStrides") == 16);
+    std.debug.assert(@sizeOf(D3D12_DEPTH_STENCILOP_DESC) == 16);
+    std.debug.assert(@offsetOf(D3D12_DEPTH_STENCIL_DESC, "FrontFace") == 20);
+    std.debug.assert(@offsetOf(D3D12_DEPTH_STENCIL_DESC, "BackFace") == 36);
+    // LPCSTR, then 6 x 4-byte fields from offset 8 -> 32.
+    std.debug.assert(@sizeOf(D3D12_INPUT_ELEMENT_DESC) == 32);
+    std.debug.assert(@offsetOf(D3D12_INPUT_ELEMENT_DESC, "InstanceDataStepRate") == 28);
+    std.debug.assert(@sizeOf(D3D12_INPUT_LAYOUT_DESC) == 16);
+    std.debug.assert(@sizeOf(D3D12_CACHED_PIPELINE_STATE) == 16);
+    std.debug.assert(@sizeOf(D3D12_VERTEX_BUFFER_VIEW) == 16);
+    std.debug.assert(@sizeOf(D3D12_INDEX_BUFFER_VIEW) == 16);
+    std.debug.assert(@sizeOf(D3D12_RESOURCE_TRANSITION_BARRIER) == 24); // pointer + 3 x UINT, padded
+    std.debug.assert(@sizeOf(D3D12_RESOURCE_ALIASING_BARRIER) == 16);
+    std.debug.assert(@sizeOf(D3D12_RESOURCE_UAV_BARRIER) == 8);
+    std.debug.assert(@sizeOf(D3D12_SUBRESOURCE_FOOTPRINT) == 20); // 5 x 4 bytes
+    std.debug.assert(@offsetOf(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, "Footprint") == 8);
+    // DRED (d3d12.h): 2 pointers, enum (@16, padded), pointer (@24) -> 32.
+    std.debug.assert(@sizeOf(D3D12_DRED_ALLOCATION_NODE) == 32);
+    std.debug.assert(@offsetOf(D3D12_DRED_ALLOCATION_NODE, "pNext") == 24);
+    std.debug.assert(@sizeOf(D3D12_DRED_PAGE_FAULT_OUTPUT) == 24); // GPU VA + 2 pointers
+    // 6 pointers (@0..40), UINT32 BreadcrumbCount (@48, padded), 3 pointers (@56..72) -> 80.
+    std.debug.assert(@sizeOf(D3D12_AUTO_BREADCRUMB_NODE) == 80);
+    std.debug.assert(@offsetOf(D3D12_AUTO_BREADCRUMB_NODE, "BreadcrumbCount") == 48);
+    std.debug.assert(@offsetOf(D3D12_AUTO_BREADCRUMB_NODE, "pLastBreadcrumbValue") == 56);
+    std.debug.assert(@offsetOf(D3D12_AUTO_BREADCRUMB_NODE, "pNext") == 72);
+    std.debug.assert(@sizeOf(D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT) == 8);
     std.debug.assert(@offsetOf(D3D12_GRAPHICS_PIPELINE_STATE_DESC, "BlendState") == 120);
     std.debug.assert(@offsetOf(D3D12_GRAPHICS_PIPELINE_STATE_DESC, "RasterizerState") == 452);
     std.debug.assert(@offsetOf(D3D12_GRAPHICS_PIPELINE_STATE_DESC, "InputLayout") == 552);
