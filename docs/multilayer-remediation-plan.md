@@ -141,7 +141,8 @@
    - `commandQueueManager.flush()`는 이전 `asyncErr` 유무와 관계없이 프로듀서 락(`backendsM`) 아래에서 **항상 `prev := c.current`를 분리하고 `c.generation++`를 전진**시킨다(`c.current`에 명령을 남긴 채 조기 반환하는 경로 완전 삭제).
    - `ReadPixels` 및 `RunExternal`은 앞선 `prev` 큐 뒤에 순서 결합된 별도 동기 요청으로 렌더 FIFO에 투입한다. 렌더 스레드에서 앞선 비동기 작업 또는 `prev`가 복구 가능 오류를 냈다면, 이미 소유한 생명주기 명령들은 정산하되 **호출자 버퍼/콜백을 참조하는 차용 실행 본체만 건너뛰고** `errors.Join(priorErr, flushErr)`를 반환한 뒤 대기 완료 후에만 호출자에게 복귀한다.
 2. **실패 큐의 미실행 명령 정산 규약 (`resetCommands` 개편)**:
-   - 배치 중간 커서에서 오류가 발생했을 때:
+   - **(개정) 명령 단위 복구 가능 거부는 배치를 중단하지 않는다**: 한 명령의 복구 가능 오류는 그 명령과 그 명령에 의존하는 프록시에만 영향을 주고 배치는 다음 명령부터 계속 실행되며, 수집한 오류를 플러시 끝에 `errors.Join`으로 반환한다. 생성 실패는 해당 프록시만 `proxyFailed`로 전이하고, 살아 있지 않은 프록시를 쓰는 드로우/쓰기는 드라이버 호출 없이 건너뛴다. 아틀라스 복사·클리어·픽셀 쓰기가 효력을 잃으면(건너뜀, 드라이버 거절, `Begin` 실패, 배치 단위 롤백 드라이버의 `End` 실패) 대상 이미지를 무효화(`IsInvalidated`)해 빈 픽셀이 유효해 보이지 않게 한다. 아래 정산 규약은 배치 **전체**가 실패해 명령이 미실행으로 남는 경우(치명적 오류, `Begin`/`End` 실패)에만 적용된다.
+   - 배치 전체가 실패해 미실행 명령이 남았을 때:
      - 미실행 `newImageCommand` / `newShaderCommand` → 대상 프록시를 `proxyFailed`로 전이.
      - 미실행 `disposeImage` / `disposeShader` / `disposeSurface` (대상이 `proxyLive`인 경우) → 버리지 않고 **렌더 스레드 보류 폐기 큐(pending disposals)**로 이관해 다음 플러시 또는 `Terminate`에서 반드시 실행(치명적 `deviceLost`일 때만 디바이스 전체 파괴에 위임).
      - 미실행 `writePixelsCommand` → 아직 `Take()`되지 않은 `ManagedBytes` 전량 `Release()`(`Image.Dispose` 시 `bufferedWritePixelsArgs`에도 동일 적용하여 풀 재사용 회수), 이미 `Take()`된 버퍼는 `uploadedBytes` 경로로만 단일 반납.
@@ -204,7 +205,7 @@
 - **다중 창 `Present` 및 프레임 슬롯 전진 ([graphics_windows.go](../internal/graphicsdriver/directx/graphics_windows.go#L658-L682), [graphics12_windows.go](../internal/graphicsdriver/directx/graphics12_windows.go#L992-L1068))**:
   - 각 스왑체인 `Present()` 직후 성공한 창의 `drawn = false` 및 `backBufferIndex`를 즉시 갱신하고 나머지 창도 계속 진행한 뒤 에러를 합산한다.
   - 이미 `ExecuteCommandLists`가 제출된 프레임 슬롯은 일부 창 `Present`가 실패하더라도 **반드시 펜스 `Signal` 및 슬롯 전진 bookkeeping을 수행**해 미완료 커맨드 할당자 재사용을 막는다(`Signal` 자체 실패는 `deviceLost`).
-  - DComp 스왑체인 축소는 프레임 밖 `Trim()`에서 직접 `ResizeBuffers`를 부르지 않고 **축소 요청 플래그만 기록**한 뒤 다음 렌더 스레드 프레임(또는 렌더 스레드 `Trim` 패스)에서 안전하게 적용하며 `Kept = false`로 초기화한다.
+  - DComp 스왑체인 축소는 프레임 밖 `Trim()`에서 직접 `ResizeBuffers`를 부르지 않고 **축소 요청 플래그만 기록**한 뒤 해당 창에 대한 다음 드로우 직전(창 크기 변경 시에도)에 안전하게 적용하며(다시 그리지 않는 창은 건드리지 않는다) `Kept = false`로 초기화한다.
 
 ---
 

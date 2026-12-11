@@ -31,8 +31,8 @@ The atlas and the command queue are process-wide, so the renderer is too. Packag
 apart from the drawing API an app uses:
 
 ```go
-func Init(o *Options) error     // GraphicsLibrary, ColorSpace (ColorSpaceDefault = ColorSpaceSRGB), SingleThread, MainThread
-func Terminate() error          // idempotent; drains render-thread context before closing driver
+func Init(o *Options) error     // GraphicsLibrary, ColorSpace (ColorSpaceDefault = ColorSpaceSRGB), SingleThread (forced in the browser), MainThread
+func Terminate() error          // idempotent; drains render-thread context before closing driver; inside a frame, its End then errs
 func Trim() error               // reclaims idle CPU/GPU pools, caches, and command arenas
 
 func CurrentDriver() Driver     // Library, OpenGLES (which context to create), DirectComposition
@@ -54,11 +54,11 @@ func (s *Surface) SetWindowState(state WindowState) // LiveResizing, Fullscreen,
 func (s *Surface) Kept() bool
 func (s *Surface) SetDamage(rects []image.Rectangle)
 func (s *Surface) Dispose()
-func (s *Surface) DisposeSync() error
+func (s *Surface) DisposeSync() error // panics inside a frame, before any effect
 
 func BeginFrame() (Frame, error) // also reports the error a read of pixels ran into
 func (f Frame) Screen(s *Surface, width, height int) (*ggfx.Image, bool) // (nil, false) when 0x0
-func (f Frame) End() error
+func (f Frame) End() error      // an error after Terminate
 func DiscardDeferred()
 func Flush(present bool) (FlushResult, error) // runs the frame's commands, presents; Occluded
 func FinishForcedFrame() error  // after a frame drawn during a live resize

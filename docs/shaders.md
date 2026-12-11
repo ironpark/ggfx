@@ -115,6 +115,10 @@ enforce strict portability and codegen limits:
   aggregate, and at most 1 MiB (and 1,048,576 scalar elements) combined across a
   module.
 - Composite struct/array nesting depth: at most 32.
+- Texture loads are bounds-checked in the generated code on Metal, Vulkan
+  (SPIR-V) and desktop GLSL 4.30+; Direct3D already returns zero for
+  out-of-range loads. GLSL 3.30 and GLSL ES 3.00 (WebGL) cannot express the
+  check, so there an out-of-range `src*_unsafe_at` read stays undefined.
 
 ## Source images
 
