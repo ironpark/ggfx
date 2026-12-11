@@ -41,6 +41,8 @@
 //   - GGFX_DRIVER_LIB: Explicit path to the native driver shared library. If
 //     loading this path fails, search stops immediately with that error (and
 //     internal/render falls back to the Go driver unless GGFX_DRIVER_STRICT=1).
+//   - GGFX_DRIVER_LIB_SHA256: SHA-256 digest (64 hex digits) the loaded library
+//     must match, unless [LibrarySHA256] is linked in; see Library Hash Pin.
 //   - GGFX_DRIVER_STRICT: When "1", failure to initialize the Zig driver
 //     returns an error instead of falling back to the Go driver.
 //   - GGFX_DRIVER_DEBUG: When "1", enables backend validation/debug layers
@@ -63,7 +65,24 @@
 //  3. Next to the executable: filepath.Dir(os.Executable())/<name>, plus
 //     ../Frameworks/libggfx_driver.dylib on macOS (.app bundles).
 //  4. System library search path (libggfx_driver.dylib on macOS,
-//     libggfx_driver.so on Linux, ggfx_driver.dll on Windows).
+//     libggfx_driver.so on Linux, ggfx_driver.dll on Windows). On macOS, dlopen
+//     of a bare file name also searches the current working directory, and a
+//     library's constructors run before its ABI version can be checked; set a
+//     hash pin to rule out a library planted there. Windows searches only the
+//     application directory and System32.
+//
+// # Library Hash Pin
+//
+// [LibrarySHA256], set with -ldflags -X, or else GGFX_DRIVER_LIB_SHA256, pins
+// the library to a SHA-256 digest. With a pin, every library but the embedded
+// one must be given as a file path (the step 4 search is skipped); it is read
+// and hashed before it is opened,
+// and a mismatch fails with [ErrLibraryHashMismatch] without opening it. The
+// file is hashed and then opened by path, so a process that can rewrite it in
+// between can still swap it: keep the library where only its owner can write.
+// On macOS, DYLD_LIBRARY_PATH can redirect even a full path to another file
+// with the same leaf name, so the pin also relies on the environment being
+// trusted (the Hardened Runtime ignores DYLD_* variables).
 //
 // Immediately after loading, ggfx_abi_version() is resolved and checked
 // against [DriverABIVersion] before looking up any other symbol. Any mismatch

@@ -25,6 +25,11 @@ import (
 )
 
 // Shader implements graphicsdriver.Shader backed by a native shader handle.
+//
+// Unlike an Image, a Shader is never part of a batch: NewShader creates it with a synchronous
+// ggfx_create_shader call, so it is live natively once NewShader returns and no failed batch rolls
+// it back. It has no CreateFailed method for that reason, and a compile failure fails NewShader
+// alone without touching the open batch.
 type Shader struct {
 	g                 *Graphics
 	id                uint32

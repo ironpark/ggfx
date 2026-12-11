@@ -101,6 +101,14 @@ type Graphics struct {
 	// does not allocate a closure per frame. presentErr is its result.
 	runPresent func()
 	presentErr error
+
+	// verticesLost and quadsLost report that a submission failed since the last SetVertices or
+	// SetQuadInstances, so the buffer a draw would read may have been discarded with the batch
+	// that carried it. The native driver cannot tell: a batch rejected before execution leaves
+	// an older binding in place, against which a later draw would validate and draw the wrong
+	// geometry. Draws reading them fail until the buffer is set again.
+	verticesLost bool
+	quadsLost    bool
 }
 
 var (
@@ -610,10 +618,11 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	}
 
 	if st != StatusOK {
+		g.verticesLost, g.quadsLost = true, true
 		if st != StatusErrDeviceLost && !g.closed.Load() {
 			g.requeuePendingDisposals()
 		}
-		return statusToError("submit", st, g.errBuf[:])
+		return submitError(st, g.errBuf[:])
 	}
 
 	// Re-acquire the shared upload arena at frame boundaries if initial
@@ -667,6 +676,14 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 		return err
 	}
 
+	if err := g.encodeSetVertices(vertices, indices); err != nil {
+		return err
+	}
+	g.verticesLost = false
+	return nil
+}
+
+func (g *Graphics) encodeSetVertices(vertices []float32, indices []uint32) error {
 	cur := g.ring.cur()
 	vAlign := g.vertexAlignment()
 	if cur.encodeSetVerticesShared(vertices, indices, vAlign) {
@@ -705,6 +722,14 @@ func (g *Graphics) SetQuadInstances(quads []graphics.QuadInstance) error {
 		return err
 	}
 
+	if err := g.encodeSetQuads(quads); err != nil {
+		return err
+	}
+	g.quadsLost = false
+	return nil
+}
+
+func (g *Graphics) encodeSetQuads(quads []graphics.QuadInstance) error {
 	cur := g.ring.cur()
 	vAlign := g.vertexAlignment()
 	if cur.encodeSetQuadsShared(quads, vAlign) {
@@ -786,6 +811,10 @@ func (g *Graphics) DrawQuads(
 			return fmt.Errorf("%w: source image at slot %d is not live", ErrUnknownHandle, i)
 		}
 		srcIDs[i] = srcImg.id
+	}
+
+	if g.quadsLost {
+		return fmt.Errorf("%w: DrawQuads: the quad instances were lost with a failed submission; call SetQuadInstances again", ErrInvalidArgument)
 	}
 
 	abiBlend := Blend{
@@ -916,6 +945,10 @@ func (g *Graphics) DrawTriangles(
 			return fmt.Errorf("%w: source image at slot %d is not live", ErrUnknownHandle, i)
 		}
 		srcIDs[i] = srcImg.id
+	}
+
+	if g.verticesLost {
+		return fmt.Errorf("%w: DrawTriangles: the vertices were lost with a failed submission; call SetVertices again", ErrInvalidArgument)
 	}
 
 	abiBlend := Blend{

@@ -10,9 +10,11 @@ import (
 	"path/filepath"
 	"testing"
 	"unsafe"
+
+	"github.com/ironpark/ggfx/internal/graphics"
 )
 
-var updateGolden = flag.Bool("update", false, "regenerate zig/tests/golden/batch_v3.bin")
+var updateGolden = flag.Bool("update", false, "regenerate the zig/tests/golden/batch_*.bin files")
 
 func TestABILayout(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
@@ -316,18 +318,57 @@ func appendStruct[T any](buf *bytes.Buffer, v T) {
 	buf.Write(p)
 }
 
+// appendGoldenPayload appends data to payload at the next 16-byte boundary and returns its
+// offset.
+func appendGoldenPayload(payload *bytes.Buffer, data []byte) uint32 {
+	pad := align16Up(payload.Len()) - payload.Len()
+	for range pad {
+		payload.WriteByte(0)
+	}
+	off := uint32(payload.Len())
+	payload.Write(data)
+	return off
+}
+
+// encodeGoldenBatch lays out a golden batch file: the header documented on
+// goldenBatchV3Magic, then cmds and payload, each padded to 16 bytes.
+func encodeGoldenBatch(cmdCount uint32, cmds, payload *bytes.Buffer) []byte {
+	// Pad payload to 16-byte multiple for tidy file size.
+	for payload.Len()%16 != 0 {
+		payload.WriteByte(0)
+	}
+
+	var out bytes.Buffer
+	out.Write(goldenBatchV3Magic[:])
+	_ = binary.Write(&out, binary.LittleEndian, cmdCount)
+	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
+	_ = binary.Write(&out, binary.LittleEndian, uint64(cmds.Len()))
+	_ = binary.Write(&out, binary.LittleEndian, uint64(payload.Len()))
+	_ = binary.Write(&out, binary.LittleEndian, uint64(42)) // deterministic sequence
+	_ = binary.Write(&out, binary.LittleEndian, uint64(0))
+	out.Write(cmds.Bytes())
+	for out.Len()%16 != 0 {
+		out.WriteByte(0)
+	}
+	out.Write(payload.Bytes())
+	return out.Bytes()
+}
+
+// goldenInternalUniforms returns the internal uniform block the golden batches draw with.
+func goldenInternalUniforms() []byte {
+	internalBytes := make([]byte, InternalUniformBytes)
+	for i := uint32(0); i < InternalUniformDwords; i++ {
+		binary.LittleEndian.PutUint32(internalBytes[i*4:], 0x10000000+i)
+	}
+	return internalBytes
+}
+
 func buildGoldenBatchV3() []byte {
 	var cmds bytes.Buffer
 	var payload bytes.Buffer
 
 	appendPayload := func(data []byte) uint32 {
-		pad := align16Up(payload.Len()) - payload.Len()
-		for range pad {
-			payload.WriteByte(0)
-		}
-		off := uint32(payload.Len())
-		payload.Write(data)
-		return off
+		return appendGoldenPayload(&payload, data)
 	}
 
 	const surfHandle uint64 = (uint64(1) << 32) | 10
@@ -485,10 +526,7 @@ func buildGoldenBatchV3() []byte {
 	cmdCount++
 
 	// 10. OP_DRAW_TRIANGLES (internal + 4 user uniform dwords, RenderState, 2 draw regions)
-	internalBytes := make([]byte, InternalUniformBytes)
-	for i := uint32(0); i < InternalUniformDwords; i++ {
-		binary.LittleEndian.PutUint32(internalBytes[i*4:], 0x10000000+i)
-	}
+	internalBytes := goldenInternalUniforms()
 	userBytes := make([]byte, 4*4)
 	for i := uint32(0); i < 4; i++ {
 		binary.LittleEndian.PutUint32(userBytes[i*4:], 0xDEAD0001+i)
@@ -553,30 +591,94 @@ func buildGoldenBatchV3() []byte {
 	})
 	cmdCount++
 
-	// Pad payload to 16-byte multiple for tidy file size.
-	for payload.Len()%16 != 0 {
-		payload.WriteByte(0)
-	}
+	return encodeGoldenBatch(cmdCount, &cmds, &payload)
+}
 
-	var out bytes.Buffer
-	out.Write(goldenBatchV3Magic[:])
-	_ = binary.Write(&out, binary.LittleEndian, cmdCount)
-	_ = binary.Write(&out, binary.LittleEndian, uint32(0))
-	_ = binary.Write(&out, binary.LittleEndian, uint64(cmds.Len()))
-	_ = binary.Write(&out, binary.LittleEndian, uint64(payload.Len()))
-	_ = binary.Write(&out, binary.LittleEndian, uint64(42)) // deterministic sequence
-	_ = binary.Write(&out, binary.LittleEndian, uint64(0))
-	out.Write(cmds.Bytes())
-	for out.Len()%16 != 0 {
-		out.WriteByte(0)
+// buildGoldenBatchQuadsV3 builds zig/tests/golden/batch_quads_v3.bin: the instanced quad
+// opcodes, which batch_v3.bin predates. The Zig side replays it with shader 7 (2D) and shared
+// upload arena 1.
+func buildGoldenBatchQuadsV3() []byte {
+	var cmds bytes.Buffer
+	var payload bytes.Buffer
+	var cmdCount uint32
+
+	// 1. OP_NEW_IMAGE (RGBA8 destination)
+	appendStruct(&cmds, CmdNewImage{
+		Hdr: CmdHeader{
+			Op:   OpNewImage,
+			Aux:  uint16(PixelFormatRGBA8),
+			Size: uint32(unsafe.Sizeof(CmdNewImage{})),
+		},
+		ID:     1,
+		Width:  16,
+		Height: 16,
+	})
+	cmdCount++
+
+	// 2. OP_SET_QUADS (HOST_PTR, empty: binds nothing, keeps the file deterministic)
+	appendStruct(&cmds, CmdSetQuads{
+		Hdr: CmdHeader{
+			Op:   OpSetQuads,
+			Size: uint32(unsafe.Sizeof(CmdSetQuads{})),
+		},
+	})
+	cmdCount++
+
+	// 3. OP_SET_QUADS (SHARED_ARENA, 3 quads at offset 64)
+	sq := CmdSetQuads{
+		Hdr: CmdHeader{
+			Op:    OpSetQuads,
+			Flags: QuadsFlagSharedArena,
+			Size:  uint32(unsafe.Sizeof(CmdSetQuads{})),
+		},
+		QuadCount: 3,
 	}
-	out.Write(payload.Bytes())
-	return out.Bytes()
+	*sq.Shared() = QuadsShared{
+		ArenaID: 1,
+		Offset:  64,
+		Bytes:   3 * graphics.QuadInstanceBytes,
+	}
+	appendStruct(&cmds, sq)
+	cmdCount++
+
+	// 4. OP_DRAW_QUADS (quads [1, 3) in 2 regions)
+	internalOff := appendGoldenPayload(&payload, goldenInternalUniforms())
+	regions := []DrawRegion{
+		{Rect: Rect{X0: 0, Y0: 0, X1: 8, Y1: 16}, IndexCount: 1},
+		{Rect: Rect{X0: 8, Y0: 0, X1: 16, Y1: 16}, IndexCount: 1},
+	}
+	appendStruct(&cmds, CmdDrawTriangles{
+		Hdr: CmdHeader{
+			Op:   OpDrawQuads,
+			Size: uint32(unsafe.Sizeof(CmdDrawTriangles{}) + uintptr(len(regions))*unsafe.Sizeof(DrawRegion{})),
+		},
+		DstID:           1,
+		ShaderID:        7,
+		IndexOffset:     1,
+		RegionCount:     uint32(len(regions)),
+		Blend:           Blend{SrcRGB: 1, SrcA: 1, DstRGB: 5, DstA: 5},
+		InternalVersion: 303,
+		InternalOffset:  internalOff,
+	})
+	for _, r := range regions {
+		appendStruct(&cmds, r)
+	}
+	cmdCount++
+
+	return encodeGoldenBatch(cmdCount, &cmds, &payload)
 }
 
 func TestGoldenBatchV3(t *testing.T) {
-	want := buildGoldenBatchV3()
-	goldenPath := filepath.Join("..", "..", "..", "zig", "tests", "golden", "batch_v3.bin")
+	checkGoldenBatch(t, "batch_v3.bin", buildGoldenBatchV3())
+}
+
+func TestGoldenBatchQuadsV3(t *testing.T) {
+	checkGoldenBatch(t, "batch_quads_v3.bin", buildGoldenBatchQuadsV3())
+}
+
+func checkGoldenBatch(t *testing.T, name string, want []byte) {
+	t.Helper()
+	goldenPath := filepath.Join("..", "..", "..", "zig", "tests", "golden", name)
 
 	if *updateGolden {
 		if err := os.MkdirAll(filepath.Dir(goldenPath), 0o755); err != nil {

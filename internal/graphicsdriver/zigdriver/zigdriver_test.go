@@ -1275,7 +1275,7 @@ func TestABIVersionMismatchHandshake(t *testing.T) {
 		}
 
 		fakePath := "/nonexistent/fake-abi-mismatch.so"
-		if _, err := loadExplicitLibrary(fakePath); !errors.Is(err, ErrABIMismatch) {
+		if _, err := loadExplicitLibrary(fakePath, nil); !errors.Is(err, ErrABIMismatch) {
 			t.Fatalf("loadExplicitLibrary(ver=%d) = %v, want ErrABIMismatch", fakeVer, err)
 		}
 		if len(lookedUp) != 1 || lookedUp[0] != "ggfx_abi_version" {
@@ -1314,7 +1314,7 @@ func TestABIVersionMismatchHandshake(t *testing.T) {
 			closedHandle = h
 		}
 		fakePath := "/nonexistent/fake-missing-trim.so"
-		if _, err := loadExplicitLibrary(fakePath); !errors.Is(err, ErrBackendUnavailable) {
+		if _, err := loadExplicitLibrary(fakePath, nil); !errors.Is(err, ErrBackendUnavailable) {
 			t.Fatalf("loadExplicitLibrary(missing trim) = %v, want ErrBackendUnavailable", err)
 		}
 		if closedHandle != fakeHandle {
@@ -1537,20 +1537,23 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	}
 
 	// Drawing without SetVertices must fail with ErrInvalidArgument because the
-	// rejected batch's degenerateQuad did not commit.
+	// rejected batch's degenerateQuad did not commit. The adapter rejects the draw
+	// itself, so the batch it would have been in still succeeds.
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
-		t.Fatal(err)
+	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("DrawTriangles without SetVertices after rejected batch = %v, want ErrInvalidArgument", err)
 	}
-	if err := g.End(graphicsdriver.FlushModeEndFrame); !errors.Is(err, ErrInvalidArgument) {
-		t.Fatalf("End draw without SetVertices after rejected batch = %v, want ErrInvalidArgument", err)
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End after a rejected draw: %v", err)
 	}
 
 	// Phase 2: commit validQuad in an intermediate batch, then submit a rejected
 	// batch binding degenerateQuad + src == dst. ABI v3 Pass 1 rejects with zero
-	// mutations, so degenerateQuad is never bound and validQuad still draws green.
+	// mutations, so validQuad stays bound natively, but the adapter cannot tell
+	// which binding survived: a draw must set its vertices again, after which it
+	// draws green.
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
@@ -1577,6 +1580,12 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
+	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("DrawTriangles without SetVertices after rejected intermediate batch = %v, want ErrInvalidArgument", err)
+	}
+	if err := g.SetVertices(validQuad, is); err != nil {
+		t.Fatal(err)
+	}
 	if err := g.DrawTriangles(dst, srcsValid, sh, fullRect, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -1591,7 +1600,7 @@ func TestAbortedBatchInvalidatesVertices(t *testing.T) {
 		t.Fatalf("End cleanup frame: %v", err)
 	}
 	if g.Caps().Backend != BackendNull && !bytes.Equal(got, green) {
-		t.Fatalf("dst pixels after zero-mutation Pass 1 rejection = %v..., want green %v...", got[:4], green[:4])
+		t.Fatalf("dst pixels after a rejected batch and SetVertices again = %v..., want green %v...", got[:4], green[:4])
 	}
 }
 
@@ -2389,5 +2398,105 @@ func TestDebugStatsConcurrentClose(t *testing.T) {
 
 	if _, err := g.DebugStats(); !errors.Is(err, ErrClosed) {
 		t.Fatalf("DebugStats after Close = %v, want ErrClosed", err)
+	}
+}
+
+// TestSetVerticesRejectsOutOfRangeIndex verifies that the native driver rejects an index past
+// the last vertex in Pass 1 with ErrInvalidArgument, instead of letting the GPU fetch outside
+// the vertex buffer. The Go encoder passes indices through unchecked (ggfx.Image.DrawTriangles
+// checks the caller's, but nothing checks them after batching), so this is the last line of
+// defense against an index bug in Go. The device stays usable.
+func TestSetVerticesRejectsOutOfRangeIndex(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	src, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		sh.Dispose()
+		src.Dispose()
+		dst.Dispose()
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatalf("End cleanup: %v", err)
+		}
+	}()
+
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 8, 8, 0, 0, 8, 8, 1, 1, 1, 1)
+	good := graphics.QuadIndices()
+	bad := []uint32{0, 1, 2, 1, 2, 4} // 4 vertices: index 4 is one past the last
+	uniforms := drivertest.MakeInternalUniforms(prog, 8, 8, g.FlipsY())
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	srcs[0] = src
+	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: len(good)}}
+
+	frame := func(t *testing.T, shared bool, indices []uint32) error {
+		t.Helper()
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		cur := g.ring.cur()
+		cur.forceHeap = !shared
+		if err := g.SetVertices(vs, indices); err != nil {
+			t.Fatal(err)
+		}
+		cmd := (*CmdSetVertices)(unsafe.Pointer(&cur.cmdBytes()[0]))
+		if gotShared := cmd.Hdr.Flags&VerticesFlagSharedArena != 0; gotShared != shared {
+			t.Fatalf("SET_VERTICES shared = %v, want %v", gotShared, shared)
+		}
+		if err := g.DrawTriangles(dst, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+			t.Fatal(err)
+		}
+		return g.End(graphicsdriver.FlushModeEndFrame)
+	}
+
+	for _, shared := range []bool{false, true} {
+		name := map[bool]string{false: "host", true: "shared"}[shared]
+		t.Run(name, func(t *testing.T) {
+			if shared {
+				if g.Caps().Flags&CapFlagSharedUploadArena == 0 {
+					t.Skip("backend does not advertise CapFlagSharedUploadArena")
+				}
+				// Shared indices are checked only where the backend lets the CPU read its
+				// arena cheaply (null, and Metal's shared-storage arena); an unchecked
+				// out-of-range index must not reach a real GPU.
+				if b := g.Caps().Backend; b != BackendNull && b != BackendMetal {
+					t.Skip("shared-arena index check is not enabled for this backend")
+				}
+			}
+			if err := frame(t, shared, bad); !errors.Is(err, ErrInvalidArgument) {
+				t.Fatalf("End with out-of-range index = %v, want ErrInvalidArgument", err)
+			}
+			if err := frame(t, shared, good); err != nil {
+				t.Fatalf("End with valid indices after rejection = %v", err)
+			}
+		})
 	}
 }

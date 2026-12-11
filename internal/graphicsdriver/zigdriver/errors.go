@@ -45,12 +45,19 @@ var (
 	ErrInternal                 = errors.New("zigdriver: internal error")
 	ErrLeakDetected             = errors.New("zigdriver: memory leak detected")
 	ErrClosed                   = errors.New("zigdriver: graphics device is closed")
+
+	// ErrLibraryHashMismatch reports a driver library that does not match the hash pin set by
+	// [LibrarySHA256] or GGFX_DRIVER_LIB_SHA256, or a malformed pin. The library was not opened.
+	ErrLibraryHashMismatch = errors.New("zigdriver: driver library does not match its SHA-256 pin")
 )
 
 type statusError struct {
 	op   string
 	code int32
 	msg  string
+	// rolledBack is set by submitError: the failed call was ggfx_submit, which applies a batch
+	// as a whole or not at all.
+	rolledBack bool
 }
 
 func (e *statusError) Error() string {
@@ -71,6 +78,17 @@ func (e *statusError) Unwrap() error {
 // GGFX_ERR_DEVICE_LOST failure so graphicscommand latches terminalErr immediately.
 func (e *statusError) IsDeviceLost() bool {
 	return e.code == StatusErrDeviceLost
+}
+
+// BatchRolledBack reports whether the native driver discarded the batch this error rejected:
+// every command given to the driver since its last successful submission, with the images it
+// created, the pixels it wrote and the draws it made. It is true for every failed
+// ggfx_submit but a device loss, which IsDeviceLost reports instead, and false for the errors of
+// other calls, such as a shader compile failure or a present failure after a committed batch.
+// graphicscommand checks it on any command's error, as an early submission (a payload split or an
+// arena rotation inside a command) can roll back the commands before that one.
+func (e *statusError) BatchRolledBack() bool {
+	return e.rolledBack && !e.IsDeviceLost()
 }
 
 func statusSentinel(code int32) error {
@@ -124,5 +142,22 @@ func statusToError(op string, code int32, errBuf []byte) error {
 		op:   op,
 		code: code,
 		msg:  errBufToString(errBuf),
+	}
+}
+
+// submitError is the error of a ggfx_submit that returned code. The replayer validates a batch
+// before it changes anything, and when executing it fails, discards the uncommitted command buffer
+// and destroys the images it created; only disposals it already ran stay done, which the adapter
+// re-queues idempotently. So the batch's draws, copies, writes and creations are all lost (see
+// statusError.BatchRolledBack).
+func submitError(code int32, errBuf []byte) error {
+	if code == StatusOK {
+		return nil
+	}
+	return &statusError{
+		op:         "submit",
+		code:       code,
+		msg:        errBufToString(errBuf),
+		rolledBack: true,
 	}
 }

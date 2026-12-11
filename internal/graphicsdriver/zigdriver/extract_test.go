@@ -88,14 +88,14 @@ func TestLinkedLibraryPath(t *testing.T) {
 	t.Cleanup(func() { LibraryPath = prev })
 
 	LibraryPath = ""
-	if got := linkedLibraryPath(); got != "" {
-		t.Errorf("linkedLibraryPath() = %q with no LibraryPath, want \"\"", got)
+	if got, err := linkedLibraryPath(); got != "" || err != nil {
+		t.Errorf("linkedLibraryPath() = %q, %v with no LibraryPath, want \"\", nil", got, err)
 	}
 
 	abs := filepath.Join(t.TempDir(), libFileName())
 	LibraryPath = abs
-	if got := linkedLibraryPath(); got != abs {
-		t.Errorf("linkedLibraryPath() = %q, want %q", got, abs)
+	if got, err := linkedLibraryPath(); got != abs || err != nil {
+		t.Errorf("linkedLibraryPath() = %q, %v, want %q", got, err, abs)
 	}
 
 	exe, err := os.Executable()
@@ -103,8 +103,8 @@ func TestLinkedLibraryPath(t *testing.T) {
 		t.Skipf("os.Executable: %v", err)
 	}
 	LibraryPath = filepath.Join("lib", libFileName())
-	if got, want := linkedLibraryPath(), filepath.Join(filepath.Dir(exe), "lib", libFileName()); got != want {
-		t.Errorf("linkedLibraryPath() = %q, want %q", got, want)
+	if got, err := linkedLibraryPath(); err != nil || got != filepath.Join(filepath.Dir(exe), "lib", libFileName()) {
+		t.Errorf("linkedLibraryPath() = %q, %v, want %q", got, err, filepath.Join(filepath.Dir(exe), "lib", libFileName()))
 	}
 }
 

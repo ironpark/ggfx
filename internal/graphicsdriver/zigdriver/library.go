@@ -18,11 +18,14 @@ package zigdriver
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"unsafe"
 
@@ -286,7 +289,11 @@ func (l *library) acquireUploadArena(dev uintptr, minBytes uint64, outArena *Upl
 }
 
 func libFileName() string {
-	switch runtime.GOOS {
+	return libFileNameFor(runtime.GOOS)
+}
+
+func libFileNameFor(goos string) string {
+	switch goos {
 	case "darwin":
 		return "libggfx_driver.dylib"
 	case "windows":
@@ -305,16 +312,58 @@ func libFileName() string {
 // library beside itself wherever it is installed. GGFX_DRIVER_LIB overrides it.
 var LibraryPath string
 
+// LibrarySHA256 pins the driver library to a SHA-256 digest (64 hex digits) fixed when the
+// program is linked:
+//
+//	go build -tags ggfxzig,ggfxnoembed \
+//	  -ldflags "-X github.com/ironpark/ggfx/internal/graphicsdriver/zigdriver.LibrarySHA256=<sha256sum of the library>"
+//
+// When a pin is set, every library loaded from a file — GGFX_DRIVER_LIB, [LibraryPath] or the
+// search — is read and hashed before it is opened, and one whose digest differs is never
+// opened, so none of its code runs. Names the dynamic loader would resolve through its own
+// search path are not eligible, since the file hashed could differ from the file loaded. The
+// library embedded by the ggfxzig build tag is exempt: it is part of the program and is
+// checked against the embedded bytes when it is written out.
+//
+// Without LibrarySHA256, the GGFX_DRIVER_LIB_SHA256 environment variable sets the pin; the
+// linked value always wins, so whoever controls the environment cannot replace it. A pin that
+// is not 64 hex digits fails every load.
+//
+// The check reads the file and then asks the dynamic loader to open the same path, so it
+// guards against a wrong or tampered library at rest, not against a process that can rewrite
+// the file between the two steps: keep the library in a directory only its owner can write.
+var LibrarySHA256 string
+
+// libraryPin returns the SHA-256 digest libraries must match, nil if no pin is set, or an
+// error if the pin is malformed.
+func libraryPin() (*[sha256.Size]byte, error) {
+	src, s := "LibrarySHA256", LibrarySHA256
+	if s == "" {
+		src, s = "GGFX_DRIVER_LIB_SHA256", os.Getenv("GGFX_DRIVER_LIB_SHA256")
+	}
+	if s == "" {
+		return nil, nil
+	}
+	var sum [sha256.Size]byte
+	if s = strings.TrimSpace(s); len(s) != hex.EncodedLen(len(sum)) {
+		return nil, fmt.Errorf("%w: %s is not a SHA-256 digest of 64 hex digits", ErrLibraryHashMismatch, src)
+	}
+	if _, err := hex.Decode(sum[:], []byte(s)); err != nil {
+		return nil, fmt.Errorf("%w: %s is not a SHA-256 digest of 64 hex digits: %v", ErrLibraryHashMismatch, src, err)
+	}
+	return &sum, nil
+}
+
 // linkedLibraryPath returns LibraryPath as a path to open, or "" if none was linked in.
-func linkedLibraryPath() string {
+func linkedLibraryPath() (string, error) {
 	if LibraryPath == "" || filepath.IsAbs(LibraryPath) {
-		return LibraryPath
+		return LibraryPath, nil
 	}
 	exe, err := os.Executable()
 	if err != nil {
-		return LibraryPath
+		return LibraryPath, nil
 	}
-	return filepath.Join(filepath.Dir(exe), LibraryPath)
+	return filepath.Join(filepath.Dir(exe), LibraryPath), nil
 }
 
 // HasEmbeddedLibrary reports whether the driver library is embedded in this build, which
@@ -334,27 +383,41 @@ var (
 //  3. Adjacent to the executable (plus ../Frameworks/libggfx_driver.dylib on macOS).
 //  4. System library search path by filename.
 //
+// If [LibrarySHA256] or GGFX_DRIVER_LIB_SHA256 sets a pin, every candidate but the embedded
+// library must be a file path whose contents match it before it is opened; step 4, which the
+// dynamic loader resolves itself (on macOS, also from the current working directory), is
+// then skipped.
+//
 // Successful loads are cached by resolved key; failed lookups are not cached so tests can
 // switch GGFX_DRIVER_LIB or test fallback paths cleanly.
 func loadLibrary(pathOverride string) (*library, error) {
-	explicit := cmp.Or(pathOverride, os.Getenv("GGFX_DRIVER_LIB"), linkedLibraryPath())
-	if explicit != "" {
-		return loadExplicitLibrary(explicit)
+	pin, err := libraryPin()
+	if err != nil {
+		return nil, err
 	}
-	return loadDefaultLibrary()
+	explicit := cmp.Or(pathOverride, os.Getenv("GGFX_DRIVER_LIB"))
+	if explicit == "" {
+		if explicit, err = linkedLibraryPath(); err != nil {
+			return nil, err
+		}
+	}
+	if explicit != "" {
+		return loadExplicitLibrary(explicit, pin)
+	}
+	return loadDefaultLibrary(pin)
 }
 
 // Both loaders hold libCacheMu across the open: loads are rare, and serializing
 // them means a library is never opened twice for the same key.
 
-func loadExplicitLibrary(path string) (*library, error) {
+func loadExplicitLibrary(path string, pin *[sha256.Size]byte) (*library, error) {
 	libCacheMu.Lock()
 	defer libCacheMu.Unlock()
 	if cached, ok := libCache[path]; ok {
 		return cached, nil
 	}
 
-	lib, err := openAndVerifyLibrary(path)
+	lib, err := openCandidate(libCandidate{path: path}, pin)
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +425,38 @@ func loadExplicitLibrary(path string) (*library, error) {
 	return lib, nil
 }
 
-func loadDefaultLibrary() (*library, error) {
+// libCandidate is a library file the default search may load.
+type libCandidate struct {
+	path string
+	// embedded marks the library extracted from the program itself, which is exempt from
+	// the hash pin.
+	embedded bool
+}
+
+// defaultLibraryCandidates lists, in order, the libraries the default search tries on goos:
+// embeddedPath (if not ""), the executable's directory exeDir (if not ""), and the system
+// locations.
+func defaultLibraryCandidates(goos, embeddedPath, exeDir string) []libCandidate {
+	name := libFileNameFor(goos)
+	candidates := make([]libCandidate, 0, 5)
+	if embeddedPath != "" {
+		candidates = append(candidates, libCandidate{path: embeddedPath, embedded: true})
+	}
+	if exeDir != "" {
+		candidates = append(candidates, libCandidate{path: filepath.Join(exeDir, name)})
+		if goos == "darwin" {
+			candidates = append(candidates, libCandidate{path: filepath.Join(exeDir, "..", "Frameworks", name)})
+		}
+	}
+	// The dynamic loader's own search path. On macOS dlopen also searches the current
+	// working directory for a leaf name; set a hash pin (LibrarySHA256) to rule that out.
+	// LoadLibraryEx is limited to the application directory and System32 by
+	// openLibraryHandle.
+	candidates = append(candidates, libCandidate{path: name})
+	return candidates
+}
+
+func loadDefaultLibrary(pin *[sha256.Size]byte) (*library, error) {
 	const autoKey = ""
 
 	libCacheMu.Lock()
@@ -372,34 +466,29 @@ func loadDefaultLibrary() (*library, error) {
 	}
 
 	name := libFileName()
-	candidates := make([]string, 0, 4)
 	// The dynamic loader's errors are long, so only the last candidate's is reported, after
 	// the embedded library's if that could not even be written out.
 	var embedErr, lastErr error
+	var embeddedPath, exeDir string
 	if HasEmbeddedLibrary() {
 		path, err := extractEmbeddedLibrary()
 		if err != nil {
 			embedErr = err
 		} else {
-			candidates = append(candidates, path)
+			embeddedPath = path
 		}
 	}
 	if exe, err := os.Executable(); err == nil {
-		dir := filepath.Dir(exe)
-		candidates = append(candidates, filepath.Join(dir, name))
-		if runtime.GOOS == "darwin" {
-			candidates = append(candidates, filepath.Join(dir, "..", "Frameworks", name))
-		}
+		exeDir = filepath.Dir(exe)
 	}
-	candidates = append(candidates, name)
 
-	for _, cand := range candidates {
-		lib, err := openAndVerifyLibrary(cand)
+	for _, cand := range defaultLibraryCandidates(runtime.GOOS, embeddedPath, exeDir) {
+		lib, err := openCandidate(cand, pin)
 		if err == nil {
 			libCache[autoKey] = lib
 			return lib, nil
 		}
-		if errors.Is(err, ErrABIMismatch) {
+		if errors.Is(err, ErrABIMismatch) || errors.Is(err, ErrLibraryHashMismatch) {
 			return nil, err
 		}
 		lastErr = err
@@ -408,6 +497,43 @@ func loadDefaultLibrary() (*library, error) {
 		return nil, fmt.Errorf("%w: could not load %s (%v; %v)", ErrBackendUnavailable, name, embedErr, lastErr)
 	}
 	return nil, fmt.Errorf("%w: could not load %s (%v)", ErrBackendUnavailable, name, lastErr)
+}
+
+// openCandidate checks cand against the loading policy and the hash pin, then opens it.
+func openCandidate(cand libCandidate, pin *[sha256.Size]byte) (*library, error) {
+	path, err := checkLibraryPath(runtime.GOOS, cand, pin)
+	if err != nil {
+		return nil, err
+	}
+	return openAndVerifyLibrary(path)
+}
+
+// checkLibraryPath returns the path to hand the dynamic loader for cand on goos, or an error
+// if cand may not be loaded. With a pin, a path the loader would resolve through its search
+// path is refused, and the file at the absolute path, which is what is returned, must match
+// the pin.
+func checkLibraryPath(goos string, cand libCandidate, pin *[sha256.Size]byte) (string, error) {
+	path := cand.path
+	bare := !strings.ContainsRune(path, '/') && (goos != "windows" || !strings.ContainsRune(path, '\\'))
+	if pin == nil || cand.embedded {
+		return path, nil
+	}
+	if bare {
+		return "", fmt.Errorf("%w: %q is resolved through the loader's search path, so it cannot be checked against the library hash pin", ErrBackendUnavailable, path)
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %v", ErrBackendUnavailable, path, err)
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		// A missing file is not a mismatch: the search moves on to the next candidate.
+		return "", fmt.Errorf("%w: open %q: %v", ErrBackendUnavailable, abs, err)
+	}
+	if sum := sha256.Sum256(data); sum != *pin {
+		return "", fmt.Errorf("%w: %q has SHA-256 %x, want %x", ErrLibraryHashMismatch, abs, sum, *pin)
+	}
+	return abs, nil
 }
 
 var (
