@@ -314,7 +314,7 @@ pub const FrameResources = struct {
 /// closes it when the command buffer is committed, so `gc` can recycle it as soon as it and
 /// every earlier record completed on the GPU. Retention is therefore bounded by the work in
 /// flight, not by frame boundaries: a headless loop of intermediate submits (ReadPixels,
-/// target switches) that never ends a frame reclaims as it goes. Buffers that later commands
+/// drawable acquisitions) that never ends a frame reclaims as it goes. Buffers that later commands
 /// of the same frame may still read (the upload buffer being sub-allocated, the bound
 /// vertex/index/quad buffers) are carried forward into the next open record instead.
 ///
@@ -1164,7 +1164,7 @@ test "ResourceRing reclaims completed intermediate submits without a frame bound
     var ring = ResourceRing.init(dev);
     defer ring.deinit(gpa);
 
-    // A headless loop of intermediate submits (ReadPixels / target switches) never ends a frame.
+    // A headless loop of intermediate submits (ReadPixels / drawable acquisitions) never ends a frame.
     // Each submit uploads more than the minimum upload buffer, so each takes a fresh buffer.
     const submits = 48;
     const upload_len = min_upload_buffer_bytes + 1;

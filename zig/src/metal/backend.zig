@@ -8,6 +8,7 @@ const sync = @import("../sync.zig");
 const time = @import("../time.zig");
 const replayer = @import("../replayer.zig");
 const upload_arena = @import("../upload_arena.zig");
+const dynlib = @import("../dynlib.zig");
 const pixel_regions = @import("../pixel_regions.zig");
 
 const objc = @import("objc.zig");
@@ -363,7 +364,7 @@ pub const Backend = struct {
         // per-queue command buffer pool tight; ggfx has at most 2-3 frames in flight. The cap
         // counts uncompleted command buffers only: retained-but-completed ones (the ring keeps
         // them until `gc`) do not hold a slot, so a frame committing more than 16 (readback
-        // loops, target switches, encoder rollover) just waits for the GPU to drain, never
+        // loops, drawable acquisitions, encoder rollover) just waits for the GPU to drain, never
         // deadlocks.
         const max_command_buffer_count: usize = 16;
         const cq = dev.newCommandQueueWithMaxCommandBufferCount(max_command_buffer_count);
@@ -1024,9 +1025,6 @@ pub const Backend = struct {
 
         if (with_depth) {
             self.flushBlitCommandEncoderIfNeeded();
-            if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
-                try self.flushCommandBufferIfNeeded(false, null, diag);
-            }
             self.flushRenderCommandEncoderIfNeeded();
             const cb = try self.encoderCommandBuffer(diag);
             const clear_rce = self.reusable_rpd.beginEncoder(cb, tex, .clear, .{
@@ -1493,13 +1491,12 @@ pub const Backend = struct {
         }
         if (total_indices == 0) return;
 
-        // Separate command buffers when switching between screen surfaces or offscreen <-> screen.
         const dst_surface_handle: u64 = if (dst.is_screen) dst.surface_handle else 0;
-        if (self.last_dst_id != 0 and self.last_dst_surface_handle != dst_surface_handle) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
-        }
 
-        // A render pass has one destination.
+        // A render pass has one destination. Passes to other destinations, a screen's or
+        // offscreen images', share the command buffer: switching destinations commits nothing.
+        // The work encoded before a surface takes its drawable is committed as it takes it
+        // (`commitBeforeAcquire`), and the rest when the batch ends.
         if (self.last_dst_id != dc.dst) {
             self.flushRenderCommandEncoderIfNeeded();
         }
@@ -1833,9 +1830,6 @@ pub const Backend = struct {
         const is_full_clear = x0 == 0 and y0 == 0 and x1 == iw and y1 == ih;
 
         self.flushBlitCommandEncoderIfNeeded();
-        if (self.last_dst_id != 0 and self.last_dst_surface_handle != 0) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
-        }
 
         if (is_full_clear) {
             // Issue a color-load + depth-clear render pass and leave it open so subsequent draws
@@ -2523,6 +2517,18 @@ pub const Backend = struct {
         return img.texture;
     }
 
+    /// Commits the work encoded so far, the offscreen passes a frame draws before its screen,
+    /// right before a surface takes the drawable its screen is drawn into: taking it can block,
+    /// for the display link's next refresh and for the window server to let go of a drawable,
+    /// and the GPU runs the committed work meanwhile. Besides a batch's end, a readPixels, an
+    /// upload arena rotation and every `max_encoders_per_command_buffer` encoders, it is the
+    /// one commit a frame makes per surface. A command buffer nothing was encoded into (setting
+    /// vertices opens one) is left open: committing it would cost a submission for no work.
+    pub fn commitBeforeAcquire(self: *Backend, diag: *Diag) Error!void {
+        if (self.cb.isNull() or self.encoders == 0) return;
+        try self.flushCommandBufferIfNeeded(false, null, diag);
+    }
+
     pub fn gcBuffers(self: *Backend) void {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
         // The housekeeping thread evicts what stays idle in the pool, should no further gc come.
@@ -2654,7 +2660,7 @@ pub const Backend = struct {
     /// Single commit boundary for `self.cb`: commits the command buffer, seals its submission
     /// record in the ring (so it is recycled once it completes, whether or not the frame ends),
     /// and promotes `committed_cleared` / clears `batch_acquired` on every live surface so
-    /// mid-batch commits (target switches, readPixels, encoder cap, arena rotation) stay
+    /// mid-batch commits (drawable acquisition, readPixels, encoder cap, arena rotation) stay
     /// consistent with `abortBatch()` rollback.
     fn commitActiveCommandBuffer(self: *Backend) mtl.CommandBuffer {
         const cb = self.cb;
@@ -2974,5 +2980,118 @@ test "large uploads and readbacks use buffers of their own (real Metal)" {
     try be.readPixels(1, &full, &diag);
     try std.testing.expectEqualSlices(u8, payload, got);
     try std.testing.expectEqual(kept.id, be.readback_buf.id);
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "a frame commits once as it takes its drawable and once at its end (real Metal)" {
+    const gpa = std.testing.allocator;
+    const rt = objc.ensureLoaded() orelse return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+    // AppKit registers NSView; a view in no window is enough to host a surface's layer.
+    var appkit = dynlib.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    defer appkit.close();
+    const view_class = rt.objc_getClass("NSView") orelse return error.SkipZigTest;
+
+    const outer_pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(outer_pool);
+    const view = objc.send(*const fn (objc.Class, objc.Sel) callconv(.c) objc.Id)(view_class, rt.sels.new);
+    if (view == null) return error.SkipZigTest;
+    defer objc.release(view);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const desc = std.mem.zeroInit(abi.SurfaceDesc, .{
+        .struct_size = @sizeOf(abi.SurfaceDesc),
+        .kind = @backingInt(abi.SurfaceKind.nsview),
+        .handle1 = @as(u64, @intFromPtr(view)),
+    });
+    var surf_caps: abi.SurfaceCaps = undefined;
+    const surface = try be.createSurface(&desc, &surf_caps, &diag);
+    defer be.disposeSurface(surface) catch {};
+
+    const w = 8;
+    const h = 4;
+    try be.newImage(1, w, h, 0, 0, .rgba8, false, &diag);
+    var payload: [w * h * 4]u8 = undefined;
+    const regions = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+        .payload_offset = 0,
+        .payload_len = payload.len,
+    }};
+
+    for (0..3) |frame| {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+        @memset(&payload, @truncate(frame + 1));
+
+        try be.beginBatch(&diag);
+        try be.newScreenImage(2, surface, 64, 48, &diag);
+        // The offscreen work a frame does before its screen.
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        const before_acquire = be.cb_gen;
+        try std.testing.expect(!be.cb.isNull());
+
+        // Taking the drawable commits that work first, so the GPU runs it during the wait.
+        const screen = try be.images.get(2);
+        const tex = try be.imageTexture(screen, &diag);
+        try std.testing.expect(!tex.isNull());
+        try std.testing.expect(be.cb.isNull() or be.cb_gen == before_acquire + 1);
+
+        // Offscreen passes after the drawable is taken share the frame's last command buffer,
+        // and taking the drawable again commits nothing.
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        const after_acquire = be.cb_gen;
+        try std.testing.expectEqual(before_acquire + 1, after_acquire);
+        _ = try be.imageTexture(screen, &diag);
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        try std.testing.expectEqual(after_acquire, be.cb_gen);
+
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.present, &res, &diag);
+        try std.testing.expectEqual(@as(u32, 1), res.presented_surfaces);
+        try std.testing.expectEqual(after_acquire, be.cb_gen);
+        try be.disposeImage(2);
+
+        var got: [w * h * 4]u8 = undefined;
+        const reads = [_]abi.ReadRegion{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+            .dst = &got,
+            .dst_len = got.len,
+        }};
+        try be.readPixels(1, &reads, &diag);
+        try std.testing.expectEqualSlices(u8, &payload, &got);
+    }
+
+    // A frame that encoded nothing before its screen commits once: the command buffer its
+    // vertices opened is not committed empty as the drawable is taken.
+    {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+
+        try be.beginBatch(&diag);
+        try be.newScreenImage(2, surface, 64, 48, &diag);
+        const vertices: [24]f32 = @splat(0);
+        const indices = [_]u32{ 0, 1, 2 };
+        try be.setVertices(&vertices, &indices, &diag);
+        try std.testing.expect(!be.cb.isNull());
+        const opened = be.cb_gen;
+
+        const screen = try be.images.get(2);
+        const tex = try be.imageTexture(screen, &diag);
+        try std.testing.expect(!tex.isNull());
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        try std.testing.expectEqual(opened, be.cb_gen);
+
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.present, &res, &diag);
+        try std.testing.expectEqual(@as(u32, 1), res.presented_surfaces);
+        try std.testing.expectEqual(opened, be.cb_gen);
+        try be.disposeImage(2);
+    }
     try std.testing.expect(!be.isDeviceLost());
 }

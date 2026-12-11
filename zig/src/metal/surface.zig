@@ -186,7 +186,7 @@ pub const Surface = struct {
 
     /// Promotes uncommitted per-CB surface state once the command buffer `committed_gen`
     /// is committed. Only surfaces whose GPU work was actually encoded into `committed_gen`
-    /// are promoted so a mid-batch rollover or target-switch commit of an earlier CB cannot
+    /// are promoted so a mid-batch rollover or pre-acquire commit of an earlier CB cannot
     /// prematurely promote a newly acquired surface belonging to the next CB.
     /// Render-thread only; does not acquire `self.mu`.
     pub fn onCommandBufferCommitted(self: *Surface, committed_gen: u64) void {
@@ -511,6 +511,7 @@ pub const Surface = struct {
         }
         if (self.swap_chain) |*sc| {
             if (!self.chained) {
+                try backend_ctx.commitBeforeAcquire(diag);
                 self.display_link.waitForRefresh();
                 backend_ctx.armHousekeeping();
                 const acq = sc.acquire(self.drawable_width, self.drawable_height);
@@ -536,6 +537,7 @@ pub const Surface = struct {
         if (self.layer_surf) |*ls| {
             if (self.drawable.isNull()) {
                 ls.applyDrawableSizeIfNeeded(self.live_resizing.load(.acquire), main_thread_mode);
+                try backend_ctx.commitBeforeAcquire(diag);
                 self.display_link.waitForRefresh();
                 backend_ctx.armHousekeeping();
                 const d = ls.nextDrawable();
@@ -643,7 +645,7 @@ test "Surface CB commit promotion, abortBatch rollback, and DrawableState transi
     try std.testing.expectEqual(DrawableState.incomplete, surf.pending_state);
 }
 
-test "Surface cb_gen prevents rollover/target-switch commit from promoting newly acquired surface" {
+test "Surface cb_gen prevents rollover/pre-acquire commit from promoting newly acquired surface" {
     var surf = Surface{ .handle = 2 };
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
@@ -657,7 +659,7 @@ test "Surface cb_gen prevents rollover/target-switch commit from promoting newly
     };
     defer surf.swap_chain.?.mu.deinit();
 
-    // Scenario A: 512-encoder rollover or target-switch commits previous CB (gen 1) after
+    // Scenario A: 512-encoder rollover or pre-acquire commit commits previous CB (gen 1) after
     // acquiring `surf`, before `beginEncoder` records clear/draw into the new CB (gen 2).
     // Then CB gen 2 hits an error and triggers abortBatch().
     surf.swap_chain.?.drawing = 0;
@@ -669,7 +671,7 @@ test "Surface cb_gen prevents rollover/target-switch commit from promoting newly
     surf.cleared_cb_gen = 0;
     surf.pending_state = .fresh;
 
-    // Previous CB (gen 1) commits during rollover/target switch: `surf` was not encoded in gen 1!
+    // Previous CB (gen 1) commits during rollover/drawable acquisition: `surf` was not encoded in gen 1!
     surf.onCommandBufferCommitted(1);
     try std.testing.expect(surf.batch_acquired);
     try std.testing.expect(!surf.committed_cleared);
