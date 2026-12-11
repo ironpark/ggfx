@@ -137,6 +137,32 @@ func (i *Image) Bounds() image.Rectangle {
 	return i.bounds
 }
 
+// SetOrigin moves the image's logical origin to origin while preserving its
+// width, height, and pixel contents. Its Bounds become
+// image.Rect(origin.X, origin.Y, origin.X+w, origin.Y+h).
+//
+// SetOrigin is intended for reusing a pooled offscreen image at different
+// coordinates without allocating a new GPU texture. It must only be called on
+// a non-disposed original image (not a sub-image) when no sub-images derived
+// from it are still in use.
+func (i *Image) SetOrigin(origin image.Point) {
+	i.copyCheck()
+	if i.isDisposed() {
+		panic("ggfx: the image is already disposed")
+	}
+	if i.isSubImage() {
+		panic("ggfx: SetOrigin cannot be called on a sub-image")
+	}
+	if i.bounds.Min == origin {
+		return
+	}
+	i.flushPending()
+	i.subImageCacheM.Lock()
+	clear(i.subImageCache)
+	i.bounds = i.bounds.Sub(i.bounds.Min).Add(origin)
+	i.subImageCacheM.Unlock()
+}
+
 // CanBeSource reports whether the image can be the source of a draw, such as the image given to
 // [Image.DrawImage]. Every image can but a screen whose graphics driver cannot sample it: the
 // screen of a Metal surface can, and a draw from it reads what the frame drew to it before. A

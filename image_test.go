@@ -4339,3 +4339,74 @@ func TestAtCopyCheckAndSetOutOfBounds(t *testing.T) {
 		t.Errorf("after out-of-bounds Set/SetRGBA64: got %v, want %v", got, want)
 	}
 }
+
+func TestImageSetOrigin(t *testing.T) {
+	dst := ggfx.NewImage(64, 64)
+	defer dst.Deallocate()
+
+	scratch := ggfx.NewImageWithOptions(image.Rect(0, 0, 16, 16), &ggfx.NewImageOptions{Unmanaged: true})
+	defer scratch.Deallocate()
+
+	red := color.RGBA{R: 0xff, A: 0xff}
+	blue := color.RGBA{B: 0xff, A: 0xff}
+
+	// First use at (4, 8) with a 10x10 sub-image.
+	scratch.SetOrigin(image.Pt(4, 8))
+	if got, want := scratch.Bounds(), image.Rect(4, 8, 20, 24); got != want {
+		t.Fatalf("Bounds after SetOrigin(4,8) = %v, want %v", got, want)
+	}
+	sub1 := scratch.RecyclableSubImage(image.Rect(4, 8, 14, 18))
+	sub1.Clear()
+	sub1.Fill(red)
+	op1 := &ggfx.DrawImageOptions{}
+	op1.GeoM.Translate(4, 8)
+	dst.DrawImage(sub1, op1)
+	sub1.Recycle()
+
+	// Second use of the exact same texture in the same frame at (30, 36).
+	scratch.SetOrigin(image.Pt(30, 36))
+	if got, want := scratch.Bounds(), image.Rect(30, 36, 46, 52); got != want {
+		t.Fatalf("Bounds after SetOrigin(30,36) = %v, want %v", got, want)
+	}
+	sub2 := scratch.RecyclableSubImage(image.Rect(30, 36, 42, 46))
+	sub2.Clear()
+	sub2.Fill(blue)
+	op2 := &ggfx.DrawImageOptions{}
+	op2.GeoM.Translate(30, 36)
+	dst.DrawImage(sub2, op2)
+	sub2.Recycle()
+
+	// Verify pixel preservation when shifting origin without clearing.
+	scratch.SetOrigin(image.Pt(-10, -10))
+	if got := scratch.At(-10, -10).(color.RGBA); got != blue {
+		t.Fatalf("scratch.At(-10,-10) after shift = %v, want %v", got, blue)
+	}
+
+	// Verify both draws landed in their exact rectangles on dst.
+	for y := range 64 {
+		for x := range 64 {
+			got := dst.At(x, y).(color.RGBA)
+			var want color.RGBA
+			switch {
+			case image.Pt(x, y).In(image.Rect(4, 8, 14, 18)):
+				want = red
+			case image.Pt(x, y).In(image.Rect(30, 36, 42, 46)):
+				want = blue
+			}
+			if got != want {
+				t.Fatalf("dst.At(%d,%d) = %v, want %v", x, y, got, want)
+			}
+		}
+	}
+
+	// SetOrigin on a sub-image must panic.
+	sub := scratch.SubImage(image.Rect(-10, -10, -2, -2)).(*ggfx.Image)
+	func() {
+		defer func() {
+			if r := recover(); r == nil {
+				t.Fatal("SetOrigin on sub-image must panic")
+			}
+		}()
+		sub.SetOrigin(image.Pt(0, 0))
+	}()
+}
