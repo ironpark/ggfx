@@ -104,6 +104,16 @@ type Graphics struct {
 	depthClearFS        mtl.Function
 	depthClearPipelines map[mtl.PixelFormat]mtl.RenderPipelineState
 
+	// transferLib and transferPipelines are the render passes that upload pixels, copy the last
+	// frame into a kept drawable and read pixels back, which blits would otherwise do (see
+	// transfer_darwin.go).
+	transferLib       mtl.Library
+	transferPipelines map[transferPipelineKey]mtl.RenderPipelineState
+	// uploadParams and copyOffset hold the parameters a transfer draw passes by address, so that
+	// passing them does not allocate.
+	uploadParams uploadParams
+	copyOffset   [2]int32
+
 	// reusableRenderPass is a render-thread-owned MTLRenderPassDescriptor reused across render
 	// passes so encoder creation does not allocate a new ObjC descriptor per pass.
 	reusableRenderPass mtl.ReusableRenderPassDescriptor
@@ -284,7 +294,7 @@ func (s *Surface) Kept() bool {
 }
 
 // ResetKept clears any latched per-frame kept flag without forgetting s.last, so the next
-// acquired drawable starts fresh instead of blitting s.last (for example, after Screen(0, 0)
+// acquired drawable starts fresh instead of copying s.last (for example, after Screen(0, 0)
 // minimize/restore even when frames are merged without an intervening Flush).
 func (s *Surface) ResetKept() {
 	s.mu.Lock()
@@ -328,16 +338,12 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 	}
 	g := s.graphics
 	g.flushRenderCommandEncoderIfNeeded()
-	bce := g.encoderCommandBuffer().BlitCommandEncoder()
-	for _, r := range copies {
-		r = r.Intersect(image.Rect(0, 0, w, h))
-		if r.Empty() {
-			continue
-		}
-		at := mtl.Origin{X: r.Min.X, Y: r.Min.Y}
-		bce.CopyFromTexture(s.last, 0, 0, at, mtl.Size{Width: r.Dx(), Height: r.Dy(), Depth: 1}, tex, 0, 0, at)
+	if err := g.encodeTextureCopy(s.last, tex, copies, image.Point{}); err != nil {
+		// The drawable is drawn whole from a cleared start, and the error reported at the next End.
+		g.cbErr = errors.Join(g.cbErr, err)
+		s.pendingState = drawableIncomplete
+		return false
 	}
-	bce.EndEncoding()
 	s.pendingState = drawableFromLast
 	return true
 }
@@ -985,10 +991,9 @@ func (g *Graphics) newImage(width, height int, format graphicsdriver.PixelFormat
 		PixelFormat: mtlPixelFormat(format),
 		Width:       iw,
 		Height:      ih,
-		// Offscreen textures are written via CopyFromBuffer and read back via
-		// CopyFromTextureToBuffer, so Private storage lets Apple Silicon use
-		// lossless framebuffer compression and avoids Managed shadow copies on
-		// discrete GPUs.
+		// Offscreen textures are written and read back by the GPU (see WritePixels and
+		// ReadPixels), so Private storage lets Apple Silicon use lossless framebuffer
+		// compression and avoids Managed shadow copies on discrete GPUs.
 		StorageMode: mtl.StorageModePrivate,
 		Usage:       mtl.TextureUsageShaderRead | mtl.TextureUsageRenderTarget,
 	}
@@ -1420,6 +1425,7 @@ func (g *Graphics) Close() error {
 		g.depthClearLib.Release()
 		g.depthClearLib = mtl.Library{}
 	}
+	g.releaseTransfer()
 	if !g.reusableRenderPass.IsZero() {
 		g.reusableRenderPass.Release()
 	}
@@ -1916,7 +1922,16 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.texture == (mtl.Texture{}) {
 		return fmt.Errorf("metal: ReadPixels on a disposed image")
 	}
+	g := i.graphics
 
+	// With unified memory a render pass copies each region into a linear texture over the
+	// readback buffer rather than a blit (see transfer_darwin.go); such a texture's rows and
+	// offset are aligned as the device asks.
+	byRenderPass := g.device.HasUnifiedMemory
+	align := uintptr(uploadAlignment)
+	if byRenderPass {
+		align = max(align, uintptr(g.device.MinimumLinearTextureAlignmentForPixelFormat(i.texture.PixelFormat())))
+	}
 	bpp := i.format.BytesPerPixel()
 	var totalLen uintptr
 	for _, arg := range args {
@@ -1926,10 +1941,9 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		if arg.Region.Empty() {
 			continue
 		}
-		totalLen += alignUploadOffset(uintptr(len(arg.Pixels)))
+		totalLen += alignUp(alignUp(uintptr(bpp*arg.Region.Dx()), align)*uintptr(arg.Region.Dy()), align)
 	}
 
-	g := i.graphics
 	var errs []error
 	if g.cbErr != nil {
 		errs = append(errs, g.cbErr)
@@ -1947,28 +1961,14 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	}
 	if buf != (mtl.Buffer{}) {
 		g.flushRenderCommandEncoderIfNeeded()
-		bce := g.encoderCommandBuffer().BlitCommandEncoder()
-		var o uintptr
-		for _, arg := range args {
-			if arg.Region.Empty() {
-				continue
+		if byRenderPass {
+			if err := g.encodeReadback(i.texture, buf, align, bpp, args); err != nil {
+				errs = append(errs, err)
+				buf = mtl.Buffer{}
 			}
-			dx, dy := arg.Region.Dx(), arg.Region.Dy()
-			bpr := bpp * dx
-			bce.CopyFromTextureToBuffer(
-				i.texture,
-				0,
-				0,
-				mtl.Origin{X: arg.Region.Min.X, Y: arg.Region.Min.Y},
-				mtl.Size{Width: dx, Height: dy, Depth: 1},
-				buf,
-				int(o),
-				bpr,
-				0,
-			)
-			o += alignUploadOffset(uintptr(len(arg.Pixels)))
+		} else {
+			g.encodeBlitReadback(i.texture, buf, align, bpp, args)
 		}
-		bce.EndEncoding()
 	}
 	if err := g.flushCommandBufferIfNeeded(false); err != nil {
 		errs = append(errs, err)
@@ -1999,10 +1999,41 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		if arg.Region.Empty() {
 			continue
 		}
-		copy(arg.Pixels, src[o:o+uintptr(len(arg.Pixels))])
-		o += alignUploadOffset(uintptr(len(arg.Pixels)))
+		n := uintptr(bpp * arg.Region.Dx())
+		bpr := alignUp(n, align)
+		for y := range uintptr(arg.Region.Dy()) {
+			copy(arg.Pixels[y*n:(y+1)*n], src[o+y*bpr:])
+		}
+		o += alignUp(bpr*uintptr(arg.Region.Dy()), align)
 	}
 	return nil
+}
+
+// encodeBlitReadback encodes blits of the regions of args from src into buf, laid out as
+// ReadPixels reads them. No encoder may be open.
+func (g *Graphics) encodeBlitReadback(src mtl.Texture, buf mtl.Buffer, align uintptr, bpp int, args []graphicsdriver.PixelsArgs) {
+	bce := g.encoderCommandBuffer().BlitCommandEncoder()
+	var o uintptr
+	for _, arg := range args {
+		if arg.Region.Empty() {
+			continue
+		}
+		dx, dy := arg.Region.Dx(), arg.Region.Dy()
+		bpr := alignUp(uintptr(bpp*dx), align)
+		bce.CopyFromTextureToBuffer(
+			src,
+			0,
+			0,
+			mtl.Origin{X: arg.Region.Min.X, Y: arg.Region.Min.Y},
+			mtl.Size{Width: dx, Height: dy, Depth: 1},
+			buf,
+			int(o),
+			int(bpr),
+			0,
+		)
+		o += alignUp(bpr*uintptr(dy), align)
+	}
+	bce.EndEncoding()
 }
 
 // minReadbackBufferBytes is the least the readback buffer holds, so that small reads share one.
@@ -2059,10 +2090,11 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 
 	g.flushRenderCommandEncoderIfNeeded()
 
-	// Stage the pixels in a buffer, rows tightly packed, and copy them to the texture with a blit.
-	// Writing to the texture with ReplaceRegion instead would sync the pixel data between CPU and
-	// GPU on the existing texture, which is inefficient (#1418). The buffer is not reused until the
-	// frame's command buffers complete.
+	// Stage the pixels in a buffer, rows tightly packed, and draw them into the texture with a
+	// render pass, which orders with draws as a blit would without the blit's cost in memory (see
+	// transfer_darwin.go). Writing to the texture with ReplaceRegion instead would sync the pixel
+	// data between CPU and GPU on the existing texture, which is inefficient (#1418). The buffer is
+	// not reused until the frame's command buffers complete.
 	buf, offset := g.uploadSpace(length, uploadAlignment)
 	if buf == (mtl.Buffer{}) {
 		return fmt.Errorf("metal: allocating staging buffer (%d bytes) failed", length)
@@ -2075,21 +2107,7 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	}
 	buf.DidModifyRange(offset, length)
 
-	bce := g.encoderCommandBuffer().BlitCommandEncoder()
-	o = offset
-	for _, a := range args {
-		if len(a.Pixels) == 0 {
-			continue
-		}
-		bpr := bpp * a.Region.Dx()
-		bce.CopyFromBuffer(buf, int(o), bpr, bpr*a.Region.Dy(),
-			mtl.Size{Width: a.Region.Dx(), Height: a.Region.Dy(), Depth: 1},
-			i.texture, 0, 0, mtl.Origin{X: a.Region.Min.X, Y: a.Region.Min.Y, Z: 0})
-		o += alignUploadOffset(uintptr(len(a.Pixels)))
-	}
-	bce.EndEncoding()
-
-	return nil
+	return g.encodeUpload(i, buf, offset, args)
 }
 
 // uploadAlignment is the alignment of a pixel upload's offset in the staging buffer, a multiple

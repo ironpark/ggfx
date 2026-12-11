@@ -65,6 +65,7 @@ func newTestGraphics(t *testing.T) *Graphics {
 			vs.lib.Release()
 		}
 		g.vertexStages = nil
+		g.releaseTransfer()
 		g.reusableRenderPass.Release()
 		if g.cq != (mtl.CommandQueue{}) {
 			g.cq.Release()
@@ -446,7 +447,7 @@ func TestSurfaceRecoveryCopiesFullFrame(t *testing.T) {
 		t.Helper()
 		tex := g.device.NewTextureWithDescriptor(mtl.TextureDescriptor{
 			TextureType: mtl.TextureType2D,
-			PixelFormat: mtl.PixelFormatBGRA8UNorm,
+			PixelFormat: mtl.PixelFormatRGBA8UNorm,
 			Width:       w,
 			Height:      h,
 			StorageMode: textureStorageMode(g.device),
@@ -471,8 +472,8 @@ func TestSurfaceRecoveryCopiesFullFrame(t *testing.T) {
 	defer tex0.Release()
 	tex1 := mkTex([4]byte{0, 0, 0, 0}) // represents the partial/cleared kept-but-lost buffer
 	defer tex1.Release()
-	redBGRA := [4]byte{0, 0, 255, 255}
-	tex2 := mkTex(redBGRA) // represents the full recovery frame
+	red := [4]byte{255, 0, 0, 255}
+	tex2 := mkTex(red) // represents the full recovery frame
 	defer tex2.Release()
 
 	s := &Surface{graphics: g}
@@ -525,8 +526,8 @@ func TestSurfaceRecoveryCopiesFullFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 	off := 4 * (10*w + 10)
-	if px := [4]byte(got[off : off+4]); px != redBGRA {
-		t.Errorf("tex1 pixel (10,10) after recovery copy = %v, want %v (full copy, not partial damage)", px, redBGRA)
+	if px := [4]byte(got[off : off+4]); px != red {
+		t.Errorf("tex1 pixel (10,10) after recovery copy = %v, want %v (full copy, not partial damage)", px, red)
 	}
 }
 
@@ -782,7 +783,7 @@ func TestSurfaceFromLastSpanningTwoLogicalFramesForcesFullCopy(t *testing.T) {
 		t.Helper()
 		tex := g.device.NewTextureWithDescriptor(mtl.TextureDescriptor{
 			TextureType: mtl.TextureType2D,
-			PixelFormat: mtl.PixelFormatBGRA8UNorm,
+			PixelFormat: mtl.PixelFormatRGBA8UNorm,
 			Width:       w,
 			Height:      h,
 			StorageMode: textureStorageMode(g.device),
@@ -836,9 +837,9 @@ func TestSurfaceFromLastSpanningTwoLogicalFramesForcesFullCopy(t *testing.T) {
 	if !s.startFrom(texB, false) {
 		t.Fatal("frame 1 startFrom = false, want true")
 	}
-	redBGRA := [4]byte{0, 0, 255, 255}
+	red := [4]byte{255, 0, 0, 255}
 	imgB := &Image{graphics: g, width: w, height: h, format: graphicsdriver.PixelFormatRGBA8, texture: texB}
-	if err := imgB.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: redBGRA[:], Region: image.Rect(1, 1, 2, 2)}}); err != nil {
+	if err := imgB.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: red[:], Region: image.Rect(1, 1, 2, 2)}}); err != nil {
 		t.Fatal(err)
 	}
 	s.SetDamage([]image.Rectangle{image.Rect(0, 0, 4, 4)})
@@ -853,8 +854,8 @@ func TestSurfaceFromLastSpanningTwoLogicalFramesForcesFullCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer g.End(graphicsdriver.FlushModeEndFrame)
-	greenBGRA := [4]byte{0, 255, 0, 255}
-	if err := imgB.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: greenBGRA[:], Region: image.Rect(10, 10, 11, 11)}}); err != nil {
+	green := [4]byte{0, 255, 0, 255}
+	if err := imgB.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: green[:], Region: image.Rect(10, 10, 11, 11)}}); err != nil {
 		t.Fatal(err)
 	}
 	s.SetDamage([]image.Rectangle{image.Rect(8, 8, 12, 12)})
@@ -877,15 +878,15 @@ func TestSurfaceFromLastSpanningTwoLogicalFramesForcesFullCopy(t *testing.T) {
 	if err := imgA.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got1, Region: image.Rect(1, 1, 2, 2)}}); err != nil {
 		t.Fatal(err)
 	}
-	if [4]byte(got1) != redBGRA {
-		t.Errorf("texA pixel (1,1) after multi-frame present = %v, want %v", got1, redBGRA)
+	if [4]byte(got1) != red {
+		t.Errorf("texA pixel (1,1) after multi-frame present = %v, want %v", got1, red)
 	}
 	got2 := make([]byte, 4)
 	if err := imgA.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got2, Region: image.Rect(10, 10, 11, 11)}}); err != nil {
 		t.Fatal(err)
 	}
-	if [4]byte(got2) != greenBGRA {
-		t.Errorf("texA pixel (10,10) after multi-frame present = %v, want %v", got2, greenBGRA)
+	if [4]byte(got2) != green {
+		t.Errorf("texA pixel (10,10) after multi-frame present = %v, want %v", got2, green)
 	}
 }
 
@@ -1171,7 +1172,7 @@ func TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep(t *testing.T) {
 		t.Helper()
 		tex := g.device.NewTextureWithDescriptor(mtl.TextureDescriptor{
 			TextureType: mtl.TextureType2D,
-			PixelFormat: mtl.PixelFormatBGRA8UNorm,
+			PixelFormat: mtl.PixelFormatRGBA8UNorm,
 			Width:       w,
 			Height:      h,
 			StorageMode: textureStorageMode(g.device),
@@ -1192,11 +1193,11 @@ func TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep(t *testing.T) {
 		return tex
 	}
 
-	redBGRA := [4]byte{0, 0, 255, 255}
-	zeroBGRA := [4]byte{0, 0, 0, 0}
-	texA := mkTex(redBGRA)
+	red := [4]byte{255, 0, 0, 255}
+	zero := [4]byte{0, 0, 0, 0}
+	texA := mkTex(red)
 	defer texA.Release()
-	texB := mkTex(zeroBGRA)
+	texB := mkTex(zero)
 	defer texB.Release()
 
 	s := &Surface{graphics: g}
@@ -1243,8 +1244,8 @@ func TestSurfaceEndFrameWithoutPresentAndResetKeptClearKeep(t *testing.T) {
 	if err := imgB.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: px, Region: image.Rect(4, 4, 5, 5)}}); err != nil {
 		t.Fatal(err)
 	}
-	if [4]byte(px) != zeroBGRA {
-		t.Fatalf("Case 2: texB pixel = %v, want untouched %v (ResetKept failed to block GPU blit)", px, zeroBGRA)
+	if [4]byte(px) != zero {
+		t.Fatalf("Case 2: texB pixel = %v, want untouched %v (ResetKept failed to block GPU blit)", px, zero)
 	}
 	s.SetDamage([]image.Rectangle{image.Rect(0, 0, 4, 4)})
 	s.presented(texB)
