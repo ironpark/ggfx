@@ -69,7 +69,11 @@ type Graphics struct {
 
 	ring   ring
 	shared sharedUploadArena
-	closed atomic.Bool
+	// sharedDefaultCap is the capacity of a default-size shared upload arena, as the native
+	// driver last handed one out. A larger arena was sized for one large upload or batch; see
+	// shrinkSharedArena.
+	sharedDefaultCap int
+	closed           atomic.Bool
 
 	occluded atomic.Bool
 
@@ -295,7 +299,23 @@ func (g *Graphics) acquireSharedArena(minBytes uint64) bool {
 		g.shared.clear()
 		return false
 	}
+	if minBytes == 0 {
+		g.sharedDefaultCap = len(g.shared.buf)
+	}
 	return true
+}
+
+// shrinkSharedArena rotates an arena larger than the default size back to a default-size one.
+// It runs after every successful submit, so an arena acquired for one large upload or batch
+// serves only that batch and the slack left after it: the native driver releases the large
+// buffer once the GPU is done with it, rather than keeping it as the active arena until the
+// slack fills, which in an app that stops drawing never happens.
+func (g *Graphics) shrinkSharedArena() {
+	if !g.shared.enabled || g.sharedDefaultCap == 0 || len(g.shared.buf) <= g.sharedDefaultCap || g.closed.Load() {
+		return
+	}
+	// On failure the native driver keeps the current arena and g.shared still maps it.
+	_ = g.acquireSharedArena(0)
 }
 
 // SharedUploadArenaActive reports whether the device is currently writing batch
@@ -624,6 +644,8 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 		}
 		return submitError(st, g.errBuf[:])
 	}
+
+	g.shrinkSharedArena()
 
 	// Re-acquire the shared upload arena at frame boundaries if initial
 	// acquisition failed transiently or Trim() reclaimed the previous mapping.

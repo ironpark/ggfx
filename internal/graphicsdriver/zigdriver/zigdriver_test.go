@@ -947,6 +947,77 @@ func TestSharedUploadArenaActiveAndRollover(t *testing.T) {
 	}
 }
 
+// TestSharedUploadArenaShrinksAfterLargeUpload verifies that an arena grown for one upload
+// larger than the default arena serves only the batch that needed it: the next submit, whether
+// it ends a frame or not, rotates back to a default-size arena, so the native driver can release
+// the large buffer once the GPU is done with it. Before, the grown arena stayed active until its
+// slack filled, which an app that stops drawing never does.
+func TestSharedUploadArenaShrinksAfterLargeUpload(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer g.Close()
+	if g.Caps().Flags&CapFlagSharedUploadArena == 0 {
+		t.Skip("backend does not advertise CapFlagSharedUploadArena")
+	}
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	defaultCap := len(g.shared.buf)
+	if defaultCap == 0 || g.sharedDefaultCap != defaultCap {
+		t.Fatalf("default arena capacity = %d, recorded %d", defaultCap, g.sharedDefaultCap)
+	}
+
+	// One write a quarter larger than the default arena, then one that is smaller, each
+	// followed by a different kind of submit.
+	w := 1024
+	h := (defaultCap + defaultCap/4) / (w * 4)
+	img, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatalf("NewImage: %v", err)
+	}
+	defer img.Dispose()
+	want := make([]byte, w*h*4)
+	for _, mode := range []graphicsdriver.FlushMode{graphicsdriver.FlushModeIntermediate, graphicsdriver.FlushModeEndFrame} {
+		for i := range want {
+			want[i] = byte(i*7 + int(mode))
+		}
+		if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: want, Region: image.Rect(0, 0, w, h)}}); err != nil {
+			t.Fatalf("WritePixels: %v", err)
+		}
+		grown := len(g.shared.buf)
+		if grown < len(want) {
+			t.Fatalf("arena capacity %d after a %d-byte write, want the write in the arena", grown, len(want))
+		}
+		if g.Caps().Backend == BackendMetal && grown >= 2*len(want) {
+			// The Metal driver sizes large buffers to a 1 MiB granule, not a power of two.
+			t.Errorf("Metal arena for a %d-byte write has %d bytes, want less than twice the write", len(want), grown)
+		}
+		if err := g.End(mode); err != nil {
+			t.Fatalf("End(%v): %v", mode, err)
+		}
+		// The Metal driver hands out exactly the default size for a default request; other
+		// backends may hand back a larger idle arena from their pool, which then counts as
+		// their default.
+		if got := len(g.shared.buf); g.Caps().Backend == BackendMetal && got != defaultCap {
+			t.Fatalf("arena capacity after End(%v) = %d, want the default %d", mode, got, defaultCap)
+		} else if got != g.sharedDefaultCap {
+			t.Fatalf("arena capacity after End(%v) = %d, want a default-size arena (%d)", mode, got, g.sharedDefaultCap)
+		}
+		got := make([]byte, len(want))
+		if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, w, h)}}); err != nil {
+			t.Fatalf("ReadPixels: %v", err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("readback mismatch after End(%v)", mode)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // TestAcquireSharedArenaFailurePreservesShared verifies BC-4.4:
 //  1. Requesting an arena larger than caps.MaxUploadArenaBytes (256 MiB) or
 //     suffering a transient rotation failure returns false WITHOUT clearing the

@@ -3,6 +3,8 @@ const Allocator = std.mem.Allocator;
 const mtl = @import("mtl.zig");
 const errors = @import("../errors.zig");
 const Error = errors.Error;
+const sync = @import("../sync.zig");
+const time = @import("../time.zig");
 
 /// Alignment of sub-allocations in the upload staging buffer (16 bytes).
 pub const upload_alignment: usize = 16;
@@ -17,17 +19,36 @@ pub const min_upload_buffer_bytes: usize = 256 << 10;
 /// How many frames a pooled buffer may go unused before eviction.
 pub const max_idle_buffer_frames: u64 = 120;
 
+/// How long a small pooled buffer may go unused before eviction, frames drawn or not: an app
+/// that stops drawing still gives its idle buffers back.
+pub const max_idle_buffer_ns: u64 = 2 * std.time.ns_per_s;
+
+/// How long a large pooled buffer (see `large_buffer_threshold`) may go unused before eviction:
+/// long enough for the next frames of a steady heavy workload to reuse it, short enough that a
+/// one-off upload's buffer is gone right after its command buffer completes.
+pub const max_idle_large_buffer_ns: u64 = 250 * std.time.ns_per_ms;
+
 /// Maximum total bytes retained across unused pooled buffers (64 MiB).
 pub const max_pooled_buffer_bytes: usize = 64 << 20;
 
 /// Maximum number of buffers kept in the pool.
 pub const max_pooled_buffers: usize = 256;
 
-/// Maximum factor above requested power-of-two size a reused buffer may have.
+/// Maximum factor above requested power-of-two size a reused small buffer may have.
 pub const max_buffer_waste: usize = 4;
 
 /// Minimum upper bound for reuse matching (64 KiB).
 pub const min_reused_buffer_bytes: usize = 64 << 10;
+
+/// Requests above this many bytes (the default shared upload arena size) are large: a pixel
+/// upload, or the geometry of an unusually heavy batch. A large buffer is sized to the next
+/// `large_buffer_granule` instead of the next power of two, is reused only by a request of
+/// nearly its size, and stays pooled for `max_idle_large_buffer_ns` only, so neither the pool
+/// nor the shared upload arena grows to the largest upload the app ever made.
+pub const large_buffer_threshold: usize = 4 << 20;
+
+/// Allocation granule of large buffers (1 MiB).
+pub const large_buffer_granule: usize = 1 << 20;
 
 pub inline fn alignUp(n: usize, alignment: usize) usize {
     return (n + alignment - 1) & ~(alignment - 1);
@@ -40,6 +61,34 @@ pub inline fn alignUploadOffset(n: usize) usize {
 pub inline fn nextPowerOf2(n: usize) usize {
     if (n <= 1) return 1;
     return std.math.ceilPowerOfTwo(usize, n) catch n;
+}
+
+pub inline fn isLargeBuffer(length: usize) bool {
+    return length > large_buffer_threshold;
+}
+
+/// Bytes to allocate for a request of `req` bytes: the next power of two for a small request,
+/// so a pool bucket serves a range of sizes, and the next granule for a large one, so a one-off
+/// upload does not allocate up to twice what it needs.
+pub fn allocationLength(req: usize) usize {
+    if (!isLargeBuffer(req)) return nextPowerOf2(req);
+    if (req > std.math.maxInt(usize) - (large_buffer_granule - 1)) return req;
+    return alignUp(req, large_buffer_granule);
+}
+
+/// Longest pooled buffer a request of `req` bytes may take. A small request takes up to
+/// `max_buffer_waste` times its power of two but never a large buffer, so a default-size
+/// arena never pins a spike's buffer; a large request takes a buffer at most a quarter (or one
+/// granule) longer, so a steady heavy batch reuses the buffers of the frames before it.
+pub fn reuseLimit(req: usize) usize {
+    if (isLargeBuffer(req)) return req +| @max(req / 4, large_buffer_granule);
+    const scaled = std.math.mul(usize, nextPowerOf2(req), max_buffer_waste) catch std.math.maxInt(usize);
+    return @min(@max(scaled, min_reused_buffer_bytes), large_buffer_threshold);
+}
+
+/// How long a pooled buffer of `length` bytes may go unused before eviction.
+pub fn maxIdleNs(length: usize) u64 {
+    return if (isLargeBuffer(length)) max_idle_large_buffer_ns else max_idle_buffer_ns;
 }
 
 /// Number of power-of-two size buckets tracked via a `u64` occupancy bitmask.
@@ -57,13 +106,22 @@ pub inline fn bitRangeMask(lo: u6, hi: u6) u64 {
     return hi_mask & ~lo_mask;
 }
 
+/// Idle buffers of completed submissions kept for reuse, bucketed by power-of-two size class
+/// so `get` is O(1) for power-of-two buffers. A buffer leaves the pool when a request takes it,
+/// when it has been unused for `max_idle_buffer_frames` frames or for `maxIdleNs` of its length,
+/// or, oldest first, while the pool is over `max_pooled_buffer_bytes` / `max_pooled_buffers`.
+/// Every pooled buffer belongs to completed GPU work, so any of them may be released at any
+/// time: the newest frame's buffers get no exemption from the byte budget.
 pub fn GenericBufferPool(comptime Buf: type) type {
     return struct {
         const Self = @This();
 
         pub const Entry = struct {
             buf: Buf,
+            /// Frame the buffer was last used in.
             frame: u64,
+            /// Monotonic time the buffer was returned to the pool.
+            idle_since_ns: u64,
         };
 
         buckets: [num_buckets]std.ArrayList(Entry) = @splat(.empty),
@@ -88,14 +146,15 @@ pub fn GenericBufferPool(comptime Buf: type) type {
             self.bytes = 0;
         }
 
-        pub fn put(self: *Self, gpa: Allocator, buf: Buf, frame: u64) void {
+        /// Pools `buf`, last used in `frame` and idle from `now_ns` on.
+        pub fn put(self: *Self, gpa: Allocator, buf: Buf, frame: u64, now_ns: u64) void {
             if (buf.isNull()) return;
             if (buf.length == 0) {
                 buf.release();
                 return;
             }
             const b = bucketForLength(buf.length);
-            self.buckets[b].append(gpa, .{ .buf = buf, .frame = frame }) catch {
+            self.buckets[b].append(gpa, .{ .buf = buf, .frame = frame, .idle_since_ns = now_ns }) catch {
                 // OOM while pooling: release immediately rather than leaking the Metal buffer.
                 buf.release();
                 return;
@@ -105,15 +164,12 @@ pub fn GenericBufferPool(comptime Buf: type) type {
             self.bytes += buf.length;
         }
 
-        /// O(1) best-fit lookup across 64 power-of-two size buckets using `u64` bitmask + `@ctz`.
+        /// O(1) best-fit lookup across 64 power-of-two size buckets using `u64` bitmask + `@ctz`,
+        /// limited to buffers no longer than `reuseLimit(length)`.
         pub fn get(self: *Self, length: usize) ?Buf {
             if (self.non_empty_mask == 0) return null;
             const req = @max(length, 1);
-            const scaled = if (std.math.ceilPowerOfTwo(usize, req)) |pow2|
-                std.math.mul(usize, pow2, max_buffer_waste) catch std.math.maxInt(usize)
-            else |_|
-                std.math.maxInt(usize);
-            const limit = @max(scaled, min_reused_buffer_bytes);
+            const limit = reuseLimit(req);
 
             // Start from `bucketForLength(req)` so non-power-of-two buffers in the same
             // bucket with `buf.length >= req` are not skipped in favor of a larger bucket.
@@ -130,8 +186,16 @@ pub fn GenericBufferPool(comptime Buf: type) type {
             return null;
         }
 
-        pub fn evict(self: *Self, frame: u64) void {
-            var newest: u64 = 0;
+        /// Releases idle buffers (`evictIdle`), then the oldest while the pool is over budget.
+        pub fn evict(self: *Self, frame: u64, now_ns: u64) void {
+            self.evictIdle(frame, now_ns);
+            self.evictOverBudget();
+        }
+
+        /// Releases the buffers unused for more than `max_idle_buffer_frames` frames before
+        /// `frame` (skipped when `frame` is null, as for a caller off the rendering thread that
+        /// does not know the frame) or for longer than `maxIdleNs` of their length at `now_ns`.
+        pub fn evictIdle(self: *Self, frame: ?u64, now_ns: u64) void {
             var mask = self.non_empty_mask;
             while (mask != 0) : (mask &= mask - 1) {
                 const b: u6 = @intCast(@ctz(mask));
@@ -139,16 +203,21 @@ pub fn GenericBufferPool(comptime Buf: type) type {
                 var i: usize = 0;
                 while (i < list.items.len) {
                     const entry = list.items[i];
-                    if (frame > entry.frame and (frame - entry.frame) > max_idle_buffer_frames) {
+                    const idle_frames = if (frame) |f| f -| entry.frame else 0;
+                    const idle_ns = now_ns -| entry.idle_since_ns;
+                    if (idle_frames > max_idle_buffer_frames or idle_ns > maxIdleNs(entry.buf.length)) {
                         entry.buf.release();
                         self.removeSwapInBucket(b, i);
                         continue;
                     }
-                    if (entry.frame > newest) newest = entry.frame;
                     i += 1;
                 }
             }
+        }
 
+        /// Releases buffers, the oldest frame's first and the largest first within a frame,
+        /// until the pool is within `max_pooled_buffer_bytes` and `max_pooled_buffers`.
+        fn evictOverBudget(self: *Self) void {
             while (self.bytes > max_pooled_buffer_bytes or self.count > max_pooled_buffers) {
                 var victim_bucket: ?u6 = null;
                 var victim_idx: usize = 0;
@@ -159,7 +228,6 @@ pub fn GenericBufferPool(comptime Buf: type) type {
                 while (m != 0) : (m &= m - 1) {
                     const b: u6 = @intCast(@ctz(m));
                     for (self.buckets[b].items, 0..) |entry, idx| {
-                        if (entry.frame == newest) continue;
                         if (victim_bucket == null or
                             entry.frame < victim_frame or
                             (entry.frame == victim_frame and entry.buf.length > victim_len))
@@ -249,6 +317,10 @@ pub const FrameResources = struct {
 /// target switches) that never ends a frame reclaims as it goes. Buffers that later commands
 /// of the same frame may still read (the upload buffer being sub-allocated, the bound
 /// vertex/index/quad buffers) are carried forward into the next open record instead.
+///
+/// The ring is owned by the rendering thread, except for `unused_buffers`: the backend's
+/// housekeeping thread also evicts idle pooled buffers (`evictIdlePooled`) so an app that stops
+/// submitting still gives them back. `pool_mu` guards every access to the pool.
 pub const ResourceRing = struct {
     device: mtl.Device,
     /// Frame counter: advances on every non-intermediate batch end and on trim. Ages idle
@@ -259,6 +331,9 @@ pub const ResourceRing = struct {
     in_flight: std.ArrayList(*FrameResources) = .empty,
     spare_frames: std.ArrayList(*FrameResources) = .empty,
     unused_buffers: BufferPool = .{},
+    pool_mu: sync.Mutex = .{},
+    /// Monotonic clock that ages pooled buffers; tests substitute a fake one.
+    clock: *const fn () u64 = time.monotonicNs,
 
     upload_buffer: mtl.Buffer = .{},
     upload_frame: u64 = 0,
@@ -284,8 +359,47 @@ pub const ResourceRing = struct {
         self.spare_frames.deinit(gpa);
 
         self.unused_buffers.deinit(gpa);
+        self.pool_mu.deinit();
         self.upload_buffer = .{};
         self.upload_offset = 0;
+    }
+
+    /// Takes a pooled buffer of at least `req` bytes (see `reuseLimit`), or allocates one of
+    /// `allocationLength(req)` bytes.
+    fn takeOrAllocate(self: *ResourceRing, req: usize) Error!mtl.Buffer {
+        self.pool_mu.lock();
+        const pooled = self.unused_buffers.get(req);
+        self.pool_mu.unlock();
+        if (pooled) |b| return b;
+        const b = self.device.newBufferWithLength(allocationLength(req), self.device.bufferResourceOptions());
+        if (b.isNull()) return error.OutOfMemory;
+        return b;
+    }
+
+    /// Returns `buf`, whose GPU work has completed, to the pool.
+    fn returnToPool(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer) void {
+        const now = self.clock();
+        self.pool_mu.lock();
+        defer self.pool_mu.unlock();
+        self.unused_buffers.put(gpa, buf, self.frame, now);
+    }
+
+    /// Releases pooled buffers idle for longer than `maxIdleNs` of their length. Safe to call
+    /// from any thread. Returns whether the pool still holds buffers, so the caller knows to
+    /// come back later.
+    pub fn evictIdlePooled(self: *ResourceRing) bool {
+        const now = self.clock();
+        self.pool_mu.lock();
+        defer self.pool_mu.unlock();
+        self.unused_buffers.evictIdle(null, now);
+        return self.unused_buffers.count > 0;
+    }
+
+    /// Whether the pool holds any buffer. Safe to call from any thread.
+    pub fn hasPooledBuffers(self: *ResourceRing) bool {
+        self.pool_mu.lock();
+        defer self.pool_mu.unlock();
+        return self.unused_buffers.count > 0;
     }
 
     fn takeSpareRecord(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
@@ -395,13 +509,7 @@ pub const ResourceRing = struct {
     pub fn acquireBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
         const rec = try self.openRecord(gpa);
         rec.buffers.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
-        const req = if (length == 0) 16 else length;
-        const buf: mtl.Buffer = self.unused_buffers.get(req) orelse blk: {
-            const alloc_len = nextPowerOf2(req);
-            const b = self.device.newBufferWithLength(alloc_len, self.device.bufferResourceOptions());
-            if (b.isNull()) return error.OutOfMemory;
-            break :blk b;
-        };
+        const buf = try self.takeOrAllocate(if (length == 0) 16 else length);
         rec.buffers.appendAssumeCapacity(buf);
         return buf;
     }
@@ -411,14 +519,7 @@ pub const ResourceRing = struct {
     /// Returns `error.DeviceLost` if a reclaimed command buffer completed with an execution error.
     pub fn acquireStandaloneBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
         try self.gc(gpa);
-        const req = if (length == 0) 16 else length;
-        if (self.unused_buffers.get(req)) |b| {
-            return b;
-        }
-        const alloc_len = nextPowerOf2(req);
-        const b = self.device.newBufferWithLength(alloc_len, self.device.bufferResourceOptions());
-        if (b.isNull()) return error.OutOfMemory;
-        return b;
+        return self.takeOrAllocate(if (length == 0) 16 else length);
     }
 
     /// Retires a standalone shared upload buffer so it is only returned to the pool after
@@ -453,7 +554,7 @@ pub const ResourceRing = struct {
                 return;
             }
         }
-        self.unused_buffers.put(gpa, buf, self.frame);
+        self.returnToPool(gpa, buf);
     }
 
     pub const UploadAlloc = struct {
@@ -461,7 +562,11 @@ pub const ResourceRing = struct {
         offset: usize,
     };
 
-    /// Sub-allocates `length` bytes aligned to `alignment` (power of two) from the current frame's upload buffer.
+    /// Sub-allocates `length` bytes aligned to `alignment` (power of two) from the current frame's
+    /// upload buffer. A large upload (see `large_buffer_threshold`) gets a buffer of its own
+    /// instead: it does not become the frame's upload buffer, which would keep it alive until
+    /// the frame ends, but belongs to the open submission alone and returns to the pool as soon
+    /// as that completes.
     pub fn uploadSpaceAligned(self: *ResourceRing, gpa: Allocator, length: usize, alignment: usize) Error!UploadAlloc {
         const eff_align = @max(alignment, upload_alignment);
         const aligned_len = alignUploadOffset(length);
@@ -474,6 +579,7 @@ pub const ResourceRing = struct {
         }
         const alloc_len = @max(aligned_len, min_upload_buffer_bytes);
         const buf = try self.acquireBuffer(gpa, alloc_len);
+        if (isLargeBuffer(alloc_len)) return .{ .buf = buf, .offset = 0 };
         self.upload_buffer = buf;
         self.upload_frame = self.frame;
         self.upload_offset = aligned_len;
@@ -500,7 +606,9 @@ pub const ResourceRing = struct {
             gpa.destroy(r);
         }
         self.spare_frames.clearAndFree(gpa);
+        self.pool_mu.lock();
         self.unused_buffers.clear(gpa);
+        self.pool_mu.unlock();
         self.upload_buffer = .{};
         self.upload_offset = 0;
         self.frame += 1;
@@ -537,12 +645,16 @@ pub const ResourceRing = struct {
     /// (GPU execution failure is terminal, matching the Go Metal driver); the reclamation itself
     /// always runs to completion first.
     pub fn gc(self: *ResourceRing, gpa: Allocator) Error!void {
+        const now = self.clock();
+        self.pool_mu.lock();
+        defer self.pool_mu.unlock();
         if (reclaimCompletedPrefix(
             FrameResources,
             BufferPool,
             gpa,
             self.epoch,
             self.frame,
+            now,
             &self.in_flight,
             &self.spare_frames,
             &self.unused_buffers,
@@ -564,6 +676,7 @@ fn reclaimCompletedPrefix(
     gpa: Allocator,
     open_epoch: u64,
     current_frame: u64,
+    now_ns: u64,
     in_flight: *std.ArrayList(*FrameRec),
     spare_frames: *std.ArrayList(*FrameRec),
     unused_buffers: *Pool,
@@ -588,7 +701,7 @@ fn reclaimCompletedPrefix(
         if (rec_error) had_error = true;
         for (r.cbs.items) |cb| cb.release();
         for (r.buffers.items) |b| {
-            unused_buffers.put(gpa, b, r.frame);
+            unused_buffers.put(gpa, b, r.frame, now_ns);
         }
         r.clearKeepingCapacity();
         spare_frames.append(gpa, r) catch {
@@ -602,7 +715,7 @@ fn reclaimCompletedPrefix(
         std.mem.copyForwards(*FrameRec, in_flight.items[0..rest], in_flight.items[reclaimed..]);
         in_flight.items.len = rest;
     }
-    unused_buffers.evict(current_frame);
+    unused_buffers.evict(current_frame, now_ns);
     return had_error;
 }
 
@@ -640,11 +753,11 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     defer pool.deinit(std.testing.allocator);
 
     // Populate several power-of-two buckets.
-    pool.put(std.testing.allocator, .{ .id = 1, .length = 4 << 10 }, 1);
-    pool.put(std.testing.allocator, .{ .id = 2, .length = 64 << 10 }, 1);
-    pool.put(std.testing.allocator, .{ .id = 3, .length = 128 << 10 }, 1);
-    pool.put(std.testing.allocator, .{ .id = 4, .length = 512 << 10 }, 1);
-    pool.put(std.testing.allocator, .{ .id = 5, .length = 2 << 20 }, 1);
+    pool.put(std.testing.allocator, .{ .id = 1, .length = 4 << 10 }, 1, 0);
+    pool.put(std.testing.allocator, .{ .id = 2, .length = 64 << 10 }, 1, 0);
+    pool.put(std.testing.allocator, .{ .id = 3, .length = 128 << 10 }, 1, 0);
+    pool.put(std.testing.allocator, .{ .id = 4, .length = 512 << 10 }, 1, 0);
+    pool.put(std.testing.allocator, .{ .id = 5, .length = 2 << 20 }, 1, 0);
     try std.testing.expectEqual(@as(usize, 5), pool.count);
 
     // Small request prefers smallest fitting bucket (4 KiB), then falls back up to 64 KiB floor.
@@ -663,28 +776,28 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     try std.testing.expect(pool.get(128 << 10) == null);
 
     // Idle eviction after max_idle_buffer_frames (frame 1 -> evict at frame 122).
-    pool.evict(1 + max_idle_buffer_frames);
+    pool.evict(1 + max_idle_buffer_frames, 0);
     try std.testing.expectEqual(@as(usize, 1), pool.count); // still retained at exact boundary
-    pool.evict(1 + max_idle_buffer_frames + 1);
+    pool.evict(1 + max_idle_buffer_frames + 1, 0);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
     try std.testing.expectEqual(@as(u64, 0), pool.non_empty_mask);
     try std.testing.expectEqual(@as(usize, 1), Tracker.released_count);
     try std.testing.expectEqual(@as(usize, 2 << 20), Tracker.released_bytes);
 
-    // Budget eviction: exceed 64 MiB across older frame 10 vs newest frame 11.
-    pool.put(std.testing.allocator, .{ .id = 10, .length = 32 << 20 }, 10);
-    pool.put(std.testing.allocator, .{ .id = 11, .length = 16 << 20 }, 10);
-    pool.put(std.testing.allocator, .{ .id = 12, .length = 32 << 20 }, 11);
-    pool.evict(12);
+    // Budget eviction: exceed 64 MiB across older frame 10 and newer frame 11.
+    pool.put(std.testing.allocator, .{ .id = 10, .length = 32 << 20 }, 10, 0);
+    pool.put(std.testing.allocator, .{ .id = 11, .length = 16 << 20 }, 10, 0);
+    pool.put(std.testing.allocator, .{ .id = 12, .length = 32 << 20 }, 11, 0);
+    pool.evict(12, 0);
     // Largest buffer from oldest frame (32 MiB @ frame 10) should be evicted first, leaving 48 MiB <= 64 MiB.
     try std.testing.expectEqual(@as(usize, 48 << 20), pool.bytes);
     try std.testing.expectEqual(@as(usize, 2), pool.count);
 
     // Non-PoT reuse: bucket 12 holds [4096..8191]. A 6000B buffer in bucket 12 must satisfy
     // get(5000) before falling back to an 8192B buffer in bucket 13, while 4096B is skipped.
-    pool.put(std.testing.allocator, .{ .id = 20, .length = 4096 }, 12);
-    pool.put(std.testing.allocator, .{ .id = 21, .length = 6000 }, 12);
-    pool.put(std.testing.allocator, .{ .id = 22, .length = 8192 }, 12);
+    pool.put(std.testing.allocator, .{ .id = 20, .length = 4096 }, 12, 0);
+    pool.put(std.testing.allocator, .{ .id = 21, .length = 6000 }, 12, 0);
+    pool.put(std.testing.allocator, .{ .id = 22, .length = 8192 }, 12, 0);
     const non_pot = pool.get(5000).?;
     try std.testing.expectEqual(@as(usize, 21), non_pot.id);
     const pot_fallback = pool.get(5000).?;
@@ -697,19 +810,19 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     // Overflow-range length (> max power-of-two representable in usize) must not panic and
     // must match a fitting buffer in the top bucket.
     const huge_req: usize = (@as(usize, 1) << (@bitSizeOf(usize) - 1)) + 1;
-    pool.put(std.testing.allocator, .{ .id = 23, .length = huge_req + 16 }, 12);
+    pool.put(std.testing.allocator, .{ .id = 23, .length = huge_req + 16 }, 12, 0);
     const huge_hit = pool.get(huge_req).?;
     try std.testing.expectEqual(@as(usize, 23), huge_hit.id);
 
     // Zero-length non-null buffer passed to put() must be released immediately (no leak).
     const before_rel = Tracker.released_count;
-    pool.put(std.testing.allocator, .{ .id = 24, .length = 0 }, 12);
+    pool.put(std.testing.allocator, .{ .id = 24, .length = 0 }, 12, 0);
     try std.testing.expectEqual(before_rel + 1, Tracker.released_count);
 
     // clear() releases every idle pooled buffer and leaves the pool reusable.
     const before_clear_count = pool.count;
-    pool.put(std.testing.allocator, .{ .id = 25, .length = 4096 }, 13);
-    pool.put(std.testing.allocator, .{ .id = 26, .length = 65536 }, 13);
+    pool.put(std.testing.allocator, .{ .id = 25, .length = 4096 }, 13, 0);
+    pool.put(std.testing.allocator, .{ .id = 26, .length = 65536 }, 13, 0);
     try std.testing.expectEqual(before_clear_count + 2, pool.count);
     const before_clear_rel = Tracker.released_count;
     pool.clear(std.testing.allocator);
@@ -717,8 +830,182 @@ test "BufferPool 64-bucket bitmask selection, waste bounds, and eviction" {
     try std.testing.expectEqual(@as(usize, 0), pool.bytes);
     try std.testing.expectEqual(@as(u64, 0), pool.non_empty_mask);
     try std.testing.expectEqual(before_clear_rel + before_clear_count + 2, Tracker.released_count);
-    pool.put(std.testing.allocator, .{ .id = 27, .length = 4096 }, 14);
+    pool.put(std.testing.allocator, .{ .id = 27, .length = 4096 }, 14, 0);
     try std.testing.expectEqual(@as(usize, 27), pool.get(4096).?.id);
+}
+
+/// Pooled-buffer stand-in for the policy tests: counts releases instead of calling Metal.
+const PolicyTestBuf = struct {
+    id: usize = 0,
+    length: usize = 0,
+
+    var released: usize = 0;
+    var released_bytes: usize = 0;
+
+    pub fn isNull(self: PolicyTestBuf) bool {
+        return self.id == 0;
+    }
+
+    pub fn release(self: PolicyTestBuf) void {
+        released += 1;
+        released_bytes += self.length;
+    }
+
+    fn resetCounters() void {
+        released = 0;
+        released_bytes = 0;
+    }
+};
+
+test "buffer sizing: small requests round to a power of two, large ones to a granule" {
+    try std.testing.expectEqual(@as(usize, 256 << 10), allocationLength(200 << 10));
+    // The default shared upload arena size is still small and still a power of two.
+    try std.testing.expectEqual(@as(usize, 4 << 20), allocationLength(4 << 20));
+    try std.testing.expectEqual(@as(usize, 4 << 20), allocationLength((3 << 20) + 1));
+    // A full-window 2560x1600 RGBA upload (15.6 MiB) takes 16 MiB, not 16 MiB of waste on top of
+    // a 5120x2880 one (56.25 MiB -> 57 MiB instead of 64 MiB); a 256 MiB image takes exactly that.
+    try std.testing.expectEqual(@as(usize, 16 << 20), allocationLength(2560 * 1600 * 4));
+    try std.testing.expectEqual(@as(usize, 57 << 20), allocationLength(5120 * 2880 * 4));
+    try std.testing.expectEqual(@as(usize, 256 << 20), allocationLength(8192 * 8192 * 4));
+    try std.testing.expectEqual(@as(usize, 5 << 20), allocationLength((4 << 20) + 1));
+    // No overflow at the top of the range.
+    const top = std.math.maxInt(usize) - 3;
+    try std.testing.expectEqual(top, allocationLength(top));
+
+    try std.testing.expectEqual(@as(usize, 64 << 10), reuseLimit(1000));
+    try std.testing.expectEqual(@as(usize, 2 << 20), reuseLimit(512 << 10));
+    // A small request never takes a large buffer, however generous its waste factor.
+    try std.testing.expectEqual(large_buffer_threshold, reuseLimit(2 << 20));
+    try std.testing.expectEqual(large_buffer_threshold, reuseLimit(4 << 20));
+    try std.testing.expectEqual(@as(usize, (8 << 20) + (2 << 20)), reuseLimit(8 << 20));
+    try std.testing.expectEqual(@as(usize, (5 << 20) + (5 << 18)), reuseLimit(5 << 20));
+    try std.testing.expectEqual(@as(usize, (4 << 20) + 1 + large_buffer_granule), reuseLimit((4 << 20) + 1));
+    try std.testing.expectEqual(std.math.maxInt(usize), reuseLimit(std.math.maxInt(usize) - 1));
+
+    try std.testing.expectEqual(max_idle_buffer_ns, maxIdleNs(4 << 20));
+    try std.testing.expectEqual(max_idle_large_buffer_ns, maxIdleNs((4 << 20) + 1));
+}
+
+test "BufferPool: a default-size request never takes a spike's large buffer" {
+    const gpa = std.testing.allocator;
+    PolicyTestBuf.resetCounters();
+    var pool: GenericBufferPool(PolicyTestBuf) = .{};
+    defer pool.deinit(gpa);
+
+    // A 50 MB photo upload left a 48 MiB buffer, and a 6 MiB one from a heavy batch.
+    pool.put(gpa, .{ .id = 1, .length = allocationLength(50331648) }, 1, 0);
+    pool.put(gpa, .{ .id = 2, .length = 6 << 20 }, 1, 0);
+    // The default 4 MiB arena and small staging requests must allocate instead: before, a 4 MiB
+    // request took any buffer up to 16 MiB and so kept the spike's memory in use.
+    try std.testing.expect(pool.get(4 << 20) == null);
+    try std.testing.expect(pool.get(256 << 10) == null);
+    // A large request takes a buffer only up to a quarter (or a granule) longer than itself.
+    try std.testing.expect(pool.get(24 << 20) == null);
+    try std.testing.expectEqual(@as(usize, 2), pool.get(5_700_000).?.id);
+    try std.testing.expectEqual(@as(usize, 1), pool.get(45 << 20).?.id);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+}
+
+test "BufferPool: idle buffers expire by time without any frame advancing" {
+    const gpa = std.testing.allocator;
+    PolicyTestBuf.resetCounters();
+    var pool: GenericBufferPool(PolicyTestBuf) = .{};
+    defer pool.deinit(gpa);
+
+    const t0: u64 = 1000 * std.time.ns_per_s;
+    pool.put(gpa, .{ .id = 1, .length = 4 << 20 }, 7, t0);
+    pool.put(gpa, .{ .id = 2, .length = 48 << 20 }, 7, t0);
+
+    // An app that stops drawing: the frame stays at 7 while the clock runs.
+    pool.evict(7, t0 + max_idle_large_buffer_ns);
+    try std.testing.expectEqual(@as(usize, 2), pool.count);
+    // The one-off 48 MiB buffer goes once its short grace period is over...
+    pool.evict(7, t0 + max_idle_large_buffer_ns + 1);
+    try std.testing.expectEqual(@as(usize, 1), pool.count);
+    try std.testing.expectEqual(@as(usize, 48 << 20), PolicyTestBuf.released_bytes);
+    // ...and the small one after the longer one, also from a caller that does not know the
+    // frame (the housekeeping thread).
+    pool.evictIdle(null, t0 + max_idle_buffer_ns);
+    try std.testing.expectEqual(@as(usize, 1), pool.count);
+    pool.evictIdle(null, t0 + max_idle_buffer_ns + 1);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+    try std.testing.expectEqual(@as(usize, 0), pool.bytes);
+    try std.testing.expectEqual(@as(u64, 0), pool.non_empty_mask);
+    try std.testing.expectEqual(@as(usize, 2), PolicyTestBuf.released);
+
+    // Frame-based aging still applies when frames advance faster than the clock.
+    pool.put(gpa, .{ .id = 3, .length = 64 << 10 }, 10, t0);
+    pool.evict(10 + max_idle_buffer_frames, t0);
+    try std.testing.expectEqual(@as(usize, 1), pool.count);
+    pool.evict(10 + max_idle_buffer_frames + 1, t0);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+}
+
+test "BufferPool: the byte budget applies to the newest frame's buffers too" {
+    const gpa = std.testing.allocator;
+    PolicyTestBuf.resetCounters();
+    var pool: GenericBufferPool(PolicyTestBuf) = .{};
+    defer pool.deinit(gpa);
+
+    // One burst frame returns 20 x 4 MiB = 80 MiB of completed buffers. Before, the newest
+    // frame was exempt and all 80 MiB stayed pooled until 120 frames later.
+    for (0..20) |i| pool.put(gpa, .{ .id = i + 1, .length = 4 << 20 }, 5, 0);
+    pool.evict(5, 0);
+    try std.testing.expect(pool.bytes <= max_pooled_buffer_bytes);
+    try std.testing.expectEqual(@as(usize, 16), pool.count);
+    try std.testing.expectEqual(@as(usize, 16 << 20), PolicyTestBuf.released_bytes);
+
+    // Oldest frame first, largest first within a frame.
+    pool.clear(gpa);
+    PolicyTestBuf.resetCounters();
+    pool.put(gpa, .{ .id = 100, .length = 2 << 20 }, 1, 0);
+    pool.put(gpa, .{ .id = 101, .length = 40 << 20 }, 2, 0);
+    pool.put(gpa, .{ .id = 102, .length = 30 << 20 }, 2, 0);
+    pool.evict(2, 0);
+    // 72 MiB -> evict frame 1's 2 MiB (still 70 MiB) -> frame 2's 40 MiB -> 30 MiB.
+    try std.testing.expectEqual(@as(usize, 30 << 20), pool.bytes);
+    try std.testing.expectEqual(@as(usize, 102), pool.get(30 << 20).?.id);
+}
+
+test "BufferPool: a steady heavy batch reuses its large buffers, a one-off spike does not linger" {
+    const gpa = std.testing.allocator;
+    PolicyTestBuf.resetCounters();
+    var pool: GenericBufferPool(PolicyTestBuf) = .{};
+    defer pool.deinit(gpa);
+
+    // Frames at 120 Hz alternately need 5.70 MB and 5.83 MB of vertices in one buffer (the
+    // `peak` measurement scenario). A buffer returns to the pool when its frame's command buffer
+    // completes, two frames later.
+    const frame_ns: u64 = std.time.ns_per_s / 120;
+    const needs = [_]usize{ 5_700_624, 5_834_160 };
+    var in_flight: [2]PolicyTestBuf = .{ .{}, .{} };
+    var allocations: usize = 0;
+    var next_id: usize = 1;
+    var frame: u64 = 0;
+    while (frame < 600) : (frame += 1) {
+        const now = frame * frame_ns;
+        const slot = frame % 2;
+        if (!in_flight[slot].isNull()) pool.put(gpa, in_flight[slot], frame - 2, now);
+        pool.evict(frame, now);
+        const req = needs[frame % 2];
+        const buf = pool.get(req) orelse blk: {
+            allocations += 1;
+            next_id += 1;
+            break :blk PolicyTestBuf{ .id = next_id, .length = allocationLength(req) };
+        };
+        try std.testing.expect(buf.length >= req);
+        in_flight[slot] = buf;
+    }
+    // Only the warm-up allocates; nothing was released while the workload was steady.
+    try std.testing.expectEqual(@as(usize, 2), allocations);
+    try std.testing.expectEqual(@as(usize, 0), PolicyTestBuf.released);
+
+    // The workload stops: both buffers complete and are gone after the grace period.
+    const t_end = frame * frame_ns;
+    for (in_flight) |b| pool.put(gpa, b, frame, t_end);
+    pool.evictIdle(null, t_end + max_idle_large_buffer_ns + 1);
+    try std.testing.expectEqual(@as(usize, 0), pool.count);
+    try std.testing.expectEqual(@as(usize, 2), PolicyTestBuf.released);
 }
 
 test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB errors" {
@@ -812,7 +1099,7 @@ test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB err
     // F0 is still scheduled while F1 is completed: gc must retain BOTH F0 and F1 (and open F2)
     // and must NOT recycle F1's buffer into `pool` prematurely. All three share frame 1: records
     // are reclaimed per submission, not per frame.
-    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, &in_flight, &spare_frames, &pool));
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, 0, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 3), in_flight.items.len);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
     try std.testing.expectEqual(@as(usize, 0), cb0_state.released);
@@ -821,13 +1108,13 @@ test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB err
     // A sealed record whose command buffer is not yet completed (here: never even enqueued)
     // must block reclamation: only `.completed` / `.error` count as done.
     cb0_state.st = .not_enqueued;
-    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, &in_flight, &spare_frames, &pool));
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, 0, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 3), in_flight.items.len);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
 
     // Once F0 completes, gc reclaims both F0 and F1 within the same frame while retaining open F2.
     cb0_state.st = .completed;
-    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, &in_flight, &spare_frames, &pool));
+    try std.testing.expect(!reclaimCompletedPrefix(MockFrame, MockPool, gpa, 3, 1, 0, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 1), in_flight.items.len);
     try std.testing.expectEqual(@as(u64, 3), in_flight.items[0].epoch);
     try std.testing.expectEqual(@as(usize, 2), pool.count);
@@ -837,7 +1124,7 @@ test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB err
 
     // Once F2 is sealed (the open epoch moves on), gc reclaims it and surfaces its `.@"error"`
     // status even though the frame never advanced.
-    try std.testing.expect(reclaimCompletedPrefix(MockFrame, MockPool, gpa, 4, 1, &in_flight, &spare_frames, &pool));
+    try std.testing.expect(reclaimCompletedPrefix(MockFrame, MockPool, gpa, 4, 1, 0, &in_flight, &spare_frames, &pool));
     try std.testing.expectEqual(@as(usize, 0), in_flight.items.len);
     try std.testing.expectEqual(@as(usize, 3), pool.count);
     try std.testing.expectEqual(@as(usize, 1), cb2_state.released);
@@ -972,4 +1259,64 @@ test "ResourceRing carries live upload and vertex buffers across a sealed submis
     try std.testing.expect(!ringHoldsBuffer(&ring, arena));
     try std.testing.expectEqual(@as(usize, 4), ring.unused_buffers.count);
     try std.testing.expectEqual(@as(usize, 0), ringRetainedCommandBuffers(&ring));
+}
+
+test "ResourceRing: a large upload gets a buffer of its own that expires by time (real Metal)" {
+    const objc = @import("objc.zig");
+    const gpa = std.testing.allocator;
+    const dev = try testDevice();
+    defer dev.release();
+    const cq = dev.newCommandQueue();
+    defer cq.release();
+
+    const FakeClock = struct {
+        var now: u64 = 0;
+        fn read() u64 {
+            return now;
+        }
+    };
+    FakeClock.now = 1000 * std.time.ns_per_s;
+
+    var ring = ResourceRing.init(dev);
+    ring.clock = FakeClock.read;
+    defer ring.deinit(gpa);
+
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const cb = cq.commandBuffer();
+    try ring.trackCommandBuffer(gpa, cb);
+    const small = try ring.uploadSpace(gpa, 4096);
+    // A full-window 2560x1600 RGBA upload: 16 MiB on a granule, not the frame's upload buffer.
+    const full_window: usize = 2560 * 1600 * 4;
+    const large = try ring.uploadSpace(gpa, full_window);
+    try std.testing.expectEqual(@as(usize, 0), large.offset);
+    try std.testing.expectEqual(allocationLength(full_window), large.buf.length);
+    try std.testing.expect(large.buf.id != small.buf.id);
+    try std.testing.expectEqual(small.buf.id, ring.upload_buffer.id);
+    // Small uploads keep sub-allocating from the frame's upload buffer.
+    const small2 = try ring.uploadSpace(gpa, 4096);
+    try std.testing.expectEqual(small.buf.id, small2.buf.id);
+
+    cb.commit();
+    // The upload buffer is still live for the rest of the frame; the large buffer is not.
+    ring.sealSubmission(gpa, &.{});
+    cb.waitUntilCompleted();
+    try ring.gc(gpa);
+    try std.testing.expect(!ringHoldsBuffer(&ring, large.buf));
+    try std.testing.expect(ringHoldsBuffer(&ring, small.buf));
+    try std.testing.expect(ring.hasPooledBuffers());
+
+    // A default-size request does not take the pooled 16 MiB buffer...
+    const arena = try ring.acquireStandaloneBuffer(gpa, 4 << 20);
+    try std.testing.expectEqual(@as(usize, 4 << 20), arena.length);
+    arena.release();
+
+    // ...which is released once idle past its grace period, with no frame or gc in between.
+    FakeClock.now += max_idle_large_buffer_ns;
+    try std.testing.expect(ring.evictIdlePooled());
+    FakeClock.now += 1;
+    try std.testing.expect(!ring.evictIdlePooled());
+    try std.testing.expect(!ring.hasPooledBuffers());
+    try std.testing.expectEqual(@as(u64, 0), ring.frame);
 }

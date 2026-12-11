@@ -288,9 +288,10 @@ pub const Backend = struct {
     shared_arena_id: u32 = 0,
     next_arena_id: u32 = 0,
 
-    /// Grow-only shared readback buffer reused by every `readPixels` call. `readPixels` waits
-    /// for its copy to complete before returning, so no GPU work still writes it on reuse.
-    /// Released on `trim` and `deinit`.
+    /// Shared readback buffer reused by every `readPixels` call, grown up to
+    /// `buffers.large_buffer_threshold`; a larger readback uses a buffer of its own that it
+    /// releases when done. `readPixels` waits for its copy to complete before returning, so no
+    /// GPU work still writes it on reuse. Released on `trim` and `deinit`.
     readback_buf: mtl.Buffer = .{},
 
     ring: buffers.ResourceRing,
@@ -318,8 +319,9 @@ pub const Backend = struct {
     main_present_lock: sync.Mutex = .{},
     main_presents: std.ArrayList(MainPresentItem) = .empty,
 
-    // Housekeeping thread (250ms swapchain purgeable + 500ms displaylink idle stop).
-    // Sleeps without a timeout until armed by a present or waitForRefresh.
+    // Housekeeping thread (250ms swapchain purgeable + 500ms displaylink idle stop + idle pooled
+    // buffer eviction). Sleeps without a timeout until armed by a present, waitForRefresh, or a
+    // gc that leaves buffers in the pool.
     hk_mu: sync.Mutex = .{},
     hk_cv: sync.Condition = .{},
     hk_stop: bool = false,
@@ -598,6 +600,11 @@ pub const Backend = struct {
                 }
             }
             self.surfaces_lock.unlock();
+
+            // Pooled buffers expire by time even when nothing submits any more.
+            if (self.ring.evictIdlePooled()) {
+                pending = true;
+            }
 
             if (pending) {
                 self.hk_mu.lock();
@@ -1232,6 +1239,13 @@ pub const Backend = struct {
         }
 
         // Fallback staging path: copy into per-frame upload ring buffer, then unpack via render pass.
+        // Roll a full command buffer over before staging, not in `uploadRegionsViaRenderPass`:
+        // a large staging buffer belongs to the open submission alone (it is not carried into the
+        // next one like the frame's upload buffer), so the encoder that reads it must be in the
+        // same command buffer.
+        if (!self.cb.isNull() and self.encoders >= max_encoders_per_command_buffer) {
+            try self.flushCommandBufferIfNeeded(false, null, diag);
+        }
         try self.ensureCommandBuffer(diag);
         const alloc = self.ring.uploadSpace(self.gpa, total_aligned) catch {
             diag.print("metal: writePixels uploadSpace({d}) failed", .{total_aligned});
@@ -2031,6 +2045,8 @@ pub const Backend = struct {
         try self.flushCommandBufferIfNeeded(false, null, diag);
 
         const read_buf = try self.ensureReadbackBuffer(total_aligned, diag);
+        // A large readback's buffer is not kept for the next call.
+        defer if (read_buf.id != self.readback_buf.id) read_buf.release();
 
         // Texture -> buffer readback stays on a blit encoder: the render-pass copy paths
         // (`uploadRegionsViaRenderPass`, `copyTextureRegions`) only write textures, and an
@@ -2280,6 +2296,8 @@ pub const Backend = struct {
 
         if (!old_buf.isNull()) {
             self.ring.retireSharedBuffer(self.gpa, old_buf, old_still_bound);
+            // With no command buffer in flight the old arena went straight to the pool.
+            if (self.ring.hasPooledBuffers()) self.armHousekeeping();
         }
         self.shared_upload_buf = buf;
         self.shared_upload_ptr = ptr;
@@ -2380,16 +2398,19 @@ pub const Backend = struct {
         return vs;
     }
 
-    /// Returns the pooled readback buffer, growing it (to the next power of two) when it is
-    /// smaller than `len`.
+    /// Returns the kept readback buffer, growing it (to the next power of two) when it is
+    /// smaller than `len`. A large readback (see `buffers.large_buffer_threshold`) instead gets a
+    /// buffer of its own, which the caller releases: one screenshot does not keep a full-window
+    /// buffer until the next trim.
     fn ensureReadbackBuffer(self: *Backend, len: usize, diag: *Diag) Error!mtl.Buffer {
         if (!self.readback_buf.isNull() and self.readback_buf.length >= len) return self.readback_buf;
-        const alloc_len = buffers.nextPowerOf2(@max(len, buffers.upload_alignment));
+        const alloc_len = buffers.allocationLength(@max(len, buffers.upload_alignment));
         const buf = self.device.newBufferWithLength(alloc_len, .storage_mode_shared);
         if (buf.isNull()) {
             diag.print("metal: readPixels newBufferWithLength({d}) failed", .{alloc_len});
             return error.OutOfMemory;
         }
+        if (buffers.isLargeBuffer(alloc_len)) return buf;
         self.releaseReadbackBuffer();
         self.readback_buf = buf;
         return buf;
@@ -2504,6 +2525,8 @@ pub const Backend = struct {
 
     pub fn gcBuffers(self: *Backend) void {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
+        // The housekeeping thread evicts what stays idle in the pool, should no further gc come.
+        if (self.ring.hasPooledBuffers()) self.armHousekeeping();
     }
 
     fn ensureCommandBuffer(self: *Backend, diag: *Diag) Error!void {
@@ -2883,4 +2906,73 @@ test "intermediate submits and readbacks stay bounded without a frame boundary (
 
     try be.trim(&diag);
     try std.testing.expect(be.readback_buf.isNull());
+}
+
+test "large uploads and readbacks use buffers of their own (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    // 1280x1024 RGBA = 5 MiB: above the large-buffer threshold.
+    const w = 1280;
+    const h = 1024;
+    try be.newImage(1, w, h, 0, 0, .rgba8, false, &diag);
+    const payload = try gpa.alloc(u8, w * h * 4);
+    defer gpa.free(payload);
+    for (payload, 0..) |*p, i| p.* = @truncate(i *% 7 +% 3);
+    const got = try gpa.alloc(u8, payload.len);
+    defer gpa.free(got);
+
+    try be.beginBatch(&diag);
+    const regions = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+        .payload_offset = 0,
+        .payload_len = @intCast(payload.len),
+    }};
+    // The open command buffer is full, so this write rolls it over.
+    try be.ensureCommandBuffer(&diag);
+    be.encoders = max_encoders_per_command_buffer;
+    const full_cb = be.cb;
+    // Not in the shared arena: the staging copy takes a buffer of its own, not the frame's
+    // upload buffer, and it belongs to the submission whose encoder reads it.
+    try be.writePixels(1, &regions, payload, 0, &diag);
+    try std.testing.expect(be.ring.upload_buffer.isNull());
+    try std.testing.expect(be.cb.id != full_cb.id);
+    try std.testing.expectEqual(@as(u32, 1), be.encoders);
+    const open = be.ring.in_flight.items[be.ring.in_flight.items.len - 1];
+    try std.testing.expectEqual(be.ring.epoch, open.epoch);
+    var staged = false;
+    for (open.buffers.items) |b| staged = staged or b.length == buffers.allocationLength(payload.len);
+    try std.testing.expect(staged);
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.intermediate, &res, &diag);
+
+    const full = [_]abi.ReadRegion{.{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }, .dst = got.ptr, .dst_len = got.len }};
+    try be.readPixels(1, &full, &diag);
+    try std.testing.expectEqualSlices(u8, payload, got);
+    // The 5 MiB readback buffer was released, not kept for the next call.
+    try std.testing.expect(be.readback_buf.isNull());
+
+    // A small readback keeps its buffer, and a large one afterwards leaves it in place.
+    var small: [16 * 16 * 4]u8 = undefined;
+    const part = [_]abi.ReadRegion{.{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 }, .dst = &small, .dst_len = small.len }};
+    try be.readPixels(1, &part, &diag);
+    try std.testing.expectEqualSlices(u8, payload[0 .. 16 * 4], small[0 .. 16 * 4]);
+    const kept = be.readback_buf;
+    try std.testing.expect(!kept.isNull());
+    @memset(got, 0);
+    try be.readPixels(1, &full, &diag);
+    try std.testing.expectEqualSlices(u8, payload, got);
+    try std.testing.expectEqual(kept.id, be.readback_buf.id);
+    try std.testing.expect(!be.isDeviceLost());
 }
