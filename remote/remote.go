@@ -36,7 +36,8 @@
 //
 // Each completed [host.Flush] automatically advances every live Replayer's retirement epoch by one
 // host frame so disposed resources and staged uploads are released from the Replayer's [Limits]
-// budget after the two-epoch retirement window.
+// budget after the two-epoch retirement window. A Replayer busy replaying when a flush completes
+// is not waited for: it counts the frame on its next call.
 //
 // The screen image is the viewer's: it keeps the last frame when the app restarts, and a new app
 // draws over it. How the batches travel is the Transport's business; the wire format is
@@ -124,7 +125,17 @@ type Info = rd.Info
 type VersionError = rd.VersionError
 
 // Transport carries the app's batches to the viewer. See the methods for what each must do.
+//
+// A transport delivers every batch, in order, or fails, and a failure is terminal: once Send or
+// ReadPixels returns an error, the app and the viewer no longer agree on which images and shaders
+// exist, so the driver sends nothing more and the renderer reports the device lost from then on
+// (the error is a *[TransportError]). A transport that can survive a broken connection retries
+// inside the call and returns an error only when it gives up.
 type Transport = rd.Transport
+
+// TransportError is the error the app's renderer reports from the first failed [Transport] call
+// on: the viewer is lost, as a GPU device can be. Its Err is what the transport returned.
+type TransportError = rd.TransportError
 
 // Result is what a single-surface replayed batch did.
 type Result = rd.Result
@@ -158,6 +169,10 @@ func registerReplayer(p *Replayer) {
 	liveReplayersM.Unlock()
 }
 
+// retireLiveReplayers advances the retirement epoch of every live Replayer not in use. A Replayer
+// in use is skipped rather than waited for, so that one app's long replay holds up neither the
+// flushing goroutine nor any other app's window: every method of a Replayer catches up on the
+// frames completed since it last looked (syncRetireLocked) before it reads any charge.
 func retireLiveReplayers() {
 	liveReplayersM.Lock()
 	if len(liveReplayers) == 0 {
@@ -175,7 +190,10 @@ func retireLiveReplayers() {
 	liveReplayersM.Unlock()
 
 	for _, p := range alive {
-		p.syncRetire()
+		if p.mu.TryLock() {
+			p.syncRetireLocked()
+			p.mu.Unlock()
+		}
 	}
 }
 
@@ -216,8 +234,11 @@ func LocalInfo() (Info, error) {
 // active screen description, sorted by SurfaceID. It performs wire-format validation only and does
 // not check device limits or a [Replayer]'s pixel budget.
 func ScreenSizes(batch []byte) ([]ScreenDesc, error) {
-	screens, _, err := rd.ParseBatch(batch)
-	return screens, err
+	b, err := rd.ParseBatch(batch)
+	if err != nil {
+		return nil, err
+	}
+	return b.Screens(), nil
 }
 
 // ScreenSize parses batch's header and returns the size of the app's screen as of the end of
@@ -271,12 +292,6 @@ func (p *Replayer) syncRetireLocked() {
 	}
 }
 
-func (p *Replayer) syncRetire() {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.syncRetireLocked()
-}
-
 // SetLimits sets the resource limits enforced on subsequent calls to [Replayer.Replay]. Any zero
 // or negative field uses the corresponding DefaultMax* value; exceeding a limit fails the replay
 // with an error.
@@ -297,14 +312,26 @@ func (p *Replayer) Limits() Limits {
 // size against the local graphics driver's maximum image size and p's remaining live pixel budget.
 // Callers should call this before allocating screen targets for [Replayer.ReplayMulti].
 func (p *Replayer) ScreenSizes(batch []byte) ([]ScreenDesc, error) {
-	maxImageSize, _, err := render.DriverLimits()
+	b, err := rd.ParseBatch(batch)
 	if err != nil {
 		return nil, err
+	}
+	if err := p.checkScreens(&b); err != nil {
+		return nil, err
+	}
+	return b.Screens(), nil
+}
+
+// checkScreens validates b's screens against the driver's maximum image size and p's budget.
+func (p *Replayer) checkScreens(b *rd.Batch) error {
+	maxImageSize, _, err := render.DriverLimits()
+	if err != nil {
+		return err
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.syncRetireLocked()
-	return p.r.ScreenSizes(batch, maxImageSize)
+	return p.r.CheckScreens(b, maxImageSize)
 }
 
 // ScreenSize parses batch's header and validates its screen size against the local graphics
@@ -317,32 +344,33 @@ func (p *Replayer) ScreenSizes(batch []byte) ([]ScreenDesc, error) {
 // host.SetGLContext, on the renderer's thread when host.Options.SingleThread is set); if no frame
 // has run yet, it initializes the graphics driver.
 func (p *Replayer) ScreenSize(batch []byte) (width, height int, err error) {
-	maxImageSize, _, err := render.DriverLimits()
+	screens, err := p.ScreenSizes(batch)
 	if err != nil {
 		return 0, 0, err
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.syncRetireLocked()
-	return p.r.ScreenSize(batch, maxImageSize)
+	switch len(screens) {
+	case 0:
+		return 0, 0, nil
+	case 1:
+		return screens[0].Width, screens[0].Height, nil
+	default:
+		return 0, 0, ErrMultiSurface
+	}
 }
 
 // Replay runs a single-surface batch, after every draw the viewer has made so far, and waits for
 // it. screen is the image the app's screen is: an unmanaged image of ScreenSize(batch), or nil
 // when that is 0, 0. It returns [ErrMultiSurface] if batch references more than one surface.
 func (p *Replayer) Replay(batch []byte, screen *ggfx.Image) (Result, error) {
-	screens, _, err := rd.ParseBatch(batch)
+	b, err := rd.ParseBatch(batch)
 	if err != nil {
 		return Result{}, err
 	}
-	if len(screens) > 1 {
-		return Result{}, ErrMultiSurface
+	targets, err := singleTarget(&b, screen)
+	if err != nil {
+		return Result{}, err
 	}
-	var targets map[uint32]*ggfx.Image
-	if len(screens) == 1 && screen != nil {
-		targets = map[uint32]*ggfx.Image{screens[0].SurfaceID: screen}
-	}
-	mr, err := p.ReplayMulti(batch, targets)
+	mr, err := p.replayBatch(&b, targets)
 	res := Result{Draws: mr.Draws}
 	if len(mr.Presents) > 0 {
 		last := mr.Presents[len(mr.Presents)-1]
@@ -356,10 +384,31 @@ func (p *Replayer) Replay(batch []byte, screen *ggfx.Image) (Result, error) {
 // flush and waits for it. Each referenced surface in [Replayer.ScreenSizes] must have a distinct
 // unmanaged RGBA8 image of its exact size in targets. ReplayMulti is called inside a frame.
 func (p *Replayer) ReplayMulti(batch []byte, targets map[uint32]*ggfx.Image) (MultiResult, error) {
+	b, err := rd.ParseBatch(batch)
+	if err != nil {
+		return MultiResult{}, err
+	}
+	return p.replayBatch(&b, targets)
+}
+
+// singleTarget returns the targets of a single-surface batch b drawing to screen, or
+// ErrMultiSurface.
+func singleTarget(b *rd.Batch, screen *ggfx.Image) (map[uint32]*ggfx.Image, error) {
+	screens := b.Screens()
+	if len(screens) > 1 {
+		return nil, ErrMultiSurface
+	}
+	if len(screens) == 1 && screen != nil {
+		return map[uint32]*ggfx.Image{screens[0].SurfaceID: screen}, nil
+	}
+	return nil, nil
+}
+
+func (p *Replayer) replayBatch(b *rd.Batch, targets map[uint32]*ggfx.Image) (MultiResult, error) {
 	var res MultiResult
-	err := p.runMulti(batch, targets, func(g graphicsdriver.Graphics, rdTargets map[uint32]*rd.Target) error {
+	err := p.runMulti(b, targets, func(g graphicsdriver.Graphics, rdTargets map[uint32]*rd.Target) error {
 		var err error
-		res, err = p.r.ReplayMulti(g, batch, rdTargets)
+		res, err = p.r.ReplayBatch(g, b, rdTargets)
 		return err
 	})
 	return res, err
@@ -368,25 +417,30 @@ func (p *Replayer) ReplayMulti(batch []byte, targets map[uint32]*ggfx.Image) (Mu
 // ReadPixels runs a single-surface batch, as Replay does, and then reads regions of the app's
 // image id into dsts, as the app's driver asked with it.
 func (p *Replayer) ReadPixels(batch []byte, screen *ggfx.Image, id uint32, regions []image.Rectangle, dsts [][]byte) error {
-	screens, _, err := rd.ParseBatch(batch)
+	b, err := rd.ParseBatch(batch)
 	if err != nil {
 		return err
 	}
-	if len(screens) > 1 {
-		return ErrMultiSurface
+	targets, err := singleTarget(&b, screen)
+	if err != nil {
+		return err
 	}
-	var targets map[uint32]*ggfx.Image
-	if len(screens) == 1 && screen != nil {
-		targets = map[uint32]*ggfx.Image{screens[0].SurfaceID: screen}
-	}
-	return p.ReadPixelsMulti(batch, targets, id, regions, dsts)
+	return p.readPixelsBatch(&b, targets, id, regions, dsts)
 }
 
 // ReadPixelsMulti runs batch, as ReplayMulti does, and then reads regions of the app's image id
 // into dsts.
 func (p *Replayer) ReadPixelsMulti(batch []byte, targets map[uint32]*ggfx.Image, id uint32, regions []image.Rectangle, dsts [][]byte) error {
-	return p.runMulti(batch, targets, func(g graphicsdriver.Graphics, rdTargets map[uint32]*rd.Target) error {
-		if _, err := p.r.ReplayMulti(g, batch, rdTargets); err != nil {
+	b, err := rd.ParseBatch(batch)
+	if err != nil {
+		return err
+	}
+	return p.readPixelsBatch(&b, targets, id, regions, dsts)
+}
+
+func (p *Replayer) readPixelsBatch(b *rd.Batch, targets map[uint32]*ggfx.Image, id uint32, regions []image.Rectangle, dsts [][]byte) error {
+	return p.runMulti(b, targets, func(g graphicsdriver.Graphics, rdTargets map[uint32]*rd.Target) error {
+		if _, err := p.r.ReplayBatch(g, b, rdTargets); err != nil {
 			return err
 		}
 		return p.r.ReadPixelsMulti(id, regions, dsts, rdTargets)
@@ -412,7 +466,9 @@ func (p *Replayer) Live() (images, shaders int) {
 	return p.r.Live()
 }
 
-func (p *Replayer) runMulti(batch []byte, targets map[uint32]*ggfx.Image, f func(graphicsdriver.Graphics, map[uint32]*rd.Target) error) error {
+// runMulti checks b's screens and targets and runs f in one command-queue flush. b is parsed by
+// the caller, outside p.mu, and once: the checks here and f's replay read the same trailer.
+func (p *Replayer) runMulti(b *rd.Batch, targets map[uint32]*ggfx.Image, f func(graphicsdriver.Graphics, map[uint32]*rd.Target) error) error {
 	maxImageSize, _, err := render.DriverLimits()
 	if err != nil {
 		return err
@@ -421,10 +477,10 @@ func (p *Replayer) runMulti(batch []byte, targets map[uint32]*ggfx.Image, f func
 	defer p.mu.Unlock()
 	p.syncRetireLocked()
 
-	screens, err := p.r.ScreenSizes(batch, maxImageSize)
-	if err != nil {
+	if err := p.r.CheckScreens(b, maxImageSize); err != nil {
 		return err
 	}
+	screens := b.Screens()
 	if len(screens) == 0 {
 		return render.DrawExternallyMulti(nil, func(g graphicsdriver.Graphics, _ []*atlas.ExternalTarget) error {
 			// Consume any frame that finished on the render thread just before this callback.

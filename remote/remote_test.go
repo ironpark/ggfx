@@ -17,14 +17,18 @@ package remote_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"os"
+	"os/exec"
 	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/host"
@@ -55,10 +59,11 @@ type viewer struct {
 }
 
 func (v *viewer) replay(batch []byte) (rd.MultiResult, error) {
-	screens, _, err := rd.ParseBatch(batch)
+	b, err := rd.ParseBatch(batch)
 	if err != nil {
 		return rd.MultiResult{}, err
 	}
+	screens := b.Screens()
 	if v.targets == nil {
 		v.targets = map[uint32]*rd.Target{}
 	}
@@ -71,7 +76,7 @@ func (v *viewer) replay(batch []byte) (rd.MultiResult, error) {
 		}
 		batchTargets[sd.SurfaceID] = t
 	}
-	res, err := v.r.ReplayMulti(v.g, batch, batchTargets)
+	res, err := v.r.ReplayBatch(v.g, &b, batchTargets)
 	for _, id := range res.Disposed {
 		delete(v.targets, id)
 	}
@@ -144,7 +149,7 @@ func TestMain(m *testing.M) {
 	}
 	surface = s
 	code := m.Run()
-	if err := host.Terminate(); err != nil {
+	if err := host.Terminate(); err != nil && os.Getenv(subprocessEnv) == "" {
 		panic(err)
 	}
 	os.Exit(code)
@@ -488,10 +493,12 @@ func TestReplayerRetire(t *testing.T) {
 	})
 }
 
-// TestReplayerRetireWaitsForConfirmedEnd verifies R3: retirement epochs advance only after the
-// driver's final End actually completes without error on the render thread—never while an async
-// End is still in flight or when End fails.
-func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
+// retireScenario sets up a Replayer one completed frame away from releasing 256 disposed pixels it
+// needs to take screen64, a batch making a 64x64 screen. It returns the Replayer, screen64, b2 (a
+// batch making and disposing an image, which needs the image released too), and a scratch image
+// to draw frames with.
+func retireScenario(t *testing.T) (p *remote.Replayer, screen64, b2 []byte, scratch *ggfx.Image) {
+	t.Helper()
 	encodeCreateDispose := func(g graphicsdriver.Graphics, ct *captureTransport) []byte {
 		t.Helper()
 		if err := g.Begin(); err != nil {
@@ -536,27 +543,18 @@ func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	b1 := encodeCreateDispose(dg, ct)
-	b2 := encodeCreateDispose(dg, ct)
-	screen64 := encodeScreen64(fakedriver.MaxImageSize)
+	b2 = encodeCreateDispose(dg, ct)
+	screen64 = encodeScreen64(fakedriver.MaxImageSize)
 
-	p := remote.NewReplayer()
+	p = remote.NewReplayer()
 	// 16x16 offscreen = 256 pixels, 64x64 unmanaged screen = 80x80 = 6400 pixels.
 	// With MaxPixels = 6400, screen64 fits ONLY once b1's 256 disposed pixels have retired.
 	p.SetLimits(remote.Limits{MaxImages: 1, MaxPixels: 6400})
-	defer func() {
-		theViewer.setOnSend(nil)
-		frame(t, false, func(host.Frame) {
-			if err := p.Dispose(); err != nil {
-				t.Errorf("Dispose: %v", err)
-			}
-		})
-	}()
 
-	// Allocate scratch before installing the blocking Send hook so the async frame below only
+	// Allocate scratch before a blocking Send hook is installed so that an async frame only
 	// enqueues drawTrianglesCommand (NeedsSync() == false), letting Flush(false) return while
 	// driver End is still blocked in Send.
-	scratch := ggfx.NewImage(8, 8)
-	defer scratch.Deallocate()
+	scratch = ggfx.NewImage(8, 8)
 	frame(t, true, func(host.Frame) {
 		scratch.Fill(color.Black)
 	})
@@ -568,21 +566,24 @@ func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
 		}
 	})
 	// Still 1 epoch away from releasing b1's 256 disposed pixels.
-	if _, _, err := p.ScreenSize(screen64); err == nil {
-		t.Fatalf("ScreenSize succeeded after only 1 completed frame, want pixel limit error")
+	if _, _, err := p.ScreenSize(screen64); err == nil || !strings.Contains(err.Error(), "pixel limit") {
+		t.Fatalf("ScreenSize after only 1 completed frame = %v, want a pixel limit error", err)
 	}
+	return p, screen64, b2, scratch
+}
 
-	// Start a 2nd frame whose driver End blocks in Send. Flush(false) returns asynchronously
-	// BEFORE End finishes; ScreenSize must NOT see the retired quota yet.
-	sendEntered := make(chan struct{})
-	releaseSend := make(chan struct{})
-	failErr := errors.New("injected transport End failure")
+// startBlockedFrame ends and flushes a frame without waiting for it, whose driver End blocks in
+// the viewer's Send until release is closed and then returns sendErr.
+func startBlockedFrame(t *testing.T, scratch *ggfx.Image, sendErr error) (release chan struct{}) {
+	t.Helper()
+	entered := make(chan struct{})
+	release = make(chan struct{})
+	var once sync.Once
 	theViewer.setOnSend(func(bool) error {
-		close(sendEntered)
-		<-releaseSend
-		return failErr
+		once.Do(func() { close(entered) })
+		<-release
+		return sendErr
 	})
-
 	fr, err := host.BeginFrame()
 	if err != nil {
 		t.Fatal(err)
@@ -594,33 +595,41 @@ func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
 	if _, err := host.Flush(false); err != nil {
 		t.Fatalf("async Flush(false): %v", err)
 	}
-	<-sendEntered
+	<-entered
+	return release
+}
 
-	// While driver End is blocked on the render thread, quota must NOT have come back.
+// TestReplayerRetireWaitsForConfirmedEnd verifies R3: retirement epochs advance only after the
+// driver's final End actually completes on the render thread, never while an async End is still
+// in flight. That a failed End does not advance them either is checked by
+// TestTransportFailureIsTerminalForHost, as a failed End loses the viewer for good.
+func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
+	p, screen64, b2, scratch := retireScenario(t)
+	defer scratch.Deallocate()
+	defer func() {
+		theViewer.setOnSend(nil)
+		frame(t, false, func(host.Frame) {
+			if err := p.Dispose(); err != nil {
+				t.Errorf("Dispose: %v", err)
+			}
+		})
+	}()
+
+	// Start a 2nd frame whose driver End blocks in Send. Flush(false) returns asynchronously
+	// BEFORE End finishes; ScreenSize must NOT see the retired quota yet.
+	release := startBlockedFrame(t, scratch, nil)
 	if _, _, err := p.ScreenSize(screen64); err == nil {
-		close(releaseSend)
+		close(release)
 		t.Fatalf("ScreenSize succeeded while async driver End was still blocked, want pixel limit error")
 	}
 
-	// Unblock Send so driver End FAILS. Synchronize via host.Trim (which uses FlushModeIntermediate
-	// + Sync and drains the async error without incrementing completedFrames), then drain the
-	// latched error on BeginFrame and verify the failed End did NOT retire b1's quota.
+	// Let End complete, and wait for it with host.Trim: the 2nd frame is now confirmed, so the
+	// quota MUST be released and b2 must succeed.
 	theViewer.setOnSend(nil)
-	close(releaseSend)
-	if err := host.Trim(); err == nil {
-		t.Fatalf("expected Trim to surface injected async End failure, got nil")
+	close(release)
+	if err := host.Trim(); err != nil {
+		t.Fatalf("Trim: %v", err)
 	}
-	if _, err := host.BeginFrame(); err == nil {
-		t.Fatalf("expected BeginFrame to drain latched Trim error, got nil")
-	}
-	if _, _, err := p.ScreenSize(screen64); err == nil {
-		t.Fatalf("ScreenSize succeeded after a failing driver End, want pixel limit error")
-	}
-
-	// Now complete a real 2nd successful frame: quota MUST be released and b2 must succeed.
-	frame(t, true, func(host.Frame) {
-		scratch.Fill(color.Black)
-	})
 	if w, h, err := p.ScreenSize(screen64); err != nil || w != 64 || h != 64 {
 		t.Fatalf("ScreenSize after 2nd confirmed completed frame = (%d, %d, %v), want (64, 64, nil)", w, h, err)
 	}
@@ -629,6 +638,114 @@ func TestReplayerRetireWaitsForConfirmedEnd(t *testing.T) {
 			t.Fatalf("b2 Replay after 2 confirmed completed frames: %v", err)
 		}
 	})
+}
+
+// TestBusyReplayerDoesNotHoldUpFlush checks that a host.Flush, which advances every live
+// Replayer's retirement epoch, does not wait for a Replayer another goroutine is using (one app's
+// long replay must not stall every window), and that the busy Replayer still counts the frame.
+func TestBusyReplayerDoesNotHoldUpFlush(t *testing.T) {
+	p, screen64, _, scratch := retireScenario(t)
+	defer scratch.Deallocate()
+	defer frame(t, false, func(host.Frame) {
+		if err := p.Dispose(); err != nil {
+			t.Errorf("Dispose: %v", err)
+		}
+	})
+
+	release := p.HoldForTesting()
+	var timedOut atomic.Bool
+	watchdog := time.AfterFunc(10*time.Second, func() {
+		timedOut.Store(true)
+		release()
+	})
+	frame(t, true, func(host.Frame) {
+		scratch.Fill(color.White)
+	})
+	if !watchdog.Stop() {
+		t.Fatal("host.Flush waited for a busy Replayer")
+	}
+	release()
+	if timedOut.Load() {
+		t.Fatal("host.Flush waited for a busy Replayer")
+	}
+	// The frame completed while p was busy: p catches up on it and releases b1's pixels.
+	if w, h, err := p.ScreenSize(screen64); err != nil || w != 64 || h != 64 {
+		t.Fatalf("ScreenSize after a 2nd frame completed while busy = (%d, %d, %v), want (64, 64, nil)", w, h, err)
+	}
+}
+
+// subprocessEnv names the environment variable under which this test binary runs one test that
+// leaves the process's renderer unusable, by itself.
+const subprocessEnv = "GGFX_REMOTE_TEST_SUBPROCESS"
+
+// TestTransportFailureIsTerminalForHost runs TestTransportFailureIsTerminalForHostSubprocess in a
+// process of its own, as it loses the renderer for good.
+func TestTransportFailureIsTerminalForHost(t *testing.T) {
+	if runtime.GOOS == "js" {
+		t.Skip("subprocesses are not supported on js/wasm")
+	}
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already in the subprocess")
+	}
+	const name = "TestTransportFailureIsTerminalForHostSubprocess"
+	cmd := exec.Command(os.Args[0], "-test.v", "-test.run=^"+name+"$")
+	cmd.Env = append(os.Environ(), subprocessEnv+"=1")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: "+name) {
+		t.Fatalf("subprocess %s: %v\n%s", name, err, out)
+	}
+}
+
+// TestTransportFailureIsTerminalForHostSubprocess checks that a failed Send loses the renderer for
+// good, as a lost GPU device does: the error is a *remote.TransportError reporting the device
+// lost, every later frame fails with it, no batch reaches the viewer after it, and the failed
+// frame does not count as completed for a Replayer's retirement.
+func TestTransportFailureIsTerminalForHostSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) == "" {
+		t.Skip("runs in a subprocess of TestTransportFailureIsTerminalForHost")
+	}
+	p, screen64, _, scratch := retireScenario(t)
+
+	cause := errors.New("injected transport End failure")
+	release := startBlockedFrame(t, scratch, cause)
+	close(release)
+
+	checkLost := func(what string, err error) {
+		t.Helper()
+		var te *remote.TransportError
+		if !errors.As(err, &te) || !errors.Is(err, cause) {
+			t.Fatalf("%s = %v, want a *remote.TransportError wrapping %v", what, err, cause)
+		}
+		if !te.IsDeviceLost() {
+			t.Fatalf("%s: the TransportError does not report the device lost", what)
+		}
+	}
+	checkLost("Trim after the failed End", host.Trim())
+
+	theViewer.mu.Lock()
+	batches := theViewer.batches
+	theViewer.mu.Unlock()
+	for i := range 3 {
+		fr, err := host.BeginFrame()
+		if err == nil {
+			scratch.Fill(color.Black)
+			if err = fr.End(); err == nil {
+				_, err = host.Flush(true)
+			}
+		}
+		checkLost(fmt.Sprintf("frame %d after the failed End", i), err)
+	}
+	theViewer.mu.Lock()
+	after := theViewer.batches
+	theViewer.mu.Unlock()
+	if after != batches {
+		t.Errorf("the viewer got %d batches after the transport failed, want none", after-batches)
+	}
+
+	// The failed frame did not complete, so b1's pixels are still charged.
+	if _, _, err := p.ScreenSize(screen64); err == nil || !strings.Contains(err.Error(), "pixel limit") {
+		t.Errorf("ScreenSize after a failed driver End = %v, want a pixel limit error", err)
+	}
 }
 
 // TestTrimPreservesPendingDamage verifies R4: calling host.Trim between Frame.End and host.Flush(true)

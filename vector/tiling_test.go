@@ -522,6 +522,72 @@ func TestTilingComplexWindingAndCurves(t *testing.T) {
 	}
 }
 
+// TestTileStencilReusedAcrossPathsAndFlushes checks that tiled paths share one tile stencil image
+// across paths and flushes, rather than making one per tiled path, and that a path drawn after
+// another left its stencil buffers in it is drawn exactly as on a new image. Trim releases it.
+func TestTileStencilReusedAcrossPathsAndFlushes(t *testing.T) {
+	bounds := image.Rect(0, 0, 320, 256)
+	const limit = 96
+
+	// a winds both ways and has curves; b covers all of a's tiles, leaving every stencil buffer
+	// written.
+	var a, b oraclePath
+	a.AddRect(12, 12, 308, 244, true)
+	a.AddRect(60, 48, 180, 196, false)
+	a.MoveTo(24, 128)
+	a.QuadTo(160, -24, 296, 128)
+	a.QuadTo(160, 280, 24, 128)
+	a.Close()
+	b.AddRect(0, 0, 320, 256, true)
+	b.AddRect(40, 40, 280, 216, true)
+
+	render := func(p *vector.Path, aa bool) []byte {
+		dst := ggfx.NewImageWithOptions(bounds, nil)
+		defer dst.Deallocate()
+		fillPath(dst, p, color.White, aa, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		pix := make([]byte, 4*bounds.Dx()*bounds.Dy())
+		dst.ReadPixels(pix) // flushes the fill
+		return pix
+	}
+
+	vector.SetMaxStencilImageSizeForTesting(limit)
+	defer vector.SetMaxStencilImageSizeForTesting(0)
+	for _, aa := range []bool{false, true} {
+		t.Run(fmt.Sprintf("aa=%t", aa), func(t *testing.T) {
+			vector.ResetStencilCache()
+			vector.ResetStencilAtlas()
+			_, allocs0 := vector.TileStencilForTesting()
+
+			fresh := render(&a.path, aa)
+			_ = render(&b.path, aa)
+			reused := render(&a.path, aa)
+			if diffs := diffPixels(reused, fresh, bounds.Dx(), 5); len(diffs) > 0 {
+				t.Fatalf("a path drawn on the reused tile stencil differs from one drawn on a new one: %v", diffs)
+			}
+
+			size, allocs := vector.TileStencilForTesting()
+			if got := allocs - allocs0; got != 1 {
+				t.Errorf("tile stencil images made for 3 tiled paths in 3 flushes = %d, want 1", got)
+			}
+			want := image.Pt(limit, limit)
+			if size != want {
+				t.Errorf("kept tile stencil image is %v, want %v", size, want)
+			}
+			if got := vector.StencilBytes(); got < 4*int64(want.X*want.Y) {
+				t.Errorf("StencilBytes() = %d, want it to count the %v tile stencil image", got, want)
+			}
+
+			runTrimInVectorTest(t)
+			if size, _ := vector.TileStencilForTesting(); size != (image.Point{}) {
+				t.Errorf("tile stencil image after Trim is %v, want none", size)
+			}
+			if got := vector.StencilBytes(); got != 0 {
+				t.Errorf("StencilBytes() after Trim = %d, want 0", got)
+			}
+		})
+	}
+}
+
 // TestTilingPreservesBlendOrderWithNormalPaths checks that tiled paths interleaved with normal
 // cached/batched paths in the same flush preserve exact painter's-order blending.
 func TestTilingPreservesBlendOrderWithNormalPaths(t *testing.T) {

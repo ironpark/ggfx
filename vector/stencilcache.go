@@ -499,11 +499,12 @@ func init() {
 	render.AddFrameSweeper(sweepStencils)
 }
 
-// sweepStencils expires the stencil cache's pages, theAtlas's images, and global CPU scratch
-// slices at the end of a frame at time now, by the rules a fill expires them by, so that they go
-// once the frames stop filling rather than at the next fill, which may never come. Every
-// stencilSweepInterval frames is soon enough for windows of recent.Window frames. A frame sweeper
-// is never called under theFillPathM: a fill holds it, and nothing a fill calls ends a frame.
+// sweepStencils expires the stencil cache's pages, theAtlas's images, theTileStencil's image, and
+// global CPU scratch slices at the end of a frame at time now, by the rules a fill expires them
+// by, so that they go once the frames stop filling rather than at the next fill, which may never
+// come. Every stencilSweepInterval frames is soon enough for windows of recent.Window frames. A
+// frame sweeper is never called under theFillPathM: a fill holds it, and nothing a fill calls
+// ends a frame.
 func sweepStencils(now int64) {
 	if now%stencilSweepInterval != 0 {
 		return
@@ -512,6 +513,7 @@ func sweepStencils(now int64) {
 		theFillPathM.Lock()
 		theStencilCache.expire(now)
 		theAtlas.expire(now)
+		theTileStencil.expire(now)
 		shrinkFillScratchLocked(now)
 		theFillPathM.Unlock()
 	}

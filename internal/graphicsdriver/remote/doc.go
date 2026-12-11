@@ -38,7 +38,8 @@
 //	Trailer: N × (surface id u32 | screen id u32 | width u32 | height u32) | N u32 | "GGSC"
 //
 // The trailer lists every surface referenced by the batch (sorted strictly ascending by non-zero
-// surface id), with its active screen id and logical size as of the end of the batch. Background
+// surface id, with distinct screen ids, at most MaxSurfaces of them), with its active screen id and
+// logical size as of the end of the batch. Background
 // batches have N = 0; untouched sibling surfaces are omitted so the viewer neither locks nor
 // flushes idle window targets. Each operation is an opcode byte and its fields:
 //
@@ -68,7 +69,17 @@
 // against the batch, ids against what the app made, sizes against the driver's limits, rectangles
 // against the images, indices against the vertices, uniforms against the shader. A batch that
 // fails a check returns an error and the replay stops there; what ran before it stays, so the
-// viewer should drop the app.
+// viewer should drop the app. The batch may be memory the app can still write: indices are
+// copied before they are checked, so the driver gets the indices that passed. A viewer parses a
+// batch once (ParseBatch) and hands the parsed Batch to CheckScreens and ReplayBatch, which then
+// agree on its trailer.
+//
+// # The app's side
+//
+// The app's driver ships batches through a Transport, which delivers each batch or fails. A
+// failure is terminal: the lost batch may have made images or shaders the viewer never saw, so
+// the driver latches a *TransportError, which reports IsDeviceLost, sends nothing more, and
+// returns it from every later call, and the renderer treats the viewer as a lost device.
 //
 // The app's screen is not an image of the replayer's: it is the target the viewer gives each
 // replay, an image of its own that it keeps from frame to frame and across apps. An offscreen

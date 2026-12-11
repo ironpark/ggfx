@@ -604,8 +604,65 @@ func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 	}
 }
 
+// maxRetainedTileStencilBytes is the largest tile stencil image theTileStencil keeps once its
+// tiled path is drawn. A larger one, which only a driver allowing images beyond 4096 pixels makes,
+// is deallocated after the path rather than held while idle.
+const maxRetainedTileStencilBytes = 64 << 20
+
+// theTileStencil is the stencil image fillTiledPath renders tiles through, kept for the next tiled
+// path, in this flush or a later one, rather than made and deallocated for every tiled path.
+// It is protected by theFillPathM, but its byte count, which StencilBytes reads.
+var theTileStencil tileStencil
+
+type tileStencil struct {
+	img *ggfx.Image
+	// lastUsed is the frame clock's time of the last tiled path drawn with img.
+	lastUsed int64
+	// bytes is img's size in bytes, or 0.
+	bytes atomic.Int64
+	// allocations counts the images made, for testing.
+	allocations int
+}
+
+// acquire returns an image of size for a tiled path's stencil buffers, whose contents are
+// undefined. Its size is exactly size, not at least size: the size of a stencil image goes into
+// the projection of the draws to it, so a larger one could round a path's edges differently.
+func (t *tileStencil) acquire(now int64, size image.Point) *ggfx.Image {
+	t.lastUsed = now
+	if t.img != nil && t.img.Bounds().Size() == size {
+		return t.img
+	}
+	t.dispose()
+	t.img = ggfx.NewImageWithOptions(image.Rectangle{Max: size}, &ggfx.NewImageOptions{Unmanaged: true})
+	t.bytes.Store(4 * int64(size.X) * int64(size.Y))
+	t.allocations++
+	return t.img
+}
+
+// release ends a tiled path's use of the image, deallocating it if it is too large to keep.
+func (t *tileStencil) release() {
+	if t.bytes.Load() > maxRetainedTileStencilBytes {
+		t.dispose()
+	}
+}
+
+// expire deallocates the image once no tiled path has used it for recent.Window frames.
+func (t *tileStencil) expire(now int64) {
+	if t.img != nil && now-t.lastUsed >= recent.Window {
+		t.dispose()
+	}
+}
+
+func (t *tileStencil) dispose() {
+	if t.img != nil {
+		t.img.Deallocate()
+		t.img = nil
+	}
+	t.bytes.Store(0)
+}
+
 // fillTiledPath renders path i over half-open integer tiles that each fit within
-// maxStencilImageSize, using a single transient stencil image reused across tiles.
+// maxStencilImageSize, using theTileStencil's image, reused across tiles, paths and flushes.
 //
 // Winding invariance: the original path's fan and quadratic curve triangles are NEVER clipped or
 // re-closed at tile boundaries; they are translated into each tile's coordinate space with their
@@ -639,8 +696,8 @@ func (f *fillPathsState) fillTiledPath(
 	if aa {
 		stencilW *= 2
 	}
-	tileImg := ggfx.NewImageWithOptions(image.Rectangle{Max: image.Pt(stencilW, maxH)}, &ggfx.NewImageOptions{Unmanaged: true})
-	defer tileImg.Deallocate()
+	tileImg := theTileStencil.acquire(render.Tick(), image.Pt(stencilW, maxH))
+	defer theTileStencil.release()
 
 	oacs := offsetAndColorsNonAA
 	stencilBuffers := 1
@@ -653,7 +710,6 @@ func (f *fillPathsState) fillTiledPath(
 	coverOp.Images[0] = tileImg
 
 	hasQuads := f.hasQuads[i]
-	firstTile := true
 	for y := visBounds.Min.Y; y < visBounds.Max.Y; y += tileH {
 		y1 := min(y+tileH, visBounds.Max.Y)
 		bufH := y1 - y
@@ -667,12 +723,10 @@ func (f *fillPathsState) fillTiledPath(
 				regionW *= 2
 			}
 			region := image.Rect(0, 0, regionW, bufH)
-			if !firstTile {
-				clearSub := tileImg.RecyclableSubImage(region)
-				clearStencilImage(clearSub)
-				clearSub.Recycle()
-			}
-			firstTile = false
+			// The image holds an earlier tile's or path's stencil buffers.
+			clearSub := tileImg.RecyclableSubImage(region)
+			clearStencilImage(clearSub)
+			clearSub.Recycle()
 
 			for k := range stencilBuffers {
 				b := stencilBuffer(region, aa, k)
@@ -1076,5 +1130,5 @@ func (f *fillPathsState) appendCoverQuadForRect(vs []ggfx.Vertex, is []uint32, i
 // StencilBytes reports the size in bytes of the GPU images FillPath and the other fills keep as
 // stencil buffers. They are sized to what the fills of the last 60 to 120 frames needed.
 func StencilBytes() int64 {
-	return theAtlas.bytes.Load() + theStencilCache.bytes.Load()
+	return theAtlas.bytes.Load() + theStencilCache.bytes.Load() + theTileStencil.bytes.Load()
 }

@@ -17,6 +17,7 @@ package remote
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"image"
 	"math"
 	"slices"
@@ -404,7 +405,7 @@ func TestMultiSurfaceMaxPixelsAndTrailerValidation(t *testing.T) {
 			ScreenDesc{SurfaceID: 2, ScreenID: 2, Width: 16, Height: 16},
 			ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 16, Height: 16},
 		)
-		if _, _, err := ParseBatch(unsorted.b); err == nil {
+		if _, err := ParseBatch(unsorted.b); err == nil {
 			t.Error("ParseBatch accepted unsorted trailer surface IDs")
 		}
 
@@ -414,14 +415,14 @@ func TestMultiSurfaceMaxPixelsAndTrailerValidation(t *testing.T) {
 			ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 16, Height: 16},
 			ScreenDesc{SurfaceID: 1, ScreenID: 2, Width: 16, Height: 16},
 		)
-		if _, _, err := ParseBatch(dupSurf.b); err == nil {
+		if _, err := ParseBatch(dupSurf.b); err == nil {
 			t.Error("ParseBatch accepted duplicate trailer surface IDs")
 		}
 
 		var zeroSurf enc
 		zeroSurf.startBatch()
 		zeroSurf.finishBatch(ScreenDesc{SurfaceID: 0, ScreenID: 1, Width: 16, Height: 16})
-		if _, _, err := ParseBatch(zeroSurf.b); err == nil {
+		if _, err := ParseBatch(zeroSurf.b); err == nil {
 			t.Error("ParseBatch accepted SurfaceID 0 in trailer")
 		}
 
@@ -462,10 +463,84 @@ func TestMultiSurfaceMaxPixelsAndTrailerValidation(t *testing.T) {
 			ScreenDesc{SurfaceID: 1, ScreenID: 5, Width: 16, Height: 16},
 			ScreenDesc{SurfaceID: 2, ScreenID: 5, Width: 16, Height: 16},
 		)
-		if _, _, err := ParseBatch(dupScreen.b); err == nil {
+		if _, err := ParseBatch(dupScreen.b); err == nil {
 			t.Error("ParseBatch accepted duplicate ScreenID across distinct surfaces")
 		}
 	})
+}
+
+// trailerBatch returns an empty batch whose trailer lists n surfaces 1..n, with screen ids
+// screenID(i) for surface i+1.
+func trailerBatch(n int, screenID func(i int) uint32) []byte {
+	screens := make([]ScreenDesc, n)
+	for i := range screens {
+		screens[i] = ScreenDesc{SurfaceID: uint32(i + 1), ScreenID: screenID(i), Width: 16, Height: 16}
+	}
+	var e enc
+	e.startBatch()
+	e.finishBatch(screens...)
+	return e.b
+}
+
+// TestParseBatchTrailerBounds checks that a trailer is at most MaxSurfaces entries, and that a
+// duplicate screen id is caught wherever it is in a full trailer. A hostile 80,000-entry trailer
+// (1.28 MB) took ParseBatch about a second with a pairwise duplicate check, under the Replayer's
+// lock, three times a replay.
+func TestParseBatchTrailerBounds(t *testing.T) {
+	distinct := func(i int) uint32 { return uint32(i + 1) }
+
+	b, err := ParseBatch(trailerBatch(MaxSurfaces, distinct))
+	if err != nil {
+		t.Fatalf("ParseBatch of a full trailer of %d surfaces: %v", MaxSurfaces, err)
+	}
+	if got := len(b.Screens()); got != MaxSurfaces {
+		t.Fatalf("ParseBatch returned %d screens, want %d", got, MaxSurfaces)
+	}
+
+	for _, n := range []int{MaxSurfaces + 1, 80_000} {
+		if _, err := ParseBatch(trailerBatch(n, distinct)); err == nil {
+			t.Errorf("ParseBatch accepted a trailer of %d surfaces, more than MaxSurfaces (%d)", n, MaxSurfaces)
+		}
+	}
+
+	// The last entry repeats the first entry's screen id.
+	dupLast := func(i int) uint32 {
+		if i == MaxSurfaces-1 {
+			return 1
+		}
+		return uint32(i + 1)
+	}
+	if _, err := ParseBatch(trailerBatch(MaxSurfaces, dupLast)); err == nil {
+		t.Error("ParseBatch accepted a full trailer whose last screen id repeats the first")
+	}
+
+	// The app's driver refuses a surface past MaxSurfaces, so that its trailers stay parseable.
+	g := NewGraphics(testInfo, &recorder{})
+	for i := range MaxSurfaces {
+		if _, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote, RemoteID: uint32(i + 1)}); err != nil {
+			t.Fatalf("NewSurface %d: %v", i+1, err)
+		}
+	}
+	if _, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote, RemoteID: MaxSurfaces + 1}); err == nil {
+		t.Errorf("NewSurface made surface %d, more than MaxSurfaces", MaxSurfaces+1)
+	}
+}
+
+// BenchmarkParseBatchTrailer measures ParseBatch over trailers of n surfaces, all distinct: the
+// time per surface stays flat as n grows.
+func BenchmarkParseBatchTrailer(b *testing.B) {
+	for _, n := range []int{1, 16, 256, MaxSurfaces} {
+		batch := trailerBatch(n, func(i int) uint32 { return uint32(i + 1) })
+		b.Run(fmt.Sprint(n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := ParseBatch(batch); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(n), "ns/surface")
+		})
+	}
 }
 
 // TestFlushSplitPreservesSetVertices verifies that when flushSplit fires mid-flush (e.g.
@@ -659,90 +734,185 @@ func TestForgedShrunkTrailerCannotBypassMaxPixels(t *testing.T) {
 	}
 }
 
-type failingTransport struct {
-	failNext bool
-	sends    int
+// lossyTransport forwards batches to a viewer's Replayer on a fake driver, except that it fails
+// (and drops) the batches fail picks.
+type lossyTransport struct {
+	fail  func(n int) bool // n counts the calls of either method, from 0
+	calls int
+	err   error
+
+	g       *fakedriver.Graphics
+	r       *Replayer
+	replays []error
 }
 
-func (f *failingTransport) Send(batch []byte, present bool) error {
-	f.sends++
-	if f.failNext {
-		f.failNext = false
-		return errors.New("boom")
+func newLossyTransport(err error, fail func(n int) bool) *lossyTransport {
+	return &lossyTransport{fail: fail, err: err, g: fakedriver.New(), r: NewReplayer()}
+}
+
+func (l *lossyTransport) Send(batch []byte, present bool) error {
+	n := l.calls
+	l.calls++
+	if l.fail(n) {
+		return l.err
 	}
+	_, err := l.replay(batch)
+	l.replays = append(l.replays, err)
 	return nil
 }
 
-func (f *failingTransport) ReadPixels(batch []byte, id uint32, regions []image.Rectangle, dsts [][]byte) error {
-	return nil
+func (l *lossyTransport) replay(batch []byte) (map[uint32]*Target, error) {
+	b, err := ParseBatch(batch)
+	if err != nil {
+		return nil, err
+	}
+	targets := map[uint32]*Target{}
+	for _, sd := range b.Screens() {
+		targets[sd.SurfaceID] = &Target{Image: l.g.NewTarget(sd.Width, sd.Height), Width: sd.Width, Height: sd.Height, InternalWidth: sd.Width, InternalHeight: sd.Height}
+	}
+	_, err = l.r.ReplayBatch(l.g, &b, targets)
+	return targets, err
 }
 
-// TestFlushSplitErrorAbortsBatchCleanly verifies that a transport error during flushSplit aborts
-// the current Begin..End sequence without sending a corrupt partial batch on defer End.
-func TestFlushSplitErrorAbortsBatchCleanly(t *testing.T) {
-	tr := &failingTransport{}
+func (l *lossyTransport) ReadPixels(batch []byte, id uint32, regions []image.Rectangle, dsts [][]byte) error {
+	n := l.calls
+	l.calls++
+	if l.fail(n) {
+		return l.err
+	}
+	targets, err := l.replay(batch)
+	l.replays = append(l.replays, err)
+	if err != nil {
+		return err
+	}
+	return l.r.ReadPixelsMulti(id, regions, dsts, targets)
+}
+
+// checkLost checks that err is the driver's latched transport failure wrapping cause.
+func checkLost(t *testing.T, what string, err, cause error) {
+	t.Helper()
+	var te *TransportError
+	if !errors.As(err, &te) {
+		t.Fatalf("%s = %v, want a *TransportError", what, err)
+	}
+	if !errors.Is(err, cause) {
+		t.Fatalf("%s = %v, does not wrap the transport's error %v", what, err, cause)
+	}
+	if dl, ok := err.(interface{ IsDeviceLost() bool }); !ok || !dl.IsDeviceLost() {
+		t.Fatalf("%s = %v, want an error reporting IsDeviceLost", what, err)
+	}
+}
+
+// TestTransportFailureIsTerminal checks that a failed Send loses the viewer for good: a batch
+// that made an image is lost, so a later batch using that image must never reach the viewer
+// (where it would fail with "no image 1" and leave every later batch failing too). Every call
+// after the failure returns the same terminal error, and the transport is not called again.
+func TestTransportFailureIsTerminal(t *testing.T) {
+	cause := errors.New("connection reset")
+	tr := newLossyTransport(cause, func(n int) bool { return n == 0 })
 	g := NewGraphics(Info{MaxImageSize: 4096}, tr)
 	defer g.Close()
 
-	s1, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote, RemoteID: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc1, err := s1.NewScreenImage(32, 32)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
-		t.Fatal(err)
-	}
-	tr.sends = 0
-
-	// Trigger split error inside sc1.Dispose(), then call NewScreenImage (returns error), then
-	// defer End(FlushModePresent): End must reset without calling Send again.
 	if err := g.Begin(); err != nil {
 		t.Fatal(err)
 	}
-	s1.(*Surface).touchedInBatch = true
-	g.e.u8(opDisposeImage) // make buffer non-empty so flushSplit sends
-	g.e.u32(999)
-	tr.failNext = true
-	sc1.Dispose() // calls flushSplit -> fails
-	if tr.sends != 1 {
-		t.Fatalf("sends after failed split = %d, want 1", tr.sends)
-	}
-	if _, err := s1.NewScreenImage(64, 64); err == nil {
-		t.Fatal("NewScreenImage after failed split should return error")
-	}
-	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
-		t.Fatalf("End after already-reported split error returned %v, want nil", err)
-	}
-	if tr.sends != 1 {
-		t.Fatalf("End sent a partial batch after failed split: sends = %d, want 1", tr.sends)
-	}
-	if len(g.e.b) != HeaderSize {
-		t.Fatalf("encoder buffer leaked %d bytes after aborted End", len(g.e.b)-HeaderSize)
-	}
-
-	// Also verify End(FlushModeIntermediate) surfaces an unreported split error and resets buffer.
-	sc2, err := s1.NewScreenImage(32, 32)
+	img, err := g.NewImage(16, 16, graphicsdriver.PixelFormatRGBA8)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+	checkLost(t, "End of the lost batch", g.End(graphicsdriver.FlushModeEndFrame), cause)
+	if len(g.e.b) != HeaderSize {
+		t.Fatalf("the lost batch left %d bytes in the encoder", len(g.e.b)-HeaderSize)
+	}
+
+	pix := make([]byte, 4*16*16)
+	for frame := range 3 {
+		checkLost(t, "Begin", g.Begin(), cause)
+		checkLost(t, "WritePixels", img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 16, 16)}}), cause)
+		if _, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8); err == nil {
+			t.Fatal("NewImage after the transport failed succeeded")
+		} else {
+			checkLost(t, "NewImage", err, cause)
+		}
+		checkLost(t, "SetVertices", g.SetVertices(make([]float32, graphics.VertexFloatCount), []uint32{0}), cause)
+		checkLost(t, "ReadPixels", img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 16, 16)}}), cause)
+		img.Dispose()
+		checkLost(t, "End(Intermediate)", g.End(graphicsdriver.FlushModeIntermediate), cause)
+		checkLost(t, "End(Present)", g.End(graphicsdriver.FlushModePresent), cause)
+		if tr.calls != 1 {
+			t.Fatalf("frame %d: the transport was called %d times, want only the failed call", frame, tr.calls)
+		}
+		if len(g.e.b) != HeaderSize {
+			t.Fatalf("frame %d: the encoder kept %d bytes after the transport failed", frame, len(g.e.b)-HeaderSize)
+		}
+	}
+	for i, err := range tr.replays {
+		t.Errorf("the viewer replayed batch %d after the lost one: %v", i, err)
+	}
+	if err := g.Close(); err != nil {
 		t.Fatal(err)
 	}
-	tr.sends = 0
-	s1.(*Surface).touchedInBatch = true
-	g.e.u8(opDisposeImage)
-	g.e.u32(888)
-	tr.failNext = true
-	sc2.Dispose()
-	if err := g.End(graphicsdriver.FlushModeIntermediate); err == nil {
-		t.Fatal("End(FlushModeIntermediate) missed unreported split error")
-	}
-	if len(g.e.b) != HeaderSize {
-		t.Fatalf("encoder buffer leaked %d bytes after failed intermediate End", len(g.e.b)-HeaderSize)
-	}
+	checkLost(t, "Begin after Close", g.Begin(), cause)
+}
+
+// TestTransportSplitAndReadPixelsFailuresAreTerminal checks that the transport failing in a
+// mid-batch split (a screen's resize) or in a read of pixels latches the same terminal error.
+func TestTransportSplitAndReadPixelsFailuresAreTerminal(t *testing.T) {
+	cause := errors.New("viewer gone")
+
+	t.Run("split", func(t *testing.T) {
+		tr := newLossyTransport(cause, func(n int) bool { return n == 1 })
+		g := NewGraphics(Info{MaxImageSize: 4096}, tr)
+		defer g.Close()
+		s, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote, RemoteID: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.NewScreenImage(32, 32); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.NewScreenImage(48, 48); err != nil {
+			t.Fatal(err)
+		}
+		// The surface is touched in this batch, so a resize splits it: the split's Send fails.
+		_, err = s.NewScreenImage(64, 64)
+		checkLost(t, "NewScreenImage over a failed split", err, cause)
+		checkLost(t, "End", g.End(graphicsdriver.FlushModePresent), cause)
+		if _, err := s.NewScreenImage(64, 64); err == nil {
+			t.Fatal("NewScreenImage after the transport failed succeeded")
+		}
+		s.Dispose()
+		if tr.calls != 2 {
+			t.Fatalf("the transport was called %d times, want 2", tr.calls)
+		}
+		for i, err := range tr.replays {
+			if err != nil {
+				t.Errorf("the viewer failed batch %d: %v", i, err)
+			}
+		}
+	})
+
+	t.Run("ReadPixels", func(t *testing.T) {
+		tr := newLossyTransport(cause, func(n int) bool { return n == 0 })
+		g := NewGraphics(Info{MaxImageSize: 4096}, tr)
+		defer g.Close()
+		img, err := g.NewImage(16, 16, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pix := make([]byte, 4*16*16)
+		checkLost(t, "ReadPixels", img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, 16, 16)}}), cause)
+		checkLost(t, "End", g.End(graphicsdriver.FlushModeEndFrame), cause)
+		if tr.calls != 1 {
+			t.Fatalf("the transport was called %d times, want 1", tr.calls)
+		}
+	})
 }
 
 // TestReplayMultiFiltersOffTrailerTargets ensures ReplayMulti ignores caller-supplied targets

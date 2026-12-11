@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/gogpu/naga/ir"
@@ -374,17 +375,27 @@ func (r *Replayer) screenBackingPixels(w, h, maxImageSize int) (int64, error) {
 }
 
 // ScreenSizes parses batch's header and screen trailer and validates every referenced screen's
-// size against maxImageSize (when > 0) and r's live pixel budget (together with r's live and
-// pending-retirement offscreen images and untouched active screens, using
-// graphics.UnmanagedInternalImageSize). Callers should call this before allocating screen targets
-// for ReplayMulti. It returns nil, nil when the batch references no screens.
+// size as CheckScreens does. Callers should call this before allocating screen targets for
+// ReplayMulti. It returns nil, nil when the batch references no screens.
 func (r *Replayer) ScreenSizes(batch []byte, maxImageSize int) ([]ScreenDesc, error) {
-	screens, _, err := ParseBatch(batch)
+	b, err := ParseBatch(batch)
 	if err != nil {
 		return nil, err
 	}
+	if err := r.CheckScreens(&b, maxImageSize); err != nil {
+		return nil, err
+	}
+	return b.Screens(), nil
+}
+
+// CheckScreens validates every screen b references against maxImageSize (when > 0) and r's live
+// pixel budget (together with r's live and pending-retirement offscreen images and untouched
+// active screens, using graphics.UnmanagedInternalImageSize). Callers should call this before
+// allocating screen targets for ReplayBatch.
+func (r *Replayer) CheckScreens(b *Batch, maxImageSize int) error {
+	screens := b.Screens()
 	if len(screens) == 0 {
-		return nil, nil
+		return nil
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -394,17 +405,17 @@ func (r *Replayer) ScreenSizes(batch []byte, maxImageSize int) ([]ScreenDesc, er
 	for _, sd := range screens {
 		px, err := r.screenBackingPixels(sd.Width, sd.Height, maxImageSize)
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if existing := r.surfaces[sd.SurfaceID]; existing != nil {
 			projected -= existing.screenPixels
 		}
 		if px > budget-projected {
-			return nil, fmt.Errorf("remote: screen of %dx%d exceeds live pixel limit (%d)", sd.Width, sd.Height, r.limits.MaxPixels)
+			return fmt.Errorf("remote: screen of %dx%d exceeds live pixel limit (%d)", sd.Width, sd.Height, r.limits.MaxPixels)
 		}
 		projected += px
 	}
-	return screens, nil
+	return nil
 }
 
 // ScreenSize is the single-surface wrapper over ScreenSizes. It returns 0, 0, nil when the batch
@@ -526,10 +537,11 @@ func validateShaderGlobals(p *shader.Program) (uint8, error) {
 // Replay runs a single-surface batch on g. It returns ErrMultiSurface if batch references more
 // than one surface.
 func (r *Replayer) Replay(g graphicsdriver.Graphics, batch []byte, target *Target) (Result, error) {
-	screens, _, err := ParseBatch(batch)
+	b, err := ParseBatch(batch)
 	if err != nil {
 		return Result{}, err
 	}
+	screens := b.Screens()
 	if len(screens) > 1 {
 		return Result{}, ErrMultiSurface
 	}
@@ -537,7 +549,7 @@ func (r *Replayer) Replay(g graphicsdriver.Graphics, batch []byte, target *Targe
 	if len(screens) == 1 && target != nil {
 		targets = map[uint32]*Target{screens[0].SurfaceID: target}
 	}
-	mr, err := r.ReplayMulti(g, batch, targets)
+	mr, err := r.ReplayBatch(g, &b, targets)
 	res := Result{Draws: mr.Draws}
 	if len(mr.Presents) > 0 {
 		p := mr.Presents[len(mr.Presents)-1]
@@ -556,10 +568,22 @@ type replayCtx struct {
 	referencedSurfaces    map[uint32]struct{}
 }
 
-// ReplayMulti runs batch on g, targeting the images in targets keyed by SurfaceID. targets may be
+// ReplayMulti parses batch and runs it on g as ReplayBatch does.
+func (r *Replayer) ReplayMulti(g graphicsdriver.Graphics, batch []byte, targets map[uint32]*Target) (MultiResult, error) {
+	b, err := ParseBatch(batch)
+	if err != nil {
+		return MultiResult{}, err
+	}
+	return r.ReplayBatch(g, &b, targets)
+}
+
+// ReplayBatch runs b on g, targeting the images in targets keyed by SurfaceID. targets may be
 // nil or empty when the batch references no screens. A batch that fails a check returns an error:
 // the operations before it have run, and the app's state on this side is then unreliable.
-func (r *Replayer) ReplayMulti(g graphicsdriver.Graphics, batch []byte, targets map[uint32]*Target) (res MultiResult, err error) {
+func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[uint32]*Target) (res MultiResult, err error) {
+	if b.ops == nil {
+		return MultiResult{}, errors.New("remote: the batch was not parsed")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	defer func() {
@@ -569,10 +593,7 @@ func (r *Replayer) ReplayMulti(g graphicsdriver.Graphics, batch []byte, targets 
 			err = fmt.Errorf("remote: replaying the batch: %v", e)
 		}
 	}()
-	screens, opsEnd, err := ParseBatch(batch)
-	if err != nil {
-		return MultiResult{}, err
-	}
+	screens := b.Screens()
 	maxSize := g.MaxImageSize()
 	ctx := &replayCtx{
 		targets:               make(map[uint32]*Target, len(screens)),
@@ -628,7 +649,7 @@ func (r *Replayer) ReplayMulti(g graphicsdriver.Graphics, batch []byte, targets 
 	// viewer may overwrite or clear the driver's buffers or resize targets.
 	r.vertices, r.indices = 0, 0
 	r.lastInternalDriver, r.lastUserDriver = 0, 0
-	d := &dec{b: batch[:opsEnd], p: HeaderSize}
+	d := &dec{b: b.ops, p: HeaderSize}
 	for d.more() {
 		op := d.u8()
 		if err := r.op(g, d, op, ctx, &res); err != nil {
@@ -744,16 +765,21 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 			return fmt.Errorf("remote: %d floats are not whole vertices", len(vertices))
 		}
 		n := uint32(len(vertices) / graphics.VertexFloatCount)
-		for _, i := range indices {
+		// The batch may be memory the app can still write, such as a shared mapping, so the
+		// indices are copied before they are checked: the driver gets exactly what was checked.
+		// The copy is the replay's own, not a reused buffer, as a driver may keep the slice until
+		// its batch is submitted (the native driver pins it).
+		owned := slices.Clone(indices)
+		for _, i := range owned {
 			if i >= n {
 				return fmt.Errorf("remote: index %d past %d vertices", i, n)
 			}
 		}
-		r.vertices, r.indices = int(n), len(indices)
-		if len(indices) == 0 {
+		r.vertices, r.indices = int(n), len(owned)
+		if len(owned) == 0 {
 			return nil
 		}
-		return g.SetVertices(vertices, indices)
+		return g.SetVertices(vertices, owned)
 
 	case opNewImage:
 		id, w, h, f := d.u32(), d.u32(), d.u32(), graphicsdriver.PixelFormat(d.u8())

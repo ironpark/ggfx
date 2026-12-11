@@ -122,11 +122,24 @@ func StencilAtlasImageSizes() []image.Point {
 	return sizes
 }
 
-// ResetStencilAtlas deallocates all images held by the shared transient stencil atlas.
+// ResetStencilAtlas deallocates all images held by the shared transient stencil atlas and the
+// tile stencil image.
 func ResetStencilAtlas() {
 	theFillPathM.Lock()
 	defer theFillPathM.Unlock()
 	theAtlas.dispose()
+	theTileStencil.dispose()
+}
+
+// TileStencilForTesting returns the size of the kept tile stencil image (zero if none) and how
+// many tile stencil images have been made.
+func TileStencilForTesting() (size image.Point, allocations int) {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	if theTileStencil.img != nil {
+		size = theTileStencil.img.Bounds().Size()
+	}
+	return size, theTileStencil.allocations
 }
 
 // AASampleOffsets returns the 8 antialiasing sample offsets used by stencil rendering.
@@ -298,6 +311,7 @@ func ResetStencilCache() {
 	theFillPathM.Lock()
 	defer theFillPathM.Unlock()
 	theStencilCache.dispose()
+	theTileStencil.dispose()
 }
 
 // RenderTargetSwitchCount returns how many times fillPaths has changed the render target, from the

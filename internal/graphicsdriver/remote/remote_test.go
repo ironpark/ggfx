@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unsafe"
 
 	"github.com/gogpu/naga/ir"
 
@@ -610,6 +611,68 @@ func TestReplayResetsVerticesBetweenBatches(t *testing.T) {
 	encodeTestShaderAndDraw(t, &b2, false, image.Rect(0, 0, 10, 10), 6)
 	if _, err := r.Replay(g, v2Batch(&b2, Header{Screen: 1, Width: screenW, Height: screenH}), target); err == nil {
 		t.Error("Replay drew using stale vertices/indices from a previous batch")
+	}
+}
+
+// racingIndicesDriver stands in for an app that writes to the batch, a shared mapping, while the
+// viewer replays it: its SetVertices overwrites the batch's index bytes with an index past every
+// vertex before it reads the indices it was given.
+type racingIndicesDriver struct {
+	*fakedriver.Graphics
+	batchIndices []byte
+	got          []uint32
+}
+
+func (d *racingIndicesDriver) SetVertices(vertices []float32, indices []uint32) error {
+	for k := range d.batchIndices {
+		d.batchIndices[k] = 0xff
+	}
+	d.got = slices.Clone(indices)
+	return d.Graphics.SetVertices(vertices, indices)
+}
+
+// TestReplaySetVerticesGetsCheckedIndices checks that the driver gets the very indices the replay
+// checked against the vertices, not the batch's memory, which the app may change after the check.
+func TestReplaySetVerticesGetsCheckedIndices(t *testing.T) {
+	vs, is := quads(2)
+	var e enc
+	e.startBatch()
+	e.u8(opSetVertices)
+	e.f32s(vs)
+	e.u32s(is)
+	idxEnd := len(e.b)
+	e.finishBatch()
+	if uintptr(unsafe.Pointer(&e.b[0]))%4 != 0 {
+		t.Fatal("the batch is not 4-byte aligned, so its indices would be copied anyway")
+	}
+
+	d := &racingIndicesDriver{Graphics: fakedriver.New(), batchIndices: e.b[idxEnd-4*len(is) : idxEnd]}
+	r := NewReplayer()
+	defer r.Dispose()
+	if _, err := r.ReplayMulti(d, e.b, nil); err != nil {
+		t.Fatalf("ReplayMulti: %v", err)
+	}
+	if !slices.Equal(d.got, is) {
+		t.Fatalf("SetVertices got indices %v, want the checked %v", d.got, is)
+	}
+}
+
+// BenchmarkReplaySetVertices measures a replay of one opSetVertices of 4096 quads, whose 24,576
+// indices the replay copies before checking them.
+func BenchmarkReplaySetVertices(b *testing.B) {
+	vs, is := quads(4096)
+	var e enc
+	e.startBatch()
+	e.u8(opSetVertices)
+	e.f32s(vs)
+	e.u32s(is)
+	e.finishBatch()
+	r := NewReplayer()
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := r.ReplayMulti(noopDriver{}, e.b, nil); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

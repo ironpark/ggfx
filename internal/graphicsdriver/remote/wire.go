@@ -150,41 +150,69 @@ type Header struct {
 	Width, Height int
 }
 
-// ParseBatch validates batch's fixed header and end-of-batch screen trailer, returning the
-// referenced screens (sorted strictly ascending by SurfaceID) and the byte offset where the
-// opcode stream ends. It returns a *VersionError for a batch of another wire version.
+// MaxSurfaces is the most surfaces one batch's screen trailer may list, and so the most surfaces
+// an app's driver keeps at once. It bounds what a viewer allocates to parse a trailer before any
+// Replayer limit applies.
+const MaxSurfaces = 1024
+
+// Batch is a batch whose fixed header and screen trailer ParseBatch validated: what a viewer
+// parses once and then hands to (*Replayer).CheckScreens and (*Replayer).ReplayBatch, so that the
+// trailer is neither read again nor read differently between the checks and the replay. A Batch
+// refers to the bytes it was parsed from, which must not change until it is replayed.
+type Batch struct {
+	screens []ScreenDesc
+	// ops is the batch up to the end of its operations, header included; nil for a zero Batch.
+	ops []byte
+}
+
+// Screens returns the surfaces the batch references, sorted strictly ascending by SurfaceID,
+// with their active screen as of the end of the batch. The slice is the Batch's own: callers must
+// not modify it.
+func (b *Batch) Screens() []ScreenDesc { return b.screens }
+
+// ParseBatch validates batch's fixed header and end-of-batch screen trailer, returning the parsed
+// batch, whose screens are sorted strictly ascending by SurfaceID. It returns a *VersionError for
+// a batch of another wire version. It runs in time linear in the trailer's length, which is at
+// most MaxSurfaces entries.
 // ParseBatch performs wire-format validation only and does not check device MaxImageSize or
-// Replayer resource limits; viewers should call (*Replayer).ScreenSizes before allocating targets.
-func ParseBatch(batch []byte) (screens []ScreenDesc, opsEnd int, err error) {
+// Replayer resource limits; viewers should call (*Replayer).CheckScreens or
+// (*Replayer).ScreenSizes before allocating targets.
+func ParseBatch(batch []byte) (Batch, error) {
 	if len(batch) < 6 || string(batch[:4]) != batchMagic {
-		return nil, 0, errors.New("remote: not a batch")
+		return Batch{}, errors.New("remote: not a batch")
 	}
 	if v := int(binary.LittleEndian.Uint16(batch[4:])); v != Version {
-		return nil, 0, &VersionError{Got: v, Want: Version}
+		return Batch{}, &VersionError{Got: v, Want: Version}
 	}
 	if len(batch) < HeaderSize+trailerFooterSize {
-		return nil, 0, errors.New("remote: the batch's header is cut short")
+		return Batch{}, errors.New("remote: the batch's header is cut short")
 	}
 	if binary.LittleEndian.Uint16(batch[6:]) != 0 ||
 		binary.LittleEndian.Uint32(batch[8:]) != 0 ||
 		binary.LittleEndian.Uint32(batch[12:]) != 0 ||
 		binary.LittleEndian.Uint32(batch[16:]) != 0 {
-		return nil, 0, errors.New("remote: the batch's reserved header field is not 0")
+		return Batch{}, errors.New("remote: the batch's reserved header field is not 0")
 	}
 	n := len(batch)
 	if string(batch[n-4:]) != trailerMagic {
-		return nil, 0, errors.New("remote: the batch's screen trailer is missing")
+		return Batch{}, errors.New("remote: the batch's screen trailer is missing")
 	}
 	count := binary.LittleEndian.Uint32(batch[n-8 : n-4])
+	if count > MaxSurfaces {
+		return Batch{}, fmt.Errorf("remote: the batch's screen trailer lists %d surfaces, more than %d", count, MaxSurfaces)
+	}
 	avail := uint64(n - HeaderSize - trailerFooterSize)
 	if uint64(count)*screenHeaderSize > avail {
-		return nil, 0, errors.New("remote: the batch's screen trailer is cut short")
+		return Batch{}, errors.New("remote: the batch's screen trailer is cut short")
 	}
-	opsEnd = n - trailerFooterSize - int(count)*screenHeaderSize
+	opsEnd := n - trailerFooterSize - int(count)*screenHeaderSize
 	if count == 0 {
-		return nil, opsEnd, nil
+		return Batch{ops: batch[:opsEnd:opsEnd]}, nil
 	}
-	screens = make([]ScreenDesc, count)
+	screens := make([]ScreenDesc, count)
+	// Surface ids are sorted, which makes them unique; screen ids are not, so a set catches a
+	// screen id two surfaces both claim.
+	screenIDs := make(map[uint32]struct{}, count)
 	var prevSurface uint32
 	for i := range screens {
 		off := opsEnd + i*screenHeaderSize
@@ -193,16 +221,15 @@ func ParseBatch(batch []byte) (screens []ScreenDesc, opsEnd int, err error) {
 		w := int(binary.LittleEndian.Uint32(batch[off+8:]))
 		h := int(binary.LittleEndian.Uint32(batch[off+12:]))
 		if surfaceID == 0 || surfaceID <= prevSurface {
-			return nil, 0, fmt.Errorf("remote: invalid or unsorted surface id %d in screen trailer", surfaceID)
+			return Batch{}, fmt.Errorf("remote: invalid or unsorted surface id %d in screen trailer", surfaceID)
 		}
 		if screenID == 0 || w <= 0 || h <= 0 || w > math.MaxInt32 || h > math.MaxInt32 {
-			return nil, 0, fmt.Errorf("remote: invalid screen in the batch's trailer: surface %d, screen %d, %dx%d", surfaceID, screenID, w, h)
+			return Batch{}, fmt.Errorf("remote: invalid screen in the batch's trailer: surface %d, screen %d, %dx%d", surfaceID, screenID, w, h)
 		}
-		for j := range i {
-			if screens[j].ScreenID == screenID {
-				return nil, 0, fmt.Errorf("remote: duplicate screen id %d in screen trailer", screenID)
-			}
+		if _, dup := screenIDs[screenID]; dup {
+			return Batch{}, fmt.Errorf("remote: duplicate screen id %d in screen trailer", screenID)
 		}
+		screenIDs[screenID] = struct{}{}
 		prevSurface = surfaceID
 		screens[i] = ScreenDesc{
 			SurfaceID: surfaceID,
@@ -211,16 +238,17 @@ func ParseBatch(batch []byte) (screens []ScreenDesc, opsEnd int, err error) {
 			Height:    h,
 		}
 	}
-	return screens, opsEnd, nil
+	return Batch{screens: screens, ops: batch[:opsEnd:opsEnd]}, nil
 }
 
 // ParseHeader returns the single-surface header of batch. It returns ErrMultiSurface if the batch
 // references more than one surface, and a *VersionError for another wire version.
 func ParseHeader(batch []byte) (Header, error) {
-	screens, _, err := ParseBatch(batch)
+	b, err := ParseBatch(batch)
 	if err != nil {
 		return Header{}, err
 	}
+	screens := b.Screens()
 	if len(screens) == 0 {
 		return Header{}, nil
 	}

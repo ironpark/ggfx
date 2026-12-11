@@ -31,6 +31,14 @@ import (
 
 // Transport carries batches to the viewer. Its methods are called on the render thread, one at a
 // time; the batch is the driver's to reuse once they return, so a transport copies what it keeps.
+//
+// A transport delivers every batch, in order, or fails. An error from either method is terminal
+// for the driver: the batch may or may not have reached the viewer, so the app and the viewer no
+// longer agree on which images, shaders, and screens exist, and nothing sent after it could be
+// replayed correctly. The driver latches the first error as a *TransportError, which reports
+// IsDeviceLost, sends nothing more, and returns it from every later call, so the renderer treats
+// it as a lost device. A transport that can recover from a broken connection must do so inside
+// the call (retry, reconnect and resend) and return an error only when it cannot.
 type Transport interface {
 	// Send ships a batch that ends a frame. present reports that it ends with a Present of the
 	// screen. Send may block, as a transport that keeps the app from running ahead of the viewer
@@ -41,6 +49,24 @@ type Transport interface {
 	// regions of image id into dsts, in the image's pixel format, rows tightly packed.
 	ReadPixels(batch []byte, id uint32, regions []image.Rectangle, dsts [][]byte) error
 }
+
+// TransportError reports that the Transport failed to ship a batch, which loses the viewer for
+// good: see Transport. It reports IsDeviceLost, the renderer's mark of a terminal driver error.
+type TransportError struct {
+	// Op is the Transport method that failed: "Send" or "ReadPixels".
+	Op string
+	// Err is what the Transport returned.
+	Err error
+}
+
+func (e *TransportError) Error() string {
+	return fmt.Sprintf("remote: the transport's %s failed, and the viewer is lost: %v", e.Op, e.Err)
+}
+
+func (e *TransportError) Unwrap() error { return e.Err }
+
+// IsDeviceLost reports true: a lost batch cannot be recovered from.
+func (e *TransportError) IsDeviceLost() bool { return true }
 
 // Graphics is the app's side: a graphicsdriver.Graphics that encodes each call.
 type Graphics struct {
@@ -55,11 +81,10 @@ type Graphics struct {
 	surfacesM sync.Mutex
 	surfaces  map[uint32]*Surface
 
-	// batchErr stores a fatal transport error from a split flush inside the current Begin..End
-	// sequence. Once set, void methods stop encoding into g.e.b, error-returning methods return
-	// it (setting batchErrReported), and End(any mode) aborts and resets the batch without Send.
-	batchErr         error
-	batchErrReported bool
+	// lost is the first transport failure, latched for good (see Transport). Once set, void
+	// methods encode nothing, error-returning methods and End return it, and the transport is not
+	// called again. It is render-thread state, as the encoder is.
+	lost *TransportError
 
 	// Vertex/index tracking for mid-flush batch splits (flushSplit / ReadPixels). Fast path (no
 	// split) stores only byte offsets inside g.e.b with zero copying; on an actual split, the
@@ -109,19 +134,23 @@ func (g *Graphics) snapshotSurfaces() []*Surface {
 	return surfs
 }
 
-func (g *Graphics) recordBatchErr(err error) {
-	if err != nil && g.batchErr == nil {
-		g.batchErr = err
-		g.batchErrReported = false
+// lostErr returns the latched transport failure, or nil. It returns a nil error interface, not a
+// nil *TransportError, while the driver is not lost.
+func (g *Graphics) lostErr() error {
+	if g.lost == nil {
+		return nil
 	}
+	return g.lost
 }
 
-func (g *Graphics) checkBatchErr() error {
-	if g.batchErr != nil {
-		g.batchErrReported = true
-		return g.batchErr
+// lose latches err, which the transport's op returned, unless a failure is latched already, and
+// discards the batch being encoded. It returns the latched error.
+func (g *Graphics) lose(op string, err error) error {
+	if g.lost == nil {
+		g.lost = &TransportError{Op: op, Err: err}
 	}
-	return nil
+	g.discardBatch()
+	return g.lost
 }
 
 func (g *Graphics) clearVerts() {
@@ -143,11 +172,8 @@ func (g *Graphics) snapshotVertsForSplit() {
 	g.needResendVerts = true
 }
 
-func (g *Graphics) abortBatch() error {
-	err := g.batchErr
-	reported := g.batchErrReported
-	g.batchErr = nil
-	g.batchErrReported = false
+// discardBatch drops the batch being encoded and the damage recorded for it, without shipping it.
+func (g *Graphics) discardBatch() {
 	g.clearVerts()
 	g.reset()
 	for _, s := range g.snapshotSurfaces() {
@@ -156,10 +182,6 @@ func (g *Graphics) abortBatch() error {
 		s.resetDamageLocked()
 		s.damageM.Unlock()
 	}
-	if reported {
-		return nil
-	}
-	return err
 }
 
 // finishBatch writes the fixed header, appends the screen trailer for every surface referenced in
@@ -188,8 +210,8 @@ func (g *Graphics) finishBatch() []byte {
 // paired with the exact screen size they were encoded against when that surface resizes or
 // disposes mid-batch.
 func (g *Graphics) flushSplit() error {
-	if g.batchErr != nil {
-		return g.batchErr
+	if err := g.lostErr(); err != nil {
+		return err
 	}
 	if len(g.e.b) <= HeaderSize {
 		for _, s := range g.snapshotSurfaces() {
@@ -202,9 +224,9 @@ func (g *Graphics) flushSplit() error {
 	err := g.t.Send(g.finishBatch(), false)
 	g.reset()
 	if err != nil {
-		g.recordBatchErr(err)
+		return g.lose("Send", err)
 	}
-	return err
+	return nil
 }
 
 func (g *Graphics) newID() uint32 {
@@ -219,7 +241,7 @@ func (g *Graphics) Initialize() error            { return nil }
 func (g *Graphics) ColorSpace() color.ColorSpace { return color.ColorSpace(g.info.ColorSpace) }
 func (g *Graphics) Begin() error {
 	g.clearVerts()
-	return nil
+	return g.lostErr()
 }
 func (g *Graphics) MaxImageSize() int             { return g.info.MaxImageSize }
 func (g *Graphics) FlipsY() bool                  { return g.info.FlipsY }
@@ -258,11 +280,9 @@ func (g *Graphics) Trim() error {
 	return nil
 }
 
-// Close releases encoder scratch buffers idempotently.
+// Close releases encoder scratch buffers idempotently. A latched transport failure stays latched.
 func (g *Graphics) Close() error {
 	g.e.b = nil
-	g.batchErr = nil
-	g.batchErrReported = false
 	g.clearVerts()
 	g.savedVerts = nil
 	g.savedIdxs = nil
@@ -306,8 +326,9 @@ func (g *Graphics) SupportsPixelFormat(format graphicsdriver.PixelFormat) bool {
 // replays a frame's commands in order all the same, and one batch a frame costs least.
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 	g.clearVerts()
-	if g.batchErr != nil {
-		return g.abortBatch()
+	if err := g.lostErr(); err != nil {
+		g.discardBatch()
+		return err
 	}
 	if mode == graphicsdriver.FlushModeIntermediate {
 		return nil
@@ -348,7 +369,10 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 	g.batchUse.ObserveNow(len(g.e.b))
 	err := g.t.Send(g.finishBatch(), anyPresent)
 	g.reset()
-	return err
+	if err != nil {
+		return g.lose("Send", err)
+	}
+	return nil
 }
 
 func (s *Surface) resetDamageLocked() {
@@ -363,7 +387,7 @@ func (s *Surface) resetDamageLocked() {
 }
 
 func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return err
 	}
 	g.e.b = slices.Grow(g.e.b, 1+7+4*len(vertices)+7+4*len(indices))
@@ -380,7 +404,7 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 }
 
 func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return nil, err
 	}
 	i := &Image{g: g, id: g.newID(), width: width, height: height, format: format}
@@ -417,13 +441,16 @@ func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdr
 	if _, exists := g.surfaces[id]; exists {
 		return nil, fmt.Errorf("remote: surface %d already exists", id)
 	}
+	if len(g.surfaces) >= MaxSurfaces {
+		return nil, fmt.Errorf("remote: more than %d surfaces", MaxSurfaces)
+	}
 	s := &Surface{g: g, id: id}
 	g.surfaces[id] = s
 	return s, nil
 }
 
 func (g *Graphics) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdriver.Shader, error) {
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return nil, err
 	}
 	if desc == nil || desc.WGSL == nil {
@@ -448,7 +475,7 @@ func idOf(i graphicsdriver.Image) uint32 {
 }
 
 func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return err
 	}
 	if renderState != (graphicsdriver.RenderState{}) {
@@ -536,12 +563,11 @@ type Surface struct {
 
 func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
 	g := s.g
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return nil, err
 	}
 	if s.touchedInBatch {
 		if err := g.flushSplit(); err != nil {
-			g.batchErrReported = true
 			return nil, err
 		}
 	}
@@ -563,7 +589,7 @@ func (s *Surface) FlipsY() bool { return s.g.info.FlipsY }
 
 func (s *Surface) Dispose() {
 	g := s.g
-	if g.batchErr == nil && s.createdOnWire && s.touchedInBatch {
+	if g.lost == nil && s.createdOnWire && s.touchedInBatch {
 		_ = g.flushSplit()
 	}
 	g.surfacesM.Lock()
@@ -571,7 +597,7 @@ func (s *Surface) Dispose() {
 		delete(g.surfaces, s.id)
 	}
 	g.surfacesM.Unlock()
-	if !s.createdOnWire || g.batchErr != nil {
+	if !s.createdOnWire || g.lost != nil {
 		s.screen = nil
 		s.drawn = false
 		s.createdOnWire = false
@@ -641,14 +667,14 @@ type Image struct {
 
 func (i *Image) Dispose() {
 	g := i.g
-	if g.batchErr == nil && i.screen && i.surface != nil && i.surface.touchedInBatch {
+	if g.lost == nil && i.screen && i.surface != nil && i.surface.touchedInBatch {
 		_ = g.flushSplit()
 	}
 	if i.screen && i.surface != nil && i.surface.screen == i {
 		i.surface.screen = nil
 		i.surface.drawn = false
 	}
-	if g.batchErr != nil {
+	if g.lost != nil {
 		return
 	}
 	g.e.u8(opDisposeImage)
@@ -657,7 +683,7 @@ func (i *Image) Dispose() {
 
 func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	g := i.g
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return err
 	}
 	total := 1 + 4 + 4
@@ -678,7 +704,7 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 // ReadPixels is a round trip: it ships the batch so far and waits for the viewer's answer.
 func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	g := i.g
-	if err := g.checkBatchErr(); err != nil {
+	if err := g.lostErr(); err != nil {
 		return err
 	}
 	if i.screen && i.surface != nil {
@@ -693,10 +719,9 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	err := g.t.ReadPixels(g.finishBatch(), i.id, regions, dsts)
 	g.reset()
 	if err != nil {
-		g.recordBatchErr(err)
-		g.batchErrReported = true
+		return g.lose("ReadPixels", err)
 	}
-	return err
+	return nil
 }
 
 func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
@@ -711,7 +736,7 @@ type Shader struct {
 
 func (s *Shader) Dispose() {
 	g := s.g
-	if g.batchErr != nil {
+	if g.lost != nil {
 		return
 	}
 	g.e.u8(opDisposeShader)
