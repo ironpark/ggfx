@@ -527,3 +527,131 @@ func BenchmarkDrawImagesGlyphs(b *testing.B) {
 		}
 	})
 }
+
+// TestInstancedQuadsParityWithTriangles verifies pixel-exact parity between the index-free
+// instanced quad fast path (DrawImage & DrawImages, both <= 85 inline and > 85 buffered batches,
+// RGBA8 + A8 glyph sources, ColorScale tinting, negative flips, and interleaved DrawTriangles)
+// and an independent DrawTriangles reference.
+func TestInstancedQuadsParityWithTriangles(t *testing.T) {
+	// RGBA8 source + A8 alpha glyph-like source.
+	rgbaSrc := ggfx.NewImage(8, 8)
+	defer rgbaSrc.Deallocate()
+	rgbaPix := make([]byte, 8*8*4)
+	for y := range 8 {
+		for x := range 8 {
+			off := (y*8 + x) * 4
+			rgbaPix[off+0] = byte(40 + x*25)
+			rgbaPix[off+1] = byte(30 + y*25)
+			rgbaPix[off+2] = byte(200 - x*15)
+			rgbaPix[off+3] = 255
+		}
+	}
+	rgbaSrc.WritePixels(rgbaPix)
+
+	alphaSrc := ggfx.NewImageWithOptions(image.Rect(0, 0, 8, 8), &ggfx.NewImageOptions{
+		Unmanaged: true,
+		Format:    ggfx.PixelFormatAlpha,
+	})
+	defer alphaSrc.Deallocate()
+	alphaPix := make([]byte, 8*8)
+	for y := range 8 {
+		for x := range 8 {
+			alphaPix[y*8+x] = byte((x + y*8) * 4)
+		}
+	}
+	alphaSrc.WritePixels(alphaPix)
+
+	const dstW, dstH = 256, 160
+	var tint ggfx.ColorScale
+	tint.Scale(0.9, 0.6, 0.3, 0.85)
+
+	render := func(useTrianglesRef bool) []byte {
+		dst := ggfx.NewImage(dstW, dstH)
+		defer dst.Deallocate()
+		dst.Fill(color.RGBA{0x12, 0x18, 0x22, 0xff})
+
+		// 1. Large batch (> 85 quads to exercise buffered instanced path): 120 A8 glyphs.
+		draws := make([]ggfx.ImageDraw, 120)
+		for k := range draws {
+			var cs ggfx.ColorScale
+			if k%2 == 0 {
+				cs = tint
+			} else {
+				cs.Scale(0.3, 0.8, 0.9, 1.0)
+			}
+			draws[k] = ggfx.ImageDraw{
+				Image:      alphaSrc,
+				X:          float64((k % 20) * 10),
+				Y:          float64((k / 20) * 12),
+				ColorScale: cs,
+			}
+		}
+		if !useTrianglesRef {
+			dst.DrawImages(draws, &ggfx.DrawImageOptions{Filter: ggfx.FilterNearest})
+		} else {
+			for _, d := range draws {
+				cr, cg, cb, ca := d.ColorScale.R(), d.ColorScale.G(), d.ColorScale.B(), d.ColorScale.A()
+				if cr == 0 && cg == 0 && cb == 0 && ca == 0 {
+					cr, cg, cb, ca = 1, 1, 1, 1
+				}
+				x0, y0 := float32(d.X), float32(d.Y)
+				x1, y1 := x0+8, y0+8
+				vs := []ggfx.Vertex{
+					{DstX: x0, DstY: y0, SrcX: 0, SrcY: 0, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+					{DstX: x1, DstY: y0, SrcX: 8, SrcY: 0, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+					{DstX: x0, DstY: y1, SrcX: 0, SrcY: 8, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+					{DstX: x1, DstY: y1, SrcX: 8, SrcY: 8, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+				}
+				dst.DrawTriangles(vs, []uint16{0, 1, 2, 1, 2, 3}, alphaSrc, &ggfx.DrawTrianglesOptions{
+					ColorScaleMode: ggfx.ColorScaleModePremultipliedAlpha,
+					Filter:         ggfx.FilterNearest,
+				})
+			}
+		}
+
+		// 2. Interleaved DrawTriangles in the middle of the frame.
+		triVerts := []ggfx.Vertex{
+			{DstX: 10, DstY: 100, SrcX: 0, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+			{DstX: 40, DstY: 100, SrcX: 8, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+			{DstX: 25, DstY: 130, SrcX: 4, SrcY: 8, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+		}
+		dst.DrawTriangles(triVerts, []uint16{0, 1, 2}, rgbaSrc, &ggfx.DrawTrianglesOptions{
+			ColorScaleMode: ggfx.ColorScaleModePremultipliedAlpha,
+			Filter:         ggfx.FilterNearest,
+		})
+
+		// 3. Small batch (<= 85 quads) with horizontal flip (negative X scale) & sub-image.
+		sub := rgbaSrc.SubImage(image.Rect(1, 1, 7, 7)).(*ggfx.Image)
+		var flip ggfx.GeoM
+		flip.Scale(-2, 2)
+		flip.Translate(120, 96)
+		if !useTrianglesRef {
+			dst.DrawImage(sub, &ggfx.DrawImageOptions{GeoM: flip, Filter: ggfx.FilterNearest, ColorScale: tint})
+		} else {
+			vs := []ggfx.Vertex{
+				{DstX: 120, DstY: 96, SrcX: 1, SrcY: 1, ColorR: 0.9, ColorG: 0.6, ColorB: 0.3, ColorA: 0.85},
+				{DstX: 108, DstY: 96, SrcX: 7, SrcY: 1, ColorR: 0.9, ColorG: 0.6, ColorB: 0.3, ColorA: 0.85},
+				{DstX: 120, DstY: 108, SrcX: 1, SrcY: 7, ColorR: 0.9, ColorG: 0.6, ColorB: 0.3, ColorA: 0.85},
+				{DstX: 108, DstY: 108, SrcX: 7, SrcY: 7, ColorR: 0.9, ColorG: 0.6, ColorB: 0.3, ColorA: 0.85},
+			}
+			dst.DrawTriangles(vs, []uint16{0, 1, 2, 1, 2, 3}, rgbaSrc, &ggfx.DrawTrianglesOptions{
+				ColorScaleMode: ggfx.ColorScaleModePremultipliedAlpha,
+				Filter:         ggfx.FilterNearest,
+			})
+		}
+
+		out := make([]byte, 4*dstW*dstH)
+		dst.ReadPixels(out)
+		return out
+	}
+
+	got := render(false)
+	want := render(true)
+	if !bytes.Equal(got, want) {
+		for p := 0; p < len(want); p += 4 {
+			if !bytes.Equal(got[p:p+4], want[p:p+4]) {
+				t.Fatalf("pixel (%d,%d) mismatch: got %v, want %v", (p/4)%dstW, (p/4)/dstW, got[p:p+4], want[p:p+4])
+			}
+		}
+	}
+}

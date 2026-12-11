@@ -51,6 +51,7 @@ pub const VertexStageCache = struct {
 pub const RpsKey = struct {
     pix: mtl.PixelFormat,
     has_depth: bool,
+    instanced: bool = false,
     src_rgb: u8,
     src_a: u8,
     dst_rgb: u8,
@@ -58,10 +59,11 @@ pub const RpsKey = struct {
     op_rgb: u8,
     op_a: u8,
 
-    pub fn init(pix: mtl.PixelFormat, has_depth: bool, b: abi.Blend) RpsKey {
+    pub fn init(pix: mtl.PixelFormat, has_depth: bool, instanced: bool, b: abi.Blend) RpsKey {
         return .{
             .pix = pix,
             .has_depth = has_depth,
+            .instanced = instanced,
             .src_rgb = b.src_rgb,
             .src_a = b.src_a,
             .dst_rgb = b.dst_rgb,
@@ -119,7 +121,35 @@ pub const Shader = struct {
         blend: abi.Blend,
         diag: *Diag,
     ) Error!PipelineLookup {
-        const key = RpsKey.init(pix, has_depth, blend);
+        return self.getOrCreatePipelineWithVS(gpa, device, self.vs, true, pix, has_depth, false, blend, diag);
+    }
+
+    pub fn getOrCreateInstancedQuadPipeline(
+        self: *Shader,
+        gpa: Allocator,
+        device: mtl.Device,
+        quad_vs: mtl.Function,
+        pix: mtl.PixelFormat,
+        has_depth: bool,
+        blend: abi.Blend,
+        diag: *Diag,
+    ) Error!PipelineLookup {
+        return self.getOrCreatePipelineWithVS(gpa, device, quad_vs, false, pix, has_depth, true, blend, diag);
+    }
+
+    fn getOrCreatePipelineWithVS(
+        self: *Shader,
+        gpa: Allocator,
+        device: mtl.Device,
+        vs: mtl.Function,
+        use_vertex_descriptor: bool,
+        pix: mtl.PixelFormat,
+        has_depth: bool,
+        instanced: bool,
+        blend: abi.Blend,
+        diag: *Diag,
+    ) Error!PipelineLookup {
+        const key = RpsKey.init(pix, has_depth, instanced, blend);
         if (self.rpss.get(key)) |rps| {
             return .{ .rps = rps, .created_new = false };
         }
@@ -151,7 +181,7 @@ pub const Shader = struct {
 
         const depth_pix: mtl.PixelFormat = if (has_depth) .depth32_float else .invalid;
         const rps = try device.newRenderPipelineState(
-            self.vs,
+            vs,
             self.fs,
             pix,
             depth_pix,
@@ -161,6 +191,7 @@ pub const Shader = struct {
             dst_a,
             op_rgb,
             op_a,
+            use_vertex_descriptor,
             diag,
         );
         errdefer rps.release();
@@ -236,7 +267,9 @@ test "depthFuncToMetal, cullModeToMetal, and RpsKey depth differentiation" {
     try std.testing.expectError(error.InvalidArgument, cullModeToMetal(3));
 
     const b = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 };
-    const k_no_depth = RpsKey.init(.rgba8_unorm, false, b);
-    const k_depth = RpsKey.init(.rgba8_unorm, true, b);
+    const k_no_depth = RpsKey.init(.rgba8_unorm, false, false, b);
+    const k_depth = RpsKey.init(.rgba8_unorm, true, false, b);
+    const k_instanced = RpsKey.init(.rgba8_unorm, false, true, b);
     try std.testing.expect(!std.meta.eql(k_no_depth, k_depth));
+    try std.testing.expect(!std.meta.eql(k_no_depth, k_instanced));
 }

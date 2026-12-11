@@ -28,6 +28,12 @@ type DstRegion struct {
 	IndexCount int
 }
 
+// QuadDstRegion is a clip region and the number of quad instances drawn within it.
+type QuadDstRegion struct {
+	Region    image.Rectangle
+	QuadCount int
+}
+
 // FlushMode specifies whether a command batch completes or presents a frame.
 type FlushMode int
 
@@ -80,6 +86,7 @@ type DriverCapabilities struct {
 	NeedsClearingScreen     bool
 	SupportsA8              bool
 	Supports3D              bool
+	SupportsInstancedQuads  bool
 }
 
 type Graphics interface {
@@ -180,6 +187,14 @@ type Surface interface {
 
 type Resetter interface {
 	Reset() error
+}
+
+// InstancedQuadDrawer is an optional Graphics interface for index-free instanced rendering of
+// axis-aligned quads. Drivers that implement it and advertise Capabilities().SupportsInstancedQuads
+// receive compact 48-byte QuadInstance records directly without index buffers.
+type InstancedQuadDrawer interface {
+	SetQuadInstances(quads []graphics.QuadInstance) error
+	DrawQuads(dst Image, srcs [graphics.ShaderSrcImageCount]Image, shader Shader, dstRegions []QuadDstRegion, quadOffset int, blend Blend, uniforms []uint32, versions UniformVersions) error
 }
 
 type Image interface {

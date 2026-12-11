@@ -67,13 +67,22 @@ type commandQueue struct {
 	// vertices represents a vertices data in OpenGL's array buffer.
 	vertices []float32
 	indices  []uint32
+	quads    []graphics.QuadInstance
 
-	// verticesUse and indicesUse track how many vertices and indices the flushes of recent frames
+	// Fallback expansion scratch used only when flushing drawQuadsCommand to drivers that do
+	// not implement graphicsdriver.InstancedQuadDrawer.
+	fbVertices   []float32
+	fbIndices    []uint32
+	fbDstRegions []graphicsdriver.DstRegion
+
+	// verticesUse, indicesUse and quadsUse track how many elements the flushes of recent frames
 	// held for standalone queues without a manager. Managed queues share peaks in mgr.
 	verticesUse recent.Peak
 	indicesUse  recent.Peak
+	quadsUse    recent.Peak
 
 	tmpNumVertexFloats int
+	tmpNumQuads        int
 
 	// reportedBufferBytes and reportedUniformBytes are this queue's last contributions to the
 	// global bufferBytes and uniformBufferBytes atomic counters.
@@ -85,9 +94,9 @@ type commandQueue struct {
 	lastDstRegion  image.Rectangle
 	lastSrcRegions [graphics.ShaderSrcImageCount]image.Rectangle
 
-	// lastDraw is the draw command enqueued last, whose uniform blocks a new draw command's are
-	// compared with, for merging and for their versions.
-	lastDraw *drawTrianglesCommand
+	// lastDrawUniforms is the uniform block of the draw command enqueued last, whose blocks a
+	// new draw command's are compared with, for merging and for their versions.
+	lastDrawUniforms []uint32
 
 	// execVersions and execFlipsY are those of the draw command run last in the flush in progress;
 	// zero versions before the first.
@@ -95,6 +104,7 @@ type commandQueue struct {
 	execFlipsY   bool
 
 	drawTrianglesCommandPool drawTrianglesCommandPool
+	drawQuadsCommandPool     drawQuadsCommandPool
 	writePixelsCommandPool   writePixelsCommandPool
 
 	// uploadedBytes are the pixels the write-pixels commands uploaded, given back to the pool of
@@ -142,11 +152,18 @@ func (q *commandQueue) indexSeed() int {
 	return 0
 }
 
+func (q *commandQueue) quadSeed() int {
+	if q.mgr != nil {
+		return q.mgr.quadSeed()
+	}
+	return 0
+}
+
 func (q *commandQueue) updateBufferBytes() {
 	if q.mgr != &theCommandQueueManager {
 		return
 	}
-	cur := int64(cap(q.vertices))*4 + int64(cap(q.indices))*4
+	cur := int64(cap(q.vertices))*4 + int64(cap(q.indices))*4 + int64(cap(q.quads))*graphics.QuadInstanceBytes
 	if diff := cur - q.reportedBufferBytes; diff != 0 {
 		bufferBytes.Add(diff)
 		q.reportedBufferBytes = cur
@@ -235,8 +252,8 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 
 	// Whether the user's block is the last draw command's tells both whether the draw merges and,
 	// if it does not, whether its block keeps that command's version.
-	prev := q.lastDraw
-	sameUser := prev != nil && slices.Equal(prev.uniforms[graphics.PreservedUniformDwordCount:], uniforms)
+	prevUniforms := q.lastDrawUniforms
+	sameUser := prevUniforms != nil && slices.Equal(prevUniforms[graphics.PreservedUniformDwordCount:], uniforms)
 
 	// Most draws that merge are told so by what the uniforms are made from, without making them.
 	if last != nil && sameUser && q.sameRegionsAsLast(shader, dstRegion, srcRegions) {
@@ -256,7 +273,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 	}
 	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, shader.is3D(), mask)
 
-	sameInternal := prev != nil && slices.Equal(prev.uniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
+	sameInternal := prevUniforms != nil && slices.Equal(prevUniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
 	if last != nil && sameUser && sameInternal {
 		q.mergeIntoLast(last, len(vertices), len(indices), dstRegion)
 		// The merged command keeps the last command's uniforms, which are equal.
@@ -289,7 +306,102 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 		}
 	}
 	q.commands = append(q.commands, c)
-	q.lastDraw = c
+	q.lastDrawUniforms = c.uniforms
+}
+
+const maxQuadCount = math.MaxUint32 / graphics.QuadInstanceBytes
+
+func mustUseDifferentQuadBuffer(nextNumQuads int) bool {
+	return nextNumQuads < 0 || nextNumQuads > maxQuadCount
+}
+
+// EnqueueDrawQuadsCommand enqueues an index-free instanced quad drawing command.
+func (q *commandQueue) EnqueueDrawQuadsCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	if len(quads) == 0 {
+		return
+	}
+	if len(quads) > maxQuadCount {
+		panic(fmt.Sprintf("graphicscommand: len(quads) must be <= %d but was %d", maxQuadCount, len(quads)))
+	}
+
+	var split bool
+	if mustUseDifferentQuadBuffer(q.tmpNumQuads + len(quads)) {
+		q.tmpNumQuads = 0
+		split = true
+	}
+
+	if len(q.quads)+len(quads) > cap(q.quads) {
+		q.quads = growSlice(q.quads, len(quads), q.quadSeed())
+		q.updateBufferBytes()
+	}
+	q.quads = append(q.quads, quads...)
+	q.tmpNumQuads += len(quads)
+
+	var last *drawQuadsCommand
+	if !split && 0 < len(q.commands) {
+		if c, ok := q.commands[len(q.commands)-1].(*drawQuadsCommand); ok && c.canMergeWithoutUniforms(dst, srcs, blend, shader) {
+			last = c
+		}
+	}
+
+	prevUniforms := q.lastDrawUniforms
+	sameUser := prevUniforms != nil && slices.Equal(prevUniforms[graphics.PreservedUniformDwordCount:], uniforms)
+
+	if last != nil && sameUser && q.sameRegionsAsLast(shader, dstRegion, srcRegions) {
+		q.mergeIntoLastQuads(last, len(quads), dstRegion)
+		return
+	}
+	q.lastDstRegion = dstRegion
+	q.lastSrcRegions = srcRegions
+
+	mask := shaderir.InternalUniformAll
+	if shader != nil {
+		mask = shader.ir.InternalUniformMask()
+	}
+	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, false, mask)
+
+	sameInternal := prevUniforms != nil && slices.Equal(prevUniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
+	if last != nil && sameUser && sameInternal {
+		q.mergeIntoLastQuads(last, len(quads), dstRegion)
+		q.uint32sBuffer.free(uniforms)
+		return
+	}
+
+	c := q.drawQuadsCommandPool.get()
+	c.dst = dst
+	c.srcs = srcs
+	c.blend = blend
+	c.dstRegions = append(c.dstRegions[:0], graphicsdriver.QuadDstRegion{
+		Region:    dstRegion,
+		QuadCount: len(quads),
+	})
+	c.shader = shader
+	c.uniforms = uniforms
+	c.sameInternalAsPrev = sameInternal
+	c.sameUserAsPrev = sameUser
+	c.firstCaller = ""
+	if debug.IsDebug {
+		file, line, typ := debug.FirstCaller()
+		switch typ {
+		case debug.CallerTypeRegular:
+			c.firstCaller = fmt.Sprintf("%s:%d", file, line)
+		case debug.CallerTypeInternal:
+			c.firstCaller = fmt.Sprintf("%s:%d (internal)", file, line)
+		}
+	}
+	q.commands = append(q.commands, c)
+	q.lastDrawUniforms = c.uniforms
+}
+
+func (q *commandQueue) mergeIntoLastQuads(last *drawQuadsCommand, quads int, dstRegion image.Rectangle) {
+	if r := &last.dstRegions[len(last.dstRegions)-1]; r.Region == dstRegion {
+		r.QuadCount += quads
+		return
+	}
+	last.dstRegions = append(last.dstRegions, graphicsdriver.QuadDstRegion{
+		Region:    dstRegion,
+		QuadCount: quads,
+	})
 }
 
 // sameRegionsAsLast reports whether a draw with shader and the given regions has the internal
@@ -312,11 +424,15 @@ func (q *commandQueue) sameRegionsAsLast(shader *Shader, dstRegion image.Rectang
 // it when it was equal to that command's at enqueueing and the flip, which only the internal
 // block takes, is the same.
 func (q *commandQueue) uniformVersions(c *drawTrianglesCommand, flipsY bool) graphicsdriver.UniformVersions {
+	return q.uniformVersionsFlags(c.sameInternalAsPrev, c.sameUserAsPrev, flipsY)
+}
+
+func (q *commandQueue) uniformVersionsFlags(sameInternal, sameUser, flipsY bool) graphicsdriver.UniformVersions {
 	v := q.execVersions
-	if v.Internal == 0 || !c.sameInternalAsPrev || flipsY != q.execFlipsY {
+	if v.Internal == 0 || !sameInternal || flipsY != q.execFlipsY {
 		v.Internal = graphicsdriver.NewUniformVersion()
 	}
-	if v.User == 0 || !c.sameUserAsPrev {
+	if v.User == 0 || !sameUser {
 		v.User = graphicsdriver.NewUniformVersion()
 	}
 	q.execVersions = v
@@ -558,6 +674,8 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 		switch c := c.(type) {
 		case *drawTrianglesCommand:
 			q.drawTrianglesCommandPool.put(c)
+		case *drawQuadsCommand:
+			q.drawQuadsCommandPool.put(c)
 		case *writePixelsCommand:
 			c.releaseUntakenPixels()
 			// An image's pendingWrite may still point to c, but it is not used once the
@@ -594,18 +712,24 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 		q.commands[i] = nil
 	}
 	q.commands = q.commands[:0]
-	q.lastDraw = nil
+	q.lastDrawUniforms = nil
 	q.tmpNumVertexFloats = 0
-	// No command refers to the vertices or indices any more, and the driver has copied them.
+	q.tmpNumQuads = 0
+	// No command refers to the vertices, indices or quads any more, and the driver has copied them.
 	if q.mgr != nil {
-		vLimit, iLimit := q.mgr.bufferLimits()
+		vLimit, iLimit, qLimit := q.mgr.bufferLimits()
 		q.vertices = shrinkToLimit(q.vertices, vLimit)
 		q.indices = shrinkToLimit(q.indices, iLimit)
+		q.quads = shrinkToLimit(q.quads, qLimit)
 		q.updateBufferBytes()
 	} else {
 		q.vertices = shrinkToRecentUseWindow(q.vertices, &q.verticesUse, BufferPeakWindow)
 		q.indices = shrinkToRecentUseWindow(q.indices, &q.indicesUse, BufferPeakWindow)
+		q.quads = shrinkToRecentUseWindow(q.quads, &q.quadsUse, BufferPeakWindow)
 	}
+	q.fbVertices = keepSmall(q.fbVertices, 4096*graphics.VertexFloatCount)
+	q.fbIndices = keepSmall(q.fbIndices, 4096*6)
+	q.fbDstRegions = keepSmall(q.fbDstRegions, pooledDstRegions)
 
 	// Return uploaded bytes on every flush (including intermediate flushes) so headless
 	// ReadPixels loops and external replays do not leak buffers.
@@ -688,6 +812,7 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 
 	es := q.indices
 	vs := q.vertices
+	qs := q.quads
 	logger.FrameLogf("Graphics commands:\n")
 
 	// The first draw command compares with none run (see uniformVersions).
@@ -707,7 +832,7 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 
 	flushes.Add(1)
 	commandsRun.Add(int64(len(pending) + len(q.commands)))
-	verticesSent.Add(int64(len(q.vertices) / graphics.VertexFloatCount))
+	verticesSent.Add(int64(len(q.vertices)/graphics.VertexFloatCount + len(q.quads)*4))
 
 	for i, c := range pending {
 		if err = c.Exec(q, graphicsDriver, 0); err != nil {
@@ -720,50 +845,171 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 		}
 	}
 
+	iqd, useInstanced := graphicsDriver.(graphicsdriver.InstancedQuadDrawer)
+	if useInstanced {
+		useInstanced = graphicsDriver.Capabilities().SupportsInstancedQuads
+	}
+
 	cs := q.commands
 	baseIdx := 0
 	for len(cs) > 0 {
 		var nv int
 		var ne int
+		var nq int
 		var nc int
 		for _, c := range cs {
-			if dtc, ok := c.(*drawTrianglesCommand); ok {
-				if nc > 0 && mustUseDifferentVertexBuffer(nv+dtc.numVertices()) {
-					break
+			switch c := c.(type) {
+			case *drawTrianglesCommand:
+				totalV := nv + c.numVertices()
+				if !useInstanced {
+					totalV += nq * 4 * graphics.VertexFloatCount
 				}
-				nv += dtc.numVertices()
-				ne += dtc.numIndices()
+				if nc > 0 && mustUseDifferentVertexBuffer(totalV) {
+					goto chunkReady
+				}
+				nv += c.numVertices()
+				ne += c.numIndices()
+			case *drawQuadsCommand:
+				qCount := c.numQuads()
+				if useInstanced {
+					if nc > 0 && mustUseDifferentQuadBuffer(nq+qCount) {
+						goto chunkReady
+					}
+				} else {
+					totalV := nv + (nq+qCount)*4*graphics.VertexFloatCount
+					if nc > 0 && mustUseDifferentVertexBuffer(totalV) {
+						goto chunkReady
+					}
+				}
+				nq += qCount
 			}
 			nc++
 		}
-		if 0 < ne {
-			if err = graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
-				cmdExecIdx = baseIdx
-				return err
+	chunkReady:
+		if useInstanced {
+			if 0 < ne {
+				if err = graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
+					cmdExecIdx = baseIdx
+					return err
+				}
+				es = es[ne:]
 			}
-			es = es[ne:]
-		}
-		if 0 < nv {
-			vs = vs[nv:]
-		}
-		var indexOffset int
-		for i, c := range cs[:nc] {
-			if err = c.Exec(q, graphicsDriver, indexOffset); err != nil {
+			if 0 < nv {
+				vs = vs[nv:]
+			}
+			if 0 < nq {
+				if err = iqd.SetQuadInstances(qs[:nq]); err != nil {
+					cmdExecIdx = baseIdx
+					return err
+				}
+				qs = qs[nq:]
+			}
+			var indexOffset int
+			var quadOffset int
+			for i, c := range cs[:nc] {
+				if dqc, ok := c.(*drawQuadsCommand); ok {
+					err = dqc.execInstanced(q, graphicsDriver, iqd, quadOffset)
+				} else {
+					err = c.Exec(q, graphicsDriver, indexOffset)
+				}
+				if err != nil {
+					cmdExecIdx = baseIdx + i + 1
+					return err
+				}
+				if cb, ok := c.(*callbackCommand); ok {
+					pendingCallbacks = append(pendingCallbacks, cb)
+				}
 				cmdExecIdx = baseIdx + i + 1
-				return err
+				if debug.IsDebug {
+					logCommand(logger, c)
+				}
+				switch c := c.(type) {
+				case *drawTrianglesCommand:
+					indexOffset += c.numIndices()
+				case *drawQuadsCommand:
+					quadOffset += c.numQuads()
+				}
 			}
-			if cb, ok := c.(*callbackCommand); ok {
-				pendingCallbacks = append(pendingCallbacks, cb)
+		} else {
+			if nq == 0 {
+				if 0 < ne {
+					if err = graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
+						cmdExecIdx = baseIdx
+						return err
+					}
+					es = es[ne:]
+				}
+				if 0 < nv {
+					vs = vs[nv:]
+				}
+			} else {
+				// Fallback path for drivers without InstancedQuadDrawer: keep triangle vertices
+				// at [0..nv) so their indices stay valid without rebasing, and append expanded
+				// quad vertices after nv with generated quad indices appended after es[:ne).
+				totalV := nv + nq*4*graphics.VertexFloatCount
+				totalE := ne + nq*6
+				if cap(q.fbVertices) < totalV {
+					q.fbVertices = make([]float32, totalV)
+				} else {
+					q.fbVertices = q.fbVertices[:totalV]
+				}
+				if cap(q.fbIndices) < totalE {
+					q.fbIndices = make([]uint32, totalE)
+				} else {
+					q.fbIndices = q.fbIndices[:totalE]
+				}
+				if nv > 0 {
+					copy(q.fbVertices[:nv], vs[:nv])
+					vs = vs[nv:]
+				}
+				if ne > 0 {
+					copy(q.fbIndices[:ne], es[:ne])
+					es = es[ne:]
+				}
+				graphics.ExpandQuadInstances(q.fbVertices[nv:], qs[:nq])
+				qs = qs[nq:]
+				baseV := uint32(nv / graphics.VertexFloatCount)
+				qIdxs := q.fbIndices[ne:]
+				for k := range nq {
+					b := baseV + uint32(4*k)
+					off := 6 * k
+					qIdxs[off] = b
+					qIdxs[off+1] = b + 1
+					qIdxs[off+2] = b + 2
+					qIdxs[off+3] = b + 1
+					qIdxs[off+4] = b + 2
+					qIdxs[off+5] = b + 3
+				}
+				if err = graphicsDriver.SetVertices(q.fbVertices, q.fbIndices); err != nil {
+					cmdExecIdx = baseIdx
+					return err
+				}
 			}
-			cmdExecIdx = baseIdx + i + 1
-			if debug.IsDebug {
-				logCommand(logger, c)
-			}
-			// TODO: indexOffset should be reset if the command type is different
-			// from the previous one. This fix is needed when another drawing command is
-			// introduced than drawTrianglesCommand.
-			if dtc, ok := c.(*drawTrianglesCommand); ok {
-				indexOffset += dtc.numIndices()
+			var indexOffset int
+			quadIndexOffset := ne
+			for i, c := range cs[:nc] {
+				if dqc, ok := c.(*drawQuadsCommand); ok {
+					err = dqc.execFallback(q, graphicsDriver, quadIndexOffset)
+				} else {
+					err = c.Exec(q, graphicsDriver, indexOffset)
+				}
+				if err != nil {
+					cmdExecIdx = baseIdx + i + 1
+					return err
+				}
+				if cb, ok := c.(*callbackCommand); ok {
+					pendingCallbacks = append(pendingCallbacks, cb)
+				}
+				cmdExecIdx = baseIdx + i + 1
+				if debug.IsDebug {
+					logCommand(logger, c)
+				}
+				switch c := c.(type) {
+				case *drawTrianglesCommand:
+					indexOffset += c.numIndices()
+				case *drawQuadsCommand:
+					quadIndexOffset += c.numQuads() * 6
+				}
 			}
 		}
 		baseIdx += nc
@@ -902,11 +1148,12 @@ type commandQueueManager struct {
 	pool    commandQueuePool
 	current *commandQueue
 
-	// peakM guards verticesUse and indicesUse, which track the recent peak across all queues
-	// so new or shrunk queues seed their capacity in one allocation.
+	// peakM guards verticesUse, indicesUse and quadsUse, which track the recent peak across all
+	// queues so new or shrunk queues seed their capacity in one allocation.
 	peakM       sync.Mutex
 	verticesUse recent.Peak
 	indicesUse  recent.Peak
+	quadsUse    recent.Peak
 
 	// generation counts the flushes, so that an image can tell whether a command it enqueued is
 	// still in the current queue.
@@ -936,22 +1183,25 @@ func (c *commandQueueManager) getQueue() *commandQueue {
 	return q
 }
 
-func (c *commandQueueManager) observeBuffers(vertices, indices int) {
+func (c *commandQueueManager) observeBuffers(vertices, indices, quads int) {
 	c.peakM.Lock()
 	c.verticesUse.ObserveNowWindow(vertices, BufferPeakWindow)
 	c.indicesUse.ObserveNowWindow(indices, BufferPeakWindow)
+	c.quadsUse.ObserveNowWindow(quads, BufferPeakWindow)
 	c.peakM.Unlock()
 }
 
-func (c *commandQueueManager) bufferLimits() (vLimit, iLimit int) {
+func (c *commandQueueManager) bufferLimits() (vLimit, iLimit, qLimit int) {
 	c.peakM.Lock()
 	now := recent.Now()
 	c.verticesUse.AdvanceToWindow(now, BufferPeakWindow)
 	c.indicesUse.AdvanceToWindow(now, BufferPeakWindow)
+	c.quadsUse.AdvanceToWindow(now, BufferPeakWindow)
 	vLimit = max(c.verticesUse.Max(), minRetainedElements)
 	iLimit = max(c.indicesUse.Max(), minRetainedElements)
+	qLimit = max(c.quadsUse.Max(), minRetainedElements)
 	c.peakM.Unlock()
-	return vLimit, iLimit
+	return vLimit, iLimit, qLimit
 }
 
 func (c *commandQueueManager) vertexSeed() int {
@@ -976,13 +1226,29 @@ func (c *commandQueueManager) indexSeed() int {
 	return retainedFor(peak)
 }
 
-func (q *commandQueue) trimBuffers(vLimit, iLimit int) {
+func (c *commandQueueManager) quadSeed() int {
+	c.peakM.Lock()
+	c.quadsUse.AdvanceToWindow(recent.Now(), BufferPeakWindow)
+	peak := c.quadsUse.Max()
+	c.peakM.Unlock()
+	if peak == 0 {
+		return 0
+	}
+	return retainedFor(peak)
+}
+
+func (q *commandQueue) trimBuffers(vLimit, iLimit, qLimit int) {
 	q.vertices = shrinkToLimit(q.vertices, vLimit)
 	q.indices = shrinkToLimit(q.indices, iLimit)
+	q.quads = shrinkToLimit(q.quads, qLimit)
+	q.fbVertices = nil
+	q.fbIndices = nil
+	q.fbDstRegions = nil
 	q.updateBufferBytes()
 	q.uint32sBuffer.reset()
 	q.updateUniformBufferBytes()
 	q.drawTrianglesCommandPool.trim()
+	q.drawQuadsCommandPool.trim()
 	q.writePixelsCommandPool.trim()
 	if len(q.commands) == 0 && cap(q.commands) > 0 {
 		q.commands = nil
@@ -1034,13 +1300,13 @@ func UniformBufferBytes() int64 {
 func QueuePoolStats() (commandsCap, drawPoolLen, writePoolLen int) {
 	if q := theCommandQueueManager.current; q != nil {
 		commandsCap += cap(q.commands)
-		drawPoolLen += len(q.drawTrianglesCommandPool.pool)
+		drawPoolLen += len(q.drawTrianglesCommandPool.pool) + len(q.drawQuadsCommandPool.pool)
 		writePoolLen += len(q.writePixelsCommandPool.pool)
 	}
 	theCommandQueueManager.pool.m.Lock()
 	for _, q := range theCommandQueueManager.pool.cache {
 		commandsCap += cap(q.commands)
-		drawPoolLen += len(q.drawTrianglesCommandPool.pool)
+		drawPoolLen += len(q.drawTrianglesCommandPool.pool) + len(q.drawQuadsCommandPool.pool)
 		writePoolLen += len(q.writePixelsCommandPool.pool)
 	}
 	theCommandQueueManager.pool.m.Unlock()
@@ -1066,13 +1332,13 @@ func (c *commandQueueManager) finalizeIdleUniforms() {
 }
 
 func (c *commandQueueManager) trim() {
-	vLimit, iLimit := c.bufferLimits()
+	vLimit, iLimit, qLimit := c.bufferLimits()
 	if c.current != nil && len(c.current.commands) == 0 {
-		c.current.trimBuffers(vLimit, iLimit)
+		c.current.trimBuffers(vLimit, iLimit, qLimit)
 	}
 	c.pool.m.Lock()
 	for _, q := range c.pool.cache {
-		q.trimBuffers(vLimit, iLimit)
+		q.trimBuffers(vLimit, iLimit, qLimit)
 	}
 	c.pool.m.Unlock()
 	c.lastPoolSweep.Store(recent.Now())
@@ -1089,10 +1355,10 @@ func (c *commandQueueManager) sweepPoolIfNeeded() {
 	if !c.lastPoolSweep.CompareAndSwap(last, now) {
 		return
 	}
-	vLimit, iLimit := c.bufferLimits()
+	vLimit, iLimit, qLimit := c.bufferLimits()
 	c.pool.m.Lock()
 	for _, q := range c.pool.cache {
-		q.trimBuffers(vLimit, iLimit)
+		q.trimBuffers(vLimit, iLimit, qLimit)
 	}
 	c.pool.m.Unlock()
 }
@@ -1192,12 +1458,19 @@ func (c *commandQueueManager) enqueueDrawTrianglesCommand(dst *Image, srcs [grap
 	c.current.EnqueueDrawTrianglesCommand(dst, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 }
 
+func (c *commandQueueManager) enqueueDrawQuadsCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	if c.current == nil {
+		c.current = c.getQueue()
+	}
+	c.current.EnqueueDrawQuadsCommand(dst, srcs, quads, blend, dstRegion, srcRegions, shader, uniforms)
+}
+
 // detach unconditionally switches c.current to a fresh queue and advances c.generation so no
 // queued commands can ever remain stranded in c.current across a flush or error path.
 func (c *commandQueueManager) detach() *commandQueue {
 	prev := c.current
 	if prev != nil {
-		c.observeBuffers(len(prev.vertices), len(prev.indices))
+		c.observeBuffers(len(prev.vertices), len(prev.indices), len(prev.quads))
 	}
 	c.current = c.getQueue()
 	c.generation++

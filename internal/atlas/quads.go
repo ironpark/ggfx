@@ -147,3 +147,155 @@ func (i *Image) drawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 		k = n
 	}
 }
+
+// DrawQuadInstances draws axis-aligned quads from srcs[k] within srcRegions[k] via index-free
+// instanced rendering, batching consecutive quads whose sources share a backend image.
+func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *Shader) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if !inFrame {
+		qs := slices.Clone(quads)
+		ss := slices.Clone(srcs)
+		rs := slices.Clone(srcRegions)
+		appendDeferred(func() {
+			i.drawQuadInstances(ss, qs, blend, dstRegion, rs, shader)
+		})
+		return
+	}
+
+	i.drawQuadInstances(srcs, quads, blend, dstRegion, srcRegions, shader)
+}
+
+// DrawQuad draws a single axis-aligned quad from src within srcRegion via index-free instanced rendering.
+func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *Shader) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if !inFrame {
+		appendDeferred(func() {
+			i.drawQuad(src, quad, blend, dstRegion, srcRegion, shader)
+		})
+		return
+	}
+
+	i.drawQuad(src, quad, blend, dstRegion, srcRegion, shader)
+}
+
+func (i *Image) drawQuad(src *Image, quad graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *Shader) {
+	if src == nil {
+		return
+	}
+	if src.backend == nil {
+		src.allocate(nil, src.imageType == ImageTypeRegular)
+	}
+	src.backend.sourceInThisFrame = true
+
+	backends := [1]*backend{src.backend}
+	i.ensureIsolatedFromSource(backends[:])
+
+	if i.backend.backendImage == src.backend.backendImage {
+		panic("atlas: Image.DrawQuad: source must be different from the receiver")
+	}
+
+	r := i.regionWithPadding()
+	dstRegion = dstRegion.Add(r.Min)
+	sr := src.regionWithPadding()
+	dx, dy := float32(r.Min.X), float32(r.Min.Y)
+	sx, sy := float32(sr.Min.X), float32(sr.Min.Y)
+	quad.DstX0 += dx
+	quad.DstY0 += dy
+	quad.DstX1 += dx
+	quad.DstY1 += dy
+	quad.SrcX0 += sx
+	quad.SrcY0 += sy
+	quad.SrcX1 += sx
+	quad.SrcY1 += sy
+
+	if !src.isOnSourceBackend() && src.canBePutOnAtlas() {
+		imagesToPutOnSourceBackend.add(src)
+	}
+
+	var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
+	imgs[0] = src.backend.backendImage
+	var regions [graphics.ShaderSrcImageCount]image.Rectangle
+	if !srcRegion.Empty() {
+		regions[0] = srcRegion.Add(sr.Min)
+	}
+	gs := shader.ensureShader()
+	qs := [1]graphics.QuadInstance{quad}
+	i.backend.backendImage.DrawQuads(imgs, qs[:], blend, dstRegion, regions, gs, nil)
+}
+
+func (i *Image) drawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *Shader) {
+	if len(srcs) == 0 {
+		return
+	}
+	backends := quadBackends[:0]
+	for _, src := range srcs {
+		if src.backend == nil {
+			src.allocate(nil, src.imageType == ImageTypeRegular)
+		}
+		src.backend.sourceInThisFrame = true
+		if !slices.Contains(backends, src.backend) {
+			backends = append(backends, src.backend)
+		}
+	}
+	quadBackends = backends[:0]
+
+	i.ensureIsolatedFromSource(backends)
+	clear(backends)
+
+	for _, src := range srcs {
+		if i.backend.backendImage == src.backend.backendImage {
+			panic("atlas: Image.DrawQuadInstances: source must be different from the receiver")
+		}
+	}
+
+	r := i.regionWithPadding()
+	dstRegion = dstRegion.Add(r.Min)
+	dx, dy := float32(r.Min.X), float32(r.Min.Y)
+
+	gs := shader.ensureShader()
+	merge := !gs.ReadsSourceRegions()
+	for k := 0; k < len(srcs); {
+		n := k + 1
+		if merge {
+			for n < len(srcs) && srcs[n].backend.backendImage == srcs[k].backend.backendImage {
+				n++
+			}
+		}
+		for j := k; j < n; j++ {
+			sr := srcs[j].regionWithPadding()
+			q := &quads[j]
+			sx, sy := float32(sr.Min.X), float32(sr.Min.Y)
+			q.DstX0 += dx
+			q.DstY0 += dy
+			q.DstX1 += dx
+			q.DstY1 += dy
+			q.SrcX0 += sx
+			q.SrcY0 += sy
+			q.SrcX1 += sx
+			q.SrcY1 += sy
+			src := srcs[j]
+			if !src.isOnSourceBackend() && src.canBePutOnAtlas() {
+				imagesToPutOnSourceBackend.add(src)
+			}
+		}
+		var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
+		imgs[0] = srcs[k].backend.backendImage
+		var regions [graphics.ShaderSrcImageCount]image.Rectangle
+		if sr := srcRegions[k]; !sr.Empty() {
+			regions[0] = sr.Add(srcs[k].regionWithPadding().Min)
+		}
+		i.backend.backendImage.DrawQuads(imgs, quads[k:n], blend, dstRegion, regions, gs, nil)
+		for j := k + 1; j < n; j++ {
+			var sr image.Rectangle
+			if !srcRegions[j].Empty() {
+				sr = srcRegions[j].Add(srcs[j].regionWithPadding().Min)
+			}
+			imgs[0].Touch(sr)
+		}
+		k = n
+	}
+}

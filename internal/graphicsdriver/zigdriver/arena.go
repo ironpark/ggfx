@@ -23,6 +23,7 @@ import (
 	"runtime"
 	"unsafe"
 
+	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
 )
@@ -634,6 +635,105 @@ func (s *slot) encodeSetVerticesHost(vertices []float32, indices []uint32) error
 	return nil
 }
 
+func validateSetQuadsLen(quadCount int) error {
+	if quadCount < 0 || uint64(quadCount)*uint64(graphics.QuadInstanceBytes) > math.MaxUint32 {
+		return fmt.Errorf("%w: SetQuadInstances byte length exceeds uint32 limit (quads=%d)", ErrInvalidArgument, quadCount)
+	}
+	return nil
+}
+
+func sharedQuadsNeed(qBytes uint64, vAlign int) (uint64, bool) {
+	if vAlign < 16 {
+		vAlign = 16
+	}
+	a := uint64(vAlign)
+	if qBytes > math.MaxUint64-a {
+		return 0, false
+	}
+	return qBytes + a, true
+}
+
+func (s *slot) encodeSetQuadsShared(quads []graphics.QuadInstance, vAlign int) bool {
+	if !s.useShared() {
+		return false
+	}
+	if len(quads) == 0 {
+		return true
+	}
+	qBytesU64 := uint64(len(quads)) * uint64(graphics.QuadInstanceBytes)
+	if qBytesU64 > math.MaxUint32 {
+		return false
+	}
+	qBytes := int(qBytesU64)
+	if vAlign < 16 {
+		vAlign = 16
+	}
+
+	sh := s.shared
+	qOff := alignUp(sh.cursor, vAlign)
+	if qOff < sh.cursor || qOff > len(sh.buf) || qBytes > len(sh.buf)-qOff {
+		return false
+	}
+	qEnd := qOff + qBytes
+	if qEnd-sh.batchStart > s.payloadLimit() || uint64(qEnd) > math.MaxUint32 {
+		return false
+	}
+
+	if qOff > sh.cursor {
+		clear(sh.buf[sh.cursor:qOff])
+	}
+	qSrc := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(quads))), qBytes)
+	copy(sh.buf[qOff:qEnd], qSrc)
+
+	sh.cursor = qEnd
+	s.usingShared = true
+	s.payLen = qEnd - sh.batchStart
+
+	const sz = int(unsafe.Sizeof(CmdSetQuads{}))
+	buf := s.appendCmd(sz)
+	cmd := (*CmdSetQuads)(unsafe.Pointer(&buf[0]))
+	*cmd = CmdSetQuads{
+		Hdr: CmdHeader{
+			Op:    OpSetQuads,
+			Flags: QuadsFlagSharedArena,
+			Size:  uint32(sz),
+		},
+		QuadCount: uint32(len(quads)),
+	}
+	*cmd.Shared() = QuadsShared{
+		ArenaID: sh.arenaID,
+		Offset:  uint32(qOff),
+		Bytes:   uint32(qBytes),
+	}
+	return true
+}
+
+func (s *slot) encodeSetQuadsHost(quads []graphics.QuadInstance) error {
+	if err := validateSetQuadsLen(len(quads)); err != nil {
+		return err
+	}
+	var qPtr uintptr
+	if len(quads) > 0 {
+		s.pinner.Pin(&quads[0])
+		s.pinCount++
+		qPtr = uintptr(unsafe.Pointer(&quads[0]))
+	}
+	const sz = int(unsafe.Sizeof(CmdSetQuads{}))
+	buf := s.appendCmd(sz)
+	cmd := (*CmdSetQuads)(unsafe.Pointer(&buf[0]))
+	*cmd = CmdSetQuads{
+		Hdr: CmdHeader{
+			Op:   OpSetQuads,
+			Size: uint32(sz),
+		},
+		QuadCount: uint32(len(quads)),
+	}
+	*cmd.Host() = QuadsHost{
+		Quads: qPtr,
+	}
+	return nil
+}
+
 func (s *slot) encodeNewImage(id, width, height, internalW, internalH uint32, format uint16, flags uint8) {
 	const sz = int(unsafe.Sizeof(CmdNewImage{}))
 	buf := s.appendCmd(sz)
@@ -853,6 +953,93 @@ func (s *slot) encodeDrawTriangles(
 					Y1: int32(r.Region.Max.Y),
 				},
 				IndexCount: uint32(r.IndexCount),
+			}
+		}
+	}
+	return true
+}
+
+func (s *slot) encodeDrawQuads(
+	dstID, shaderID uint32,
+	srcIDs [MaxSrcImages]uint32,
+	quadOffset uint32,
+	blend Blend,
+	regions []graphicsdriver.QuadDstRegion,
+	uniforms []uint32,
+	versions graphicsdriver.UniformVersions,
+	userDwords uint32,
+) bool {
+	needInternal := s.lastInternalVer != versions.Internal
+	needUser := userDwords > 0 && s.lastUserVer != versions.User
+
+	fit := s.payloadCursor()
+	if needInternal && !fit.reserve(int(InternalUniformBytes)) {
+		return false
+	}
+	if needUser && !fit.reserve(int(userDwords)*4) {
+		return false
+	}
+
+	internalOff := s.lastInternalOff
+	if needInternal {
+		off, ok := s.appendPayloadUint32s(uniforms[:InternalUniformDwords])
+		if !ok {
+			panic("zigdriver: internal uniform payload pre-flight check failed")
+		}
+		internalOff = off
+		s.lastInternalVer = versions.Internal
+		s.lastInternalOff = off
+	}
+
+	var userOff uint32
+	var userVer uint64
+	if userDwords > 0 {
+		userVer = versions.User
+		if needUser {
+			off, ok := s.appendPayloadUint32s(uniforms[InternalUniformDwords : InternalUniformDwords+userDwords])
+			if !ok {
+				panic("zigdriver: user uniform payload pre-flight check failed")
+			}
+			userOff = off
+			s.lastUserVer = versions.User
+			s.lastUserOff = off
+		} else {
+			userOff = s.lastUserOff
+		}
+	}
+
+	const hdrSz = int(unsafe.Sizeof(CmdDrawTriangles{}))
+	const regSz = int(unsafe.Sizeof(DrawRegion{}))
+	totalSz := hdrSz + len(regions)*regSz
+	buf := s.appendCmd(totalSz)
+	*(*CmdDrawTriangles)(unsafe.Pointer(&buf[0])) = CmdDrawTriangles{
+		Hdr: CmdHeader{
+			Op:   OpDrawQuads,
+			Size: uint32(totalSz),
+		},
+		DstID:           dstID,
+		ShaderID:        shaderID,
+		SrcIDs:          srcIDs,
+		IndexOffset:     quadOffset,
+		RegionCount:     uint32(len(regions)),
+		Blend:           blend,
+		InternalVersion: versions.Internal,
+		UserVersion:     userVer,
+		InternalOffset:  internalOff,
+		UserOffset:      userOff,
+		UserDwords:      userDwords,
+	}
+	if len(regions) > 0 {
+		regs := unsafe.Slice((*DrawRegion)(unsafe.Pointer(&buf[hdrSz])), len(regions))
+		for i, r := range regions {
+			regs[i] = DrawRegion{
+				Rect: Rect{
+					X0: int32(r.Region.Min.X),
+					Y0: int32(r.Region.Min.Y),
+					X1: int32(r.Region.Max.X),
+					Y1: int32(r.Region.Max.Y),
+				},
+				IndexCount: uint32(r.QuadCount),
 			}
 		}
 	}

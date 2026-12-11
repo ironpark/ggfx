@@ -93,6 +93,8 @@ pub const Op = enum(u8) {
     draw_triangles = 8,
     set_damage = 9,
     clear_depth = 10,
+    set_quads = 11,
+    draw_quads = 12,
     _,
 
     pub fn name(self: Op) []const u8 {
@@ -107,6 +109,8 @@ pub const Op = enum(u8) {
             .draw_triangles => "DRAW_TRIANGLES",
             .set_damage => "SET_DAMAGE",
             .clear_depth => "CLEAR_DEPTH",
+            .set_quads => "SET_QUADS",
+            .draw_quads => "DRAW_QUADS",
             _ => "UNKNOWN",
         };
     }
@@ -146,6 +150,7 @@ pub const cap_kept_surfaces: u32 = 1 << 5;
 pub const cap_damage_surfaces: u32 = 1 << 6;
 pub const cap_shared_upload_arena: u32 = 1 << 7;
 pub const cap_supports_3d: u32 = 1 << 8;
+pub const cap_instanced_quads: u32 = 1 << 9;
 
 // UploadArena.flags
 pub const arena_flag_gpu_mapped: u32 = 1 << 0;
@@ -163,8 +168,9 @@ pub const shader_vertex_reads_user: u32 = 1 << 2;
 // CmdNewImage.hdr.flags
 pub const image_flag_depth: u8 = 1 << 0;
 
-// CmdSetVertices.hdr.flags
+// CmdSetVertices.hdr.flags / CmdSetQuads.hdr.flags
 pub const vertices_shared_arena: u8 = 1 << 0;
+pub const quads_shared_arena: u8 = 1 << 0;
 
 // SurfaceDesc.flags
 pub const surface_transparent: u32 = 1 << 0;
@@ -415,6 +421,49 @@ pub const CmdSetVertices = extern struct {
     index_count: u32,
     data: VerticesData,
 };
+
+pub const QuadInstance = extern struct {
+    dst_x0: f32,
+    dst_y0: f32,
+    dst_x1: f32,
+    dst_y1: f32,
+    src_x0: f32,
+    src_y0: f32,
+    src_x1: f32,
+    src_y1: f32,
+    color_r: f32,
+    color_g: f32,
+    color_b: f32,
+    color_a: f32,
+};
+
+pub const QuadsHost = extern struct {
+    quads: ?[*]const QuadInstance,
+    reserved: u64 = 0,
+};
+
+pub const QuadsShared = extern struct {
+    arena_id: u32,
+    offset: u32,
+    bytes: u32,
+    reserved: u32 = 0,
+};
+
+pub const QuadsData = extern union {
+    host: QuadsHost,
+    shared: QuadsShared,
+};
+
+pub const CmdSetQuads = extern struct {
+    hdr: CmdHeader,
+    quad_count: u32,
+    reserved: u32 = 0,
+    data: QuadsData,
+};
+
+/// Wire layout of `OP_DRAW_QUADS` matches `CmdDrawTriangles` (`index_offset` is `quad_offset`
+/// and each `DrawRegion.index_count` is `quad_count`).
+pub const CmdDrawQuads = CmdDrawTriangles;
 
 pub const CmdNewImage = extern struct {
     hdr: CmdHeader,
@@ -738,6 +787,27 @@ comptime {
     checkOffset(CmdClearDepth, "image_id", 8);
     checkOffset(CmdClearDepth, "depth", 12);
     checkOffset(CmdClearDepth, "rect", 16);
+
+    checkSize(QuadInstance, 48);
+    checkOffset(QuadInstance, "dst_x0", 0);
+    checkOffset(QuadInstance, "src_x0", 16);
+    checkOffset(QuadInstance, "color_r", 32);
+
+    checkSize(QuadsHost, 16);
+    checkOffset(QuadsHost, "quads", 0);
+    checkOffset(QuadsHost, "reserved", 8);
+
+    checkSize(QuadsShared, 16);
+    checkOffset(QuadsShared, "arena_id", 0);
+    checkOffset(QuadsShared, "offset", 4);
+    checkOffset(QuadsShared, "bytes", 8);
+    checkOffset(QuadsShared, "reserved", 12);
+
+    checkSize(CmdSetQuads, 32);
+    checkOffset(CmdSetQuads, "hdr", 0);
+    checkOffset(CmdSetQuads, "quad_count", 8);
+    checkOffset(CmdSetQuads, "reserved", 12);
+    checkOffset(CmdSetQuads, "data", 16);
 }
 
 test "abi version and status constants" {

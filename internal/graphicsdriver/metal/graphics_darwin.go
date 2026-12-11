@@ -1268,7 +1268,9 @@ func blendOperationToMetalBlendOperation(o graphicsdriver.BlendOperation) mtl.Bl
 }
 
 func (g *Graphics) Initialize() error {
-	g.cq = g.device.NewCommandQueue()
+	// Cap max command buffers to 16 (Apple default is 64) to keep the AGX driver's
+	// per-queue command buffer pool tight; ggfx has at most 2-3 frames in flight.
+	g.cq = g.device.NewCommandQueueWithMaxCommandBufferCount(16)
 	g.reusableRenderPass = mtl.NewReusableRenderPassDescriptor()
 	return nil
 }

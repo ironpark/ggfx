@@ -29,7 +29,53 @@ const metal_internal_uniform_buffer_index: usize = 1;
 const metal_user_uniform_buffer_index: usize = 2;
 const metal_depth_clear_buffer_index: usize = 3;
 const metal_max_inline_uniform_bytes: usize = 4096;
+const metal_max_inline_quads: usize = metal_max_inline_uniform_bytes / @sizeOf(abi.QuadInstance); // 85 quads (4080 B <= 4096 B)
 const housekeeping_tick_ns: u64 = 50 * std.time.ns_per_ms;
+
+const quad_vertex_msl =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct GgfxQuadInstance {
+    \\    float4 dst_rect;
+    \\    float4 src_rect;
+    \\    float4 color;
+    \\};
+    \\struct GgfxQuadInternal {
+    \\    float4 _pad[14];
+    \\    float4x4 projection;
+    \\};
+    \\struct GgfxQuadOut {
+    \\    float4 position [[position]];
+    \\    float2 src_pos  [[user(loc0)]];
+    \\    float4 color    [[user(loc1)]];
+    \\    float4 custom   [[user(loc2)]];
+    \\};
+    \\vertex GgfxQuadOut ggfx_quad_vertex(
+    \\    uint vid [[vertex_id]],
+    \\    uint iid [[instance_id]],
+    \\    const device GgfxQuadInstance* quads [[buffer(0)]],
+    \\    constant GgfxQuadInternal& internal [[buffer(1)]]
+    \\) {
+    \\    const GgfxQuadInstance q = quads[iid];
+    \\    const bool right = (vid & 1u) != 0u;
+    \\    const bool bottom = (vid & 2u) != 0u;
+    \\    const float2 dst_pos = float2(
+    \\        right ? q.dst_rect.z : q.dst_rect.x,
+    \\        bottom ? q.dst_rect.w : q.dst_rect.y
+    \\    );
+    \\    const float2 src_pos = float2(
+    \\        right ? q.src_rect.z : q.src_rect.x,
+    \\        bottom ? q.src_rect.w : q.src_rect.y
+    \\    );
+    \\    GgfxQuadOut out;
+    \\    out.position = internal.projection * float4(dst_pos, 0.0, 1.0);
+    \\    out.src_pos = src_pos;
+    \\    out.color = q.color;
+    \\    out.custom = float4(0.0);
+    \\    return out;
+    \\}
+    \\
+;
 
 const depth_clear_msl =
     \\#include <metal_stdlib>
@@ -64,6 +110,8 @@ const MetalEncoderState = struct {
     cull_set: bool = false,
     winding: mtl.Winding = .clockwise,
     winding_set: bool = false,
+    inline_quads_bound: bool = false,
+    inline_quads_gen: u64 = 0,
 
     fn reset(self: *MetalEncoderState) void {
         self.* = .{};
@@ -163,6 +211,15 @@ pub const Backend = struct {
     ib_offset: usize = 0,
     bound_vb_offset: usize = 0,
 
+    // Current instanced quad source: either inline staging (<= 85 quads via setVertexBytes,
+    // zero MTLBuffer) or a buffer sub-allocation / shared upload arena slice.
+    qb: mtl.Buffer = .{},
+    qb_offset: usize = 0,
+    inline_quads: [metal_max_inline_quads]abi.QuadInstance = undefined,
+    inline_quad_count: u32 = 0,
+    using_inline_quads: bool = false,
+    inline_quads_gen: u64 = 0,
+
     // Standalone GPU-mapped shared upload arena (exclusively owned by Backend until retired).
     shared_upload_buf: mtl.Buffer = .{},
     shared_upload_ptr: ?[*]u8 = null,
@@ -176,6 +233,8 @@ pub const Backend = struct {
     depth_clear_vs: mtl.Function = .{},
     depth_clear_fs: mtl.Function = .{},
     depth_clear_pipelines: [3]mtl.RenderPipelineState = @splat(.{}),
+    quad_lib: mtl.Library = .{},
+    quad_vs: mtl.Function = .{},
 
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(pipeline.Shader) = .{},
@@ -228,9 +287,12 @@ pub const Backend = struct {
         };
         errdefer dev.release();
 
-        const cq = dev.newCommandQueue();
+        // Cap max command buffers to 16 (Apple default is 64) to keep the AGX driver's
+        // per-queue command buffer pool tight; ggfx has at most 2-3 frames in flight.
+        const max_command_buffer_count: usize = 16;
+        const cq = dev.newCommandQueueWithMaxCommandBufferCount(max_command_buffer_count);
         if (cq.isNull()) {
-            diag.set("metal: newCommandQueue returned nil");
+            diag.set("metal: newCommandQueueWithMaxCommandBufferCount returned nil");
             return error.BackendUnavailable;
         }
         errdefer cq.release();
@@ -269,6 +331,7 @@ pub const Backend = struct {
             abi.cap_damage_surfaces |
             abi.cap_shared_upload_arena |
             abi.cap_supports_3d |
+            abi.cap_instanced_quads |
             (if (dev.has_unified_memory) abi.cap_unified_memory else 0);
         caps.shader_format = @backingInt(abi.ShaderFormat.msl);
         caps.shader_version = 0;
@@ -375,6 +438,14 @@ pub const Backend = struct {
         if (!self.depth_clear_lib.isNull()) {
             self.depth_clear_lib.release();
             self.depth_clear_lib = .{};
+        }
+        if (!self.quad_vs.isNull()) {
+            self.quad_vs.release();
+            self.quad_vs = .{};
+        }
+        if (!self.quad_lib.isNull()) {
+            self.quad_lib.release();
+            self.quad_lib = .{};
         }
 
         // 7. Release all live surfaces.
@@ -498,6 +569,10 @@ pub const Backend = struct {
         self.vb_offset = 0;
         self.ib = .{};
         self.ib_offset = 0;
+        self.qb = .{};
+        self.qb_offset = 0;
+        self.inline_quad_count = 0;
+        self.using_inline_quads = false;
         self.last_dst_id = 0;
         self.last_dst_surface_handle = 0;
         return self.isDeviceLost();
@@ -617,6 +692,10 @@ pub const Backend = struct {
             self.vb_offset = 0;
             self.ib = .{};
             self.ib_offset = 0;
+            self.qb = .{};
+            self.qb_offset = 0;
+            self.inline_quad_count = 0;
+            self.using_inline_quads = false;
             self.bound_vb_offset = 0;
             self.ring.frame += 1;
             self.completed_frames += 1;
@@ -696,6 +775,67 @@ pub const Backend = struct {
         self.ib = self.shared_upload_buf;
         self.ib_offset = i_offset;
         self.uploaded_bytes += @as(u64, v_bytes) + @as(u64, i_bytes);
+    }
+
+    pub fn setQuads(self: *Backend, quads: []const abi.QuadInstance, diag: *Diag) Error!void {
+        if (quads.len == 0) return;
+
+        try self.ensureCommandBuffer();
+
+        const q_bytes = std.mem.sliceAsBytes(quads);
+        if (quads.len <= metal_max_inline_quads) {
+            // Bufferless fast path: stage inline and bind via setVertexBytes (<= 4096 B).
+            @memcpy(self.inline_quads[0..quads.len], quads);
+            self.inline_quad_count = @intCast(quads.len);
+            self.using_inline_quads = true;
+            self.inline_quads_gen +%= 1;
+            self.qb = .{};
+            self.qb_offset = 0;
+            self.uploaded_bytes += q_bytes.len;
+            return;
+        }
+
+        const alloc = self.ring.uploadSpace(self.gpa, q_bytes.len) catch {
+            diag.print("metal: allocating quad instance upload space ({d} bytes) failed", .{q_bytes.len});
+            return error.OutOfMemory;
+        };
+        const base = alloc.buf.contents() orelse {
+            diag.set("metal: upload buffer contents() returned null");
+            return error.Internal;
+        };
+        @memcpy(base[alloc.offset .. alloc.offset + q_bytes.len], q_bytes);
+        alloc.buf.didModifyRange(alloc.offset, q_bytes.len);
+
+        self.qb = alloc.buf;
+        self.qb_offset = alloc.offset;
+        self.inline_quad_count = 0;
+        self.using_inline_quads = false;
+        self.uploaded_bytes += q_bytes.len;
+    }
+
+    pub fn setQuadsShared(
+        self: *Backend,
+        arena_id: u32,
+        offset: u32,
+        bytes: u32,
+        diag: *Diag,
+    ) Error!void {
+        if (bytes == 0) return;
+        if (self.shared_upload_buf.isNull() or arena_id == 0 or arena_id != self.shared_arena_id) {
+            diag.print("metal: invalid or stale shared upload arena_id {d}", .{arena_id});
+            return error.InvalidArgument;
+        }
+        if (!upload_arena.validateSharedRange(offset, bytes, upload_arena.default_vertex_alignment, self.shared_upload_buf.length)) {
+            diag.set("metal: shared quad slice misaligned or out of arena bounds");
+            return error.InvalidArgument;
+        }
+        try self.ensureCommandBuffer();
+        self.shared_upload_buf.didModifyRange(offset, bytes);
+        self.qb = self.shared_upload_buf;
+        self.qb_offset = offset;
+        self.inline_quad_count = 0;
+        self.using_inline_quads = false;
+        self.uploaded_bytes += @as(u64, bytes);
     }
 
     pub fn newImage(
@@ -1052,16 +1192,30 @@ pub const Backend = struct {
     }
 
     pub fn drawTriangles(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
+        return self.drawCommon(dc, false, diag);
+    }
+
+    pub fn drawQuads(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
+        return self.drawCommon(dc, true, diag);
+    }
+
+    fn drawCommon(self: *Backend, dc: *const replayer.DrawCall, comptime instanced: bool, diag: *Diag) Error!void {
         self.flushBlitCommandEncoderIfNeeded();
 
         const dst = self.images.get(dc.dst) catch {
-            diag.print("metal: drawTriangles unknown dst image {d}", .{dc.dst});
+            diag.print("metal: draw unknown dst image {d}", .{dc.dst});
             return error.UnknownHandle;
         };
         const sh = self.shaders.get(dc.shader) catch {
-            diag.print("metal: drawTriangles unknown shader {d}", .{dc.shader});
+            diag.print("metal: draw unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
         };
+        if (comptime instanced) {
+            if (sh.is_3d) {
+                diag.set("metal: drawQuads does not support 3D shaders");
+                return error.InvalidArgument;
+            }
+        }
 
         // Resolve source textures BEFORE opening dst render pass (a screen src may acquire/copy/clear).
         var src_textures: [abi.max_src_images]mtl.Texture = @splat(.{});
@@ -1193,18 +1347,52 @@ pub const Backend = struct {
             self.cache.viewport = vp;
         }
 
-        // 2. Vertex buffer 0.
-        if (self.vb.isNull() or self.ib.isNull()) {
-            diag.set("metal: drawTriangles called without vertices/indices set");
-            return error.InvalidArgument;
-        }
-        const vb_handle = @intFromPtr(self.vb.id);
-        if (self.cache.vertex_buffer == vb_handle and self.bound_vb_offset == self.vb_offset) {
-            self.binds_skipped += 1;
+        // 2. Vertex / Quad instance buffer 0.
+        if (comptime instanced) {
+            if (self.using_inline_quads) {
+                if (self.inline_quad_count == 0) {
+                    diag.set("metal: drawQuads called without quads set");
+                    return error.InvalidArgument;
+                }
+                if (self.enc_state.inline_quads_bound and self.enc_state.inline_quads_gen == self.inline_quads_gen) {
+                    self.binds_skipped += 1;
+                } else {
+                    const byte_len: usize = @as(usize, self.inline_quad_count) * @sizeOf(abi.QuadInstance);
+                    self.rce.setVertexBytes(&self.inline_quads, byte_len, metal_vertex_buffer_index);
+                    self.cache.vertex_buffer = 0;
+                    self.bound_vb_offset = 0;
+                    self.enc_state.inline_quads_bound = true;
+                    self.enc_state.inline_quads_gen = self.inline_quads_gen;
+                }
+            } else {
+                if (self.qb.isNull()) {
+                    diag.set("metal: drawQuads called without quads set");
+                    return error.InvalidArgument;
+                }
+                const qb_handle = @intFromPtr(self.qb.id);
+                if (!self.enc_state.inline_quads_bound and self.cache.vertex_buffer == qb_handle and self.bound_vb_offset == self.qb_offset) {
+                    self.binds_skipped += 1;
+                } else {
+                    self.rce.setVertexBuffer(self.qb, self.qb_offset, metal_vertex_buffer_index);
+                    self.cache.vertex_buffer = qb_handle;
+                    self.bound_vb_offset = self.qb_offset;
+                    self.enc_state.inline_quads_bound = false;
+                }
+            }
         } else {
-            self.rce.setVertexBuffer(self.vb, self.vb_offset, metal_vertex_buffer_index);
-            self.cache.vertex_buffer = vb_handle;
-            self.bound_vb_offset = self.vb_offset;
+            if (self.vb.isNull() or self.ib.isNull()) {
+                diag.set("metal: drawTriangles called without vertices/indices set");
+                return error.InvalidArgument;
+            }
+            const vb_handle = @intFromPtr(self.vb.id);
+            if (!self.enc_state.inline_quads_bound and self.cache.vertex_buffer == vb_handle and self.bound_vb_offset == self.vb_offset) {
+                self.binds_skipped += 1;
+            } else {
+                self.rce.setVertexBuffer(self.vb, self.vb_offset, metal_vertex_buffer_index);
+                self.cache.vertex_buffer = vb_handle;
+                self.bound_vb_offset = self.vb_offset;
+                self.enc_state.inline_quads_bound = false;
+            }
         }
 
         // 3. Internal uniform block (288 bytes):
@@ -1273,7 +1461,18 @@ pub const Backend = struct {
         }
 
         // 7. RenderPipelineState.
-        const rps_lookup = try sh.getOrCreatePipeline(
+        const rps_lookup = if (comptime instanced) blk: {
+            const quad_vs = try self.getOrCreateQuadVertexFunction(diag);
+            break :blk try sh.getOrCreateInstancedQuadPipeline(
+                self.gpa,
+                self.device,
+                quad_vs,
+                dst.colorPixelFormat(),
+                dst.has_depth,
+                dc.blend,
+                diag,
+            );
+        } else try sh.getOrCreatePipeline(
             self.gpa,
             self.device,
             dst.colorPixelFormat(),
@@ -1358,13 +1557,23 @@ pub const Backend = struct {
                     self.cache.scissor = clamped;
                     self.cache.scissor_valid = true;
                 }
-                self.rce.drawIndexedPrimitives(
-                    .triangle,
-                    r.index_count,
-                    .uint32,
-                    self.ib,
-                    self.ib_offset + idx_off * @sizeOf(u32),
-                );
+                if (comptime instanced) {
+                    self.rce.drawPrimitivesInstanced(
+                        .triangle_strip,
+                        0,
+                        4,
+                        r.index_count,
+                        idx_off,
+                    );
+                } else {
+                    self.rce.drawIndexedPrimitives(
+                        .triangle,
+                        r.index_count,
+                        .uint32,
+                        self.ib,
+                        self.ib_offset + idx_off * @sizeOf(u32),
+                    );
+                }
                 self.draws += 1;
                 self.encoder_has_drawn = true;
             }
@@ -1928,6 +2137,19 @@ pub const Backend = struct {
         const rps = try self.device.newDepthClearPipelineState(self.depth_clear_vs, self.depth_clear_fs, pix, diag);
         self.depth_clear_pipelines[idx] = rps;
         return rps;
+    }
+
+    fn getOrCreateQuadVertexFunction(self: *Backend, diag: *Diag) Error!mtl.Function {
+        if (!self.quad_vs.isNull()) {
+            return self.quad_vs;
+        }
+        const lib = try self.device.newLibraryWithSource(quad_vertex_msl, diag);
+        errdefer lib.release();
+        const vs = try lib.newFunctionWithName("ggfx_quad_vertex", diag);
+        errdefer vs.release();
+        self.quad_lib = lib;
+        self.quad_vs = vs;
+        return vs;
     }
 
     fn bindUserUniforms(self: *Backend, user_bytes: []const u8, bind_vertex: bool, diag: *Diag) Error!void {

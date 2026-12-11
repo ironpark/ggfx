@@ -615,6 +615,7 @@ var (
 	sel_supportsFamily                                                                                                                = objc.RegisterName("supportsFamily:")
 	sel_supportsFeatureSet                                                                                                            = objc.RegisterName("supportsFeatureSet:")
 	sel_newCommandQueue                                                                                                               = objc.RegisterName("newCommandQueue")
+	sel_newCommandQueueWithMaxCommandBufferCount                                                                                      = objc.RegisterName("newCommandQueueWithMaxCommandBufferCount:")
 	sel_newLibraryWithSource_options_error                                                                                            = objc.RegisterName("newLibraryWithSource:options:error:")
 	sel_release                                                                                                                       = objc.RegisterName("release")
 	sel_retain                                                                                                                        = objc.RegisterName("retain")
@@ -781,6 +782,14 @@ func (d Device) SupportsFeatureSet(fs FeatureSet) bool {
 // Reference: https://developer.apple.com/documentation/metal/mtldevice/1433388-newcommandqueue?language=objc.
 func (d Device) NewCommandQueue() CommandQueue {
 	return CommandQueue{d.device.Send(sel_newCommandQueue)}
+}
+
+// NewCommandQueueWithMaxCommandBufferCount creates a command queue with an explicit upper bound
+// on the number of uncompleted command buffers it can hold.
+//
+// Reference: https://developer.apple.com/documentation/metal/mtldevice/1433384-newcommandqueuewithmaxcommandbuf?language=objc.
+func (d Device) NewCommandQueueWithMaxCommandBufferCount(maxCommandBufferCount int) CommandQueue {
+	return CommandQueue{d.device.Send(sel_newCommandQueueWithMaxCommandBufferCount, uintptr(maxCommandBufferCount))}
 }
 
 // NewLibraryWithSource synchronously creates a Metal library instance by compiling the functions in a source string.

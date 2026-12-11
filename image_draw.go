@@ -155,19 +155,28 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 	sx0, sy0 := img.adjustPosition(bounds.Min.X, bounds.Min.Y)
 	sx1, sy1 := img.adjustPosition(bounds.Max.X, bounds.Max.Y)
 	cr, cg, cb, ca := options.ColorScale.apply(1, 1, 1, 1)
+
+	shader := builtinShader(filter, builtinshader.AddressUnsafe)
+	dr := i.adjustedBounds()
+	skipMipmap := options.DisableMipmaps
+	if !skipMipmap {
+		skipMipmap = canSkipMipmap(det, filter)
+	}
+	if b == 0 && c == 0 && skipMipmap {
+		if img.image == i.image {
+			panic("ggfx: the given image to DrawImage must be different from the receiver")
+		}
+		q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, tx, ty, cr, cg, cb, ca)
+		i.image.DrawQuad(img.image, q, blend, dr, img.adjustedBounds(), shader.shader)
+		return
+	}
+
 	var vs [4 * graphics.VertexFloatCount]float32
 	graphics.QuadVerticesFromSrcAndMatrix(vs[:], float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, b, c, d, tx, ty, cr, cg, cb, ca)
 	is := graphics.QuadIndices()
 
 	srcs := [graphics.ShaderSrcImageCount]*render.Image{img.image}
 
-	shader := builtinShader(filter, builtinshader.AddressUnsafe)
-
-	dr := i.adjustedBounds()
-	skipMipmap := options.DisableMipmaps
-	if !skipMipmap {
-		skipMipmap = canSkipMipmap(det, filter)
-	}
 	i.image.DrawTriangles(srcs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
 }
 
@@ -722,10 +731,11 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 // slices from rare large draws shrink once out of the recent window (and are reclaimed by GC when
 // idle via sync.Pool).
 type drawScratch struct {
-	vertices    []float32
-	indices     []uint32
-	quadSources []*render.Image
-	quadRegions []image.Rectangle
+	vertices      []float32
+	indices       []uint32
+	quadInstances []graphics.QuadInstance
+	quadSources   []*render.Image
+	quadRegions   []image.Rectangle
 
 	verticesUse recent.Peak
 	indicesUse  recent.Peak
@@ -750,6 +760,7 @@ func putDrawScratch(s *drawScratch) {
 	s.vertices = trimScratchRecent(s.vertices, &s.verticesUse, maxPooledVertices)
 	s.indices = trimScratchRecent(s.indices, &s.indicesUse, maxPooledIndices)
 	clear(s.quadSources)
+	s.quadInstances = trimScratch(s.quadInstances, maxPooledQuads)
 	s.quadSources = trimScratch(s.quadSources, maxPooledQuads)
 	s.quadRegions = trimScratch(s.quadRegions, maxPooledQuads)
 	theDrawScratchPool.Put(s)
@@ -777,6 +788,11 @@ func trimScratch[T any](s []T, limit int) []T {
 func (s *drawScratch) ensureVertices(n int) []float32 {
 	s.vertices = resizeScratch(s.vertices, n)
 	return s.vertices
+}
+
+func (s *drawScratch) ensureQuadInstances(n int) []graphics.QuadInstance {
+	s.quadInstances = resizeScratch(s.quadInstances, n)
+	return s.quadInstances
 }
 
 // zeroUniformBlock is a read-only zero buffer used when a shader with user uniforms is drawn with

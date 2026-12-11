@@ -91,10 +91,50 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	ga, gb, gc, gd := geoM.a_1+1, geoM.b, geoM.c, geoM.d_1+1
 	ox, oy := i.adjustPosition(0, 0)
 	offsetX, offsetY := float64(ox), float64(oy)
-	const quad = 4 * graphics.VertexFloatCount
-	vs := s.ensureVertices(quad * len(draws))
 	s.quadSources = s.quadSources[:0]
 	s.quadRegions = s.quadRegions[:0]
+
+	if b == 0 && c == 0 {
+		// Axis-aligned fast path: emit compact 48-byte QuadInstance records (no index buffer)
+		// for index-free instanced rendering on supporting drivers.
+		qs := s.ensureQuadInstances(len(draws))
+		var mipVerts [4 * graphics.VertexFloatCount]float32
+		for k, dr := range draws {
+			img := dr.Image
+			img.flushPending()
+			img.updateAccessTime()
+			tx := float64(ga*dr.X) + geoM.tx + offsetX
+			ty := float64(gd*dr.Y) + geoM.ty + offsetY
+			bounds := img.Bounds()
+			sx0, sy0 := img.adjustPosition(bounds.Min.X, bounds.Min.Y)
+			sx1, sy1 := img.adjustPosition(bounds.Max.X, bounds.Max.Y)
+			cr, cg, cb, ca := dr.ColorScale.apply(1, 1, 1, 1)
+			q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, float32(tx), float32(ty), cr, cg, cb, ca)
+			if checkMipmap {
+				graphics.ExpandQuadInstances(mipVerts[:], []graphics.QuadInstance{q})
+				if render.QuadUsesMipmap(mipVerts[:]) {
+					op := *options
+					for _, dr := range draws {
+						op.GeoM.Reset()
+						op.GeoM.Translate(dr.X, dr.Y)
+						op.GeoM.Concat(options.GeoM)
+						op.ColorScale = dr.ColorScale
+						i.DrawImage(dr.Image, &op)
+					}
+					return
+				}
+			}
+			qs[k] = q
+			s.quadSources = append(s.quadSources, img.image)
+			s.quadRegions = append(s.quadRegions, img.adjustedBounds())
+		}
+		shader := builtinShader(filter, builtinshader.AddressUnsafe)
+		i.image.DrawQuadInstances(s.quadSources, qs, options.Blend.internalBlend(), i.adjustedBounds(), s.quadRegions, shader.shader)
+		return
+	}
+
+	const quad = 4 * graphics.VertexFloatCount
+	vs := s.ensureVertices(quad * len(draws))
 	for k, dr := range draws {
 		img := dr.Image
 		img.flushPending()

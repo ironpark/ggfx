@@ -2056,6 +2056,29 @@ pub const Backend = struct {
         self.copy_batcher.flush(sink);
     }
 
+    pub fn setQuads(self: *Backend, quads: []const abi.QuadInstance, diag: *Diag) Error!void {
+        _ = self;
+        _ = quads;
+        diag.set("vulkan: instanced quads are not supported");
+        return error.Unsupported;
+    }
+
+    pub fn setQuadsShared(self: *Backend, arena_id: u32, offset: u32, bytes: u32, diag: *Diag) Error!void {
+        _ = self;
+        _ = arena_id;
+        _ = offset;
+        _ = bytes;
+        diag.set("vulkan: instanced quads are not supported");
+        return error.Unsupported;
+    }
+
+    pub fn drawQuads(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
+        _ = self;
+        _ = dc;
+        diag.set("vulkan: instanced quads are not supported");
+        return error.Unsupported;
+    }
+
     pub fn drawTriangles(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
         const dst = self.images.get(dc.dst) catch {
             diag.print("vulkan: drawTriangles unknown dst image {d}", .{dc.dst});

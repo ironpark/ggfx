@@ -91,6 +91,8 @@ const (
 	OpDrawTriangles  uint8 = 8
 	OpSetDamage      uint8 = 9
 	OpClearDepth     uint8 = 10
+	OpSetQuads       uint8 = 11
+	OpDrawQuads      uint8 = 12
 )
 
 // Depth comparison functions (RenderState.DepthFunc).
@@ -132,6 +134,7 @@ const (
 	CapFlagDamageSurfaces      uint32 = 1 << 6
 	CapFlagSharedUploadArena   uint32 = 1 << 7
 	CapFlagSupports3D          uint32 = 1 << 8
+	CapFlagInstancedQuads      uint32 = 1 << 9
 )
 
 // UploadArena.Flags bits.
@@ -158,9 +161,10 @@ const (
 	ImageFlagDepth uint8 = 1 << 0
 )
 
-// CmdSetVertices.Hdr.Flags bits.
+// CmdSetVertices.Hdr.Flags / CmdSetQuads.Hdr.Flags bits.
 const (
 	VerticesFlagSharedArena uint8 = 1 << 0
+	QuadsFlagSharedArena    uint8 = 1 << 0
 )
 
 // SurfaceDesc.Flags bits.
@@ -400,6 +404,41 @@ func (c *CmdSetVertices) Host() *VerticesHost {
 // Shared returns the VerticesShared union view into c.Data.
 func (c *CmdSetVertices) Shared() *VerticesShared {
 	return (*VerticesShared)(unsafe.Pointer(&c.Data[0]))
+}
+
+// QuadsHost mirrors GgfxQuadsHost (16 B).
+type QuadsHost struct {
+	_        structs.HostLayout
+	Quads    uintptr
+	Reserved uint64
+}
+
+// QuadsShared mirrors GgfxQuadsShared (16 B).
+type QuadsShared struct {
+	_        structs.HostLayout
+	ArenaID  uint32
+	Offset   uint32
+	Bytes    uint32
+	Reserved uint32
+}
+
+// CmdSetQuads mirrors GgfxCmdSetQuads (32 B).
+type CmdSetQuads struct {
+	_         structs.HostLayout
+	Hdr       CmdHeader
+	QuadCount uint32
+	Reserved  uint32
+	Data      [2]uint64
+}
+
+// Host returns the QuadsHost union view into c.Data.
+func (c *CmdSetQuads) Host() *QuadsHost {
+	return (*QuadsHost)(unsafe.Pointer(&c.Data[0]))
+}
+
+// Shared returns the QuadsShared union view into c.Data.
+func (c *CmdSetQuads) Shared() *QuadsShared {
+	return (*QuadsShared)(unsafe.Pointer(&c.Data[0]))
 }
 
 // CmdNewImage mirrors GgfxCmdNewImage (32 B).

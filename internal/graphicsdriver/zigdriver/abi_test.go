@@ -21,11 +21,11 @@ func TestABILayout(t *testing.T) {
 	if DriverABIVersion != 3 {
 		t.Fatalf("DriverABIVersion = %d, want 3", DriverABIVersion)
 	}
-	if OpClearDepth != 10 {
-		t.Fatalf("OpClearDepth = %d, want 10", OpClearDepth)
+	if OpClearDepth != 10 || OpSetQuads != 11 || OpDrawQuads != 12 {
+		t.Fatalf("unexpected quad/depth opcodes: clearDepth=%d setQuads=%d drawQuads=%d", OpClearDepth, OpSetQuads, OpDrawQuads)
 	}
-	if CapFlagSupports3D != (1 << 8) {
-		t.Fatalf("CapFlagSupports3D = %#x, want %#x", CapFlagSupports3D, 1<<8)
+	if CapFlagSupports3D != (1<<8) || CapFlagInstancedQuads != (1<<9) {
+		t.Fatalf("unexpected cap flags: 3d=%#x instancedQuads=%#x", CapFlagSupports3D, CapFlagInstancedQuads)
 	}
 	if ShaderFlagIs3D != (1<<1) || ShaderFlagVertexReadsUser != (1<<2) {
 		t.Fatalf("unexpected 3D shader flags: is3d=%#x vtxUser=%#x", ShaderFlagIs3D, ShaderFlagVertexReadsUser)
@@ -200,6 +200,20 @@ func TestABILayout(t *testing.T) {
 		{"CmdSetVertices.VertexFloatCount", unsafe.Offsetof(CmdSetVertices{}.VertexFloatCount), 8},
 		{"CmdSetVertices.IndexCount", unsafe.Offsetof(CmdSetVertices{}.IndexCount), 12},
 		{"CmdSetVertices.Data", unsafe.Offsetof(CmdSetVertices{}.Data), 16},
+
+		{"sizeof(QuadsHost)", unsafe.Sizeof(QuadsHost{}), 16},
+		{"QuadsHost.Quads", unsafe.Offsetof(QuadsHost{}.Quads), 0},
+		{"QuadsHost.Reserved", unsafe.Offsetof(QuadsHost{}.Reserved), 8},
+		{"sizeof(QuadsShared)", unsafe.Sizeof(QuadsShared{}), 16},
+		{"QuadsShared.ArenaID", unsafe.Offsetof(QuadsShared{}.ArenaID), 0},
+		{"QuadsShared.Offset", unsafe.Offsetof(QuadsShared{}.Offset), 4},
+		{"QuadsShared.Bytes", unsafe.Offsetof(QuadsShared{}.Bytes), 8},
+		{"QuadsShared.Reserved", unsafe.Offsetof(QuadsShared{}.Reserved), 12},
+		{"sizeof(CmdSetQuads)", unsafe.Sizeof(CmdSetQuads{}), 32},
+		{"CmdSetQuads.Hdr", unsafe.Offsetof(CmdSetQuads{}.Hdr), 0},
+		{"CmdSetQuads.QuadCount", unsafe.Offsetof(CmdSetQuads{}.QuadCount), 8},
+		{"CmdSetQuads.Reserved", unsafe.Offsetof(CmdSetQuads{}.Reserved), 12},
+		{"CmdSetQuads.Data", unsafe.Offsetof(CmdSetQuads{}.Data), 16},
 
 		{"sizeof(CmdNewImage)", unsafe.Sizeof(CmdNewImage{}), 32},
 		{"CmdNewImage.Hdr", unsafe.Offsetof(CmdNewImage{}.Hdr), 0},

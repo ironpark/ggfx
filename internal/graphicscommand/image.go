@@ -329,6 +329,33 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	theCommandQueueManager.enqueueDrawTrianglesCommand(i, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 }
 
+// DrawQuads draws axis-aligned quads via index-free instanced rendering (falling back transparently
+// to DrawTriangles on drivers without graphicsdriver.InstancedQuadDrawer).
+func (i *Image) DrawQuads(srcs [graphics.ShaderSrcImageCount]*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	if len(quads) == 0 {
+		return
+	}
+	for _, src := range srcs {
+		if src == nil {
+			continue
+		}
+		if src.screen && !src.readable {
+			panic("graphicscommand: the screen image cannot be the rendering source")
+		}
+		src.flushBufferedWritePixels()
+	}
+	i.flushBufferedWritePixels()
+
+	for k, src := range srcs {
+		if src != nil {
+			src.touch(srcRegions[k])
+		}
+	}
+	i.touch(dstRegion)
+
+	theCommandQueueManager.enqueueDrawQuadsCommand(i, srcs, quads, blend, dstRegion, srcRegions, shader, uniforms)
+}
+
 // ClearDepth enqueues a depth buffer clear for region of the image. It is a no-op if the image
 // has no depth buffer or region is empty.
 func (i *Image) ClearDepth(depth float32, region image.Rectangle) {

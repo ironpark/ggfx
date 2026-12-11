@@ -182,6 +182,33 @@ CHECK_OFF(GgfxCmdSetVertices, data.shared.i_offset, 28);
 CHECK_OFF(GgfxCmdSetVertices, data.shared.i_bytes, 32);
 CHECK_OFF(GgfxCmdSetVertices, data.shared.reserved, 36);
 
+CHECK_SIZE(GgfxQuadInstance, 48);
+CHECK_OFF(GgfxQuadInstance, dst_x0, 0);
+CHECK_OFF(GgfxQuadInstance, src_x0, 16);
+CHECK_OFF(GgfxQuadInstance, color_r, 32);
+
+CHECK_SIZE(GgfxQuadsHost, 16);
+CHECK_OFF(GgfxQuadsHost, quads, 0);
+CHECK_OFF(GgfxQuadsHost, reserved, 8);
+
+CHECK_SIZE(GgfxQuadsShared, 16);
+CHECK_OFF(GgfxQuadsShared, arena_id, 0);
+CHECK_OFF(GgfxQuadsShared, offset, 4);
+CHECK_OFF(GgfxQuadsShared, bytes, 8);
+CHECK_OFF(GgfxQuadsShared, reserved, 12);
+
+CHECK_SIZE(GgfxCmdSetQuads, 32);
+CHECK_OFF(GgfxCmdSetQuads, hdr, 0);
+CHECK_OFF(GgfxCmdSetQuads, quad_count, 8);
+CHECK_OFF(GgfxCmdSetQuads, reserved, 12);
+CHECK_OFF(GgfxCmdSetQuads, data, 16);
+CHECK_OFF(GgfxCmdSetQuads, data.host.quads, 16);
+CHECK_OFF(GgfxCmdSetQuads, data.host.reserved, 24);
+CHECK_OFF(GgfxCmdSetQuads, data.shared.arena_id, 16);
+CHECK_OFF(GgfxCmdSetQuads, data.shared.offset, 20);
+CHECK_OFF(GgfxCmdSetQuads, data.shared.bytes, 24);
+CHECK_OFF(GgfxCmdSetQuads, data.shared.reserved, 28);
+
 CHECK_SIZE(GgfxCmdNewImage, 32);
 CHECK_OFF(GgfxCmdNewImage, hdr, 0);
 CHECK_OFF(GgfxCmdNewImage, id, 8);

@@ -79,7 +79,7 @@ func (c *commandQueueManager) EnqueueDrawTrianglesForTesting(dst *Image, vertice
 func (c *commandQueueManager) FlushSyncForTesting(driver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
 	prev := c.current
 	if prev != nil {
-		c.observeBuffers(len(prev.vertices), len(prev.indices))
+		c.observeBuffers(len(prev.vertices), len(prev.indices), len(prev.quads))
 	}
 	c.current = c.getQueue()
 	c.generation++
@@ -96,7 +96,7 @@ func (c *commandQueueManager) FlushSyncForTesting(driver graphicsdriver.Graphics
 func (c *commandQueueManager) SwitchQueueForTesting() *commandQueue {
 	prev := c.current
 	if prev != nil {
-		c.observeBuffers(len(prev.vertices), len(prev.indices))
+		c.observeBuffers(len(prev.vertices), len(prev.indices), len(prev.quads))
 	}
 	c.current = c.getQueue()
 	c.generation++

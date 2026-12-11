@@ -70,6 +70,7 @@ pub const Backend = struct {
     shared_arena_id: u32 = 0,
     next_arena_id: u32 = 0,
     has_vertices: bool = false,
+    has_quads: bool = false,
     device_lost: std.atomic.Value(bool) = .init(false),
     fail_next_end_batch: ?struct { err: Error, mark_lost: bool } = null,
     fail_nth_new_image: ?struct { countdown: u32, err: Error } = null,
@@ -90,7 +91,8 @@ pub const Backend = struct {
             abi.cap_kept_surfaces |
             abi.cap_damage_surfaces |
             abi.cap_shared_upload_arena |
-            abi.cap_supports_3d;
+            abi.cap_supports_3d |
+            abi.cap_instanced_quads;
         caps.shader_format = @backingInt(abi.ShaderFormat.spirv);
         caps.shader_version = 10;
         caps.color_space = opts.color_space;
@@ -197,6 +199,7 @@ pub const Backend = struct {
         self.cache.reset();
         self.has_drawn = false;
         self.has_vertices = false;
+        self.has_quads = false;
         self.clearAllSurfaceDrawn();
         return self.device_lost.load(.acquire);
     }
@@ -278,6 +281,36 @@ pub const Backend = struct {
         self.uploaded_bytes += @as(u64, v_bytes) + @as(u64, i_bytes);
         self.cache.vertex_buffer = @intFromPtr(self.shared_arena.ptr) + v_offset;
         self.has_vertices = true;
+    }
+
+    pub fn setQuads(self: *Backend, quads: []const abi.QuadInstance, diag: *Diag) Error!void {
+        _ = diag;
+        if (quads.len == 0) return;
+        const qbytes: u64 = @as(u64, quads.len) * @sizeOf(abi.QuadInstance);
+        self.uploaded_bytes += qbytes;
+        self.cache.vertex_buffer = @intFromPtr(quads.ptr);
+        self.has_quads = true;
+    }
+
+    pub fn setQuadsShared(
+        self: *Backend,
+        arena_id: u32,
+        offset: u32,
+        bytes: u32,
+        diag: *Diag,
+    ) Error!void {
+        if (bytes == 0) return;
+        if (self.shared_arena.len == 0 or arena_id == 0 or arena_id != self.shared_arena_id) {
+            diag.print("null: invalid or stale shared upload arena_id {d}", .{arena_id});
+            return error.InvalidArgument;
+        }
+        if (!upload_arena.validateSharedRange(offset, bytes, upload_arena.default_vertex_alignment, self.shared_arena.len)) {
+            diag.set("null: shared quad slice misaligned or out of arena bounds");
+            return error.InvalidArgument;
+        }
+        self.uploaded_bytes += @as(u64, bytes);
+        self.cache.vertex_buffer = @intFromPtr(self.shared_arena.ptr) + offset;
+        self.has_quads = true;
     }
 
     pub fn newImage(
@@ -512,14 +545,28 @@ pub const Backend = struct {
     }
 
     pub fn drawTriangles(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
+        return self.drawCommon(dc, false, diag);
+    }
+
+    pub fn drawQuads(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
+        return self.drawCommon(dc, true, diag);
+    }
+
+    fn drawCommon(self: *Backend, dc: *const replayer.DrawCall, comptime instanced: bool, diag: *Diag) Error!void {
         const dst = self.images.get(dc.dst) catch {
-            diag.print("drawTriangles: unknown dst image {d}", .{dc.dst});
+            diag.print("draw: unknown dst image {d}", .{dc.dst});
             return error.UnknownHandle;
         };
         const shader = self.shaders.get(dc.shader) catch {
-            diag.print("drawTriangles: unknown shader {d}", .{dc.shader});
+            diag.print("draw: unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
         };
+        if (comptime instanced) {
+            if ((shader.flags & abi.shader_is_3d) != 0) {
+                diag.set("null: drawQuads does not support 3D shaders");
+                return error.InvalidArgument;
+            }
+        }
         const eff_render_state = abi.RenderState{
             .depth_func = if (dst.with_depth) dc.render_state.depth_func else @backingInt(abi.DepthFunc.none),
             .depth_write = if (dst.with_depth) dc.render_state.depth_write else 0,
@@ -532,7 +579,7 @@ pub const Backend = struct {
                 return error.InvalidArgument;
             }
             const src_img = self.images.get(src_id) catch {
-                diag.print("drawTriangles: unknown src image {d}", .{src_id});
+                diag.print("draw: unknown src image {d}", .{src_id});
                 return error.UnknownHandle;
             };
             if (src_img.is_screen) {
@@ -541,14 +588,19 @@ pub const Backend = struct {
             }
         }
 
-        var has_indexed_draw = false;
+        var has_draw = false;
         for (dc.regions) |r| {
             if (r.index_count > 0) {
-                has_indexed_draw = true;
+                has_draw = true;
                 break;
             }
         }
-        if (has_indexed_draw and !self.has_vertices) {
+        if (comptime instanced) {
+            if (has_draw and !self.has_quads) {
+                diag.set("null: drawQuads called without active quads");
+                return error.InvalidArgument;
+            }
+        } else if (has_draw and !self.has_vertices) {
             diag.set("null: drawTriangles called without active vertices/indices");
             return error.InvalidArgument;
         }
@@ -824,6 +876,7 @@ pub const Backend = struct {
         self.cache.reset();
         self.has_drawn = false;
         self.has_vertices = false;
+        self.has_quads = false;
         if (self.shared_arena.len > 0) {
             self.gpa.free(self.shared_arena);
             self.shared_arena = &.{};

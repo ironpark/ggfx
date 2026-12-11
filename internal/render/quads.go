@@ -30,6 +30,7 @@ type quadScratch struct {
 	locked   []*Image
 	imgs     []*atlas.Image
 	vertices []float32
+	quads    []graphics.QuadInstance
 	regions  []image.Rectangle
 }
 
@@ -145,6 +146,142 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 		}
 	}()
 	i.img.DrawQuads(imgs, verts, blend, dstRegion, regs, shader)
+
+	i.cache.reset()
+	i.markLevelsDirty()
+}
+
+// DrawQuad draws a single axis-aligned quad from src onto i without mipmaps via index-free
+// instanced rendering.
+func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *atlas.Shader) {
+	if src == nil {
+		return
+	}
+	if src == i {
+		panic("render: Image.DrawQuad: source image must be different from the receiver")
+	}
+	var l imagesLocker
+	l.lock(i, [graphics.ShaderSrcImageCount]*Image{src})
+	defer l.unlock()
+
+	if i.disposed.Load() || src.disposed.Load() {
+		return
+	}
+
+	i.lastBlend = blend
+	src.cache.writeBackPixelsIfNeeded(src.img)
+	i.cache.writeBackPixelsIfNeeded(i.img)
+
+	i.img.DrawQuad(src.img, quad, blend, dstRegion, srcRegion, shader)
+
+	i.cache.reset()
+	i.markLevelsDirty()
+}
+
+// DrawQuadInstances draws axis-aligned quads from srcs[k] within srcRegions[k] via index-free
+// instanced rendering.
+func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *atlas.Shader) {
+	if len(srcs) == 0 {
+		return
+	}
+	s := quadScratches.Get().(*quadScratch)
+	defer quadScratches.Put(s)
+
+	locked := append(s.locked[:0], i)
+	var prev *Image
+	for _, src := range srcs {
+		if src == i {
+			clear(locked)
+			s.locked = locked[:0]
+			panic("render: Image.DrawQuadInstances: source images must be different from the receiver")
+		}
+		if src != prev {
+			locked = append(locked, src)
+			prev = src
+		}
+	}
+	if len(locked) == 2 {
+		if locked[0].id > locked[1].id {
+			locked[0], locked[1] = locked[1], locked[0]
+		}
+	} else if len(locked) > 2 {
+		slices.SortFunc(locked, func(a, b *Image) int { return cmp.Compare(a.id, b.id) })
+		locked = slices.Compact(locked)
+	}
+	for _, img := range locked {
+		img.mu.Lock()
+	}
+	defer func() {
+		for _, img := range slices.Backward(locked) {
+			img.mu.Unlock()
+		}
+		clear(locked)
+		s.locked = locked[:0]
+	}()
+
+	if i.disposed.Load() {
+		return
+	}
+
+	var anyDisposed bool
+	for _, img := range locked {
+		if img != i && img.disposed.Load() {
+			anyDisposed = true
+			break
+		}
+	}
+
+	imgs := s.imgs[:0]
+	qs := quads
+	regs := srcRegions
+	if anyDisposed {
+		qs = s.quads[:0]
+		regs = s.regions[:0]
+		for k, src := range srcs {
+			if src.disposed.Load() {
+				continue
+			}
+			imgs = append(imgs, src.img)
+			qs = append(qs, quads[k])
+			regs = append(regs, srcRegions[k])
+		}
+		if len(imgs) == 0 {
+			s.imgs = imgs[:0]
+			s.quads = qs[:0]
+			s.regions = regs[:0]
+			return
+		}
+	} else {
+		for _, src := range srcs {
+			imgs = append(imgs, src.img)
+		}
+	}
+
+	i.lastBlend = blend
+
+	for _, img := range locked {
+		if !img.disposed.Load() {
+			img.cache.writeBackPixelsIfNeeded(img.img)
+		}
+	}
+
+	defer func() {
+		clear(imgs)
+		s.imgs = imgs[:0]
+		if anyDisposed {
+			if cap(qs) > 2048 {
+				s.quads = nil
+			} else {
+				s.quads = qs[:0]
+			}
+			if cap(regs) > 2048 {
+				s.regions = nil
+			} else {
+				s.regions = regs[:0]
+			}
+		}
+	}()
+	i.img.DrawQuadInstances(imgs, qs, blend, dstRegion, regs, shader)
 
 	i.cache.reset()
 	i.markLevelsDirty()

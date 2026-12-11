@@ -311,6 +311,15 @@ pub const Device = struct {
         return .{ .id = objc.send(*const fn (Id, Sel) callconv(.c) Id)(self.id, rt.sels.newCommandQueue) };
     }
 
+    pub fn newCommandQueueWithMaxCommandBufferCount(self: Device, max_count: usize) CommandQueue {
+        const rt = objc.get();
+        return .{ .id = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(
+            self.id,
+            rt.sels.newCommandQueueWithMaxCommandBufferCount,
+            max_count,
+        ) };
+    }
+
     pub fn newBufferWithLength(self: Device, length: usize, opt: ResourceOptions) Buffer {
         const rt = objc.get();
         const id = objc.send(*const fn (Id, Sel, usize, usize) callconv(.c) Id)(
@@ -407,6 +416,7 @@ pub const Device = struct {
         dst_a: BlendFactor,
         op_rgb: BlendOperation,
         op_a: BlendOperation,
+        use_vertex_descriptor: bool,
         diag: *Diag,
     ) Error!RenderPipelineState {
         const rt = objc.get();
@@ -434,29 +444,31 @@ pub const Device = struct {
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setAlphaBlendOperation, @backingInt(op_a));
         objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setWriteMask, color_write_mask_all);
 
-        // Fixed ggfx vertex layout: buffer 0, stride 48 bytes:
-        // attr 0: float2 @ 0  (dst pos)
-        // attr 1: float2 @ 8  (src pos)
-        // attr 2: float4 @ 16 (color)
-        // attr 3: float4 @ 32 (custom)
-        const vd = objc.send(*const fn (Class, Sel) callconv(.c) Id)(rt.classes.MTLVertexDescriptor, rt.sels.vertexDescriptor);
-        const attrs = objc.send(*const fn (Id, Sel) callconv(.c) Id)(vd, rt.sels.attributes);
-        const attr_specs = [_]struct { fmt: VertexFormat, offset: usize }{
-            .{ .fmt = .float2, .offset = 0 },
-            .{ .fmt = .float2, .offset = 8 },
-            .{ .fmt = .float4, .offset = 16 },
-            .{ .fmt = .float4, .offset = 32 },
-        };
-        for (attr_specs, 0..) |spec, i| {
-            const attr = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attrs, rt.sels.objectAtIndexedSubscript, i);
-            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setFormat, @backingInt(spec.fmt));
-            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setOffset, spec.offset);
-            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setBufferIndex, 0);
+        if (use_vertex_descriptor) {
+            // Fixed ggfx vertex layout: buffer 0, stride 48 bytes:
+            // attr 0: float2 @ 0  (dst pos)
+            // attr 1: float2 @ 8  (src pos)
+            // attr 2: float4 @ 16 (color)
+            // attr 3: float4 @ 32 (custom)
+            const vd = objc.send(*const fn (Class, Sel) callconv(.c) Id)(rt.classes.MTLVertexDescriptor, rt.sels.vertexDescriptor);
+            const attrs = objc.send(*const fn (Id, Sel) callconv(.c) Id)(vd, rt.sels.attributes);
+            const attr_specs = [_]struct { fmt: VertexFormat, offset: usize }{
+                .{ .fmt = .float2, .offset = 0 },
+                .{ .fmt = .float2, .offset = 8 },
+                .{ .fmt = .float4, .offset = 16 },
+                .{ .fmt = .float4, .offset = 32 },
+            };
+            for (attr_specs, 0..) |spec, i| {
+                const attr = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attrs, rt.sels.objectAtIndexedSubscript, i);
+                objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setFormat, @backingInt(spec.fmt));
+                objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setOffset, spec.offset);
+                objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(attr, rt.sels.setBufferIndex, 0);
+            }
+            const layouts = objc.send(*const fn (Id, Sel) callconv(.c) Id)(vd, rt.sels.layouts);
+            const layout0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(layouts, rt.sels.objectAtIndexedSubscript, 0);
+            objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(layout0, rt.sels.setStride, 48);
+            objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setVertexDescriptor, vd);
         }
-        const layouts = objc.send(*const fn (Id, Sel) callconv(.c) Id)(vd, rt.sels.layouts);
-        const layout0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(layouts, rt.sels.objectAtIndexedSubscript, 0);
-        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(layout0, rt.sels.setStride, 48);
-        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setVertexDescriptor, vd);
 
         var ns_err: Id = null;
         const rps = objc.send(*const fn (Id, Sel, Id, *Id) callconv(.c) Id)(
@@ -907,6 +919,26 @@ pub const RenderCommandEncoder = struct {
             @backingInt(prim_type),
             vertex_start,
             vertex_count,
+        );
+    }
+
+    pub inline fn drawPrimitivesInstanced(
+        self: RenderCommandEncoder,
+        prim_type: PrimitiveType,
+        vertex_start: usize,
+        vertex_count: usize,
+        instance_count: usize,
+        base_instance: usize,
+    ) void {
+        const rt = objc.get();
+        objc.send(*const fn (Id, Sel, usize, usize, usize, usize, usize) callconv(.c) void)(
+            self.id,
+            rt.sels.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance,
+            @backingInt(prim_type),
+            vertex_start,
+            vertex_count,
+            instance_count,
+            base_instance,
         );
     }
 

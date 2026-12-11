@@ -50,6 +50,23 @@ const RawCmdSetVertices = extern struct {
     data: RawVerticesData,
 };
 
+const RawQuadsHost = extern struct {
+    quads_addr: usize,
+    reserved: u64,
+};
+
+const RawQuadsData = extern union {
+    host: RawQuadsHost,
+    shared: abi.QuadsShared,
+};
+
+const RawCmdSetQuads = extern struct {
+    hdr: abi.CmdHeader,
+    quad_count: u32,
+    reserved: u32,
+    data: RawQuadsData,
+};
+
 comptime {
     std.debug.assert(@sizeOf(RawCmdSetVertices) == @sizeOf(abi.CmdSetVertices));
     std.debug.assert(@offsetOf(RawCmdSetVertices, "vertex_float_count") == @offsetOf(abi.CmdSetVertices, "vertex_float_count"));
@@ -57,6 +74,11 @@ comptime {
     std.debug.assert(@offsetOf(RawCmdSetVertices, "data") == @offsetOf(abi.CmdSetVertices, "data"));
     std.debug.assert(@offsetOf(RawVerticesHost, "vertices_addr") == @offsetOf(abi.VerticesHost, "vertices"));
     std.debug.assert(@offsetOf(RawVerticesHost, "indices_addr") == @offsetOf(abi.VerticesHost, "indices"));
+
+    std.debug.assert(@sizeOf(RawCmdSetQuads) == @sizeOf(abi.CmdSetQuads));
+    std.debug.assert(@offsetOf(RawCmdSetQuads, "quad_count") == @offsetOf(abi.CmdSetQuads, "quad_count"));
+    std.debug.assert(@offsetOf(RawCmdSetQuads, "data") == @offsetOf(abi.CmdSetQuads, "data"));
+    std.debug.assert(@offsetOf(RawQuadsHost, "quads_addr") == @offsetOf(abi.QuadsHost, "quads"));
 }
 
 /// Output of Pass 1 (`validateBatch`) passed directly to Pass 2 (`executeBatch`).
@@ -311,6 +333,17 @@ pub fn validateBatch(
     active_index_count_in: ?u32,
     diag: *Diag,
 ) Error!ValidatedBatch {
+    return validateBatchEx(gpa, be, batch, active_index_count_in, null, diag);
+}
+
+pub fn validateBatchEx(
+    gpa: Allocator,
+    be: anytype,
+    batch: *const abi.Batch,
+    active_index_count_in: ?u32,
+    active_quad_count_in: ?u32,
+    diag: *Diag,
+) Error!ValidatedBatch {
     if (batch.struct_size != @sizeOf(abi.Batch)) {
         diag.print("batch struct_size mismatch: got {d}, want {d}", .{
             batch.struct_size,
@@ -380,6 +413,7 @@ pub fn validateBatch(
     defer surface_disposed.deinit(gpa);
 
     var sim_index_count = active_index_count_in;
+    var sim_quad_count = active_quad_count_in;
     var offset: usize = 0;
     var cmd_idx: u32 = 0;
     var new_image_count: usize = 0;
@@ -679,18 +713,19 @@ pub fn validateBatch(
                     }
                 }
             },
-            .draw_triangles => {
+            .draw_triangles, .draw_quads => {
+                const is_quads = (op == .draw_quads);
                 if (hdr.size < @sizeOf(abi.CmdDrawTriangles)) {
-                    return fail(diag, cmd_idx, op_name, offset, "truncated DRAW_TRIANGLES record");
+                    return fail(diag, cmd_idx, op_name, offset, if (is_quads) "truncated DRAW_QUADS record" else "truncated DRAW_TRIANGLES record");
                 }
                 if (hdr.flags != 0) {
-                    return fail(diag, cmd_idx, op_name, offset, "unknown DRAW_TRIANGLES flags");
+                    return fail(diag, cmd_idx, op_name, offset, if (is_quads) "unknown DRAW_QUADS flags" else "unknown DRAW_TRIANGLES flags");
                 }
                 const cmd: *const abi.CmdDrawTriangles = @ptrCast(rec_ptr);
                 const expected: u64 = @sizeOf(abi.CmdDrawTriangles) +
                     @as(u64, cmd.region_count) * @sizeOf(abi.DrawRegion);
                 if (expected != hdr.size) {
-                    return fail(diag, cmd_idx, op_name, offset, "DRAW_TRIANGLES size does not match region_count");
+                    return fail(diag, cmd_idx, op_name, offset, if (is_quads) "DRAW_QUADS size does not match region_count" else "DRAW_TRIANGLES size does not match region_count");
                 }
                 if (cmd.internal_version == 0) {
                     return fail(diag, cmd_idx, op_name, offset, "internal_version must not be 0");
@@ -723,33 +758,49 @@ pub fn validateBatch(
                     }
                 }
                 if (!cmd.blend.isValid()) {
-                    return fail(diag, cmd_idx, op_name, offset, "DRAW_TRIANGLES invalid blend");
+                    return fail(diag, cmd_idx, op_name, offset, if (is_quads) "DRAW_QUADS invalid blend" else "DRAW_TRIANGLES invalid blend");
                 }
                 if (!cmd.render_state.isValid()) {
-                    return fail(diag, cmd_idx, op_name, offset, "DRAW_TRIANGLES invalid render_state");
+                    return fail(diag, cmd_idx, op_name, offset, if (is_quads) "DRAW_QUADS invalid render_state" else "DRAW_TRIANGLES invalid render_state");
                 }
 
                 const regions_ptr: [*]align(4) const abi.DrawRegion = @ptrCast(
                     @as([*]align(4) const u8, @alignCast(rec_ptr + @sizeOf(abi.CmdDrawTriangles))),
                 );
                 const regions = regions_ptr[0..cmd.region_count];
-                var running_index: u32 = cmd.index_offset;
-                var has_indexed_draw = false;
+                var running_count: u32 = cmd.index_offset;
+                var has_draw = false;
                 for (regions) |r| {
-                    running_index = std.math.add(u32, running_index, r.index_count) catch {
-                        return fail(diag, cmd_idx, op_name, offset, "DRAW_TRIANGLES index_offset + index_count overflow");
+                    running_count = std.math.add(u32, running_count, r.index_count) catch {
+                        return fail(diag, cmd_idx, op_name, offset, if (is_quads) "DRAW_QUADS quad_offset + quad_count overflow" else "DRAW_TRIANGLES index_offset + index_count overflow");
                     };
-                    if (r.index_count > 0) has_indexed_draw = true;
+                    if (r.index_count > 0) has_draw = true;
                 }
-                if (sim_index_count) |active_count| {
-                    if (has_indexed_draw) {
+                if (is_quads) {
+                    if (sim_quad_count) |active_count| {
+                        if (has_draw) {
+                            if (active_count == 0) {
+                                diag.set("drawQuads: no active quads set");
+                                return error.InvalidArgument;
+                            }
+                            if (running_count > active_count) {
+                                diag.print("drawQuads: quad range {d} exceeds active quad count {d}", .{
+                                    running_count,
+                                    active_count,
+                                });
+                                return error.InvalidArgument;
+                            }
+                        }
+                    }
+                } else if (sim_index_count) |active_count| {
+                    if (has_draw) {
                         if (active_count == 0) {
                             diag.set("drawTriangles: no active vertices/indices set");
                             return error.InvalidArgument;
                         }
-                        if (running_index > active_count) {
+                        if (running_count > active_count) {
                             diag.print("drawTriangles: index range {d} exceeds active index count {d}", .{
-                                running_index,
+                                running_count,
                                 active_count,
                             });
                             return error.InvalidArgument;
@@ -758,18 +809,18 @@ pub fn validateBatch(
                 }
                 for (cmd.src_ids) |src_id| {
                     if (src_id != 0 and src_id == cmd.dst_id) {
-                        diag.set("drawTriangles: destination and source images must be different");
+                        diag.set("draw: destination and source images must be different");
                         return error.InvalidArgument;
                     }
                 }
                 if (check_handles) {
                     if (!isImageLive(be, &image_delta, cmd.dst_id)) {
-                        diag.print("drawTriangles: unknown dst image {d}", .{cmd.dst_id});
+                        diag.print("draw: unknown dst image {d}", .{cmd.dst_id});
                         return error.UnknownHandle;
                     }
                     if (getLiveImageMeta(be, &image_delta, cmd.dst_id)) |dst_meta| {
                         if (dst_meta.is_screen and !isSurfaceLive(be, &surface_disposed, dst_meta.surface_handle)) {
-                            diag.print("drawTriangles: dst screen image {d} references disposed surface 0x{x}", .{
+                            diag.print("draw: dst screen image {d} references disposed surface 0x{x}", .{
                                 cmd.dst_id,
                                 dst_meta.surface_handle,
                             });
@@ -777,18 +828,18 @@ pub fn validateBatch(
                         }
                     }
                     if (!isShaderLive(be, &shader_disposed, cmd.shader_id)) {
-                        diag.print("drawTriangles: unknown shader {d}", .{cmd.shader_id});
+                        diag.print("draw: unknown shader {d}", .{cmd.shader_id});
                         return error.UnknownHandle;
                     }
                     for (cmd.src_ids) |src_id| {
                         if (src_id == 0) continue;
                         if (!isImageLive(be, &image_delta, src_id)) {
-                            diag.print("drawTriangles: unknown src image {d}", .{src_id});
+                            diag.print("draw: unknown src image {d}", .{src_id});
                             return error.UnknownHandle;
                         }
                         if (getLiveImageMeta(be, &image_delta, src_id)) |src_meta| {
                             if (src_meta.is_screen and !isSurfaceLive(be, &surface_disposed, src_meta.surface_handle)) {
-                                diag.print("drawTriangles: src screen image {d} references disposed surface 0x{x}", .{
+                                diag.print("draw: src screen image {d} references disposed surface 0x{x}", .{
                                     src_id,
                                     src_meta.surface_handle,
                                 });
@@ -796,6 +847,61 @@ pub fn validateBatch(
                             }
                         }
                     }
+                }
+            },
+            .set_quads => {
+                if (hdr.size != @sizeOf(abi.CmdSetQuads)) {
+                    return fail(diag, cmd_idx, op_name, offset, "invalid SET_QUADS record size");
+                }
+                if ((hdr.flags & ~abi.quads_shared_arena) != 0) {
+                    return fail(diag, cmd_idx, op_name, offset, "unknown SET_QUADS flags");
+                }
+                const cmd: *const RawCmdSetQuads = @ptrCast(rec_ptr);
+                if ((hdr.flags & abi.quads_shared_arena) == 0) {
+                    if (cmd.quad_count > 0) {
+                        if (cmd.data.host.quads_addr == 0) {
+                            return fail(diag, cmd_idx, op_name, offset, "null quads pointer");
+                        }
+                        if (cmd.data.host.quads_addr % @alignOf(abi.QuadInstance) != 0) {
+                            return fail(diag, cmd_idx, op_name, offset, "unaligned quads pointer");
+                        }
+                        const q_bytes = std.math.mul(u32, cmd.quad_count, @sizeOf(abi.QuadInstance)) catch {
+                            return fail(diag, cmd_idx, op_name, offset, "quads byte length overflow");
+                        };
+                        _ = std.math.add(usize, cmd.data.host.quads_addr, q_bytes) catch {
+                            return fail(diag, cmd_idx, op_name, offset, "quads pointer address overflow");
+                        };
+                    }
+                } else {
+                    const sh = cmd.data.shared;
+                    const expected_bytes: u64 = @as(u64, cmd.quad_count) * @sizeOf(abi.QuadInstance);
+                    if (sh.bytes != expected_bytes) {
+                        return fail(diag, cmd_idx, op_name, offset, "SET_QUADS shared bytes mismatch");
+                    }
+                    _ = std.math.add(u32, sh.offset, sh.bytes) catch {
+                        return fail(diag, cmd_idx, op_name, offset, "SET_QUADS offset + bytes overflow");
+                    };
+                    if (sh.offset % @alignOf(abi.QuadInstance) != 0) {
+                        return fail(diag, cmd_idx, op_name, offset, "SET_QUADS unaligned offset");
+                    }
+                    if (cmd.quad_count > 0 and sh.arena_id == 0) {
+                        return fail(diag, cmd_idx, op_name, offset, "SET_QUADS shared arena_id must not be 0");
+                    }
+                    if (check_shared_arena and sh.bytes > 0) {
+                        const arena = be.activeSharedArenaInfo();
+                        if (arena.arena_id == 0 or arena.capacity == 0 or sh.arena_id != arena.arena_id) {
+                            diag.print("SET_QUADS: invalid or stale shared upload arena_id {d}", .{sh.arena_id});
+                            return error.InvalidArgument;
+                        }
+                        const q_align = @max(upload_arena.default_vertex_alignment, arena.vertex_alignment);
+                        if (!upload_arena.validateSharedRange(sh.offset, sh.bytes, q_align, arena.capacity)) {
+                            diag.set("SET_QUADS: shared quad slice misaligned or out of arena bounds");
+                            return error.InvalidArgument;
+                        }
+                    }
+                }
+                if (cmd.quad_count > 0) {
+                    if (sim_quad_count != null) sim_quad_count = cmd.quad_count;
                 }
             },
             .set_damage => {
@@ -891,8 +997,20 @@ pub fn executeBatch(
     undo: ?*HandleUndo,
     diag: *Diag,
 ) Error!void {
+    return executeBatchEx(be, validated, active_index_count, null, undo, diag);
+}
+
+pub fn executeBatchEx(
+    be: anytype,
+    validated: *const ValidatedBatch,
+    active_index_count: ?*u32,
+    active_quad_count: ?*u32,
+    undo: ?*HandleUndo,
+    diag: *Diag,
+) Error!void {
     const Be = @typeInfo(@TypeOf(be)).pointer.child;
     const has_surface_screen_id = comptime @hasDecl(Be, "surfaceScreenImageId");
+    const has_quads = comptime @hasDecl(Be, "setQuads") and @hasDecl(Be, "setQuadsShared") and @hasDecl(Be, "drawQuads");
     const cmds = validated.cmds;
     const payload = validated.payload;
     var offset: usize = 0;
@@ -970,7 +1088,7 @@ pub fn executeBatch(
                 );
                 try be.writePixels(cmd.image_id, regions_ptr[0..cmd.count], payload, hdr.aux, diag);
             },
-            .draw_triangles => {
+            .draw_triangles, .draw_quads => {
                 const cmd: *const abi.CmdDrawTriangles = @ptrCast(rec_ptr);
                 const user_slice: []align(4) const u32 = if (cmd.user_dwords == 0)
                     &.{}
@@ -997,7 +1115,40 @@ pub fn executeBatch(
                     .user_version = cmd.user_version,
                     .regions = regions_ptr[0..cmd.region_count],
                 };
-                try be.drawTriangles(&dc, diag);
+                if (op == .draw_quads) {
+                    if (comptime has_quads) {
+                        try be.drawQuads(&dc, diag);
+                    } else {
+                        diag.set("drawQuads unsupported by backend");
+                        return error.Unsupported;
+                    }
+                } else {
+                    try be.drawTriangles(&dc, diag);
+                }
+            },
+            .set_quads => {
+                const cmd: *const RawCmdSetQuads = @ptrCast(rec_ptr);
+                if (comptime !has_quads) {
+                    diag.set("setQuads unsupported by backend");
+                    return error.Unsupported;
+                } else if ((hdr.flags & abi.quads_shared_arena) == 0) {
+                    const quads: []const abi.QuadInstance = if (cmd.quad_count == 0)
+                        &.{}
+                    else blk: {
+                        const p: [*]const abi.QuadInstance = @ptrFromInt(cmd.data.host.quads_addr);
+                        break :blk p[0..cmd.quad_count];
+                    };
+                    try be.setQuads(quads, diag);
+                    if (quads.len > 0) {
+                        if (active_quad_count) |cnt| cnt.* = cmd.quad_count;
+                    }
+                } else {
+                    const sh = cmd.data.shared;
+                    try be.setQuadsShared(sh.arena_id, sh.offset, sh.bytes, diag);
+                    if (sh.bytes > 0) {
+                        if (active_quad_count) |cnt| cnt.* = cmd.quad_count;
+                    }
+                }
             },
             .set_damage => {
                 const cmd: *const abi.CmdSetDamage = @ptrCast(rec_ptr);

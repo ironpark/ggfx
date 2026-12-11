@@ -109,6 +109,7 @@ var (
 	_ graphicsdriver.DirectCompositionReporter = (*Graphics)(nil)
 	_ graphicsdriver.OcclusionReporter         = (*Graphics)(nil)
 	_ graphicsdriver.ForcedFrameFinisher       = (*Graphics)(nil)
+	_ graphicsdriver.InstancedQuadDrawer       = (*Graphics)(nil)
 )
 
 func defaultMainThreadMode() uint32 {
@@ -356,6 +357,12 @@ func (g *Graphics) Supports3D() bool {
 	return g.caps.Flags&CapFlagSupports3D != 0
 }
 
+// SupportsInstancedQuads reports whether the active native backend supports
+// index-free instanced quad drawing via OP_SET_QUADS / OP_DRAW_QUADS.
+func (g *Graphics) SupportsInstancedQuads() bool {
+	return g.caps.Flags&CapFlagInstancedQuads != 0
+}
+
 // Capabilities implements graphicsdriver.Graphics.
 func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
 	return graphicsdriver.DriverCapabilities{
@@ -365,6 +372,7 @@ func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
 		NeedsClearingScreen:     g.NeedsClearingScreen(),
 		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
 		Supports3D:              g.Supports3D(),
+		SupportsInstancedQuads:  g.SupportsInstancedQuads(),
 	}
 }
 
@@ -680,6 +688,153 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	}
 
 	return cur.encodeSetVerticesHost(vertices, indices)
+}
+
+// SetQuadInstances implements graphicsdriver.InstancedQuadDrawer.
+func (g *Graphics) SetQuadInstances(quads []graphics.QuadInstance) error {
+	if g.closed.Load() {
+		return ErrClosed
+	}
+	if !g.SupportsInstancedQuads() {
+		return fmt.Errorf("%w: instanced quads unsupported by backend", ErrUnsupported)
+	}
+	if len(quads) == 0 {
+		return nil
+	}
+	if err := validateSetQuadsLen(len(quads)); err != nil {
+		return err
+	}
+
+	cur := g.ring.cur()
+	vAlign := g.vertexAlignment()
+	if cur.encodeSetQuadsShared(quads, vAlign) {
+		return nil
+	}
+
+	if !cur.usingShared && cur.payLen == 0 && !cur.forceHeap && g.shared.enabled {
+		qBytes := uint64(len(quads)) * uint64(graphics.QuadInstanceBytes)
+		if qBytes <= math.MaxUint32 {
+			if need, ok := sharedQuadsNeed(qBytes, vAlign); ok && need <= g.maxUploadArenaBytes() && need <= uint64(cur.payloadLimit()) {
+				if g.acquireSharedArena(need) && cur.encodeSetQuadsShared(quads, vAlign) {
+					return nil
+				}
+			}
+		}
+	}
+
+	return cur.encodeSetQuadsHost(quads)
+}
+
+// DrawQuads implements graphicsdriver.InstancedQuadDrawer.
+func (g *Graphics) DrawQuads(
+	dst graphicsdriver.Image,
+	srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image,
+	shader graphicsdriver.Shader,
+	dstRegions []graphicsdriver.QuadDstRegion,
+	quadOffset int,
+	blend graphicsdriver.Blend,
+	uniforms []uint32,
+	versions graphicsdriver.UniformVersions,
+) error {
+	if g.closed.Load() {
+		return ErrClosed
+	}
+	if !g.SupportsInstancedQuads() {
+		return fmt.Errorf("%w: instanced quads unsupported by backend", ErrUnsupported)
+	}
+	dstImg, ok := dst.(*Image)
+	if !ok || dstImg == nil || dstImg.g != g {
+		return fmt.Errorf("%w: invalid destination image", ErrInvalidArgument)
+	}
+	if dstImg.disposed || dstImg.createFailed {
+		return fmt.Errorf("%w: destination image is not live", ErrUnknownHandle)
+	}
+	sh, ok := shader.(*Shader)
+	if !ok || sh == nil || sh.g != g {
+		return fmt.Errorf("%w: invalid shader", ErrInvalidArgument)
+	}
+	if sh.disposed {
+		return fmt.Errorf("%w: shader is disposed", ErrUnknownHandle)
+	}
+	wantUniforms := int(InternalUniformDwords) + int(sh.userUniformDwords)
+	if len(uniforms) != wantUniforms {
+		return fmt.Errorf("%w: uniforms length %d != expected %d", ErrInvalidArgument, len(uniforms), wantUniforms)
+	}
+	if versions.Internal == 0 {
+		return fmt.Errorf("%w: internal uniform version must not be 0", ErrInvalidArgument)
+	}
+	if sh.userUniformDwords > 0 && versions.User == 0 {
+		return fmt.Errorf("%w: user uniform version must not be 0", ErrInvalidArgument)
+	}
+	if quadOffset < 0 {
+		return fmt.Errorf("%w: negative quad offset %d", ErrInvalidArgument, quadOffset)
+	}
+	if len(dstRegions) == 0 {
+		return nil
+	}
+
+	var srcIDs [MaxSrcImages]uint32
+	for i, src := range srcs {
+		if src == nil {
+			continue
+		}
+		srcImg, ok := src.(*Image)
+		if !ok || srcImg.g != g {
+			return fmt.Errorf("%w: invalid source image at slot %d", ErrInvalidArgument, i)
+		}
+		if srcImg.disposed || srcImg.createFailed {
+			return fmt.Errorf("%w: source image at slot %d is not live", ErrUnknownHandle, i)
+		}
+		srcIDs[i] = srcImg.id
+	}
+
+	abiBlend := Blend{
+		SrcRGB: uint8(blend.BlendFactorSourceRGB),
+		SrcA:   uint8(blend.BlendFactorSourceAlpha),
+		DstRGB: uint8(blend.BlendFactorDestinationRGB),
+		DstA:   uint8(blend.BlendFactorDestinationAlpha),
+		OpRGB:  uint8(blend.BlendOperationRGB),
+		OpA:    uint8(blend.BlendOperationAlpha),
+	}
+
+	encode := func(s *slot) bool {
+		return s.encodeDrawQuads(
+			dstImg.id, sh.id, srcIDs, uint32(quadOffset), abiBlend,
+			dstRegions, uniforms, versions, sh.userUniformDwords,
+		)
+	}
+	if encode(g.ring.cur()) {
+		return nil
+	}
+
+	if g.ring.cur().cmdCount > 0 {
+		if err := g.submitCurrent(FlushIntermediate); err != nil {
+			return err
+		}
+	}
+
+	cur := g.ring.cur()
+	if g.shared.enabled {
+		need := g.shared.drawUniformsNeed(sh.userUniformDwords)
+		if !g.shared.canFit(need) {
+			if !g.acquireSharedArena(need) {
+				cur.forceHeap = true
+			}
+		}
+	}
+	if !encode(cur) {
+		if !cur.forceHeap && g.shared.enabled {
+			cur.forceHeap = true
+			if encode(cur) {
+				return nil
+			}
+		}
+		if cur.cmdCount == 0 && cur.payLen == 0 {
+			cur.forceHeap = false
+		}
+		return fmt.Errorf("%w: uniform payload exceeds slot limit", ErrOutOfMemory)
+	}
+	return nil
 }
 
 // DrawTriangles implements graphicsdriver.Graphics.

@@ -262,6 +262,136 @@ func (c *drawTrianglesCommand) canMergeWithoutUniforms(dst *Image, srcs [graphic
 	return c.shader == shader && c.dst == dst && c.srcs == srcs && c.blend == blend && c.renderState == renderState
 }
 
+type drawQuadsCommandPool struct {
+	pool []*drawQuadsCommand
+}
+
+func (p *drawQuadsCommandPool) get() *drawQuadsCommand {
+	if len(p.pool) == 0 {
+		return &drawQuadsCommand{}
+	}
+	v := p.pool[len(p.pool)-1]
+	p.pool[len(p.pool)-1] = nil
+	p.pool = p.pool[:len(p.pool)-1]
+	return v
+}
+
+func (p *drawQuadsCommandPool) put(v *drawQuadsCommand) {
+	if len(p.pool) >= 1024 {
+		return
+	}
+	regions := v.dstRegions[:0]
+	if cap(regions) > pooledDstRegions {
+		regions = nil
+	}
+	*v = drawQuadsCommand{dstRegions: regions}
+	p.pool = append(p.pool, v)
+}
+
+func (p *drawQuadsCommandPool) trim() {
+	clear(p.pool)
+	p.pool = nil
+}
+
+// drawQuadsCommand represents a drawing command for axis-aligned instanced quads.
+type drawQuadsCommand struct {
+	dst         *Image
+	srcs        [graphics.ShaderSrcImageCount]*Image
+	blend       graphicsdriver.Blend
+	dstRegions  []graphicsdriver.QuadDstRegion
+	shader      *Shader
+	uniforms    []uint32
+	firstCaller string
+
+	sameInternalAsPrev bool
+	sameUserAsPrev     bool
+}
+
+func (c *drawQuadsCommand) String() string {
+	return fmt.Sprintf("draw-quads: dst: %d, num of dst regions: %d, num of quads: %d, shader: %d", c.dst.id, len(c.dstRegions), c.numQuads(), c.shader.id)
+}
+
+func (c *drawQuadsCommand) numQuads() int {
+	var n int
+	for _, r := range c.dstRegions {
+		n += r.QuadCount
+	}
+	return n
+}
+
+func (c *drawQuadsCommand) canMergeWithoutUniforms(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, blend graphicsdriver.Blend, shader *Shader) bool {
+	return c.shader == shader && c.dst == dst && c.srcs == srcs && c.blend == blend
+}
+
+func (c *drawQuadsCommand) NeedsSync() bool {
+	return false
+}
+
+// Exec is unused directly; commandQueue invokes execInstanced or execFallback depending on driver capability.
+func (c *drawQuadsCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	return c.execFallback(commandQueue, graphicsDriver, indexOffset)
+}
+
+func (c *drawQuadsCommand) prepareExec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics) ([graphics.ShaderSrcImageCount]graphicsdriver.Image, graphicsdriver.UniformVersions, bool, error) {
+	var imgs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	if c.dst == nil || c.dst.state != proxyLive || c.dst.image == nil {
+		return imgs, graphicsdriver.UniformVersions{}, false, fmt.Errorf("%w: draw-quads dst image is not live", ErrInvalidProxyState)
+	}
+	if c.shader == nil || c.shader.state != proxyLive || c.shader.shader == nil {
+		return imgs, graphicsdriver.UniformVersions{}, false, fmt.Errorf("%w: draw-quads shader is not live", ErrInvalidProxyState)
+	}
+	for _, src := range c.srcs {
+		if src != nil && (src.state != proxyLive || src.image == nil) {
+			return imgs, graphicsdriver.UniformVersions{}, false, fmt.Errorf("%w: draw-quads src image is not live", ErrInvalidProxyState)
+		}
+	}
+
+	flipsY := graphicsDriver.FlipsY()
+	if c.dst.screen {
+		flipsY = c.dst.screenFlipsY
+	}
+	versions := commandQueue.uniformVersionsFlags(c.sameInternalAsPrev, c.sameUserAsPrev, flipsY)
+	if len(c.dstRegions) == 0 {
+		return imgs, versions, false, nil
+	}
+
+	for i, src := range c.srcs {
+		if src != nil {
+			imgs[i] = src.image
+		}
+	}
+	if flipsY {
+		p := c.uniforms[graphics.ProjectionMatrixUniformDwordIndex:]
+		p[5] |= 1 << 31
+		p[13] = math.Float32bits(1)
+	}
+	return imgs, versions, true, nil
+}
+
+func (c *drawQuadsCommand) execInstanced(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, iqd graphicsdriver.InstancedQuadDrawer, quadOffset int) error {
+	imgs, versions, hasRegions, err := c.prepareExec(commandQueue, graphicsDriver)
+	if err != nil || !hasRegions {
+		return err
+	}
+	return iqd.DrawQuads(c.dst.image, imgs, c.shader.shader, c.dstRegions, quadOffset, c.blend, c.uniforms, versions)
+}
+
+func (c *drawQuadsCommand) execFallback(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
+	imgs, versions, hasRegions, err := c.prepareExec(commandQueue, graphicsDriver)
+	if err != nil || !hasRegions {
+		return err
+	}
+	regions := commandQueue.fbDstRegions[:0]
+	for _, r := range c.dstRegions {
+		regions = append(regions, graphicsdriver.DstRegion{
+			Region:     r.Region,
+			IndexCount: r.QuadCount * 6,
+		})
+	}
+	commandQueue.fbDstRegions = regions[:0]
+	return graphicsDriver.DrawTriangles(c.dst.image, imgs, c.shader.shader, regions, indexOffset, c.blend, graphicsdriver.RenderState{}, c.uniforms, versions)
+}
+
 // clearDepthCommand represents a command to clear an image's depth buffer in region.
 type clearDepthCommand struct {
 	dst    *Image

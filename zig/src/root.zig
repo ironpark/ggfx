@@ -23,6 +23,7 @@ pub const Device = struct {
     lost: std.atomic.Value(bool) = .init(false),
     vertices_valid: bool = false,
     active_index_count: u32 = 0,
+    active_quad_count: u32 = 0,
 
     pub fn isLost(self: *const Device) bool {
         return self.lost.load(.acquire);
@@ -62,7 +63,7 @@ fn runBatch(
     const gpa = dev.alloc_state.allocator();
 
     // Pass 1: zero-mutation full preflight validation before beginBatch.
-    const validated = try replayer.validateBatch(gpa, dev.impl, batch, dev.active_index_count, diag);
+    const validated = try replayer.validateBatchEx(gpa, dev.impl, batch, dev.active_index_count, dev.active_quad_count, diag);
 
     // Pre-reserve HandleUndo log capacity before beginBatch so Pass 2 recording cannot OOM.
     var undo: replayer.HandleUndo = .{};
@@ -77,9 +78,10 @@ fn runBatch(
         }
         return err;
     };
-    replayer.executeBatch(dev.impl, &validated, &dev.active_index_count, &undo, diag) catch |err| {
+    replayer.executeBatchEx(dev.impl, &validated, &dev.active_index_count, &dev.active_quad_count, &undo, diag) catch |err| {
         dev.vertices_valid = false;
         dev.active_index_count = 0;
+        dev.active_quad_count = 0;
         const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
         if (terminal) {
             dev.markLost();
@@ -91,6 +93,7 @@ fn runBatch(
     dev.impl.endBatch(mode, out_res, diag) catch |err| {
         dev.vertices_valid = false;
         dev.active_index_count = 0;
+        dev.active_quad_count = 0;
         const terminal = dev.impl.abortBatch() or err == error.DeviceLost or dev.impl.isDeviceLost();
         if (terminal) {
             dev.markLost();
@@ -102,6 +105,7 @@ fn runBatch(
     if (mode != .intermediate) {
         dev.vertices_valid = false;
         dev.active_index_count = 0;
+        dev.active_quad_count = 0;
     } else {
         dev.vertices_valid = dev.active_index_count > 0;
     }
@@ -186,6 +190,7 @@ pub export fn ggfx_device_create(
     dev.lost = .init(false);
     dev.vertices_valid = false;
     dev.active_index_count = 0;
+    dev.active_quad_count = 0;
 
     out_caps.* = std.mem.zeroes(abi.DriverCaps);
     const impl = backend.Impl.init(dev.alloc_state.allocator(), opts, out_caps, &diag) catch |err| {
@@ -248,6 +253,7 @@ pub export fn ggfx_device_trim(
     if (!checkNotLost(dev, &diag)) return .err_device_lost;
     dev.vertices_valid = false;
     dev.active_index_count = 0;
+    dev.active_quad_count = 0;
     dev.impl.trim(&diag) catch |err| {
         if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
             dev.markLost();

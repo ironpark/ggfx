@@ -238,7 +238,9 @@ enum {
     GGFX_OP_WRITE_PIXELS     = 7,
     GGFX_OP_DRAW_TRIANGLES   = 8,
     GGFX_OP_SET_DAMAGE       = 9,
-    GGFX_OP_CLEAR_DEPTH      = 10
+    GGFX_OP_CLEAR_DEPTH      = 10,
+    GGFX_OP_SET_QUADS        = 11,
+    GGFX_OP_DRAW_QUADS       = 12
 };
 
 /* Depth comparison functions (GgfxRenderState.depth_func) */
@@ -277,6 +279,7 @@ enum {
 #define GGFX_CAP_DAMAGE_SURFACES       (1u << 6)
 #define GGFX_CAP_SHARED_UPLOAD_ARENA   (1u << 7)
 #define GGFX_CAP_SUPPORTS_3D           (1u << 8)
+#define GGFX_CAP_INSTANCED_QUADS       (1u << 9)
 
 /* GgfxUploadArena.flags */
 #define GGFX_ARENA_FLAG_GPU_MAPPED (1u << 0)
@@ -294,8 +297,9 @@ enum {
 /* GgfxCmdNewImage.hdr.flags */
 #define GGFX_IMAGE_FLAG_DEPTH (1u << 0)
 
-/* GgfxCmdSetVertices.hdr.flags */
+/* GgfxCmdSetVertices.hdr.flags / GgfxCmdSetQuads.hdr.flags */
 #define GGFX_VERTICES_SHARED_ARENA (1u << 0)
+#define GGFX_QUADS_SHARED_ARENA    (1u << 0)
 
 /* GgfxSurfaceDesc.flags */
 #define GGFX_SURFACE_TRANSPARENT (1u << 0)
@@ -487,6 +491,34 @@ typedef struct GgfxCmdSetVertices {
         GgfxVerticesShared shared;
     } data;
 } GgfxCmdSetVertices;
+
+typedef struct GgfxQuadInstance {
+    float dst_x0, dst_y0, dst_x1, dst_y1;
+    float src_x0, src_y0, src_x1, src_y1;
+    float color_r, color_g, color_b, color_a;
+} GgfxQuadInstance;
+
+typedef struct GgfxQuadsHost {
+    const GgfxQuadInstance* quads;
+    uint64_t                reserved;
+} GgfxQuadsHost;
+
+typedef struct GgfxQuadsShared {
+    uint32_t arena_id;
+    uint32_t offset;
+    uint32_t bytes;
+    uint32_t reserved;
+} GgfxQuadsShared;
+
+typedef struct GgfxCmdSetQuads {
+    GgfxCmdHeader hdr;
+    uint32_t      quad_count;
+    uint32_t      reserved;
+    union {
+        GgfxQuadsHost   host;
+        GgfxQuadsShared shared;
+    } data;
+} GgfxCmdSetQuads;
 
 typedef struct GgfxCmdNewImage {
     GgfxCmdHeader hdr;

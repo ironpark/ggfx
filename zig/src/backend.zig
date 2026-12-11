@@ -61,6 +61,8 @@ pub fn check(comptime Self: type) void {
     expectDecl(Self, "isDeviceLost", fn (*const Self) bool);
     expectDecl(Self, "setVertices", fn (*Self, []const f32, []const u32, *Diag) E!void);
     expectDecl(Self, "setVerticesShared", fn (*Self, u32, u32, u32, u32, u32, *Diag) E!void);
+    expectDecl(Self, "setQuads", fn (*Self, []const abi.QuadInstance, *Diag) E!void);
+    expectDecl(Self, "setQuadsShared", fn (*Self, u32, u32, u32, *Diag) E!void);
     expectDecl(Self, "newImage", fn (*Self, u32, u32, u32, u32, u32, abi.PixelFormat, bool, *Diag) E!void);
     expectDecl(Self, "newScreenImage", fn (*Self, u32, u64, u32, u32, *Diag) E!void);
     expectDecl(Self, "disposeImage", fn (*Self, u32) E!void);
@@ -68,6 +70,7 @@ pub fn check(comptime Self: type) void {
     expectDecl(Self, "disposeSurface", fn (*Self, u64) E!void);
     expectDecl(Self, "writePixels", fn (*Self, u32, []align(4) const abi.PixelsRegion, []const u8, u32, *Diag) E!void);
     expectDecl(Self, "drawTriangles", fn (*Self, *const replayer.DrawCall, *Diag) E!void);
+    expectDecl(Self, "drawQuads", fn (*Self, *const replayer.DrawCall, *Diag) E!void);
     expectDecl(Self, "clearDepth", fn (*Self, u32, f32, abi.Rect, *Diag) E!void);
     expectDecl(Self, "setDamage", fn (*Self, u64, ?[]align(4) const abi.Rect) E!void);
     expectDecl(Self, "createShader", fn (*Self, u32, *const abi.ShaderDesc, *Diag) E!void);
