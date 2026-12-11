@@ -15,6 +15,7 @@
 package metal
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"math"
@@ -1417,5 +1418,80 @@ func TestLayerSurfaceRestoresDrawableSizeAfterHideShow(t *testing.T) {
 	checkTex("after second show")
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// frameCommandBuffers returns how many command buffers the current frame has made so far.
+func frameCommandBuffers(g *Graphics) int {
+	if n := len(g.inFlight); n > 0 && g.inFlight[n-1].gen == g.gen {
+		return len(g.inFlight[n-1].cbs)
+	}
+	return 0
+}
+
+// TestReadPixelsReusesReadbackBuffer checks that ReadPixels reads correct pixels while reusing one
+// shared readback buffer across reads, encodes its copy into the command buffer holding the work
+// before it instead of committing one of its own, and that Trim releases the buffer.
+func TestReadPixelsReusesReadbackBuffer(t *testing.T) {
+	g := newTestGraphics(t)
+	if err := g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	const w, h = 32, 32
+	img, err := g.NewImage(w, h, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Dispose()
+
+	var reused mtl.Buffer
+	for round := range 4 {
+		pix := make([]byte, 4*w*h)
+		for i := range pix {
+			pix[i] = byte(i*7 + round)
+		}
+		cbsBefore := frameCommandBuffers(g)
+		if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, w, h)}}); err != nil {
+			t.Fatal(err)
+		}
+		// Two regions, one empty, exercise the aligned offsets in the shared buffer.
+		a := make([]byte, 4*5*3)
+		b := make([]byte, 4*w*h)
+		if err := img.ReadPixels([]graphicsdriver.PixelsArgs{
+			{Pixels: a, Region: image.Rect(3, 4, 8, 7)},
+			{Pixels: nil, Region: image.Rectangle{}},
+			{Pixels: b, Region: image.Rect(0, 0, w, h)},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(b, pix) {
+			t.Fatalf("round %d: full read differs from the pixels written", round)
+		}
+		for y := range 3 {
+			want := pix[4*((4+y)*w+3) : 4*((4+y)*w+8)]
+			if got := a[4*5*y : 4*5*(y+1)]; !bytes.Equal(got, want) {
+				t.Fatalf("round %d: row %d of the sub-region read = %v, want %v", round, y, got, want)
+			}
+		}
+		if n := frameCommandBuffers(g) - cbsBefore; n != 1 {
+			t.Errorf("round %d: WritePixels + ReadPixels made %d command buffers, want 1", round, n)
+		}
+		if g.readbackBuffer == (mtl.Buffer{}) {
+			t.Fatalf("round %d: no readback buffer kept", round)
+		}
+		if round == 0 {
+			reused = g.readbackBuffer
+		} else if g.readbackBuffer != reused {
+			t.Errorf("round %d: ReadPixels made a new readback buffer instead of reusing the last", round)
+		}
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	if g.readbackBuffer != (mtl.Buffer{}) {
+		t.Error("Trim kept the readback buffer")
 	}
 }

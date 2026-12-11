@@ -17,10 +17,13 @@
 package metal
 
 import (
+	"sync"
 	"time"
 
 	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
 
+	"github.com/ironpark/ggfx/internal/cocoa"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/ca"
 )
 
@@ -31,6 +34,7 @@ func (v *view) initDisplayLink() error {
 var (
 	cvDisplayLinkCreateWithActiveCGDisplays func(displayLinkOut *uintptr) int32
 	cvDisplayLinkSetOutputCallback          func(displayLink uintptr, callback uintptr, userInfo uintptr) int32
+	cvDisplayLinkSetCurrentCGDisplay        func(displayLink uintptr, displayID uint32) int32
 	cvDisplayLinkStart                      func(displayLink uintptr) int32
 	cvDisplayLinkStop                       func(displayLink uintptr) int32
 	cvDisplayLinkRelease                    func(displayLink uintptr)
@@ -43,6 +47,7 @@ func init() {
 	}
 	purego.RegisterLibFunc(&cvDisplayLinkCreateWithActiveCGDisplays, coreVideo, "CVDisplayLinkCreateWithActiveCGDisplays")
 	purego.RegisterLibFunc(&cvDisplayLinkSetOutputCallback, coreVideo, "CVDisplayLinkSetOutputCallback")
+	purego.RegisterLibFunc(&cvDisplayLinkSetCurrentCGDisplay, coreVideo, "CVDisplayLinkSetCurrentCGDisplay")
 	purego.RegisterLibFunc(&cvDisplayLinkStart, coreVideo, "CVDisplayLinkStart")
 	purego.RegisterLibFunc(&cvDisplayLinkStop, coreVideo, "CVDisplayLinkStop")
 	purego.RegisterLibFunc(&cvDisplayLinkRelease, coreVideo, "CVDisplayLinkRelease")
@@ -76,6 +81,7 @@ func (v *view) initCADisplayLink() error {
 		return nil
 	}
 	v.pacer = pacer
+	v.displayLink = displayLinkRef
 	return nil
 }
 
@@ -84,7 +90,125 @@ func (v *view) releaseDisplayLink() {
 	if v.pacer == nil {
 		return
 	}
+	v.stopFollowingScreen()
 	v.pacer.release()
+}
+
+var (
+	screenFollowOnce sync.Once
+
+	class_NSNotificationCenter objc.Class
+	class_NSOperationQueue     objc.Class
+
+	sel_defaultCenter                       = objc.RegisterName("defaultCenter")
+	sel_mainQueue                           = objc.RegisterName("mainQueue")
+	sel_addObserverForNameObjectQueueBlock  = objc.RegisterName("addObserverForName:object:queue:usingBlock:")
+	sel_removeObserver                      = objc.RegisterName("removeObserver:")
+	sel_object                              = objc.RegisterName("object")
+	sel_window                              = objc.RegisterName("window")
+	sel_screen                              = objc.RegisterName("screen")
+	sel_deviceDescription                   = objc.RegisterName("deviceDescription")
+	sel_objectForKey                        = objc.RegisterName("objectForKey:")
+	sel_unsignedIntValue                    = objc.RegisterName("unsignedIntValue")
+	nsWindowDidChangeScreenNotificationName objc.ID
+	nsScreenNumberKey                       objc.ID
+)
+
+func loadScreenFollow() {
+	screenFollowOnce.Do(func() {
+		class_NSNotificationCenter = objc.GetClass("NSNotificationCenter")
+		class_NSOperationQueue = objc.GetClass("NSOperationQueue")
+		// The values of AppKit's NSWindowDidChangeScreenNotification and of the NSScreenNumber
+		// device description key are their names. Retained for the process's lifetime.
+		nsWindowDidChangeScreenNotificationName = cocoa.NSString_alloc().InitWithUTF8String("NSWindowDidChangeScreenNotification").ID
+		nsScreenNumberKey = cocoa.NSString_alloc().InitWithUTF8String("NSScreenNumber").ID
+	})
+}
+
+// windowDisplayID returns the CGDirectDisplayID of the screen showing window, and false when it
+// is on no screen. It runs on the main thread, with window alive.
+func windowDisplayID(window objc.ID) (uint32, bool) {
+	if window == 0 {
+		return 0, false
+	}
+	screen := window.Send(sel_screen)
+	if screen == 0 {
+		return 0, false
+	}
+	desc := screen.Send(sel_deviceDescription)
+	if desc == 0 {
+		return 0, false
+	}
+	num := desc.Send(sel_objectForKey, nsScreenNumberKey)
+	if num == 0 {
+		return 0, false
+	}
+	return objc.Send[uint32](num, sel_unsignedIntValue), true
+}
+
+// displayOfWindow is windowDisplayID, replaced in tests.
+var displayOfWindow = windowDisplayID
+
+// mainOperationQueue returns the main operation queue, which runs notification blocks on the main
+// thread.
+func mainOperationQueue() objc.ID {
+	loadScreenFollow()
+	if class_NSOperationQueue == 0 {
+		return 0
+	}
+	return objc.ID(class_NSOperationQueue).Send(sel_mainQueue)
+}
+
+// followScreen points the display link at the display showing window, the view's window, now and
+// whenever the window moves to another screen, so that frames pace to that display's refresh
+// rather than the main display's when displays of different refresh rates are attached.
+// CoreVideo's default is the first active display, which stays when the view is in no window yet
+// at setNSView. It runs on the main thread, once, from setNSView. The notification block runs on
+// queue (the main queue; 0, in tests, runs it on the posting thread) and messages only the window
+// posting the notification, which is alive while it posts: the driver does not own the NSView or
+// its window, and a host may destroy them as soon as a queued Dispose is issued.
+func (v *view) followScreen(window, queue objc.ID) {
+	if v.pacer == nil || v.displayLink == 0 || window == 0 {
+		return
+	}
+	loadScreenFollow()
+	if class_NSNotificationCenter == 0 {
+		return
+	}
+	v.screenChanged(window)
+	v.screenBlock = objc.NewBlock(func(_ objc.Block, note objc.ID) {
+		v.screenChanged(note.Send(sel_object))
+	})
+	center := objc.ID(class_NSNotificationCenter).Send(sel_defaultCenter)
+	// Observing window alone; the notification center does not retain it.
+	obs := center.Send(sel_addObserverForNameObjectQueueBlock, nsWindowDidChangeScreenNotificationName, window, queue, v.screenBlock)
+	obs.Send(sel_retain)
+	v.screenObserver = obs
+}
+
+// screenChanged points the display link at the display showing window. Under the pacer's lock a
+// released view's display link, which the pacer's release frees, is never touched.
+func (v *view) screenChanged(window objc.ID) {
+	v.pacer.locked(func() {
+		if id, ok := displayOfWindow(window); ok {
+			cvDisplayLinkSetCurrentCGDisplay(v.displayLink, id)
+		}
+	})
+}
+
+// stopFollowingScreen removes the screen change observer followScreen added. It runs on any
+// thread.
+func (v *view) stopFollowingScreen() {
+	if v.screenObserver == 0 {
+		return
+	}
+	center := objc.ID(class_NSNotificationCenter).Send(sel_defaultCenter)
+	center.Send(sel_removeObserver, v.screenObserver)
+	v.screenObserver.Send(sel_release)
+	v.screenObserver = 0
+	// The notification center holds a copy of its own while the observer is registered.
+	v.screenBlock.Release()
+	v.screenBlock = 0
 }
 
 // displayLinkOutputCallback is the callback function for CVDisplayLink.

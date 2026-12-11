@@ -100,3 +100,23 @@ type _D3D12_TEXTURE_COPY_LOCATION_SubresourceIndex struct {
 	SubresourceIndex uint32
 	_                [unsafe.Sizeof(_D3D12_PLACED_SUBRESOURCE_FOOTPRINT{}) - unsafe.Sizeof(uint32(0))]byte // Padding for union
 }
+
+// Verify the x64/ARM64 C layout of the pointer-sized D3D12 structs that cross the ABI (see the
+// shared assertions in d3d12_windows.go for how the values were taken). Each line fails to compile
+// unless the Go size or offset equals the d3d12.h one.
+var (
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_AUTO_BREADCRUMB_NODE{})-80]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_CPU_DESCRIPTOR_HANDLE{})-8]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_DRED_ALLOCATION_NODE{})-32]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT{})-8]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_DRED_PAGE_FAULT_OUTPUT{})-24]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_GRAPHICS_PIPELINE_STATE_DESC{})-656]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_INPUT_ELEMENT_DESC{})-32]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_RANGE{})-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_RESOURCE_BARRIER_Transition{})-32]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_RESOURCE_DESC{})-56]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_ROOT_SIGNATURE_DESC{})-40]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_SHADER_BYTECODE{})-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_TEXTURE_COPY_LOCATION_PlacedFootPrint{})-48]
+	_ = [1]struct{}{}[unsafe.Offsetof(_D3D12_TEXTURE_COPY_LOCATION_PlacedFootPrint{}.PlacedFootprint)-16]
+)

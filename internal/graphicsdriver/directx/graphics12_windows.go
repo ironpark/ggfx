@@ -169,9 +169,20 @@ type graphics12 struct {
 	drawCommandAllocators [frameCount]*_ID3D12CommandAllocator
 
 	// drawCommandList is the DIRECT command list for draws and copies.
+	//
+	// Between Begin and End, drawCommandList is open unless lost is set: every path that closes it
+	// in the middle of a frame (finishGPUWork, resizeSwapChainDesktop) reopens it or latches lost.
+	// Outside a frame it is closed.
 	drawCommandList          *_ID3D12GraphicsCommandList
 	drawCommandListOpen      bool
 	needFlushDrawCommandList bool
+
+	// lost latches the first Terminal failure (§0.1 of docs/multilayer-remediation-plan.md): a
+	// failed command list Close or Reset, command allocator Reset, fence Signal or GPU wait, or a
+	// present that reports the device removed. After it is set, the command list's state and the
+	// GPU's progress are unknown, so Begin, End, Trim and the GPU waits return lost without
+	// touching the device. It is always a deviceLostError.
+	lost error
 
 	// drawListState is the state set on drawCommandList since its last Reset.
 	drawListState drawListState12
@@ -490,24 +501,14 @@ func (g *graphics12) Capabilities() graphicsdriver.DriverCapabilities {
 
 // Trim waits for all submitted GPU work to finish, releases idle staging/readback/vertex/index/
 // uniform buffers across every frame slot, and marks oversized DirectComposition swap chains to
-// shrink on the next render frame. Must be called on the render thread outside a frame.
+// shrink before the next draw to their screens (see beginSurfaceDraw). Must be called on the
+// render thread outside a frame.
 func (g *graphics12) Trim() error {
 	if g.closed || g.device == nil {
 		return nil
 	}
-	if g.drawCommandListOpen {
-		g.drawCommandListOpen = false
-		needExec := g.needFlushDrawCommandList
-		g.needFlushDrawCommandList = false
-		if err := g.drawCommandList.Close(); err != nil {
-			return g.withDeviceRemovedReason(err)
-		}
-		if needExec {
-			g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
-		}
-	}
-	if err := g.waitForCommandQueue(); err != nil {
-		return g.withDeviceRemovedReason(err)
+	if err := g.finishGPUWork(false); err != nil {
+		return err
 	}
 
 	for i := range frameCount {
@@ -548,23 +549,14 @@ func (g *graphics12) Close() error {
 	g.closed = true
 
 	var errs []error
-	if g.drawCommandListOpen && g.drawCommandList != nil {
-		g.drawCommandListOpen = false
-		needExec := g.needFlushDrawCommandList
-		g.needFlushDrawCommandList = false
-		if err := g.drawCommandList.Close(); err != nil {
-			errs = append(errs, g.withDeviceRemovedReason(err))
-		} else if needExec && g.commandQueue != nil {
-			g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
-		}
-	}
-	if g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
-		if err := g.waitForCommandQueue(); err != nil {
-			waitErr := g.withDeviceRemovedReason(err)
-			errs = append(errs, waitErr)
-			if !g.isDeviceRemoved(err) {
-				// GPU work may still be executing; releasing COM resources before the GPU
-				// is idle risks a use-after-free. Return the wait error instead.
+	if g.drawCommandList != nil && g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
+		if err := g.finishGPUWork(false); err != nil {
+			errs = append(errs, err)
+			// GPU work may still be executing; releasing COM resources before the GPU is idle
+			// risks a use-after-free. Release them only if the device is removed or the queue
+			// can still be waited for: the failure latched before Close, or the one just now,
+			// might have been the command list's rather than the wait's.
+			if !g.isDeviceRemoved(err) && g.signalAndWait() != nil {
 				return errors.Join(errs...)
 			}
 		}
@@ -654,7 +646,7 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 	// WritePixels (even across FlushModeIntermediate calls) never pile up more than one buffer.
 	if size > maxUploadArenaSize {
 		if a.retiredBytes > 0 {
-			if err := g.drainCurrentFrame(); err != nil {
+			if err := g.finishGPUWork(true); err != nil {
 				return nil, 0, nil, err
 			}
 		}
@@ -683,7 +675,7 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 	}
 
 	if a.buffer != nil && (a.size >= maxUploadArenaSize || a.retiredBytes+a.size+newSize > maxUploadArenaSize) {
-		if err := g.drainCurrentFrame(); err != nil {
+		if err := g.finishGPUWork(true); err != nil {
 			return nil, 0, nil, err
 		}
 		if size <= a.size {
@@ -700,7 +692,7 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 		a.retiredBytes += a.size
 		a.buffer, a.data, a.size, a.offset = nil, 0, 0, 0
 	} else if a.retiredBytes+newSize > maxUploadArenaSize {
-		if err := g.drainCurrentFrame(); err != nil {
+		if err := g.finishGPUWork(true); err != nil {
 			return nil, 0, nil, err
 		}
 	}
@@ -837,9 +829,10 @@ func (s *surface12) Dispose() {
 
 	// The commands recorded so far and the frames in flight might still use the render targets.
 	// Execute the recorded commands and wait for the GPU to be idle before releasing them.
-	if err := g.waitForGPUIdle(); err != nil {
-		// The device is likely removed. Leak the resources rather than releasing what the GPU
-		// might still use.
+	if err := g.finishGPUWork(true); err != nil {
+		// finishGPUWork latched the device lost, so the End that closes this frame, and every
+		// Begin after it, returns err: Surface.Dispose has no error result of its own. Leak the
+		// resources rather than releasing what the GPU might still use.
 		return
 	}
 
@@ -856,18 +849,6 @@ func (s *surface12) Dispose() {
 		s.swapChain.release()
 		s.swapChain = nil
 	}
-}
-
-// waitForGPUIdle executes the commands recorded so far and waits for all the commands submitted to
-// the command queue to complete. This must be called between Begin and End, while the command list
-// is open, and keeps it open.
-func (g *graphics12) waitForGPUIdle() error {
-	if err := g.flushDrawCommandList(); err != nil {
-		return err
-	}
-	// Signaling the command queue and waiting for it makes the GPU idle, since the queue executes
-	// serially. This covers the frames in flight too.
-	return g.waitForCommandQueue()
 }
 
 func (g *graphics12) updateSwapChain(s *surface12, width, height int) error {
@@ -953,34 +934,36 @@ func (g *graphics12) initSwapChainDesktop(s *surface12, width, height int) (ferr
 
 // resizeSwapChainDesktop resizes the surface's swap chain in the middle of a frame, before the frame
 // renders the screen. This must be called between Begin and End, while the command list is open.
-func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) error {
-	// Execute the commands recorded so far this frame, then close the command list. ResizeBuffers
-	// requires all references to the swap chain's buffers released, all the GPU work referencing them
-	// finished, and the command list not recording.
-	if err := g.flushDrawCommandList(); err != nil {
+//
+// A failure of ResizeBuffers, of getting the new buffers or of the DirectComposition commit is
+// Recoverable: the command list is reopened all the same, so the rest of the frame, including the
+// PRESENT barriers End records for the other surfaces, records into an open list, and only s is left
+// without render targets, so it is neither drawn nor presented until a later draw resizes it again.
+func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) (ferr error) {
+	// Execute the commands recorded so far this frame and wait for the GPU to be idle, with the
+	// command list closed. ResizeBuffers requires all references to the swap chain's buffers
+	// released, all the GPU work referencing them finished, and the command list not recording. The
+	// wait also covers the frames in flight that presented this swap chain.
+	wasOpen := g.drawCommandListOpen
+	if err := g.finishGPUWork(false); err != nil {
 		return err
 	}
-	if g.drawCommandListOpen {
-		g.drawCommandListOpen = false
-		g.needFlushDrawCommandList = false
-		if err := g.drawCommandList.Close(); err != nil {
-			return g.withDeviceRemovedReason(err)
-		}
+	if wasOpen {
+		defer func() {
+			if err := g.reopenDrawCommandList(true); err != nil {
+				ferr = errors.Join(ferr, err)
+			}
+		}()
 	}
-
-	// Signaling the command queue and waiting for it makes the GPU idle, since the queue executes
-	// serially. This also covers the frames in flight that presented this swap chain.
-	if err := g.waitForCommandQueue(); err != nil {
-		return err
-	}
-	g.releaseResources(g.frameIndex)
-	g.pipelineStates.resetFrame(g.frameIndex, false)
-	g.uploadArenas[g.frameIndex].reset(nil)
-	g.releasePendingReadbacks(g.frameIndex)
 
 	// Only this surface's render targets are released. The other surfaces' swap chains are not
 	// affected by ResizeBuffers.
 	s.releaseRenderTargets()
+	defer func() {
+		if ferr != nil {
+			s.releaseRenderTargets()
+		}
+	}()
 
 	if err := s.swapChain.resize(width, height); err != nil {
 		return err
@@ -1002,17 +985,30 @@ func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) err
 	s.states = [frameCount]_D3D12_RESOURCE_STATES{}
 	s.swapChain.shrinkRequested = false
 
-	// Re-open the command list so the rest of the frame can keep recording. The GPU is already idle,
-	// so resetting the allocator is safe.
-	if err := g.drawCommandAllocators[g.frameIndex].Reset(); err != nil {
-		return err
-	}
-	if err := g.drawCommandList.Reset(g.drawCommandAllocators[g.frameIndex], nil); err != nil {
-		return err
-	}
-	g.drawCommandListOpen = true
-	g.drawListState = drawListState12{}
+	return nil
+}
 
+// beginSurfaceDraw records a draw to s's screen. The first draw since the last present reallocates
+// s's swap chain first, if Trim asked to shrink its oversized buffers or a failed resize left it
+// without render targets; s is marked drawn, and so presented at the end of the frame, only if that
+// succeeds.
+//
+// The reallocation is done here rather than at Begin, for every surface: ResizeBuffers discards the
+// contents of the back buffers, and a surface that the frame does not draw is not presented, so the
+// window would show the undefined contents of the resized buffers. A surface drawn here is
+// presented at the end of the frame, and the frame draws all of its screen, as the driver does not
+// keep the last frame (NeedsClearingScreen). A surface already drawn since its last present, by an
+// earlier intermediate flush, keeps its buffers until the next frame that draws it first.
+func (g *graphics12) beginSurfaceDraw(s *surface12) error {
+	if s.drawn {
+		return nil
+	}
+	if s.swapChain.shrinkRequested || !s.hasRenderTargets() {
+		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {
+			return err
+		}
+	}
+	s.drawn = true
 	return nil
 }
 
@@ -1068,39 +1064,16 @@ func (g *graphics12) ColorSpace() color.ColorSpace {
 }
 
 func (g *graphics12) Begin() error {
-	if g.prevBeginFrameIndex != g.frameIndex {
-		if g.drawCommandListOpen {
-			g.drawCommandListOpen = false
-			g.needFlushDrawCommandList = false
-			if err := g.drawCommandList.Close(); err != nil {
-				return g.withDeviceRemovedReason(err)
-			}
-		}
-		if err := g.drawCommandAllocators[g.frameIndex].Reset(); err != nil {
-			return err
-		}
+	if g.lost != nil {
+		return g.lost
 	}
+	// End and Trim leave the command list closed. A new frame slot's allocator is reset; after an
+	// intermediate flush the slot's allocator still backs the commands submitted so far.
+	resetAllocator := g.prevBeginFrameIndex != g.frameIndex
 	g.prevBeginFrameIndex = g.frameIndex
-
-	if !g.drawCommandListOpen {
-		if err := g.drawCommandList.Reset(g.drawCommandAllocators[g.frameIndex], nil); err != nil {
-			return err
-		}
-		g.drawCommandListOpen = true
-		g.drawListState = drawListState12{}
-	}
-	for _, s := range g.surfaces {
-		if s.swapChain == nil || s.screenImage == nil {
-			continue
-		}
-		if !s.swapChain.shrinkRequested && s.hasRenderTargets() {
-			continue
-		}
-		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {
-			return err
-		}
-	}
-	return nil
+	// A DirectComposition swap chain that Trim asked to shrink is resized only before the next draw
+	// to its screen (see beginSurfaceDraw), not here for every surface.
+	return g.reopenDrawCommandList(resetAllocator)
 }
 
 // IsOccluded reports whether the screen is invisible: whether none of the windows presented at the
@@ -1112,25 +1085,32 @@ func (g *graphics12) IsOccluded() bool {
 func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 	// The swap chain might still be nil when Begin-End is invoked not by a frame (e.g., Image.At).
 
-	if g.drawCommandListOpen {
-		// Transition the back buffers to present. There might be no surfaces in tests.
-		if mode == graphicsdriver.FlushModePresent {
-			for _, s := range g.surfaces {
-				if !g.shouldPresent(s) {
-					continue
-				}
-				if rb, ok := s.screenImage.transiteState(_D3D12_RESOURCE_STATE_PRESENT); ok {
-					g.drawCommandList.ResourceBarrier([]_D3D12_RESOURCE_BARRIER_Transition{rb})
-				}
-			}
-		}
+	if g.lost != nil {
+		return g.lost
+	}
 
-		g.drawCommandListOpen = false
-		g.needFlushDrawCommandList = false
-		if err := g.drawCommandList.Close(); err != nil {
-			return g.withDeviceRemovedReason(err)
+	// Transition the drawn back buffers to PRESENT, and present exactly the surfaces whose barriers
+	// were recorded. The command list is open here (see drawCommandList), so this covers every
+	// drawn surface; there might be no surfaces in tests.
+	presentSurfaces := g.tmpPresentSurfaces[:0]
+	if mode == graphicsdriver.FlushModePresent && g.drawCommandListOpen {
+		for _, s := range g.surfaces {
+			if !g.shouldPresent(s) {
+				continue
+			}
+			if rb, ok := s.screenImage.transiteState(_D3D12_RESOURCE_STATE_PRESENT); ok {
+				g.drawCommandList.ResourceBarrier([]_D3D12_RESOURCE_BARRIER_Transition{rb})
+			}
+			presentSurfaces = append(presentSurfaces, s)
 		}
-		g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
+	}
+	defer func() {
+		clear(presentSurfaces)
+		g.tmpPresentSurfaces = presentSurfaces[:0]
+	}()
+
+	if err := g.submitDrawCommandList(); err != nil {
+		return err
 	}
 
 	// Release vertices and indices buffers when too many ones were created.
@@ -1152,9 +1132,9 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 
 	var presentErr error
 	if mode == graphicsdriver.FlushModePresent {
-		presentErr = g.presentDesktop()
+		presentErr = g.presentDesktop(presentSurfaces)
 		if presentErr != nil && g.isDeviceRemoved(presentErr) {
-			return g.withDeviceRemovedReason(presentErr)
+			return g.loseDevice(presentErr)
 		}
 	}
 
@@ -1165,12 +1145,12 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 		// in-flight command allocator on the next Begin.
 		if mode == graphicsdriver.FlushModePresent {
 			if err := g.moveToNextFrame(); err != nil {
-				return errors.Join(presentErr, g.withDeviceRemovedReason(err))
+				return errors.Join(presentErr, err)
 			}
 		} else {
 			// The back buffer stays current, so wait before reusing its frame resources.
 			if err := g.waitForCommandQueue(); err != nil {
-				return g.withDeviceRemovedReason(err)
+				return err
 			}
 		}
 		// Reset the command allocator when the next frame begins, even if the back buffer did not change.
@@ -1189,22 +1169,17 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
 
 // shouldPresent reports whether the surface is presented at the present in this frame.
 func (g *graphics12) shouldPresent(s *surface12) bool {
-	if s.screenImage == nil {
-		return false
-	}
-	// A surface that was not drawn keeps showing its previous frame.
-	return s.drawn
+	// A surface that was not drawn keeps showing its previous frame. A drawn surface always has
+	// render targets (see beginSurfaceDraw); checking them keeps End from recording a barrier
+	// on a released back buffer all the same.
+	return s.screenImage != nil && s.drawn && s.hasRenderTargets()
 }
 
-func (g *graphics12) presentDesktop() error {
+// presentDesktop presents surfaces, whose back buffers End transitioned to PRESENT.
+func (g *graphics12) presentDesktop(surfaces []*surface12) error {
 	swapChains := g.tmpSwapChains[:0]
-	surfaces := g.tmpPresentSurfaces[:0]
-	for _, s := range g.surfaces {
-		if !g.shouldPresent(s) {
-			continue
-		}
+	for _, s := range surfaces {
 		swapChains = append(swapChains, s.swapChain)
-		surfaces = append(surfaces, s)
 	}
 	err := g.graphicsInfra.present(swapChains, func(i int) error {
 		s := surfaces[i]
@@ -1218,8 +1193,6 @@ func (g *graphics12) presentDesktop() error {
 	})
 	clear(swapChains)
 	g.tmpSwapChains = swapChains[:0]
-	clear(surfaces)
-	g.tmpPresentSurfaces = surfaces[:0]
 	return err
 }
 
@@ -1237,11 +1210,13 @@ func (g *graphics12) FinishForcedFrame() error {
 	return g.waitForCommandQueue()
 }
 
+// moveToNextFrame signals the current frame slot's fence and waits until the next slot's previous
+// frame has completed. A failure latches the device lost.
 func (g *graphics12) moveToNextFrame() error {
 	g.fenceValues[g.frameIndex]++
 	fv := g.fenceValues[g.frameIndex]
 	if err := g.commandQueue.Signal(g.fences[g.frameIndex], fv); err != nil {
-		return err
+		return g.loseDevice(err)
 	}
 
 	// Update the frame index. The frame resources cycle independently of the swap chains, whose back
@@ -1252,10 +1227,10 @@ func (g *graphics12) moveToNextFrame() error {
 
 	if g.fences[g.frameIndex].GetCompletedValue() < g.fenceValues[g.frameIndex] {
 		if err := g.fences[g.frameIndex].SetEventOnCompletion(g.fenceValues[g.frameIndex], g.fenceWaitEvent); err != nil {
-			return err
+			return g.loseDevice(err)
 		}
 		if _, err := windows.WaitForSingleObject(g.fenceWaitEvent, windows.INFINITE); err != nil {
-			return err
+			return g.loseDevice(err)
 		}
 	}
 	return nil
@@ -1306,72 +1281,98 @@ func (g *graphics12) resetVerticesAndIndices(frameIndex int, release bool) {
 	g.indices[frameIndex] = g.indices[frameIndex][:0]
 }
 
-// flushDrawCommandList executes commands recorded on drawCommandList and waits for completion.
+// flushDrawCommandList executes the commands recorded on drawCommandList, if any, and waits for
+// their completion, keeping the list open. See finishGPUWork.
 func (g *graphics12) flushDrawCommandList() error {
+	if g.lost != nil {
+		return g.lost
+	}
 	if !g.needFlushDrawCommandList || !g.drawCommandListOpen {
 		return nil
 	}
-	g.needFlushDrawCommandList = false
-	g.drawCommandListOpen = false
+	return g.finishGPUWork(true)
+}
 
-	if err := g.drawCommandList.Close(); err != nil {
-		return g.withDeviceRemovedReason(err)
+// finishGPUWork executes what drawCommandList recorded, waits for the GPU to be idle, and recycles
+// the current frame slot's transient resources, which the GPU no longer uses: the disposed images
+// and shaders, the uniform ring and descriptors, the upload arena and the pending readbacks. If
+// reopen is true and the list was open, it is reopened on the slot's reset allocator, so the frame
+// can keep recording.
+//
+// This is the only way the driver closes the command list in the middle of a frame, apart from
+// resizeSwapChainDesktop, which reopens it itself. Every failure here is Terminal and latches the
+// device lost (see lost), so the list is never left closed for a later command to record into.
+func (g *graphics12) finishGPUWork(reopen bool) error {
+	if g.lost != nil {
+		return g.lost
 	}
-
-	g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
-
+	wasOpen := g.drawCommandListOpen
+	if err := g.submitDrawCommandList(); err != nil {
+		return err
+	}
+	// Signaling the command queue and waiting for it makes the GPU idle, since the queue executes
+	// serially. This covers the frames in flight and earlier intermediate flushes too.
 	if err := g.waitForCommandQueue(); err != nil {
 		return err
 	}
+	g.releaseResources(g.frameIndex)
+	g.pipelineStates.resetFrame(g.frameIndex, false)
+	g.uploadArenas[g.frameIndex].reset(nil)
+	g.releasePendingReadbacks(g.frameIndex)
+	if reopen && wasOpen {
+		return g.reopenDrawCommandList(true)
+	}
+	return nil
+}
 
-	if err := g.drawCommandAllocators[g.frameIndex].Reset(); err != nil {
-		return err
+// submitDrawCommandList closes drawCommandList, if it is open, and executes it. A closed list is
+// always executed, even if it recorded no draw or copy: the images already track the states its
+// barriers transition them to. A Close failure latches the device lost.
+func (g *graphics12) submitDrawCommandList() error {
+	if !g.drawCommandListOpen {
+		return nil
+	}
+	g.drawCommandListOpen = false
+	g.needFlushDrawCommandList = false
+	if err := g.drawCommandList.Close(); err != nil {
+		return g.loseDevice(err)
+	}
+	g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
+	return nil
+}
+
+// reopenDrawCommandList reopens the closed drawCommandList on the current frame slot's allocator,
+// resetting the allocator first if resetAllocator is true, which requires the GPU to have completed
+// the commands recorded with it. A failure latches the device lost.
+func (g *graphics12) reopenDrawCommandList(resetAllocator bool) error {
+	if resetAllocator {
+		if err := g.drawCommandAllocators[g.frameIndex].Reset(); err != nil {
+			return g.loseDevice(err)
+		}
 	}
 	if err := g.drawCommandList.Reset(g.drawCommandAllocators[g.frameIndex], nil); err != nil {
-		return err
+		return g.loseDevice(err)
 	}
 	g.drawCommandListOpen = true
 	g.drawListState = drawListState12{}
-	// The GPU is idle, so the frame's uniform ring, upload arena, and descriptors can be reused.
-	g.pipelineStates.resetFrame(g.frameIndex, false)
-	g.uploadArenas[g.frameIndex].reset(nil)
-	g.releasePendingReadbacks(g.frameIndex)
-
 	return nil
 }
 
-// drainCurrentFrame executes any recorded commands on drawCommandList, waits for the command queue
-// to complete (including any earlier FlushModeIntermediate submissions), and resets the current
-// frame slot's transient arenas and descriptors.
-func (g *graphics12) drainCurrentFrame() error {
-	if g.needFlushDrawCommandList && g.drawCommandListOpen {
-		return g.flushDrawCommandList()
-	}
-	if err := g.waitForCommandQueue(); err != nil {
-		return err
-	}
-	if g.drawCommandListOpen {
-		g.drawCommandListOpen = false
-		if err := g.drawCommandList.Close(); err != nil {
-			return g.withDeviceRemovedReason(err)
-		}
-		if err := g.drawCommandAllocators[g.frameIndex].Reset(); err != nil {
-			return err
-		}
-		if err := g.drawCommandList.Reset(g.drawCommandAllocators[g.frameIndex], nil); err != nil {
-			return err
-		}
-		g.drawCommandListOpen = true
-		g.drawListState = drawListState12{}
-	}
-	g.pipelineStates.resetFrame(g.frameIndex, false)
-	g.drawListState.resetDescriptorBindings()
-	g.uploadArenas[g.frameIndex].reset(nil)
-	g.releasePendingReadbacks(g.frameIndex)
-	return nil
-}
-
+// waitForCommandQueue signals the current frame slot's fence and waits until the GPU reaches it. A
+// failure latches the device lost: the GPU's progress is unknown afterwards.
 func (g *graphics12) waitForCommandQueue() error {
+	if g.lost != nil {
+		return g.lost
+	}
+	if err := g.signalAndWait(); err != nil {
+		return g.loseDevice(err)
+	}
+	return nil
+}
+
+// signalAndWait signals the current frame slot's fence and waits until the GPU reaches it,
+// whether or not the device is latched lost. Only waitForCommandQueue and Close use it.
+func (g *graphics12) signalAndWait() error {
 	g.fenceValues[g.frameIndex]++
 	fv := g.fenceValues[g.frameIndex]
 	if err := g.commandQueue.Signal(g.fences[g.frameIndex], fv); err != nil {
@@ -1384,6 +1385,20 @@ func (g *graphics12) waitForCommandQueue() error {
 		return err
 	}
 	return nil
+}
+
+// loseDevice latches the device lost with err, unless it already is, and returns the latched
+// error, which is always a deviceLostError.
+func (g *graphics12) loseDevice(err error) error {
+	if g.lost != nil {
+		return g.lost
+	}
+	err = g.withDeviceRemovedReason(err)
+	if _, ok := err.(deviceLostError); !ok {
+		err = deviceLostError{err: err}
+	}
+	g.lost = err
+	return err
 }
 
 // withDeviceRemovedReason augments err with the device-removed reason when the device has been removed.
@@ -1722,6 +1737,16 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 		return fmt.Errorf("directx: shader is nil")
 	}
 
+	dst := dstImage.(*image12)
+	// The first draw to a screen since its last present is where its swap chain is reallocated if
+	// needed. The resize waits for the GPU and recycles the frame's uniform ring and descriptors, so
+	// it comes before planning this draw's uniforms.
+	if dst.surface != nil {
+		if err := g.beginSurfaceDraw(dst.surface); err != nil {
+			return err
+		}
+	}
+
 	shader := shaderImpl.(*shader12)
 	var userLen int
 	if len(uniforms) > graphics.PreservedUniformDwordCount {
@@ -1732,12 +1757,11 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 	// When the frame's descriptors or uniform ring budget run out, wait for the GPU to finish the
 	// draws so far, which frees them.
 	if !g.pipelineStates.hasRoom(g.frameIndex, needUniformBytes) {
-		if err := g.drainCurrentFrame(); err != nil {
+		if err := g.finishGPUWork(true); err != nil {
 			return err
 		}
 	}
 
-	dst := dstImage.(*image12)
 	var srcImages [graphics.ShaderSrcImageCount]*image12
 	for i, s := range srcs {
 		if s == nil {
@@ -1750,9 +1774,6 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 		srcImages[i] = src
 	}
 
-	if dst.surface != nil {
-		dst.surface.drawn = true
-	}
 	var resourceBarriers []_D3D12_RESOURCE_BARRIER_Transition
 	if rb, ok := dst.transiteState(_D3D12_RESOURCE_STATE_RENDER_TARGET); ok {
 		resourceBarriers = append(resourceBarriers, rb)

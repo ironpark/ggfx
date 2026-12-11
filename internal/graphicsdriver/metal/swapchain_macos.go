@@ -77,13 +77,22 @@ type swapChain struct {
 }
 
 // setLoops records the compositor-driven NativeLoops to apply atomically with
-// the next present's CATransaction.
-func (c *swapChain) setLoops(loops []graphicsdriver.NativeLoop) {
+// the next present's CATransaction. It reports false once c is released.
+func (c *swapChain) setLoops(loops []graphicsdriver.NativeLoop) bool {
 	c.mu.Lock()
-	if !c.released {
-		c.loops.setPending(loops)
+	defer c.mu.Unlock()
+	if c.released {
+		return false
 	}
-	c.mu.Unlock()
+	c.loops.setPending(loops)
+	return true
+}
+
+// alive reports whether c is not released yet.
+func (c *swapChain) alive() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.released
 }
 
 var (
@@ -413,7 +422,8 @@ func (c *swapChain) drop() {
 		objc.ID(class_CATransaction).Send(sel_begin)
 		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 		c.layer.Send(sel_setContents, uintptr(0))
-		c.loops.clearLocked()
+		// The loops stay pending: the first present after the window returns shows them again.
+		c.loops.dropLayersLocked()
 		objc.ID(class_CATransaction).Send(sel_commit)
 		flushedLayer = true
 	}
@@ -427,10 +437,10 @@ func (c *swapChain) drop() {
 	}
 }
 
-// release lets go of everything the swap chain holds.
+// release lets go of everything the swap chain holds. It runs on the rendering thread (Dispose)
+// or the main thread (a failed NewSurface).
 func (c *swapChain) release() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	c.released = true
 	if c.idleTimer != nil {
 		c.idleTimer.Stop()
@@ -438,9 +448,21 @@ func (c *swapChain) release() {
 	c.freeLocked(0)
 	c.freeLocked(1)
 	c.front, c.drawing = -1, -1
+	flushedLayer := false
 	if c.layer != 0 {
+		// The loop sublayers leave the layer, which the view may still show, in one transaction
+		// without implicit animations, as drop and present change it.
+		objc.ID(class_CATransaction).Send(sel_begin)
+		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 		c.loops.clearLocked()
+		objc.ID(class_CATransaction).Send(sel_commit)
+		flushedLayer = true
 		c.layer.Send(sel_release)
 		c.layer = 0
+	}
+	c.mu.Unlock()
+	if flushedLayer {
+		// The rendering thread has no NSRunLoop to commit implicit transactions.
+		ca.FlushTransaction()
 	}
 }

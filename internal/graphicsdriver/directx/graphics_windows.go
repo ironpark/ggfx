@@ -337,8 +337,10 @@ type swapChain struct {
 	bufferHeight int
 
 	// shrinkRequested is set by Trim when a DirectComposition swap chain's back buffers are
-	// oversized relative to the current window size, so the next render frame shrinks them back to
-	// match the actual window size instead of staying at the high-water mark.
+	// oversized relative to the current window size, so that they shrink back to the actual window
+	// size instead of staying at the high-water mark. The shrink is applied before the next draw to
+	// the surface's screen, or when its screen image is recreated, never to a surface the frame
+	// does not draw and present (see the drivers' beginSurfaceDraw).
 	shrinkRequested bool
 
 	// occluded reports whether the window was invisible at the last present.
@@ -581,7 +583,8 @@ func alignSwapChainBufferSize(size int) int {
 }
 
 // requestShrinkIfOversized schedules a DirectComposition swap chain to shrink back to the actual
-// window size on the next render frame. Trim must never call ResizeBuffers outside a frame.
+// window size before the next draw to its screen. Trim must never call ResizeBuffers outside a
+// frame.
 func (s *swapChain) requestShrinkIfOversized(width, height int) {
 	if s == nil || s.dcompDevice == nil || width <= 0 || height <= 0 {
 		return

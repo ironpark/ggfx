@@ -750,6 +750,40 @@ var _ [unsafe.Sizeof(_D3D12_TEXTURE_COPY_LOCATION_PlacedFootPrint{}) - unsafe.Si
 var _ [unsafe.Offsetof(_D3D12_TEXTURE_COPY_LOCATION_SubresourceIndex{}.SubresourceIndex) - unsafe.Offsetof(_D3D12_TEXTURE_COPY_LOCATION_PlacedFootPrint{}.PlacedFootprint)]struct{}
 var _ [unsafe.Offsetof(_D3D12_TEXTURE_COPY_LOCATION_PlacedFootPrint{}.PlacedFootprint) - unsafe.Offsetof(_D3D12_TEXTURE_COPY_LOCATION_SubresourceIndex{}.SubresourceIndex)]struct{}
 
+// The structs below cross the ABI by pointer (or inside a struct that does) and have the same C
+// layout on x86, x64 and ARM64. Each line fails to compile unless the Go size or offset equals
+// sizeof/offsetof of the d3d12.h struct, as MSVC lays it out: a UINT64 is 8-byte aligned inside a
+// struct even on x86, where Go aligns a uint64 to 4 bytes (structs.HostLayout does not change
+// that), so a struct holding a UINT64 can need explicit padding on 386. The architecture-dependent
+// sizes are asserted in api_32bit_windows.go and api_64bit_windows.go.
+//
+// The expected values were taken from the mingw-w64 d3d12.h with
+// `zig cc -target {x86,x86_64,aarch64}-windows-gnu`.
+var (
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_BLEND_DESC{})-328]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_BOX{})-24]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_CLEAR_VALUE{})-20]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_COMMAND_QUEUE_DESC{})-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_DEPTH_STENCIL_DESC{})-52]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_DESCRIPTOR_HEAP_DESC{})-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_DESCRIPTOR_RANGE{})-20]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_GPU_DESCRIPTOR_HANDLE{})-8]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_HEAP_PROPERTIES{})-20]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_INDEX_BUFFER_VIEW{})-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_PLACED_SUBRESOURCE_FOOTPRINT{})-32]
+	_ = [1]struct{}{}[unsafe.Offsetof(_D3D12_PLACED_SUBRESOURCE_FOOTPRINT{}.Footprint)-8]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_RASTERIZER_DESC{})-44]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_RECT{})-16]
+	_ = [1]struct{}{}[unsafe.Offsetof(_D3D12_RESOURCE_DESC{}.Alignment)-8]
+	_ = [1]struct{}{}[unsafe.Offsetof(_D3D12_RESOURCE_DESC{}.Flags)-48]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_SHADER_RESOURCE_VIEW_DESC{})-40]
+	_ = [1]struct{}{}[unsafe.Offsetof(_D3D12_SHADER_RESOURCE_VIEW_DESC{}.Texture2D)-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_STATIC_SAMPLER_DESC{})-52]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_SUBRESOURCE_FOOTPRINT{})-20]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_VERTEX_BUFFER_VIEW{})-16]
+	_ = [1]struct{}{}[unsafe.Sizeof(_D3D12_VIEWPORT{})-24]
+)
+
 type _D3D12_VERTEX_BUFFER_VIEW struct {
 	_              structs.HostLayout
 	BufferLocation _D3D12_GPU_VIRTUAL_ADDRESS
@@ -837,6 +871,13 @@ type _D3D12_PLACED_SUBRESOURCE_FOOTPRINT struct {
 	_         structs.HostLayout
 	Offset    uint64
 	Footprint _D3D12_SUBRESOURCE_FOOTPRINT
+
+	// The UINT64 Offset makes the C struct 8-byte aligned, so it has 4 bytes of tail padding on
+	// every architecture: 32 bytes. Go aligns a uint64 to 4 bytes on 386, so without this field
+	// the struct would be 28 bytes there: GetCopyableFootprints, which writes a 32-byte struct,
+	// would overrun it, and D3D12_TEXTURE_COPY_LOCATION would be 36 bytes instead of 40. On 64-bit
+	// targets this field takes the place of the tail padding Go adds anyway.
+	_ [4]byte
 }
 
 type _D3D12_RENDER_TARGET_BLEND_DESC struct {

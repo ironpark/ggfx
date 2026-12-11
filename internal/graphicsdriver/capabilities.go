@@ -148,6 +148,7 @@ type NativeLoop struct {
 
 	// Content is either a tinted alpha/RGBA sprite (when Sprite != nil, cached by
 	// SpriteID + pixel size + Color) or a solid rounded rectangle (when Sprite == nil).
+	// A Sprite with SpriteID 0 is identified by its pixel content.
 	SpriteID     uint64
 	Sprite       *image.RGBA
 	Color        color.NRGBA
@@ -163,6 +164,9 @@ type NativeLoop struct {
 
 // LoopedSurface is an optional capability for a surface that presents
 // compositor-driven NativeLoops atomically with each frame.
+//
+// SetLoops copies the loops and each Sprite's pixels; the caller may reuse or modify them as
+// soon as it returns.
 type LoopedSurface interface {
 	SupportsLoops() bool
 	SetLoops(loops []NativeLoop) bool

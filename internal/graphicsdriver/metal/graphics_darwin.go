@@ -79,6 +79,11 @@ type Graphics struct {
 
 	lastDst *Image
 
+	// readbackBuffer is the shared buffer ReadPixels copies pixels into, reused across reads, and
+	// readbackPeak the recent peak of their sizes (see readbackSpace).
+	readbackBuffer mtl.Buffer
+	readbackPeak   recent.Peak
+
 	vb mtl.Buffer
 	ib mtl.Buffer
 
@@ -556,6 +561,7 @@ func (s *Surface) texture() mtl.Texture {
 			if !s.view.beginPendingDrawable() {
 				return mtl.Texture{}
 			}
+			s.graphics.commitBeforeAcquire()
 			s.view.waitForDisplayLinkOutputCallback()
 			tex, previous := c.acquire(s.view.drawableWidth, s.view.drawableHeight)
 			if tex == (mtl.Texture{}) {
@@ -575,6 +581,7 @@ func (s *Surface) texture() mtl.Texture {
 		if !s.view.beginPendingDrawable() {
 			return mtl.Texture{}
 		}
+		s.graphics.commitBeforeAcquire()
 		drawable := s.view.nextDrawable()
 		if drawable == (ca.MetalDrawable{}) {
 			s.view.clearPendingDrawable()
@@ -593,6 +600,21 @@ func (s *Surface) texture() mtl.Texture {
 		}
 	}
 	return s.drawableTex
+}
+
+// commitBeforeAcquire commits the work encoded so far, the offscreen passes a frame draws before
+// its screen, right before a surface takes the buffer the screen is drawn into: taking it can
+// block, for the display link's next refresh and for the window server to let go of the buffer,
+// and the GPU runs the committed work meanwhile. It is the one commit a frame makes per surface
+// besides its end, a ReadPixels, and every maxEncodersPerCommandBuffer encoders: destination
+// switches commit nothing.
+func (g *Graphics) commitBeforeAcquire() {
+	if g.cb == (mtl.CommandBuffer{}) {
+		return
+	}
+	if err := g.flushCommandBufferIfNeeded(false); err != nil {
+		g.cbErr = errors.Join(g.cbErr, err)
+	}
 }
 
 func (g *Graphics) ColorSpace() color.ColorSpace {
@@ -1141,15 +1163,7 @@ func (g *Graphics) clearDepthRegion(dst *Image, depth float32, region image.Rect
 		return err
 	}
 
-	var lastSurface *Surface
-	if g.lastDst != nil {
-		lastSurface = g.lastDst.surface
-	}
-	if lastSurface != dst.surface {
-		if err := g.flushCommandBufferIfNeeded(false); err != nil {
-			return err
-		}
-	}
+	// A render pass has one destination; passes to other destinations share the command buffer.
 	if g.lastDst != dst {
 		g.flushRenderCommandEncoderIfNeeded()
 	}
@@ -1267,10 +1281,18 @@ func blendOperationToMetalBlendOperation(o graphicsdriver.BlendOperation) mtl.Bl
 	}
 }
 
+// maxCommandBuffersInFlight caps the command queue's command buffers (Apple's default is 64) to
+// keep the per-queue command buffer pool tight. Making a command buffer blocks once this many are
+// committed and not completed (a completed one frees its slot even while still retained), so the
+// cap holds as long as a frame commits few: a frame commits once per surface when it takes the
+// screen's buffer (commitBeforeAcquire), once at its end, once per ReadPixels (which waits for its
+// own), and once every maxEncodersPerCommandBuffer encoders; switching destinations commits
+// nothing. With one or two surfaces that is 2-3 command buffers a frame, and 16 holds the 2-3
+// frames ggfx keeps in flight.
+const maxCommandBuffersInFlight = 16
+
 func (g *Graphics) Initialize() error {
-	// Cap max command buffers to 16 (Apple default is 64) to keep the AGX driver's
-	// per-queue command buffer pool tight; ggfx has at most 2-3 frames in flight.
-	g.cq = g.device.NewCommandQueueWithMaxCommandBufferCount(16)
+	g.cq = g.device.NewCommandQueueWithMaxCommandBufferCount(maxCommandBuffersInFlight)
 	g.reusableRenderPass = mtl.NewReusableRenderPassDescriptor()
 	return nil
 }
@@ -1330,6 +1352,7 @@ func (g *Graphics) Trim() error {
 	}
 	drainErr := g.waitAndDrainInFlight()
 	g.unusedBuffers.clear(mtl.Buffer.Release)
+	g.releaseReadbackBuffer()
 	return drainErr
 }
 
@@ -1352,6 +1375,7 @@ func (g *Graphics) Close() error {
 
 	drainErr := g.waitAndDrainInFlight()
 	g.unusedBuffers.clear(mtl.Buffer.Release)
+	g.releaseReadbackBuffer()
 
 	for _, s := range g.snapshotSurfaces() {
 		s.Dispose()
@@ -1510,20 +1534,10 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		}
 	}
 
-	// In order to create a separate command buffer for the screen, flush the current command buffer.
-	// It's because a drawable will not be released as long as the CommandBuffer referencing it is alive,
-	// it is more efficient to separate CommandBuffers that use the drawable from those that do not.
-	var lastSurface *Surface
-	if g.lastDst != nil {
-		lastSurface = g.lastDst.surface
-	}
-	if lastSurface != dst.surface {
-		if err := g.flushCommandBufferIfNeeded(false); err != nil {
-			return err
-		}
-	}
-
-	// A render pass has one destination.
+	// A render pass has one destination. Passes to other destinations, the screen's or offscreen
+	// images', share the command buffer: switching destinations commits nothing. The work encoded
+	// before a frame takes its screen's buffer is committed when it takes it (see
+	// Surface.texture), and the rest when the frame ends.
 	if g.lastDst != dst {
 		g.flushRenderCommandEncoderIfNeeded()
 	}
@@ -1921,6 +1935,41 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		errs = append(errs, g.cbErr)
 		g.cbErr = nil
 	}
+
+	// The copies into the readback buffer close the current command buffer, after the work
+	// encoded before it, rather than taking one of their own.
+	var buf mtl.Buffer
+	if totalLen > 0 {
+		buf = g.readbackSpace(totalLen)
+		if buf == (mtl.Buffer{}) {
+			errs = append(errs, fmt.Errorf("metal: NewBufferWithLength(%d) failed at ReadPixels", totalLen))
+		}
+	}
+	if buf != (mtl.Buffer{}) {
+		g.flushRenderCommandEncoderIfNeeded()
+		bce := g.encoderCommandBuffer().BlitCommandEncoder()
+		var o uintptr
+		for _, arg := range args {
+			if arg.Region.Empty() {
+				continue
+			}
+			dx, dy := arg.Region.Dx(), arg.Region.Dy()
+			bpr := bpp * dx
+			bce.CopyFromTextureToBuffer(
+				i.texture,
+				0,
+				0,
+				mtl.Origin{X: arg.Region.Min.X, Y: arg.Region.Min.Y},
+				mtl.Size{Width: dx, Height: dy, Depth: 1},
+				buf,
+				int(o),
+				bpr,
+				0,
+			)
+			o += alignUploadOffset(uintptr(len(arg.Pixels)))
+		}
+		bce.EndEncoding()
+	}
 	if err := g.flushCommandBufferIfNeeded(false); err != nil {
 		errs = append(errs, err)
 	}
@@ -1928,76 +1977,24 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		panic("metal: command buffer must be empty at ReadPixels")
 	}
 
-	if totalLen == 0 {
-		for _, r := range g.inFlight {
-			for _, cb := range r.cbs {
-				if g.commandBufferStatus(cb) < mtl.CommandBufferStatusCompleted {
-					cb.WaitUntilCompleted()
-				}
-				if err := g.commandBufferError(cb); err != nil {
-					errs = append(errs, err)
-				}
-			}
-		}
-		return errors.Join(errs...)
-	}
-
-	buf := g.device.NewBufferWithLength(totalLen, mtl.ResourceStorageModeShared)
-	if buf == (mtl.Buffer{}) {
-		errs = append(errs, fmt.Errorf("metal: NewBufferWithLength(%d) failed at ReadPixels", totalLen))
-		return errors.Join(errs...)
-	}
-	defer buf.Release()
-
-	cb := g.cq.CommandBuffer()
-	if cb == (mtl.CommandBuffer{}) {
-		errs = append(errs, fmt.Errorf("metal: CommandBuffer returned nil at ReadPixels"))
-		return errors.Join(errs...)
-	}
-	bce := cb.BlitCommandEncoder()
-	var o uintptr
-	for _, arg := range args {
-		if arg.Region.Empty() {
-			continue
-		}
-		dx, dy := arg.Region.Dx(), arg.Region.Dy()
-		bpr := bpp * dx
-		bce.CopyFromTextureToBuffer(
-			i.texture,
-			0,
-			0,
-			mtl.Origin{X: arg.Region.Min.X, Y: arg.Region.Min.Y},
-			mtl.Size{Width: dx, Height: dy, Depth: 1},
-			buf,
-			int(o),
-			bpr,
-			0,
-		)
-		o += alignUploadOffset(uintptr(len(arg.Pixels)))
-	}
-	bce.EndEncoding()
-	cb.Commit()
-	cb.WaitUntilCompleted()
-
+	// Every command buffer committed so far, the copies' last, completes before the pixels are
+	// read.
 	for _, r := range g.inFlight {
-		for _, inFlightCB := range r.cbs {
-			if g.commandBufferStatus(inFlightCB) < mtl.CommandBufferStatusCompleted {
-				inFlightCB.WaitUntilCompleted()
+		for _, cb := range r.cbs {
+			if g.commandBufferStatus(cb) < mtl.CommandBufferStatusCompleted {
+				cb.WaitUntilCompleted()
 			}
-			if err := g.commandBufferError(inFlightCB); err != nil {
+			if err := g.commandBufferError(cb); err != nil {
 				errs = append(errs, err)
 			}
 		}
 	}
-	if err := g.commandBufferError(cb); err != nil {
-		errs = append(errs, err)
-	}
-	if err := errors.Join(errs...); err != nil {
+	if err := errors.Join(errs...); err != nil || buf == (mtl.Buffer{}) {
 		return err
 	}
 
 	src := unsafe.Slice((*byte)(buf.Contents()), totalLen)
-	o = 0
+	var o uintptr
 	for _, arg := range args {
 		if arg.Region.Empty() {
 			continue
@@ -2006,6 +2003,37 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		o += alignUploadOffset(uintptr(len(arg.Pixels)))
 	}
 	return nil
+}
+
+// minReadbackBufferBytes is the least the readback buffer holds, so that small reads share one.
+const minReadbackBufferBytes = 64 << 10
+
+// readbackSpace returns the shared buffer ReadPixels copies length bytes into, reusing the one
+// of the last read when it is large enough. A ReadPixels waits for its copies to complete before
+// it returns, so the buffer is free again by the next. Its capacity follows the recent peak of
+// reads (see recent.Peak.Capacity), so a rare large read gives its room back, and Trim and Close
+// release it.
+func (g *Graphics) readbackSpace(length uintptr) mtl.Buffer {
+	capacity := 0
+	if g.readbackBuffer != (mtl.Buffer{}) {
+		capacity = int(g.readbackBuffer.Length())
+	}
+	want := g.readbackPeak.Capacity(capacity, int(length), minReadbackBufferBytes)
+	if g.readbackBuffer != (mtl.Buffer{}) && want == capacity {
+		return g.readbackBuffer
+	}
+	g.releaseReadbackBuffer()
+	g.readbackBuffer = g.device.NewBufferWithLength(uintptr(want), mtl.ResourceStorageModeShared)
+	return g.readbackBuffer
+}
+
+// releaseReadbackBuffer releases the readback buffer, if any. No command buffer may be copying
+// into it.
+func (g *Graphics) releaseReadbackBuffer() {
+	if g.readbackBuffer != (mtl.Buffer{}) {
+		g.readbackBuffer.Release()
+		g.readbackBuffer = mtl.Buffer{}
+	}
 }
 
 func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {

@@ -70,7 +70,9 @@ type view struct {
 	ml     ca.MetalLayer
 
 	// chain is the swap chain the view draws into and shows instead of ml's drawables, nil when
-	// it draws into ml's (see useSwapChain).
+	// it draws into ml's (see useSwapChain). It is set once in initialize and never changes, so
+	// it may be read from any goroutine; releasing the view releases the chain, which then
+	// refuses every use under its own mutex, rather than clearing the field.
 	chain *swapChain
 
 	// pixelFormat is the layer's pixel format, which the view sets once. A draw to the screen
@@ -112,6 +114,15 @@ type view struct {
 	// pacer paces frame acquisition to CVDisplayLink callbacks on macOS.
 	// Set once during initializeOS and immutable thereafter.
 	pacer *displayPacer
+
+	// displayLink is the CVDisplayLinkRef pacer drives, set with it. It is released by the
+	// pacer's release, so it is used only under displayPacer.locked. macOS only.
+	displayLink uintptr
+
+	// screenObserver and screenBlock observe the view's window moving to another screen (see
+	// followScreen). macOS only.
+	screenObserver objc.ID
+	screenBlock    objc.Block
 }
 
 func (v *view) waitNotDroppingLocked() {
@@ -527,6 +538,18 @@ func (p *displayPacer) stopIdle(epoch uint64) {
 		p.stopFn()
 	}
 	p.started = false
+}
+
+// locked runs f with the pacer's lifecycle serialized, unless the pacer is released, and reports
+// whether it ran. f must not block on a display link callback, which never takes mu.
+func (p *displayPacer) locked(f func()) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.released {
+		return false
+	}
+	f()
+	return true
 }
 
 func (p *displayPacer) release() {

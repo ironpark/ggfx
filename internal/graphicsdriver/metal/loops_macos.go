@@ -18,6 +18,7 @@ package metal
 
 import (
 	"errors"
+	"hash/maphash"
 	"image"
 	"image/color"
 	"math"
@@ -36,18 +37,26 @@ import (
 
 // SupportsLoops reports whether s presents through the IOSurface swap chain
 // where Core Animation sublayers can animate loops with zero GPU submissions.
+// It reports false once s is disposed. It may be called from any goroutine.
 func (s *Surface) SupportsLoops() bool {
-	return s.view.chain != nil
+	// view.chain is set once at initialize and never changes; whether it is still alive is
+	// the chain's own state, read under its mutex.
+	c := s.view.chain
+	return c != nil && c.alive()
 }
 
 // SetLoops records the compositor-driven NativeLoops applied atomically in
-// swapChain.present's Core Animation transaction.
+// swapChain.present's Core Animation transaction. It may be called from any
+// goroutine. The loops, including each Sprite's pixels, are copied: the caller
+// may reuse or modify them as soon as SetLoops returns. A sprite with SpriteID 0
+// is identified by its pixel content, so a reused buffer holding new pixels is
+// shown anew. It reports false when s cannot present loops, or is disposed.
 func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
-	if s.view.chain == nil {
+	c := s.view.chain
+	if c == nil {
 		return false
 	}
-	s.view.chain.setLoops(loops)
-	return true
+	return c.setLoops(loops)
 }
 
 type cgPoint struct {
@@ -187,11 +196,54 @@ type loopSpriteKey struct {
 }
 
 type loopContentKey struct {
-	hasSprite    bool
-	sprite       loopSpriteKey
-	spritePtr    *image.RGBA // set only when SpriteID == 0 so unkeyed sprites refresh
+	hasSprite bool
+	sprite    loopSpriteKey
+	// spriteSum is the sprite's content hash, set only when SpriteID == 0: an unkeyed sprite is
+	// identified by its pixels, so new pixels in a reused buffer refresh the layer and the same
+	// pixels in a new buffer do not.
+	spriteSum    uint64
 	col          color.NRGBA
 	cornerRadius float64
+}
+
+// pendingLoop is a NativeLoop as SetLoops saw it. Sprite points at a copy the loopManager owns,
+// since the caller may reuse its image as soon as SetLoops returns while the copy is read later,
+// at the next present, on the rendering or the main thread.
+type pendingLoop struct {
+	graphicsdriver.NativeLoop
+	// spriteSum is the content hash of Sprite's pixels, 0 when Sprite is nil.
+	spriteSum uint64
+}
+
+// loopSpriteSeed seeds the content hash of loop sprites.
+var loopSpriteSeed = maphash.MakeSeed()
+
+// loopSpriteSum returns the content hash of src's pixels within its bounds.
+func loopSpriteSum(src *image.RGBA) uint64 {
+	b := src.Bounds()
+	var h maphash.Hash
+	h.SetSeed(loopSpriteSeed)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		i := src.PixOffset(b.Min.X, y)
+		h.Write(src.Pix[i : i+4*b.Dx()])
+	}
+	return h.Sum64()
+}
+
+// cloneLoopSprite returns a copy of src's pixels within its bounds.
+func cloneLoopSprite(src *image.RGBA) *image.RGBA {
+	b := src.Bounds()
+	dst := image.NewRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		copy(dst.Pix[dst.PixOffset(b.Min.X, y):], src.Pix[src.PixOffset(b.Min.X, y):src.PixOffset(b.Max.X, y)])
+	}
+	return dst
+}
+
+// loopSpriteEntry is a cached CGImageRef and when it was last used, for LRU eviction.
+type loopSpriteEntry struct {
+	img  uintptr
+	used uint64
 }
 
 // loopSlot holds the retained Core Animation clip + content CALayer pair for
@@ -224,17 +276,24 @@ func (s *loopSlot) destroy() {
 // cached CGImageRef sprites for a swapChain. All methods are called with
 // swapChain.mu held.
 type loopManager struct {
-	root        objc.ID
-	pending     []graphicsdriver.NativeLoop
+	root    objc.ID
+	pending []pendingLoop
+	// dirty reports that pending differs from what the layers show, so the next applyLocked
+	// rebuilds them.
 	dirty       bool
 	lastPxW     int
 	lastPxH     int
 	cgSpace     uintptr // CGColorSpaceRef matching swapChain.colorSpace
 	cgSpaceName uintptr
 	slots       []*loopSlot
-	spriteCache map[loopSpriteKey]uintptr // CGImageRef, retained until cleared
+	// spriteCache holds the CGImageRefs of keyed sprites (SpriteID != 0), retained until evicted
+	// least recently used first or cleared; spriteClock orders their uses.
+	spriteCache map[loopSpriteKey]loopSpriteEntry
+	spriteClock uint64
 }
 
+// setPending records loops for the next applyLocked. It copies each sprite's pixels, reusing the
+// copy already pending for identical pixels, so the caller may reuse its images at once.
 func (m *loopManager) setPending(loops []graphicsdriver.NativeLoop) {
 	if len(loops) == 0 {
 		if len(m.pending) > 0 || len(m.slots) > 0 {
@@ -244,15 +303,52 @@ func (m *loopManager) setPending(loops []graphicsdriver.NativeLoop) {
 		}
 		return
 	}
-	clear(m.pending)
-	m.pending = append(m.pending[:0], loops...)
+	prev := m.pending
+	next := make([]pendingLoop, len(loops))
+	for i, lp := range loops {
+		next[i].NativeLoop = lp
+		if lp.Sprite == nil {
+			continue
+		}
+		sum := loopSpriteSum(lp.Sprite)
+		next[i].spriteSum = sum
+		var owned *image.RGBA
+		for _, p := range prev {
+			if p.Sprite != nil && p.spriteSum == sum && p.Sprite.Bounds().Size() == lp.Sprite.Bounds().Size() {
+				owned = p.Sprite
+				break
+			}
+		}
+		if owned == nil {
+			owned = cloneLoopSprite(lp.Sprite)
+		}
+		next[i].Sprite = owned
+	}
+	m.pending = next
 	m.dirty = true
 }
 
+// clearLocked forgets the pending loops and tears down every layer and cached sprite, for a swap
+// chain released for good.
 func (m *loopManager) clearLocked() {
 	clear(m.pending)
 	m.pending = m.pending[:0]
 	m.dirty = false
+	m.destroyLayersLocked()
+}
+
+// dropLayersLocked tears down every layer and cached sprite, for a swap chain whose window is no
+// longer shown, but keeps the pending loops and marks them dirty: the first present after the
+// window returns applies them again, as SetLoops is not called again for loops that did not
+// change.
+func (m *loopManager) dropLayersLocked() {
+	m.destroyLayersLocked()
+	m.dirty = len(m.pending) > 0
+}
+
+// destroyLayersLocked removes and releases the root layer, the slots' layers, the cached sprites
+// and the color space. Callers run it inside a CATransaction with actions disabled.
+func (m *loopManager) destroyLayersLocked() {
 	m.lastPxW, m.lastPxH = 0, 0
 	if len(m.slots) == 0 && m.root == 0 && len(m.spriteCache) == 0 && m.cgSpace == 0 {
 		return
@@ -269,9 +365,9 @@ func (m *loopManager) clearLocked() {
 		m.root.Send(sel_release)
 		m.root = 0
 	}
-	for k, img := range m.spriteCache {
-		if img != 0 {
-			cgImageRelease(img)
+	for k, e := range m.spriteCache {
+		if e.img != 0 {
+			cgImageRelease(e.img)
 		}
 		delete(m.spriteCache, k)
 	}
@@ -305,11 +401,14 @@ const maxCachedLoopSprites = 32
 
 func (m *loopManager) cgImageForSprite(key loopSpriteKey, src *image.RGBA, cs uintptr) uintptr {
 	if m.spriteCache == nil {
-		m.spriteCache = make(map[loopSpriteKey]uintptr, 8)
+		m.spriteCache = make(map[loopSpriteKey]loopSpriteEntry, 8)
 	}
 	if key.spriteID != 0 {
-		if img, ok := m.spriteCache[key]; ok {
-			return img
+		if e, ok := m.spriteCache[key]; ok {
+			m.spriteClock++
+			e.used = m.spriteClock
+			m.spriteCache[key] = e
+			return e.img
 		}
 	}
 	b := src.Bounds()
@@ -367,17 +466,34 @@ func (m *loopManager) cgImageForSprite(key loopSpriteKey, src *image.RGBA, cs ui
 	}
 	if key.spriteID != 0 {
 		if len(m.spriteCache) >= maxCachedLoopSprites {
-			for k, old := range m.spriteCache {
-				if old != 0 {
-					cgImageRelease(old)
-				}
-				delete(m.spriteCache, k)
-				break
-			}
+			m.evictLRUSpriteLocked()
 		}
-		m.spriteCache[key] = img
+		m.spriteClock++
+		m.spriteCache[key] = loopSpriteEntry{img: img, used: m.spriteClock}
 	}
 	return img
+}
+
+// evictLRUSpriteLocked releases the least recently used cached sprite. A layer showing it keeps
+// its own reference.
+func (m *loopManager) evictLRUSpriteLocked() {
+	var (
+		oldest loopSpriteKey
+		found  bool
+		used   uint64
+	)
+	for k, e := range m.spriteCache {
+		if !found || e.used < used {
+			oldest, used, found = k, e.used, true
+		}
+	}
+	if !found {
+		return
+	}
+	if img := m.spriteCache[oldest].img; img != 0 {
+		cgImageRelease(img)
+	}
+	delete(m.spriteCache, oldest)
 }
 
 // applyLocked reconciles Core Animation sublayers onto hostLayer inside an
@@ -415,7 +531,7 @@ func (m *loopManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace ui
 
 	// Determine coordinate mapping from physical pixels to hostLayer's points.
 	bounds := objc.Send[cgRect](hostLayer, sel_bounds)
-	scale := m.pending[0].Scale
+	scale := m.pending[0].NativeLoop.Scale
 	if scale <= 0 {
 		scale = 1
 	}
@@ -450,7 +566,8 @@ func (m *loopManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace ui
 	used := make(map[*loopSlot]bool, len(m.pending))
 
 	for i := range m.pending {
-		lp := &m.pending[i]
+		pl := &m.pending[i]
+		lp := &pl.NativeLoop
 		if lp.Bounds.Empty() || lp.Period <= 0 {
 			continue
 		}
@@ -526,7 +643,7 @@ func (m *loopManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace ui
 			sb := lp.Sprite.Bounds()
 			ck.sprite = loopSpriteKey{spriteID: lp.SpriteID, w: sb.Dx(), h: sb.Dy(), col: lp.Color}
 			if lp.SpriteID == 0 {
-				ck.spritePtr = lp.Sprite
+				ck.spriteSum = pl.spriteSum
 			}
 		}
 		if !slot.hasContent || slot.content != ck {

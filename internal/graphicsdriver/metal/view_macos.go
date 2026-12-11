@@ -41,6 +41,7 @@ func (v *view) setNSView(nsView uintptr) {
 	// starts. Otherwise, the layer content is reset and the window background is shown for a
 	// moment (#3478).
 	view.SetLayerContentsRedrawPolicy(cocoa.NSViewLayerContentsRedrawNever)
+	v.followScreen(view.ID.Send(sel_window), mainOperationQueue())
 }
 
 const (
@@ -67,8 +68,9 @@ func (v *view) release() {
 // beginRelease has transitioned v to released.
 func (v *view) releaseResources() {
 	if v.chain != nil {
+		// v.chain itself stays: Surface.SetLoops and SupportsLoops read it from any goroutine
+		// without a lock, and a released chain refuses everything under its own mutex.
 		v.chain.release()
-		v.chain = nil
 	}
 	v.releaseDisplayLink()
 	if v.presentedHandler != 0 {

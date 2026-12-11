@@ -304,8 +304,8 @@ func (g *graphics11) waitForGPUIdle() error {
 }
 
 // Trim waits for GPU work to complete, releases idle dynamic buffers, and schedules oversized
-// DirectComposition swap chains to shrink on the next render frame. Must be called on the render
-// thread outside a frame.
+// DirectComposition swap chains to shrink before the next draw to their screens (see
+// beginSurfaceDraw). Must be called on the render thread outside a frame.
 func (g *graphics11) Trim() error {
 	if g.closed || g.device == nil {
 		return nil
@@ -436,14 +436,30 @@ func (g *graphics11) ColorSpace() color.ColorSpace {
 }
 
 func (g *graphics11) Begin() error {
-	for _, s := range g.surfaces {
-		if s.swapChain == nil || s.screenImage == nil {
-			continue
-		}
-		if !s.swapChain.shrinkRequested && s.screenImage.texture != nil {
-			continue
-		}
+	// A DirectComposition swap chain that Trim asked to shrink is resized only before the next draw
+	// to its screen (see beginSurfaceDraw), not here for every surface.
+	return nil
+}
+
+// beginSurfaceDraw records a draw to s's screen. The first draw since the last present reallocates
+// s's swap chain first, if Trim asked to shrink its oversized buffers or a failed resize left the
+// screen without its back buffer; s is marked drawn, and so presented at the end of the frame, only
+// if that succeeds.
+//
+// The reallocation is done here rather than at Begin, for every surface: ResizeBuffers discards the
+// contents of the back buffers, and a surface that the frame does not draw is not presented, so the
+// window would show the undefined contents of the resized buffers. A surface drawn here is
+// presented at the end of the frame, and the frame draws all of its screen, as the driver does not
+// keep the last frame (NeedsClearingScreen). A surface already drawn since its last present, by an
+// earlier intermediate flush, keeps its buffers until the next frame that draws it first.
+func (g *graphics11) beginSurfaceDraw(s *surface11) error {
+	if s.drawn {
+		return nil
+	}
+	if s.swapChain.shrinkRequested || s.screenImage.texture == nil {
 		w, h := s.screenImage.width, s.screenImage.height
+		// Release every reference to the back buffer, including the render target binding,
+		// before ResizeBuffers.
 		s.screenImage.disposeBuffers()
 		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
 		g.state = drawState11{}
@@ -457,6 +473,7 @@ func (g *graphics11) Begin() error {
 		s.screenImage.texture = (*_ID3D11Texture2D)(t)
 		s.swapChain.shrinkRequested = false
 	}
+	s.drawn = true
 	return nil
 }
 
@@ -799,7 +816,9 @@ func (g *graphics11) ClipSpaceDepthZeroToOne() bool {
 func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	dst := dstImage.(*image11)
 	if dst.surface != nil {
-		dst.surface.drawn = true
+		if err := g.beginSurfaceDraw(dst.surface); err != nil {
+			return err
+		}
 	}
 	var srcs [graphics.ShaderSrcImageCount]*image11
 	var srvs [graphics.ShaderSrcImageCount]*_ID3D11ShaderResourceView
