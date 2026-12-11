@@ -25,7 +25,7 @@ import (
 )
 
 var (
-	// driverImpl holds the active graphics driver implementation name ("go" or "zig").
+	// driverImpl holds the active graphics driver implementation name ("go", "zig", or "remote").
 	driverImpl atomic.Value
 
 	// driverFallbackMu protects driverFallbackErr and driverFallbackWarned.
@@ -34,11 +34,21 @@ var (
 	driverFallbackWarned bool
 )
 
+// overrideDriverImplementation names the implementation of a driver given to SetDriver as lib:
+// "remote" for the remote driver, which records batches for a viewer instead of driving a GPU,
+// and "go" for any other, such as a test's.
+func overrideDriverImplementation(lib GraphicsLibrary) string {
+	if lib == GraphicsLibraryRemote {
+		return "remote"
+	}
+	return "go"
+}
+
 // newGraphicsDriver creates the driver for lib. For GraphicsLibraryAuto, the environment variable
 // can name one, and otherwise the platform chooses.
 func newGraphicsDriver(lib GraphicsLibrary, o *Options) (graphicsdriver.Graphics, GraphicsLibrary, error) {
 	if overrideDriver.g != nil {
-		driverImpl.Store("go")
+		driverImpl.Store(overrideDriverImplementation(overrideDriver.lib))
 		return overrideDriver.g, overrideDriver.lib, nil
 	}
 

@@ -257,8 +257,9 @@ func (s *Surface) Dispose() {
 }
 
 // DisposeSync deallocates the screen, releases s, and drains disposals synchronously on the
-// render thread before returning. Must be called outside a frame.
+// render thread before returning. It panics inside a frame, before it has any effect.
 func (s *Surface) DisposeSync() error {
+	CheckOutsideFrame("render: Surface.DisposeSync")
 	s.Dispose()
 	return DrainDisposals()
 }

@@ -46,8 +46,8 @@ const (
 	GraphicsLibraryVulkan GraphicsLibrary = GraphicsLibrary(render.GraphicsLibraryVulkan)
 )
 
-// DriverImplementation returns the active graphics driver implementation ("go" or "zig"),
-// or "" before Init.
+// DriverImplementation returns the active graphics driver implementation: "go", "zig", or
+// "remote" for the driver of package remote; or "" before Init.
 func DriverImplementation() string {
 	return render.DriverImplementation()
 }

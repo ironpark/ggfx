@@ -105,9 +105,9 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			img.updateAccessTime()
 			tx := float64(ga*dr.X) + geoM.tx + offsetX
 			ty := float64(gd*dr.Y) + geoM.ty + offsetY
-			bounds := img.Bounds()
-			sx0, sy0 := img.adjustPosition(bounds.Min.X, bounds.Min.Y)
-			sx1, sy1 := img.adjustPosition(bounds.Max.X, bounds.Max.Y)
+			// One snapshot of the source's region gives both its corners and its clip.
+			sr := img.adjustedBounds()
+			sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 			cr, cg, cb, ca := dr.ColorScale.apply(1, 1, 1, 1)
 			q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, float32(tx), float32(ty), cr, cg, cb, ca)
 			if checkMipmap {
@@ -126,7 +126,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			}
 			qs[k] = q
 			s.quadSources = append(s.quadSources, img.image)
-			s.quadRegions = append(s.quadRegions, img.adjustedBounds())
+			s.quadRegions = append(s.quadRegions, sr)
 		}
 		shader := builtinShader(filter, builtinshader.AddressUnsafe)
 		i.image.DrawQuadInstances(s.quadSources, qs, options.Blend.internalBlend(), i.adjustedBounds(), s.quadRegions, shader.shader)
@@ -142,9 +142,9 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 		// As DrawImage translates by the offset after the GeoM.
 		tx := float64(ga*dr.X) + float64(gb*dr.Y) + geoM.tx + offsetX
 		ty := float64(gc*dr.X) + float64(gd*dr.Y) + geoM.ty + offsetY
-		bounds := img.Bounds()
-		sx0, sy0 := img.adjustPosition(bounds.Min.X, bounds.Min.Y)
-		sx1, sy1 := img.adjustPosition(bounds.Max.X, bounds.Max.Y)
+		// One snapshot of the source's region gives both its corners and its clip.
+		sr := img.adjustedBounds()
+		sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 		cr, cg, cb, ca := dr.ColorScale.apply(1, 1, 1, 1)
 		qvs := vs[k*quad : (k+1)*quad]
 		graphics.QuadVerticesFromSrcAndMatrix(qvs, float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, b, c, d, float32(tx), float32(ty), cr, cg, cb, ca)
@@ -160,7 +160,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			return
 		}
 		s.quadSources = append(s.quadSources, img.image)
-		s.quadRegions = append(s.quadRegions, img.adjustedBounds())
+		s.quadRegions = append(s.quadRegions, sr)
 	}
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)

@@ -20,7 +20,6 @@ import (
 	"github.com/ironpark/ggfx/host"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl"
-	"github.com/ironpark/ggfx/internal/graphicsdriver/zigdriver"
 )
 
 // Metal is on every Mac this runs on.
@@ -37,7 +36,7 @@ func initDriver() error {
 // gpuDriverUsed returns the name of a platform driver the process made a device of, if any.
 func gpuDriverUsed() string {
 	switch {
-	case zigdriver.DeviceCreated():
+	case zigDeviceCreated():
 		return "Zig"
 	case metal.DeviceCreated():
 		return "Metal"

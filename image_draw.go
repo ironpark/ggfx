@@ -151,9 +151,9 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 		return
 	}
 
-	bounds := img.Bounds()
-	sx0, sy0 := img.adjustPosition(bounds.Min.X, bounds.Min.Y)
-	sx1, sy1 := img.adjustPosition(bounds.Max.X, bounds.Max.Y)
+	// One snapshot of the source's region gives both its corners and its clip.
+	sr := img.adjustedBounds()
+	sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 	cr, cg, cb, ca := options.ColorScale.apply(1, 1, 1, 1)
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
@@ -167,7 +167,7 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 			panic("ggfx: the given image to DrawImage must be different from the receiver")
 		}
 		q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, tx, ty, cr, cg, cb, ca)
-		i.image.DrawQuad(img.image, q, blend, dr, img.adjustedBounds(), shader.shader)
+		i.image.DrawQuad(img.image, q, blend, dr, sr, shader.shader)
 		return
 	}
 
@@ -177,7 +177,7 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 
 	srcs := [graphics.ShaderSrcImageCount]*render.Image{img.image}
 
-	i.image.DrawTriangles(srcs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
+	i.image.DrawTriangles(srcs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, shader.shader, nil, skipMipmap)
 }
 
 // Vertex represents a vertex passed to DrawTriangles.

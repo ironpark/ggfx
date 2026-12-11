@@ -94,7 +94,8 @@ type Options struct {
 	ColorSpace color.ColorSpace
 
 	// SingleThread makes the caller's goroutine run the graphics commands, instead of a thread
-	// of the renderer's own. The browser always runs them so.
+	// of the renderer's own. The browser always runs them so: Init ignores a false SingleThread
+	// there.
 	SingleThread bool
 
 	// MainThread runs a function on the OS main thread and returns when it has run. Metal sets
@@ -124,12 +125,13 @@ func Init(o *Options) error {
 		return err
 	}
 	options = *o
+	options.SingleThread = o.SingleThread || forceSingleThread
 	if g != nil {
 		setDriver(g)
 	}
 	library.Store(int32(lib))
 
-	if !o.SingleThread {
+	if !options.SingleThread {
 		graphicscommand.SetOSThreadAsRenderThread()
 		ctx, cancel := context.WithCancel(context.Background())
 		stopRenderThread = cancel
@@ -234,8 +236,8 @@ func Library() GraphicsLibrary {
 	return GraphicsLibrary(library.Load())
 }
 
-// DriverImplementation returns the active graphics driver implementation ("go" or "zig"),
-// or "" before Init.
+// DriverImplementation returns the active graphics driver implementation: "go", "zig", or
+// "remote" for the remote driver; or "" before Init.
 func DriverImplementation() string {
 	if v, ok := driverImpl.Load().(string); ok {
 		return v
@@ -301,6 +303,15 @@ func Flush(present bool) error {
 	}
 	runPostFlushHooks()
 	return nil
+}
+
+// CheckOutsideFrame panics if a frame is open, naming op, prefixed with its package, as the
+// operation that must be called outside one. An operation calls it before any of its effects, so
+// that a misplaced call leaves nothing half done.
+func CheckOutsideFrame(op string) {
+	if inFrame.Load() {
+		panic(op + " is called inside a frame")
+	}
 }
 
 // DrainDisposals flushes queued disposals synchronously on the render thread without running Trim

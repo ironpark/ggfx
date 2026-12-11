@@ -12,7 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build (darwin && !ios) || windows || (linux && !android)
+
 package rendertest_test
+
+// The build constraint is main_test.go's: the remote test needs its TestMain, which records in
+// the child process, and a device of the platform's driver to replay on and to check that the
+// child made none of (gpuDriverUsed).
 
 import (
 	"bytes"
@@ -127,6 +133,9 @@ func recordRemote(path string) error {
 		return err
 	}
 	defer host.Terminate()
+	if impl := host.DriverImplementation(); impl != "remote" {
+		return fmt.Errorf("rendertest: DriverImplementation() = %q for the remote driver, want %q", impl, "remote")
+	}
 	s, err := host.NewSurface(host.RemoteTarget{}, false)
 	if err != nil {
 		return err

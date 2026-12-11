@@ -19,7 +19,6 @@ package rendertest_test
 import (
 	"github.com/ironpark/ggfx/host"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl"
-	"github.com/ironpark/ggfx/internal/graphicsdriver/zigdriver"
 	etesting "github.com/ironpark/ggfx/internal/testing"
 )
 
@@ -46,7 +45,7 @@ func initDriver() error {
 // gpuDriverUsed returns the name of a platform driver the process made a device of, if any.
 func gpuDriverUsed() string {
 	switch {
-	case zigdriver.DeviceCreated():
+	case zigDeviceCreated():
 		return "Zig"
 	case opengl.Created():
 		return "OpenGL"

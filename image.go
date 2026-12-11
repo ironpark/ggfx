@@ -37,7 +37,17 @@ type Image struct {
 	addr     *Image
 	image    *render.Image
 	original *Image
-	bounds   image.Rectangle
+
+	// geom is an original image's bounds. It is valid only when the image is not a sub-image.
+	// [Image.SetOrigin] replaces it with a new snapshot, so that a reader gets the bounds whole
+	// without a lock, and each snapshot is an origin generation of the image.
+	geom atomic.Pointer[imageGeometry]
+
+	// bounds is a sub-image's region, in the coordinates of its original image's origin
+	// generation originGeom. Both are valid only when the image is a sub-image and never change
+	// until [Image.Recycle].
+	bounds     image.Rectangle
+	originGeom *imageGeometry
 
 	// subImageCache is a cache for sub-images.
 	// subImageCache is valid only when the image is not a sub-image.
@@ -92,19 +102,41 @@ func (i *Image) isSubImage() bool {
 	return i.original != nil
 }
 
+// imageGeometry is an immutable snapshot of an original image's bounds: an origin generation.
+// [Image.SetOrigin] publishes a new one, even for an origin used before, and a sub-image keeps the
+// one it was made under.
+type imageGeometry struct {
+	bounds image.Rectangle
+}
+
+func newImageGeometry(bounds image.Rectangle) *imageGeometry {
+	return &imageGeometry{bounds: bounds}
+}
+
+// geometry returns the image's bounds and the origin of its *render.Image, the Min of its
+// original image's bounds, from one snapshot.
+//
+// geometry panics if the image is disposed, or if it is a sub-image made before the last
+// [Image.SetOrigin] of its original image: its coordinates are of an origin the image no longer
+// has, and would address pixels outside the image, of other images sharing its texture.
+func (i *Image) geometry() (bounds image.Rectangle, origin image.Point) {
+	if i.isDisposed() {
+		panic("ggfx: the image is already disposed")
+	}
+	if i.isSubImage() {
+		if i.original.geom.Load() != i.originGeom {
+			panic("ggfx: the sub-image is used after SetOrigin was called on its original image; make a new sub-image instead")
+		}
+		return i.bounds, i.originGeom.bounds.Min
+	}
+	b := i.geom.Load().bounds
+	return b, b.Min
+}
+
 // adjustPosition converts the position in the *Image coordinate to the *render.Image coordinate.
 func (i *Image) adjustPosition(x, y int) (int, int) {
-	if i.isSubImage() {
-		or := i.original.Bounds()
-		x -= or.Min.X
-		y -= or.Min.Y
-		return x, y
-	}
-
-	r := i.Bounds()
-	x -= r.Min.X
-	y -= r.Min.Y
-	return x, y
+	_, origin := i.geometry()
+	return x - origin.X, y - origin.Y
 }
 
 // positionOffsetF32 returns the offset that converts a position in the *Image coordinate to
@@ -112,29 +144,25 @@ func (i *Image) adjustPosition(x, y int) (int, int) {
 //
 // The offset is the negated origin, so adding it to x equals x - origin exactly.
 func (i *Image) positionOffsetF32() (float32, float32) {
-	if i.isSubImage() {
-		or := i.original.Bounds()
-		return -float32(or.Min.X), -float32(or.Min.Y)
-	}
-
-	r := i.Bounds()
-	return -float32(r.Min.X), -float32(r.Min.Y)
+	_, origin := i.geometry()
+	return -float32(origin.X), -float32(origin.Y)
 }
 
+// adjustedBounds returns the image's bounds in the *render.Image coordinate.
 func (i *Image) adjustedBounds() image.Rectangle {
-	b := i.Bounds()
-	x, y := i.adjustPosition(b.Min.X, b.Min.Y)
-	return image.Rect(x, y, x+b.Dx(), y+b.Dy())
+	b, origin := i.geometry()
+	return b.Sub(origin)
 }
 
 // Bounds returns the bounds of the image.
 //
 // Bounds implements the standard image.Image's Bounds.
+//
+// Bounds panics if the image is disposed, or if it is a sub-image made before the last
+// [Image.SetOrigin] of its original image.
 func (i *Image) Bounds() image.Rectangle {
-	if i.isDisposed() {
-		panic("ggfx: the image is already disposed")
-	}
-	return i.bounds
+	b, _ := i.geometry()
+	return b
 }
 
 // SetOrigin moves the image's logical origin to origin while preserving its
@@ -143,8 +171,15 @@ func (i *Image) Bounds() image.Rectangle {
 //
 // SetOrigin is intended for reusing a pooled offscreen image at different
 // coordinates without allocating a new GPU texture. It must only be called on
-// a non-disposed original image (not a sub-image) when no sub-images derived
-// from it are still in use.
+// a non-disposed original image (not a sub-image); it panics otherwise.
+//
+// A call that changes the origin invalidates every sub-image made from the image before it,
+// including those of [Image.RecyclableSubImage]: any later use of one of them but
+// [Image.Recycle] panics, even after the origin is set back. Make new sub-images after SetOrigin.
+// Reading the bounds is safe while SetOrigin runs on another goroutine, and the region a use
+// draws to, writes or reads never leaves the image. Positions a caller computed for one origin
+// are still taken in whichever origin the use sees, so a use racing SetOrigin is the caller's
+// to avoid.
 func (i *Image) SetOrigin(origin image.Point) {
 	i.copyCheck()
 	if i.isDisposed() {
@@ -153,14 +188,20 @@ func (i *Image) SetOrigin(origin image.Point) {
 	if i.isSubImage() {
 		panic("ggfx: SetOrigin cannot be called on a sub-image")
 	}
-	if i.bounds.Min == origin {
+	if i.geom.Load().bounds.Min == origin {
 		return
 	}
+	// The pending work was recorded in the current origin's coordinates.
 	i.flushPending()
+
 	i.subImageCacheM.Lock()
+	defer i.subImageCacheM.Unlock()
+	b := i.geom.Load().bounds
+	if b.Min == origin {
+		return
+	}
 	clear(i.subImageCache)
-	i.bounds = i.bounds.Sub(i.bounds.Min).Add(origin)
-	i.subImageCacheM.Unlock()
+	i.geom.Store(newImageGeometry(b.Sub(b.Min).Add(origin)))
 }
 
 // CanBeSource reports whether the image can be the source of a draw, such as the image given to
@@ -294,7 +335,8 @@ func init() {
 				return cur
 			}
 			width, height := img.Size()
-			i := &Image{image: img, bounds: image.Rect(0, 0, width, height)}
+			i := &Image{image: img}
+			i.geom.Store(newImageGeometry(image.Rect(0, 0, width, height)))
 			i.addr = i
 			return i
 		},
@@ -329,7 +371,7 @@ func newImage(bounds image.Rectangle, imageType atlas.ImageType, format PixelFor
 	} else {
 		i.image = render.NewImageWithFormat(width, height, imageType, graphicsdriver.PixelFormat(format))
 	}
-	i.bounds = bounds
+	i.geom.Store(newImageGeometry(bounds))
 	i.addr = i
 	return i
 }

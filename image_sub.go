@@ -41,6 +41,9 @@ var theImagePool = pool.Pool[*Image]{
 //
 // Successive uses of multiple various regions as rendering destination is still efficient
 // when all the underlying images are the same, but some platforms like browsers might not work efficiently.
+//
+// A sub-image is valid until [Image.SetOrigin] moves its original image's origin: any later use
+// of it panics.
 func (i *Image) SubImage(r image.Rectangle) image.Image {
 	i.copyCheck()
 	if i.isDisposed() {
@@ -51,12 +54,6 @@ func (i *Image) SubImage(r image.Rectangle) image.Image {
 		return i.original.SubImage(r.Intersect(i.Bounds()))
 	}
 
-	r = r.Intersect(i.Bounds())
-	// Need to check Empty explicitly. See the standard image package implementations.
-	if r.Empty() {
-		r = image.Rectangle{}
-	}
-
 	i.subImageCacheM.Lock()
 	defer i.subImageCacheM.Unlock()
 
@@ -64,6 +61,16 @@ func (i *Image) SubImage(r image.Rectangle) image.Image {
 	// Recheck this.
 	if i.isDisposed() {
 		return nil
+	}
+
+	// The region and the origin generation the sub-image is stamped with are of one snapshot,
+	// taken under subImageCacheM as SetOrigin replaces it, so that the cache holds sub-images of
+	// the current generation alone.
+	g := i.geom.Load()
+	r = r.Intersect(g.bounds)
+	// Need to check Empty explicitly. See the standard image package implementations.
+	if r.Empty() {
+		r = image.Rectangle{}
 	}
 
 	if img, ok := i.subImageCache[r]; ok {
@@ -84,6 +91,7 @@ func (i *Image) SubImage(r image.Rectangle) image.Image {
 	img := &Image{}
 	img.image = i.image
 	img.bounds = r
+	img.originGeom = g
 	img.original = i
 	img.addr = img
 
@@ -105,7 +113,9 @@ func (i *Image) SubImage(r image.Rectangle) image.Image {
 // Unlike [Image.SubImage], the returned sub-image is not cached internally.
 // The caller is responsible for managing the lifecycle of the returned image.
 //
-// If the image is disposed, RecyclableSubImage panics.
+// If the image is disposed, RecyclableSubImage panics. Like one of [Image.SubImage], the returned
+// sub-image is valid until [Image.SetOrigin] moves its original image's origin, but it can still
+// be recycled then.
 func (i *Image) RecyclableSubImage(r image.Rectangle) *Image {
 	i.copyCheck()
 	if i.isDisposed() {
@@ -116,7 +126,8 @@ func (i *Image) RecyclableSubImage(r image.Rectangle) *Image {
 		return i.original.RecyclableSubImage(r.Intersect(i.Bounds()))
 	}
 
-	r = r.Intersect(i.Bounds())
+	g := i.geom.Load()
+	r = r.Intersect(g.bounds)
 	// Need to check Empty explicitly. See the standard image package implementations.
 	if r.Empty() {
 		r = image.Rectangle{}
@@ -125,6 +136,7 @@ func (i *Image) RecyclableSubImage(r image.Rectangle) *Image {
 	img := theImagePool.Get()
 	img.image = i.image
 	img.bounds = r
+	img.originGeom = g
 	img.original = i
 	img.addr = img
 	img.recyclable = true
@@ -148,6 +160,7 @@ func (i *Image) Recycle() {
 	i.image = nil
 	i.original = nil
 	i.bounds = image.Rectangle{}
+	i.originGeom = nil
 	clear(i.subImageCache)
 	i.subImageGCLastTick = 0
 	i.atime.Store(0)

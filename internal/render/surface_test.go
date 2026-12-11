@@ -16,7 +16,9 @@ package render
 
 import (
 	"errors"
+	"fmt"
 	"image"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -539,19 +541,27 @@ func (s *trackingDisposeSurface) Dispose() {
 }
 
 func TestSurfaceDisposeSync(t *testing.T) {
-	// TestMain runs inside an open frame. Calling DisposeSync inside a frame must panic.
+	// TestMain runs inside an open frame. Calling DisposeSync inside a frame must panic before
+	// it has any effect: the surface, its screen, and the screen's pixels are all kept.
 	surfInFrame := &trackingDisposeSurface{}
 	sInFrame := &Surface{surface: surfInFrame}
+	scrInFrame := mustScreen(t, sInFrame, 16, 16)
+	scrInFrame.Fill(0, 1, 0, 1, image.Rect(0, 0, 16, 16))
 	func() {
 		defer func() {
 			r := recover()
 			if r == nil {
 				t.Fatalf("DisposeSync inside frame: expected panic, got none")
 			}
+			if !strings.Contains(fmt.Sprint(r), "DisposeSync is called inside a frame") {
+				t.Fatalf("DisposeSync inside frame: unexpected panic %q", fmt.Sprint(r))
+			}
 		}()
 		_ = sInFrame.DisposeSync()
 	}()
-	// Clean up the surface that was queued by Dispose before DrainDisposals panicked.
+	if sInFrame.surface == nil || sInFrame.screen != scrInFrame {
+		t.Fatalf("DisposeSync inside frame released the surface or its screen before it panicked")
+	}
 	if err := EndFrame(); err != nil {
 		t.Fatalf("EndFrame: %v", err)
 	}
@@ -561,7 +571,16 @@ func TestSurfaceDisposeSync(t *testing.T) {
 		}
 	}()
 	if err := DrainDisposals(); err != nil {
-		t.Fatalf("DrainDisposals cleanup: %v", err)
+		t.Fatalf("DrainDisposals: %v", err)
+	}
+	if got := surfInFrame.disposed.Load(); got != 0 {
+		t.Fatalf("surfInFrame.disposed = %d after a panicking DisposeSync, want 0", got)
+	}
+	if got, want := scrInFrame.ReadPixel(3, 3), [4]byte{0, 0xff, 0, 0xff}; got != want {
+		t.Fatalf("screen pixel after a panicking DisposeSync = %v, want %v", got, want)
+	}
+	if err := sInFrame.DisposeSync(); err != nil {
+		t.Fatalf("DisposeSync between frames: %v", err)
 	}
 	if got := surfInFrame.disposed.Load(); got != 1 {
 		t.Fatalf("surfInFrame.disposed = %d, want 1", got)

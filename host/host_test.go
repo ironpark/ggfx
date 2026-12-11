@@ -709,19 +709,36 @@ func TestDisposeSyncBeforeFirstFrameSubprocess(t *testing.T) {
 		t.Fatalf("Screen(32, 32) = (%v, %v), want non-nil, true", scr, ok)
 	}
 
-	// 3. Calling DisposeSync inside a frame must panic.
+	// 3. Calling DisposeSync inside a frame must panic before it has any effect: the screen and
+	// the work pending on it are kept.
+	var p vector.Path
+	p.MoveTo(2, 2)
+	p.LineTo(30, 2)
+	p.LineTo(30, 30)
+	p.Close()
+	vector.FillPath(scr, &p, nil, &vector.DrawPathOptions{AntiAlias: true})
+	hooks := bridge.Image[*ggfx.Image]()
+	if hooks.Pending(scr) == nil {
+		t.Fatal("expected pending vector paths on the screen before DisposeSync")
+	}
 	func() {
 		defer func() {
 			r := recover()
 			if r == nil {
 				t.Fatalf("DisposeSync inside frame: expected panic, got none")
 			}
-			if !strings.Contains(fmt.Sprint(r), "inFrame must be false in DrainDisposals") {
+			if !strings.Contains(fmt.Sprint(r), "host: Surface.DisposeSync is called inside a frame") {
 				t.Fatalf("DisposeSync inside frame: unexpected panic %q", fmt.Sprint(r))
 			}
 		}()
 		_ = s2.DisposeSync()
 	}()
+	if hooks.Pending(scr) == nil {
+		t.Fatal("DisposeSync inside frame discarded the screen's pending work before it panicked")
+	}
+	if again, ok := f.Screen(s2, 32, 32); !ok || again != scr {
+		t.Fatalf("Screen after a panicking DisposeSync = (%p, %v), want the same screen %p", again, ok, scr)
+	}
 
 	if err := f.End(); err != nil {
 		t.Fatalf("End: %v", err)
@@ -1118,6 +1135,61 @@ func TestTerminateInFrameDiscardsPendingPathsSubprocess(t *testing.T) {
 	if err := render.DrawExternally(nil, nil); err == nil {
 		t.Fatal("DrawExternally after Terminate succeeded, want error")
 	}
+}
+
+// TestEndAfterTerminateInFrame verifies that a frame open when Terminate is called still ends
+// with Frame.End, as a deferred End does, which returns the error of a frame ended after
+// Terminate rather than panicking as an End outside a frame; and that the frame is then over.
+func TestEndAfterTerminateInFrame(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	runSubprocess(t, "lifecycle", "TestEndAfterTerminateInFrameSubprocess")
+}
+
+func TestEndAfterTerminateInFrameSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := host.Init(&host.Options{GraphicsLibrary: host.GraphicsLibraryOpenGL}); err != nil {
+		t.Skipf("OpenGL driver unavailable: %v", err)
+	}
+	if err := setupGLContextIfNeeded(); err != nil {
+		_ = host.Terminate()
+		t.Skipf("headless OpenGL context unavailable: %v", err)
+	}
+	f, err := host.BeginFrame()
+	if err != nil {
+		_ = host.Terminate()
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	if err := host.Terminate(); err != nil {
+		t.Fatalf("Terminate mid-frame: %v", err)
+	}
+
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Fatalf("End after Terminate panicked: %v", r)
+			}
+		}()
+		err := f.End()
+		if err == nil || !strings.Contains(err.Error(), "after Terminate") {
+			t.Fatalf("End after Terminate = %v, want the error of a frame ended after Terminate", err)
+		}
+	}()
+
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "End is called outside a frame") {
+				t.Fatalf("second End after Terminate: panic %v, want one of an End outside a frame", r)
+			}
+		}()
+		_ = f.End()
+	}()
 }
 
 // TestTrimReclaimsCommandPools verifies §3 end-to-end through host.Trim:

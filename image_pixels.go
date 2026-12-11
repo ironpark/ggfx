@@ -199,15 +199,16 @@ func (i *Image) at(x, y int) (r, g, b, a byte) {
 	if i.isDisposed() {
 		return 0, 0, 0, 0
 	}
-	if !image.Pt(x, y).In(i.Bounds()) {
+	// One snapshot of the geometry gives both the bounds checked and the position read.
+	bounds, origin := i.geometry()
+	if !image.Pt(x, y).In(bounds) {
 		return 0, 0, 0, 0
 	}
 
 	i.flushPending()
 	i.updateAccessTime()
 
-	x, y = i.adjustPosition(x, y)
-	pix := i.image.ReadPixel(x, y)
+	pix := i.image.ReadPixel(x-origin.X, y-origin.Y)
 	if i.image.Format() == graphicsdriver.PixelFormatA8 {
 		return pix[0], pix[0], pix[0], pix[0]
 	}
@@ -233,7 +234,8 @@ func (i *Image) Set(x, y int, clr color.Color) {
 	if i.isDisposed() {
 		return
 	}
-	if !image.Pt(x, y).In(i.Bounds()) {
+	bounds, origin := i.geometry()
+	if !image.Pt(x, y).In(bounds) {
 		return
 	}
 
@@ -241,7 +243,7 @@ func (i *Image) Set(x, y int, clr color.Color) {
 	i.updateAccessTime()
 
 	cr, cg, cb, ca := clr.RGBA()
-	i.setPixel(x, y, byte(cr>>8), byte(cg>>8), byte(cb>>8), byte(ca>>8))
+	i.setPixel(x-origin.X, y-origin.Y, byte(cr>>8), byte(cg>>8), byte(cb>>8), byte(ca>>8))
 }
 
 // SetRGBA64 sets the color at (x, y).
@@ -255,22 +257,20 @@ func (i *Image) SetRGBA64(x, y int, c color.RGBA64) {
 	if i.isDisposed() {
 		return
 	}
-	if !image.Pt(x, y).In(i.Bounds()) {
+	bounds, origin := i.geometry()
+	if !image.Pt(x, y).In(bounds) {
 		return
 	}
 
 	i.flushPending()
 	i.updateAccessTime()
 
-	i.setPixel(x, y, byte(c.R>>8), byte(c.G>>8), byte(c.B>>8), byte(c.A>>8))
+	i.setPixel(x-origin.X, y-origin.Y, byte(c.R>>8), byte(c.G>>8), byte(c.B>>8), byte(c.A>>8))
 }
 
-func (i *Image) setPixel(x, y int, r, g, b, a byte) {
-	if i.isSubImage() {
-		i = i.original
-	}
-
-	dx, dy := i.adjustPosition(x, y)
+// setPixel writes the pixel at (dx, dy) in the *render.Image coordinate, which a sub-image shares
+// with its original image.
+func (i *Image) setPixel(dx, dy int, r, g, b, a byte) {
 	if i.image.Format() == graphicsdriver.PixelFormatA8 {
 		i.image.WritePixel(dx, dy, [4]byte{a})
 		return

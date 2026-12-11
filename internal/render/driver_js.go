@@ -22,6 +22,12 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl"
 )
 
+// forceSingleThread reports whether the graphics commands always run on the goroutine that
+// flushes them, whatever Options.SingleThread says. The browser has one thread, and WebGL is
+// driven from the JavaScript event loop's callbacks, which must not wait on a goroutine of the
+// renderer's own.
+const forceSingleThread = true
+
 // newGraphicsDriverFor returns no driver for WebGL: newGraphicsDriverForSurface creates it, with
 // the canvas the first surface is made for.
 func newGraphicsDriverFor(lib GraphicsLibrary, o *Options) (graphicsdriver.Graphics, error) {

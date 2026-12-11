@@ -82,7 +82,8 @@ type Options struct {
 	ColorSpace ColorSpace
 
 	// SingleThread runs the graphics commands on the goroutine that flushes them, instead of on
-	// a thread of the renderer's own. The browser always runs them so.
+	// a thread of the renderer's own. The browser always runs them so, whatever SingleThread
+	// says.
 	//
 	// In SingleThread mode every operation that executes graphics commands—including [BeginFrame],
 	// [Flush], [Trim], [Terminate], [Surface.DisposeSync], and [ggfx.Image] pixel reads
@@ -131,9 +132,13 @@ func toRenderColorSpace(colorSpace ColorSpace) ecolor.ColorSpace {
 // context the commands draw to. Nothing is rendered after it.
 //
 // Terminate is idempotent: calling it before [Init] or more than once returns nil.
+//
+// Terminate may be called inside a frame: it ends the frame's rendering, and the frame's
+// [Frame.End], such as a deferred one, then returns an error instead of rendering it.
 func Terminate() error {
+	// The active frame stays active for its End, which returns render.EndFrame's error of a
+	// frame ended after Terminate.
 	discardFrameScreens()
-	activeFrameID = 0
 	return render.Terminate()
 }
 
@@ -262,7 +267,7 @@ func slicesContains(screens []*ggfx.Image, target *ggfx.Image) bool {
 	return false
 }
 
-// End ends the frame.
+// End ends the frame. After [Terminate], it returns an error.
 func (f Frame) End() error {
 	if f.id == 0 || f.id != activeFrameID {
 		panic("host: End is called outside a frame")

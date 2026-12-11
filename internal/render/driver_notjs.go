@@ -22,6 +22,11 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
+// forceSingleThread reports whether the graphics commands always run on the goroutine that
+// flushes them, whatever Options.SingleThread says. Outside the browser, Init can start a render
+// thread.
+const forceSingleThread = false
+
 // newGraphicsDriverForSurface is not called outside the browser, where Init creates the driver.
 func newGraphicsDriverForSurface(desc graphicsdriver.SurfaceDescriptor, o *Options) (graphicsdriver.Graphics, error) {
 	return nil, errors.New("render: Init created no graphics driver")

@@ -208,12 +208,13 @@ func (s *Surface) Dispose() {
 
 // DisposeSync deallocates the screen, releases s, and waits until GPU surface disposal has
 // completed on the render thread before returning. It must be called outside a frame (panics
-// between [BeginFrame] and [Frame.End]) and does not invoke [Options.MainThread], making it safe
+// between [BeginFrame] and [Frame.End], before it has any effect) and does not invoke [Options.MainThread], making it safe
 // as a teardown barrier before destroying a native window or surface (such as a Wayland
 // wl_surface or EGLSurface).
 //
 // In [Options.SingleThread] mode, DisposeSync must be called on the renderer's thread.
 func (s *Surface) DisposeSync() error {
+	render.CheckOutsideFrame("host: Surface.DisposeSync")
 	if s.screen != nil {
 		bridge.Image[*ggfx.Image]().DiscardPending(s.screen)
 		s.screen = nil
