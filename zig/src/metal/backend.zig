@@ -88,6 +88,62 @@ const depth_clear_msl =
     \\
 ;
 
+// Render-pass pixel upload and texture copy shaders. Executing WritePixels and kept-swapchain
+// copies through MTLRenderCommandEncoder instead of MTLBlitCommandEncoder avoids initializing
+// Apple Silicon AGX's separate ~212 MB Blit/Compute kernel shmem pool while keeping .private
+// texture compression and exact GPU command ordering.
+const blit_render_msl =
+    \\#include <metal_stdlib>
+    \\using namespace metal;
+    \\struct GgfxUploadParams {
+    \\    float4 ndc_rect;
+    \\    uint2  origin;
+    \\    uint   bpr;
+    \\    uint   byte_off;
+    \\};
+    \\vertex float4 ggfx_upload_vs(uint vid [[vertex_id]], constant GgfxUploadParams& p [[buffer(1)]]) {
+    \\    float x = (vid & 1u) ? p.ndc_rect.z : p.ndc_rect.x;
+    \\    float y = (vid & 2u) ? p.ndc_rect.w : p.ndc_rect.y;
+    \\    return float4(x, y, 0.0f, 1.0f);
+    \\}
+    \\fragment float4 ggfx_upload_rgba8_fs(
+    \\    float4 pos [[position]],
+    \\    const device uchar* src [[buffer(0)]],
+    \\    constant GgfxUploadParams& p [[buffer(1)]]
+    \\) {
+    \\    uint x = uint(pos.x) - p.origin.x;
+    \\    uint y = uint(pos.y) - p.origin.y;
+    \\    uint off = p.byte_off + y * p.bpr + x * 4u;
+    \\    return float4(src[off], src[off + 1u], src[off + 2u], src[off + 3u]) * (1.0f / 255.0f);
+    \\}
+    \\fragment float4 ggfx_upload_r8_fs(
+    \\    float4 pos [[position]],
+    \\    const device uchar* src [[buffer(0)]],
+    \\    constant GgfxUploadParams& p [[buffer(1)]]
+    \\) {
+    \\    uint x = uint(pos.x) - p.origin.x;
+    \\    uint y = uint(pos.y) - p.origin.y;
+    \\    uint off = p.byte_off + y * p.bpr + x;
+    \\    return float4(float(src[off]) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f);
+    \\}
+    \\vertex float4 ggfx_tex_copy_vs(uint vid [[vertex_id]]) {
+    \\    float2 pos = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);
+    \\    return float4(pos, 0.0f, 1.0f);
+    \\}
+    \\fragment float4 ggfx_tex_copy_fs(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {
+    \\    return src.read(uint2(pos.xy));
+    \\}
+    \\
+;
+
+const UploadParams = extern struct {
+    ndc_rect: [4]f32,
+    origin_x: u32,
+    origin_y: u32,
+    bpr: u32,
+    byte_off: u32,
+};
+
 const DepthStencilKey = struct {
     compare: mtl.CompareFunction = .always,
     write: bool = false,
@@ -235,6 +291,10 @@ pub const Backend = struct {
     depth_clear_pipelines: [3]mtl.RenderPipelineState = @splat(.{}),
     quad_lib: mtl.Library = .{},
     quad_vs: mtl.Function = .{},
+    blit_render_lib: mtl.Library = .{},
+    upload_rgba8_rps: mtl.RenderPipelineState = .{},
+    upload_r8_rps: mtl.RenderPipelineState = .{},
+    tex_copy_bgra8_rps: mtl.RenderPipelineState = .{},
 
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(pipeline.Shader) = .{},
@@ -446,6 +506,22 @@ pub const Backend = struct {
         if (!self.quad_lib.isNull()) {
             self.quad_lib.release();
             self.quad_lib = .{};
+        }
+        if (!self.tex_copy_bgra8_rps.isNull()) {
+            self.tex_copy_bgra8_rps.release();
+            self.tex_copy_bgra8_rps = .{};
+        }
+        if (!self.upload_r8_rps.isNull()) {
+            self.upload_r8_rps.release();
+            self.upload_r8_rps = .{};
+        }
+        if (!self.upload_rgba8_rps.isNull()) {
+            self.upload_rgba8_rps.release();
+            self.upload_rgba8_rps = .{};
+        }
+        if (!self.blit_render_lib.isNull()) {
+            self.blit_render_lib.release();
+            self.blit_render_lib = .{};
         }
 
         // 7. Release all live surfaces.
@@ -1111,7 +1187,6 @@ pub const Backend = struct {
 
         // Zero-copy fast path: payload already resides in the GPU-mapped shared upload arena.
         if (self.sharedPayloadOffset(payload)) |base_off| {
-            const bce = try self.ensureBlitCommandEncoder(diag);
             if (!self.device.has_unified_memory) {
                 var min_off: usize = std.math.maxInt(usize);
                 var max_end: usize = 0;
@@ -1126,16 +1201,13 @@ pub const Backend = struct {
                     self.shared_upload_buf.didModifyRange(min_off, max_end - min_off);
                 }
             }
-            for (regions) |r| {
-                if (r.payload_len == 0) continue;
-                copyRegionToTexture(bce, self.shared_upload_buf, base_off + r.payload_offset, bpp, row_pitch_align, r.rect, img.texture);
-            }
+            try self.uploadRegionsViaRenderPass(img, self.shared_upload_buf, base_off, true, regions, bpp, row_pitch_align, diag);
             self.uploaded_bytes += total_raw;
             return;
         }
 
-        // Fallback staging path: copy into per-frame upload ring buffer, sharing the active blit encoder.
-        const bce = try self.ensureBlitCommandEncoder(diag);
+        // Fallback staging path: copy into per-frame upload ring buffer, then unpack via render pass.
+        try self.ensureCommandBuffer();
         const alloc = self.ring.uploadSpace(self.gpa, total_aligned) catch {
             diag.print("metal: writePixels uploadSpace({d}) failed", .{total_aligned});
             return error.OutOfMemory;
@@ -1155,40 +1227,158 @@ pub const Backend = struct {
         }
         alloc.buf.didModifyRange(alloc.offset, total_aligned);
 
-        o = alloc.offset;
-        for (regions) |r| {
-            if (r.payload_len == 0) continue;
-            copyRegionToTexture(bce, alloc.buf, o, bpp, row_pitch_align, r.rect, img.texture);
-            o += buffers.alignUploadOffset(r.payload_len);
-        }
-
+        try self.uploadRegionsViaRenderPass(img, alloc.buf, alloc.offset, false, regions, bpp, row_pitch_align, diag);
         self.uploaded_bytes += total_raw;
     }
 
-    /// Blits pixels for `rect` from `buf` at `offset` into `texture`.
-    fn copyRegionToTexture(
-        bce: mtl.BlitCommandEncoder,
+    fn uploadRegionsViaRenderPass(
+        self: *Backend,
+        img: *const Image,
         buf: mtl.Buffer,
-        offset: usize,
+        base_off: usize,
+        use_region_payload_offset: bool,
+        regions: []align(4) const abi.PixelsRegion,
         bpp: u32,
         row_pitch_align: u32,
-        rect: abi.Rect,
-        texture: mtl.Texture,
-    ) void {
-        const dx: u32 = @intCast(rect.x1 - rect.x0);
-        const dy: u32 = @intCast(rect.y1 - rect.y0);
-        const bpr: usize = @intCast(pixel_regions.rowPitch(dx, bpp, row_pitch_align));
-        bce.copyFromBuffer(
-            buf,
-            offset,
-            bpr,
-            0, // Apple Metal 2D texture spec: sourceBytesPerImage must be 0.
-            .{ .width = dx, .height = dy, .depth = 1 },
-            texture,
-            0,
-            0,
-            .{ .x = @intCast(rect.x0), .y = @intCast(rect.y0), .z = 0 },
-        );
+        diag: *Diag,
+    ) Error!void {
+        const rps = try self.getOrCreateUploadPipeline(img.format, diag);
+
+        self.flushBlitCommandEncoderIfNeeded();
+        self.flushRenderCommandEncoderIfNeeded();
+        const cb = try self.encoderCommandBuffer();
+
+        var load_action: mtl.LoadAction = .load;
+        if (regions.len == 1) {
+            const r = regions[0].rect;
+            if (r.x0 == 0 and r.y0 == 0 and
+                r.x1 == @as(i32, @intCast(img.internal_width)) and
+                r.y1 == @as(i32, @intCast(img.internal_height)))
+            {
+                load_action = .dont_care;
+            }
+        }
+
+        const rce = self.reusable_rpd.beginEncoder(cb, img.texture, load_action, .{});
+        if (rce.isNull()) {
+            diag.set("metal: renderCommandEncoderWithDescriptor(writePixels) returned nil");
+            return error.Internal;
+        }
+        defer rce.endEncoding();
+
+        const iw: f32 = @floatFromInt(img.internal_width);
+        const ih: f32 = @floatFromInt(img.internal_height);
+        rce.setViewport(.{
+            .origin_x = 0,
+            .origin_y = 0,
+            .width = @floatFromInt(img.internal_width),
+            .height = @floatFromInt(img.internal_height),
+            .znear = 0.0,
+            .zfar = 1.0,
+        });
+        rce.setRenderPipelineState(rps);
+        rce.setCullMode(.none);
+
+        var bound_buf_off: usize = std.math.maxInt(usize);
+        var staging_off: usize = base_off;
+        for (regions) |r| {
+            if (r.payload_len == 0) continue;
+            const raw_off: usize = if (use_region_payload_offset) base_off + r.payload_offset else staging_off;
+            if (!use_region_payload_offset) {
+                staging_off += buffers.alignUploadOffset(r.payload_len);
+            }
+            const dx: u32 = @intCast(r.rect.x1 - r.rect.x0);
+            const dy: u32 = @intCast(r.rect.y1 - r.rect.y0);
+            if (dx == 0 or dy == 0) continue;
+
+            const aligned_off = raw_off & ~@as(usize, 15);
+            const byte_off: u32 = @intCast(raw_off - aligned_off);
+            if (aligned_off != bound_buf_off) {
+                rce.setFragmentBuffer(buf, aligned_off, 0);
+                bound_buf_off = aligned_off;
+            }
+
+            const bpr: u32 = @intCast(pixel_regions.rowPitch(dx, bpp, row_pitch_align));
+            const x0f: f32 = @floatFromInt(r.rect.x0);
+            const y0f: f32 = @floatFromInt(r.rect.y0);
+            const x1f: f32 = @floatFromInt(r.rect.x1);
+            const y1f: f32 = @floatFromInt(r.rect.y1);
+            const params = UploadParams{
+                .ndc_rect = .{
+                    (2.0 * x0f) / iw - 1.0,
+                    1.0 - (2.0 * y0f) / ih,
+                    (2.0 * x1f) / iw - 1.0,
+                    1.0 - (2.0 * y1f) / ih,
+                },
+                .origin_x = @intCast(r.rect.x0),
+                .origin_y = @intCast(r.rect.y0),
+                .bpr = bpr,
+                .byte_off = byte_off,
+            };
+            rce.setVertexBytes(&params, @sizeOf(UploadParams), 1);
+            rce.setFragmentBytes(&params, @sizeOf(UploadParams), 1);
+            rce.setScissorRect(.{
+                .x = @intCast(r.rect.x0),
+                .y = @intCast(r.rect.y0),
+                .width = dx,
+                .height = dy,
+            });
+            rce.drawPrimitives(.triangle_strip, 0, 4);
+        }
+    }
+
+    pub fn copyTextureRegions(
+        self: *Backend,
+        cb: mtl.CommandBuffer,
+        src: mtl.Texture,
+        dst: mtl.Texture,
+        dst_w: u32,
+        dst_h: u32,
+        copies: []const abi.Rect,
+    ) Error!void {
+        var diag = Diag.init(null, 0);
+        const rps = try self.getOrCreateTexCopyPipeline(&diag);
+
+        const wi: i32 = @intCast(dst_w);
+        const hi: i32 = @intCast(dst_h);
+        var load_action: mtl.LoadAction = .load;
+        if (copies.len == 1) {
+            const c = copies[0];
+            if (c.x0 <= 0 and c.y0 <= 0 and c.x1 >= wi and c.y1 >= hi) {
+                load_action = .dont_care;
+            }
+        }
+
+        const rce = self.reusable_rpd.beginEncoder(cb, dst, load_action, .{});
+        if (rce.isNull()) return error.Internal;
+        defer rce.endEncoding();
+
+        rce.setViewport(.{
+            .origin_x = 0,
+            .origin_y = 0,
+            .width = @floatFromInt(dst_w),
+            .height = @floatFromInt(dst_h),
+            .znear = 0.0,
+            .zfar = 1.0,
+        });
+        rce.setRenderPipelineState(rps);
+        rce.setCullMode(.none);
+        rce.setFragmentTexture(src, 0);
+
+        for (copies) |raw| {
+            const x0 = @max(raw.x0, 0);
+            const y0 = @max(raw.y0, 0);
+            const x1 = @min(raw.x1, wi);
+            const y1 = @min(raw.y1, hi);
+            if (x1 <= x0 or y1 <= y0) continue;
+            rce.setScissorRect(.{
+                .x = @intCast(x0),
+                .y = @intCast(y0),
+                .width = @intCast(x1 - x0),
+                .height = @intCast(y1 - y0),
+            });
+            rce.drawPrimitives(.triangle, 0, 3);
+        }
     }
 
     pub fn drawTriangles(self: *Backend, dc: *const replayer.DrawCall, diag: *Diag) Error!void {
@@ -2150,6 +2340,49 @@ pub const Backend = struct {
         self.quad_lib = lib;
         self.quad_vs = vs;
         return vs;
+    }
+
+    fn ensureBlitRenderLib(self: *Backend, diag: *Diag) Error!mtl.Library {
+        if (!self.blit_render_lib.isNull()) return self.blit_render_lib;
+        const lib = try self.device.newLibraryWithSource(blit_render_msl, diag);
+        self.blit_render_lib = lib;
+        return lib;
+    }
+
+    fn getOrCreateUploadPipeline(self: *Backend, fmt: abi.PixelFormat, diag: *Diag) Error!mtl.RenderPipelineState {
+        const slot = switch (fmt) {
+            .rgba8 => &self.upload_rgba8_rps,
+            .a8 => &self.upload_r8_rps,
+        };
+        if (!slot.isNull()) return slot.*;
+        const lib = try self.ensureBlitRenderLib(diag);
+        const vs = try lib.newFunctionWithName("ggfx_upload_vs", diag);
+        defer vs.release();
+        const fs_name: []const u8 = switch (fmt) {
+            .rgba8 => "ggfx_upload_rgba8_fs",
+            .a8 => "ggfx_upload_r8_fs",
+        };
+        const fs = try lib.newFunctionWithName(fs_name, diag);
+        defer fs.release();
+        const pix: mtl.PixelFormat = switch (fmt) {
+            .rgba8 => .rgba8_unorm,
+            .a8 => .r8_unorm,
+        };
+        const rps = try self.device.newColorCopyPipelineState(vs, fs, pix, diag);
+        slot.* = rps;
+        return rps;
+    }
+
+    fn getOrCreateTexCopyPipeline(self: *Backend, diag: *Diag) Error!mtl.RenderPipelineState {
+        if (!self.tex_copy_bgra8_rps.isNull()) return self.tex_copy_bgra8_rps;
+        const lib = try self.ensureBlitRenderLib(diag);
+        const vs = try lib.newFunctionWithName("ggfx_tex_copy_vs", diag);
+        defer vs.release();
+        const fs = try lib.newFunctionWithName("ggfx_tex_copy_fs", diag);
+        defer fs.release();
+        const rps = try self.device.newColorCopyPipelineState(vs, fs, .bgra8_unorm, diag);
+        self.tex_copy_bgra8_rps = rps;
+        return rps;
     }
 
     fn bindUserUniforms(self: *Backend, user_bytes: []const u8, bind_vertex: bool, diag: *Diag) Error!void {

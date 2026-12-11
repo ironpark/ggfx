@@ -406,29 +406,7 @@ pub const Surface = struct {
         if (copies.len > 0) {
             backend_ctx.flushRenderCommandEncoderIfNeeded();
             const cb = try backend_ctx.encoderCommandBuffer();
-            const bce = cb.blitCommandEncoder();
-            if (bce.isNull()) return error.Internal;
-            const wi: i32 = @intCast(tex_w);
-            const hi: i32 = @intCast(tex_h);
-            for (copies) |raw| {
-                const x0 = @max(raw.x0, 0);
-                const y0 = @max(raw.y0, 0);
-                const x1 = @min(raw.x1, wi);
-                const y1 = @min(raw.y1, hi);
-                if (x1 <= x0 or y1 <= y0) continue;
-                const origin = mtl.Origin{
-                    .x = @intCast(x0),
-                    .y = @intCast(y0),
-                    .z = 0,
-                };
-                const size = mtl.Size{
-                    .width = @intCast(x1 - x0),
-                    .height = @intCast(y1 - y0),
-                    .depth = 1,
-                };
-                bce.copyFromTexture(src_last, 0, 0, origin, size, tex, 0, 0, origin);
-            }
-            bce.endEncoding();
+            try backend_ctx.copyTextureRegions(cb, src_last, tex, tex_w, tex_h, copies);
             self.encoded_cb_gen = backend_ctx.cb_gen;
             self.cleared_cb_gen = backend_ctx.cb_gen;
         }

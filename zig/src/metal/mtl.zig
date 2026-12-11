@@ -523,6 +523,45 @@ pub const Device = struct {
         return .{ .id = rps };
     }
 
+    pub fn newColorCopyPipelineState(
+        self: Device,
+        vs: Function,
+        fs: Function,
+        pix: PixelFormat,
+        diag: *Diag,
+    ) Error!RenderPipelineState {
+        const rt = objc.get();
+        const rpd = objc.send(*const fn (Class, Sel) callconv(.c) Id)(rt.classes.MTLRenderPipelineDescriptor, rt.sels.new);
+        if (rpd == null) {
+            diag.set("metal: failed to allocate MTLRenderPipelineDescriptor for color copy");
+            return error.OutOfMemory;
+        }
+        defer objc.release(rpd);
+
+        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setVertexFunction, vs.id);
+        objc.send(*const fn (Id, Sel, Id) callconv(.c) void)(rpd, rt.sels.setFragmentFunction, fs.id);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(rpd, rt.sels.setDepthAttachmentPixelFormat, @backingInt(PixelFormat.invalid));
+
+        const attachments = objc.send(*const fn (Id, Sel) callconv(.c) Id)(rpd, rt.sels.colorAttachments);
+        const att0 = objc.send(*const fn (Id, Sel, usize) callconv(.c) Id)(attachments, rt.sels.objectAtIndexedSubscript, 0);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setPixelFormat, @backingInt(pix));
+        objc.send(*const fn (Id, Sel, u8) callconv(.c) void)(att0, rt.sels.setBlendingEnabled, 0);
+        objc.send(*const fn (Id, Sel, usize) callconv(.c) void)(att0, rt.sels.setWriteMask, color_write_mask_all);
+
+        var ns_err: Id = null;
+        const rps = objc.send(*const fn (Id, Sel, Id, *Id) callconv(.c) Id)(
+            self.id,
+            rt.sels.newRenderPipelineStateWithDescriptor_error,
+            rpd,
+            &ns_err,
+        );
+        if (rps == null) {
+            diag.print("metal: newRenderPipelineStateWithDescriptor (color copy) failed: {s}", .{objc.nsErrorDescription(ns_err)});
+            return error.ShaderCompile;
+        }
+        return .{ .id = rps };
+    }
+
     pub fn newDepthStencilState(
         self: Device,
         compare: CompareFunction,
