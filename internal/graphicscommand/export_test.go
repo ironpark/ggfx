@@ -73,7 +73,7 @@ func NewCommandQueueManagerForTesting() *commandQueueManager {
 }
 
 func (c *commandQueueManager) EnqueueDrawTrianglesForTesting(dst *Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, dstRegion image.Rectangle, shader *Shader) {
-	c.enqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*Image{}, vertices, indices, blend, graphicsdriver.RenderState{}, dstRegion, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
+	c.enqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*Image{}, vertices, indices, blend, graphicsdriver.RenderState{}, dstRegion, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil, false)
 }
 
 func (c *commandQueueManager) FlushSyncForTesting(driver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {

@@ -38,8 +38,8 @@ type Image struct {
 	depth          bool
 
 	// invalidated mirrors state == proxyFailed for readers off the render thread (see
-	// IsInvalidated). It is set only by markFailed, on the render thread, and never cleared:
-	// a failed proxy never becomes live again.
+	// IsInvalidated). It is set only by markFailed (directly or through markContentLost), on the
+	// render thread, and never cleared: a failed proxy never becomes live again.
 	invalidated atomic.Bool
 
 	// format is the format of the image's pixels, and of the pixels of WritePixels and ReadPixels.
@@ -88,9 +88,25 @@ func (i *Image) markFailed() {
 	i.invalidated.Store(true)
 }
 
-// IsInvalidated reports whether i's driver image failed to be created, or its creation was
-// rolled back with a failed batch, so i can never be drawn to or read again and must be
-// replaced. It is safe to call from any goroutine.
+// markContentLost invalidates i, whose driver image is live but no longer holds what the commands
+// queued for it say: a content-defining command for it (see writePixelsCommand and
+// DrawTrianglesOrInvalidate) did not take effect. Its driver image is released, and i becomes
+// failed like a proxy whose creation failed, so every later access reports an error instead of
+// drawing stale or blank pixels. It must be called on the render thread with a live driver.
+func (i *Image) markContentLost() {
+	if i.state != proxyLive {
+		return
+	}
+	if i.image != nil {
+		i.image.Dispose()
+	}
+	i.markFailed()
+}
+
+// IsInvalidated reports whether i's driver image failed to be created, its creation was rolled
+// back with a failed batch, or its content was lost because a content-defining command for it
+// did not take effect, so i can never be drawn to or read again and must be replaced. It is safe
+// to call from any goroutine.
 func (i *Image) IsInvalidated() bool {
 	return i.invalidated.Load()
 }
@@ -307,7 +323,23 @@ func (i *Image) InternalSize() (int, int) {
 //
 // If the source image is not specified, i.e., the first element of srcs is nil, the
 // elements for the source image position are passed as they are.
+//
+// If the draw cannot run, for example because its shader or a source failed, it is skipped and
+// the flush reports the error; i keeps its other content.
 func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	i.drawTriangles(srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms, false)
+}
+
+// DrawTrianglesOrInvalidate is DrawTriangles for a draw that defines content the caller relies on,
+// such as an atlas copying images between pages or clearing a region it hands out: if the draw
+// does not take effect (it is skipped, the driver rejects it, or a transactional driver rolls back
+// its batch), i is invalidated (see IsInvalidated) rather than left looking valid with stale or
+// blank pixels.
+func (i *Image) DrawTrianglesOrInvalidate(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	i.drawTriangles(srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms, true)
+}
+
+func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32, invalidateOnLoss bool) {
 	for _, src := range srcs {
 		if src == nil {
 			continue
@@ -319,14 +351,28 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	}
 	i.flushBufferedWritePixels()
 
-	for k, src := range srcs {
-		if src != nil {
-			src.touch(srcRegions[k])
-		}
-	}
+	touchSources(srcs, srcRegions, shader)
 	i.touch(dstRegion)
 
-	theCommandQueueManager.enqueueDrawTrianglesCommand(i, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
+	theCommandQueueManager.enqueueDrawTrianglesCommand(i, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms, invalidateOnLoss)
+}
+
+// touchSources records the reads of a draw with shader from srcs. A shader that is not
+// region-bounded (see NewRegionBoundedShader) may read anywhere on its source textures, as
+// src0_unsafe_at and textureLoad can, so the whole of each source is recorded as read; otherwise
+// only its region, widened for filtering.
+func touchSources(srcs [graphics.ShaderSrcImageCount]*Image, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader) {
+	bounded := shader != nil && shader.regionBounded
+	for k, src := range srcs {
+		if src == nil {
+			continue
+		}
+		if bounded {
+			src.touch(srcRegions[k])
+		} else {
+			src.touch(image.Rectangle{})
+		}
+	}
 }
 
 // DrawQuads draws axis-aligned quads via index-free instanced rendering (falling back transparently
@@ -346,11 +392,7 @@ func (i *Image) DrawQuads(srcs [graphics.ShaderSrcImageCount]*Image, quads []gra
 	}
 	i.flushBufferedWritePixels()
 
-	for k, src := range srcs {
-		if src != nil {
-			src.touch(srcRegions[k])
-		}
-	}
+	touchSources(srcs, srcRegions, shader)
 	i.touch(dstRegion)
 
 	theCommandQueueManager.enqueueDrawQuadsCommand(i, srcs, quads, blend, dstRegion, srcRegions, shader, uniforms)

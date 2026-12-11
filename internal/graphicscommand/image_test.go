@@ -36,7 +36,7 @@ func init() {
 	if err != nil {
 		panic(fmt.Sprintf("graphicscommand: compiling the nearest shader failed: %v", err))
 	}
-	nearestFilterShader = graphicscommand.NewShader(ir, "")
+	nearestFilterShader = graphicscommand.NewRegionBoundedShader(ir, "")
 }
 
 func TestMain(m *testing.M) {

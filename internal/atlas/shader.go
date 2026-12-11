@@ -27,11 +27,21 @@ import (
 // Shader is a compiled program and the lifetime of its GPU shader: the command queue's shader is made
 // at the first draw and disposed with the queue's order kept outside a frame. The uniform layout is
 // the program's.
+//
+// A GPU shader whose creation the driver rejected, or rolled back with a failed batch, is made anew
+// at the next draw after the failure is known, so a transient failure does not stick to the
+// program, the built-in shaders shared by every image included. A draw enqueued with the failed one
+// is skipped with an error, and a rejection that persists makes one per flush.
 type Shader struct {
 	ir      *shader.Program
 	shader  *graphicscommand.Shader
 	name    string
 	cleanup runtime.Cleanup
+
+	// regionBounded reports whether the program reads its sources only within the regions of a
+	// draw, or a pixel past them, as the built-in filter shaders do (see
+	// graphicscommand.NewRegionBoundedShader).
+	regionBounded bool
 }
 
 func NewShader(ir *shader.Program, name string) *Shader {
@@ -52,11 +62,22 @@ func (s *Shader) Is3D() bool {
 	return s != nil && s.ir != nil && s.ir.Is3D
 }
 
+// ensureShader returns the command queue's shader, making it if there is none yet or the one there
+// is failed. The caller must hold backendsM.
 func (s *Shader) ensureShader() *graphicscommand.Shader {
 	if s.shader != nil {
-		return s.shader
+		if !s.shader.IsFailed() {
+			return s.shader
+		}
+		// A failed shader holds no driver resource: drop it, and its cleanup, for a new one.
+		s.cleanup.Stop()
+		s.shader = nil
 	}
-	s.shader = graphicscommand.NewShader(s.ir, s.name)
+	if s.regionBounded {
+		s.shader = graphicscommand.NewRegionBoundedShader(s.ir, s.name)
+	} else {
+		s.shader = graphicscommand.NewShader(s.ir, s.name)
+	}
 	// The cleanup argument must not refer to s, or s would never be collected.
 	s.cleanup = runtime.AddCleanup(s, func(internalShader *graphicscommand.Shader) {
 		// A function from cleanup must not be blocked, but disposing operation can be blocked.
@@ -110,5 +131,9 @@ func newBuiltinShader(src []byte, name string) *Shader {
 	if err != nil {
 		panic(fmt.Errorf("atlas: compiling the %s shader failed: %w", name, err))
 	}
-	return NewShader(ir, name)
+	s := NewShader(ir, name)
+	// The vertices of a draw with a built-in shader map into the source region given with it, and
+	// the linear filter reads at most a pixel past it.
+	s.regionBounded = true
+	return s
 }

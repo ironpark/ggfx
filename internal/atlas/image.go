@@ -162,6 +162,26 @@ type backend struct {
 	sparseSince int64
 }
 
+// failed reports whether b's texture failed: the driver rejected or rolled back its creation, or
+// its content was lost because a copy or write the atlas relies on did not take effect (see
+// graphicscommand.Image.IsInvalidated). A failed backend never recovers, as its images' pixels are
+// gone and the atlas has no other copy of them:
+//   - nothing new is put on it, so new images go to a fresh page (see allocatePlacement);
+//   - no image is moved off or within it, which would make a lost image look valid with blank
+//     pixels; the images stay, report IsInvalidated, and a draw, write or read using them is
+//     skipped with an error the flush (or ReadPixels) returns, until they are deallocated, and the
+//     backend with the last of them.
+func (b *backend) failed() bool {
+	return b.backendImage != nil && b.backendImage.IsInvalidated()
+}
+
+// sharesLiveTexture reports whether i and src are on one live backend texture, which a draw from
+// src to i must not be. Images on a failed backend are exempt: they are never moved apart (see
+// backend.failed), and a draw between them is skipped with an error anyway.
+func sharesLiveTexture(i, src *Image) bool {
+	return i.backend.backendImage == src.backend.backendImage && !i.backend.failed()
+}
+
 func (b *backend) tryAlloc(width, height int) (*packing.Node, bool) {
 	if b.page == nil {
 		return nil, false
@@ -177,7 +197,8 @@ func (b *backend) tryAlloc(width, height int) (*packing.Node, bool) {
 		return n, true
 	}
 
-	// Extend the image. A page is never a screen.
+	// Extend the image. A page is never a screen. Should the new texture or the copy to it fail,
+	// the page fails with it (see backend.failed): its images are lost, and say so.
 	newImg := graphicscommand.NewImageWithFormat(pageW, pageH, b.format, "")
 	clearImage(newImg, image.Rect(0, 0, pageW, pageH))
 	src := b.backendImage
@@ -207,6 +228,10 @@ type blitRegion struct {
 // enqueueBlitRegion copies a single rectangle from src to dst via BlendCopy with
 // NearestFilterShader. graphicscommand.(*Image).DrawTriangles flushes buffered WritePixels on
 // both src and dst prior to the draw and records region hazards on both.
+//
+// The copy moves images the atlas has already recorded at their new place, so it is enqueued with
+// DrawTrianglesOrInvalidate: if it does not take effect, dst fails (see backend.failed) instead of
+// holding blank images that look valid.
 func enqueueBlitRegion(dst, src *graphicscommand.Image, r blitRegion) {
 	if r.w <= 0 || r.h <= 0 {
 		return
@@ -226,7 +251,7 @@ func enqueueBlitRegion(dst, src *graphicscommand.Image, r blitRegion) {
 	)
 	dr := image.Rect(r.dst.X, r.dst.Y, r.dst.X+r.w, r.dst.Y+r.h)
 	sr := image.Rect(r.src.X, r.src.Y, r.src.X+r.w, r.src.Y+r.h)
-	dst.DrawTriangles(
+	dst.DrawTrianglesOrInvalidate(
 		[graphics.ShaderSrcImageCount]*graphicscommand.Image{src},
 		vs[:],
 		graphics.QuadIndices(),
@@ -284,7 +309,8 @@ func enqueueBlitRegions(dst, src *graphicscommand.Image, regions []blitRegion) {
 	if count == 0 {
 		return
 	}
-	dst.DrawTriangles(
+	// As in enqueueBlitRegion, dst fails if the copy does not take effect.
+	dst.DrawTrianglesOrInvalidate(
 		[graphics.ShaderSrcImageCount]*graphicscommand.Image{src},
 		vs,
 		indicesForQuads(count),
@@ -298,17 +324,19 @@ func enqueueBlitRegions(dst, src *graphicscommand.Image, regions []blitRegion) {
 }
 
 func (b *backend) clear(region image.Rectangle) {
-	if b.backendImage == nil {
+	if b.backendImage == nil || b.failed() {
 		return
 	}
 	clearImage(b.backendImage, region)
 }
 
+// clearImage clears region of dst, which the atlas then relies on being transparent, as the
+// padding of the images it puts there: dst fails if the clear does not take effect.
 func clearImage(dst *graphicscommand.Image, region image.Rectangle) {
 	vs := make([]float32, 4*graphics.VertexFloatCount)
 	graphics.QuadVerticesFromDstAndSrc(vs, float32(region.Min.X), float32(region.Min.Y), float32(region.Max.X), float32(region.Max.Y), 0, 0, 0, 0, 0, 0, 0, 0)
 	is := graphics.QuadIndices()
-	dst.DrawTriangles([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendClear, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{}, clearShader().ensureShader(), nil)
+	dst.DrawTrianglesOrInvalidate([graphics.ShaderSrcImageCount]*graphicscommand.Image{}, vs, is, graphicsdriver.BlendClear, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{}, clearShader().ensureShader(), nil)
 }
 
 var (
@@ -481,7 +509,8 @@ func (i *Image) ensureIsolatedFromSource(backends []*backend) {
 		return
 	}
 
-	if !i.isOnAtlas() {
+	if !i.isOnAtlas() || i.backend.failed() {
+		// An image on a failed backend stays there (see backend.failed).
 		return
 	}
 
@@ -510,7 +539,8 @@ func (i *Image) putOnSourceBackend() {
 		return
 	}
 
-	if i.isOnSourceBackend() {
+	if i.isOnSourceBackend() || i.backend.failed() {
+		// An image on a failed backend stays there (see backend.failed).
 		return
 	}
 
@@ -598,7 +628,7 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	for _, src := range srcs {
 		// Compare i and source images after ensuring i is not on an atlas, or
 		// i and a source image might share the same atlas even though i != src.
-		if src != nil && i.backend.backendImage == src.backend.backendImage {
+		if src != nil && sharesLiveTexture(i, src) {
 			panic("atlas: Image.DrawTriangles: source must be different from the receiver")
 		}
 	}
@@ -1095,9 +1125,10 @@ func (i *Image) allocateScreen() {
 	i.backendCreatedInThisFrame = true
 }
 
-// IsInvalidated reports whether i's backend image failed to be created, or its creation was
-// rolled back with a failed command batch, so i can never be drawn to or presented and must be
-// replaced. An image without a backend yet is not invalidated.
+// IsInvalidated reports whether i's backend failed (see backend.failed): its image failed to be
+// created, its creation was rolled back with a failed command batch, or its content was lost, so
+// i's pixels are gone, it can never be drawn to, read or presented, and it must be replaced. An
+// image without a backend yet is not invalidated.
 func (i *Image) IsInvalidated() bool {
 	backendsM.Lock()
 	defer backendsM.Unlock()
@@ -1215,9 +1246,10 @@ func (i *Image) allocatePlacement(forbiddenBackends []*backend, asSource bool, f
 		return b, nil
 	}
 
-	// Pass 1: try existing free space on any eligible page without extending it.
+	// Pass 1: try existing free space on any eligible page without extending it. A failed page
+	// takes no image (see backend.failed).
 	for _, b := range theBackends {
-		if b.page == nil || b.source != asSource || b.format != format || slices.Contains(forbiddenBackends, b) {
+		if b.page == nil || b.source != asSource || b.format != format || b.failed() || slices.Contains(forbiddenBackends, b) {
 			continue
 		}
 		if n := b.page.AllocNoExtend(wp, hp); n != nil {
@@ -1227,7 +1259,7 @@ func (i *Image) allocatePlacement(forbiddenBackends []*backend, asSource bool, f
 
 	// Pass 2: no eligible page had free space; extend an eligible page if possible.
 	for _, b := range theBackends {
-		if b.page == nil || b.source != asSource || b.format != format || slices.Contains(forbiddenBackends, b) {
+		if b.page == nil || b.source != asSource || b.format != format || b.failed() || slices.Contains(forbiddenBackends, b) {
 			continue
 		}
 		if n, ok := b.tryAlloc(wp, hp); ok {

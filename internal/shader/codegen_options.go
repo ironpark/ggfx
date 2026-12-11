@@ -27,9 +27,22 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
+// imageLoadPolicy returns the ImageLoad bounds check policy for a shader. A trusted shader's
+// textureLoad stays unchecked, keeping the cost of a check (a size query and a compare or clamp
+// per load) out of local shaders. An untrusted shader (CompileUntrusted) gets checked, the safest
+// policy the backend honors.
+func imageLoadPolicy(untrusted bool, checked backend.BoundsCheckPolicy) backend.BoundsCheckPolicy {
+	if untrusted {
+		return checked
+	}
+	return backend.BoundsCheckUnchecked
+}
+
 // mslOptions maps the shader's resource bindings to Metal buffer and texture indices, and selects
-// the one entry point to write.
-func mslOptions(textureCount int, stage ir.ShaderStage, entryPoint string) msl.Options {
+// the one entry point to write. An untrusted shader's image loads return zero out of bounds: naga
+// compares the coordinates as unsigned against get_width and get_height, and the level against
+// get_num_mip_levels, before reading.
+func mslOptions(textureCount int, stage ir.ShaderStage, entryPoint string, untrusted bool) msl.Options {
 	index := func(i int) *uint8 {
 		n := uint8(i)
 		return &n
@@ -46,7 +59,7 @@ func mslOptions(textureCount int, stage ir.ShaderStage, entryPoint string) msl.O
 	o.BoundsCheckPolicies = backend.BoundsCheckPolicies{
 		Index:        backend.BoundsCheckReadZeroSkipWrite,
 		Buffer:       backend.BoundsCheckReadZeroSkipWrite,
-		ImageLoad:    backend.BoundsCheckUnchecked,
+		ImageLoad:    imageLoadPolicy(untrusted, backend.BoundsCheckReadZeroSkipWrite),
 		BindingArray: backend.BoundsCheckReadZeroSkipWrite,
 	}
 	o.PerEntryPointMap = map[string]msl.EntryPointResources{
@@ -57,6 +70,9 @@ func mslOptions(textureCount int, stage ir.ShaderStage, entryPoint string) msl.O
 }
 
 // hlslOptions maps the shader's resource bindings to HLSL registers and selects the entry point.
+// It takes no untrusted bit: naga's HLSL writer emits no code for any ImageLoad policy, since
+// Direct3D defines an out-of-bounds Load to return zero, so trusted and untrusted shaders
+// translate the same.
 func hlslOptions(textureCount int, stage ir.ShaderStage, entryPoint string, version uint32) (hlsl.Options, error) {
 	if version == 0 {
 		version = 50
@@ -81,7 +97,18 @@ func hlslOptions(textureCount int, stage ir.ShaderStage, entryPoint string, vers
 }
 
 // glslOptions returns the options to translate entryPoint of the shader to GLSL.
-func glslOptions(stage ir.ShaderStage, entryPoint string, target graphicsdriver.ShaderTarget) (glsl.Options, error) {
+//
+// An untrusted shader's image loads are clamped into bounds (Restrict) only on desktop GLSL 4.30
+// and later. naga's checks query the texture's level count with textureQueryLevels, which GLSL ES
+// lacks (naga refuses to translate) and desktop GLSL below 4.30 has only through
+// GL_ARB_texture_query_levels, an extension a 3.30 context need not provide. Below 4.30,
+// and so for the GLSL 3.30 and GLSL ES 3.00 targets the OpenGL driver uses, the loads stay
+// unchecked, as wgpu-hal does: an out-of-range texelFetch there gives an undefined value unless
+// the context is robust.
+//
+// ReadZeroSkipWrite is not used: naga's GLSL writer compares signed coordinates against
+// textureSize with no lower bound, so a negative coordinate would pass its check.
+func glslOptions(stage ir.ShaderStage, entryPoint string, target graphicsdriver.ShaderTarget, untrusted bool) (glsl.Options, error) {
 	var version glsl.Version
 	switch target.Language {
 	case graphicsdriver.ShaderLanguageGLSL:
@@ -105,7 +132,8 @@ func glslOptions(stage ir.ShaderStage, entryPoint string, target graphicsdriver.
 	o.EntryPoint = &backend.EntryPointSelector{Stage: stage, Name: entryPoint}
 	// The projection matrix the driver sets already maps to OpenGL's clip space.
 	o.SkipAdjustCoordinateSpace = true
-	o.BoundsCheckPolicies.ImageLoad = backend.BoundsCheckUnchecked
+	canCheck := !version.ES && int(version.Major)*100+int(version.Minor) >= 430
+	o.BoundsCheckPolicies.ImageLoad = imageLoadPolicy(untrusted && canCheck, backend.BoundsCheckRestrict)
 	return o, nil
 }
 
@@ -117,8 +145,10 @@ func glslTextureName(i int) string {
 }
 
 // spirvOptions maps the shader's resource bindings into Vulkan descriptor set 0 and selects
-// the entry point for SPIR-V 1.0 output.
-func spirvOptions(textureCount int, stage ir.ShaderStage, entryPoint string, version uint32) (spirv.Options, error) {
+// the entry point for SPIR-V 1.0 output. An untrusted shader's image loads return zero out of
+// bounds: naga branches around OpImageFetch on OpULessThan checks of the level against
+// OpImageQueryLevels and of the coordinates against OpImageQuerySizeLod.
+func spirvOptions(textureCount int, stage ir.ShaderStage, entryPoint string, version uint32, untrusted bool) (spirv.Options, error) {
 	if version == 0 {
 		version = 10
 	}
@@ -150,7 +180,7 @@ func spirvOptions(textureCount int, stage ir.ShaderStage, entryPoint string, ver
 	o.BoundsCheckPolicies = backend.BoundsCheckPolicies{
 		Index:        backend.BoundsCheckReadZeroSkipWrite,
 		Buffer:       backend.BoundsCheckReadZeroSkipWrite,
-		ImageLoad:    backend.BoundsCheckUnchecked,
+		ImageLoad:    imageLoadPolicy(untrusted, backend.BoundsCheckReadZeroSkipWrite),
 		BindingArray: backend.BoundsCheckReadZeroSkipWrite,
 	}
 	o.EntryPoint = &backend.EntryPointSelector{Stage: stage, Name: entryPoint}

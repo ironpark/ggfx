@@ -56,11 +56,12 @@ var (
 )
 
 // VertexStage translates the vertex stage for p to target. For 2D shaders, results are cached
-// per (TextureCount, target) and shared by every program with the same TextureCount. For 3D
-// shaders, p's own vertex stage is translated directly.
+// per (TextureCount, target) and shared by every program with the same TextureCount: the 2D
+// vertex stage is the prelude's own, trusted code, whatever compiled p. For 3D shaders, p's own
+// vertex stage is translated directly, bounds-checked if p is untrusted.
 func (p *Program) VertexStage(target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
 	if p.Is3D {
-		return translate(p.Module, p.TextureCount, ir.StageVertex, VertexEntryPoint, target)
+		return translate(p.Module, p.TextureCount, ir.StageVertex, VertexEntryPoint, target, p.untrusted)
 	}
 	return vertexStage(p.TextureCount, target)
 }
@@ -75,7 +76,7 @@ func vertexStage(textureCount int, target graphicsdriver.ShaderTarget) (graphics
 			if err != nil {
 				return graphicsdriver.ShaderStageCode{}, err
 			}
-			return translate(vp.Module, textureCount, ir.StageVertex, VertexEntryPoint, target)
+			return translate(vp.Module, textureCount, ir.StageVertex, VertexEntryPoint, target, false)
 		})
 		vertexStages[key] = f
 	}
@@ -83,15 +84,18 @@ func vertexStage(textureCount int, target graphicsdriver.ShaderTarget) (graphics
 	return f()
 }
 
-// FragmentStage translates p's fragment stage to target.
+// FragmentStage translates p's fragment stage to target, bounds-checking its image loads if p is
+// untrusted.
 func (p *Program) FragmentStage(target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
-	return translate(p.Module, p.TextureCount, ir.StageFragment, FragmentEntryPoint, target)
+	return translate(p.Module, p.TextureCount, ir.StageFragment, FragmentEntryPoint, target, p.untrusted)
 }
 
-func translate(module *ir.Module, textureCount int, stage ir.ShaderStage, entryPoint string, target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
+// translate writes entryPoint of module for target. untrusted selects bounds-checked image loads
+// where the backend can check them; see the option builders in codegen_options.go.
+func translate(module *ir.Module, textureCount int, stage ir.ShaderStage, entryPoint string, target graphicsdriver.ShaderTarget, untrusted bool) (graphicsdriver.ShaderStageCode, error) {
 	switch target.Language {
 	case graphicsdriver.ShaderLanguageMSL:
-		src, info, err := msl.Compile(module, mslOptions(textureCount, stage, entryPoint))
+		src, info, err := msl.Compile(module, mslOptions(textureCount, stage, entryPoint, untrusted))
 		if err != nil {
 			return graphicsdriver.ShaderStageCode{}, fmt.Errorf("shader: translating %s to MSL failed: %w", entryPoint, err)
 		}
@@ -115,7 +119,7 @@ func translate(module *ir.Module, textureCount int, stage ir.ShaderStage, entryP
 		}, nil
 
 	case graphicsdriver.ShaderLanguageGLSL, graphicsdriver.ShaderLanguageGLSLES:
-		o, err := glslOptions(stage, entryPoint, target)
+		o, err := glslOptions(stage, entryPoint, target, untrusted)
 		if err != nil {
 			return graphicsdriver.ShaderStageCode{}, err
 		}
@@ -153,7 +157,7 @@ func translate(module *ir.Module, textureCount int, stage ir.ShaderStage, entryP
 		}, nil
 
 	case graphicsdriver.ShaderLanguageSPIRV:
-		o, err := spirvOptions(textureCount, stage, entryPoint, target.Version)
+		o, err := spirvOptions(textureCount, stage, entryPoint, target.Version, untrusted)
 		if err != nil {
 			return graphicsdriver.ShaderStageCode{}, err
 		}

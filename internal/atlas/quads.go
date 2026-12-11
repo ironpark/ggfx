@@ -102,7 +102,7 @@ func (i *Image) drawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 	clear(backends)
 
 	for _, src := range srcs {
-		if i.backend.backendImage == src.backend.backendImage {
+		if sharesLiveTexture(i, src) {
 			panic("atlas: Image.DrawQuads: source must be different from the receiver")
 		}
 	}
@@ -194,7 +194,7 @@ func (i *Image) drawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 	backends := [1]*backend{src.backend}
 	i.ensureIsolatedFromSource(backends[:])
 
-	if i.backend.backendImage == src.backend.backendImage {
+	if sharesLiveTexture(i, src) {
 		panic("atlas: Image.DrawQuad: source must be different from the receiver")
 	}
 
@@ -247,7 +247,7 @@ func (i *Image) drawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 	clear(backends)
 
 	for _, src := range srcs {
-		if i.backend.backendImage == src.backend.backendImage {
+		if sharesLiveTexture(i, src) {
 			panic("atlas: Image.DrawQuadInstances: source must be different from the receiver")
 		}
 	}

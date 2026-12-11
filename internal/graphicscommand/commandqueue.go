@@ -124,6 +124,11 @@ type commandQueue struct {
 	flushBorrowed func(graphicsdriver.Graphics) error
 	flushErr      error
 	runFlushFunc  func()
+
+	// flushBatchFailed reports whether the last flushWithBorrowed failed as a whole: its Begin or
+	// End failed, or a terminal error stopped it. Errors of single commands, which the batch runs
+	// without, do not count.
+	flushBatchFailed bool
 }
 
 // growSlice ensures s has room for add more elements. When growing, it steps geometrically (2x)
@@ -222,6 +227,12 @@ func mustUseDifferentVertexBuffer(nextNumVertexFloats int) bool {
 
 // EnqueueDrawTrianglesCommand enqueues a drawing-image command.
 func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	q.enqueueDrawTriangles(dst, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms, false)
+}
+
+// enqueueDrawTriangles enqueues a drawing-image command. invalidateOnLoss makes dst invalidated if
+// the draw does not take effect (see Image.DrawTrianglesOrInvalidate).
+func (q *commandQueue) enqueueDrawTriangles(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32, invalidateOnLoss bool) {
 	if len(vertices) > maxVertexFloatCount {
 		panic(fmt.Sprintf("graphicscommand: len(vertices) must equal to or less than %d but was %d", maxVertexFloatCount, len(vertices)))
 	}
@@ -257,7 +268,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 
 	// Most draws that merge are told so by what the uniforms are made from, without making them.
 	if last != nil && sameUser && q.sameRegionsAsLast(shader, dstRegion, srcRegions) {
-		q.mergeIntoLast(last, len(vertices), len(indices), dstRegion)
+		q.mergeIntoLast(last, len(vertices), len(indices), dstRegion, invalidateOnLoss)
 		return
 	}
 	q.lastDstRegion = dstRegion
@@ -275,7 +286,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 
 	sameInternal := prevUniforms != nil && slices.Equal(prevUniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
 	if last != nil && sameUser && sameInternal {
-		q.mergeIntoLast(last, len(vertices), len(indices), dstRegion)
+		q.mergeIntoLast(last, len(vertices), len(indices), dstRegion, invalidateOnLoss)
 		// The merged command keeps the last command's uniforms, which are equal.
 		q.uint32sBuffer.free(uniforms)
 		return
@@ -295,6 +306,7 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 	c.uniforms = uniforms
 	c.sameInternalAsPrev = sameInternal
 	c.sameUserAsPrev = sameUser
+	c.invalidateOnLoss = invalidateOnLoss
 	c.firstCaller = ""
 	if debug.IsDebug {
 		file, line, typ := debug.FirstCaller()
@@ -441,8 +453,10 @@ func (q *commandQueue) uniformVersionsFlags(sameInternal, sameUser, flipsY bool)
 }
 
 // mergeIntoLast adds the vertices and indices appended last to last, the last command.
-func (q *commandQueue) mergeIntoLast(last *drawTrianglesCommand, vertexFloats, indices int, dstRegion image.Rectangle) {
+func (q *commandQueue) mergeIntoLast(last *drawTrianglesCommand, vertexFloats, indices int, dstRegion image.Rectangle, invalidateOnLoss bool) {
 	last.numVertexFloats += vertexFloats
+	// The merged draws run or fail as one, so dst depends on the whole command when it depends on any.
+	last.invalidateOnLoss = last.invalidateOnLoss || invalidateOnLoss
 	if r := &last.dstRegions[len(last.dstRegions)-1]; r.Region == dstRegion {
 		r.IndexCount += indices
 		return
@@ -595,13 +609,17 @@ func (q *commandQueue) runFlush() {
 	defer logger.Flush()
 
 	var priorErr error
+	var priorBatchFailed bool
 	if sync {
-		priorErr = mgr.drainAsyncErr()
+		priorErr, priorBatchFailed = mgr.drainAsyncErrState()
 	}
 
 	// Never run a borrowed body (ReadPixels buffer write or RunExternal callback) after a prior
-	// async error; settle or run the detached prefix queue so lifecycle/disposals are preserved.
-	if priorErr != nil {
+	// asynchronous batch failed as a whole; settle or run the detached prefix queue so
+	// lifecycle/disposals are preserved. A prior batch whose failed commands were only skipped
+	// does not stop it: those commands affect only their own proxies (§0.1), and their errors
+	// are still returned with the borrowed flush's.
+	if priorBatchFailed {
 		borrowed = nil
 	}
 
@@ -615,6 +633,7 @@ func (q *commandQueue) runFlush() {
 	}
 
 	var err error
+	batchFailed := true
 	if termErr != nil {
 		if q.mgr != nil {
 			_ = q.mgr.takePendingDisposals()
@@ -623,6 +642,7 @@ func (q *commandQueue) runFlush() {
 		err = joinTerminalErr(priorErr, termErr)
 	} else {
 		flushErr := q.flushWithBorrowed(driver, mode, logger, borrowed)
+		batchFailed = q.flushBatchFailed
 		err = errors.Join(priorErr, flushErr)
 		if isTerminalError(flushErr) {
 			if q.mgr != nil {
@@ -643,7 +663,7 @@ func (q *commandQueue) runFlush() {
 			return
 		}
 		if termErr == nil || !mgr.hasAsyncErr() {
-			mgr.storeAsyncErr(err)
+			mgr.storeAsyncErr(err, batchFailed || priorBatchFailed)
 		}
 	} else if mode != graphicsdriver.FlushModeIntermediate {
 		completedFrames.Add(1)
@@ -655,11 +675,15 @@ func (q *commandQueue) runFlush() {
 }
 
 // resetCommands releases commands and buffers after a flush, whether it succeeded or failed.
-// Commands at index >= executedCount did not execute and are settled according to §0.1 / §2.2(1):
+// Commands at index >= executedCount did not execute, which happens only when the batch failed as
+// a whole (Begin failed, or a terminal error stopped it; a command's own recoverable error does not
+// stop the others), and are settled according to §0.1 / §2.2(1):
 //   - unexecuted newImageCommand / newShaderCommand transition their proxy to proxyFailed;
 //   - unexecuted dispose* commands on live resources (plus unexecDisposals from earlier batches)
 //     are carried forward in pendingDisposals unless terminal is true;
 //   - unexecuted writePixelsCommand release any untaken ManagedBytes;
+//   - unexecuted content-defining commands invalidate their live destination unless terminal is
+//     true (see commandLost);
 //   - unexecuted callbackCommand complete so ordering gates cannot deadlock.
 func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCount int, unexecDisposals []command, terminal bool) {
 	if !terminal && q.mgr != nil && len(unexecDisposals) > 0 {
@@ -671,6 +695,12 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 	// Then, resetting the length by [:0] doesn't release the references.
 	for i, c := range q.commands {
 		unexecuted := i >= executedCount
+		if unexecuted && !terminal {
+			// A terminal error leaves the driver dead: nothing may be released through it.
+			if dst := contentDefiningDst(c); dst != nil {
+				dst.markContentLost()
+			}
+		}
 		switch c := c.(type) {
 		case *drawTrianglesCommand:
 			q.drawTrianglesCommandPool.put(c)
@@ -687,7 +717,7 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 			}
 		case *newShaderCommand:
 			if unexecuted && c.result != nil && c.result.state == proxyUninit {
-				c.result.state = proxyFailed
+				c.result.markFailed()
 			}
 		case *disposeImageCommand:
 			if unexecuted && !terminal && q.mgr != nil && c.target != nil && c.target.state == proxyLive {
@@ -768,7 +798,21 @@ func (q *commandQueue) flush(graphicsDriver graphicsdriver.Graphics, mode graphi
 
 // flushWithBorrowed executes any carried-over disposals, q.commands, and an optional borrowed
 // tail operation on the render thread inside a single Begin/End batch.
+//
+// Failures follow §0.1. A recoverable error of one command affects only that command and the
+// proxies that depend on it: a failed creation fails its own proxy alone, and a command whose
+// destination, sources or shader are not live is skipped without calling the driver. The batch
+// goes on with the next command, and the commands' errors are returned joined once it ends; the
+// index, vertex and quad offsets advance past a skipped draw as if it had run. Only a terminal
+// error, or a failure of Begin or End, fails the batch as a whole (see flushBatchFailed).
+//
+// A content-defining command, a write-pixels command or a draw enqueued with
+// Image.DrawTrianglesOrInvalidate, that does not take effect invalidates its destination (see
+// commandLost), so that no image is left looking valid without the content it was given. That
+// includes those of a batch a transactional driver rolled back (see settleRollback).
 func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, logger debug.FrameLogger, borrowed func(graphicsdriver.Graphics) error) (err error) {
+	q.flushBatchFailed = false
+
 	var pending []command
 	if q.mgr != nil {
 		pending = q.mgr.takePendingDisposals()
@@ -782,32 +826,32 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 	disposalExecIdx := 0
 	cmdExecIdx := 0
 	var pendingCallbacks []*callbackCommand
+	// cmdErrs are the recoverable errors of single commands, which the batch runs without.
+	var cmdErrs []error
+	// batchFailed reports whether Begin or End failed, or a terminal error stopped the batch, and
+	// endFailed whether End failed after every command had been given to the driver.
+	var batchFailed, endFailed bool
 	defer func() {
-		if err == nil {
-			// End(mode) succeeded without error: commit collected callbacks in command order.
+		terminal := isTerminalError(err)
+		q.flushBatchFailed = batchFailed || terminal
+		if !q.flushBatchFailed {
+			// The batch was submitted: commit collected callbacks in command order. Those of a
+			// failed batch are aborted by resetCommands.
 			for _, cb := range pendingCallbacks {
 				if !cb.done {
 					cb.done = true
 					cb.f(false)
 				}
 			}
-		} else {
-			// If End(mode) (or an earlier step) failed, demote any executed newImageCommand
-			// whose deferred driver image reports CreateFailed() == true; images already
-			// committed by an earlier FlushIntermediate report CreateFailed() == false and stay live.
-			for _, c := range q.commands[:cmdExecIdx] {
-				if nic, ok := c.(*newImageCommand); ok && nic.result != nil && nic.result.state == proxyLive && nic.result.image != nil {
-					if u, ok := nic.result.image.(graphicsdriver.UncommittedImage); ok && u.CreateFailed() {
-						nic.result.markFailed()
-					}
-				}
-			}
+		}
+		if err != nil && !terminal {
+			q.settleRollback(q.commands[:cmdExecIdx], endFailed, nil)
 		}
 		var unexecDisposals []command
 		if disposalExecIdx < len(pending) {
 			unexecDisposals = pending[disposalExecIdx:]
 		}
-		q.resetCommands(mode, cmdExecIdx, unexecDisposals, isTerminalError(err))
+		q.resetCommands(mode, cmdExecIdx, unexecDisposals, terminal)
 	}()
 
 	es := q.indices
@@ -820,12 +864,15 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 	q.execFlipsY = false
 
 	if err = graphicsDriver.Begin(); err != nil {
+		batchFailed = true
 		return err
 	}
 
 	defer func() {
 		// Call End even if an error causes, or the graphics driver's state might be stale (#2388).
 		if graphicsErr := graphicsDriver.End(mode); graphicsErr != nil {
+			batchFailed = true
+			endFailed = true
 			err = errors.Join(err, graphicsErr)
 		}
 	}()
@@ -835,11 +882,16 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 	verticesSent.Add(int64(len(q.vertices)/graphics.VertexFloatCount + len(q.quads)*4))
 
 	for i, c := range pending {
-		if err = c.Exec(q, graphicsDriver, 0); err != nil {
-			disposalExecIdx = i + 1
-			return err
-		}
+		e := c.Exec(q, graphicsDriver, 0)
 		disposalExecIdx = i + 1
+		if e != nil {
+			cmdErrs = append(cmdErrs, e)
+			if isTerminalError(e) {
+				batchFailed = true
+				return joinErrs(cmdErrs)
+			}
+			continue
+		}
 		if debug.IsDebug {
 			logCommand(logger, c)
 		}
@@ -886,130 +938,134 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 			nc++
 		}
 	chunkReady:
+		// A buffer the driver does not take skips the chunk's draws that read it, as their
+		// sources would be missing; the chunk's other commands still run.
+		var trianglesErr, quadsErr error
+		quadIndexOffset := ne
 		if useInstanced {
 			if 0 < ne {
-				if err = graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
-					cmdExecIdx = baseIdx
-					return err
-				}
+				trianglesErr = graphicsDriver.SetVertices(vs[:nv], es[:ne])
 				es = es[ne:]
 			}
 			if 0 < nv {
 				vs = vs[nv:]
 			}
 			if 0 < nq {
-				if err = iqd.SetQuadInstances(qs[:nq]); err != nil {
-					cmdExecIdx = baseIdx
-					return err
-				}
+				quadsErr = iqd.SetQuadInstances(qs[:nq])
 				qs = qs[nq:]
 			}
-			var indexOffset int
-			var quadOffset int
-			for i, c := range cs[:nc] {
-				if dqc, ok := c.(*drawQuadsCommand); ok {
-					err = dqc.execInstanced(q, graphicsDriver, iqd, quadOffset)
-				} else {
-					err = c.Exec(q, graphicsDriver, indexOffset)
-				}
-				if err != nil {
-					cmdExecIdx = baseIdx + i + 1
-					return err
-				}
-				if cb, ok := c.(*callbackCommand); ok {
-					pendingCallbacks = append(pendingCallbacks, cb)
-				}
-				cmdExecIdx = baseIdx + i + 1
-				if debug.IsDebug {
-					logCommand(logger, c)
-				}
-				switch c := c.(type) {
-				case *drawTrianglesCommand:
-					indexOffset += c.numIndices()
-				case *drawQuadsCommand:
-					quadOffset += c.numQuads()
-				}
+		} else if nq == 0 {
+			if 0 < ne {
+				trianglesErr = graphicsDriver.SetVertices(vs[:nv], es[:ne])
+				es = es[ne:]
+			}
+			if 0 < nv {
+				vs = vs[nv:]
 			}
 		} else {
-			if nq == 0 {
-				if 0 < ne {
-					if err = graphicsDriver.SetVertices(vs[:nv], es[:ne]); err != nil {
-						cmdExecIdx = baseIdx
-						return err
-					}
-					es = es[ne:]
-				}
-				if 0 < nv {
-					vs = vs[nv:]
-				}
+			// Fallback path for drivers without InstancedQuadDrawer: keep triangle vertices
+			// at [0..nv) so their indices stay valid without rebasing, and append expanded
+			// quad vertices after nv with generated quad indices appended after es[:ne).
+			totalV := nv + nq*4*graphics.VertexFloatCount
+			totalE := ne + nq*6
+			if cap(q.fbVertices) < totalV {
+				q.fbVertices = make([]float32, totalV)
 			} else {
-				// Fallback path for drivers without InstancedQuadDrawer: keep triangle vertices
-				// at [0..nv) so their indices stay valid without rebasing, and append expanded
-				// quad vertices after nv with generated quad indices appended after es[:ne).
-				totalV := nv + nq*4*graphics.VertexFloatCount
-				totalE := ne + nq*6
-				if cap(q.fbVertices) < totalV {
-					q.fbVertices = make([]float32, totalV)
-				} else {
-					q.fbVertices = q.fbVertices[:totalV]
-				}
-				if cap(q.fbIndices) < totalE {
-					q.fbIndices = make([]uint32, totalE)
-				} else {
-					q.fbIndices = q.fbIndices[:totalE]
-				}
-				if nv > 0 {
-					copy(q.fbVertices[:nv], vs[:nv])
-					vs = vs[nv:]
-				}
-				if ne > 0 {
-					copy(q.fbIndices[:ne], es[:ne])
-					es = es[ne:]
-				}
-				graphics.ExpandQuadInstances(q.fbVertices[nv:], qs[:nq])
-				qs = qs[nq:]
-				baseV := uint32(nv / graphics.VertexFloatCount)
-				qIdxs := q.fbIndices[ne:]
-				for k := range nq {
-					b := baseV + uint32(4*k)
-					off := 6 * k
-					qIdxs[off] = b
-					qIdxs[off+1] = b + 1
-					qIdxs[off+2] = b + 2
-					qIdxs[off+3] = b + 1
-					qIdxs[off+4] = b + 2
-					qIdxs[off+5] = b + 3
-				}
-				if err = graphicsDriver.SetVertices(q.fbVertices, q.fbIndices); err != nil {
-					cmdExecIdx = baseIdx
-					return err
-				}
+				q.fbVertices = q.fbVertices[:totalV]
 			}
-			var indexOffset int
-			quadIndexOffset := ne
-			for i, c := range cs[:nc] {
-				if dqc, ok := c.(*drawQuadsCommand); ok {
-					err = dqc.execFallback(q, graphicsDriver, quadIndexOffset)
+			if cap(q.fbIndices) < totalE {
+				q.fbIndices = make([]uint32, totalE)
+			} else {
+				q.fbIndices = q.fbIndices[:totalE]
+			}
+			if nv > 0 {
+				copy(q.fbVertices[:nv], vs[:nv])
+				vs = vs[nv:]
+			}
+			if ne > 0 {
+				copy(q.fbIndices[:ne], es[:ne])
+				es = es[ne:]
+			}
+			graphics.ExpandQuadInstances(q.fbVertices[nv:], qs[:nq])
+			qs = qs[nq:]
+			baseV := uint32(nv / graphics.VertexFloatCount)
+			qIdxs := q.fbIndices[ne:]
+			for k := range nq {
+				b := baseV + uint32(4*k)
+				off := 6 * k
+				qIdxs[off] = b
+				qIdxs[off+1] = b + 1
+				qIdxs[off+2] = b + 2
+				qIdxs[off+3] = b + 1
+				qIdxs[off+4] = b + 2
+				qIdxs[off+5] = b + 3
+			}
+			// The quads' vertices are in the triangles' buffer: both fail with it.
+			trianglesErr = graphicsDriver.SetVertices(q.fbVertices, q.fbIndices)
+			quadsErr = trianglesErr
+		}
+		if trianglesErr != nil {
+			cmdErrs = append(cmdErrs, trianglesErr)
+		}
+		if quadsErr != nil && useInstanced {
+			cmdErrs = append(cmdErrs, quadsErr)
+		}
+		if isTerminalError(trianglesErr) || isTerminalError(quadsErr) {
+			cmdExecIdx = baseIdx
+			batchFailed = true
+			return joinErrs(cmdErrs)
+		}
+
+		var indexOffset int
+		var quadOffset int
+		for i, c := range cs[:nc] {
+			var e error
+			// skipped reports whether the command did not run as its vertices or quads are missing,
+			// whose error is already recorded.
+			var skipped bool
+			switch c := c.(type) {
+			case *drawTrianglesCommand:
+				if trianglesErr != nil {
+					skipped = true
 				} else {
-					err = c.Exec(q, graphicsDriver, indexOffset)
+					e = c.Exec(q, graphicsDriver, indexOffset)
 				}
-				if err != nil {
-					cmdExecIdx = baseIdx + i + 1
-					return err
+				indexOffset += c.numIndices()
+			case *drawQuadsCommand:
+				if quadsErr != nil {
+					skipped = true
+				} else if useInstanced {
+					e = c.execInstanced(q, graphicsDriver, iqd, quadOffset)
+				} else {
+					e = c.execFallback(q, graphicsDriver, quadIndexOffset)
 				}
-				if cb, ok := c.(*callbackCommand); ok {
-					pendingCallbacks = append(pendingCallbacks, cb)
+				quadOffset += c.numQuads()
+				quadIndexOffset += c.numQuads() * 6
+			case *callbackCommand:
+				pendingCallbacks = append(pendingCallbacks, c)
+				e = c.Exec(q, graphicsDriver, indexOffset)
+			default:
+				e = c.Exec(q, graphicsDriver, indexOffset)
+			}
+			cmdExecIdx = baseIdx + i + 1
+			if skipped {
+				q.commandLost(c)
+				continue
+			}
+			if e != nil {
+				cmdErrs = append(cmdErrs, e)
+				if isTerminalError(e) {
+					batchFailed = true
+					return joinErrs(cmdErrs)
 				}
-				cmdExecIdx = baseIdx + i + 1
-				if debug.IsDebug {
-					logCommand(logger, c)
-				}
-				switch c := c.(type) {
-				case *drawTrianglesCommand:
-					indexOffset += c.numIndices()
-				case *drawQuadsCommand:
-					quadIndexOffset += c.numQuads() * 6
-				}
+				q.commandLost(c)
+				// A command's error may also tell of a submission a transactional driver had to
+				// make early and that it rolled back, with the commands before this one.
+				q.settleRollback(q.commands[:baseIdx+i], false, e)
+				continue
+			}
+			if debug.IsDebug {
+				logCommand(logger, c)
 			}
 		}
 		baseIdx += nc
@@ -1017,12 +1073,137 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 	}
 
 	if borrowed != nil {
-		if err = borrowed(graphicsDriver); err != nil {
-			return err
+		if e := borrowed(graphicsDriver); e != nil {
+			cmdErrs = append(cmdErrs, e)
+			if isTerminalError(e) {
+				batchFailed = true
+			} else {
+				// The borrowed body (ReadPixels) may submit first; a transactional driver that
+				// rolled that submission back took this flush's earlier commands with it.
+				q.settleRollback(q.commands[:baseIdx], false, e)
+			}
 		}
 	}
 
+	return joinErrs(cmdErrs)
+}
+
+// joinErrs returns the error of errs: nil for none, the error itself for one, or else them joined.
+func joinErrs(errs []error) error {
+	switch len(errs) {
+	case 0:
+		return nil
+	case 1:
+		return errs[0]
+	default:
+		return errors.Join(errs...)
+	}
+}
+
+// commandLost settles c, a command that did not take effect, whether it was skipped or the driver
+// failed it. The next draw does not take its uniform versions from a draw that did not run, and a
+// content-defining command invalidates its live destination: a write-pixels command, or a draw
+// enqueued with Image.DrawTrianglesOrInvalidate. Other draws only miss from their destination.
+func (q *commandQueue) commandLost(c command) {
+	switch c := c.(type) {
+	case *drawTrianglesCommand:
+		q.execVersions = graphicsdriver.UniformVersions{}
+		if c.invalidateOnLoss && c.dst != nil {
+			c.dst.markContentLost()
+		}
+	case *drawQuadsCommand:
+		q.execVersions = graphicsdriver.UniformVersions{}
+	case *writePixelsCommand:
+		if len(c.args) > 0 && c.dst != nil {
+			c.dst.markContentLost()
+		}
+	}
+}
+
+// contentDefiningDst returns the destination of c if c defines content of it (see commandLost).
+func contentDefiningDst(c command) *Image {
+	switch c := c.(type) {
+	case *drawTrianglesCommand:
+		if c.invalidateOnLoss {
+			return c.dst
+		}
+	case *writePixelsCommand:
+		if len(c.args) > 0 {
+			return c.dst
+		}
+	}
 	return nil
+}
+
+// uncommittedResource is graphicsdriver.UncommittedImage for any driver resource, such as a
+// shader, whose creation a transactional driver commits with its batch.
+type uncommittedResource interface {
+	CreateFailed() bool
+}
+
+// batchRollbackReporter is implemented by a driver error telling whether the driver discarded
+// every command it had been given since its last successful submission.
+type batchRollbackReporter interface {
+	BatchRolledBack() bool
+}
+
+// settleRollback settles executed, commands a failed batch gave to the driver, for a transactional
+// driver: one whose images report graphicsdriver.UncommittedImage, and which rolls back the whole
+// batch it fails to submit, with everything the batch created, wrote and drew.
+//
+// A creation the driver reports rolled back fails its proxy. When the batch was rolled back, which
+// endFailed or a cmdErr reporting it (see batchRollbackReporter) or a creation found rolled back
+// tells, every live destination of a content-defining command in executed is invalidated too, as
+// its content is no longer what was written there. As a command's error does not tell which of
+// executed were submitted before, all of them are taken to be lost: an image may be invalidated
+// whose content survived, but none is left looking valid without its content. A Go driver, whose
+// images are not uncommitted, rolls nothing back, and nothing is settled for it.
+func (q *commandQueue) settleRollback(executed []command, endFailed bool, cmdErr error) {
+	if cmdErr != nil && errors.Is(cmdErr, ErrInvalidProxyState) {
+		// The command was skipped before it reached the driver.
+		return
+	}
+	rolledBack := endFailed
+	if cmdErr != nil {
+		var r batchRollbackReporter
+		if errors.As(cmdErr, &r) && r.BatchRolledBack() {
+			rolledBack = true
+		}
+	}
+	for _, c := range executed {
+		switch c := c.(type) {
+		case *newImageCommand:
+			if c.result == nil || c.result.state != proxyLive || c.result.image == nil {
+				continue
+			}
+			// Images committed by an earlier submission report CreateFailed() == false and stay live.
+			if u, ok := c.result.image.(graphicsdriver.UncommittedImage); ok && u.CreateFailed() {
+				c.result.markFailed()
+				rolledBack = true
+			}
+		case *newShaderCommand:
+			if c.result == nil || c.result.state != proxyLive || c.result.shader == nil {
+				continue
+			}
+			// A driver shader may report its rolled-back creation the same way as an image.
+			if u, ok := c.result.shader.(uncommittedResource); ok && u.CreateFailed() {
+				c.result.markFailed()
+				rolledBack = true
+			}
+		}
+	}
+	if !rolledBack {
+		return
+	}
+	for _, c := range executed {
+		dst := contentDefiningDst(c)
+		if dst == nil || dst.state != proxyLive {
+			continue
+		}
+		if _, ok := dst.image.(graphicsdriver.UncommittedImage); ok {
+			dst.markContentLost()
+		}
+	}
 }
 
 func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool, mask shaderir.InternalUniformMask) []uint32 {
@@ -1160,7 +1341,7 @@ type commandQueueManager struct {
 	generation uint64
 
 	// asyncErr holds the error reported by an asynchronous flush until the next flush drains it.
-	asyncErr atomic.Pointer[error]
+	asyncErr atomic.Pointer[asyncError]
 
 	// terminalErr permanently latches the first terminal error (device lost or render thread
 	// stopped). Once set, subsequent flushes never invoke the driver again.
@@ -1363,19 +1544,28 @@ func (c *commandQueueManager) sweepPoolIfNeeded() {
 	c.pool.m.Unlock()
 }
 
-func (c *commandQueueManager) storeAsyncErr(err error) {
+// asyncError is the error of asynchronous flushes not drained yet.
+type asyncError struct {
+	err error
+
+	// batchFailed reports whether a batch failed as a whole (its Begin or End failed, or a terminal
+	// error stopped it), rather than only some of its commands, which the rest of the batch ran
+	// without (see commandQueue.flushWithBorrowed).
+	batchFailed bool
+}
+
+func (c *commandQueueManager) storeAsyncErr(err error, batchFailed bool) {
 	if err == nil {
 		return
 	}
 	for {
-		oldErr := c.asyncErr.Load()
-		var newErr error
-		if oldErr != nil {
-			newErr = errors.Join(*oldErr, err)
-		} else {
-			newErr = err
+		old := c.asyncErr.Load()
+		next := &asyncError{err: err, batchFailed: batchFailed}
+		if old != nil {
+			next.err = errors.Join(old.err, err)
+			next.batchFailed = old.batchFailed || batchFailed
 		}
-		if c.asyncErr.CompareAndSwap(oldErr, &newErr) {
+		if c.asyncErr.CompareAndSwap(old, next) {
 			return
 		}
 	}
@@ -1423,10 +1613,16 @@ func (c *commandQueueManager) appendPendingDisposals(cmds ...command) {
 }
 
 func (c *commandQueueManager) drainAsyncErr() error {
+	err, _ := c.drainAsyncErrState()
+	return err
+}
+
+// drainAsyncErrState is drainAsyncErr that also reports whether a batch failed as a whole.
+func (c *commandQueueManager) drainAsyncErrState() (err error, batchFailed bool) {
 	if ep := c.asyncErr.Swap(nil); ep != nil {
-		return *ep
+		return ep.err, ep.batchFailed
 	}
-	return nil
+	return nil, false
 }
 
 // newWritePixelsCommand returns a write-pixels command from the current queue's pool. The queue
@@ -1451,11 +1647,11 @@ func (c *commandQueueManager) putCommandQueue(commandQueue *commandQueue) {
 	c.sweepPoolIfNeeded()
 }
 
-func (c *commandQueueManager) enqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+func (c *commandQueueManager) enqueueDrawTrianglesCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32, invalidateOnLoss bool) {
 	if c.current == nil {
 		c.current = c.getQueue()
 	}
-	c.current.EnqueueDrawTrianglesCommand(dst, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
+	c.current.enqueueDrawTriangles(dst, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms, invalidateOnLoss)
 }
 
 func (c *commandQueueManager) enqueueDrawQuadsCommand(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {

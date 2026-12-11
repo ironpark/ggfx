@@ -100,7 +100,8 @@ func compactPages(now int64) {
 	consolidatePages(now)
 	// compact changes no backend's place in theBackends.
 	for _, b := range theBackends {
-		if b.page == nil || b.backendImage == nil || b.screen {
+		// A failed page keeps its images where they are (see backend.failed).
+		if b.page == nil || b.backendImage == nil || b.screen || b.failed() {
 			continue
 		}
 		area := int64(b.width) * int64(b.height)
@@ -163,7 +164,8 @@ func consolidatePages(now int64) {
 
 	hasAny := false
 	for _, b := range theBackends {
-		if b.page == nil || b.backendImage == nil || b.screen {
+		// A failed page neither gives nor takes images (see backend.failed).
+		if b.page == nil || b.backendImage == nil || b.screen || b.failed() {
 			continue
 		}
 		g := pageGroupIndex(b.source, b.format)

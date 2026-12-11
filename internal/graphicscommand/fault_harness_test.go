@@ -1267,9 +1267,10 @@ func runAsyncErrTOCTOUReadPixelsScenario(t *testing.T, failBeforeRead bool) {
 	}
 }
 
-// runMidBatchDisposePreservationScenario verifies §2.2(1):
-// When a command fails mid-batch, any unexecuted disposeImage / disposeShader commands queued
-// after the failing command must be carried forward rather than silently dropped.
+// runMidBatchDisposePreservationScenario verifies §2.2(1) and §0.1:
+// When a command fails mid-batch, the disposeImage / disposeShader commands queued after the
+// failing command must not be dropped: the batch goes on past the failed command, so they run in
+// the same batch (a batch that fails as a whole carries them forward instead).
 func runMidBatchDisposePreservationScenario(t *testing.T) {
 	t.Helper()
 	h := newFaultHarness(t, false)
@@ -2199,7 +2200,9 @@ func TestEndFailureDemotesUncommittedImagesAndAbortsCallbacks(t *testing.T) {
 		t.Fatalf("earlier committed image: state=%v image=%v, want proxyLive non-nil", imgCommitted.state, imgCommitted.image)
 	}
 
-	// Subsequent loop error (after callback encountered, before End) must also abort callbacks.
+	// A command's own recoverable error does not fail the batch (§0.1): the batch is still
+	// submitted, so its callbacks commit, and only the failed write's destination is affected.
+	// As a write defines its region's content, its live destination is invalidated.
 	drv.setHooks(faultHooks{})
 	var cb2Ran, cb2Aborted atomic.Bool
 	EnqueueCallback(func(aborted bool) {
@@ -2218,13 +2221,16 @@ func TestEndFailureDemotesUncommittedImagesAndAbortsCallbacks(t *testing.T) {
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, loopErr) {
 		t.Fatalf("FlushCommands with loop error = %v, want %v", err, loopErr)
 	}
-	if !cb2Ran.Load() || !cb2Aborted.Load() {
-		t.Fatalf("callback before loop error: ran=%v aborted=%v, want true, true", cb2Ran.Load(), cb2Aborted.Load())
+	if !cb2Ran.Load() || cb2Aborted.Load() {
+		t.Fatalf("callback in a batch with a failed command: ran=%v aborted=%v, want true, false", cb2Ran.Load(), cb2Aborted.Load())
+	}
+	if !imgCommitted.IsInvalidated() || imgCommitted.image != nil {
+		t.Fatalf("image whose write failed: invalidated=%v image=%v, want true nil", imgCommitted.IsInvalidated(), imgCommitted.image)
 	}
 
 	// Clean up live images.
 	drv.setHooks(faultHooks{})
-	imgCommitted.Dispose()
+	imgCommitted.Dispose() // no-op on proxyFailed; its driver image was released when invalidated
 	imgEarly.Dispose()
 	imgDeferred.Dispose() // no-op on proxyFailed
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {

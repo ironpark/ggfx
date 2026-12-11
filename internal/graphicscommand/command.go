@@ -108,6 +108,11 @@ type drawTrianglesCommand struct {
 	// draw command enqueued before, before either was flipped (see commandQueue.uniformVersions).
 	sameInternalAsPrev bool
 	sameUserAsPrev     bool
+
+	// invalidateOnLoss reports whether dst's content depends on this draw taking effect, so dst is
+	// invalidated when it does not (see Image.DrawTrianglesOrInvalidate). A command merged from
+	// several draws has it when any of them had.
+	invalidateOnLoss bool
 }
 
 func (c *drawTrianglesCommand) String() string {
@@ -417,7 +422,9 @@ func (c *clearDepthCommand) NeedsSync() bool {
 	return false
 }
 
-// writePixelsCommand represents a command to replace pixels of an image.
+// writePixelsCommand represents a command to replace pixels of an image. It defines the content of
+// its regions: when it does not take effect on a live image, the image is invalidated (see
+// commandQueue.settleLoss).
 type writePixelsCommand struct {
 	dst  *Image
 	args []writePixelsCommandArgs
@@ -661,13 +668,11 @@ func (c *newShaderCommand) String() string {
 func (c *newShaderCommand) Exec(commandQueue *commandQueue, graphicsDriver graphicsdriver.Graphics, indexOffset int) error {
 	s, err := graphicsDriver.NewShader(c.ir.Descriptor())
 	if err != nil {
-		c.result.shader = nil
-		c.result.state = proxyFailed
+		c.result.markFailed()
 		return err
 	}
 	if s == nil {
-		c.result.shader = nil
-		c.result.state = proxyFailed
+		c.result.markFailed()
 		return fmt.Errorf("%w: new-shader returned nil driver shader", ErrInvalidProxyState)
 	}
 	c.result.shader = s

@@ -74,6 +74,10 @@ type compileLimits struct {
 	maxAggregateElements       uint64
 	maxModuleAggregateBytes    uint64
 	maxModuleAggregateElements uint64
+
+	// untrusted marks the shader as untrusted: its image loads are bounds-checked when it is
+	// translated. See Program.untrusted.
+	untrusted bool
 }
 
 var (
@@ -92,6 +96,7 @@ var (
 		maxAggregateElements:       MaxUntrustedAggregateElements,
 		maxModuleAggregateBytes:    MaxUntrustedModuleAggregateBytes,
 		maxModuleAggregateElements: MaxUntrustedModuleAggregateElements,
+		untrusted:                  true,
 	}
 )
 
@@ -152,6 +157,12 @@ type Program struct {
 	mask    InternalUniformMask
 	hasMask bool
 
+	// untrusted reports that the program was compiled with CompileUntrusted or
+	// CompileUntrusted3D. VertexStage and FragmentStage then translate its image loads
+	// (textureLoad, and so srcN_unsafe_at) with bounds checks, so an out-of-bounds load cannot
+	// read outside the texture.
+	untrusted bool
+
 	descOnce sync.Once
 	desc     graphicsdriver.ShaderDescriptor
 }
@@ -178,12 +189,19 @@ func Compile3D(src []byte, textureCount int) (*Program, error) {
 }
 
 // CompileUntrusted compiles an untrusted WGSL shader (such as one received over a remote stream)
-// under strict uniform block and constant-sized aggregate limits.
+// under strict uniform block and constant-sized aggregate limits. The program's image loads
+// (textureLoad, and so srcN_unsafe_at) are bounds-checked when it is translated, so an
+// out-of-bounds load cannot read outside the texture: on Metal and Vulkan (SPIR-V) it returns
+// zero, on desktop GLSL 4.30 and later it is clamped into the texture, and on Direct3D the
+// platform returns zero for it. On GLSL 3.30 and GLSL ES 3.00, which cannot query a texture's
+// level count without an extension, the loads are not checked and an out-of-bounds load gives an
+// undefined value, as in a trusted shader.
 func CompileUntrusted(src []byte, textureCount int) (*Program, error) {
 	return compile(src, textureCount, false, untrustedCompileLimits)
 }
 
-// CompileUntrusted3D compiles an untrusted 3D WGSL shader under strict limits.
+// CompileUntrusted3D compiles an untrusted 3D WGSL shader under strict limits, with image loads
+// bounds-checked in both stages as for CompileUntrusted.
 func CompileUntrusted3D(src []byte, textureCount int) (*Program, error) {
 	return compile(src, textureCount, true, untrustedCompileLimits)
 }
@@ -235,6 +253,7 @@ func compile(src []byte, textureCount int, is3D bool, lim compileLimits) (*Progr
 		TextureCount: textureCount,
 		Source:       append([]byte(nil), src...),
 		Is3D:         is3D,
+		untrusted:    lim.untrusted,
 	}
 	if err := p.reflectUniforms(lim); err != nil {
 		return nil, err

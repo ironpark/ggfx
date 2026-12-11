@@ -88,7 +88,12 @@ func TestNextPowerOf2(t *testing.T) {
 	if got, want := recent.NextPowerOf2(uintptr(math.MaxUint)), uintptr(math.MaxUint); got != want {
 		t.Errorf("NextPowerOf2(uintptr(MaxUint)): got %d, want %d", got, want)
 	}
-	if got, want := recent.NextPowerOf2(uintptr(1<<40+1)), uintptr(1<<41); got != want {
-		t.Errorf("NextPowerOf2(uintptr(1<<40+1)): got %d, want %d", got, want)
+	// 1<<40 needs a 64-bit uintptr; on 32-bit targets test the same rounding at 1<<20.
+	big := uint64(1) << 40
+	if ^uintptr(0)>>32 == 0 {
+		big = 1 << 20
+	}
+	if got, want := recent.NextPowerOf2(uintptr(big+1)), uintptr(big<<1); got != want {
+		t.Errorf("NextPowerOf2(uintptr(%d)): got %d, want %d", big+1, got, want)
 	}
 }
