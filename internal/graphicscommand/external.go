@@ -41,11 +41,7 @@ func RunExternal(graphicsDriver graphicsdriver.Graphics, dst *Image, f func(grap
 // Each non-nil entry in dsts has its buffered pixel writes flushed ahead of f, is verified to be
 // live on the render thread, and has its driver image passed at the same index in imgs.
 func RunExternalMulti(graphicsDriver graphicsdriver.Graphics, dsts []*Image, f func(graphicsdriver.Graphics, []graphicsdriver.Image) error) error {
-	for _, dst := range dsts {
-		if dst != nil {
-			dst.flushBufferedWritePixels()
-		}
-	}
+	// The flush enqueues the buffered writes of dsts, as of every image, ahead of f.
 	return theCommandQueueManager.flushWithBorrowed(graphicsDriver, func(g graphicsdriver.Graphics) error {
 		if len(dsts) == 0 {
 			return f(g, nil)

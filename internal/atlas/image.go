@@ -715,8 +715,10 @@ func (i *Image) clearDepth(depth float32, region image.Rectangle) {
 	i.backend.backendImage.ClearDepth(depth, region.Add(r.Min))
 }
 
-// WritePixels replaces the pixels on the image.
-func (i *Image) WritePixels(pix []byte, region image.Rectangle) {
+// WritePixels replaces the pixels on the image. graphicsDriver, which may be nil before the driver
+// is made, is the driver the queue is flushed to once the pixels written reach a limit (see
+// graphicscommand.Image.WritePixels).
+func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pix []byte, region image.Rectangle) {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 
@@ -725,15 +727,15 @@ func (i *Image) WritePixels(pix []byte, region image.Rectangle) {
 		copy(copied, pix)
 
 		appendDeferred(func() {
-			i.writePixels(copied, region)
+			i.writePixels(graphicsDriver, copied, region)
 		})
 		return
 	}
 
-	i.writePixels(pix, region)
+	i.writePixels(graphicsDriver, pix, region)
 }
 
-func (i *Image) writePixels(pix []byte, region image.Rectangle) {
+func (i *Image) writePixels(graphicsDriver graphicsdriver.Graphics, pix []byte, region image.Rectangle) {
 	if l := i.format.BytesPerPixel() * region.Dx() * region.Dy(); len(pix) != l {
 		panic(fmt.Sprintf("atlas: len(p) must be %d but %d", l, len(pix)))
 	}
@@ -765,7 +767,7 @@ func (i *Image) writePixels(pix []byte, region image.Rectangle) {
 			}
 			copy(bs, pix)
 		})
-		i.backend.backendImage.WritePixels(pix2, region)
+		i.backend.backendImage.WritePixels(graphicsDriver, pix2, region)
 		return
 	}
 
@@ -800,7 +802,7 @@ func (i *Image) writePixels(pix []byte, region image.Rectangle) {
 			copy(dst, src)
 		}
 	})
-	i.backend.backendImage.WritePixels(pixb, r)
+	i.backend.backendImage.WritePixels(graphicsDriver, pixb, r)
 }
 
 // DiscardDeferred drops the calls deferred until the next BeginFrame without running them: what

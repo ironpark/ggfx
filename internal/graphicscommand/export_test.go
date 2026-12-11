@@ -193,3 +193,18 @@ func QueuePoolStatsForTesting() (commandsCap, drawPoolLen, writePoolLen int) {
 func NewFakeScreenImageForTesting(width, height int, flipsY bool) *Image {
 	return &Image{image: fakeDriverImage{}, state: proxyLive, width: width, height: height, screen: true, screenFlipsY: flipsY}
 }
+
+// MaxPendingUploadBytes is how many bytes of written pixels the queue holds before a write
+// flushes it.
+const MaxPendingUploadBytes = maxPendingUploadBytes
+
+// PendingUploadBytesForTesting reports the size of the pixels written since the last flush and not
+// released yet.
+func PendingUploadBytesForTesting() int {
+	return theCommandQueueManager.pendingUploadBytes
+}
+
+// GenerationForTesting reports how many times the queue was flushed.
+func GenerationForTesting() uint64 {
+	return theCommandQueueManager.generation
+}

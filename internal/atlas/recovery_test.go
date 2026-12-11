@@ -71,7 +71,7 @@ func TestShaderRecreatedAfterRejectedCreation(t *testing.T) {
 
 	const w, h = 1, 1
 	dst := atlas.NewImage(w, h, atlas.ImageTypeRegular)
-	dst.WritePixels([]byte{0, 0, 0, 0xff}, image.Rect(0, 0, w, h))
+	dst.WritePixels(g, []byte{0, 0, 0, 0xff}, image.Rect(0, 0, w, h))
 	if _, err := readPixel(t, dst, g); err != nil {
 		t.Fatal(err)
 	}
@@ -117,7 +117,7 @@ func TestFailedPageTakesNoImages(t *testing.T) {
 
 	// Start from an empty queue, so that only the page below is created in the rejecting flush.
 	flushed := atlas.NewImage(1, 1, atlas.ImageTypeRegular)
-	flushed.WritePixels([]byte{0, 0, 0, 0}, image.Rect(0, 0, 1, 1))
+	flushed.WritePixels(g, []byte{0, 0, 0, 0}, image.Rect(0, 0, 1, 1))
 	if _, err := readPixel(t, flushed, g); err != nil {
 		t.Fatal(err)
 	}
@@ -139,7 +139,7 @@ func TestFailedPageTakesNoImages(t *testing.T) {
 	if fresh.SharesBackendForTesting(lost) {
 		t.Fatal("a new image was put on a failed page")
 	}
-	fresh.WritePixels(make([]byte, 4*8*8), image.Rect(0, 0, 8, 8))
+	fresh.WritePixels(g, make([]byte, 4*8*8), image.Rect(0, 0, 8, 8))
 	if _, err := readPixel(t, fresh, g); err != nil {
 		t.Fatalf("image on a fresh page: %v", err)
 	}
@@ -148,7 +148,7 @@ func TestFailedPageTakesNoImages(t *testing.T) {
 	}
 
 	// The lost image errors on access, rather than reading or drawing blank pixels.
-	lost.WritePixels(make([]byte, 4*8*8), image.Rect(0, 0, 8, 8))
+	lost.WritePixels(g, make([]byte, 4*8*8), image.Rect(0, 0, 8, 8))
 	if _, err := readPixel(t, lost, g); !errors.Is(err, graphicscommand.ErrInvalidProxyState) {
 		t.Errorf("reading an image on a failed page: err = %v, want %v", err, graphicscommand.ErrInvalidProxyState)
 	}

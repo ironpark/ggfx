@@ -66,17 +66,17 @@ func TestEnsureIsolatedFromSourceBackend(t *testing.T) {
 	img1 := atlas.NewImage(bigSize, 100, atlas.ImageTypeRegular)
 	defer img1.Deallocate()
 	// Ensure img1's region is allocated.
-	img1.WritePixels(make([]byte, 4*bigSize*100), image.Rect(0, 0, bigSize, 100))
+	img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*bigSize*100), image.Rect(0, 0, bigSize, 100))
 
 	img2 := atlas.NewImage(100, bigSize, atlas.ImageTypeRegular)
 	defer img2.Deallocate()
-	img2.WritePixels(make([]byte, 4*100*bigSize), image.Rect(0, 0, 100, bigSize))
+	img2.WritePixels(render.GraphicsDriver(), make([]byte, 4*100*bigSize), image.Rect(0, 0, 100, bigSize))
 
 	const size = 32
 
 	img3 := atlas.NewImage(size/2, size/2, atlas.ImageTypeRegular)
 	defer img3.Deallocate()
-	img3.WritePixels(make([]byte, (size/2)*(size/2)*4), image.Rect(0, 0, size/2, size/2))
+	img3.WritePixels(render.GraphicsDriver(), make([]byte, (size/2)*(size/2)*4), image.Rect(0, 0, size/2, size/2))
 
 	img4 := atlas.NewImage(size, size, atlas.ImageTypeRegular)
 	defer img4.Deallocate()
@@ -93,7 +93,7 @@ func TestEnsureIsolatedFromSourceBackend(t *testing.T) {
 			pix[4*(i+j*size)+3] = byte(i + j)
 		}
 	}
-	img4.WritePixels(pix, image.Rect(0, 0, size, size))
+	img4.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, size, size))
 
 	const (
 		dx0 = size / 4
@@ -159,11 +159,11 @@ func TestReputOnSourceBackend(t *testing.T) {
 
 	img0 := atlas.NewImage(size, size, atlas.ImageTypeRegular)
 	defer img0.Deallocate()
-	img0.WritePixels(make([]byte, 4*size*size), image.Rect(0, 0, size, size))
+	img0.WritePixels(render.GraphicsDriver(), make([]byte, 4*size*size), image.Rect(0, 0, size, size))
 
 	img1 := atlas.NewImage(size, size, atlas.ImageTypeRegular)
 	defer img1.Deallocate()
-	img1.WritePixels(make([]byte, 4*size*size), image.Rect(0, 0, size, size))
+	img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*size*size), image.Rect(0, 0, size, size))
 	if got, want := img1.IsOnSourceBackendForTesting(), true; got != want {
 		t.Errorf("got: %v, want: %v", got, want)
 	}
@@ -179,12 +179,12 @@ func TestReputOnSourceBackend(t *testing.T) {
 			pix[4*(i+j*size)+3] = byte(i + j)
 		}
 	}
-	img2.WritePixels(pix, image.Rect(0, 0, size, size))
+	img2.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, size, size))
 
 	// Create an unmanaged image. This should always be on a non-source backend.
 	img3 := atlas.NewImage(size, size, atlas.ImageTypeUnmanaged)
 	defer img3.Deallocate()
-	img3.WritePixels(make([]byte, 4*size*size), image.Rect(0, 0, size, size))
+	img3.WritePixels(render.GraphicsDriver(), make([]byte, 4*size*size), image.Rect(0, 0, size, size))
 	if got, want := img3.IsOnSourceBackendForTesting(), false; got != want {
 		t.Errorf("got: %v, want: %v", got, want)
 	}
@@ -285,7 +285,7 @@ func TestReputOnSourceBackend(t *testing.T) {
 	// Now use 4x count as img1 became an isolated image again.
 	for range atlas.BaseCountToPutOnSourceBackend * 4 {
 		atlas.PutImagesOnSourceBackendForTesting()
-		img1.WritePixels(make([]byte, 4*size*size), image.Rect(0, 0, size, size))
+		img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*size*size), image.Rect(0, 0, size, size))
 		vs := quadVertices(size, size, 0, 0, 1)
 		img0.DrawTriangles([graphics.ShaderSrcImageCount]*atlas.Image{img1}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil)
 		if got, want := img1.IsOnSourceBackendForTesting(), false; got != want {
@@ -333,7 +333,7 @@ func TestExtend(t *testing.T) {
 		p0[4*i+2] = byte(i)
 		p0[4*i+3] = byte(i)
 	}
-	img0.WritePixels(p0, image.Rect(0, 0, w0, h0))
+	img0.WritePixels(render.GraphicsDriver(), p0, image.Rect(0, 0, w0, h0))
 
 	const w1, h1 = 257, 100
 	img1 := atlas.NewImage(w1, h1, atlas.ImageTypeRegular)
@@ -353,7 +353,7 @@ func TestExtend(t *testing.T) {
 		p1[4*i+2] = byte(i)
 		p1[4*i+3] = byte(i)
 	}
-	img1.WritePixels(p1, image.Rect(0, 0, w1, h1))
+	img1.WritePixels(render.GraphicsDriver(), p1, image.Rect(0, 0, w1, h1))
 
 	pix0 := make([]byte, 4*w0*h0)
 	ok, err := img0.ReadPixels(render.GraphicsDriver(), pix0, image.Rect(0, 0, w0, h0))
@@ -416,14 +416,14 @@ func TestWritePixelsAfterDrawTriangles(t *testing.T) {
 		pix[4*i+2] = byte(i)
 		pix[4*i+3] = byte(i)
 	}
-	src.WritePixels(pix, image.Rect(0, 0, w, h))
+	src.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 
 	vs := quadVertices(w, h, 0, 0, 1)
 	is := graphics.QuadIndices()
 	dr := image.Rect(0, 0, w, h)
 	sr := image.Rect(0, 0, w, h)
 	dst.DrawTriangles([graphics.ShaderSrcImageCount]*atlas.Image{src}, vs, is, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil)
-	dst.WritePixels(pix, image.Rect(0, 0, w, h))
+	dst.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 
 	pix = make([]byte, 4*w*h)
 	ok, err := dst.ReadPixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
@@ -464,7 +464,7 @@ func TestSmallImages(t *testing.T) {
 		pix[4*i+2] = 0xff
 		pix[4*i+3] = 0xff
 	}
-	src.WritePixels(pix, image.Rect(0, 0, w, h))
+	src.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 
 	vs := quadVertices(w, h, 0, 0, 1)
 	is := graphics.QuadIndices()
@@ -511,7 +511,7 @@ func TestLongImages(t *testing.T) {
 		pix[4*i+2] = 0xff
 		pix[4*i+3] = 0xff
 	}
-	src.WritePixels(pix, image.Rect(0, 0, w, h))
+	src.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 
 	const scale = 120
 	vs := quadVertices(w, h, 0, 0, scale)
@@ -568,7 +568,7 @@ func TestExtendWithBigImage(t *testing.T) {
 		t.Fatalf("initial isolated source page size = (%d, %d), want (256, 256)", bw, bh)
 	}
 	want0 := []byte{0x12, 0x34, 0x56, 0xff}
-	img0.WritePixels(want0, image.Rect(0, 0, 1, 1))
+	img0.WritePixels(render.GraphicsDriver(), want0, image.Rect(0, 0, 1, 1))
 
 	img1 := atlas.NewImage(257, 257, atlas.ImageTypeRegular)
 	defer img1.Deallocate()
@@ -579,7 +579,7 @@ func TestExtendWithBigImage(t *testing.T) {
 	if bw, bh := img0.BackendSizeForTesting(); bw < 512 || bh < 512 {
 		t.Fatalf("extended source page size = (%d, %d), want >= (512, 512)", bw, bh)
 	}
-	img1.WritePixels(make([]byte, 4*257*257), image.Rect(0, 0, 257, 257))
+	img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*257*257), image.Rect(0, 0, 257, 257))
 
 	got0 := make([]byte, 4)
 	if ok, err := img0.ReadPixels(render.GraphicsDriver(), got0, image.Rect(0, 0, 1, 1)); err != nil || !ok {
@@ -609,7 +609,7 @@ func TestSmallMaxImageSize(t *testing.T) {
 	for i := 0; i < len(want); i += 4 {
 		want[i], want[i+1], want[i+2], want[i+3] = 0xaa, 0x55, 0x22, 0xff
 	}
-	img.WritePixels(want, image.Rect(0, 0, 64, 64))
+	img.WritePixels(render.GraphicsDriver(), want, image.Rect(0, 0, 64, 64))
 	got := make([]byte, len(want))
 	if ok, err := img.ReadPixels(render.GraphicsDriver(), got, image.Rect(0, 0, 64, 64)); err != nil || !ok {
 		t.Fatalf("ReadPixels: ok=%v err=%v", ok, err)
@@ -637,7 +637,7 @@ func TestMaxImageSize(t *testing.T) {
 	s := maxImageSizeForTesting - 2*paddingSize
 	img1 := atlas.NewImage(s, s, atlas.ImageTypeRegular)
 	defer img1.Deallocate()
-	img1.WritePixels(make([]byte, 4*s*s), image.Rect(0, 0, s, s))
+	img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*s*s), image.Rect(0, 0, s, s))
 }
 
 // Issue #1217 (disabled)
@@ -650,7 +650,7 @@ func Disable_TestMinImageSize(t *testing.T) {
 	s := minSourceImageSizeForTesting
 	img := atlas.NewImage(s, s, atlas.ImageTypeRegular)
 	defer img.Deallocate()
-	img.WritePixels(make([]byte, 4*s*s), image.Rect(0, 0, s, s))
+	img.WritePixels(render.GraphicsDriver(), make([]byte, 4*s*s), image.Rect(0, 0, s, s))
 }
 
 func TestMaxImageSizeJust(t *testing.T) {
@@ -660,7 +660,7 @@ func TestMaxImageSizeJust(t *testing.T) {
 	for _, imageType := range []atlas.ImageType{atlas.ImageTypeRegular, atlas.ImageTypeUnmanaged} {
 		img := atlas.NewImage(s, s, imageType)
 		defer img.Deallocate()
-		img.WritePixels(make([]byte, 4*s*s), image.Rect(0, 0, s, s))
+		img.WritePixels(render.GraphicsDriver(), make([]byte, 4*s*s), image.Rect(0, 0, s, s))
 		if w, h := img.BackendSizeForTesting(); w != s || h != s {
 			t.Errorf("backend size for the image type %d: got: (%d, %d), want: (%d, %d)", imageType, w, h, s, s)
 		}
@@ -679,7 +679,7 @@ func TestMaxImageSizeExceeded(t *testing.T) {
 		}
 	}()
 
-	img.WritePixels(make([]byte, 4*(s+1)*s), image.Rect(0, 0, s+1, s))
+	img.WritePixels(render.GraphicsDriver(), make([]byte, 4*(s+1)*s), image.Rect(0, 0, s+1, s))
 }
 
 // Issue #1421
@@ -787,7 +787,7 @@ func TestImageWritePixelsModify(t *testing.T) {
 				pix[4*(i+j*size)+3] = byte(i + j)
 			}
 		}
-		img.WritePixels(pix, image.Rect(0, 0, size, size))
+		img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, size, size))
 
 		// Modify pix after WritePixels.
 		for j := range size {
@@ -953,7 +953,7 @@ func ensureGC() {
 
 func TestGC(t *testing.T) {
 	img := atlas.NewImage(16, 16, atlas.ImageTypeRegular)
-	img.WritePixels(make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
+	img.WritePixels(render.GraphicsDriver(), make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
 
 	// Ensure other objects are GCed, as GC appends deferred functions for collected objects.
 	ensureGC()
@@ -1011,7 +1011,7 @@ func TestImageSizeSameAsBackendSize(t *testing.T) {
 			pix[4*(size*j+i)+3] = 0xff
 		}
 	}
-	img.WritePixels(pix, image.Rect(0, 0, size, size))
+	img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, size, size))
 
 	// The padding sticks out of the backend image, and the backend image doesn't have to be extended
 	// for the padding.
@@ -1059,7 +1059,7 @@ func TestAtlasPageSizeCapped(t *testing.T) {
 	for k := range imgs {
 		img := atlas.NewImage(side, side, atlas.ImageTypeRegular)
 		defer img.Deallocate()
-		img.WritePixels(pix, image.Rect(0, 0, side, side))
+		img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, side, side))
 		imgs[k] = img
 		if bw, bh := img.BackendSizeForTesting(); bw > 4096 || bh > 4096 {
 			t.Fatalf("image %d placed on oversized page %dx%d, want <= 4096", k, bw, bh)
@@ -1082,7 +1082,7 @@ func TestLargeImageNotOnAtlasOrPromoted(t *testing.T) {
 	const w, h = 1025, 64
 	src := atlas.NewImage(16, 16, atlas.ImageTypeRegular)
 	defer src.Deallocate()
-	src.WritePixels(make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
+	src.WritePixels(render.GraphicsDriver(), make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
 
 	dst0 := atlas.NewImage(w, h, atlas.ImageTypeRegular)
 	defer dst0.Deallocate()
@@ -1125,7 +1125,7 @@ func TestLargeImageNotOnAtlasOrPromoted(t *testing.T) {
 		defer big.Deallocate()
 		pix := make([]byte, 4*bigW*4)
 		pix[0], pix[1], pix[2], pix[3] = 0x11, 0x22, 0x33, 0xff
-		big.WritePixels(pix, image.Rect(0, 0, bigW, 4))
+		big.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, bigW, 4))
 		got := make([]byte, 4)
 		if _, err := big.ReadPixels(render.GraphicsDriver(), got, image.Rect(0, 0, 1, 1)); err != nil {
 			t.Fatal(err)
@@ -1147,7 +1147,7 @@ func TestRelocatePreservesBufferedWritePixelsAndSingleCleanup(t *testing.T) {
 	for i := 0; i < len(srcPix); i += 4 {
 		srcPix[i], srcPix[i+1], srcPix[i+2], srcPix[i+3] = 0x10, 0x20, 0x30, 0xff
 	}
-	src.WritePixels(srcPix, image.Rect(0, 0, size, size))
+	src.WritePixels(render.GraphicsDriver(), srcPix, image.Rect(0, 0, size, size))
 
 	// Allocate target on the same source page with buffered WritePixels (no flush before draw).
 	target := atlas.NewImage(size, size, atlas.ImageTypeRegular)
@@ -1161,7 +1161,7 @@ func TestRelocatePreservesBufferedWritePixelsAndSingleCleanup(t *testing.T) {
 			targetPix[idx+3] = 0xff
 		}
 	}
-	target.WritePixels(targetPix, image.Rect(0, 0, size, size))
+	target.WritePixels(render.GraphicsDriver(), targetPix, image.Rect(0, 0, size, size))
 	if !target.SharesBackendForTesting(src) {
 		t.Fatal("expected target and src to share a source page before draw")
 	}
@@ -1248,7 +1248,7 @@ func TestTerminateDeferredAutoDiscard(t *testing.T) {
 
 	// Allocate an image, let GC enqueue its deferred cleanup, then terminate deferred queue.
 	img1 := atlas.NewImage(4, 4, atlas.ImageTypeUnmanaged)
-	img1.WritePixels(make([]byte, 4*4*4), image.Rect(0, 0, 4, 4))
+	img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*4*4), image.Rect(0, 0, 4, 4))
 	ensureGC()
 	before := atlas.DeferredFuncCountForTesting()
 	runtime.KeepAlive(img1)
@@ -1270,7 +1270,7 @@ func TestTerminateDeferredAutoDiscard(t *testing.T) {
 
 	// Subsequent GC cleanups must be discarded immediately rather than queued.
 	img2 := atlas.NewImage(1, 1, atlas.ImageTypeUnmanaged)
-	img2.WritePixels(make([]byte, 4), image.Rect(0, 0, 1, 1))
+	img2.WritePixels(render.GraphicsDriver(), make([]byte, 4), image.Rect(0, 0, 1, 1))
 	runtime.KeepAlive(img2)
 	img2 = nil
 	ensureGC()

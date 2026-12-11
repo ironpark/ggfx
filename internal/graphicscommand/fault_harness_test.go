@@ -548,6 +548,8 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	savedAsyncErr := theCommandQueueManager.asyncErr.Swap(nil)
 	savedTerminalErr := theCommandQueueManager.terminalErr.Swap(nil)
 	savedPendingDisposals := theCommandQueueManager.pendingDisposals
+	savedBufferedImages := theCommandQueueManager.bufferedImages
+	savedPendingUploadBytes := theCommandQueueManager.pendingUploadBytes
 	savedPendingDisposalCount := theCommandQueueManager.pendingDisposalCount.Swap(0)
 	savedLastPoolSweep := theCommandQueueManager.lastPoolSweep.Swap(0)
 	savedBufferBytes := bufferBytes.Load()
@@ -572,6 +574,8 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	theCommandQueueManager.current = nil
 	theCommandQueueManager.generation = 0
 	theCommandQueueManager.pendingDisposals = nil
+	theCommandQueueManager.bufferedImages = nil
+	theCommandQueueManager.pendingUploadBytes = 0
 
 	drv := newFaultDriver()
 
@@ -645,6 +649,8 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 			theCommandQueueManager.terminalErr.Store(savedTerminalErr)
 		}
 		theCommandQueueManager.pendingDisposals = savedPendingDisposals
+		theCommandQueueManager.bufferedImages = savedBufferedImages
+		theCommandQueueManager.pendingUploadBytes = savedPendingUploadBytes
 		theCommandQueueManager.pendingDisposalCount.Store(savedPendingDisposalCount)
 		theCommandQueueManager.lastPoolSweep.Store(savedLastPoolSweep)
 		theCommandQueueManager.peakM.Lock()
@@ -716,7 +722,7 @@ func TestFaultDriverNormalLifecycleAndCounts(t *testing.T) {
 	// WritePixels -> DrawTriangles -> ReadPixels round-trip.
 	drv.clearEvents()
 	wantPixels := bytes.Repeat([]byte{0x11, 0x22, 0x33, 0xff}, 4*4)
-	img.WritePixels(graphics.NewManagedBytes(len(wantPixels), func(bs []byte) {
+	img.WritePixels(drv, graphics.NewManagedBytes(len(wantPixels), func(bs []byte) {
 		copy(bs, wantPixels)
 	}), image.Rect(0, 0, 4, 4))
 
@@ -878,7 +884,7 @@ func TestFaultDriverErrorInjectionHooks(t *testing.T) {
 		}
 		want := injected("WritePixels")
 		h.driver.setHooks(faultHooks{WritePixels: func(*faultImage, []graphicsdriver.PixelsArgs) error { return want }})
-		img.WritePixels(makeFilledManagedBytes(4*4*4, 0xaa), image.Rect(0, 0, 4, 4))
+		img.WritePixels(h.driver, makeFilledManagedBytes(4*4*4, 0xaa), image.Rect(0, 0, 4, 4))
 		// flushBufferedWritePixels via ReadPixels so the writePixelsCommand is enqueued and runs.
 		if err := img.ReadPixels(h.driver, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}}); !errors.Is(err, want) {
 			t.Fatalf("got err = %v, want %v", err, want)
@@ -1078,7 +1084,7 @@ func TestFaultDriverWritePixelsVsRunExternalOrderLog(t *testing.T) {
 	// 1. When a DrawTriangles flushes buffered WritePixels prior to RunExternal, the log
 	// observes WritePixels strictly before RunExternal.
 	drv.clearEvents()
-	dst.WritePixels(makeFilledManagedBytes(4*4*4, 0x44), image.Rect(0, 0, 4, 4))
+	dst.WritePixels(drv, makeFilledManagedBytes(4*4*4, 0x44), image.Rect(0, 0, 4, 4))
 	dst.DrawTriangles(
 		[graphics.ShaderSrcImageCount]*Image{},
 		makeSimpleQuadVertices(4, 4),
@@ -1106,7 +1112,7 @@ func TestFaultDriverWritePixelsVsRunExternalOrderLog(t *testing.T) {
 	// 2. With Wave 1 §2.2(2) encapsulation, RunExternal(drv, dst, ...) automatically flushes
 	// buffered WritePixels on dst ahead of the external callback even with no intervening draw.
 	drv.clearEvents()
-	dst.WritePixels(makeFilledManagedBytes(4*4*4, 0x55), image.Rect(0, 0, 4, 4))
+	dst.WritePixels(drv, makeFilledManagedBytes(4*4*4, 0x55), image.Rect(0, 0, 4, 4))
 	if err := RunExternal(drv, dst, func(g graphicsdriver.Graphics, img graphicsdriver.Image) error {
 		drv.recordExternal(img.(*faultImage).id, "after-buffered-write")
 		return nil
@@ -1340,7 +1346,7 @@ func runExternalBufferedWritePixelsOrderScenario(t *testing.T) {
 
 	drv.clearEvents()
 	region := image.Rect(0, 0, 4, 4)
-	dst.WritePixels(makeFilledManagedBytes(4*4*4, 0x11), region)
+	dst.WritePixels(drv, makeFilledManagedBytes(4*4*4, 0x11), region)
 
 	externalBytes := bytes.Repeat([]byte{0x99}, 4*4*4)
 	if err := RunExternal(drv, dst, func(g graphicsdriver.Graphics, dstImg graphicsdriver.Image) error {
@@ -1573,7 +1579,7 @@ func TestProxyFailedAndDisposedStatesNoPanic(t *testing.T) {
 	// 4. WritePixels / ReadPixels / DrawTriangles / ClearDepth / RunExternal on non-live proxies
 	// must return ErrInvalidProxyState rather than panicking.
 	mb := makeFilledManagedBytes(4*4*4, 0x77)
-	failedImg.WritePixels(mb, image.Rect(0, 0, 4, 4))
+	failedImg.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
 	failedImg.flushBufferedWritePixels()
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
 		t.Errorf("WritePixels on failed image err = %v, want ErrInvalidProxyState", err)
@@ -1647,7 +1653,7 @@ func TestBeginFailurePreservesPendingDisposalsAndReleasesManagedBytes(t *testing
 
 	// 1. (*Image).Dispose releases bufferedWritePixelsArgs ManagedBytes.
 	bufferedMB := makeFilledManagedBytes(4*4*4, 0x33)
-	img.WritePixels(bufferedMB, image.Rect(0, 0, 4, 4))
+	img.WritePixels(drv, bufferedMB, image.Rect(0, 0, 4, 4))
 
 	// 2. Unexecuted writePixelsCommand releases untaken ManagedBytes on Begin failure,
 	// while disposeImage / disposeShader / disposeSurface are preserved across consecutive failures.
@@ -1656,7 +1662,7 @@ func TestBeginFailurePreservesPendingDisposalsAndReleasesManagedBytes(t *testing
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("warmup img2: %v", err)
 	}
-	img2.WritePixels(unexecMB, image.Rect(0, 0, 4, 4))
+	img2.WritePixels(drv, unexecMB, image.Rect(0, 0, 4, 4))
 	img2.flushBufferedWritePixels()
 
 	img.Dispose()
@@ -1810,7 +1816,7 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	// Queued commands submitted after stop must return ErrThreadStopped and release ManagedBytes / callbacks.
 	unsubmittedImg := NewImage(4, 4, nil, "post-stop")
 	mb := makeFilledManagedBytes(4*4*4, 0x22)
-	img.WritePixels(mb, image.Rect(0, 0, 4, 4))
+	img.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
 	img.flushBufferedWritePixels()
 	var cbRan atomic.Bool
 	var cbAborted atomic.Bool
@@ -1890,7 +1896,7 @@ func TestTerminalErrPermanentLatch(t *testing.T) {
 	// Flush 2 blocks in CallAsync until Flush 1 finishes, then runs on the render thread.
 	var cb2Ran, cb2Aborted atomic.Bool
 	mb2 := makeFilledManagedBytes(4*4*4, 0x33)
-	imgLive.WritePixels(mb2, image.Rect(0, 0, 4, 4))
+	imgLive.WritePixels(drv, mb2, image.Rect(0, 0, 4, 4))
 	imgLive.flushBufferedWritePixels()
 	EnqueueCallback(func(aborted bool) {
 		cb2Ran.Store(true)
@@ -2046,7 +2052,7 @@ func TestTrimReclaimsCommandPoolsAndPropagatesDriverError(t *testing.T) {
 		}
 		dst.DrawTriangles([graphics.ShaderSrcImageCount]*Image{}, vs, is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
 		mb := makeFilledManagedBytes(4*2*2, byte(i))
-		dst.WritePixels(mb, image.Rect(0, 0, 2, 2))
+		dst.WritePixels(drv, mb, image.Rect(0, 0, 2, 2))
 		dst.flushBufferedWritePixels()
 	}
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
@@ -2216,7 +2222,7 @@ func TestEndFailureDemotesUncommittedImagesAndAbortsCallbacks(t *testing.T) {
 		},
 	})
 	mb := makeFilledManagedBytes(4*2*2, 0xaa)
-	imgCommitted.WritePixels(mb, image.Rect(0, 0, 2, 2))
+	imgCommitted.WritePixels(drv, mb, image.Rect(0, 0, 2, 2))
 	imgCommitted.flushBufferedWritePixels()
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, loopErr) {
 		t.Fatalf("FlushCommands with loop error = %v, want %v", err, loopErr)
@@ -2294,5 +2300,122 @@ func TestPrepareCloseDriverSeparatesContextAndMainThreadClose(t *testing.T) {
 
 	if err := PrepareCloseDriver(nil); err != nil {
 		t.Fatalf("PrepareCloseDriver(nil) = %v, want nil", err)
+	}
+}
+
+// A flush enqueues the writes buffered in images not drawn yet, except for an image that failed to
+// be made: its writes are given back rather than failing the flush, as nothing can see them.
+func TestFlushDropsBufferedWritesOfFailedImage(t *testing.T) {
+	h := newFaultHarness(t, false)
+	drv := h.driver
+
+	imgErr := errors.New("oom creating image")
+	drv.setHooks(faultHooks{NewImage: func(int, int, graphicsdriver.PixelFormat) error { return imgErr }})
+	failedImg := NewImage(4, 4, nil, "failed-img")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, imgErr) {
+		t.Fatalf("NewImage flush err = %v, want %v", err, imgErr)
+	}
+
+	var written []*faultImage
+	drv.setHooks(faultHooks{WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+		written = append(written, img)
+		return nil
+	}})
+	liveImg := NewImage(4, 4, nil, "live-img")
+	failedMB := makeFilledManagedBytes(4*4*4, 0x11)
+	liveMB := makeFilledManagedBytes(4*4*4, 0x22)
+	failedImg.WritePixels(drv, failedMB, image.Rect(0, 0, 4, 4))
+	liveImg.WritePixels(drv, liveMB, image.Rect(0, 0, 4, 4))
+	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("flush with a write buffered in a failed image: %v", err)
+	}
+	if failedMB.Len() != 0 || liveMB.Len() != 0 {
+		t.Errorf("pixels not given back: failed image %d bytes, live image %d bytes", failedMB.Len(), liveMB.Len())
+	}
+	if len(written) != 1 || written[0] == nil || written[0] != liveImg.image {
+		t.Errorf("images written: got %v, want only the live image", written)
+	}
+	if got := theCommandQueueManager.pendingUploadBytes; got != 0 {
+		t.Errorf("pending upload bytes after the flush: got %d, want 0", got)
+	}
+}
+
+// A write buffered in an image that is not drawn is enqueued by the flush, and is lost with it like
+// any write when the batch fails as a whole: the image is invalidated rather than left looking
+// written.
+func TestBufferedWriteLostWithFailedFlushInvalidatesImage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		hooks func(err error) faultHooks
+	}{
+		{name: "Begin", hooks: func(err error) faultHooks { return faultHooks{Begin: func() error { return err }} }},
+		{name: "End", hooks: func(err error) faultHooks {
+			return faultHooks{End: func(graphicsdriver.FlushMode) error { return err }}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newFaultHarness(t, false)
+			drv := h.driver
+			img := NewImage(4, 4, nil, "written")
+			if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+				t.Fatal(err)
+			}
+
+			failErr := errors.New("batch failed")
+			drv.setHooks(tc.hooks(failErr))
+			mb := makeFilledManagedBytes(4*4*4, 1)
+			img.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
+			if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); !errors.Is(err, failErr) {
+				t.Fatalf("flush err = %v, want %v", err, failErr)
+			}
+			drv.setHooks(faultHooks{})
+			if !img.IsInvalidated() {
+				t.Error("image whose buffered write was lost with the batch is not invalidated")
+			}
+			if mb.Len() != 0 {
+				t.Error("pixels of the lost write were not given back")
+			}
+		})
+	}
+}
+
+// A flush a write makes when the pixels written reach the limit has no caller to return its error
+// to: the error is kept, with whether the batch failed as a whole, for the next flush, which then
+// skips a borrowed read as after any failed asynchronous batch.
+func TestLimitFlushKeepsBatchFailure(t *testing.T) {
+	h := newFaultHarness(t, false)
+	drv := h.driver
+	const w, ht = 1024, 2048
+	big := NewImage(w, ht, nil, "big")
+	other := NewImage(4, 4, nil, "other")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatal(err)
+	}
+
+	endErr := errors.New("end failed")
+	drv.setHooks(faultHooks{End: func(graphicsdriver.FlushMode) error { return endErr }})
+	gen := theCommandQueueManager.generation
+	big.WritePixels(drv, makeFilledManagedBytes(4*w*ht, 1), image.Rect(0, 0, w, ht))
+	drv.setHooks(faultHooks{})
+	if theCommandQueueManager.generation == gen {
+		t.Fatal("a write reaching the limit did not flush")
+	}
+	if ae := theCommandQueueManager.asyncErr.Load(); ae == nil || !errors.Is(ae.err, endErr) || !ae.batchFailed {
+		t.Fatalf("kept error = %+v, want %v with the batch failed as a whole", ae, endErr)
+	}
+	if !big.IsInvalidated() {
+		t.Error("image whose write was lost in the limit flush is not invalidated")
+	}
+
+	reads := drv.readPixelsCalls.Load()
+	err := other.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4), Region: image.Rect(0, 0, 1, 1)}})
+	if !errors.Is(err, endErr) {
+		t.Errorf("next flush err = %v, want %v", err, endErr)
+	}
+	if got := drv.readPixelsCalls.Load() - reads; got != 0 {
+		t.Errorf("driver reads after a failed batch = %d, want 0", got)
+	}
+	if theCommandQueueManager.hasAsyncErr() {
+		t.Error("the kept error was not drained by the next flush")
 	}
 }

@@ -36,7 +36,7 @@ func TestDrawExternallyFlushesBufferedWritePixels(t *testing.T) {
 	red := bytes.Repeat([]byte{0xff, 0x00, 0x00, 0xff}, w*h)
 	green := bytes.Repeat([]byte{0x00, 0xff, 0x00, 0xff}, w*h)
 
-	dst.WritePixels(red, image.Rect(0, 0, w, h))
+	dst.WritePixels(render.GraphicsDriver(), red, image.Rect(0, 0, w, h))
 	if err := atlas.DrawExternally(g, dst, func(_ graphicsdriver.Graphics, target *atlas.ExternalTarget) error {
 		if target == nil || target.Image == nil {
 			t.Fatalf("expected non-nil ExternalTarget and Image")

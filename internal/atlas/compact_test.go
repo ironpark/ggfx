@@ -36,7 +36,7 @@ func compactTestImages(t *testing.T, format graphicsdriver.PixelFormat, n, w, h 
 		for i := range pix {
 			pix[i] = compactTestPixel(k, i)
 		}
-		img.WritePixels(pix, image.Rect(0, 0, w, h))
+		img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 		imgs[k] = img
 	}
 	for _, img := range imgs[1:] {
@@ -283,7 +283,7 @@ func TestConsolidateSparsePages(t *testing.T) {
 				for i := range pix {
 					pix[i] = compactTestPixel(k, i)
 				}
-				img.WritePixels(pix, image.Rect(0, 0, w, h))
+				img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 				imgs = append(imgs, img)
 			}
 			defer func() {
@@ -415,8 +415,8 @@ func TestConsolidateSparsePagesPreservesBufferedWrites(t *testing.T) {
 		pix0[i] = compactTestPixel(3, i)
 		pix1[i] = compactTestPixel(7, i)
 	}
-	p0.WritePixels(pix0, image.Rect(0, 0, w, h))
-	p1.WritePixels(pix1, image.Rect(0, 0, w, h))
+	p0.WritePixels(render.GraphicsDriver(), pix0, image.Rect(0, 0, w, h))
+	p1.WritePixels(render.GraphicsDriver(), pix1, image.Rect(0, 0, w, h))
 
 	if p0.SharesBackendForTesting(p1) {
 		t.Fatal("p0 and p1 unexpectedly share a backend before consolidation")

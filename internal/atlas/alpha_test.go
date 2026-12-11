@@ -86,14 +86,14 @@ func TestA8WriteReadPixels(t *testing.T) {
 			for i := range pix {
 				pix[i] = byte(17 * i)
 			}
-			img.WritePixels(pix, image.Rect(0, 0, w, h))
+			img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 			wantBackendFormat(t, img, native)
 			if got := readPixels(t, img, 1, image.Rect(0, 0, w, h)); !bytes.Equal(got, pix) {
 				t.Errorf("type %d: got %v, want %v", typ, got, pix)
 			}
 
 			// A part.
-			img.WritePixels([]byte{1, 2, 3, 4}, image.Rect(1, 2, 3, 4))
+			img.WritePixels(render.GraphicsDriver(), []byte{1, 2, 3, 4}, image.Rect(1, 2, 3, 4))
 			if got, want := readPixels(t, img, 1, image.Rect(1, 2, 3, 4)), []byte{1, 2, 3, 4}; !bytes.Equal(got, want) {
 				t.Errorf("type %d: part: got %v, want %v", typ, got, want)
 			}
@@ -112,7 +112,7 @@ func TestA8LengthPanics(t *testing.T) {
 			t.Error("WritePixels with RGBA bytes on an A8 image did not panic")
 		}
 	}()
-	img.WritePixels(make([]byte, 16), image.Rect(0, 0, 2, 2))
+	img.WritePixels(render.GraphicsDriver(), make([]byte, 16), image.Rect(0, 0, 2, 2))
 }
 
 func TestA8Pages(t *testing.T) {
@@ -125,9 +125,9 @@ func TestA8Pages(t *testing.T) {
 		defer rgba.Deallocate()
 
 		// Writing pixels puts each image on a source page.
-		a0.WritePixels(make([]byte, 16*16), image.Rect(0, 0, 16, 16))
-		a1.WritePixels(make([]byte, 16*16), image.Rect(0, 0, 16, 16))
-		rgba.WritePixels(make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
+		a0.WritePixels(render.GraphicsDriver(), make([]byte, 16*16), image.Rect(0, 0, 16, 16))
+		a1.WritePixels(render.GraphicsDriver(), make([]byte, 16*16), image.Rect(0, 0, 16, 16))
+		rgba.WritePixels(render.GraphicsDriver(), make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
 
 		if !a0.SharesBackendForTesting(a1) {
 			t.Error("two A8 images are not on one page")
@@ -152,7 +152,7 @@ func TestA8SampledAsWhite(t *testing.T) {
 		for i := range pix {
 			pix[i] = byte(16*i + 3)
 		}
-		src.WritePixels(pix, image.Rect(0, 0, w, h))
+		src.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 
 		vs := quadVertices(w, h, 0, 0, 1)
 		r := image.Rect(0, 0, w, h)
@@ -175,7 +175,7 @@ func TestA8DrawInto(t *testing.T) {
 		dst := atlas.NewImageWithFormat(w, h, atlas.ImageTypeRegular, graphicsdriver.PixelFormatA8)
 		defer dst.Deallocate()
 
-		src.WritePixels([]byte{
+		src.WritePixels(render.GraphicsDriver(), []byte{
 			0, 0, 0, 0,
 			0x40, 0x40, 0x40, 0x40,
 			0xff, 0xff, 0xff, 0xff,
@@ -208,8 +208,8 @@ func TestA8MovesBetweenBackends(t *testing.T) {
 		for i := range pix {
 			pix[i] = byte(4*i + 1)
 		}
-		img.WritePixels(pix, image.Rect(0, 0, w, h))
-		other.WritePixels(make([]byte, w*h), image.Rect(0, 0, w, h))
+		img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
+		other.WritePixels(render.GraphicsDriver(), make([]byte, w*h), image.Rect(0, 0, w, h))
 		if !img.IsOnSourceBackendForTesting() {
 			t.Fatal("the image is not on a source page after WritePixels")
 		}

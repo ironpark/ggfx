@@ -98,7 +98,7 @@ func TestWritePixelsPartAfterDrawTriangles(t *testing.T) {
 			bs[i] = 0
 		}
 	})
-	dst.WritePixels(bs, image.Rect(0, 0, 1, 1))
+	dst.WritePixels(render.GraphicsDriver(), bs, image.Rect(0, 0, 1, 1))
 
 	// TODO: Check the result.
 }
@@ -143,7 +143,7 @@ func TestSuccessiveWritePixels(t *testing.T) {
 	const w, h = 32, 32
 	dst := graphicscommand.NewImage(w, h, nil, "")
 
-	dst.WritePixels(graphics.NewManagedBytes(4, func(bs []byte) {
+	dst.WritePixels(render.GraphicsDriver(), graphics.NewManagedBytes(4, func(bs []byte) {
 		for i := range bs {
 			bs[i] = 0
 		}
@@ -152,7 +152,7 @@ func TestSuccessiveWritePixels(t *testing.T) {
 		t.Errorf("len(dst.BufferedWritePixelsArgsForTesting()): got %d, want: %d", got, want)
 	}
 
-	dst.WritePixels(graphics.NewManagedBytes(4, func(bs []byte) {
+	dst.WritePixels(render.GraphicsDriver(), graphics.NewManagedBytes(4, func(bs []byte) {
 		for i := range bs {
 			bs[i] = 0
 		}
@@ -161,7 +161,7 @@ func TestSuccessiveWritePixels(t *testing.T) {
 		t.Errorf("len(dst.BufferedWritePixelsArgsForTesting()): got %d, want: %d", got, want)
 	}
 
-	dst.WritePixels(graphics.NewManagedBytes(4, func(bs []byte) {
+	dst.WritePixels(render.GraphicsDriver(), graphics.NewManagedBytes(4, func(bs []byte) {
 		for i := range bs {
 			bs[i] = 0
 		}
@@ -170,7 +170,7 @@ func TestSuccessiveWritePixels(t *testing.T) {
 		t.Errorf("len(dst.BufferedWritePixelsArgsForTesting()): got %d, want: %d", got, want)
 	}
 
-	dst.WritePixels(graphics.NewManagedBytes(4, func(bs []byte) {
+	dst.WritePixels(render.GraphicsDriver(), graphics.NewManagedBytes(4, func(bs []byte) {
 		for i := range bs {
 			bs[i] = 0
 		}
@@ -179,7 +179,7 @@ func TestSuccessiveWritePixels(t *testing.T) {
 		t.Errorf("len(dst.BufferedWritePixelsArgsForTesting()): got %d, want: %d", got, want)
 	}
 
-	dst.WritePixels(graphics.NewManagedBytes(4*2*2, func(bs []byte) {
+	dst.WritePixels(render.GraphicsDriver(), graphics.NewManagedBytes(4*2*2, func(bs []byte) {
 		for i := range bs {
 			bs[i] = 0
 		}

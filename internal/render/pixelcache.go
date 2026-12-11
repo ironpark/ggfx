@@ -282,7 +282,7 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 		return pos.In(region)
 	})
 
-	img.WritePixels(pix, region)
+	img.WritePixels(driver, pix, region)
 }
 
 // writeBackPixelsIfNeeded applies the pending pixel writes to the GPU.
@@ -305,7 +305,7 @@ func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
 			if !t.needsWriteBack {
 				continue
 			}
-			img.WritePixels(t.pixels, c.tileRegion(idx))
+			img.WritePixels(driver, t.pixels, c.tileRegion(idx))
 			t.needsWriteBack = false
 			t.used = now
 			becameClean = true

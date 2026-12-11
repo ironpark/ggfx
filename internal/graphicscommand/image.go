@@ -59,9 +59,13 @@ type Image struct {
 	id int
 
 	// bufferedWritePixelsArgs are the writes not enqueued yet, and bufferedBounds the union of their
-	// regions, or more.
+	// regions, or more. No write stays buffered past the next flush (see
+	// commandQueueManager.enqueueBufferedWrites).
 	bufferedWritePixelsArgs []writePixelsCommandArgs
 	bufferedBounds          image.Rectangle
+
+	// listedForFlush reports whether the image is in the queue manager's bufferedImages.
+	listedForFlush bool
 
 	// pendingWrite is the last write-pixels command enqueued for the image, which later writes may
 	// join while it is in the current queue, of generation pendingWriteGeneration. touched is the
@@ -206,11 +210,13 @@ func (i *Image) flushBufferedWritePixels() {
 // appendReplacing appends arg to args, the writes of one image in order, and releases and removes
 // the writes before it whose regions arg's covers. bounds is the union of the regions of args, or
 // more, and is kept so: when arg's region misses it, no write is covered, and none is looked at.
+// The writes of args are not run yet: the pixels released are taken off the pending upload bytes.
 func appendReplacing(args []writePixelsCommandArgs, bounds *image.Rectangle, arg writePixelsCommandArgs) []writePixelsCommandArgs {
 	if len(args) > 0 && arg.region.Overlaps(*bounds) {
 		var cur int
 		for _, a := range args {
 			if a.region.In(arg.region) {
+				theCommandQueueManager.pendingUploadBytes -= a.pixels.Len()
 				a.pixels.Release()
 				continue
 			}
@@ -272,15 +278,21 @@ func (i *Image) touch(region image.Rectangle) {
 	i.touched.add(region)
 }
 
-func (i *Image) Dispose() {
+// discardBufferedWritePixels drops the buffered writes, giving back their pixels.
+func (i *Image) discardBufferedWritePixels() {
 	for _, arg := range i.bufferedWritePixelsArgs {
 		if arg.pixels != nil && arg.pixels.Len() > 0 {
+			theCommandQueueManager.pendingUploadBytes -= arg.pixels.Len()
 			arg.pixels.Release()
 		}
 	}
 	clear(i.bufferedWritePixelsArgs)
 	i.bufferedWritePixelsArgs = nil
 	i.bufferedBounds = image.Rectangle{}
+}
+
+func (i *Image) Dispose() {
+	i.discardBufferedWritePixels()
 	i.pendingWrite = nil
 	i.touched = touchedSet{}
 	c := &disposeImageCommand{
@@ -415,7 +427,7 @@ func (i *Image) ClearDepth(depth float32, region image.Rectangle) {
 // ReadPixels reads the image's pixels, in the image's format.
 // ReadPixels returns an error when an error happens in the graphics driver.
 func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, args []graphicsdriver.PixelsArgs) error {
-	i.flushBufferedWritePixels()
+	// The flush enqueues the image's buffered writes ahead of the read.
 	return theCommandQueueManager.flushWithBorrowed(graphicsDriver, func(graphicsdriver.Graphics) error {
 		if i.state != proxyLive || i.image == nil {
 			return fmt.Errorf("%w: read-pixels image is not live", ErrInvalidProxyState)
@@ -424,11 +436,20 @@ func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, args []graphi
 	})
 }
 
-// WritePixels writes pixels in the image's format to region.
-func (i *Image) WritePixels(pixels *graphics.ManagedBytes, region image.Rectangle) {
+// WritePixels writes pixels in the image's format to region. It takes pixels, which it gives back
+// once they are uploaded.
+//
+// The write is buffered, to join the image's other writes, until the image is next drawn or read
+// or the queue is next flushed. Once the pixels written since the last flush reach
+// maxPendingUploadBytes, WritePixels flushes the queue to graphicsDriver as an intermediate flush,
+// so that large uploads give their pixels back promptly rather than at the end of the frame. A nil
+// graphicsDriver, before the driver is made, leaves them to the next flush.
+func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pixels *graphics.ManagedBytes, region image.Rectangle) {
 	if got, want := pixels.Len(), i.format.BytesPerPixel()*region.Dx()*region.Dy(); got != want {
 		panic(fmt.Sprintf("graphicscommand: len(pixels) must be %d but %d at WritePixels", want, got))
 	}
+	mgr := &theCommandQueueManager
+	mgr.pendingUploadBytes += pixels.Len()
 	// Release the previous pixels if the region is included by the new region.
 	// Successive WritePixels calls might accumulate the pixels and never release,
 	// especially when the image is unmanaged (#3036).
@@ -436,6 +457,13 @@ func (i *Image) WritePixels(pixels *graphics.ManagedBytes, region image.Rectangl
 		pixels: pixels,
 		region: region,
 	})
+	if !i.listedForFlush {
+		i.listedForFlush = true
+		mgr.bufferedImages = append(mgr.bufferedImages, i)
+	}
+	if graphicsDriver != nil && mgr.pendingUploadBytes >= maxPendingUploadBytes {
+		mgr.flushUploads(graphicsDriver)
+	}
 }
 
 func LogImagesInfo(images []*Image) {

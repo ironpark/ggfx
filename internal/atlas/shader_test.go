@@ -62,9 +62,9 @@ func TestImageDrawTwice(t *testing.T) {
 
 	dst := atlas.NewImage(w, h, atlas.ImageTypeRegular)
 	src0 := atlas.NewImage(w, h, atlas.ImageTypeRegular)
-	src0.WritePixels([]byte{0xff, 0xff, 0xff, 0xff}, image.Rect(0, 0, w, h))
+	src0.WritePixels(render.GraphicsDriver(), []byte{0xff, 0xff, 0xff, 0xff}, image.Rect(0, 0, w, h))
 	src1 := atlas.NewImage(w, h, atlas.ImageTypeRegular)
-	src1.WritePixels([]byte{0x80, 0x80, 0x80, 0xff}, image.Rect(0, 0, w, h))
+	src1.WritePixels(render.GraphicsDriver(), []byte{0x80, 0x80, 0x80, 0xff}, image.Rect(0, 0, w, h))
 
 	vs := quadVertices(w, h, 0, 0, 1)
 	is := graphics.QuadIndices()

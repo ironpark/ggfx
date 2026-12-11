@@ -36,7 +36,7 @@ func flushQueue(t *testing.T) {
 
 // writeColor writes c to region of img.
 func writeColor(img *graphicscommand.Image, region image.Rectangle, c color.RGBA) {
-	img.WritePixels(graphics.NewManagedBytes(4*region.Dx()*region.Dy(), func(bs []byte) {
+	img.WritePixels(render.GraphicsDriver(), graphics.NewManagedBytes(4*region.Dx()*region.Dy(), func(bs []byte) {
 		for i := 0; i < len(bs); i += 4 {
 			bs[i], bs[i+1], bs[i+2], bs[i+3] = c.R, c.G, c.B, c.A
 		}
@@ -191,4 +191,135 @@ func TestWritePixelsNextToReadRegion(t *testing.T) {
 		t.Errorf("write-pixels commands after a write next to a read region: got %d, want 2", got)
 	}
 	flushQueue(t)
+}
+
+// writeRows writes c to the rows [y0, y1) of img, of width w.
+func writeRows(img *graphicscommand.Image, w, y0, y1 int, c color.RGBA) {
+	writeColor(img, image.Rect(0, y0, w, y1), c)
+}
+
+// Writes to an image that is not drawn are uploaded once the pixels written reach the limit,
+// rather than held in Go memory until the image is first drawn, and come out in order.
+func TestWritePixelsPendingBytesBounded(t *testing.T) {
+	const w, rows = 1024, 64
+	const stripBytes = 4 * w * rows
+	const strips = 4 * graphicscommand.MaxPendingUploadBytes / stripBytes
+	img := graphicscommand.NewImage(w, strips*rows, nil, "")
+	flushQueue(t)
+
+	gen := graphicscommand.GenerationForTesting()
+	for k := range strips {
+		writeRows(img, w, k*rows, (k+1)*rows, color.RGBA{R: byte(k + 1), A: 0xff})
+		if got, limit := graphicscommand.PendingUploadBytesForTesting(), graphicscommand.MaxPendingUploadBytes; got >= limit {
+			t.Fatalf("after strip %d: pending upload bytes = %d, want < %d", k, got, limit)
+		}
+	}
+	if flushes := graphicscommand.GenerationForTesting() - gen; flushes < 3 {
+		t.Errorf("flushes while writing %d bytes: got %d, want at least 3", strips*stripBytes, flushes)
+	}
+
+	for k := range strips {
+		if got, want := pixelAt(t, img, k%w, k*rows+rows/2), (color.RGBA{R: byte(k + 1), A: 0xff}); got != want {
+			t.Errorf("strip %d: got %v, want %v", k, got, want)
+		}
+	}
+}
+
+// Without a driver, a write cannot flush the queue: the next flush takes its pixels.
+func TestWritePixelsWithoutDriverWaitsForFlush(t *testing.T) {
+	const w, h = 1024, 2048
+	img := graphicscommand.NewImage(w, h, nil, "")
+	flushQueue(t)
+
+	region := image.Rect(0, 0, w, h)
+	img.WritePixels(nil, graphics.NewManagedBytes(4*w*h, func(bs []byte) {
+		for i := 0; i < len(bs); i += 4 {
+			bs[i], bs[i+1], bs[i+2], bs[i+3] = 0, 0xff, 0, 0xff
+		}
+	}), region)
+	if got, want := graphicscommand.PendingUploadBytesForTesting(), 4*w*h; got != want {
+		t.Errorf("pending upload bytes: got %d, want %d", got, want)
+	}
+	flushQueue(t)
+	if got := graphicscommand.PendingUploadBytesForTesting(); got != 0 {
+		t.Errorf("pending upload bytes after a flush: got %d, want 0", got)
+	}
+	if got, want := pixelAt(t, img, 7, 1500), (color.RGBA{G: 0xff, A: 0xff}); got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A flush, at the end of a frame or between, enqueues the writes of an image not drawn yet, so
+// that they do not wait, with their pixels, for the image to be drawn.
+func TestWritePixelsBufferedWritesDoNotOutliveFlush(t *testing.T) {
+	const w, h = 16, 16
+	img := graphicscommand.NewImage(w, h, nil, "")
+	flushQueue(t)
+
+	writeColor(img, image.Rect(0, 0, w, h), color.RGBA{B: 0xff, A: 0xff})
+	if got := len(img.BufferedWritePixelsArgsForTesting()); got != 1 {
+		t.Fatalf("buffered writes before the flush: got %d, want 1", got)
+	}
+	if err := graphicscommand.FlushCommands(render.GraphicsDriver(), graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(img.BufferedWritePixelsArgsForTesting()); got != 0 {
+		t.Errorf("buffered writes after the flush: got %d, want 0", got)
+	}
+	if got := graphicscommand.PendingUploadBytesForTesting(); got != 0 {
+		t.Errorf("pending upload bytes after the flush: got %d, want 0", got)
+	}
+	if got, want := pixelAt(t, img, 3, 3), (color.RGBA{B: 0xff, A: 0xff}); got != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A write that reaches the limit flushes the queue with the writes buffered in every image, each
+// after the draws that read the region it writes: a draw before a write still reads the pixels
+// before it, and a draw after it the pixels it wrote.
+func TestWritePixelsLimitFlushKeepsOrderWithDraws(t *testing.T) {
+	const w, h = 64, 8
+	page := graphicscommand.NewImage(w, h, nil, "")
+	dst0 := graphicscommand.NewImage(w, h, nil, "")
+	dst1 := graphicscommand.NewImage(w, h, nil, "")
+	const bw, bh = 1024, 2048
+	big := graphicscommand.NewImage(bw, bh, nil, "")
+	clearRegion(dst0, image.Rect(0, 0, w, h))
+	clearRegion(dst1, image.Rect(0, 0, w, h))
+	flushQueue(t)
+
+	red := color.RGBA{R: 0xff, A: 0xff}
+	green := color.RGBA{G: 0xff, A: 0xff}
+	blue := color.RGBA{B: 0xff, A: 0xff}
+
+	writeColor(page, slot(0), red)
+	copyRegion(dst0, page, slot(0))
+	// Buffered: the draw above read slot 0, so this write cannot join the red one.
+	writeColor(page, slot(0), green)
+	// Buffered, and free to join the red write: no draw read slot 1.
+	writeColor(page, slot(1), blue)
+
+	gen := graphicscommand.GenerationForTesting()
+	writeRows(big, bw, 0, bh, blue)
+	if graphicscommand.GenerationForTesting() == gen {
+		t.Fatalf("a write of %d bytes did not flush the queue", 4*bw*bh)
+	}
+	if got := len(page.BufferedWritePixelsArgsForTesting()); got != 0 {
+		t.Errorf("writes still buffered in another image after the flush: %d", got)
+	}
+	copyRegion(dst1, page, slot(0))
+	copyRegion(dst1, page, slot(1))
+
+	if got, want := pixelAt(t, dst0, 2, 2), red; got != want {
+		t.Errorf("dst0, drawn before the green write: got %v, want %v", got, want)
+	}
+	if got, want := pixelAt(t, dst1, 2, 2), green; got != want {
+		t.Errorf("dst1, drawn after the green write: got %v, want %v", got, want)
+	}
+	if got, want := pixelAt(t, dst1, 6, 2), blue; got != want {
+		t.Errorf("dst1 at slot 1: got %v, want %v", got, want)
+	}
+	if got, want := pixelAt(t, big, 100, 2000), blue; got != want {
+		t.Errorf("big: got %v, want %v", got, want)
+	}
 }

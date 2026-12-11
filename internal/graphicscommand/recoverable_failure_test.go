@@ -386,7 +386,7 @@ func TestRolledBackBatchInvalidatesWrittenImages(t *testing.T) {
 				}}
 			},
 			tail: func(dst *Image) {
-				dst.WritePixels(makeFilledManagedBytes(4*2*2, 3), image.Rect(0, 0, 2, 2))
+				dst.WritePixels(nil, makeFilledManagedBytes(4*2*2, 3), image.Rect(0, 0, 2, 2))
 				dst.flushBufferedWritePixels()
 			},
 		},
@@ -405,7 +405,7 @@ func TestRolledBackBatchInvalidatesWrittenImages(t *testing.T) {
 
 			endErr := errors.New("batch rolled back at End")
 			drv.setHooks(tc.hooks(endErr))
-			written.WritePixels(makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
+			written.WritePixels(drv, makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
 			copyQuad(page, written, image.Rect(0, 0, 4, 4), sh)
 			drawQuad(appTarget, nil, image.Rectangle{}, sh)
 			if tc.tail != nil {
@@ -478,10 +478,10 @@ func TestBufferedWriteNotHoistedOverUnsafeRead(t *testing.T) {
 			if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 				t.Fatal(err)
 			}
-			big.WritePixels(makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
+			big.WritePixels(drv, makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
 			drawQuad(dst, big, image.Rect(0, 0, 4, 4), sh)
 			// Far outside the read region and its filter margin.
-			big.WritePixels(makeFilledManagedBytes(4*4*4, 2), image.Rect(6, 0, 10, 4))
+			big.WritePixels(drv, makeFilledManagedBytes(4*4*4, 2), image.Rect(6, 0, 10, 4))
 			big.flushBufferedWritePixels()
 
 			var kinds []string
@@ -524,7 +524,7 @@ func TestReadPixelsRollbackInvalidatesWrittenImages(t *testing.T) {
 	drv.setHooks(faultHooks{ReadPixels: func(*faultImage, []graphicsdriver.PixelsArgs) error {
 		return batchRolledBackError{}
 	}})
-	written.WritePixels(makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
+	written.WritePixels(drv, makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
 	copyQuad(page, written, image.Rect(0, 0, 4, 4), sh)
 	buf := make([]byte, 2*2*4)
 	if err := src.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 2, 2)}}); err == nil {

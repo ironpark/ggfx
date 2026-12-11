@@ -48,7 +48,7 @@ func TestGrowSmallSourcePage(t *testing.T) {
 						}
 					}
 				}
-				img.WritePixels(pix, image.Rect(0, 0, w, h))
+				img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 				imgs[k] = img
 			}
 
@@ -110,7 +110,7 @@ func TestAllocateTwoPassPrefersSiblingFreeSpace(t *testing.T) {
 				} else {
 					img.AllocateOnBackendOfForTesting(p0[0])
 				}
-				img.WritePixels(makePix(byte(10+k)), image.Rect(0, 0, side, side))
+				img.WritePixels(render.GraphicsDriver(), makePix(byte(10+k)), image.Rect(0, 0, side, side))
 				p0[k] = img
 			}
 			if bw, bh := p0[0].BackendSizeForTesting(); bw != 256 || bh != 256 {
@@ -121,7 +121,7 @@ func TestAllocateTwoPassPrefersSiblingFreeSpace(t *testing.T) {
 			p1Anchor := atlas.NewImageWithFormat(side, side, atlas.ImageTypeRegular, format)
 			defer p1Anchor.Deallocate()
 			p1Anchor.AllocateOnNewSourcePageForTesting()
-			p1Anchor.WritePixels(makePix(40), image.Rect(0, 0, side, side))
+			p1Anchor.WritePixels(render.GraphicsDriver(), makePix(40), image.Rect(0, 0, side, side))
 			if bw, bh := p1Anchor.BackendSizeForTesting(); bw != 256 || bh != 256 {
 				t.Fatalf("page 1 initial size = %dx%d, want 256x256", bw, bh)
 			}
@@ -136,7 +136,7 @@ func TestAllocateTwoPassPrefersSiblingFreeSpace(t *testing.T) {
 				img := atlas.NewImageWithFormat(side, side, atlas.ImageTypeRegular, format)
 				defer img.Deallocate()
 				img.AllocateOnBackendsOfForTesting(p0[0], p1Anchor)
-				img.WritePixels(makePix(byte(50+k)), image.Rect(0, 0, side, side))
+				img.WritePixels(render.GraphicsDriver(), makePix(byte(50+k)), image.Rect(0, 0, side, side))
 				p1Rest[k] = img
 				if bw, bh := p0[0].BackendSizeForTesting(); bw != 256 || bh != 256 {
 					t.Fatalf("after alloc %d: page 0 grew to %dx%d despite free space on sibling page 1", k, bw, bh)
@@ -161,7 +161,7 @@ func TestAllocateTwoPassPrefersSiblingFreeSpace(t *testing.T) {
 			overflow := atlas.NewImageWithFormat(side, side, atlas.ImageTypeRegular, format)
 			defer overflow.Deallocate()
 			overflow.AllocateOnBackendsOfForTesting(p0[0], p1Anchor)
-			overflow.WritePixels(makePix(90), image.Rect(0, 0, side, side))
+			overflow.WritePixels(render.GraphicsDriver(), makePix(90), image.Rect(0, 0, side, side))
 			if bw, bh := p0[0].BackendSizeForTesting(); bw*bh <= 256*256 {
 				t.Errorf("after both pages filled: page 0 size = %dx%d, want grown past 256x256", bw, bh)
 			}

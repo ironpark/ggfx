@@ -114,14 +114,15 @@ type commandQueue struct {
 
 	uint32sBuffer uint32sBuffer
 
-	// flushDriver, flushMode, flushSync, flushLogger and flushBorrowed are the arguments of the
-	// flush in progress, flushErr its error when it is synchronous, and runFlushFunc q.runFlush,
-	// bound once.
+	// flushDriver, flushMode, flushSync, flushLogger, flushBorrowed and flushKeepsErr are the
+	// arguments of the flush in progress, flushErr its error when it is synchronous and does not
+	// keep it, and runFlushFunc q.runFlush, bound once.
 	flushDriver   graphicsdriver.Graphics
 	flushMode     graphicsdriver.FlushMode
 	flushSync     bool
 	flushLogger   debug.FrameLogger
 	flushBorrowed func(graphicsdriver.Graphics) error
+	flushKeepsErr bool
 	flushErr      error
 	runFlushFunc  func()
 
@@ -477,10 +478,14 @@ func (q *commandQueue) Enqueue(command command) {
 
 // Flush flushes the command queue.
 func (q *commandQueue) Flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
-	return q.flushQueued(graphicsDriver, mode, false, nil)
+	return q.flushQueued(graphicsDriver, mode, false, nil, false)
 }
 
-func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, forceSync bool, borrowed func(graphicsdriver.Graphics) error) error {
+// flushQueued runs the queue on the render thread. It returns the flush's error with those of
+// earlier asynchronous flushes, unless keepErr is set: then it returns nothing, and its error
+// stays, with whether the batch failed as a whole, for the next flush to return, as an
+// asynchronous flush's does.
+func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode, forceSync bool, borrowed func(graphicsdriver.Graphics) error, keepErr bool) error {
 	mgr := q.mgr
 	if mgr == nil {
 		mgr = &theCommandQueueManager
@@ -491,9 +496,11 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		// Pending disposals were already discarded when terminalErr was latched; settle
 		// this detached queue locally so proxies fail, ManagedBytes release, and callbacks abort.
 		q.resetCommands(mode, 0, nil, true)
-		priorErr := mgr.drainAsyncErr()
 		mgr.putCommandQueue(q)
-		return joinTerminalErr(priorErr, termErr)
+		if keepErr {
+			return nil
+		}
+		return joinTerminalErr(mgr.drainAsyncErr(), termErr)
 	}
 
 	// Disable asynchronous rendering when presenting, as vsync is on and asynchronous rendering
@@ -517,6 +524,7 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 	q.flushSync = sync
 	q.flushLogger = debug.SwitchFrameLogger()
 	q.flushBorrowed = borrowed
+	q.flushKeepsErr = keepErr
 	q.flushErr = nil
 	if q.runFlushFunc == nil {
 		q.runFlushFunc = q.runFlush
@@ -537,9 +545,12 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		_ = mgr.takePendingDisposals()
 		mgr.latchTerminalErr(threadErr)
 		q.resetCommands(mode, 0, nil, true)
-		priorErr := mgr.drainAsyncErr()
 		mgr.putCommandQueue(q)
-		return joinTerminalErr(priorErr, threadErr)
+		if keepErr {
+			// The terminal error is latched: every later flush returns it.
+			return nil
+		}
+		return joinTerminalErr(mgr.drainAsyncErr(), threadErr)
 	}
 
 	if sync {
@@ -549,6 +560,9 @@ func (q *commandQueue) flushQueued(graphicsDriver graphicsdriver.Graphics, mode 
 		return err
 	}
 
+	if keepErr {
+		return nil
+	}
 	err := mgr.drainAsyncErr()
 	if termErr := mgr.loadTerminalErr(); termErr != nil {
 		return joinTerminalErr(err, termErr)
@@ -604,7 +618,7 @@ func (q *commandQueue) runFlush() {
 	if mgr == nil {
 		mgr = &theCommandQueueManager
 	}
-	driver, mode, sync, logger, borrowed := q.flushDriver, q.flushMode, q.flushSync, q.flushLogger, q.flushBorrowed
+	driver, mode, sync, logger, borrowed, keepErr := q.flushDriver, q.flushMode, q.flushSync, q.flushLogger, q.flushBorrowed, q.flushKeepsErr
 	q.flushDriver, q.flushLogger, q.flushBorrowed = nil, nil, nil
 	defer logger.Flush()
 
@@ -658,7 +672,7 @@ func (q *commandQueue) runFlush() {
 	}
 
 	if err != nil {
-		if sync {
+		if sync && !keepErr {
 			q.flushErr = err
 			return
 		}
@@ -1340,6 +1354,14 @@ type commandQueueManager struct {
 	// still in the current queue.
 	generation uint64
 
+	// bufferedImages are the images that buffered writes since the last flush, which enqueues
+	// their writes first (see enqueueBufferedWrites).
+	bufferedImages []*Image
+
+	// pendingUploadBytes is the size of the pixels written since the last flush and not released:
+	// those buffered in images and those of the write-pixels commands of the current queue.
+	pendingUploadBytes int
+
 	// asyncErr holds the error reported by an asynchronous flush until the next flush drains it.
 	asyncErr atomic.Pointer[asyncError]
 
@@ -1661,9 +1683,53 @@ func (c *commandQueueManager) enqueueDrawQuadsCommand(dst *Image, srcs [graphics
 	c.current.EnqueueDrawQuadsCommand(dst, srcs, quads, blend, dstRegion, srcRegions, shader, uniforms)
 }
 
-// detach unconditionally switches c.current to a fresh queue and advances c.generation so no
-// queued commands can ever remain stranded in c.current across a flush or error path.
+// maxPendingUploadBytes is how many bytes of written pixels the queue holds before a write flushes
+// it (see Image.WritePixels). It is the most the pool of upload bytes keeps (graphics.ManagedBytes),
+// so that the arrays of a flush can all go back to the pool. A flush ends the driver's command
+// buffer, which costs far less than copying this many bytes twice, to the queue and to the GPU, and
+// glyph and icon uploads, a few kilobytes a frame, never reach it.
+const maxPendingUploadBytes = 8 << 20
+
+// enqueueBufferedWrites enqueues the writes buffered in images, so that none outlives the flush
+// ahead: an image written but not drawn yet would otherwise hold a copy of its pixels on top of its
+// texture until it is drawn. The writes go after the commands queued so far, as none of those
+// touched their images since they were written. The writes of an image that failed to be made are
+// dropped rather than failing the flush: the image can never be drawn or read, and they could only
+// be seen by drawing or reading it, which reports the failure.
+func (c *commandQueueManager) enqueueBufferedWrites() {
+	for k, img := range c.bufferedImages {
+		if img.IsInvalidated() {
+			img.discardBufferedWritePixels()
+		} else {
+			img.flushBufferedWritePixels()
+		}
+		img.listedForFlush = false
+		c.bufferedImages[k] = nil
+	}
+	c.bufferedImages = keepSmall(c.bufferedImages, maxKeptWrites)
+}
+
+// flushUploads flushes the queue as an intermediate flush, so that the pixels written are uploaded
+// and given back now. Its caller has no error to return: the flush's error is kept, as an
+// asynchronous flush's is, for the next flush to return. While an error is pending or the driver is
+// lost, it leaves the pixels to the next flush, which reports the error.
+func (c *commandQueueManager) flushUploads(graphicsDriver graphicsdriver.Graphics) {
+	if c.hasAsyncErr() || c.loadTerminalErr() != nil {
+		return
+	}
+	prev := c.detach()
+	if prev == nil {
+		return
+	}
+	_ = prev.flushQueued(graphicsDriver, graphicsdriver.FlushModeIntermediate, false, nil, true)
+}
+
+// detach enqueues the buffered writes, then unconditionally switches c.current to a fresh queue and
+// advances c.generation so no queued commands can ever remain stranded in c.current across a flush
+// or error path.
 func (c *commandQueueManager) detach() *commandQueue {
+	c.enqueueBufferedWrites()
+	c.pendingUploadBytes = 0
 	prev := c.current
 	if prev != nil {
 		c.observeBuffers(len(prev.vertices), len(prev.indices), len(prev.quads))
@@ -1686,7 +1752,7 @@ func (c *commandQueueManager) flushWithBorrowed(graphicsDriver graphicsdriver.Gr
 	if prev == nil {
 		prev = c.getQueue()
 	}
-	return prev.flushQueued(graphicsDriver, graphicsdriver.FlushModeIntermediate, true, borrowed)
+	return prev.flushQueued(graphicsDriver, graphicsdriver.FlushModeIntermediate, true, borrowed, false)
 }
 
 // uint32sBuffer is a reusable buffer to allocate []uint32.
