@@ -417,6 +417,10 @@ pub const MemoryStats = extern struct {
     upload_arena_bytes: u64,
     /// The buffer kept for reading pixels back.
     readback_buffer_bytes: u64,
+    /// Command buffers committed to the GPU since the device was created. Read twice, it
+    /// tells whether anything was submitted in between: the OS keeps its own GPU working
+    /// memory for a process for as long as it keeps submitting.
+    committed_command_buffers: u64,
 };
 
 pub const UploadArena = extern struct {
@@ -720,7 +724,7 @@ comptime {
     checkOffset(DebugStats, "binds_skipped", 48);
     checkOffset(DebugStats, "uploaded_bytes", 56);
 
-    checkSize(MemoryStats, 96);
+    checkSize(MemoryStats, 104);
     checkOffset(MemoryStats, "struct_size", 0);
     checkOffset(MemoryStats, "flags", 4);
     checkOffset(MemoryStats, "device_allocated_bytes", 8);
@@ -734,6 +738,7 @@ comptime {
     checkOffset(MemoryStats, "in_flight_submissions", 72);
     checkOffset(MemoryStats, "upload_arena_bytes", 80);
     checkOffset(MemoryStats, "readback_buffer_bytes", 88);
+    checkOffset(MemoryStats, "committed_command_buffers", 96);
 
     checkSize(UploadArena, 40);
     checkOffset(UploadArena, "struct_size", 0);

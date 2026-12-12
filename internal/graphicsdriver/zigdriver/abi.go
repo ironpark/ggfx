@@ -356,7 +356,7 @@ type DebugStats struct {
 // memoryStatsDeviceAllocated is GGFX_MEMORY_STATS_DEVICE_ALLOCATED.
 const memoryStatsDeviceAllocated uint32 = 1 << 0
 
-// MemoryStats mirrors GgfxMemoryStats (96 B).
+// MemoryStats mirrors GgfxMemoryStats (104 B).
 type MemoryStats struct {
 	_                    structs.HostLayout
 	StructSize           uint32
@@ -372,6 +372,7 @@ type MemoryStats struct {
 	InFlightSubmissions  uint64
 	UploadArenaBytes     uint64
 	ReadbackBufferBytes  uint64
+	CommittedCmdBuffers  uint64
 }
 
 // UploadArena mirrors GgfxUploadArena (40 B).
@@ -613,8 +614,8 @@ const (
 	_ = uint(unsafe.Sizeof(DebugStats{}) - 64)
 	_ = uint(64 - unsafe.Sizeof(DebugStats{}))
 
-	_ = uint(unsafe.Sizeof(MemoryStats{}) - 96)
-	_ = uint(96 - unsafe.Sizeof(MemoryStats{}))
+	_ = uint(unsafe.Sizeof(MemoryStats{}) - 104)
+	_ = uint(104 - unsafe.Sizeof(MemoryStats{}))
 
 	_ = uint(unsafe.Sizeof(UploadArena{}) - 40)
 	_ = uint(40 - unsafe.Sizeof(UploadArena{}))

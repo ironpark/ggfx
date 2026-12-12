@@ -511,6 +511,7 @@ func (g *Graphics) MemoryStats() (graphicsdriver.MemoryStats, bool) {
 		InFlightSubmissions: int(out.InFlightSubmissions),
 		UploadArenaBytes:    int64(out.UploadArenaBytes),
 		ReadbackBufferBytes: int64(out.ReadbackBufferBytes),
+		CommandBuffers:      int64(out.CommittedCmdBuffers),
 	}
 	if out.Flags&memoryStatsDeviceAllocated != 0 {
 		st.DeviceAllocatedBytes = int64(out.DeviceAllocatedBytes)

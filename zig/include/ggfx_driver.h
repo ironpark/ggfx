@@ -478,6 +478,7 @@ typedef struct GgfxMemoryStats {
     uint64_t in_flight_submissions;
     uint64_t upload_arena_bytes;     /* the shared upload arena */
     uint64_t readback_buffer_bytes;  /* the buffer kept for reading pixels back */
+    uint64_t committed_command_buffers; /* command buffers committed since the device was created */
 } GgfxMemoryStats;
 
 typedef struct GgfxUploadArena {

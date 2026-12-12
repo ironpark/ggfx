@@ -63,6 +63,16 @@ func TestMemoryStatsFollowsImages(t *testing.T) {
 		t.Fatalf("after disposing the image: Images = %d, ImageBytes = %d, want 0, 0", st.Images, st.ImageBytes)
 	}
 
+	// A frame that draws nothing commits nothing to the GPU.
+	committed := st.CommandBuffers
+	for range 3 {
+		frame(func() {})
+	}
+	st, _ = g.MemoryStats()
+	if st.CommandBuffers != committed {
+		t.Fatalf("three empty frames committed %d command buffers, want none", st.CommandBuffers-committed)
+	}
+
 	if err := g.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
 	}

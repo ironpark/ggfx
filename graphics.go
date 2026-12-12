@@ -102,6 +102,12 @@ type DriverMemory struct {
 	// ReadbackBufferBytes the one kept for reading pixels back.
 	UploadArenaBytes    int64
 	ReadbackBufferBytes int64
+
+	// CommandBuffers counts the command buffers the driver has committed to the GPU since it
+	// started; read twice, it tells whether anything was submitted in between. A frame that
+	// draws nothing commits none. The OS's pool lasts for as long as a process keeps
+	// committing: to give it back, commit nothing for two seconds.
+	CommandBuffers int64
 }
 
 // AtlasPage is a GPU image some images share: its size in pixels, the bytes the GPU keeps for it,
@@ -158,6 +164,7 @@ func ReadDebugInfo(d *DebugInfo) {
 			InFlightSubmissions:  m.InFlightSubmissions,
 			UploadArenaBytes:     m.UploadArenaBytes,
 			ReadbackBufferBytes:  m.ReadbackBufferBytes,
+			CommandBuffers:       m.CommandBuffers,
 		}
 	}
 }

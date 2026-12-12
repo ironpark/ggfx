@@ -81,6 +81,9 @@ type MemoryStats struct {
 	UploadArenaBytes int64
 	// ReadbackBufferBytes is the buffer kept for reading pixels back.
 	ReadbackBufferBytes int64
+	// CommandBuffers counts the command buffers committed to the GPU since the device was
+	// created.
+	CommandBuffers int64
 }
 
 // MemoryReporter is an optional capability for drivers that count what they hold on the GPU.

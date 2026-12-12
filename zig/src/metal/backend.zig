@@ -267,6 +267,7 @@ const MemoryCounters = struct {
     in_flight_submissions: Count = .init(0),
     upload_arena_bytes: Count = .init(0),
     readback_buffer_bytes: Count = .init(0),
+    committed_command_buffers: Count = .init(0),
 };
 
 pub const Backend = struct {
@@ -1192,6 +1193,7 @@ pub const Backend = struct {
             .in_flight_submissions = self.mem.in_flight_submissions.load(.monotonic),
             .upload_arena_bytes = self.mem.upload_arena_bytes.load(.monotonic),
             .readback_buffer_bytes = self.mem.readback_buffer_bytes.load(.monotonic),
+            .committed_command_buffers = self.mem.committed_command_buffers.load(.monotonic),
         };
     }
 
@@ -2158,6 +2160,7 @@ pub const Backend = struct {
         }
         bce.endEncoding();
         cb.commit();
+        _ = self.mem.committed_command_buffers.fetchAdd(1, .monotonic);
         cb.waitUntilCompleted();
         const had_err = cb.hasError() or self.ring.waitAllInFlightChecked();
         if (had_err or self.isDeviceLost()) {
@@ -2750,6 +2753,7 @@ pub const Backend = struct {
         const committed_gen = self.cb_gen;
         std.debug.assert(!cb.isNull());
         cb.commit();
+        _ = self.mem.committed_command_buffers.fetchAdd(1, .monotonic);
         self.cb = .{};
         self.encoders = 0;
         // Vertex/index/quad bindings survive intermediate flushes, so later command buffers
@@ -3121,6 +3125,16 @@ test "memoryStats follows images, in-flight buffers and the pool (real Metal)" {
     try std.testing.expectEqual(@as(u64, 0), st.released_image_bytes);
     try std.testing.expect(st.in_flight_buffer_bytes + st.pooled_buffer_bytes >= buffers.min_upload_buffer_bytes);
     try std.testing.expect(st.in_flight_buffer_count + st.pooled_buffer_count >= 1);
+
+    // The batch's work went to the GPU in one command buffer; a batch that encodes nothing
+    // commits none, whether or not it asks to present.
+    try std.testing.expectEqual(@as(u64, 1), st.committed_command_buffers);
+    for ([_]abi.FlushMode{ .intermediate, .end_frame, .present }) |mode| {
+        try be.beginBatch(&diag);
+        try be.endBatch(mode, &res, &diag);
+    }
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 1), st.committed_command_buffers);
 
     try be.trim(&diag);
     be.memoryStats(&st);
