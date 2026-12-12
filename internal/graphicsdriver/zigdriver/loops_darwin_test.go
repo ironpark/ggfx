@@ -86,8 +86,69 @@ func TestSurfaceLoopsOnMetal(t *testing.T) {
 	}
 }
 
-// SetLoops and SupportsLoops are called from any goroutine while the rendering thread presents,
-// disposes of the surface and closes the device.
+// A Metal surface on the swap chain takes motion layers, at once or with its next frame, until
+// it is disposed; one on a CAMetalLayer takes none.
+func TestSurfaceMotionOnMetal(t *testing.T) {
+	for _, noIOSurface := range []bool{false, true} {
+		opts := Options{Slots: 2}
+		if noIOSurface {
+			opts.Flags |= DeviceFlagMetalNoIOSurface
+		}
+		g := newTestGraphics(t, opts)
+		if g.Caps().Backend != BackendMetal {
+			_ = g.Close()
+			t.Skip("not the Metal backend")
+		}
+		s, _ := newTestViewSurface(t, g)
+		want := graphicsdriver.MotionCaps{}
+		if !noIOSurface {
+			want = graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}
+		}
+		if got := s.MotionCaps(); got != want {
+			t.Fatalf("MetalNoIOSurface %v: MotionCaps() = %+v, want %+v", noIOSurface, got, want)
+		}
+		layers := testMotionLayers()
+		for _, commit := range []graphicsdriver.MotionCommit{graphicsdriver.MotionWithFrame, graphicsdriver.MotionNow} {
+			if got := s.SetMotionLayers(layers, commit); got != !noIOSurface {
+				t.Fatalf("MetalNoIOSurface %v: SetMotionLayers(%v) = %v, want %v", noIOSurface, commit, got, !noIOSurface)
+			}
+		}
+		if !noIOSurface {
+			// A part of a larger image, and a sprite with no pixels.
+			whole := image.NewRGBA(image.Rect(0, 0, 16, 16))
+			layers[1].Content.Sprite = whole.SubImage(image.Rect(3, 5, 9, 16)).(*image.RGBA)
+			layers[1].Content.SpriteVersion++
+			layers[2].Content = graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, Sprite: image.NewRGBA(image.Rectangle{})}
+			if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+				t.Error("SetMotionLayers() = false for a sub-image sprite and an empty one")
+			}
+			// An image is not shown yet, and loops and layers take each other's place.
+			image := []graphicsdriver.MotionLayer{{Scale: 1, Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionImage}}}
+			if s.SetMotionLayers(image, graphicsdriver.MotionNow) {
+				t.Error("SetMotionLayers() = true for an image")
+			}
+			if !s.SetLoops(testNativeLoops()) || !s.SetMotionLayers(nil, graphicsdriver.MotionNow) {
+				t.Error("loops, then no layers, were refused")
+			}
+		}
+		s.Dispose()
+		if s.MotionCaps() != (graphicsdriver.MotionCaps{}) {
+			t.Error("MotionCaps() is not empty after Dispose")
+		}
+		if s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+			t.Error("SetMotionLayers() = true after Dispose")
+		}
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if s.SetMotionLayers(layers, graphicsdriver.MotionNow) || s.MotionCaps() != (graphicsdriver.MotionCaps{}) {
+			t.Error("a closed device's surface takes motion layers")
+		}
+	}
+}
+
+// SetLoops, SupportsLoops, SetMotionLayers and MotionCaps are called from any goroutine while
+// the rendering thread presents, disposes of the surface and closes the device.
 func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
 	g := newTestGraphics(t, Options{Slots: 2})
 	if g.Caps().Backend != BackendMetal {
@@ -133,6 +194,7 @@ func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
 	}
 
 	loops := testNativeLoops()
+	layers := testMotionLayers()
 	stop := make(chan struct{})
 	var wg sync.WaitGroup
 	for i := range 4 {
@@ -144,9 +206,17 @@ func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
 				default:
 				}
 				s.SupportsLoops()
-				if (n+i)%3 == 0 {
+				s.MotionCaps()
+				switch (n + i) % 5 {
+				case 0:
 					s.SetLoops(nil)
-				} else {
+				case 1:
+					s.SetMotionLayers(layers, graphicsdriver.MotionNow)
+				case 2:
+					s.SetMotionLayers(layers, graphicsdriver.MotionWithFrame)
+				case 3:
+					s.SetMotionLayers(nil, graphicsdriver.MotionNow)
+				default:
 					s.SetLoops(loops)
 				}
 			}
@@ -183,5 +253,8 @@ func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
 	}
 	if s.SetLoops(loops) {
 		t.Error("SetLoops() = true after Dispose")
+	}
+	if s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+		t.Error("SetMotionLayers() = true after Dispose")
 	}
 }

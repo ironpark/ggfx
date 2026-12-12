@@ -7,7 +7,7 @@ const cf = @import("cf.zig");
 const iosurface = @import("iosurface.zig");
 const abi = @import("../abi.zig");
 const errors = @import("../errors.zig");
-const loops_mod = @import("loops.zig");
+const motion = @import("motion.zig");
 
 /// How long after the last present before the non-front IOSurface is marked purgeable.
 pub const swap_idle_ns: u64 = 250 * std.time.ns_per_ms;
@@ -50,8 +50,11 @@ pub const SwapChain = struct {
     released: bool = false,
     has_presented: bool = false,
     last_present_ns: u64 = 0,
-    /// The compositor-driven loops shown over the layer, changed with each present.
-    loops: loops_mod.Manager = .{},
+    /// The compositor-driven layers shown over the layer, changed with a present or at once.
+    motion: motion.Manager = .{},
+    /// Whether the layer shows a frame of the chain: from the first present shown until the chain
+    /// is dropped.
+    on_screen: bool = false,
 
     pub fn create(device: mtl.Device, color_space: u32, transparent: bool) ?SwapChain {
         if (iosurface.ensureLoaded() == null) return null;
@@ -70,7 +73,7 @@ pub const SwapChain = struct {
 
     /// Whether loops set now would be shown. Safe to call from any thread.
     pub fn supportsLoops(self: *SwapChain) bool {
-        if (!loops_mod.Manager.available()) return false;
+        if (!motion.Manager.available()) return false;
         self.mu.lock();
         defer self.mu.unlock();
         return !self.released;
@@ -79,11 +82,40 @@ pub const SwapChain = struct {
     /// Records the loops the next present shows, in its CATransaction. Safe to call from any
     /// thread. `error.Unsupported` once released.
     pub fn setLoops(self: *SwapChain, gpa: std.mem.Allocator, loops: []const abi.NativeLoop) errors.Error!void {
-        if (!loops_mod.Manager.available()) return error.Unsupported;
+        if (!motion.Manager.available()) return error.Unsupported;
         self.mu.lock();
         defer self.mu.unlock();
         if (self.released) return error.Unsupported;
-        try self.loops.setPending(gpa, loops);
+        try self.motion.setLoops(gpa, loops);
+    }
+
+    /// Records the layers the chain shows over its buffers, which replace the loops as well.
+    /// They show with the next present, in its CATransaction, or with `now` in one of their
+    /// own before this returns, unless the chain shows nothing yet, or no more, when they wait
+    /// for its next present all the same. Safe to call from any thread. `error.Unsupported`
+    /// once released.
+    pub fn setMotionLayers(self: *SwapChain, gpa: std.mem.Allocator, layers: []const abi.MotionLayer, now: bool) errors.Error!void {
+        if (!motion.Manager.available()) return error.Unsupported;
+        self.mu.lock();
+        if (self.released) {
+            self.mu.unlock();
+            return error.Unsupported;
+        }
+        self.motion.setPending(gpa, layers) catch |err| {
+            self.mu.unlock();
+            return err;
+        };
+        // A chain whose frame is not on the layer yet, or no more, has nothing to show layers over.
+        const shown = now and !self.dropped and self.on_screen and self.front >= 0 and self.layer.id != null;
+        if (shown) {
+            ca.Transaction.begin();
+            ca.Transaction.setDisableActions(true);
+            self.motion.apply(self.layer.id, self.width, self.height, self.color_space);
+            ca.Transaction.commit();
+        }
+        self.mu.unlock();
+        // The calling thread may have no run loop to commit the transaction.
+        if (shown) ca.Transaction.flush();
     }
 
     fn newBuffer(self: *SwapChain, w: u32, h: u32) ?SwapBuffer {
@@ -222,7 +254,8 @@ pub const SwapChain = struct {
             ca.Transaction.begin();
             ca.Transaction.setDisableActions(true);
             tok.layer.setContents(tok.surface);
-            self.loops.apply(tok.layer.id, self.width, self.height, self.color_space);
+            self.on_screen = true;
+            self.motion.apply(tok.layer.id, self.width, self.height, self.color_space);
             ca.Transaction.commit();
         }
         self.mu.unlock();
@@ -280,14 +313,14 @@ pub const SwapChain = struct {
         self.dropped = true;
         var flush = false;
         if (self.layer.id != null) {
-            if (self.loops.hasLayers()) {
-                // The loops' layers leave with the contents, in one transaction without implicit
+            if (self.motion.hasLayers()) {
+                // The motion layers leave with the contents, in one transaction without implicit
                 // animations. They stay asked for: the first present after the window returns
                 // shows them again.
                 ca.Transaction.begin();
                 ca.Transaction.setDisableActions(true);
                 self.layer.setContents(null);
-                self.loops.dropLayers();
+                self.motion.dropLayers();
                 ca.Transaction.commit();
                 flush = true;
             } else {
@@ -297,6 +330,7 @@ pub const SwapChain = struct {
         self.freeLocked(0);
         self.freeLocked(1);
         self.front = -1;
+        self.on_screen = false;
         self.mu.unlock();
         // drop may run on the rendering thread, which has no run loop to commit the transaction.
         if (flush) ca.Transaction.flush();
@@ -311,13 +345,13 @@ pub const SwapChain = struct {
         self.drawing = -1;
         const l = self.layer;
         self.layer = .{};
-        // The loops' layers leave the layer, which the view may still show.
-        const had_layers = self.loops.hasLayers();
+        // The motion layers leave the layer, which the view may still show.
+        const had_layers = self.motion.hasLayers();
         if (had_layers) {
             ca.Transaction.begin();
             ca.Transaction.setDisableActions(true);
         }
-        self.loops.clear();
+        self.motion.clear();
         if (had_layers) ca.Transaction.commit();
         self.mu.unlock();
 

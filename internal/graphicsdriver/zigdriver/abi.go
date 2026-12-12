@@ -386,6 +386,96 @@ type NativeLoop struct {
 	Reserved     uint32
 }
 
+// Motion properties, mirroring GGFX_MOTION_*: what of a layer a track moves.
+const (
+	MotionOpacity       uint8 = 0
+	MotionTranslateX    uint8 = 1
+	MotionTranslateY    uint8 = 2
+	MotionScale         uint8 = 3
+	MotionScaleX        uint8 = 4
+	MotionScaleY        uint8 = 5
+	MotionRotate        uint8 = 6
+	MotionPropertyCount uint8 = 7
+)
+
+// MotionEase kinds, mirroring GGFX_MOTION_EASE_*.
+const (
+	MotionEaseLinear uint32 = 0
+	MotionEaseStep   uint32 = 1
+	MotionEaseBezier uint32 = 2
+)
+
+// MotionTrack flags, mirroring GGFX_MOTION_TRACK_*.
+const (
+	MotionTrackAlternate uint8 = 1 << 0
+	MotionTrackHold      uint8 = 1 << 1
+	MotionTrackKeepPhase uint8 = 1 << 2
+)
+
+// MotionLayer content kinds, mirroring GGFX_MOTION_CONTENT_*.
+const (
+	MotionContentNone   uint32 = 0
+	MotionContentRect   uint32 = 1
+	MotionContentSprite uint32 = 2
+	MotionContentImage  uint32 = 3
+)
+
+// What ggfx_surface_motion_caps reports, mirroring GGFX_MOTION_CAPS_*.
+const (
+	MotionCapsTracks    uint32 = 1 << 0
+	MotionCapsImages    uint32 = 1 << 1
+	MotionCapsCommitNow uint32 = 1 << 2
+)
+
+// MotionCommitNow is GGFX_MOTION_COMMIT_NOW, a flag of ggfx_surface_set_motion_layers.
+const MotionCommitNow uint32 = 1 << 0
+
+// MotionEase mirrors GgfxMotionEase (20 B).
+type MotionEase struct {
+	_              structs.HostLayout
+	Kind           uint32
+	X1, Y1, X2, Y2 float32
+}
+
+// MotionTrack mirrors GgfxMotionTrack (56 B).
+type MotionTrack struct {
+	_          structs.HostLayout
+	Values     unsafe.Pointer
+	Times      unsafe.Pointer
+	Eases      unsafe.Pointer
+	Count      uint32
+	Property   uint8
+	Flags      uint8
+	Reserved   uint16
+	DurationNs uint64
+	Repeat     float64
+	BeginNs    int64
+}
+
+// MotionLayer mirrors GgfxMotionLayer (128 B).
+type MotionLayer struct {
+	_             structs.HostLayout
+	ID            uint64
+	Parent        uint64
+	Frame         Rect
+	Clip          Rect
+	Scale         float64
+	AnchorX       float32
+	AnchorY       float32
+	ClipRadius    float32
+	CornerRadius  float32
+	Color         [4]uint8
+	Content       uint32
+	SpriteID      uint64
+	SpriteVersion uint64
+	Sprite        unsafe.Pointer
+	SpriteWidth   uint32
+	SpriteHeight  uint32
+	SpriteStride  uint32
+	TrackCount    uint32
+	Tracks        unsafe.Pointer
+}
+
 // MemoryStats mirrors GgfxMemoryStats (104 B).
 type MemoryStats struct {
 	_                    structs.HostLayout
@@ -646,6 +736,12 @@ const (
 
 	_ = uint(unsafe.Sizeof(NativeLoop{}) - 120)
 	_ = uint(120 - unsafe.Sizeof(NativeLoop{}))
+	_ = uint(unsafe.Sizeof(MotionEase{}) - 20)
+	_ = uint(20 - unsafe.Sizeof(MotionEase{}))
+	_ = uint(unsafe.Sizeof(MotionTrack{}) - 56)
+	_ = uint(56 - unsafe.Sizeof(MotionTrack{}))
+	_ = uint(unsafe.Sizeof(MotionLayer{}) - 128)
+	_ = uint(128 - unsafe.Sizeof(MotionLayer{}))
 	_ = uint(unsafe.Sizeof(MemoryStats{}) - 104)
 	_ = uint(104 - unsafe.Sizeof(MemoryStats{}))
 

@@ -36,6 +36,9 @@
  *    - ggfx_surface_supports_loops  (optional export)
  *    - ggfx_surface_set_loops       (optional export; applied at the surface's
  *                                    next present)
+ *    - ggfx_surface_motion_caps     (optional export)
+ *    - ggfx_surface_set_motion_layers (optional export; applied at the surface's
+ *                                    next present, or at once)
  *
  * 3. Render-serialized ([render-serialized] — externally serialized, never
  *    concurrent with another [render-serialized] call):
@@ -492,6 +495,89 @@ typedef struct GgfxNativeLoop {
     uint32_t reserved;
 } GgfxNativeLoop;
 
+/* GgfxMotionTrack.property: what of a layer a track moves */
+#define GGFX_MOTION_OPACITY     0u
+#define GGFX_MOTION_TRANSLATE_X 1u /* pixels along the axes of what holds the layer */
+#define GGFX_MOTION_TRANSLATE_Y 2u
+#define GGFX_MOTION_SCALE       3u /* about the anchor, both ways; not with the two below */
+#define GGFX_MOTION_SCALE_X     4u
+#define GGFX_MOTION_SCALE_Y     5u
+#define GGFX_MOTION_ROTATE      6u /* about the anchor, radians, clockwise on the screen */
+#define GGFX_MOTION_PROPERTY_COUNT 7u
+
+/* GgfxMotionEase.kind */
+#define GGFX_MOTION_EASE_LINEAR 0u
+#define GGFX_MOTION_EASE_STEP   1u /* the earlier value until the later one's time */
+#define GGFX_MOTION_EASE_BEZIER 2u /* as CSS's cubic-bezier(x1, y1, x2, y2) */
+
+/* GgfxMotionTrack.flags */
+#define GGFX_MOTION_TRACK_ALTERNATE  (1u << 0) /* every other pass runs backwards */
+#define GGFX_MOTION_TRACK_HOLD       (1u << 1) /* the first value before, the last after; else at rest */
+#define GGFX_MOTION_TRACK_KEEP_PHASE (1u << 2) /* given again, goes on whatever begin_ns says */
+
+/* GgfxMotionLayer.content */
+#define GGFX_MOTION_CONTENT_NONE   0u /* a layer that only holds others */
+#define GGFX_MOTION_CONTENT_RECT   1u /* a rectangle of color with corner_radius */
+#define GGFX_MOTION_CONTENT_SPRITE 2u /* the sprite times color; color all zero: as it is */
+#define GGFX_MOTION_CONTENT_IMAGE  3u /* an image the GPU drew; no driver shows one yet */
+
+/* ggfx_surface_motion_caps */
+#define GGFX_MOTION_CAPS_TRACKS     (1u << 0) /* none, rect and sprite layers with any tracks */
+#define GGFX_MOTION_CAPS_IMAGES     (1u << 1) /* GGFX_MOTION_CONTENT_IMAGE */
+#define GGFX_MOTION_CAPS_COMMIT_NOW (1u << 2) /* GGFX_MOTION_COMMIT_NOW */
+
+/* ggfx_surface_set_motion_layers flags: the layers show before the call returns, with no frame
+ * and no GPU work. A surface that shows nothing yet shows them with its next present. */
+#define GGFX_MOTION_COMMIT_NOW (1u << 0)
+
+/* The most values a GgfxMotionTrack has. */
+#define GGFX_MOTION_MAX_KEYS 1024u
+
+/* How a track gets from one value to the next. */
+typedef struct GgfxMotionEase {
+    uint32_t kind;
+    float    x1, y1, x2, y2;  /* GGFX_MOTION_EASE_BEZIER: control points, x1 and x2 within 0 and 1 */
+} GgfxMotionEase;
+
+/* Moves one property of a GgfxMotionLayer through values over duration_ns. The arrays are read
+ * only during the call. */
+typedef struct GgfxMotionTrack {
+    const float* values;          /* count values; one: no motion, the fields after flags ignored */
+    const float* times;           /* count times in a pass, 0 first, 1 last, none going back; NULL: even */
+    const GgfxMotionEase* eases;  /* count - 1 easings; NULL: linear */
+    uint32_t count;
+    uint8_t  property;
+    uint8_t  flags;
+    uint16_t reserved;
+    uint64_t duration_ns;         /* one pass */
+    double   repeat;              /* passes; 0: one, infinity: without end */
+    int64_t  begin_ns;            /* when the first pass starts, from the call: before 0, it has */
+} GgfxMotionTrack;
+
+/* Something the system's compositor shows over a surface and moves by itself, so that the app
+ * submits no GPU work while only such layers move. Lengths are in the surface's pixels. */
+typedef struct GgfxMotionLayer {
+    uint64_t id;              /* names the layer across calls; 0: its place in the list. Unique. */
+    uint64_t parent;          /* the ID of the layer this one is in, earlier in the list; 0: the surface */
+    GgfxRect frame;           /* at rest, from the top left of the surface or of the parent's frame */
+    GgfxRect clip;            /* what shows, in frame's coordinates; it does not move. Empty: none */
+    double   scale;           /* pixels per point; 0 or less: the first layer's, or 1 */
+    float    anchor_x;        /* the point it scales and turns about, from frame's top left */
+    float    anchor_y;
+    float    clip_radius;     /* corner radius of clip; clip empty, of frame */
+    float    corner_radius;
+    uint8_t  color[4];        /* R, G, B, A, not premultiplied */
+    uint32_t content;
+    uint64_t sprite_id;       /* with sprite_version, names the pixels: not read when given before */
+    uint64_t sprite_version;
+    const uint8_t* sprite;    /* premultiplied RGBA rows, sprite_stride apart */
+    uint32_t sprite_width;
+    uint32_t sprite_height;
+    uint32_t sprite_stride;
+    uint32_t track_count;
+    const GgfxMotionTrack* tracks;  /* one a property at most */
+} GgfxMotionLayer;
+
 /* GgfxMemoryStats.flags: device_allocated_bytes is the device's own count. */
 #define GGFX_MEMORY_STATS_DEVICE_ALLOCATED (1u << 0)
 
@@ -803,6 +889,20 @@ uint32_t   ggfx_surface_supports_loops(GgfxDevice* dev, uint64_t surface_handle)
  * loop_size is sizeof(GgfxNativeLoop) as the caller knows it. GGFX_ERR_UNSUPPORTED when the
  * surface shows no loops, and nothing changes on any error. An optional export. */
 GgfxStatus ggfx_surface_set_loops(GgfxDevice* dev, uint64_t surface_handle, const GgfxNativeLoop* loops, uint32_t count, uint32_t loop_size);
+
+/* [any-thread] What of motion layers surface_handle shows, GGFX_MOTION_CAPS_*: 0 for a surface
+ * that shows none. An optional export, as ggfx_memory_stats is. */
+uint32_t   ggfx_surface_motion_caps(GgfxDevice* dev, uint64_t surface_handle);
+
+/* [any-thread] Sets the layers surface_handle shows, the later in the list over the earlier,
+ * replacing those and the loops set before, which are such layers; count 0 shows none. They show
+ * from the surface's next present on, or with GGFX_MOTION_COMMIT_NOW in flags before the call
+ * returns. A track given again with the same fields, and a begin within 4 ms of the one it has,
+ * goes on as it is. What is kept is copied before the call returns. layer_size and track_size are
+ * sizeof(GgfxMotionLayer) and sizeof(GgfxMotionTrack) as the caller knows them.
+ * GGFX_ERR_UNSUPPORTED when the surface shows no layers such as these, GGFX_ERR_INVALID_ARGUMENT
+ * when they are not well formed; nothing changes on any error. An optional export. */
+GgfxStatus ggfx_surface_set_motion_layers(GgfxDevice* dev, uint64_t surface_handle, const GgfxMotionLayer* layers, uint32_t count, uint32_t layer_size, uint32_t track_size, uint32_t flags);
 
 /* [render-serialized] Acquires or grows the shared upload arena (called during init before render
  * thread startup or on the render thread during frame encoding). */

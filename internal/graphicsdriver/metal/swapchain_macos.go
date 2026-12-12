@@ -19,6 +19,7 @@ package metal
 import (
 	"errors"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 	"unsafe"
@@ -73,19 +74,53 @@ type swapChain struct {
 	dropped       bool
 	released      bool
 	idleTimer     *time.Timer
-	loops         loopManager
+	motion        motionManager
+	// onScreen is whether the layer shows a frame of the chain: from the first present shown
+	// until the chain is dropped.
+	onScreen bool
 }
 
-// setLoops records the compositor-driven NativeLoops to apply atomically with
-// the next present's CATransaction. It reports false once c is released.
-func (c *swapChain) setLoops(loops []graphicsdriver.NativeLoop) bool {
+// setMotion records the compositor-driven layers the chain shows over its buffers from now, the
+// moment that now names. With MotionWithFrame they are applied in the next present's
+// CATransaction, in one step with the frame; with MotionNow in a transaction of their own before
+// setMotion returns, unless the chain shows nothing yet, or no more, when they wait for the first
+// present as well. It reports false once c is released.
+func (c *swapChain) setMotion(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit, now time.Time) bool {
+	if loadCALoops() != nil {
+		return false
+	}
+	hostNow := caCurrentMediaTime()
+	if commit == graphicsdriver.MotionNow {
+		// A transaction belongs to the thread it began on, and any goroutine may be here.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+	}
+	ok, applied := c.setMotionLocked(layers, commit, hostNow, now)
+	if applied {
+		// The calling thread may have no run loop to commit its implicit transaction.
+		ca.FlushTransaction()
+	}
+	return ok
+}
+
+// setMotionLocked is setMotion under the chain's lock, which it lets go of whatever happens.
+// applied is whether a transaction was committed.
+func (c *swapChain) setMotionLocked(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit, hostNow float64, now time.Time) (ok, applied bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.released {
-		return false
+		return false, false
 	}
-	c.loops.setPending(loops)
-	return true
+	c.motion.setPending(layers, hostNow, now)
+	// A chain whose frame is not on the layer yet, or no more, has nothing to show layers over.
+	if commit == graphicsdriver.MotionNow && !c.dropped && c.onScreen && c.front >= 0 && c.layer != 0 {
+		objc.ID(class_CATransaction).Send(sel_begin)
+		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+		c.motion.applyLocked(c.layer, c.width, c.height, c.colorSpace)
+		objc.ID(class_CATransaction).Send(sel_commit)
+		applied = true
+	}
+	return true, applied
 }
 
 // alive reports whether c is not released yet.
@@ -371,7 +406,8 @@ func (c *swapChain) present(cb mtl.CommandBuffer, onMainThread func(func())) {
 			objc.ID(class_CATransaction).Send(sel_begin)
 			objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 			layer.Send(sel_setContents, surface)
-			c.loops.applyLocked(layer, c.width, c.height, c.colorSpace)
+			c.onScreen = true
+			c.motion.applyLocked(layer, c.width, c.height, c.colorSpace)
 			objc.ID(class_CATransaction).Send(sel_commit)
 		}
 		c.mu.Unlock()
@@ -422,14 +458,16 @@ func (c *swapChain) drop() {
 		objc.ID(class_CATransaction).Send(sel_begin)
 		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 		c.layer.Send(sel_setContents, uintptr(0))
-		// The loops stay pending: the first present after the window returns shows them again.
-		c.loops.dropLayersLocked()
+		// The motion layers stay pending: the first present after the window returns shows them
+		// again.
+		c.motion.dropLayersLocked()
 		objc.ID(class_CATransaction).Send(sel_commit)
 		flushedLayer = true
 	}
 	c.freeLocked(0)
 	c.freeLocked(1)
 	c.front = -1
+	c.onScreen = false
 	c.mu.Unlock()
 	if flushedLayer {
 		// drop may run on the rendering thread, which has no NSRunLoop to commit implicit transactions.
@@ -450,11 +488,11 @@ func (c *swapChain) release() {
 	c.front, c.drawing = -1, -1
 	flushedLayer := false
 	if c.layer != 0 {
-		// The loop sublayers leave the layer, which the view may still show, in one transaction
+		// The motion sublayers leave the layer, which the view may still show, in one transaction
 		// without implicit animations, as drop and present change it.
 		objc.ID(class_CATransaction).Send(sel_begin)
 		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-		c.loops.clearLocked()
+		c.motion.clearLocked()
 		objc.ID(class_CATransaction).Send(sel_commit)
 		flushedLayer = true
 		c.layer.Send(sel_release)

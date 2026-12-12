@@ -1,0 +1,407 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package zigdriver
+
+import (
+	"errors"
+	"image"
+	"image/color"
+	"math"
+	"testing"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+)
+
+func testMotionLayers() []graphicsdriver.MotionLayer {
+	sprite := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	for i := range sprite.Pix {
+		sprite.Pix[i] = 0xff
+	}
+	return []graphicsdriver.MotionLayer{
+		{ID: 1, Frame: image.Rect(10, 10, 10, 10), Scale: 2, Tracks: []graphicsdriver.MotionTrack{
+			{Property: graphicsdriver.MotionRotate, Values: []float32{0, math.Pi}, Duration: time.Second, Repeat: math.Inf(1)},
+			{Property: graphicsdriver.MotionTranslateX, Values: []float32{12}},
+		}},
+		{ID: 2, Parent: 1, Frame: image.Rect(0, 0, 16, 16), Scale: 2, AnchorX: 8, AnchorY: 8,
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 9, SpriteVersion: 1, Sprite: sprite}},
+		{Frame: image.Rect(20, 0, 36, 16), Scale: 2,
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionRect, Color: color.NRGBA{R: 255, A: 255}}},
+	}
+}
+
+// A surface of a backend that shows no motion layers says so and takes none.
+func TestSurfaceMotionUnsupportedOnNullBackend(t *testing.T) {
+	g := newTestGraphics(t, Options{})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+	if g.Caps().Backend != BackendNull {
+		t.Skip("a synthetic view handle is for the null backend only")
+	}
+	surf, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{
+		Kind:   graphicsdriver.SurfaceKindNSView,
+		NSView: graphicsdriver.NSView(0x1234),
+	})
+	if err != nil {
+		t.Fatalf("NewSurface: %v", err)
+	}
+	s := surf.(graphicsdriver.MotionSurface)
+	if caps := s.MotionCaps(); caps != (graphicsdriver.MotionCaps{}) {
+		t.Errorf("MotionCaps() = %+v on the null backend", caps)
+	}
+	for _, commit := range []graphicsdriver.MotionCommit{graphicsdriver.MotionWithFrame, graphicsdriver.MotionNow} {
+		if s.SetMotionLayers(testMotionLayers(), commit) {
+			t.Errorf("SetMotionLayers(%v) = true on the null backend", commit)
+		}
+		if s.SetMotionLayers(nil, commit) {
+			t.Errorf("SetMotionLayers(nil, %v) = true on the null backend", commit)
+		}
+	}
+}
+
+// A driver library built before motion layers were added still loads, and its surfaces show
+// none; one with only one of the two functions is taken as having neither. Its loops are not
+// touched by that.
+func TestLibraryWithoutMotionLoads(t *testing.T) {
+	origOpen, origLookup, origClose, origVersion := openLibraryHandleFn, lookupLibrarySymbolFn, closeLibraryFn, callABIVersionFn
+	defer func() {
+		openLibraryHandleFn, lookupLibrarySymbolFn, closeLibraryFn, callABIVersionFn = origOpen, origLookup, origClose, origVersion
+	}()
+	openLibraryHandleFn = func(path string) (string, uintptr, error) { return path, 0xD00D, nil }
+	callABIVersionFn = func(uintptr) uint32 { return DriverABIVersion }
+	closed := false
+	closeLibraryFn = func(uintptr) { closed = true }
+
+	for _, c := range []struct {
+		caps, set bool
+	}{{false, false}, {true, false}, {false, true}, {true, true}} {
+		lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
+			if (name == "ggfx_surface_motion_caps" && !c.caps) || (name == "ggfx_surface_set_motion_layers" && !c.set) {
+				return 0, errors.New("symbol not found: " + name)
+			}
+			return 0x1000, nil
+		}
+		lib, err := openAndVerifyLibrary("/nonexistent/fake.so")
+		if err != nil || closed {
+			t.Fatalf("%+v: openAndVerifyLibrary = %v, closed = %v", c, err, closed)
+		}
+		want := c.caps && c.set
+		if got := lib.fnSurfaceSetMotionLayers != 0; got != want {
+			t.Errorf("%+v: ggfx_surface_set_motion_layers resolved = %v, want %v", c, got, want)
+		}
+		if got := lib.fnSurfaceMotionCaps != 0; got != want {
+			t.Errorf("%+v: ggfx_surface_motion_caps resolved = %v, want %v", c, got, want)
+		}
+		if lib.fnSurfaceSetLoops == 0 || lib.fnSurfaceSupportsLoops == 0 {
+			t.Errorf("%+v: the loops of a library without motion layers were not resolved", c)
+		}
+	}
+
+	// Such a library's surfaces show no motion layers, and nothing is called.
+	s := &Surface{g: &Graphics{lib: &library{}, dev: 1}}
+	if caps := s.MotionCaps(); caps != (graphicsdriver.MotionCaps{}) {
+		t.Errorf("MotionCaps() = %+v with a library that has no motion layers", caps)
+	}
+	if s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionNow) {
+		t.Error("SetMotionLayers() = true with a library that has no motion layers")
+	}
+}
+
+// What the native driver is handed for motion layers: every field, the pixels of a sprite
+// that is a part of a larger image, a start as its distance from now, and nothing at all for
+// layers that are not well formed.
+func TestSurfaceSetMotionLayersEncoding(t *testing.T) {
+	type call struct {
+		dev, surface, count, layerSize, trackSize, flags uintptr
+		layers                                           []MotionLayer
+		tracks                                           [][]MotionTrack
+		values, times                                    [][][]float32
+		eases                                            [][][]MotionEase
+		sprites                                          [][]byte
+	}
+	var calls []call
+	status := uintptr(StatusOK)
+	fnSet := purego.NewCallback(func(dev, surface uintptr, layers *MotionLayer, count, layerSize, trackSize, flags uintptr) uintptr {
+		c := call{dev: dev, surface: surface, count: count, layerSize: layerSize, trackSize: trackSize, flags: flags}
+		// What is pointed at is only good until this returns: copy all of it.
+		if count > 0 {
+			c.layers = append(c.layers, unsafe.Slice(layers, count)...)
+		}
+		for i := range c.layers {
+			l := &c.layers[i]
+			var tracks []MotionTrack
+			if l.TrackCount > 0 {
+				tracks = append(tracks, unsafe.Slice((*MotionTrack)(l.Tracks), l.TrackCount)...)
+			}
+			var values, times [][]float32
+			var eases [][]MotionEase
+			for j := range tracks {
+				tr := &tracks[j]
+				values = append(values, append([]float32(nil), unsafe.Slice((*float32)(tr.Values), tr.Count)...))
+				var ts []float32
+				if tr.Times != nil {
+					ts = append(ts, unsafe.Slice((*float32)(tr.Times), tr.Count)...)
+				}
+				times = append(times, ts)
+				var es []MotionEase
+				if tr.Eases != nil {
+					es = append(es, unsafe.Slice((*MotionEase)(tr.Eases), tr.Count-1)...)
+				}
+				eases = append(eases, es)
+			}
+			c.tracks = append(c.tracks, tracks)
+			c.values = append(c.values, values)
+			c.times = append(c.times, times)
+			c.eases = append(c.eases, eases)
+			var pix []byte
+			if l.Sprite != nil {
+				n := int(l.SpriteHeight-1)*int(l.SpriteStride) + int(l.SpriteWidth)*4
+				pix = append(pix, unsafe.Slice((*byte)(l.Sprite), n)...)
+			}
+			c.sprites = append(c.sprites, pix)
+		}
+		calls = append(calls, c)
+		return status
+	})
+	caps := uintptr(0)
+	fnCaps := purego.NewCallback(func(dev, surface uintptr) uintptr {
+		if dev != 1 || surface != 7 {
+			t.Errorf("ggfx_surface_motion_caps(%d, %d), want (1, 7)", dev, surface)
+		}
+		return caps
+	})
+	s := &Surface{g: &Graphics{lib: &library{fnSurfaceMotionCaps: fnCaps, fnSurfaceSetMotionLayers: fnSet}, dev: 1}, id: 7}
+
+	for _, c := range []struct {
+		native uint32
+		want   graphicsdriver.MotionCaps
+	}{
+		{0, graphicsdriver.MotionCaps{}},
+		{MotionCapsTracks, graphicsdriver.MotionCaps{Tracks: true}},
+		{MotionCapsImages, graphicsdriver.MotionCaps{Images: true}},
+		{MotionCapsCommitNow, graphicsdriver.MotionCaps{CommitNow: true}},
+		// Bits this side does not know are no capability of it.
+		{MotionCapsTracks | MotionCapsCommitNow | 1<<7, graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}},
+	} {
+		caps = uintptr(c.native)
+		if got := s.MotionCaps(); got != c.want {
+			t.Errorf("MotionCaps() with %#x = %+v, want %+v", c.native, got, c.want)
+		}
+	}
+
+	// A sprite that is a part of a larger image, each of whose pixels says where it is.
+	whole := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	for y := range 16 {
+		for x := range 16 {
+			whole.SetRGBA(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: 7, A: 255})
+		}
+	}
+	part := whole.SubImage(image.Rect(3, 5, 9, 16)).(*image.RGBA)
+	loop, ok := graphicsdriver.MotionLayerFromLoop(&graphicsdriver.NativeLoop{
+		ID: 4, Bounds: image.Rect(0, 0, 8, 8), Scale: 1, Kind: graphicsdriver.NativeLoopRotate, Period: 2 * time.Second,
+	}, time.Now())
+	if !ok {
+		t.Fatal("MotionLayerFromLoop: no layer")
+	}
+	layers := []graphicsdriver.MotionLayer{
+		{ID: 1, Frame: image.Rect(10, 20, 10, 20), Scale: 2, AnchorX: -3, AnchorY: 4.5, Tracks: []graphicsdriver.MotionTrack{
+			{
+				Property: graphicsdriver.MotionOpacity,
+				Values:   []float32{1, 0.25, 1},
+				Times:    []float32{0, 0.75, 1},
+				Eases: []graphicsdriver.MotionEase{
+					{Kind: graphicsdriver.MotionStep},
+					{Kind: graphicsdriver.MotionBezier, X1: 0.1, Y1: 0.2, X2: 0.3, Y2: 0.4},
+				},
+				Duration: 1500 * time.Millisecond, Repeat: 3.5, Alternate: true, Hold: true,
+				Begin: time.Now().Add(-250 * time.Millisecond),
+			},
+			{Property: graphicsdriver.MotionRotate, Values: []float32{0, 1}, Duration: time.Second, Repeat: math.Inf(1)},
+			// One value is no motion: what would say how it moves is not sent.
+			{Property: graphicsdriver.MotionTranslateY, Values: []float32{-6}, Duration: time.Second, Alternate: true, Hold: true, Begin: time.Now()},
+		}},
+		{
+			ID: 2, Parent: 1, Frame: image.Rect(-4, -2, 8, 20), Clip: image.Rect(0, 0, 30, 40), ClipRadius: 5, Scale: 1.5,
+			Content: graphicsdriver.MotionContent{
+				Kind: graphicsdriver.MotionSprite, Color: color.NRGBA{R: 1, G: 2, B: 3, A: 4},
+				SpriteID: 11, SpriteVersion: 12, Sprite: part,
+			},
+		},
+		{
+			Frame: image.Rect(0, 0, 8, 8), Scale: 1,
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionRect, Color: color.NRGBA{R: 9, G: 8, B: 7, A: 6}, CornerRadius: 2.5},
+		},
+		// A sprite with no pixels shows nothing, and is no reason to refuse the others.
+		{Frame: image.Rect(0, 0, 8, 8), Scale: 1, Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 5, Sprite: image.NewRGBA(image.Rectangle{})}},
+		{Frame: image.Rect(0, 0, 8, 8), Scale: 1, Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, Sprite: &image.RGBA{Stride: 16, Rect: image.Rect(0, 0, 4, 4), Pix: make([]byte, 60)}}},
+		loop,
+	}
+	if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+		t.Fatal("SetMotionLayers() = false")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("the native driver was called %d times, want 1", len(calls))
+	}
+	c := calls[0]
+	if c.dev != 1 || c.surface != 7 || c.count != 6 || c.layerSize != 128 || c.trackSize != 56 || c.flags != uintptr(MotionCommitNow) {
+		t.Fatalf("call = dev %d surface %d count %d sizes %d, %d flags %#x", c.dev, c.surface, c.count, c.layerSize, c.trackSize, c.flags)
+	}
+
+	group := c.layers[0]
+	group.Tracks = nil
+	if want := (MotionLayer{ID: 1, Frame: Rect{X0: 10, Y0: 20, X1: 10, Y1: 20}, Scale: 2, AnchorX: -3, AnchorY: 4.5, TrackCount: 3}); group != want {
+		t.Errorf("the group = %+v\nwant %+v", group, want)
+	}
+	if len(c.tracks[0]) != 3 {
+		t.Fatalf("the group has %d tracks, want 3", len(c.tracks[0]))
+	}
+	fade := c.tracks[0][0]
+	if fade.Property != MotionOpacity || fade.Count != 3 || fade.Flags != MotionTrackAlternate|MotionTrackHold ||
+		fade.DurationNs != 1_500_000_000 || fade.Repeat != 3.5 || fade.Reserved != 0 {
+		t.Errorf("the fade = %+v", fade)
+	}
+	// It began a quarter of a second ago, by the clock of this side at the call.
+	if d := time.Duration(fade.BeginNs); d > -250*time.Millisecond || d < -2*time.Second {
+		t.Errorf("the fade begins %v from the call, want 250ms before it", d)
+	}
+	if got, want := c.values[0][0], []float32{1, 0.25, 1}; !equalFloats(got, want) {
+		t.Errorf("the fade's values = %v, want %v", got, want)
+	}
+	if got, want := c.times[0][0], []float32{0, 0.75, 1}; !equalFloats(got, want) {
+		t.Errorf("the fade's times = %v, want %v", got, want)
+	}
+	if got := c.eases[0][0]; len(got) != 2 || got[0] != (MotionEase{Kind: MotionEaseStep}) ||
+		got[1] != (MotionEase{Kind: MotionEaseBezier, X1: 0.1, Y1: 0.2, X2: 0.3, Y2: 0.4}) {
+		t.Errorf("the fade's eases = %+v", got)
+	}
+	turn := c.tracks[0][1]
+	if turn.Property != MotionRotate || turn.Count != 2 || turn.Flags != 0 || turn.DurationNs != 1_000_000_000 ||
+		!math.IsInf(turn.Repeat, 1) || turn.BeginNs != 0 || turn.Times != nil || turn.Eases != nil {
+		t.Errorf("the turn = %+v", turn)
+	}
+	still := c.tracks[0][2]
+	still.Values = nil
+	if want := (MotionTrack{Count: 1, Property: MotionTranslateY}); still != want {
+		t.Errorf("the track of one value = %+v, want %+v", still, want)
+	}
+	if got := c.values[0][2]; len(got) != 1 || got[0] != -6 {
+		t.Errorf("the one value = %v, want -6", got)
+	}
+
+	sprite := c.layers[1]
+	sprite.Sprite = nil
+	if want := (MotionLayer{
+		ID: 2, Parent: 1, Frame: Rect{X0: -4, Y0: -2, X1: 8, Y1: 20}, Clip: Rect{X1: 30, Y1: 40}, Scale: 1.5, ClipRadius: 5,
+		Color: [4]uint8{1, 2, 3, 4}, Content: MotionContentSprite, SpriteID: 11, SpriteVersion: 12,
+		SpriteWidth: 6, SpriteHeight: 11, SpriteStride: 64,
+	}); sprite != want {
+		t.Errorf("the sprite = %+v\nwant %+v", sprite, want)
+	}
+	// Its pixels start at the part's first, (3, 5) of the whole, and end at its last.
+	pix := c.sprites[1]
+	if len(pix) != 10*64+6*4 {
+		t.Fatalf("the sprite has %d bytes, want %d", len(pix), 10*64+6*4)
+	}
+	if pix[0] != 3 || pix[1] != 5 || pix[len(pix)-4] != 8 || pix[len(pix)-3] != 15 {
+		t.Errorf("the sprite's pixels are from (%d, %d) to (%d, %d), want from (3, 5) to (8, 15)", pix[0], pix[1], pix[len(pix)-4], pix[len(pix)-3])
+	}
+
+	if want := (MotionLayer{Frame: Rect{X1: 8, Y1: 8}, Scale: 1, CornerRadius: 2.5, Color: [4]uint8{9, 8, 7, 6}, Content: MotionContentRect}); c.layers[2] != want {
+		t.Errorf("the rectangle = %+v\nwant %+v", c.layers[2], want)
+	}
+	// A sprite with no pixels keeps its place in the list, with nothing to show.
+	for i, want := range []MotionLayer{{Frame: Rect{X1: 8, Y1: 8}, Scale: 1}, {Frame: Rect{X1: 8, Y1: 8}, Scale: 1}} {
+		if got := c.layers[3+i]; got != want {
+			t.Errorf("sprite %d with no pixels = %+v\nwant %+v", i, got, want)
+		}
+	}
+	// A loop's track goes on whenever it is set again.
+	if got := c.tracks[5]; len(got) != 1 || got[0].Flags&MotionTrackKeepPhase == 0 || got[0].Property != MotionRotate || got[0].DurationNs != 2_000_000_000 {
+		t.Errorf("the loop's tracks = %+v", got)
+	}
+
+	// No layers, with the next frame.
+	calls = nil
+	if !s.SetMotionLayers(nil, graphicsdriver.MotionWithFrame) {
+		t.Error("SetMotionLayers(nil) = false")
+	}
+	if len(calls) != 1 || calls[0].count != 0 || calls[0].flags != 0 || calls[0].layerSize != 128 || calls[0].trackSize != 56 {
+		t.Errorf("no layers: calls = %+v", calls)
+	}
+
+	// What the driver refuses is refused.
+	calls = nil
+	status = uintptr(uint32(int32(StatusErrUnsupported)))
+	if s.SetMotionLayers(layers, graphicsdriver.MotionWithFrame) {
+		t.Error("SetMotionLayers() = true though the driver refused")
+	}
+	if len(calls) != 1 {
+		t.Errorf("the driver was asked %d times, want 1", len(calls))
+	}
+	status = uintptr(StatusOK)
+
+	// Layers that are not well formed, an image, and a commit there is none of never reach it.
+	calls = nil
+	for name, bad := range map[string][]graphicsdriver.MotionLayer{
+		"an ID twice":  {{ID: 1, Scale: 1}, {ID: 1, Scale: 1}},
+		"no parent":    {{ID: 1, Parent: 2, Scale: 1}},
+		"a bad track":  {{Scale: 1, Tracks: []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionOpacity, Values: []float32{0, 1}}}}},
+		"no sprite":    {{Scale: 1, Frame: image.Rect(0, 0, 8, 8), Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 3}}},
+		"an image":     {{Scale: 1, Frame: image.Rect(0, 0, 8, 8), Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionImage}}},
+		"unknown kind": {{Scale: 1, Frame: image.Rect(0, 0, 8, 8), Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionImage + 1}}},
+	} {
+		if s.SetMotionLayers(bad, graphicsdriver.MotionNow) {
+			t.Errorf("%s: SetMotionLayers() = true", name)
+		}
+	}
+	if s.SetMotionLayers(layers, graphicsdriver.MotionNow+1) {
+		t.Error("SetMotionLayers() = true for a commit there is none of")
+	}
+	if len(calls) != 0 {
+		t.Errorf("the driver was handed %d sets of layers it should never see", len(calls))
+	}
+
+	// A disposed surface and a closed device take none.
+	s.disposed.Store(true)
+	if s.SetMotionLayers(layers, graphicsdriver.MotionNow) || s.MotionCaps() != (graphicsdriver.MotionCaps{}) {
+		t.Error("a disposed surface takes motion layers")
+	}
+	s.disposed.Store(false)
+	s.g.closed.Store(true)
+	if s.SetMotionLayers(layers, graphicsdriver.MotionNow) || s.MotionCaps() != (graphicsdriver.MotionCaps{}) {
+		t.Error("a closed device's surface takes motion layers")
+	}
+	if len(calls) != 0 {
+		t.Errorf("the driver was called %d times for a surface that is gone", len(calls))
+	}
+}
+
+func equalFloats(a, b []float32) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}

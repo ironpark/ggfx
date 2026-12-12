@@ -83,6 +83,19 @@ test "C ABI device create/destroy lifecycle has zero leaks" {
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_loops(dev, 1, null, 1, @sizeOf(abi.NativeLoop)));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_loops(null, 1, &loops, 1, @sizeOf(abi.NativeLoop)));
 
+    const layers = [_]abi.MotionLayer{std.mem.zeroes(abi.MotionLayer)};
+    const layer_size: u32 = @sizeOf(abi.MotionLayer);
+    const track_size: u32 = @sizeOf(abi.MotionTrack);
+    try std.testing.expectEqual(@as(u32, 0), ggfx.ggfx_surface_motion_caps(dev, 1));
+    try std.testing.expectEqual(@as(u32, 0), ggfx.ggfx_surface_motion_caps(null, 1));
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx.ggfx_surface_set_motion_layers(dev, 1, &layers, 1, layer_size, track_size, 0));
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx.ggfx_surface_set_motion_layers(dev, 1, null, 0, layer_size, track_size, abi.motion_commit_now));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_motion_layers(dev, 1, &layers, 1, layer_size - 8, track_size, 0));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_motion_layers(dev, 1, &layers, 1, layer_size, track_size + 8, 0));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_motion_layers(dev, 1, null, 1, layer_size, track_size, 0));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_motion_layers(dev, 1, &layers, 1, layer_size, track_size, 2));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_motion_layers(null, 1, &layers, 1, layer_size, track_size, 0));
+
     try std.testing.expectEqual(
         abi.Status.ok,
         ggfx.ggfx_device_trim(dev, &err_buf, err_buf.len),

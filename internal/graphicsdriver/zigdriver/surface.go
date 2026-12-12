@@ -22,13 +22,15 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
 // Surface implements graphicsdriver.Surface and optional surface capabilities
-// (KeptSurface, KeptResetter, DamagedSurface, WindowStateSurface, ReadableSurface, LoopedSurface),
+// (KeptSurface, KeptResetter, DamagedSurface, WindowStateSurface, ReadableSurface, LoopedSurface,
+// MotionSurface),
 // honoring the SurfaceCaps flags reported by the active native backend.
 type Surface struct {
 	g        *Graphics
@@ -301,20 +303,169 @@ func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
 			n.PhaseNs = uint64(lp.Phase)
 		}
 		if sp := lp.Sprite; sp != nil {
-			b := sp.Bounds()
-			if b.Empty() || sp.Stride < b.Dx()*4 || len(sp.Pix) < (b.Dy()-1)*sp.Stride+b.Dx()*4 {
+			pix, w, h, ok := nativeSprite(sp)
+			if !ok {
 				// A sprite with no pixels shows nothing.
 				continue
 			}
-			n.Sprite = unsafe.Pointer(&sp.Pix[0])
-			n.SpriteWidth = uint32(b.Dx())
-			n.SpriteHeight = uint32(b.Dy())
-			n.SpriteStride = uint32(sp.Stride)
+			n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = pix, w, h, uint32(sp.Stride)
 		}
 		native = append(native, n)
 	}
 	st := s.g.lib.surfaceSetLoops(s.g.dev, s.id, native)
 	runtime.KeepAlive(loops)
+	return st == StatusOK
+}
+
+// nativeSprite returns where the pixels of sp within its bounds start and their size, or false
+// for an image with no pixels, or fewer than its bounds say.
+func nativeSprite(sp *image.RGBA) (pix unsafe.Pointer, w, h uint32, ok bool) {
+	b := sp.Bounds()
+	if b.Empty() || sp.Stride < b.Dx()*4 {
+		return nil, 0, 0, false
+	}
+	first := sp.PixOffset(b.Min.X, b.Min.Y)
+	if first < 0 || len(sp.Pix)-first < (b.Dy()-1)*sp.Stride+b.Dx()*4 {
+		return nil, 0, 0, false
+	}
+	return unsafe.Pointer(&sp.Pix[first]), uint32(b.Dx()), uint32(b.Dy()), true
+}
+
+// MotionCaps implements graphicsdriver.MotionSurface: what of motion layers the native driver
+// shows over this surface. Safe to call from any goroutine.
+func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
+	if s.disposed.Load() {
+		return graphicsdriver.MotionCaps{}
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetMotionLayers == 0 {
+		return graphicsdriver.MotionCaps{}
+	}
+	caps := s.g.lib.surfaceMotionCaps(s.g.dev, s.id)
+	return graphicsdriver.MotionCaps{
+		Tracks:    caps&MotionCapsTracks != 0,
+		Images:    caps&MotionCapsImages != 0,
+		CommitNow: caps&MotionCapsCommitNow != 0,
+	}
+}
+
+// SetMotionLayers implements graphicsdriver.MotionSurface. The native driver copies what it keeps
+// of the layers before this returns, and shows them with the surface's next present or, with
+// MotionNow, at once. It reports false, and changes nothing, when the surface cannot show layers
+// such as these. Safe to call from any goroutine.
+func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit) bool {
+	if s.disposed.Load() || !graphicsdriver.ValidMotionLayers(layers) {
+		return false
+	}
+	var flags uint32
+	switch commit {
+	case graphicsdriver.MotionWithFrame:
+	case graphicsdriver.MotionNow:
+		flags = MotionCommitNow
+	default:
+		return false
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetMotionLayers == 0 {
+		return false
+	}
+
+	// The native layers point into the caller's slices and into these, all kept alive until
+	// the call returns.
+	tracks := 0
+	for i := range layers {
+		tracks += len(layers[i].Tracks)
+	}
+	var (
+		native       []MotionLayer
+		nativeTracks = make([]MotionTrack, 0, tracks)
+		eases        [][]MotionEase
+	)
+	if len(layers) > 0 {
+		native = make([]MotionLayer, len(layers))
+	}
+	// A track's Begin is sent as its distance from now, which the driver reads on its own clock.
+	now := time.Now()
+	for i := range layers {
+		l := &layers[i]
+		n := &native[i]
+		*n = MotionLayer{
+			ID:           l.ID,
+			Parent:       l.Parent,
+			Frame:        Rect{X0: int32(l.Frame.Min.X), Y0: int32(l.Frame.Min.Y), X1: int32(l.Frame.Max.X), Y1: int32(l.Frame.Max.Y)},
+			Clip:         nativeRect(l.Clip),
+			Scale:        l.Scale,
+			AnchorX:      l.AnchorX,
+			AnchorY:      l.AnchorY,
+			ClipRadius:   l.ClipRadius,
+			CornerRadius: l.Content.CornerRadius,
+			Color:        [4]uint8{l.Content.Color.R, l.Content.Color.G, l.Content.Color.B, l.Content.Color.A},
+		}
+		switch l.Content.Kind {
+		case graphicsdriver.MotionNone:
+			n.Content = MotionContentNone
+		case graphicsdriver.MotionRect:
+			n.Content = MotionContentRect
+		case graphicsdriver.MotionSprite:
+			// A sprite with no pixels shows nothing.
+			if pix, w, h, ok := nativeSprite(l.Content.Sprite); ok {
+				n.Content = MotionContentSprite
+				n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
+				n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = pix, w, h, uint32(l.Content.Sprite.Stride)
+			}
+		default:
+			// An image, which no native driver shows yet.
+			return false
+		}
+		if len(l.Tracks) == 0 {
+			continue
+		}
+		first := len(nativeTracks)
+		for j := range l.Tracks {
+			t := &l.Tracks[j]
+			nt := MotionTrack{
+				Values:   unsafe.Pointer(&t.Values[0]),
+				Count:    uint32(len(t.Values)),
+				Property: uint8(t.Property),
+			}
+			if len(t.Values) > 1 {
+				if t.Times != nil {
+					nt.Times = unsafe.Pointer(&t.Times[0])
+				}
+				if t.Eases != nil {
+					es := make([]MotionEase, len(t.Eases))
+					for k, e := range t.Eases {
+						es[k] = MotionEase{Kind: uint32(e.Kind), X1: e.X1, Y1: e.Y1, X2: e.X2, Y2: e.Y2}
+					}
+					eases = append(eases, es)
+					nt.Eases = unsafe.Pointer(&es[0])
+				}
+				if t.Alternate {
+					nt.Flags |= MotionTrackAlternate
+				}
+				if t.Hold {
+					nt.Flags |= MotionTrackHold
+				}
+				if t.KeepsPhase() {
+					nt.Flags |= MotionTrackKeepPhase
+				}
+				nt.DurationNs = uint64(t.Duration)
+				nt.Repeat = t.Repeat
+				if !t.Begin.IsZero() {
+					nt.BeginNs = int64(t.Begin.Sub(now))
+				}
+			}
+			nativeTracks = append(nativeTracks, nt)
+		}
+		n.TrackCount = uint32(len(l.Tracks))
+		n.Tracks = unsafe.Pointer(&nativeTracks[first])
+	}
+	st := s.g.lib.surfaceSetMotionLayers(s.g.dev, s.id, native, flags)
+	runtime.KeepAlive(layers)
+	runtime.KeepAlive(nativeTracks)
+	runtime.KeepAlive(eases)
 	return st == StatusOK
 }
 

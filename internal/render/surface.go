@@ -215,6 +215,23 @@ func (s *Surface) SupportsLoops() bool {
 	return false
 }
 
+// MotionCaps reports what of motion layers s shows.
+func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
+	if m, ok := s.surface.(graphicsdriver.MotionSurface); ok {
+		return m.MotionCaps()
+	}
+	return graphicsdriver.MotionCaps{}
+}
+
+// SetMotionLayers replaces the compositor-driven layers s shows. It reports false, and changes
+// nothing, when s cannot show them.
+func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit) bool {
+	if m, ok := s.surface.(graphicsdriver.MotionSurface); ok {
+		return m.SetMotionLayers(layers, commit)
+	}
+	return false
+}
+
 // SetLoops sets the compositor-driven NativeLoops presented atomically with the
 // current frame, returning false when the driver does not support them.
 func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {

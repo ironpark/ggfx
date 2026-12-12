@@ -430,6 +430,138 @@ pub const NativeLoop = extern struct {
     reserved: u32,
 };
 
+/// `MotionTrack.property`: what of a layer a track moves.
+pub const motion_opacity: u8 = 0;
+/// In pixels along the axes of what holds the layer; rotation and scale do not turn them.
+pub const motion_translate_x: u8 = 1;
+pub const motion_translate_y: u8 = 2;
+/// About the layer's anchor, both ways alike. A layer has either this or the two below.
+pub const motion_scale: u8 = 3;
+pub const motion_scale_x: u8 = 4;
+pub const motion_scale_y: u8 = 5;
+/// About the layer's anchor, in radians, clockwise on the screen.
+pub const motion_rotate: u8 = 6;
+pub const motion_property_count: u8 = 7;
+
+/// `MotionEase.kind`: at a constant rate.
+pub const motion_ease_linear: u32 = 0;
+/// The earlier value until the later one's time, then the later.
+pub const motion_ease_step: u32 = 1;
+/// As CSS's cubic-bezier(x1, y1, x2, y2).
+pub const motion_ease_bezier: u32 = 2;
+
+/// `MotionTrack.flags`: every other pass runs backwards.
+pub const motion_track_alternate: u8 = 1 << 0;
+/// The first value shows before the first pass and the last after the last one; otherwise the
+/// property is at rest then.
+pub const motion_track_hold: u8 = 1 << 1;
+/// Given again with the same fields but `begin_ns`, the track goes on as it was whatever
+/// `begin_ns` says: a loop's.
+pub const motion_track_keep_phase: u8 = 1 << 2;
+
+/// `MotionLayer.content`: nothing, a layer that only holds others.
+pub const motion_content_none: u32 = 0;
+/// A rectangle of `color` with corners of `corner_radius`.
+pub const motion_content_rect: u32 = 1;
+/// The sprite's pixels multiplied by `color`; a `color` all zero leaves them as they are.
+pub const motion_content_sprite: u32 = 2;
+/// An image the GPU drew. No driver shows one yet.
+pub const motion_content_image: u32 = 3;
+
+/// `ggfx_surface_motion_caps`: layers of no content, rectangles and sprites, with any tracks.
+pub const motion_caps_tracks: u32 = 1 << 0;
+/// `motion_content_image`.
+pub const motion_caps_images: u32 = 1 << 1;
+/// `motion_commit_now`.
+pub const motion_caps_commit_now: u32 = 1 << 2;
+
+/// `ggfx_surface_set_motion_layers` flags: the layers show before the call returns, with no
+/// frame and no GPU work, rather than with the surface's next present. A surface that shows
+/// nothing, hidden or not presented yet, shows them with its next present all the same.
+pub const motion_commit_now: u32 = 1 << 0;
+
+/// The most values a `MotionTrack` has.
+pub const motion_max_keys: u32 = 1024;
+
+/// How a track gets from one value to the next.
+pub const MotionEase = extern struct {
+    /// One of the `motion_ease_*` kinds.
+    kind: u32,
+    /// The control points of `motion_ease_bezier`; `x1` and `x2` within 0 and 1.
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+};
+
+/// Moves one property of a `MotionLayer` through `values` over `duration_ns`, as the system's
+/// compositor computes it. The arrays are read only during the call.
+pub const MotionTrack = extern struct {
+    /// `count` values. One holds the property there with no motion, and the fields after
+    /// `flags` are ignored.
+    values: ?[*]const f32,
+    /// When in a pass, 0 to 1, each value is reached: `count` of them, the first 0, the last
+    /// 1, none before the one it follows. Null spaces the values evenly.
+    times: ?[*]const f32,
+    /// `count - 1` easings, each between a value and the next. Null is linear throughout.
+    eases: ?[*]const MotionEase,
+    count: u32,
+    /// One of the `motion_*` properties.
+    property: u8,
+    /// `motion_track_*`.
+    flags: u8,
+    reserved: u16,
+    /// How long one pass takes.
+    duration_ns: u64,
+    /// How many passes run; 0 means 1, infinity without end.
+    repeat: f64,
+    /// When the first pass starts, from the moment of the call: before 0 it has started.
+    begin_ns: i64,
+};
+
+/// Something the system's compositor shows over a surface and moves by itself, so that the app
+/// submits no GPU work while only such layers move. Lengths are in the surface's pixels.
+pub const MotionLayer = extern struct {
+    /// Names the layer across calls, so that it keeps its layers and its running tracks. 0
+    /// names it by its place in the list. IDs are unique in a list.
+    id: u64,
+    /// The ID of the layer this one is in, which precedes it in the list; 0 for the surface.
+    /// A layer moves, scales, turns and fades with its parent.
+    parent: u64,
+    /// Where the layer is with every track at rest, from the top left of the surface or of its
+    /// parent's frame. It may be empty, for a layer that only holds others.
+    frame: Rect,
+    /// What of the layer and of those in it shows, in `frame`'s coordinates; it does not move
+    /// with the layer. Empty with no `clip_radius` is no clip.
+    clip: Rect,
+    /// Pixels per point; 0 or less takes the first layer's, or 1.
+    scale: f64,
+    /// The point the layer scales and turns about, from `frame`'s top left. It may lie outside.
+    anchor_x: f32,
+    anchor_y: f32,
+    /// Corner radius of `clip`; with `clip` empty, of `frame`.
+    clip_radius: f32,
+    corner_radius: f32,
+    /// Red, green, blue and alpha, not premultiplied.
+    color: [4]u8,
+    /// One of the `motion_content_*` kinds.
+    content: u32,
+    /// Name the sprite's pixels: the driver does not read pixels it was given under the same
+    /// name and size before, in the call before this one or in its cache. `sprite_id` 0 lets
+    /// the pixels name themselves, which are then read at every call.
+    sprite_id: u64,
+    sprite_version: u64,
+    /// `sprite_height` rows of `sprite_width` premultiplied RGBA pixels, `sprite_stride` bytes
+    /// apart. Read only during the call.
+    sprite: ?[*]const u8,
+    sprite_width: u32,
+    sprite_height: u32,
+    sprite_stride: u32,
+    track_count: u32,
+    /// `track_count` tracks, one a property at most.
+    tracks: ?[*]const MotionTrack,
+};
+
 /// `MemoryStats.flags`: `device_allocated_bytes` is the device's own count.
 pub const memory_stats_device_allocated: u32 = 1 << 0;
 
@@ -785,6 +917,43 @@ comptime {
     checkOffset(NativeLoop, "period_ns", 96);
     checkOffset(NativeLoop, "phase_ns", 104);
     checkOffset(NativeLoop, "hop_px", 112);
+
+    checkSize(MotionEase, 20);
+    checkOffset(MotionEase, "kind", 0);
+    checkOffset(MotionEase, "x1", 4);
+    checkOffset(MotionEase, "y2", 16);
+
+    checkSize(MotionTrack, 56);
+    checkOffset(MotionTrack, "values", 0);
+    checkOffset(MotionTrack, "times", 8);
+    checkOffset(MotionTrack, "eases", 16);
+    checkOffset(MotionTrack, "count", 24);
+    checkOffset(MotionTrack, "property", 28);
+    checkOffset(MotionTrack, "flags", 29);
+    checkOffset(MotionTrack, "duration_ns", 32);
+    checkOffset(MotionTrack, "repeat", 40);
+    checkOffset(MotionTrack, "begin_ns", 48);
+
+    checkSize(MotionLayer, 128);
+    checkOffset(MotionLayer, "id", 0);
+    checkOffset(MotionLayer, "parent", 8);
+    checkOffset(MotionLayer, "frame", 16);
+    checkOffset(MotionLayer, "clip", 32);
+    checkOffset(MotionLayer, "scale", 48);
+    checkOffset(MotionLayer, "anchor_x", 56);
+    checkOffset(MotionLayer, "anchor_y", 60);
+    checkOffset(MotionLayer, "clip_radius", 64);
+    checkOffset(MotionLayer, "corner_radius", 68);
+    checkOffset(MotionLayer, "color", 72);
+    checkOffset(MotionLayer, "content", 76);
+    checkOffset(MotionLayer, "sprite_id", 80);
+    checkOffset(MotionLayer, "sprite_version", 88);
+    checkOffset(MotionLayer, "sprite", 96);
+    checkOffset(MotionLayer, "sprite_width", 104);
+    checkOffset(MotionLayer, "sprite_height", 108);
+    checkOffset(MotionLayer, "sprite_stride", 112);
+    checkOffset(MotionLayer, "track_count", 116);
+    checkOffset(MotionLayer, "tracks", 120);
 
     checkSize(MemoryStats, 104);
     checkOffset(MemoryStats, "struct_size", 0);

@@ -1,0 +1,1135 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build darwin && !ios
+
+package metal
+
+import (
+	"errors"
+	"hash/maphash"
+	"image"
+	"image/color"
+	"math"
+	"runtime"
+	"structs"
+	"sync"
+	"time"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
+
+	"github.com/ironpark/ggfx/internal/cocoa"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+)
+
+// SupportsLoops reports whether s presents through the IOSurface swap chain
+// where Core Animation sublayers can animate loops with zero GPU submissions.
+// It reports false once s is disposed. It may be called from any goroutine.
+func (s *Surface) SupportsLoops() bool {
+	// view.chain is set once at initialize and never changes; whether it is still alive is
+	// the chain's own state, read under its mutex.
+	c := s.view.chain
+	return c != nil && c.alive()
+}
+
+// SetLoops records the compositor-driven NativeLoops applied atomically in
+// swapChain.present's Core Animation transaction. It may be called from any
+// goroutine. The loops, including each Sprite's pixels, are copied: the caller
+// may reuse or modify them as soon as SetLoops returns. A sprite with SpriteID 0
+// is identified by its pixel content, so a reused buffer holding new pixels is
+// shown anew. It reports false when s cannot present loops, or is disposed.
+//
+// Loops are motion layers (see graphicsdriver.MotionLayerFromLoop): SetLoops and SetMotionLayers
+// replace what the other set.
+func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
+	c := s.view.chain
+	if c == nil {
+		return false
+	}
+	now := time.Now()
+	var layers []graphicsdriver.MotionLayer
+	for i := range loops {
+		if l, ok := graphicsdriver.MotionLayerFromLoop(&loops[i], now); ok {
+			layers = append(layers, l)
+		}
+	}
+	return c.setMotion(layers, graphicsdriver.MotionWithFrame, now)
+}
+
+// MotionCaps implements graphicsdriver.MotionSurface. It may be called from any goroutine.
+func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
+	if !s.SupportsLoops() || loadCALoops() != nil {
+		return graphicsdriver.MotionCaps{}
+	}
+	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}
+}
+
+// SetMotionLayers implements graphicsdriver.MotionSurface: the layers are Core Animation
+// sublayers of the swap chain's layer, and their tracks its animations, which the window server
+// runs. It may be called from any goroutine.
+func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit) bool {
+	c := s.view.chain
+	if c == nil || !graphicsdriver.ValidMotionLayers(layers) {
+		return false
+	}
+	for i := range layers {
+		if layers[i].Content.Kind == graphicsdriver.MotionImage {
+			return false
+		}
+	}
+	return c.setMotion(layers, commit, time.Now())
+}
+
+type cgPoint struct {
+	_    structs.HostLayout
+	X, Y float64
+}
+
+type cgRect struct {
+	_      structs.HostLayout
+	Origin cgPoint
+	Size   cocoa.CGSize
+}
+
+var (
+	caLoopOnce sync.Once
+	caLoopErr  error
+
+	class_CAKeyframeAnimation   objc.Class
+	class_CAMediaTimingFunction objc.Class
+	class_NSNumber              objc.Class
+	class_NSArray               objc.Class
+
+	sel_addSublayer               = objc.RegisterName("addSublayer:")
+	sel_removeFromSuperlayer      = objc.RegisterName("removeFromSuperlayer")
+	sel_bounds                    = objc.RegisterName("bounds")
+	sel_setFrame                  = objc.RegisterName("setFrame:")
+	sel_setBounds                 = objc.RegisterName("setBounds:")
+	sel_setPosition               = objc.RegisterName("setPosition:")
+	sel_setAnchorPoint            = objc.RegisterName("setAnchorPoint:")
+	sel_setZPosition              = objc.RegisterName("setZPosition:")
+	sel_setOpacity                = objc.RegisterName("setOpacity:")
+	sel_setValueForKeyPath        = objc.RegisterName("setValue:forKeyPath:")
+	sel_setGeometryFlipped        = objc.RegisterName("setGeometryFlipped:")
+	sel_setMasksToBounds          = objc.RegisterName("setMasksToBounds:")
+	sel_setAllowsGroupOpacity     = objc.RegisterName("setAllowsGroupOpacity:")
+	sel_setCornerRadius           = objc.RegisterName("setCornerRadius:")
+	sel_setContentsScale          = objc.RegisterName("setContentsScale:")
+	sel_setBackgroundColor        = objc.RegisterName("setBackgroundColor:")
+	sel_addAnimationForKey        = objc.RegisterName("addAnimation:forKey:")
+	sel_removeAnimationForKey     = objc.RegisterName("removeAnimationForKey:")
+	sel_removeAllAnimations       = objc.RegisterName("removeAllAnimations")
+	sel_animationWithKeyPath      = objc.RegisterName("animationWithKeyPath:")
+	sel_setValues                 = objc.RegisterName("setValues:")
+	sel_setKeyTimes               = objc.RegisterName("setKeyTimes:")
+	sel_setTimingFunctions        = objc.RegisterName("setTimingFunctions:")
+	sel_setDuration               = objc.RegisterName("setDuration:")
+	sel_setBeginTime              = objc.RegisterName("setBeginTime:")
+	sel_setRepeatCount            = objc.RegisterName("setRepeatCount:")
+	sel_setAutoreverses           = objc.RegisterName("setAutoreverses:")
+	sel_setFillMode               = objc.RegisterName("setFillMode:")
+	sel_setRemovedOnCompletion    = objc.RegisterName("setRemovedOnCompletion:")
+	sel_functionWithName          = objc.RegisterName("functionWithName:")
+	sel_functionWithControlPoints = objc.RegisterName("functionWithControlPoints::::")
+	sel_numberWithDouble          = objc.RegisterName("numberWithDouble:")
+	sel_arrayWithObjectsCount     = objc.RegisterName("arrayWithObjects:count:")
+
+	caCurrentMediaTime       func() float64
+	cgColorCreate            func(cs uintptr, components *float64) uintptr
+	cgColorRelease           func(c uintptr)
+	cgColorSpaceCreateByName func(name uintptr) uintptr
+	cgColorSpaceDeviceRGB    func() uintptr
+	cgColorSpaceRelease      func(cs uintptr)
+	cfDataCreate             func(allocator uintptr, bytes *byte, length int) uintptr
+	cgDataProviderCFData     func(data uintptr) uintptr
+	cgDataProviderRelease    func(p uintptr)
+	cgImageCreate            func(w, h, bpc, bpp, bpr uintptr, cs uintptr, bitmapInfo uint32, prov uintptr, decode uintptr, shouldInterpolate bool, intent uint32) uintptr
+	cgImageRelease           func(img uintptr)
+	cfReleaseFn              func(ref uintptr)
+
+	// Cached NSStrings (retained for process lifetime): the key path a property is animated
+	// and set by, and the key its animation is kept under.
+	nsMotionKeyPaths   [graphicsdriver.MotionPropertyCount]objc.ID
+	nsMotionAnimKeys   [graphicsdriver.MotionPropertyCount]objc.ID
+	nsTimingLinear     objc.ID
+	nsFillModeBoth     objc.ID
+	nsFillModeRemoved  objc.ID
+	sharedRGBSpace     uintptr
+	timingFuncLinear   objc.ID
+	motionKeyPathNames = [graphicsdriver.MotionPropertyCount]string{
+		graphicsdriver.MotionOpacity:    "opacity",
+		graphicsdriver.MotionTranslateX: "transform.translation.x",
+		graphicsdriver.MotionTranslateY: "transform.translation.y",
+		graphicsdriver.MotionScale:      "transform.scale",
+		graphicsdriver.MotionScaleX:     "transform.scale.x",
+		graphicsdriver.MotionScaleY:     "transform.scale.y",
+		graphicsdriver.MotionRotate:     "transform.rotation.z",
+	}
+)
+
+const (
+	cgImageAlphaPremultipliedLast = 1
+	cgBitmapByteOrder32Big        = 4 << 12
+)
+
+func loadCALoops() error {
+	caLoopOnce.Do(func() {
+		qc, err := purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			caLoopErr = err
+			return
+		}
+		cg, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			caLoopErr = err
+			return
+		}
+		cf, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			caLoopErr = err
+			return
+		}
+		class_CAKeyframeAnimation = objc.GetClass("CAKeyframeAnimation")
+		class_CAMediaTimingFunction = objc.GetClass("CAMediaTimingFunction")
+		class_NSNumber = objc.GetClass("NSNumber")
+		class_NSArray = objc.GetClass("NSArray")
+		if class_CAKeyframeAnimation == 0 || class_CAMediaTimingFunction == 0 || class_NSNumber == 0 || class_NSArray == 0 {
+			caLoopErr = errors.New("metal: Core Animation classes unavailable")
+			return
+		}
+
+		purego.RegisterLibFunc(&caCurrentMediaTime, qc, "CACurrentMediaTime")
+		purego.RegisterLibFunc(&cgColorCreate, cg, "CGColorCreate")
+		purego.RegisterLibFunc(&cgColorRelease, cg, "CGColorRelease")
+		purego.RegisterLibFunc(&cgColorSpaceCreateByName, cg, "CGColorSpaceCreateWithName")
+		purego.RegisterLibFunc(&cgColorSpaceDeviceRGB, cg, "CGColorSpaceCreateDeviceRGB")
+		purego.RegisterLibFunc(&cgColorSpaceRelease, cg, "CGColorSpaceRelease")
+		purego.RegisterLibFunc(&cfDataCreate, cf, "CFDataCreate")
+		purego.RegisterLibFunc(&cgDataProviderCFData, cg, "CGDataProviderCreateWithCFData")
+		purego.RegisterLibFunc(&cgDataProviderRelease, cg, "CGDataProviderRelease")
+		purego.RegisterLibFunc(&cgImageCreate, cg, "CGImageCreate")
+		purego.RegisterLibFunc(&cgImageRelease, cg, "CGImageRelease")
+		purego.RegisterLibFunc(&cfReleaseFn, cf, "CFRelease")
+
+		for p, name := range motionKeyPathNames {
+			nsMotionKeyPaths[p] = cocoa.NSString_alloc().InitWithUTF8String(name).ID
+			nsMotionAnimKeys[p] = cocoa.NSString_alloc().InitWithUTF8String("ggfx.motion." + name).ID
+		}
+		nsTimingLinear = cocoa.NSString_alloc().InitWithUTF8String("linear").ID
+		nsFillModeBoth = cocoa.NSString_alloc().InitWithUTF8String("both").ID
+		nsFillModeRemoved = cocoa.NSString_alloc().InitWithUTF8String("removed").ID
+		timingFuncLinear = objc.ID(class_CAMediaTimingFunction).Send(sel_functionWithName, nsTimingLinear)
+		timingFuncLinear.Send(sel_retain)
+		sharedRGBSpace = cgColorSpaceDeviceRGB()
+	})
+	return caLoopErr
+}
+
+// motionBeginTolerance is how far apart two starts of the same track may be for the one running
+// to go on (see graphicsdriver.MotionTrack.Begin).
+const motionBeginTolerance = 0.004
+
+// motionTrack is a graphicsdriver.MotionTrack as the manager keeps it: its times and easings
+// written out, and its start on the host's clock (CACurrentMediaTime), fixed when it was set.
+type motionTrack struct {
+	prop      graphicsdriver.MotionProperty
+	values    []float32
+	times     []float32
+	eases     []graphicsdriver.MotionEase
+	duration  float64
+	repeat    float64
+	alternate bool
+	hold      bool
+	keepPhase bool
+	begin     float64
+}
+
+func (t *motionTrack) constant() bool {
+	return len(t.values) == 1
+}
+
+// sameShape reports whether t and o are the same motion, whenever each starts.
+func (t *motionTrack) sameShape(o *motionTrack) bool {
+	if t.prop != o.prop || len(t.values) != len(o.values) {
+		return false
+	}
+	for i, v := range t.values {
+		if v != o.values[i] {
+			return false
+		}
+	}
+	if t.constant() {
+		return true
+	}
+	if t.duration != o.duration || t.repeat != o.repeat || t.alternate != o.alternate || t.hold != o.hold || t.keepPhase != o.keepPhase {
+		return false
+	}
+	for i, v := range t.times {
+		if v != o.times[i] {
+			return false
+		}
+	}
+	for i, e := range t.eases {
+		if e != o.eases[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func newMotionTrack(src *graphicsdriver.MotionTrack, hostNow float64, now time.Time) motionTrack {
+	n := len(src.Values)
+	t := motionTrack{prop: src.Property, values: append([]float32(nil), src.Values...)}
+	if n == 1 {
+		return t
+	}
+	t.times = make([]float32, n)
+	if src.Times != nil {
+		copy(t.times, src.Times)
+	} else {
+		for i := range t.times {
+			t.times[i] = float32(i) / float32(n-1)
+		}
+	}
+	t.eases = make([]graphicsdriver.MotionEase, n-1)
+	for i := range t.eases {
+		if src.Eases != nil {
+			t.eases[i] = src.Eases[i]
+		}
+		if t.eases[i].Kind != graphicsdriver.MotionBezier {
+			t.eases[i] = graphicsdriver.MotionEase{Kind: t.eases[i].Kind}
+		}
+	}
+	t.duration = src.Duration.Seconds()
+	t.repeat = src.Repeat
+	if t.repeat == 0 {
+		t.repeat = 1
+	}
+	t.alternate = src.Alternate
+	t.hold = src.Hold
+	t.keepPhase = src.KeepsPhase()
+	t.begin = hostNow
+	if !src.Begin.IsZero() {
+		t.begin = hostNow - now.Sub(src.Begin).Seconds()
+	}
+	return t
+}
+
+type motionSpriteKey struct {
+	spriteID, version uint64
+	w, h              int
+	col               color.NRGBA
+}
+
+type motionContentKey struct {
+	kind   graphicsdriver.MotionContentKind
+	sprite motionSpriteKey
+	// spriteSum is the sprite's content hash, set only when SpriteID == 0: an unkeyed sprite is
+	// identified by its pixels, so new pixels in a reused buffer refresh the layer and the same
+	// pixels in a new buffer do not.
+	spriteSum    uint64
+	col          color.NRGBA
+	cornerRadius float64
+}
+
+// motionLayer is a MotionLayer as SetMotionLayers saw it. sprite points at a copy the
+// motionManager owns, since the caller may reuse its image as soon as the call returns while the
+// copy is read later, at the next present, on the rendering or the main thread.
+type motionLayer struct {
+	id, parent       uint64
+	frame, clip      image.Rectangle
+	clipRadius       float32
+	scale            float64
+	anchorX, anchorY float32
+	kind             graphicsdriver.MotionContentKind
+	col              color.NRGBA
+	cornerRadius     float32
+	spriteID         uint64
+	spriteVersion    uint64
+	sprite           *image.RGBA
+	// spriteSum is the content hash of an unkeyed sprite's pixels.
+	spriteSum uint64
+	tracks    []motionTrack
+}
+
+// spriteHasPixels reports whether sp has the pixels its bounds say it has.
+func spriteHasPixels(sp *image.RGBA) bool {
+	if sp == nil {
+		return false
+	}
+	b := sp.Bounds()
+	if b.Empty() || sp.Stride < 4*b.Dx() {
+		return false
+	}
+	first := sp.PixOffset(b.Min.X, b.Min.Y)
+	return first >= 0 && len(sp.Pix)-first >= (b.Dy()-1)*sp.Stride+4*b.Dx()
+}
+
+// loopSpriteSeed seeds the content hash of unkeyed sprites.
+var loopSpriteSeed = maphash.MakeSeed()
+
+// loopSpriteSum returns the content hash of src's pixels within its bounds.
+func loopSpriteSum(src *image.RGBA) uint64 {
+	b := src.Bounds()
+	var h maphash.Hash
+	h.SetSeed(loopSpriteSeed)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		i := src.PixOffset(b.Min.X, y)
+		h.Write(src.Pix[i : i+4*b.Dx()])
+	}
+	return h.Sum64()
+}
+
+// cloneLoopSprite returns a copy of src's pixels within its bounds.
+func cloneLoopSprite(src *image.RGBA) *image.RGBA {
+	b := src.Bounds()
+	dst := image.NewRGBA(b)
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		copy(dst.Pix[dst.PixOffset(b.Min.X, y):], src.Pix[src.PixOffset(b.Min.X, y):src.PixOffset(b.Max.X, y)])
+	}
+	return dst
+}
+
+// motionSpriteEntry is a cached CGImageRef and when it was last used, for LRU eviction.
+type motionSpriteEntry struct {
+	img  uintptr
+	used uint64
+}
+
+const (
+	trackAtRest = iota
+	trackConstant
+	trackAnimated
+)
+
+// appliedTrack is what a slot's content layer has for one property: nothing, a value set on the
+// layer, or an animation.
+type appliedTrack struct {
+	state uint8
+	// value is the constant, in the layer's units.
+	value float64
+	// track is the animation's track, and unit the points per pixel its values were scaled by.
+	track motionTrack
+	unit  float64
+}
+
+// motionSlot holds the retained Core Animation clip + content CALayer pair of one layer: the
+// clip layer stays put and masks, the content layer in it shows and moves, and holds the clip
+// layers of the layers in this one.
+type motionSlot struct {
+	id           uint64
+	clipLayer    objc.ID
+	contentLayer objc.ID
+	// attached reports that clipLayer is in a layer: parent's content layer, or with no parent
+	// the root.
+	attached   bool
+	parent     *motionSlot
+	content    motionContentKey
+	hasContent bool
+	tracks     [graphicsdriver.MotionPropertyCount]appliedTrack
+}
+
+func (s *motionSlot) destroy() {
+	if s.contentLayer != 0 {
+		s.contentLayer.Send(sel_removeAllAnimations)
+		s.contentLayer.Send(sel_removeFromSuperlayer)
+		s.contentLayer.Send(sel_release)
+		s.contentLayer = 0
+	}
+	if s.clipLayer != 0 {
+		s.clipLayer.Send(sel_removeFromSuperlayer)
+		s.clipLayer.Send(sel_release)
+		s.clipLayer = 0
+	}
+	s.attached, s.parent = false, nil
+}
+
+// motionManager owns the flipped container sublayer, the layers' sublayers, and
+// cached CGImageRef sprites for a swapChain. All methods are called with
+// swapChain.mu held.
+type motionManager struct {
+	root    objc.ID
+	pending []motionLayer
+	// dirty reports that pending differs from what the layers show, so the next applyLocked
+	// rebuilds them.
+	dirty       bool
+	lastPxW     int
+	lastPxH     int
+	cgSpace     uintptr // CGColorSpaceRef matching swapChain.colorSpace
+	cgSpaceName uintptr
+	slots       []*motionSlot
+	// spriteCache holds the CGImageRefs of keyed sprites (SpriteID != 0), retained until evicted
+	// least recently used first or cleared; spriteClock orders their uses.
+	spriteCache map[motionSpriteKey]motionSpriteEntry
+	spriteClock uint64
+
+	// What the manager did so far, for tests.
+	slotsMade, contentsSet, animationsSet, constantsSet, spritesCopied, spritesHashed int
+}
+
+// setPending records layers for the next applyLocked. hostNow and now are the same moment on the
+// host's clock and Go's. It copies each sprite's pixels, reusing the copy already pending for a
+// sprite of the same name or the same pixels, so the caller may reuse its images at once. A track
+// that a pending layer of the same ID already runs goes on from where it is.
+func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow float64, now time.Time) {
+	if len(layers) == 0 {
+		if len(m.pending) > 0 || len(m.slots) > 0 {
+			clear(m.pending)
+			m.pending = m.pending[:0]
+			m.dirty = true
+		}
+		return
+	}
+	prev := m.pending
+	prevByID := make(map[uint64]*motionLayer, len(prev))
+	for i := range prev {
+		if prev[i].id != 0 {
+			if _, dup := prevByID[prev[i].id]; !dup {
+				prevByID[prev[i].id] = &prev[i]
+			}
+		}
+	}
+	next := make([]motionLayer, len(layers))
+	for i := range layers {
+		src := &layers[i]
+		l := &next[i]
+		*l = motionLayer{
+			id: src.ID, parent: src.Parent,
+			frame: src.Frame, clip: src.Clip, clipRadius: src.ClipRadius,
+			scale:   src.Scale,
+			anchorX: src.AnchorX, anchorY: src.AnchorY,
+			kind: src.Content.Kind, col: src.Content.Color, cornerRadius: src.Content.CornerRadius,
+		}
+		if l.kind == graphicsdriver.MotionSprite {
+			if sp := src.Content.Sprite; !spriteHasPixels(sp) {
+				// A sprite with no pixels, or fewer than its bounds say, shows nothing.
+				l.kind = graphicsdriver.MotionNone
+			} else {
+				l.spriteID, l.spriteVersion = src.Content.SpriteID, src.Content.SpriteVersion
+				m.ownSprite(l, sp, prev, next[:i])
+			}
+		}
+
+		var old *motionLayer
+		if l.id != 0 {
+			old = prevByID[l.id]
+		} else if i < len(prev) && prev[i].id == 0 {
+			old = &prev[i]
+		}
+		l.tracks = make([]motionTrack, len(src.Tracks))
+		for j := range src.Tracks {
+			t := newMotionTrack(&src.Tracks[j], hostNow, now)
+			if old != nil && !t.constant() {
+				for k := range old.tracks {
+					o := &old.tracks[k]
+					if o.prop == t.prop && !o.constant() && t.sameShape(o) && (t.keepPhase || math.Abs(t.begin-o.begin) <= motionBeginTolerance) {
+						t.begin = o.begin
+						break
+					}
+				}
+			}
+			l.tracks[j] = t
+		}
+	}
+	m.pending = next
+	m.dirty = true
+}
+
+// ownSprite gives l a copy of sp that the manager owns: the one a layer of prev or of next
+// already holds for a sprite of the same name, or of the same pixels when it has no name.
+func (m *motionManager) ownSprite(l *motionLayer, sp *image.RGBA, prev, next []motionLayer) {
+	size := sp.Bounds().Size()
+	if l.spriteID == 0 {
+		l.spriteSum = loopSpriteSum(sp)
+		m.spritesHashed++
+	}
+	for _, list := range [2][]motionLayer{next, prev} {
+		for i := range list {
+			o := &list[i]
+			if o.sprite == nil || o.spriteID != l.spriteID || o.sprite.Bounds().Size() != size {
+				continue
+			}
+			if (l.spriteID != 0 && o.spriteVersion == l.spriteVersion) || (l.spriteID == 0 && o.spriteSum == l.spriteSum) {
+				l.sprite = o.sprite
+				return
+			}
+		}
+	}
+	l.sprite = cloneLoopSprite(sp)
+	m.spritesCopied++
+}
+
+// clearLocked forgets the pending layers and tears down every layer and cached sprite, for a swap
+// chain released for good.
+func (m *motionManager) clearLocked() {
+	clear(m.pending)
+	m.pending = m.pending[:0]
+	m.dirty = false
+	m.destroyLayersLocked()
+}
+
+// dropLayersLocked tears down every layer and cached sprite, for a swap chain whose window is no
+// longer shown, but keeps the pending layers and marks them dirty: the first present after the
+// window returns applies them again, as nobody sets again layers that did not change. Their
+// tracks go on from where they would be then, as their starts are kept.
+func (m *motionManager) dropLayersLocked() {
+	m.destroyLayersLocked()
+	m.dirty = len(m.pending) > 0
+}
+
+// destroyLayersLocked removes and releases the root layer, the slots' layers, the cached sprites
+// and the color space. Callers run it inside a CATransaction with actions disabled.
+func (m *motionManager) destroyLayersLocked() {
+	m.lastPxW, m.lastPxH = 0, 0
+	if len(m.slots) == 0 && m.root == 0 && len(m.spriteCache) == 0 && m.cgSpace == 0 {
+		return
+	}
+	// An autorelease pool is its thread's: the goroutine stays on this one until it is released.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+	for _, s := range m.slots {
+		s.destroy()
+	}
+	clear(m.slots)
+	m.slots = m.slots[:0]
+	if m.root != 0 {
+		m.root.Send(sel_removeFromSuperlayer)
+		m.root.Send(sel_release)
+		m.root = 0
+	}
+	for k, e := range m.spriteCache {
+		if e.img != 0 {
+			cgImageRelease(e.img)
+		}
+		delete(m.spriteCache, k)
+	}
+	if m.cgSpace != 0 {
+		cgColorSpaceRelease(m.cgSpace)
+		m.cgSpace = 0
+		m.cgSpaceName = 0
+	}
+}
+
+func (m *motionManager) colorSpaceLocked(name uintptr) uintptr {
+	if name != 0 {
+		if m.cgSpace != 0 && m.cgSpaceName == name {
+			return m.cgSpace
+		}
+		if m.cgSpace != 0 {
+			cgColorSpaceRelease(m.cgSpace)
+			m.cgSpace = 0
+			m.cgSpaceName = 0
+		}
+		if cs := cgColorSpaceCreateByName(name); cs != 0 {
+			m.cgSpace = cs
+			m.cgSpaceName = name
+			return cs
+		}
+	}
+	return sharedRGBSpace
+}
+
+const maxCachedLoopSprites = 32
+
+// cgImageForSprite returns the image of src multiplied by key.col, from the cache when the sprite
+// has a name. The cache owns the image of a named sprite; the caller releases an unnamed one's.
+func (m *motionManager) cgImageForSprite(key motionSpriteKey, src *image.RGBA, cs uintptr) uintptr {
+	if m.spriteCache == nil {
+		m.spriteCache = make(map[motionSpriteKey]motionSpriteEntry, 8)
+	}
+	if key.spriteID != 0 {
+		if e, ok := m.spriteCache[key]; ok {
+			m.spriteClock++
+			e.used = m.spriteClock
+			m.spriteCache[key] = e
+			return e.img
+		}
+	}
+	b := src.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	// Build premultiplied RGBA bytes multiplying src RGB+A by tint key.col.
+	// White premultiplied alpha masks (sr==sg==sb==sa) tint identically to
+	// alpha-only tinting, while multicolor RGBA sprites preserve their RGB.
+	buf := make([]byte, w*h*4)
+	cr := uint32(key.col.R)
+	cg := uint32(key.col.G)
+	cb := uint32(key.col.B)
+	ca := uint32(key.col.A)
+	for y := range h {
+		srcRow := src.Pix[(b.Min.Y+y-src.Rect.Min.Y)*src.Stride:]
+		dstRow := buf[y*w*4:]
+		for x := range w {
+			si := (b.Min.X + x - src.Rect.Min.X) * 4
+			sa := uint32(srcRow[si+3])
+			if sa == 0 || ca == 0 {
+				continue
+			}
+			sr := uint32(srcRow[si+0])
+			sg := uint32(srcRow[si+1])
+			sb := uint32(srcRow[si+2])
+			a := (sa*ca + 127) / 255
+			di := x * 4
+			dstRow[di+0] = byte((sr*cr*ca + 32512) / 65025)
+			dstRow[di+1] = byte((sg*cg*ca + 32512) / 65025)
+			dstRow[di+2] = byte((sb*cb*ca + 32512) / 65025)
+			dstRow[di+3] = byte(a)
+		}
+	}
+	cfData := cfDataCreate(0, &buf[0], len(buf))
+	runtime.KeepAlive(buf)
+	if cfData == 0 {
+		return 0
+	}
+	prov := cgDataProviderCFData(cfData)
+	cfReleaseFn(cfData)
+	if prov == 0 {
+		return 0
+	}
+	img := cgImageCreate(
+		uintptr(w), uintptr(h), 8, 32, uintptr(w*4),
+		cs,
+		cgBitmapByteOrder32Big|cgImageAlphaPremultipliedLast,
+		prov, 0, true, 0,
+	)
+	cgDataProviderRelease(prov)
+	if img == 0 {
+		return 0
+	}
+	if key.spriteID != 0 {
+		if len(m.spriteCache) >= maxCachedLoopSprites {
+			m.evictLRUSpriteLocked()
+		}
+		m.spriteClock++
+		m.spriteCache[key] = motionSpriteEntry{img: img, used: m.spriteClock}
+	}
+	return img
+}
+
+// evictLRUSpriteLocked releases the least recently used cached sprite. A layer showing it keeps
+// its own reference.
+func (m *motionManager) evictLRUSpriteLocked() {
+	var (
+		oldest motionSpriteKey
+		found  bool
+		used   uint64
+	)
+	for k, e := range m.spriteCache {
+		if !found || e.used < used {
+			oldest, used, found = k, e.used, true
+		}
+	}
+	if !found {
+		return
+	}
+	if img := m.spriteCache[oldest].img; img != 0 {
+		cgImageRelease(img)
+	}
+	delete(m.spriteCache, oldest)
+}
+
+// applyLocked reconciles Core Animation sublayers onto hostLayer inside an
+// active CATransaction (disableActions=true).
+func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace uintptr) {
+	if !m.dirty && pxW == m.lastPxW && pxH == m.lastPxH {
+		return
+	}
+	if !m.dirty && len(m.slots) == 0 {
+		m.lastPxW, m.lastPxH = pxW, pxH
+		return
+	}
+	if err := loadCALoops(); err != nil {
+		return
+	}
+	// An autorelease pool is its thread's: the goroutine stays on this one until it is released.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
+	m.dirty = false
+	m.lastPxW, m.lastPxH = pxW, pxH
+	if len(m.pending) == 0 {
+		for _, s := range m.slots {
+			s.destroy()
+		}
+		clear(m.slots)
+		m.slots = m.slots[:0]
+		if m.root != 0 {
+			m.root.Send(sel_removeFromSuperlayer)
+			m.root.Send(sel_release)
+			m.root = 0
+		}
+		return
+	}
+	cs := m.colorSpaceLocked(colorSpace)
+
+	// Determine coordinate mapping from physical pixels to hostLayer's points.
+	bounds := objc.Send[cgRect](hostLayer, sel_bounds)
+	scale := m.pending[0].scale
+	if scale <= 0 {
+		scale = 1
+	}
+	if bounds.Size.Width <= 0 || bounds.Size.Height <= 0 {
+		if pxW > 0 && pxH > 0 {
+			bounds = cgRect{Size: cocoa.CGSize{Width: float64(pxW) / scale, Height: float64(pxH) / scale}}
+		}
+	}
+	sx, sy := 1.0/scale, 1.0/scale
+	if pxW > 0 && pxH > 0 && bounds.Size.Width > 0 && bounds.Size.Height > 0 {
+		sx = bounds.Size.Width / float64(pxW)
+		sy = bounds.Size.Height / float64(pxH)
+	}
+
+	if m.root == 0 {
+		m.root = objc.ID(class_CALayer).Send(sel_layer)
+		m.root.Send(sel_retain)
+		m.root.Send(sel_setGeometryFlipped, true)
+		m.root.Send(sel_setMasksToBounds, true)
+		hostLayer.Send(sel_addSublayer, m.root)
+	}
+	m.root.Send(sel_setFrame, bounds)
+
+	// Index existing slots by ID so scrolling/resizing reuses live layers and animations.
+	byID := make(map[uint64]*motionSlot, len(m.slots))
+	for _, s := range m.slots {
+		if s.id != 0 {
+			if _, dup := byID[s.id]; !dup {
+				byID[s.id] = s
+			}
+		}
+	}
+	nextSlots := make([]*motionSlot, 0, len(m.pending))
+	used := make(map[*motionSlot]bool, len(m.pending))
+	// placed are the slots of this pass by ID, which the layers in them look their parent up in.
+	placed := make(map[uint64]*motionSlot, len(m.pending))
+
+	for i := range m.pending {
+		l := &m.pending[i]
+		var parent *motionSlot
+		if l.parent != 0 {
+			if parent = placed[l.parent]; parent == nil {
+				continue
+			}
+		}
+		var slot *motionSlot
+		if l.id != 0 {
+			if existing, ok := byID[l.id]; ok && !used[existing] {
+				slot = existing
+			}
+		} else if i < len(m.slots) && m.slots[i].id == 0 && !used[m.slots[i]] {
+			slot = m.slots[i]
+		}
+		if slot == nil {
+			clipL := objc.ID(class_CALayer).Send(sel_layer)
+			clipL.Send(sel_retain)
+			contentL := objc.ID(class_CALayer).Send(sel_layer)
+			contentL.Send(sel_retain)
+			contentL.Send(sel_setAllowsGroupOpacity, true)
+			clipL.Send(sel_addSublayer, contentL)
+			slot = &motionSlot{clipLayer: clipL, contentLayer: contentL}
+			m.slotsMade++
+		}
+		slot.id = l.id
+		used[slot] = true
+		nextSlots = append(nextSlots, slot)
+		if l.id != 0 {
+			placed[l.id] = slot
+		}
+		if !slot.attached || slot.parent != parent {
+			// addSublayer takes the layer out of the one it was in.
+			super := m.root
+			if parent != nil {
+				super = parent.contentLayer
+			}
+			super.Send(sel_addSublayer, slot.clipLayer)
+			slot.attached, slot.parent = true, parent
+		}
+		// Later in the list is nearer the viewer, among the layers of one parent.
+		slot.clipLayer.Send(sel_setZPosition, float64(i))
+
+		// No clip and no clip radius leaves the layer clipped by what holds it alone (m.root
+		// masks to the surface), so a hop or a turned corner is never cut to the frame.
+		hasClip := !l.clip.Empty() || l.clipRadius > 0
+		slot.clipLayer.Send(sel_setMasksToBounds, hasClip)
+		var clipPx image.Rectangle
+		var clipFrame cgRect
+		if hasClip {
+			clipPx = l.clip
+			if clipPx.Empty() {
+				clipPx = l.frame
+			}
+			clipFrame = cgRect{
+				Origin: cgPoint{X: float64(clipPx.Min.X) * sx, Y: float64(clipPx.Min.Y) * sy},
+				Size:   cocoa.CGSize{Width: float64(clipPx.Dx()) * sx, Height: float64(clipPx.Dy()) * sy},
+			}
+		}
+		slot.clipLayer.Send(sel_setFrame, clipFrame)
+		slot.clipLayer.Send(sel_setCornerRadius, float64(l.clipRadius)*sx)
+
+		// The content layer is placed by its anchor, the point its transform leaves alone, as
+		// a frame means nothing on a layer that is turned or scaled. A layer with no width or
+		// height has no anchor to speak of: its own coordinates are moved instead, so that the
+		// layers in it still turn about the same point.
+		w := max(float64(l.frame.Dx()), 0) * sx
+		h := max(float64(l.frame.Dy()), 0) * sy
+		ax, ay := float64(l.anchorX)*sx, float64(l.anchorY)*sy
+		var contentBounds cgRect
+		var anchor cgPoint
+		contentBounds.Size = cocoa.CGSize{Width: w, Height: h}
+		if w > 0 {
+			anchor.X = ax / w
+		} else {
+			contentBounds.Origin.X = ax
+		}
+		if h > 0 {
+			anchor.Y = ay / h
+		} else {
+			contentBounds.Origin.Y = ay
+		}
+		slot.contentLayer.Send(sel_setBounds, contentBounds)
+		slot.contentLayer.Send(sel_setAnchorPoint, anchor)
+		slot.contentLayer.Send(sel_setPosition, cgPoint{
+			X: float64(l.frame.Min.X-clipPx.Min.X)*sx + ax,
+			Y: float64(l.frame.Min.Y-clipPx.Min.Y)*sy + ay,
+		})
+		layerScale := l.scale
+		if layerScale <= 0 {
+			layerScale = scale
+		}
+		slot.contentLayer.Send(sel_setContentsScale, layerScale)
+
+		// Update content only when visual identity changes.
+		ck := motionContentKey{kind: l.kind}
+		switch l.kind {
+		case graphicsdriver.MotionRect:
+			ck.col = l.col
+			ck.cornerRadius = float64(l.cornerRadius) * sx
+		case graphicsdriver.MotionSprite:
+			tint := l.col
+			if tint == (color.NRGBA{}) {
+				tint = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+			}
+			sb := l.sprite.Bounds()
+			ck.sprite = motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: sb.Dx(), h: sb.Dy(), col: tint}
+			if l.spriteID == 0 {
+				ck.spriteSum = l.spriteSum
+			}
+		}
+		if !slot.hasContent || slot.content != ck {
+			switch l.kind {
+			case graphicsdriver.MotionSprite:
+				img := m.cgImageForSprite(ck.sprite, l.sprite, cs)
+				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
+				slot.contentLayer.Send(sel_setContents, img)
+				if ck.sprite.spriteID == 0 && img != 0 {
+					cgImageRelease(img)
+				}
+			case graphicsdriver.MotionRect:
+				slot.contentLayer.Send(sel_setContents, uintptr(0))
+				comps := [4]float64{
+					float64(l.col.R) / 255.0,
+					float64(l.col.G) / 255.0,
+					float64(l.col.B) / 255.0,
+					float64(l.col.A) / 255.0,
+				}
+				col := cgColorCreate(cs, &comps[0])
+				runtime.KeepAlive(comps)
+				slot.contentLayer.Send(sel_setBackgroundColor, col)
+				if col != 0 {
+					cgColorRelease(col)
+				}
+				slot.contentLayer.Send(sel_setCornerRadius, ck.cornerRadius)
+			default:
+				slot.contentLayer.Send(sel_setContents, uintptr(0))
+				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
+			}
+			slot.content = ck
+			slot.hasContent = true
+			m.contentsSet++
+		}
+
+		m.applyTracks(slot, l, sx, sy)
+	}
+
+	// Tear down any slots no longer present.
+	for _, s := range m.slots {
+		if !used[s] {
+			s.destroy()
+		}
+	}
+	m.slots = nextSlots
+}
+
+// applyTracks makes slot's content layer have l's tracks: a property changes only when its track
+// does, so a layer that moves or is given again keeps its animations where they are.
+func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy float64) {
+	var want [graphicsdriver.MotionPropertyCount]*motionTrack
+	for j := range l.tracks {
+		want[l.tracks[j].prop] = &l.tracks[j]
+	}
+	for p := range want {
+		prop := graphicsdriver.MotionProperty(p)
+		// A translation is in pixels, the layer's in points.
+		unit := 1.0
+		switch prop {
+		case graphicsdriver.MotionTranslateX:
+			unit = sx
+		case graphicsdriver.MotionTranslateY:
+			unit = sy
+		}
+		cur := &slot.tracks[p]
+		t := want[p]
+		switch {
+		case t == nil:
+			if cur.state == trackAtRest {
+				continue
+			}
+			if cur.state == trackAnimated {
+				slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
+			}
+			setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
+			*cur = appliedTrack{}
+		case t.constant():
+			v := float64(t.values[0]) * unit
+			if cur.state == trackConstant && cur.value == v {
+				continue
+			}
+			if cur.state == trackAnimated {
+				slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
+			}
+			setLayerProperty(slot.contentLayer, prop, v)
+			*cur = appliedTrack{state: trackConstant, value: v}
+			m.constantsSet++
+		default:
+			if cur.state == trackAnimated && cur.unit == unit && cur.track.begin == t.begin && cur.track.sameShape(t) {
+				continue
+			}
+			if cur.state == trackConstant {
+				setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
+			}
+			// Adding under the same key replaces the animation that was there.
+			slot.contentLayer.Send(sel_addAnimationForKey, buildMotionAnimation(t, unit), nsMotionAnimKeys[p])
+			*cur = appliedTrack{state: trackAnimated, track: *t, unit: unit}
+			m.animationsSet++
+		}
+	}
+}
+
+// setLayerProperty sets the value layer has for prop when no animation says otherwise.
+func setLayerProperty(layer objc.ID, prop graphicsdriver.MotionProperty, v float64) {
+	if prop == graphicsdriver.MotionOpacity {
+		layer.Send(sel_setOpacity, float32(v))
+		return
+	}
+	layer.Send(sel_setValueForKeyPath, nsNumber(v), nsMotionKeyPaths[prop])
+}
+
+func nsNumber(v float64) objc.ID {
+	return objc.ID(class_NSNumber).Send(sel_numberWithDouble, v)
+}
+
+func nsArray(items ...objc.ID) objc.ID {
+	if len(items) == 0 {
+		return objc.ID(class_NSArray).Send(sel_arrayWithObjectsCount, uintptr(0), uintptr(0))
+	}
+	arr := objc.ID(class_NSArray).Send(sel_arrayWithObjectsCount, unsafe.Pointer(&items[0]), uintptr(len(items)))
+	runtime.KeepAlive(items)
+	return arr
+}
+
+// motionStepEnd is how long before the end of a pass, as a part of it, a step to the last value is
+// taken. Core Animation works out what a track that holds stays at from a moment just short of
+// the end of its last pass, when a step at the very end has not been taken yet.
+const motionStepEnd = 1e-6
+
+// motionKeys writes t out as Core Animation takes a keyframe animation: values scaled by unit,
+// their times, and one timing function fewer. A step is two keys at one time, the value held up
+// to it and the value jumped to.
+func motionKeys(t *motionTrack, unit float64) (values, times []float64, eases []graphicsdriver.MotionEase) {
+	values = append(values, float64(t.values[0])*unit)
+	times = append(times, float64(t.times[0]))
+	for i, e := range t.eases {
+		next, at := float64(t.values[i+1])*unit, float64(t.times[i+1])
+		if e.Kind == graphicsdriver.MotionStep {
+			jump := at
+			if at >= 1 {
+				jump = max(times[len(times)-1], 1-motionStepEnd)
+			}
+			values = append(values, values[len(values)-1], next)
+			times = append(times, jump, jump)
+			eases = append(eases, graphicsdriver.MotionEase{}, graphicsdriver.MotionEase{})
+			if jump < at {
+				values = append(values, next)
+				times = append(times, at)
+				eases = append(eases, graphicsdriver.MotionEase{})
+			}
+			continue
+		}
+		values = append(values, next)
+		times = append(times, at)
+		eases = append(eases, e)
+	}
+	return values, times, eases
+}
+
+// buildMotionAnimation returns an autoreleased animation of t, which starts at t.begin on the
+// host's clock whenever it is added.
+func buildMotionAnimation(t *motionTrack, unit float64) objc.ID {
+	values, times, eases := motionKeys(t, unit)
+	nsValues := make([]objc.ID, len(values))
+	nsTimes := make([]objc.ID, len(times))
+	for i := range values {
+		nsValues[i] = nsNumber(values[i])
+		nsTimes[i] = nsNumber(times[i])
+	}
+	nsEases := make([]objc.ID, len(eases))
+	for i, e := range eases {
+		nsEases[i] = timingFuncLinear
+		if e.Kind == graphicsdriver.MotionBezier {
+			nsEases[i] = objc.ID(class_CAMediaTimingFunction).Send(sel_functionWithControlPoints, e.X1, e.Y1, e.X2, e.Y2)
+		}
+	}
+
+	anim := objc.ID(class_CAKeyframeAnimation).Send(sel_animationWithKeyPath, nsMotionKeyPaths[t.prop])
+	anim.Send(sel_setValues, nsArray(nsValues...))
+	anim.Send(sel_setKeyTimes, nsArray(nsTimes...))
+	anim.Send(sel_setTimingFunctions, nsArray(nsEases...))
+	anim.Send(sel_setDuration, t.duration)
+	anim.Send(sel_setBeginTime, t.begin)
+	// With autoreverses, Core Animation counts a pass there and back as one.
+	repeat := t.repeat
+	if t.alternate {
+		repeat /= 2
+	}
+	anim.Send(sel_setAutoreverses, t.alternate)
+	anim.Send(sel_setRepeatCount, float32(min(repeat, math.MaxFloat32)))
+	if t.hold {
+		anim.Send(sel_setFillMode, nsFillModeBoth)
+	} else {
+		anim.Send(sel_setFillMode, nsFillModeRemoved)
+	}
+	// An animation that ended stays, to no effect unless it holds: the layer is not told, and
+	// would otherwise take the track for one it never had.
+	anim.Send(sel_setRemovedOnCompletion, false)
+	return anim
+}

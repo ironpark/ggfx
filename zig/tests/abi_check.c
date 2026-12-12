@@ -303,6 +303,48 @@ CHECK_OFF(GgfxNativeLoop, phase_ns, 104);
 CHECK_OFF(GgfxNativeLoop, hop_px, 112);
 _Static_assert(GGFX_NATIVE_LOOP_ROTATE == 0u && GGFX_NATIVE_LOOP_PULSE == 1u && GGFX_NATIVE_LOOP_HOP == 2u, "GGFX_NATIVE_LOOP_* kinds");
 
+CHECK_SIZE(GgfxMotionEase, 20);
+CHECK_OFF(GgfxMotionEase, kind, 0);
+CHECK_OFF(GgfxMotionEase, x1, 4);
+CHECK_OFF(GgfxMotionEase, y2, 16);
+
+CHECK_SIZE(GgfxMotionTrack, 56);
+CHECK_OFF(GgfxMotionTrack, values, 0);
+CHECK_OFF(GgfxMotionTrack, times, 8);
+CHECK_OFF(GgfxMotionTrack, eases, 16);
+CHECK_OFF(GgfxMotionTrack, count, 24);
+CHECK_OFF(GgfxMotionTrack, property, 28);
+CHECK_OFF(GgfxMotionTrack, flags, 29);
+CHECK_OFF(GgfxMotionTrack, duration_ns, 32);
+CHECK_OFF(GgfxMotionTrack, repeat, 40);
+CHECK_OFF(GgfxMotionTrack, begin_ns, 48);
+
+CHECK_SIZE(GgfxMotionLayer, 128);
+CHECK_OFF(GgfxMotionLayer, id, 0);
+CHECK_OFF(GgfxMotionLayer, parent, 8);
+CHECK_OFF(GgfxMotionLayer, frame, 16);
+CHECK_OFF(GgfxMotionLayer, clip, 32);
+CHECK_OFF(GgfxMotionLayer, scale, 48);
+CHECK_OFF(GgfxMotionLayer, anchor_x, 56);
+CHECK_OFF(GgfxMotionLayer, anchor_y, 60);
+CHECK_OFF(GgfxMotionLayer, clip_radius, 64);
+CHECK_OFF(GgfxMotionLayer, corner_radius, 68);
+CHECK_OFF(GgfxMotionLayer, color, 72);
+CHECK_OFF(GgfxMotionLayer, content, 76);
+CHECK_OFF(GgfxMotionLayer, sprite_id, 80);
+CHECK_OFF(GgfxMotionLayer, sprite_version, 88);
+CHECK_OFF(GgfxMotionLayer, sprite, 96);
+CHECK_OFF(GgfxMotionLayer, sprite_width, 104);
+CHECK_OFF(GgfxMotionLayer, sprite_height, 108);
+CHECK_OFF(GgfxMotionLayer, sprite_stride, 112);
+CHECK_OFF(GgfxMotionLayer, track_count, 116);
+CHECK_OFF(GgfxMotionLayer, tracks, 120);
+_Static_assert(GGFX_MOTION_OPACITY == 0u && GGFX_MOTION_TRANSLATE_X == 1u && GGFX_MOTION_TRANSLATE_Y == 2u && GGFX_MOTION_SCALE == 3u && GGFX_MOTION_SCALE_X == 4u && GGFX_MOTION_SCALE_Y == 5u && GGFX_MOTION_ROTATE == 6u && GGFX_MOTION_PROPERTY_COUNT == 7u, "GGFX_MOTION_* properties");
+_Static_assert(GGFX_MOTION_EASE_LINEAR == 0u && GGFX_MOTION_EASE_STEP == 1u && GGFX_MOTION_EASE_BEZIER == 2u, "GGFX_MOTION_EASE_* kinds");
+_Static_assert(GGFX_MOTION_TRACK_ALTERNATE == 1u && GGFX_MOTION_TRACK_HOLD == 2u && GGFX_MOTION_TRACK_KEEP_PHASE == 4u, "GGFX_MOTION_TRACK_* flags");
+_Static_assert(GGFX_MOTION_CONTENT_NONE == 0u && GGFX_MOTION_CONTENT_RECT == 1u && GGFX_MOTION_CONTENT_SPRITE == 2u && GGFX_MOTION_CONTENT_IMAGE == 3u, "GGFX_MOTION_CONTENT_* kinds");
+_Static_assert(GGFX_MOTION_CAPS_TRACKS == 1u && GGFX_MOTION_CAPS_IMAGES == 2u && GGFX_MOTION_CAPS_COMMIT_NOW == 4u && GGFX_MOTION_COMMIT_NOW == 1u && GGFX_MOTION_MAX_KEYS == 1024u, "GGFX_MOTION_* caps and flags");
+
 CHECK_SIZE(GgfxCmdDrawQuads, 80);
 CHECK_OFF(GgfxCmdDrawQuads, hdr, 0);
 CHECK_OFF(GgfxCmdDrawQuads, dst_id, 8);

@@ -2285,6 +2285,28 @@ pub const Backend = struct {
         return error.Unsupported;
     }
 
+    /// What of motion layers the surface shows, `abi.motion_caps_*`: one on the IOSurface swap
+    /// chain shows them. Safe to call from any thread.
+    pub fn surfaceMotionCaps(self: *Backend, handle: u64) u32 {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return 0;
+        if (p.*.swap_chain) |*sc| {
+            if (sc.supportsLoops()) return abi.motion_caps_tracks | abi.motion_caps_commit_now;
+        }
+        return 0;
+    }
+
+    /// Sets the layers the surface shows, from its next present on or, with `now`, at once.
+    /// Safe to call from any thread.
+    pub fn surfaceSetMotionLayers(self: *Backend, handle: u64, layers: []const abi.MotionLayer, now: bool) Error!void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return error.Unsupported;
+        if (p.*.swap_chain) |*sc| return sc.setMotionLayers(self.gpa, layers, now);
+        return error.Unsupported;
+    }
+
     pub fn surfaceResetKept(self: *Backend, handle: u64) void {
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();

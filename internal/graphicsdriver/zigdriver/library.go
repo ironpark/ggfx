@@ -69,6 +69,14 @@ func call6(fn, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
 	return callN(fn, 6, a1, a2, a3, a4, a5, a6)
 }
 
+// call7 is for calls that are rare: its arguments are not pooled.
+//
+//go:uintptrescapes
+func call7(fn, a1, a2, a3, a4, a5, a6, a7 uintptr) uintptr {
+	r, _, _ := purego.SyscallN(fn, a1, a2, a3, a4, a5, a6, a7)
+	return r
+}
+
 func callN(fn uintptr, n int, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
 	buf := syscallArgsPool.Get().(*[maxSyscallArgs]uintptr)
 	buf[0], buf[1], buf[2], buf[3], buf[4], buf[5] = a1, a2, a3, a4, a5, a6
@@ -110,6 +118,10 @@ type library struct {
 	// ggfx_surface_set_loops, which a driver built before they were added lacks: 0 then.
 	fnSurfaceSupportsLoops uintptr
 	fnSurfaceSetLoops      uintptr
+	// fnSurfaceMotionCaps and fnSurfaceSetMotionLayers are ggfx_surface_motion_caps and
+	// ggfx_surface_set_motion_layers, which a driver built before they were added lacks: 0 then.
+	fnSurfaceMotionCaps      uintptr
+	fnSurfaceSetMotionLayers uintptr
 }
 
 type libSymbol struct {
@@ -280,6 +292,23 @@ func (l *library) surfaceResetKept(dev uintptr, surfaceHandle uint64) {
 func (l *library) debugStats(dev uintptr, out *DebugStats) int32 {
 	r := call2(l.fnDebugStats, dev, uintptr(unsafe.Pointer(out)))
 	runtime.KeepAlive(out)
+	return int32(r)
+}
+
+func (l *library) surfaceMotionCaps(dev uintptr, surface uint64) uint32 {
+	return uint32(call2(l.fnSurfaceMotionCaps, dev, uintptr(surface)))
+}
+
+// surfaceSetMotionLayers calls ggfx_surface_set_motion_layers. The caller keeps alive what the
+// layers point at until it returns.
+func (l *library) surfaceSetMotionLayers(dev uintptr, surface uint64, layers []MotionLayer, flags uint32) int32 {
+	var p unsafe.Pointer
+	if len(layers) > 0 {
+		p = unsafe.Pointer(&layers[0])
+	}
+	r := call7(l.fnSurfaceSetMotionLayers, dev, uintptr(surface), uintptr(p), uintptr(len(layers)),
+		unsafe.Sizeof(MotionLayer{}), unsafe.Sizeof(MotionTrack{}), uintptr(flags))
+	runtime.KeepAlive(layers)
 	return int32(r)
 }
 
@@ -612,6 +641,13 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	if errSupports == nil && errSet == nil {
 		lib.fnSurfaceSupportsLoops = supports
 		lib.fnSurfaceSetLoops = set
+	}
+	// Motion layers need both too.
+	caps, errCaps := lookupLibrarySymbolFn(h, "ggfx_surface_motion_caps")
+	setLayers, errSetLayers := lookupLibrarySymbolFn(h, "ggfx_surface_set_motion_layers")
+	if errCaps == nil && errSetLayers == nil {
+		lib.fnSurfaceMotionCaps = caps
+		lib.fnSurfaceSetMotionLayers = setLayers
 	}
 	return lib, nil
 }

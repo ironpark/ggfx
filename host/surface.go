@@ -17,6 +17,7 @@ package host
 import (
 	"errors"
 	"image"
+	"time"
 
 	"github.com/ironpark/ggfx"
 	"github.com/ironpark/ggfx/internal/bridge"
@@ -220,4 +221,95 @@ func (s *Surface) DisposeSync() error {
 		s.screen = nil
 	}
 	return s.surface.DisposeSync()
+}
+
+// MotionProperty is what of a MotionLayer a MotionTrack moves.
+type MotionProperty = graphicsdriver.MotionProperty
+
+const (
+	// MotionOpacity is the layer's opacity, 0 to 1.
+	MotionOpacity = graphicsdriver.MotionOpacity
+	// MotionTranslateX and MotionTranslateY move the layer, in physical pixels along the axes
+	// of what holds it. Rotation and scale do not turn them.
+	MotionTranslateX = graphicsdriver.MotionTranslateX
+	MotionTranslateY = graphicsdriver.MotionTranslateY
+	// MotionScale scales the layer about its anchor, both ways alike; MotionScaleX and
+	// MotionScaleY one way each. A layer has either MotionScale or the two.
+	MotionScale  = graphicsdriver.MotionScale
+	MotionScaleX = graphicsdriver.MotionScaleX
+	MotionScaleY = graphicsdriver.MotionScaleY
+	// MotionRotate turns the layer about its anchor, in radians, clockwise on the screen.
+	MotionRotate = graphicsdriver.MotionRotate
+)
+
+// MotionEaseKind is how a MotionTrack gets from one value to the next.
+type MotionEaseKind = graphicsdriver.MotionEaseKind
+
+const (
+	// MotionLinear goes at a constant rate.
+	MotionLinear = graphicsdriver.MotionLinear
+	// MotionStep keeps the earlier value until the later one's time, then jumps to it.
+	MotionStep = graphicsdriver.MotionStep
+	// MotionBezier goes as CSS's cubic-bezier(X1, Y1, X2, Y2) does.
+	MotionBezier = graphicsdriver.MotionBezier
+)
+
+// MotionEase is the easing of one segment of a MotionTrack. The zero value is linear.
+type MotionEase = graphicsdriver.MotionEase
+
+// MotionTrack moves one property of a MotionLayer through its Values over its Duration.
+type MotionTrack = graphicsdriver.MotionTrack
+
+// MotionContentKind is what a MotionLayer shows.
+type MotionContentKind = graphicsdriver.MotionContentKind
+
+const (
+	// MotionNone shows nothing: a layer that only holds others.
+	MotionNone = graphicsdriver.MotionNone
+	// MotionRect is a rectangle of a color, with rounded corners.
+	MotionRect = graphicsdriver.MotionRect
+	// MotionSprite is premultiplied RGBA pixels, named by an ID and a version.
+	MotionSprite = graphicsdriver.MotionSprite
+	// MotionImage is an image the GPU drew. No driver shows one yet: see MotionCaps.Images.
+	MotionImage = graphicsdriver.MotionImage
+)
+
+// MotionContent is what a MotionLayer shows.
+type MotionContent = graphicsdriver.MotionContent
+
+// MotionLayer is something the system's compositor shows over a surface and moves by itself,
+// while the app submits no GPU work: a spinner, a caret that blinks, a part of an animated
+// picture.
+type MotionLayer = graphicsdriver.MotionLayer
+
+// MotionCommit is when a surface shows the motion layers it was given.
+type MotionCommit = graphicsdriver.MotionCommit
+
+const (
+	// MotionWithFrame shows them with the surface's next presented frame, in one step with it.
+	MotionWithFrame = graphicsdriver.MotionWithFrame
+	// MotionNow shows them before SetMotionLayers returns, with no frame and no GPU work.
+	MotionNow = graphicsdriver.MotionNow
+)
+
+// MotionCaps is what of motion layers a surface shows.
+type MotionCaps = graphicsdriver.MotionCaps
+
+// MotionCaps reports what of motion layers s shows now: nothing on a surface that shows none,
+// or that is disposed of. It may be called from any goroutine.
+func (s *Surface) MotionCaps() MotionCaps { return s.surface.MotionCaps() }
+
+// SetMotionLayers replaces the layers the compositor shows over s, the later in the list over
+// the earlier, and the loops set with SetLoops, which are such layers. The list is all of them:
+// a layer left out is gone, and one given again as it was goes on as it is. It reports false,
+// and changes nothing, when s cannot show layers such as these, or they are not well formed.
+// It may be called from any goroutine.
+func (s *Surface) SetMotionLayers(layers []MotionLayer, commit MotionCommit) bool {
+	return s.surface.SetMotionLayers(layers, commit)
+}
+
+// MotionLayerFromLoop returns the motion layer that shows and moves as lp does, to give with
+// other layers to SetMotionLayers. It reports false for a loop that shows nothing.
+func MotionLayerFromLoop(lp NativeLoop) (MotionLayer, bool) {
+	return graphicsdriver.MotionLayerFromLoop(&lp, time.Now())
 }

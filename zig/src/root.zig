@@ -548,6 +548,38 @@ pub export fn ggfx_surface_set_loops(
     return .ok;
 }
 
+pub export fn ggfx_surface_motion_caps(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+) callconv(.c) u32 {
+    const dev = dev_opt orelse return 0;
+    if (dev.isLost()) return 0;
+    if (!@hasDecl(backend.Impl, "surfaceMotionCaps")) return 0;
+    return dev.impl.surfaceMotionCaps(surface_handle);
+}
+
+pub export fn ggfx_surface_set_motion_layers(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+    layers: ?[*]const abi.MotionLayer,
+    count: u32,
+    layer_size: u32,
+    track_size: u32,
+    flags: u32,
+) callconv(.c) abi.Status {
+    const dev = dev_opt orelse return .err_invalid_argument;
+    if (dev.isLost()) return .err_device_lost;
+    if (layer_size != @sizeOf(abi.MotionLayer) or track_size != @sizeOf(abi.MotionTrack)) return .err_invalid_argument;
+    if (count != 0 and layers == null) return .err_invalid_argument;
+    if (flags & ~abi.motion_commit_now != 0) return .err_invalid_argument;
+    if (!@hasDecl(backend.Impl, "surfaceSetMotionLayers")) return .err_unsupported;
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+    const list: []const abi.MotionLayer = if (layers) |p| p[0..count] else &.{};
+    dev.impl.surfaceSetMotionLayers(surface_handle, list, flags & abi.motion_commit_now != 0) catch |err| return errors.toStatus(err);
+    return .ok;
+}
+
 pub export fn ggfx_memory_stats(
     dev_opt: ?*Device,
     out_opt: ?*abi.MemoryStats,
