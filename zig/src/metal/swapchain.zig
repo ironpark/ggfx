@@ -5,6 +5,9 @@ const mtl = @import("mtl.zig");
 const ca = @import("ca.zig");
 const cf = @import("cf.zig");
 const iosurface = @import("iosurface.zig");
+const abi = @import("../abi.zig");
+const errors = @import("../errors.zig");
+const loops_mod = @import("loops.zig");
 
 /// How long after the last present before the non-front IOSurface is marked purgeable.
 pub const swap_idle_ns: u64 = 250 * std.time.ns_per_ms;
@@ -47,6 +50,8 @@ pub const SwapChain = struct {
     released: bool = false,
     has_presented: bool = false,
     last_present_ns: u64 = 0,
+    /// The compositor-driven loops shown over the layer, changed with each present.
+    loops: loops_mod.Manager = .{},
 
     pub fn create(device: mtl.Device, color_space: u32, transparent: bool) ?SwapChain {
         if (iosurface.ensureLoaded() == null) return null;
@@ -61,6 +66,24 @@ pub const SwapChain = struct {
 
     pub fn setOpaque(self: *SwapChain, opaque_flag: bool) void {
         self.layer.setOpaque(opaque_flag);
+    }
+
+    /// Whether loops set now would be shown. Safe to call from any thread.
+    pub fn supportsLoops(self: *SwapChain) bool {
+        if (!loops_mod.Manager.available()) return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        return !self.released;
+    }
+
+    /// Records the loops the next present shows, in its CATransaction. Safe to call from any
+    /// thread. `error.Unsupported` once released.
+    pub fn setLoops(self: *SwapChain, gpa: std.mem.Allocator, loops: []const abi.NativeLoop) errors.Error!void {
+        if (!loops_mod.Manager.available()) return error.Unsupported;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.released) return error.Unsupported;
+        try self.loops.setPending(gpa, loops);
     }
 
     fn newBuffer(self: *SwapChain, w: u32, h: u32) ?SwapBuffer {
@@ -199,6 +222,7 @@ pub const SwapChain = struct {
             ca.Transaction.begin();
             ca.Transaction.setDisableActions(true);
             tok.layer.setContents(tok.surface);
+            self.loops.apply(tok.layer.id, self.width, self.height, self.color_space);
             ca.Transaction.commit();
         }
         self.mu.unlock();
@@ -249,15 +273,33 @@ pub const SwapChain = struct {
     /// Drops both buffers and clears layer contents when the window is hidden.
     pub fn drop(self: *SwapChain) void {
         self.mu.lock();
-        defer self.mu.unlock();
-        if (self.released or self.drawing >= 0) return;
+        if (self.released or self.drawing >= 0) {
+            self.mu.unlock();
+            return;
+        }
         self.dropped = true;
+        var flush = false;
         if (self.layer.id != null) {
-            self.layer.setContents(null);
+            if (self.loops.hasLayers()) {
+                // The loops' layers leave with the contents, in one transaction without implicit
+                // animations. They stay asked for: the first present after the window returns
+                // shows them again.
+                ca.Transaction.begin();
+                ca.Transaction.setDisableActions(true);
+                self.layer.setContents(null);
+                self.loops.dropLayers();
+                ca.Transaction.commit();
+                flush = true;
+            } else {
+                self.layer.setContents(null);
+            }
         }
         self.freeLocked(0);
         self.freeLocked(1);
         self.front = -1;
+        self.mu.unlock();
+        // drop may run on the rendering thread, which has no run loop to commit the transaction.
+        if (flush) ca.Transaction.flush();
     }
 
     pub fn release(self: *SwapChain) void {
@@ -269,8 +311,17 @@ pub const SwapChain = struct {
         self.drawing = -1;
         const l = self.layer;
         self.layer = .{};
+        // The loops' layers leave the layer, which the view may still show.
+        const had_layers = self.loops.hasLayers();
+        if (had_layers) {
+            ca.Transaction.begin();
+            ca.Transaction.setDisableActions(true);
+        }
+        self.loops.clear();
+        if (had_layers) ca.Transaction.commit();
         self.mu.unlock();
 
+        if (had_layers) ca.Transaction.flush();
         if (l.id != null) {
             l.release();
         }

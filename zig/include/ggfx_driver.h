@@ -33,6 +33,9 @@
  *    - ggfx_surface_reset_kept
  *    - ggfx_memory_stats            (optional export; counts the render thread
  *                                    publishes through atomics)
+ *    - ggfx_surface_supports_loops  (optional export)
+ *    - ggfx_surface_set_loops       (optional export; applied at the surface's
+ *                                    next present)
  *
  * 3. Render-serialized ([render-serialized] — externally serialized, never
  *    concurrent with another [render-serialized] call):
@@ -460,6 +463,35 @@ typedef struct GgfxDebugStats {
     uint64_t uploaded_bytes;
 } GgfxDebugStats;
 
+/* GgfxNativeLoop.kind */
+#define GGFX_NATIVE_LOOP_ROTATE 0u /* turns clockwise, once around per period */
+#define GGFX_NATIVE_LOOP_PULSE  1u /* opacity eases from 1 to min_opacity and back per period */
+#define GGFX_NATIVE_LOOP_HOP    2u /* moves down by hop_px and back per period */
+
+/* A looping visual the system's compositor shows and animates over a surface, so that the app
+ * submits no GPU work while only loops move. Rectangles are in the surface's pixels from its
+ * top left. */
+typedef struct GgfxNativeLoop {
+    uint64_t id;             /* names the loop across calls; 0: its place in the list */
+    GgfxRect bounds;
+    GgfxRect clip;           /* empty: all of the loop within the surface */
+    double   scale;          /* pixels per point */
+    uint64_t sprite_id;      /* names the sprite's pixels for the cache; 0: the pixels themselves */
+    const uint8_t* sprite;   /* premultiplied RGBA rows, sprite_stride apart; NULL: a rectangle of color */
+    uint32_t sprite_width;
+    uint32_t sprite_height;
+    uint32_t sprite_stride;
+    uint8_t  color[4];       /* R, G, B, A, not premultiplied */
+    float    clip_radius;    /* corner radius of clip, in pixels */
+    float    corner_radius;
+    uint32_t kind;
+    float    min_opacity;
+    uint64_t period_ns;
+    uint64_t phase_ns;       /* how far into its period the loop is now */
+    float    hop_px;
+    uint32_t reserved;
+} GgfxNativeLoop;
+
 /* GgfxMemoryStats.flags: device_allocated_bytes is the device's own count. */
 #define GGFX_MEMORY_STATS_DEVICE_ALLOCATED (1u << 0)
 
@@ -761,6 +793,16 @@ GgfxStatus ggfx_debug_stats(GgfxDevice* dev, GgfxDebugStats* out);
  * sets. GGFX_ERR_UNSUPPORTED where the backend does not count it. Not part of the required
  * symbol set of ABI v3: a host looks it up and does without it in an older driver. */
 GgfxStatus ggfx_memory_stats(GgfxDevice* dev, GgfxMemoryStats* out);
+
+/* [any-thread] Whether surface_handle shows loops: 1 on Metal for a surface on the IOSurface
+ * swap chain, 0 otherwise. An optional export, as ggfx_memory_stats is. */
+uint32_t   ggfx_surface_supports_loops(GgfxDevice* dev, uint64_t surface_handle);
+
+/* [any-thread] Sets the loops surface_handle shows from its next present on, replacing those set
+ * before; count 0 shows none. The loops and their sprites' pixels are copied before it returns.
+ * loop_size is sizeof(GgfxNativeLoop) as the caller knows it. GGFX_ERR_UNSUPPORTED when the
+ * surface shows no loops, and nothing changes on any error. An optional export. */
+GgfxStatus ggfx_surface_set_loops(GgfxDevice* dev, uint64_t surface_handle, const GgfxNativeLoop* loops, uint32_t count, uint32_t loop_size);
 
 /* [render-serialized] Acquires or grows the shared upload arena (called during init before render
  * thread startup or on the render thread during frame encoding). */

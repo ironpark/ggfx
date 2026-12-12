@@ -387,6 +387,49 @@ pub const DebugStats = extern struct {
     uploaded_bytes: u64,
 };
 
+/// `NativeLoop.kind`: the content turns clockwise, once around per period.
+pub const native_loop_rotate: u32 = 0;
+/// `NativeLoop.kind`: the content's opacity eases from 1 to `min_opacity` and back per period.
+pub const native_loop_pulse: u32 = 1;
+/// `NativeLoop.kind`: the content moves down by `hop_px` and back per period.
+pub const native_loop_hop: u32 = 2;
+
+/// A looping visual the system's compositor shows and animates over a surface, a spinner or a
+/// pulsing placeholder, so that the app submits no GPU work while only loops move. Rectangles
+/// are in the surface's pixels from its top left, as damage is.
+pub const NativeLoop = extern struct {
+    /// Names the loop across calls, so that its layers and its animation's phase are kept when
+    /// it moves or resizes. 0 names it by its place in the list.
+    id: u64,
+    bounds: Rect,
+    /// What of the loop shows; empty shows all of it within the surface.
+    clip: Rect,
+    /// Pixels per point.
+    scale: f64,
+    /// Names the sprite's pixels for the driver's cache; 0 lets the pixels name themselves.
+    sprite_id: u64,
+    /// `sprite_height` rows of `sprite_width` premultiplied RGBA pixels, `sprite_stride` bytes
+    /// apart, tinted with `color`; null shows a rectangle of `color` with `corner_radius`.
+    /// Read only during the call.
+    sprite: ?[*]const u8,
+    sprite_width: u32,
+    sprite_height: u32,
+    sprite_stride: u32,
+    /// Red, green, blue and alpha, not premultiplied.
+    color: [4]u8,
+    /// Corner radius of `clip`, in pixels.
+    clip_radius: f32,
+    corner_radius: f32,
+    /// One of the `native_loop_*` kinds; a loop of another kind is shown still.
+    kind: u32,
+    min_opacity: f32,
+    period_ns: u64,
+    /// How far into its period the loop is now.
+    phase_ns: u64,
+    hop_px: f32,
+    reserved: u32,
+};
+
 /// `MemoryStats.flags`: `device_allocated_bytes` is the device's own count.
 pub const memory_stats_device_allocated: u32 = 1 << 0;
 
@@ -723,6 +766,25 @@ comptime {
     checkOffset(DebugStats, "draws", 40);
     checkOffset(DebugStats, "binds_skipped", 48);
     checkOffset(DebugStats, "uploaded_bytes", 56);
+
+    checkSize(NativeLoop, 120);
+    checkOffset(NativeLoop, "id", 0);
+    checkOffset(NativeLoop, "bounds", 8);
+    checkOffset(NativeLoop, "clip", 24);
+    checkOffset(NativeLoop, "scale", 40);
+    checkOffset(NativeLoop, "sprite_id", 48);
+    checkOffset(NativeLoop, "sprite", 56);
+    checkOffset(NativeLoop, "sprite_width", 64);
+    checkOffset(NativeLoop, "sprite_height", 68);
+    checkOffset(NativeLoop, "sprite_stride", 72);
+    checkOffset(NativeLoop, "color", 76);
+    checkOffset(NativeLoop, "clip_radius", 80);
+    checkOffset(NativeLoop, "corner_radius", 84);
+    checkOffset(NativeLoop, "kind", 88);
+    checkOffset(NativeLoop, "min_opacity", 92);
+    checkOffset(NativeLoop, "period_ns", 96);
+    checkOffset(NativeLoop, "phase_ns", 104);
+    checkOffset(NativeLoop, "hop_px", 112);
 
     checkSize(MemoryStats, 104);
     checkOffset(MemoryStats, "struct_size", 0);

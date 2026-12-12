@@ -31,6 +31,8 @@ import (
 var (
 	viewSurface    *host.Surface
 	viewSurfaceErr error
+	// view is the NSView viewSurface shows on.
+	view objc.ID
 )
 
 func newViewSurface() {
@@ -38,7 +40,7 @@ func newViewSurface() {
 	if cls == 0 {
 		return
 	}
-	view := objc.ID(cls).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("init"))
+	view = objc.ID(cls).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("init"))
 	viewSurface, viewSurfaceErr = host.NewSurface(host.NSView(view), false)
 }
 

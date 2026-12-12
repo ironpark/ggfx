@@ -17,6 +17,7 @@ test {
         _ = @import("metal/buffers.zig");
         _ = @import("metal/pipeline.zig");
         _ = @import("metal/surface.zig");
+        _ = @import("metal/loops.zig");
         _ = @import("metal/objc.zig");
         _ = @import("metal/layer_surface.zig");
         _ = @import("metal/backend.zig");

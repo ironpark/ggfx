@@ -1,0 +1,187 @@
+//go:build darwin && !ios && (amd64 || arm64)
+
+package zigdriver
+
+import (
+	"image"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ebitengine/purego/objc"
+
+	"github.com/ironpark/ggfx/internal/builtinshader"
+	"github.com/ironpark/ggfx/internal/graphics"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/graphicsdriver/drivertest"
+	"github.com/ironpark/ggfx/internal/shader"
+)
+
+// newTestViewSurface returns a surface of g on a new NSView in no window, and the view.
+func newTestViewSurface(t *testing.T, g *Graphics) (*Surface, objc.ID) {
+	t.Helper()
+	cls := objc.GetClass("NSView")
+	if cls == 0 {
+		t.Skip("no NSView class")
+	}
+	view := objc.ID(cls).Send(objc.RegisterName("alloc")).Send(objc.RegisterName("init"))
+	t.Cleanup(func() { view.Send(objc.RegisterName("release")) })
+	surf, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{
+		Kind:   graphicsdriver.SurfaceKindNSView,
+		NSView: graphicsdriver.NSView(view),
+	})
+	if err != nil {
+		t.Fatalf("NewSurface: %v", err)
+	}
+	return surf.(*Surface), view
+}
+
+// A Metal surface on the swap chain takes loops, sprites of any layout included, until it is
+// disposed; one on a CAMetalLayer takes none.
+func TestSurfaceLoopsOnMetal(t *testing.T) {
+	for _, noIOSurface := range []bool{false, true} {
+		opts := Options{Slots: 2}
+		if noIOSurface {
+			opts.Flags |= DeviceFlagMetalNoIOSurface
+		}
+		g := newTestGraphics(t, opts)
+		if g.Caps().Backend != BackendMetal {
+			_ = g.Close()
+			t.Skip("not the Metal backend")
+		}
+		s, _ := newTestViewSurface(t, g)
+		if got, want := s.SupportsLoops(), !noIOSurface; got != want {
+			t.Fatalf("MetalNoIOSurface %v: SupportsLoops() = %v, want %v", noIOSurface, got, want)
+		}
+		loops := testNativeLoops()
+		if got, want := s.SetLoops(loops), !noIOSurface; got != want {
+			t.Fatalf("MetalNoIOSurface %v: SetLoops() = %v, want %v", noIOSurface, got, want)
+		}
+		if !noIOSurface {
+			// A part of a larger image: its rows are farther apart than they are wide.
+			whole := image.NewRGBA(image.Rect(0, 0, 16, 16))
+			loops[0].Sprite = whole.SubImage(image.Rect(3, 5, 9, 16)).(*image.RGBA)
+			// A sprite with no pixels shows nothing, and is no reason to refuse the others.
+			loops[1].Sprite = image.NewRGBA(image.Rectangle{})
+			if !s.SetLoops(loops) {
+				t.Error("SetLoops() = false for a sub-image sprite and an empty one")
+			}
+			if !s.SetLoops(nil) {
+				t.Error("SetLoops(nil) = false")
+			}
+		}
+		s.Dispose()
+		if s.SupportsLoops() {
+			t.Error("SupportsLoops() = true after Dispose")
+		}
+		if s.SetLoops(loops) {
+			t.Error("SetLoops() = true after Dispose")
+		}
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		if s.SetLoops(loops) || s.SupportsLoops() {
+			t.Error("a closed device's surface takes loops")
+		}
+	}
+}
+
+// SetLoops and SupportsLoops are called from any goroutine while the rendering thread presents,
+// disposes of the surface and closes the device.
+func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	if g.Caps().Backend != BackendMetal {
+		_ = g.Close()
+		t.Skip("not the Metal backend")
+	}
+	s, _ := newTestViewSurface(t, g)
+
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A frame that draws to the screen, so that its present shows the loops set by then.
+	frame := func() {
+		t.Helper()
+		if err := g.Begin(); err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		screen, err := s.NewScreenImage(64, 64)
+		if err != nil {
+			t.Fatalf("NewScreenImage: %v", err)
+		}
+		vs := make([]float32, 4*graphics.VertexFloatCount)
+		graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 64, 64, 0, 0, 64, 64, 1, 1, 1, 1)
+		is := graphics.QuadIndices()
+		if err := g.SetVertices(vs, is); err != nil {
+			t.Fatal(err)
+		}
+		uniforms := drivertest.MakeInternalUniforms(prog, 64, 64, s.FlipsY())
+		var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+		regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 64, 64), IndexCount: len(is)}}
+		if err := g.DrawTriangles(screen, srcs, sh, regions, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+			t.Fatalf("End: %v", err)
+		}
+		screen.Dispose()
+	}
+
+	loops := testNativeLoops()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 4 {
+		wg.Go(func() {
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				s.SupportsLoops()
+				if (n+i)%3 == 0 {
+					s.SetLoops(nil)
+				} else {
+					s.SetLoops(loops)
+				}
+			}
+		})
+	}
+	base, _ := g.MemoryStats()
+	for range 20 {
+		frame()
+	}
+	if after, _ := g.MemoryStats(); after.CommandBuffers == base.CommandBuffers {
+		t.Fatal("the frames committed nothing: no present showed the loops")
+	}
+	if !s.Kept() {
+		t.Fatal("the surface presented no frame")
+	}
+	s.Dispose()
+	// The native surface goes with the next frame's commands.
+	if err := g.Begin(); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	time.Sleep(5 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	if s.SupportsLoops() {
+		t.Error("SupportsLoops() = true after Dispose")
+	}
+	if s.SetLoops(loops) {
+		t.Error("SetLoops() = true after Dispose")
+	}
+}

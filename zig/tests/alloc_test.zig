@@ -73,6 +73,16 @@ test "C ABI device create/destroy lifecycle has zero leaks" {
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_memory_stats(dev, &mem));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_memory_stats(null, &mem));
 
+    // The null backend shows no loops; loops of a size the driver does not know are refused.
+    const loops = [_]abi.NativeLoop{std.mem.zeroes(abi.NativeLoop)};
+    try std.testing.expectEqual(@as(u32, 0), ggfx.ggfx_surface_supports_loops(dev, 1));
+    try std.testing.expectEqual(@as(u32, 0), ggfx.ggfx_surface_supports_loops(null, 1));
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx.ggfx_surface_set_loops(dev, 1, &loops, 1, @sizeOf(abi.NativeLoop)));
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx.ggfx_surface_set_loops(dev, 1, null, 0, @sizeOf(abi.NativeLoop)));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_loops(dev, 1, &loops, 1, @sizeOf(abi.NativeLoop) - 8));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_loops(dev, 1, null, 1, @sizeOf(abi.NativeLoop)));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_surface_set_loops(null, 1, &loops, 1, @sizeOf(abi.NativeLoop)));
+
     try std.testing.expectEqual(
         abi.Status.ok,
         ggfx.ggfx_device_trim(dev, &err_buf, err_buf.len),

@@ -283,6 +283,26 @@ CHECK_OFF(GgfxQuadRegion, quad_count, 16);
 CHECK_OFF(GgfxQuadRegion, reserved, 20);
 _Static_assert(sizeof(GgfxQuadRegion) == sizeof(GgfxDrawRegion), "GgfxQuadRegion must match GgfxDrawRegion");
 
+CHECK_SIZE(GgfxNativeLoop, 120);
+CHECK_OFF(GgfxNativeLoop, id, 0);
+CHECK_OFF(GgfxNativeLoop, bounds, 8);
+CHECK_OFF(GgfxNativeLoop, clip, 24);
+CHECK_OFF(GgfxNativeLoop, scale, 40);
+CHECK_OFF(GgfxNativeLoop, sprite_id, 48);
+CHECK_OFF(GgfxNativeLoop, sprite, 56);
+CHECK_OFF(GgfxNativeLoop, sprite_width, 64);
+CHECK_OFF(GgfxNativeLoop, sprite_height, 68);
+CHECK_OFF(GgfxNativeLoop, sprite_stride, 72);
+CHECK_OFF(GgfxNativeLoop, color, 76);
+CHECK_OFF(GgfxNativeLoop, clip_radius, 80);
+CHECK_OFF(GgfxNativeLoop, corner_radius, 84);
+CHECK_OFF(GgfxNativeLoop, kind, 88);
+CHECK_OFF(GgfxNativeLoop, min_opacity, 92);
+CHECK_OFF(GgfxNativeLoop, period_ns, 96);
+CHECK_OFF(GgfxNativeLoop, phase_ns, 104);
+CHECK_OFF(GgfxNativeLoop, hop_px, 112);
+_Static_assert(GGFX_NATIVE_LOOP_ROTATE == 0u && GGFX_NATIVE_LOOP_PULSE == 1u && GGFX_NATIVE_LOOP_HOP == 2u, "GGFX_NATIVE_LOOP_* kinds");
+
 CHECK_SIZE(GgfxCmdDrawQuads, 80);
 CHECK_OFF(GgfxCmdDrawQuads, hdr, 0);
 CHECK_OFF(GgfxCmdDrawQuads, dst_id, 8);

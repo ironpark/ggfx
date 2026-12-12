@@ -105,6 +105,11 @@ type library struct {
 
 	// fnMemoryStats is ggfx_memory_stats, which a driver built before it was added lacks: 0 then.
 	fnMemoryStats uintptr
+
+	// fnSurfaceSupportsLoops and fnSurfaceSetLoops are ggfx_surface_supports_loops and
+	// ggfx_surface_set_loops, which a driver built before they were added lacks: 0 then.
+	fnSurfaceSupportsLoops uintptr
+	fnSurfaceSetLoops      uintptr
 }
 
 type libSymbol struct {
@@ -281,6 +286,20 @@ func (l *library) debugStats(dev uintptr, out *DebugStats) int32 {
 func (l *library) memoryStats(dev uintptr, out *MemoryStats) int32 {
 	r := call2(l.fnMemoryStats, dev, uintptr(unsafe.Pointer(out)))
 	runtime.KeepAlive(out)
+	return int32(r)
+}
+
+func (l *library) surfaceSupportsLoops(dev uintptr, surface uint64) uint32 {
+	return uint32(call2(l.fnSurfaceSupportsLoops, dev, uintptr(surface)))
+}
+
+func (l *library) surfaceSetLoops(dev uintptr, surface uint64, loops []NativeLoop) int32 {
+	var p unsafe.Pointer
+	if len(loops) > 0 {
+		p = unsafe.Pointer(&loops[0])
+	}
+	r := call5(l.fnSurfaceSetLoops, dev, uintptr(surface), uintptr(p), uintptr(len(loops)), unsafe.Sizeof(NativeLoop{}))
+	runtime.KeepAlive(loops)
 	return int32(r)
 }
 
@@ -586,6 +605,13 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_memory_stats"); err == nil {
 		lib.fnMemoryStats = addr
+	}
+	// Loops need both, or the surface shows none.
+	supports, errSupports := lookupLibrarySymbolFn(h, "ggfx_surface_supports_loops")
+	set, errSet := lookupLibrarySymbolFn(h, "ggfx_surface_set_loops")
+	if errSupports == nil && errSet == nil {
+		lib.fnSurfaceSupportsLoops = supports
+		lib.fnSurfaceSetLoops = set
 	}
 	return lib, nil
 }

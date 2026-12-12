@@ -2266,6 +2266,25 @@ pub const Backend = struct {
         return false;
     }
 
+    /// Whether the surface shows compositor-driven loops: one on the IOSurface swap chain does.
+    /// Safe to call from any thread.
+    pub fn surfaceSupportsLoops(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return false;
+        if (p.*.swap_chain) |*sc| return sc.supportsLoops();
+        return false;
+    }
+
+    /// Sets the loops the surface shows from its next present on. Safe to call from any thread.
+    pub fn surfaceSetLoops(self: *Backend, handle: u64, loops: []const abi.NativeLoop) Error!void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return error.Unsupported;
+        if (p.*.swap_chain) |*sc| return sc.setLoops(self.gpa, loops);
+        return error.Unsupported;
+    }
+
     pub fn surfaceResetKept(self: *Backend, handle: u64) void {
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();

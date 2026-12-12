@@ -28,7 +28,7 @@ import (
 )
 
 // Surface implements graphicsdriver.Surface and optional surface capabilities
-// (KeptSurface, KeptResetter, DamagedSurface, WindowStateSurface, ReadableSurface),
+// (KeptSurface, KeptResetter, DamagedSurface, WindowStateSurface, ReadableSurface, LoopedSurface),
 // honoring the SurfaceCaps flags reported by the active native backend.
 type Surface struct {
 	g        *Graphics
@@ -237,6 +237,93 @@ func (s *Surface) SetDamage(rects []image.Rectangle) {
 	}
 	s.damageDirty = true
 	s.g.surfacesMu.Unlock()
+}
+
+// SupportsLoops implements graphicsdriver.LoopedSurface: whether the native driver shows
+// compositor-driven loops over this surface. Safe to call from any goroutine.
+func (s *Surface) SupportsLoops() bool {
+	if s.disposed.Load() {
+		return false
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetLoops == 0 {
+		return false
+	}
+	return s.g.lib.surfaceSupportsLoops(s.g.dev, s.id) != 0
+}
+
+// SetLoops implements graphicsdriver.LoopedSurface. The native driver copies the loops and
+// their sprites' pixels before this returns and shows them with the surface's next present.
+// It reports false when the surface shows no loops. Safe to call from any goroutine.
+func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
+	if s.disposed.Load() {
+		return false
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetLoops == 0 {
+		return false
+	}
+	var native []NativeLoop
+	if len(loops) > 0 {
+		native = make([]NativeLoop, 0, len(loops))
+	}
+	for i := range loops {
+		lp := &loops[i]
+		n := NativeLoop{
+			ID:           lp.ID,
+			Bounds:       nativeRect(lp.Bounds),
+			Clip:         nativeRect(lp.Clip),
+			Scale:        lp.Scale,
+			SpriteID:     lp.SpriteID,
+			Color:        [4]uint8{lp.Color.R, lp.Color.G, lp.Color.B, lp.Color.A},
+			ClipRadius:   lp.ClipRadius,
+			CornerRadius: lp.CornerRadius,
+			MinOpacity:   lp.MinOpacity,
+			HopPx:        lp.HopPx,
+		}
+		switch lp.Kind {
+		case graphicsdriver.NativeLoopRotate:
+			n.Kind = NativeLoopRotate
+		case graphicsdriver.NativeLoopPulse:
+			n.Kind = NativeLoopPulse
+		case graphicsdriver.NativeLoopHop:
+			n.Kind = NativeLoopHop
+		default:
+			// A kind the native driver does not know is shown still.
+			n.Kind = ^uint32(0)
+		}
+		if lp.Period > 0 {
+			n.PeriodNs = uint64(lp.Period)
+		}
+		if lp.Phase > 0 {
+			n.PhaseNs = uint64(lp.Phase)
+		}
+		if sp := lp.Sprite; sp != nil {
+			b := sp.Bounds()
+			if b.Empty() || sp.Stride < b.Dx()*4 || len(sp.Pix) < (b.Dy()-1)*sp.Stride+b.Dx()*4 {
+				// A sprite with no pixels shows nothing.
+				continue
+			}
+			n.Sprite = unsafe.Pointer(&sp.Pix[0])
+			n.SpriteWidth = uint32(b.Dx())
+			n.SpriteHeight = uint32(b.Dy())
+			n.SpriteStride = uint32(sp.Stride)
+		}
+		native = append(native, n)
+	}
+	st := s.g.lib.surfaceSetLoops(s.g.dev, s.id, native)
+	runtime.KeepAlive(loops)
+	return st == StatusOK
+}
+
+// nativeRect is r as the native driver takes rectangles; an empty r is the zero Rect.
+func nativeRect(r image.Rectangle) Rect {
+	if r.Empty() {
+		return Rect{}
+	}
+	return Rect{X0: int32(r.Min.X), Y0: int32(r.Min.Y), X1: int32(r.Max.X), Y1: int32(r.Max.Y)}
 }
 
 // SetWindowState implements graphicsdriver.WindowStateSurface.

@@ -519,6 +519,35 @@ pub export fn ggfx_debug_stats(
     return .ok;
 }
 
+pub export fn ggfx_surface_supports_loops(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+) callconv(.c) u32 {
+    const dev = dev_opt orelse return 0;
+    if (dev.isLost()) return 0;
+    if (!@hasDecl(backend.Impl, "surfaceSupportsLoops")) return 0;
+    return @intFromBool(dev.impl.surfaceSupportsLoops(surface_handle));
+}
+
+pub export fn ggfx_surface_set_loops(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+    loops: ?[*]const abi.NativeLoop,
+    count: u32,
+    loop_size: u32,
+) callconv(.c) abi.Status {
+    const dev = dev_opt orelse return .err_invalid_argument;
+    if (dev.isLost()) return .err_device_lost;
+    if (loop_size != @sizeOf(abi.NativeLoop)) return .err_invalid_argument;
+    if (count != 0 and loops == null) return .err_invalid_argument;
+    if (!@hasDecl(backend.Impl, "surfaceSetLoops")) return .err_unsupported;
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+    const list: []const abi.NativeLoop = if (loops) |p| p[0..count] else &.{};
+    dev.impl.surfaceSetLoops(surface_handle, list) catch |err| return errors.toStatus(err);
+    return .ok;
+}
+
 pub export fn ggfx_memory_stats(
     dev_opt: ?*Device,
     out_opt: ?*abi.MemoryStats,

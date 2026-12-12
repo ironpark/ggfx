@@ -356,6 +356,36 @@ type DebugStats struct {
 // memoryStatsDeviceAllocated is GGFX_MEMORY_STATS_DEVICE_ALLOCATED.
 const memoryStatsDeviceAllocated uint32 = 1 << 0
 
+// NativeLoop kinds, mirroring GGFX_NATIVE_LOOP_*.
+const (
+	NativeLoopRotate uint32 = 0
+	NativeLoopPulse  uint32 = 1
+	NativeLoopHop    uint32 = 2
+)
+
+// NativeLoop mirrors GgfxNativeLoop (120 B).
+type NativeLoop struct {
+	_            structs.HostLayout
+	ID           uint64
+	Bounds       Rect
+	Clip         Rect
+	Scale        float64
+	SpriteID     uint64
+	Sprite       unsafe.Pointer
+	SpriteWidth  uint32
+	SpriteHeight uint32
+	SpriteStride uint32
+	Color        [4]uint8
+	ClipRadius   float32
+	CornerRadius float32
+	Kind         uint32
+	MinOpacity   float32
+	PeriodNs     uint64
+	PhaseNs      uint64
+	HopPx        float32
+	Reserved     uint32
+}
+
 // MemoryStats mirrors GgfxMemoryStats (104 B).
 type MemoryStats struct {
 	_                    structs.HostLayout
@@ -614,6 +644,8 @@ const (
 	_ = uint(unsafe.Sizeof(DebugStats{}) - 64)
 	_ = uint(64 - unsafe.Sizeof(DebugStats{}))
 
+	_ = uint(unsafe.Sizeof(NativeLoop{}) - 120)
+	_ = uint(120 - unsafe.Sizeof(NativeLoop{}))
 	_ = uint(unsafe.Sizeof(MemoryStats{}) - 104)
 	_ = uint(104 - unsafe.Sizeof(MemoryStats{}))
 
