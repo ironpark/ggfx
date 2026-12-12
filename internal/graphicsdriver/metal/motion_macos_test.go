@@ -10,7 +10,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 
+	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
 	"github.com/ironpark/ggfx/internal/cocoa"
@@ -416,12 +418,12 @@ func TestLoopSpriteCacheEvictsLeastRecentlyUsed(t *testing.T) {
 		return motionSpriteKey{spriteID: id, w: 2, h: 2, col: color.NRGBA{A: 255}}
 	}
 	for id := uint64(1); id <= maxCachedLoopSprites; id++ {
-		if m.cgImageForSprite(key(id), sprite, sharedRGBSpace) == 0 {
-			t.Fatalf("cgImageForSprite(%d) = 0", id)
+		if m.surfaceForSprite(key(id), sprite, 0) == 0 {
+			t.Fatalf("surfaceForSprite(%d) = 0", id)
 		}
 	}
-	m.cgImageForSprite(key(1), sprite, sharedRGBSpace) // 1 is now the most recently used
-	m.cgImageForSprite(key(maxCachedLoopSprites+1), sprite, sharedRGBSpace)
+	m.surfaceForSprite(key(1), sprite, 0) // 1 is now the most recently used
+	m.surfaceForSprite(key(maxCachedLoopSprites+1), sprite, 0)
 
 	if len(m.spriteCache) != maxCachedLoopSprites {
 		t.Fatalf("cache size = %d, want %d", len(m.spriteCache), maxCachedLoopSprites)
@@ -855,4 +857,123 @@ func TestSurfaceRefusesMotionLayersItCannotShow(t *testing.T) {
 	if n != len(good) {
 		t.Errorf("pending layers after refusals: %d, want %d", n, len(good))
 	}
+}
+
+// TestSpriteIsShownAsAnIOSurface checks that a sprite goes to its layer as an IOSurface of its
+// own pixels, tinted, whose colors are of the swap chain's color space. A CGImage is what Core
+// Animation draws again in this process to convert its colors, and keeps the copies of.
+func TestSpriteIsShownAsAnIOSurface(t *testing.T) {
+	host := newTestHostLayer(t)
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+	if err := loadIOSurface(); err != nil {
+		t.Fatalf("loadIOSurface: %v", err)
+	}
+	open := func(path string) uintptr {
+		lib, err := purego.Dlopen(path, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return lib
+	}
+	ios := open("/System/Library/Frameworks/IOSurface.framework/IOSurface")
+	cf := open("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+	var (
+		surfaceTypeID func() uintptr
+		typeIDOf      func(ref uintptr) uintptr
+		copyValue     func(surface, key uintptr) uintptr
+		equal         func(a, b uintptr) bool
+		widthOf       func(surface uintptr) uintptr
+		heightOf      func(surface uintptr) uintptr
+	)
+	purego.RegisterLibFunc(&surfaceTypeID, ios, "IOSurfaceGetTypeID")
+	purego.RegisterLibFunc(&copyValue, ios, "IOSurfaceCopyValue")
+	purego.RegisterLibFunc(&widthOf, ios, "IOSurfaceGetWidth")
+	purego.RegisterLibFunc(&heightOf, ios, "IOSurfaceGetHeight")
+	purego.RegisterLibFunc(&typeIDOf, cf, "CFGetTypeID")
+	purego.RegisterLibFunc(&equal, cf, "CFEqual")
+
+	// 5 by 3 pixels inside a larger image, so that neither its first pixel nor its rows are
+	// where the image's are. The last row is half clear, and one pixel wholly.
+	whole := image.NewRGBA(image.Rect(0, 0, 8, 6))
+	for i := range whole.Pix {
+		whole.Pix[i] = 0x99
+	}
+	sprite := whole.SubImage(image.Rect(2, 1, 7, 4)).(*image.RGBA)
+	for y := range 3 {
+		for x := range 5 {
+			c := color.RGBA{R: uint8(200 - 30*x), G: uint8(40 + 50*y), B: uint8(10 + 20*x + 5*y), A: 0xff}
+			if y == 2 {
+				c = color.RGBA{R: uint8(0x80 - 20*x), G: 0x40, B: uint8(10 * x), A: 0x80}
+			}
+			if x == 4 && y == 1 {
+				c = color.RGBA{}
+			}
+			sprite.SetRGBA(2+x, 1+y, c)
+		}
+	}
+	tint := color.NRGBA{R: 255, G: 128, B: 64, A: 128}
+	// check reads surface back: premultiplied BGRA of the sprite by the tint, of the color space
+	// that space names.
+	check := func(what string, surface, space uintptr) {
+		t.Helper()
+		if got, want := typeIDOf(surface), surfaceTypeID(); got != want {
+			t.Fatalf("%s: a CF object of type %d, want an IOSurface (%d)", what, got, want)
+		}
+		if w, h := widthOf(surface), heightOf(surface); w != 5 || h != 3 {
+			t.Fatalf("%s: %d by %d pixels, want 5 by 3", what, w, h)
+		}
+		name := copyValue(surface, ioSurface.kColorSpace)
+		if name == 0 || !equal(name, space) {
+			t.Errorf("%s: the surface's color space is not the one asked for", what)
+		}
+		if name != 0 {
+			purego.SyscallN(ioSurface.cfRelease, name)
+		}
+		if r, _, _ := purego.SyscallN(ioSurface.lock, surface, 1, 0); int32(r) != 0 { // read only
+			t.Fatalf("%s: IOSurfaceLock = %d", what, int32(r))
+		}
+		defer purego.SyscallN(ioSurface.unlock, surface, 1, 0)
+		base, _, _ := purego.SyscallN(ioSurface.baseAddress, surface)
+		stride, _, _ := purego.SyscallN(ioSurface.bytesPerRow, surface)
+		pix := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), 3*int(stride))
+		mul := func(s, c uint8) uint8 { return uint8((uint32(s)*uint32(c)*uint32(tint.A) + 32512) / 65025) }
+		for y := range 3 {
+			for x := range 5 {
+				s := sprite.RGBAAt(2+x, 1+y)
+				want := [4]uint8{mul(s.B, tint.B), mul(s.G, tint.G), mul(s.R, tint.R), uint8((uint32(s.A)*uint32(tint.A) + 127) / 255)}
+				if got := [4]uint8(pix[y*int(stride)+x*4:]); got != want {
+					t.Errorf("%s: pixel (%d, %d) is BGRA %v, want %v", what, x, y, got, want)
+				}
+			}
+		}
+	}
+
+	var m motionManager
+	defer m.clearLocked()
+	m.setLayers(t, []graphicsdriver.MotionLayer{{
+		ID: 1, Frame: image.Rect(0, 0, 10, 6), Scale: 2,
+		Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, Color: tint, Sprite: sprite},
+	}})
+	m.applyTo(host)
+	if len(m.slots) != 1 {
+		t.Fatalf("%d slots, want 1", len(m.slots))
+	}
+	contents := m.slots[0].contentLayer.Send(objc.RegisterName("contents"))
+	if contents == 0 {
+		t.Fatal("the sprite's layer has no contents")
+	}
+	check("on its layer", uintptr(contents), ioSurface.kSRGB)
+	if m.spritesBuilt != 1 {
+		t.Errorf("spritesBuilt = %d, want 1", m.spritesBuilt)
+	}
+
+	// In a swap chain of Display P3, the sprite's colors are of Display P3 as its frames' are.
+	key := motionSpriteKey{w: 5, h: 3, col: tint}
+	surface := m.surfaceForSprite(key, sprite, ioSurface.kDisplayP3)
+	if surface == 0 {
+		t.Fatal("surfaceForSprite = 0")
+	}
+	defer purego.SyscallN(ioSurface.cfRelease, surface)
+	check("of Display P3", surface, ioSurface.kDisplayP3)
 }

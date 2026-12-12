@@ -239,6 +239,12 @@ func whitish(c color.RGBA) bool {
 }
 
 // boxOf returns the bounds, in points, of the pixels of img that are is.
+// colorNear reports whether got is want to within tol on every channel.
+func colorNear(got, want color.RGBA, tol int) bool {
+	d := func(a, b uint8) bool { return int(a)-int(b) <= tol && int(b)-int(a) <= tol }
+	return d(got.R, want.R) && d(got.G, want.G) && d(got.B, want.B) && d(got.A, want.A)
+}
+
 func boxOf(img *image.RGBA, is func(color.RGBA) bool) image.Rectangle {
 	var box image.Rectangle
 	for y := img.Rect.Min.Y; y < img.Rect.Max.Y; y++ {
@@ -683,6 +689,34 @@ func TestSurfaceMotionLayers(t *testing.T) {
 		if got, want := boxOf(img, bluish), image.Rect(20, 50, 30, 60); !boxNear(got, want) {
 			t.Errorf("the blue half shows at %v, want %v", got, want)
 		}
+		// Its rows go down the screen, and its colors are its own: the top half green over a
+		// bottom half of a blue that is not full.
+		for y := range 4 {
+			for x := range 8 {
+				c := color.RGBA{G: 0xff, A: 0xff}
+				if y >= 2 {
+					c = color.RGBA{R: 0x20, G: 0x40, B: 0xc0, A: 0xff}
+				}
+				sprite.SetRGBA(x, y, c)
+			}
+		}
+		layer.Content.SpriteVersion = 7
+		setNow(t, layer)
+		img = shots.at(now)
+		if got, want := boxOf(img, greenish), image.Rect(10, 50, 30, 55); !boxNear(got, want) {
+			t.Errorf("the green top half shows at %v, want %v", got, want)
+		}
+		if got, want := boxOf(img, bluish), image.Rect(10, 55, 30, 60); !boxNear(got, want) {
+			t.Errorf("the blue bottom half shows at %v, want %v", got, want)
+		}
+		// The renderer's texture has no color space, so a color comes out as it went in.
+		if got, want := img.RGBAAt(20, 58), (color.RGBA{R: 0x20, G: 0x40, B: 0xc0, A: 0xff}); !colorNear(got, want, 3) {
+			t.Errorf("the blue of the sprite shows as %v, want %v", got, want)
+		}
+		paint(color.RGBA{R: 0xff, A: 0xff}, color.RGBA{B: 0xff, A: 0xff})
+		layer.Content.SpriteVersion = 1
+		setNow(t, layer)
+
 		// Half a turn about its middle: the halves change sides.
 		layer.Tracks = []host.MotionTrack{constant(host.MotionRotate, 2*quarter)}
 		setNow(t, layer)

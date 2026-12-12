@@ -150,6 +150,7 @@ var ioSurface struct {
 	err  error
 
 	create, isInUse, setPurgeable, setValue             uintptr
+	lock, unlock, baseAddress, bytesPerRow              uintptr
 	cfRetain, cfRelease, dictCreate, dictSet, numCreate uintptr
 	keyCallbacks, valueCallbacks                        uintptr
 	kWidth, kHeight, kBytesPerElement                   uintptr
@@ -201,6 +202,10 @@ func loadIOSurface() error {
 		s.isInUse = fn("IOSurface", "IOSurfaceIsInUse")
 		s.setPurgeable = fn("IOSurface", "IOSurfaceSetPurgeable")
 		s.setValue = fn("IOSurface", "IOSurfaceSetValue")
+		s.lock = fn("IOSurface", "IOSurfaceLock")
+		s.unlock = fn("IOSurface", "IOSurfaceUnlock")
+		s.baseAddress = fn("IOSurface", "IOSurfaceGetBaseAddress")
+		s.bytesPerRow = fn("IOSurface", "IOSurfaceGetBytesPerRow")
 		s.kWidth = constant("IOSurface", "kIOSurfaceWidth")
 		s.kHeight = constant("IOSurface", "kIOSurfaceHeight")
 		s.kBytesPerElement = constant("IOSurface", "kIOSurfaceBytesPerElement")
@@ -246,8 +251,10 @@ func (c *swapChain) setOpaque(opaque bool) {
 	c.layer.Send(sel_setOpaque, opaque)
 }
 
-// newSurface makes an IOSurface of width by height pixels, and the texture drawn into it.
-func (c *swapChain) newSurface(width, height int) (swapBuffer, bool) {
+// newBGRASurface makes an IOSurface of width by height BGRA pixels, whose colors are of the color
+// space that the CFString colorSpace names. It returns 0 when none can be made; the caller
+// releases what it returns.
+func newBGRASurface(width, height int, colorSpace uintptr) uintptr {
 	s := &ioSurface
 	num := func(v int32) uintptr {
 		r, _, _ := purego.SyscallN(s.numCreate, 0, cfNumberSInt32Type, uintptr(unsafe.Pointer(&v)))
@@ -265,10 +272,19 @@ func (c *swapChain) newSurface(width, height int) (swapBuffer, bool) {
 		purego.SyscallN(s.cfRelease, kv[1])
 	}
 	surface, _, _ := purego.SyscallN(s.create, dict)
+	if surface != 0 {
+		purego.SyscallN(s.setValue, surface, s.kColorSpace, colorSpace)
+	}
+	return surface
+}
+
+// newSurface makes an IOSurface of width by height pixels, and the texture drawn into it.
+func (c *swapChain) newSurface(width, height int) (swapBuffer, bool) {
+	s := &ioSurface
+	surface := newBGRASurface(width, height, c.colorSpace)
 	if surface == 0 {
 		return swapBuffer{}, false
 	}
-	purego.SyscallN(s.setValue, surface, s.kColorSpace, c.colorSpace)
 	tex := c.device.NewTextureWithIOSurface(mtl.TextureDescriptor{
 		TextureType: mtl.TextureType2D,
 		PixelFormat: mtl.PixelFormatBGRA8UNorm,

@@ -15,12 +15,19 @@ const IOSurfaceCreateFn = *const fn (cf.CFMutableDictionaryRef) callconv(.c) IOS
 const IOSurfaceIsInUseFn = *const fn (IOSurfaceRef) callconv(.c) u8;
 const IOSurfaceSetPurgeableFn = *const fn (IOSurfaceRef, u32, ?*u32) callconv(.c) i32;
 const IOSurfaceSetValueFn = *const fn (IOSurfaceRef, cf.CFStringRef, cf.CFStringRef) callconv(.c) void;
+const IOSurfaceLockFn = *const fn (IOSurfaceRef, u32, ?*u32) callconv(.c) i32;
+const IOSurfaceGetBaseAddressFn = *const fn (IOSurfaceRef) callconv(.c) ?[*]u8;
+const IOSurfaceGetBytesPerRowFn = *const fn (IOSurfaceRef) callconv(.c) usize;
 
 pub const Functions = struct {
     create: IOSurfaceCreateFn,
     is_in_use: IOSurfaceIsInUseFn,
     set_purgeable: IOSurfaceSetPurgeableFn,
     set_value: IOSurfaceSetValueFn,
+    lock: IOSurfaceLockFn,
+    unlock: IOSurfaceLockFn,
+    get_base_address: IOSurfaceGetBaseAddressFn,
+    get_bytes_per_row: IOSurfaceGetBytesPerRowFn,
 
     k_width: cf.CFStringRef,
     k_height: cf.CFStringRef,
@@ -47,6 +54,10 @@ fn loadInternal() ?Functions {
     const is_in_use_fn = lib.lookup(IOSurfaceIsInUseFn, "IOSurfaceIsInUse") orelse return null;
     const set_purgeable_fn = lib.lookup(IOSurfaceSetPurgeableFn, "IOSurfaceSetPurgeable") orelse return null;
     const set_value_fn = lib.lookup(IOSurfaceSetValueFn, "IOSurfaceSetValue") orelse return null;
+    const lock_fn = lib.lookup(IOSurfaceLockFn, "IOSurfaceLock") orelse return null;
+    const unlock_fn = lib.lookup(IOSurfaceLockFn, "IOSurfaceUnlock") orelse return null;
+    const base_fn = lib.lookup(IOSurfaceGetBaseAddressFn, "IOSurfaceGetBaseAddress") orelse return null;
+    const row_fn = lib.lookup(IOSurfaceGetBytesPerRowFn, "IOSurfaceGetBytesPerRow") orelse return null;
 
     const k_width = (lib.lookup(*const cf.CFStringRef, "kIOSurfaceWidth") orelse return null).*;
     const k_height = (lib.lookup(*const cf.CFStringRef, "kIOSurfaceHeight") orelse return null).*;
@@ -59,6 +70,10 @@ fn loadInternal() ?Functions {
         .is_in_use = is_in_use_fn,
         .set_purgeable = set_purgeable_fn,
         .set_value = set_value_fn,
+        .lock = lock_fn,
+        .unlock = unlock_fn,
+        .get_base_address = base_fn,
+        .get_bytes_per_row = row_fn,
         .k_width = k_width,
         .k_height = k_height,
         .k_bytes_per_element = k_bpe,
@@ -93,6 +108,26 @@ pub fn createBGRA(width: u32, height: u32, color_space: u32) IOSurfaceRef {
         f.set_value(surf, f.k_color_space, cs_name);
     }
     return surf;
+}
+
+/// The pixels of a surface locked to be written, `stride` bytes a row.
+pub const Pixels = struct { base: [*]u8, stride: usize };
+
+/// Locks `surf` for the CPU to write its pixels. `unlock` must follow.
+pub fn lock(surf: IOSurfaceRef) ?Pixels {
+    if (surf == null) return null;
+    const f = ensureLoaded() orelse return null;
+    if (f.lock(surf, 0, null) != 0) return null;
+    const base = f.get_base_address(surf) orelse {
+        _ = f.unlock(surf, 0, null);
+        return null;
+    };
+    return .{ .base = base, .stride = f.get_bytes_per_row(surf) };
+}
+
+pub fn unlock(surf: IOSurfaceRef) void {
+    const f = ensureLoaded() orelse return;
+    _ = f.unlock(surf, 0, null);
 }
 
 pub inline fn isInUse(surf: IOSurfaceRef) bool {

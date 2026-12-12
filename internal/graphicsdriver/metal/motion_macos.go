@@ -153,12 +153,6 @@ var (
 	cgColorSpaceCreateByName func(name uintptr) uintptr
 	cgColorSpaceDeviceRGB    func() uintptr
 	cgColorSpaceRelease      func(cs uintptr)
-	cfDataCreate             func(allocator uintptr, bytes *byte, length int) uintptr
-	cgDataProviderCFData     func(data uintptr) uintptr
-	cgDataProviderRelease    func(p uintptr)
-	cgImageCreate            func(w, h, bpc, bpp, bpr uintptr, cs uintptr, bitmapInfo uint32, prov uintptr, decode uintptr, shouldInterpolate bool, intent uint32) uintptr
-	cgImageRelease           func(img uintptr)
-	cfReleaseFn              func(ref uintptr)
 
 	// Cached NSStrings (retained for process lifetime): the key path a property is animated
 	// and set by, and the key its animation is kept under.
@@ -180,11 +174,6 @@ var (
 	}
 )
 
-const (
-	cgImageAlphaPremultipliedLast = 1
-	cgBitmapByteOrder32Big        = 4 << 12
-)
-
 func loadCALoops() error {
 	caLoopOnce.Do(func() {
 		qc, err := purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
@@ -193,11 +182,6 @@ func loadCALoops() error {
 			return
 		}
 		cg, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		if err != nil {
-			caLoopErr = err
-			return
-		}
-		cf, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 		if err != nil {
 			caLoopErr = err
 			return
@@ -217,12 +201,6 @@ func loadCALoops() error {
 		purego.RegisterLibFunc(&cgColorSpaceCreateByName, cg, "CGColorSpaceCreateWithName")
 		purego.RegisterLibFunc(&cgColorSpaceDeviceRGB, cg, "CGColorSpaceCreateDeviceRGB")
 		purego.RegisterLibFunc(&cgColorSpaceRelease, cg, "CGColorSpaceRelease")
-		purego.RegisterLibFunc(&cfDataCreate, cf, "CFDataCreate")
-		purego.RegisterLibFunc(&cgDataProviderCFData, cg, "CGDataProviderCreateWithCFData")
-		purego.RegisterLibFunc(&cgDataProviderRelease, cg, "CGDataProviderRelease")
-		purego.RegisterLibFunc(&cgImageCreate, cg, "CGImageCreate")
-		purego.RegisterLibFunc(&cgImageRelease, cg, "CGImageRelease")
-		purego.RegisterLibFunc(&cfReleaseFn, cf, "CFRelease")
 
 		for p, name := range motionKeyPathNames {
 			nsMotionKeyPaths[p] = cocoa.NSString_alloc().InitWithUTF8String(name).ID
@@ -403,10 +381,10 @@ func cloneLoopSprite(src *image.RGBA) *image.RGBA {
 	return dst
 }
 
-// motionSpriteEntry is a cached CGImageRef and when it was last used, for LRU eviction.
+// motionSpriteEntry is a cached IOSurfaceRef and when it was last used, for LRU eviction.
 type motionSpriteEntry struct {
-	img  uintptr
-	used uint64
+	surface uintptr
+	used    uint64
 }
 
 const (
@@ -458,7 +436,7 @@ func (s *motionSlot) destroy() {
 }
 
 // motionManager owns the flipped container sublayer, the layers' sublayers, and
-// cached CGImageRef sprites for a swapChain. All methods are called with
+// cached IOSurface sprites for a swapChain. All methods are called with
 // swapChain.mu held.
 type motionManager struct {
 	root    objc.ID
@@ -471,13 +449,13 @@ type motionManager struct {
 	cgSpace     uintptr // CGColorSpaceRef matching swapChain.colorSpace
 	cgSpaceName uintptr
 	slots       []*motionSlot
-	// spriteCache holds the CGImageRefs of keyed sprites (SpriteID != 0), retained until evicted
+	// spriteCache holds the IOSurfaces of keyed sprites (SpriteID != 0), retained until evicted
 	// least recently used first or cleared; spriteClock orders their uses.
 	spriteCache map[motionSpriteKey]motionSpriteEntry
 	spriteClock uint64
 
 	// What the manager did so far, for tests.
-	slotsMade, contentsSet, animationsSet, constantsSet, spritesCopied, spritesHashed int
+	slotsMade, contentsSet, animationsSet, constantsSet, spritesCopied, spritesHashed, spritesBuilt int
 }
 
 // setPending records layers for the next applyLocked. hostNow and now are the same moment on the
@@ -613,8 +591,8 @@ func (m *motionManager) destroyLayersLocked() {
 		m.root = 0
 	}
 	for k, e := range m.spriteCache {
-		if e.img != 0 {
-			cgImageRelease(e.img)
+		if e.surface != 0 {
+			purego.SyscallN(ioSurface.cfRelease, e.surface)
 		}
 		delete(m.spriteCache, k)
 	}
@@ -646,9 +624,14 @@ func (m *motionManager) colorSpaceLocked(name uintptr) uintptr {
 
 const maxCachedLoopSprites = 32
 
-// cgImageForSprite returns the image of src multiplied by key.col, from the cache when the sprite
-// has a name. The cache owns the image of a named sprite; the caller releases an unnamed one's.
-func (m *motionManager) cgImageForSprite(key motionSpriteKey, src *image.RGBA, cs uintptr) uintptr {
+// surfaceForSprite returns an IOSurface of src's pixels multiplied by key.col, from the cache when
+// the sprite has a name, or 0 when none can be made. The cache owns the surface of a named
+// sprite; the caller releases an unnamed one's.
+//
+// A layer shows an IOSurface as the window server has it, which matches its colors to the
+// display on the GPU. A CGImage it would first draw again in this process, to convert its colors
+// on the CPU, and keep two copies more of.
+func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, colorSpace uintptr) uintptr {
 	if m.spriteCache == nil {
 		m.spriteCache = make(map[motionSpriteKey]motionSpriteEntry, 8)
 	}
@@ -657,70 +640,71 @@ func (m *motionManager) cgImageForSprite(key motionSpriteKey, src *image.RGBA, c
 			m.spriteClock++
 			e.used = m.spriteClock
 			m.spriteCache[key] = e
-			return e.img
+			return e.surface
 		}
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
+	if w <= 0 || h <= 0 || !spriteHasPixels(src) || loadIOSurface() != nil {
 		return 0
 	}
-	// Build premultiplied RGBA bytes multiplying src RGB+A by tint key.col.
-	// White premultiplied alpha masks (sr==sg==sb==sa) tint identically to
-	// alpha-only tinting, while multicolor RGBA sprites preserve their RGB.
-	buf := make([]byte, w*h*4)
+	io := &ioSurface
+	if colorSpace == 0 {
+		colorSpace = io.kSRGB
+	}
+	surface := newBGRASurface(w, h, colorSpace)
+	if surface == 0 {
+		return 0
+	}
+	if r, _, _ := purego.SyscallN(io.lock, surface, 0, 0); int32(r) != 0 {
+		purego.SyscallN(io.cfRelease, surface)
+		return 0
+	}
+	base, _, _ := purego.SyscallN(io.baseAddress, surface)
+	stride, _, _ := purego.SyscallN(io.bytesPerRow, surface)
+	if base == 0 || int(stride) < w*4 {
+		purego.SyscallN(io.unlock, surface, 0, 0)
+		purego.SyscallN(io.cfRelease, surface)
+		return 0
+	}
+	// The surface's memory is not Go's: the address is taken as a pointer where it is used.
+	dst := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), (h-1)*int(stride)+w*4)
+	// Premultiplied BGRA of the source multiplied by the tint key.col. A white premultiplied
+	// alpha mask (r==g==b==a) comes out as the tint by its alpha, and a sprite of many colors
+	// keeps its own.
 	cr := uint32(key.col.R)
 	cg := uint32(key.col.G)
 	cb := uint32(key.col.B)
 	ca := uint32(key.col.A)
 	for y := range h {
-		srcRow := src.Pix[(b.Min.Y+y-src.Rect.Min.Y)*src.Stride:]
-		dstRow := buf[y*w*4:]
+		srcRow := src.Pix[y*src.Stride:] // Pix begins at the first pixel of the bounds
+		dstRow := dst[y*int(stride):]
 		for x := range w {
-			si := (b.Min.X + x - src.Rect.Min.X) * 4
-			sa := uint32(srcRow[si+3])
+			i := x * 4
+			sa := uint32(srcRow[i+3])
 			if sa == 0 || ca == 0 {
+				dstRow[i+0], dstRow[i+1], dstRow[i+2], dstRow[i+3] = 0, 0, 0, 0
 				continue
 			}
-			sr := uint32(srcRow[si+0])
-			sg := uint32(srcRow[si+1])
-			sb := uint32(srcRow[si+2])
-			a := (sa*ca + 127) / 255
-			di := x * 4
-			dstRow[di+0] = byte((sr*cr*ca + 32512) / 65025)
-			dstRow[di+1] = byte((sg*cg*ca + 32512) / 65025)
-			dstRow[di+2] = byte((sb*cb*ca + 32512) / 65025)
-			dstRow[di+3] = byte(a)
+			sr := uint32(srcRow[i+0])
+			sg := uint32(srcRow[i+1])
+			sb := uint32(srcRow[i+2])
+			dstRow[i+0] = byte((sb*cb*ca + 32512) / 65025)
+			dstRow[i+1] = byte((sg*cg*ca + 32512) / 65025)
+			dstRow[i+2] = byte((sr*cr*ca + 32512) / 65025)
+			dstRow[i+3] = byte((sa*ca + 127) / 255)
 		}
 	}
-	cfData := cfDataCreate(0, &buf[0], len(buf))
-	runtime.KeepAlive(buf)
-	if cfData == 0 {
-		return 0
-	}
-	prov := cgDataProviderCFData(cfData)
-	cfReleaseFn(cfData)
-	if prov == 0 {
-		return 0
-	}
-	img := cgImageCreate(
-		uintptr(w), uintptr(h), 8, 32, uintptr(w*4),
-		cs,
-		cgBitmapByteOrder32Big|cgImageAlphaPremultipliedLast,
-		prov, 0, true, 0,
-	)
-	cgDataProviderRelease(prov)
-	if img == 0 {
-		return 0
-	}
+	purego.SyscallN(io.unlock, surface, 0, 0)
+	m.spritesBuilt++
 	if key.spriteID != 0 {
 		if len(m.spriteCache) >= maxCachedLoopSprites {
 			m.evictLRUSpriteLocked()
 		}
 		m.spriteClock++
-		m.spriteCache[key] = motionSpriteEntry{img: img, used: m.spriteClock}
+		m.spriteCache[key] = motionSpriteEntry{surface: surface, used: m.spriteClock}
 	}
-	return img
+	return surface
 }
 
 // evictLRUSpriteLocked releases the least recently used cached sprite. A layer showing it keeps
@@ -739,8 +723,8 @@ func (m *motionManager) evictLRUSpriteLocked() {
 	if !found {
 		return
 	}
-	if img := m.spriteCache[oldest].img; img != 0 {
-		cgImageRelease(img)
+	if surface := m.spriteCache[oldest].surface; surface != 0 {
+		purego.SyscallN(ioSurface.cfRelease, surface)
 	}
 	delete(m.spriteCache, oldest)
 }
@@ -936,12 +920,12 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 		if !slot.hasContent || slot.content != ck {
 			switch l.kind {
 			case graphicsdriver.MotionSprite:
-				img := m.cgImageForSprite(ck.sprite, l.sprite, cs)
+				surface := m.surfaceForSprite(ck.sprite, l.sprite, colorSpace)
 				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
 				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
-				slot.contentLayer.Send(sel_setContents, img)
-				if ck.sprite.spriteID == 0 && img != 0 {
-					cgImageRelease(img)
+				slot.contentLayer.Send(sel_setContents, surface)
+				if ck.sprite.spriteID == 0 && surface != 0 {
+					purego.SyscallN(ioSurface.cfRelease, surface)
 				}
 			case graphicsdriver.MotionRect:
 				slot.contentLayer.Send(sel_setContents, uintptr(0))

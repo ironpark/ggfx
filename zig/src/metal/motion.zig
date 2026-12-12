@@ -11,6 +11,7 @@ const errors = @import("../errors.zig");
 const sync = @import("../sync.zig");
 const objc = @import("objc.zig");
 const cf = @import("cf.zig");
+const iosurface = @import("iosurface.zig");
 
 const Error = errors.Error;
 const Id = objc.Id;
@@ -33,13 +34,7 @@ const prop_count: usize = abi.motion_property_count;
 const CGPoint = extern struct { x: f64, y: f64 };
 const CGRect = extern struct { origin: CGPoint, size: objc.CGSize };
 
-const cg_image_alpha_premultiplied_last: u32 = 1;
-const cg_bitmap_byte_order_32_big: u32 = 4 << 12;
-
 const CGColorRef = ?*anyopaque;
-const CGImageRef = ?*anyopaque;
-const CGDataProviderRef = ?*anyopaque;
-const CFDataRef = ?*anyopaque;
 
 /// The key path each property is animated and set by.
 const key_path_names = [prop_count][]const u8{
@@ -101,11 +96,6 @@ const Runtime = struct {
     ca_current_media_time: *const fn () callconv(.c) f64,
     cg_color_create: *const fn (cf.CGColorSpaceRef, [*]const f64) callconv(.c) CGColorRef,
     cg_color_release: *const fn (CGColorRef) callconv(.c) void,
-    cf_data_create: *const fn (cf.CFAllocatorRef, [*]const u8, isize) callconv(.c) CFDataRef,
-    cg_data_provider_create_with_cf_data: *const fn (CFDataRef) callconv(.c) CGDataProviderRef,
-    cg_data_provider_release: *const fn (CGDataProviderRef) callconv(.c) void,
-    cg_image_create: *const fn (usize, usize, usize, usize, usize, cf.CGColorSpaceRef, u32, CGDataProviderRef, ?*const f64, bool, u32) callconv(.c) CGImageRef,
-    cg_image_release: *const fn (CGImageRef) callconv(.c) void,
 
     // NSStrings and a timing function kept for the life of the process.
     key_paths: [prop_count]Id,
@@ -124,7 +114,6 @@ fn loadRuntime() ?Runtime {
     if (cf.ensureLoaded() == null) return null;
     var qc = dynlib.DynLib.openZ("/System/Library/Frameworks/QuartzCore.framework/QuartzCore") catch return null;
     var cg = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics") catch return null;
-    var cfl = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return null;
 
     const class = rt.objc_getClass;
     const sel = rt.sel_registerName;
@@ -173,11 +162,6 @@ fn loadRuntime() ?Runtime {
         .ca_current_media_time = qc.lookup(*const fn () callconv(.c) f64, "CACurrentMediaTime") orelse return null,
         .cg_color_create = cg.lookup(*const fn (cf.CGColorSpaceRef, [*]const f64) callconv(.c) CGColorRef, "CGColorCreate") orelse return null,
         .cg_color_release = cg.lookup(*const fn (CGColorRef) callconv(.c) void, "CGColorRelease") orelse return null,
-        .cf_data_create = cfl.lookup(*const fn (cf.CFAllocatorRef, [*]const u8, isize) callconv(.c) CFDataRef, "CFDataCreate") orelse return null,
-        .cg_data_provider_create_with_cf_data = cg.lookup(*const fn (CFDataRef) callconv(.c) CGDataProviderRef, "CGDataProviderCreateWithCFData") orelse return null,
-        .cg_data_provider_release = cg.lookup(*const fn (CGDataProviderRef) callconv(.c) void, "CGDataProviderRelease") orelse return null,
-        .cg_image_create = cg.lookup(*const fn (usize, usize, usize, usize, usize, cf.CGColorSpaceRef, u32, CGDataProviderRef, ?*const f64, bool, u32) callconv(.c) CGImageRef, "CGImageCreate") orelse return null,
-        .cg_image_release = cg.lookup(*const fn (CGImageRef) callconv(.c) void, "CGImageRelease") orelse return null,
 
         .key_paths = undefined,
         .anim_keys = undefined,
@@ -278,7 +262,7 @@ const ContentKey = struct {
 
 const CachedSprite = struct {
     key: SpriteKey,
-    img: CGImageRef,
+    surface: iosurface.IOSurfaceRef,
     used: u64,
 };
 
@@ -769,7 +753,7 @@ pub const Manager = struct {
             objc.release(self.root);
             self.root = null;
         }
-        for (self.sprite_cache.items) |e| r.cg_image_release(e.img);
+        for (self.sprite_cache.items) |e| cf.release(e.surface);
         self.sprite_cache.clearRetainingCapacity();
         if (self.cg_space) |cs| {
             cf.releaseCGColorSpace(cs);
@@ -777,78 +761,82 @@ pub const Manager = struct {
         }
     }
 
-    /// Returns a +1 image of `sprite` multiplied by `key.color`, from the cache when the sprite
-    /// is keyed. The caller releases it.
-    fn imageForSprite(self: *Manager, gpa: Allocator, r: *const Runtime, key: SpriteKey, sprite: *const Sprite, cs: cf.CGColorSpaceRef) CGImageRef {
+    /// Returns a +1 IOSurface of `sprite` multiplied by `key.color`, from the cache when the
+    /// sprite is keyed, or null when none can be made. The caller releases it.
+    ///
+    /// A layer shows an IOSurface as the window server has it, which matches its colors to the
+    /// display on the GPU. A CGImage it would first draw again in this process, to convert its
+    /// colors on the CPU, and keep two copies more of.
+    fn surfaceForSprite(self: *Manager, gpa: Allocator, key: SpriteKey, sprite: *const Sprite, color_space: u32) iosurface.IOSurfaceRef {
         const cff = cf.ensureLoaded() orelse return null;
         if (key.sprite_id != 0) {
             for (self.sprite_cache.items) |*e| {
                 if (!std.meta.eql(e.key, key)) continue;
                 self.sprite_clock += 1;
                 e.used = self.sprite_clock;
-                return cff.cf_retain(e.img);
+                return cff.cf_retain(e.surface);
             }
         }
-        // Premultiplied RGBA multiplied by the tint: a white premultiplied mask (r==g==b==a)
-        // comes out as the tint by its alpha, and a colored sprite keeps its own colors.
-        const buf = gpa.alloc(u8, sprite.pix.len) catch return null;
-        defer gpa.free(buf);
-        @memset(buf, 0);
+        const w: usize = sprite.width;
+        const h: usize = sprite.height;
+        if (w == 0 or h == 0) return null;
+        const surface = iosurface.createBGRA(sprite.width, sprite.height, color_space) orelse return null;
+        const px = iosurface.lock(surface) orelse {
+            cff.cf_release(surface);
+            return null;
+        };
+        if (px.stride < w * 4) {
+            iosurface.unlock(surface);
+            cff.cf_release(surface);
+            return null;
+        }
+        // Premultiplied BGRA of the sprite multiplied by the tint: a white premultiplied mask
+        // (r==g==b==a) comes out as the tint by its alpha, and a colored sprite keeps its own
+        // colors.
         const tr: u32 = key.color[0];
         const tg: u32 = key.color[1];
         const tb: u32 = key.color[2];
         const ta: u32 = key.color[3];
-        var i: usize = 0;
-        while (i < sprite.pix.len) : (i += 4) {
-            const sa: u32 = sprite.pix[i + 3];
-            if (sa == 0 or ta == 0) continue;
-            const sr: u32 = sprite.pix[i + 0];
-            const sg: u32 = sprite.pix[i + 1];
-            const sb: u32 = sprite.pix[i + 2];
-            buf[i + 0] = @intCast((sr * tr * ta + 32512) / 65025);
-            buf[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
-            buf[i + 2] = @intCast((sb * tb * ta + 32512) / 65025);
-            buf[i + 3] = @intCast((sa * ta + 127) / 255);
+        for (0..h) |y| {
+            const src = sprite.pix[y * w * 4 ..][0 .. w * 4];
+            const dst = px.base[y * px.stride ..][0 .. w * 4];
+            var i: usize = 0;
+            while (i < w * 4) : (i += 4) {
+                const sa: u32 = src[i + 3];
+                if (sa == 0 or ta == 0) {
+                    dst[i..][0..4].* = .{ 0, 0, 0, 0 };
+                    continue;
+                }
+                const sr: u32 = src[i + 0];
+                const sg: u32 = src[i + 1];
+                const sb: u32 = src[i + 2];
+                dst[i + 0] = @intCast((sb * tb * ta + 32512) / 65025);
+                dst[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
+                dst[i + 2] = @intCast((sr * tr * ta + 32512) / 65025);
+                dst[i + 3] = @intCast((sa * ta + 127) / 255);
+            }
         }
-        const data = r.cf_data_create(null, buf.ptr, @intCast(buf.len)) orelse return null;
-        const provider = r.cg_data_provider_create_with_cf_data(data);
-        cff.cf_release(data);
-        if (provider == null) return null;
-        const img = r.cg_image_create(
-            sprite.width,
-            sprite.height,
-            8,
-            32,
-            @as(usize, sprite.width) * 4,
-            cs,
-            cg_bitmap_byte_order_32_big | cg_image_alpha_premultiplied_last,
-            provider,
-            null,
-            true,
-            0,
-        );
-        r.cg_data_provider_release(provider);
-        if (img == null) return null;
+        iosurface.unlock(surface);
         self.sprites_built += 1;
         if (key.sprite_id != 0) {
-            if (self.sprite_cache.items.len >= max_cached_sprites) self.evictLeastRecentlyUsed(r);
+            if (self.sprite_cache.items.len >= max_cached_sprites) self.evictLeastRecentlyUsed();
             self.sprite_clock += 1;
-            if (self.sprite_cache.append(gpa, .{ .key = key, .img = img, .used = self.sprite_clock })) |_| {
-                _ = cff.cf_retain(img);
+            if (self.sprite_cache.append(gpa, .{ .key = key, .surface = surface, .used = self.sprite_clock })) |_| {
+                _ = cff.cf_retain(surface);
             } else |_| {}
         }
-        return img;
+        return surface;
     }
 
     /// Releases the least recently used cached sprite. A layer showing it keeps its own
     /// reference.
-    fn evictLeastRecentlyUsed(self: *Manager, r: *const Runtime) void {
+    fn evictLeastRecentlyUsed(self: *Manager) void {
         if (self.sprite_cache.items.len == 0) return;
         var oldest: usize = 0;
         for (self.sprite_cache.items, 0..) |e, i| {
             if (e.used < self.sprite_cache.items[oldest].used) oldest = i;
         }
-        r.cg_image_release(self.sprite_cache.items[oldest].img);
+        cf.release(self.sprite_cache.items[oldest].surface);
         _ = self.sprite_cache.swapRemove(oldest);
     }
 
@@ -1038,11 +1026,11 @@ pub const Manager = struct {
                 const set_contents = objc.get().sels.setContents;
                 switch (l.content) {
                     abi.motion_content_sprite => {
-                        const img = self.imageForSprite(gpa, r, ck.sprite, l.sprite.?, cs);
+                        const surface = self.surfaceForSprite(gpa, ck.sprite, l.sprite.?, color_space);
                         msg(void, s.content_layer, r.setBackgroundColor, .{@as(CGColorRef, null)});
                         msg(void, s.content_layer, r.setCornerRadius, .{@as(f64, 0)});
-                        msg(void, s.content_layer, set_contents, .{@as(?*anyopaque, img)});
-                        if (img != null) r.cg_image_release(img);
+                        msg(void, s.content_layer, set_contents, .{@as(?*anyopaque, surface)});
+                        if (surface != null) cf.release(surface);
                     },
                     abi.motion_content_rect => {
                         msg(void, s.content_layer, set_contents, .{@as(?*anyopaque, null)});
@@ -1666,6 +1654,77 @@ test "a track given again goes on, and starts anew when its start or its shape c
     @import("../time.zig").sleepNs(20 * ms);
     testApply(&m, host);
     try std.testing.expectEqual(before, animationBegin(r, m.slots.items[0], abi.motion_opacity).?);
+}
+
+test "a sprite is shown as an IOSurface of its pixels, tinted, in the swap chain's color space" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+    const io = iosurface.ensureLoaded() orelse return error.SkipZigTest;
+    const cff = cf.ensureLoaded().?;
+    var io_lib = io.lib_iosurface;
+    var cf_lib = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return error.SkipZigTest;
+    const surfaceTypeID = io_lib.lookup(*const fn () callconv(.c) usize, "IOSurfaceGetTypeID").?;
+    const copyValue = io_lib.lookup(*const fn (iosurface.IOSurfaceRef, cf.CFStringRef) callconv(.c) ?*anyopaque, "IOSurfaceCopyValue").?;
+    const widthOf = io_lib.lookup(*const fn (iosurface.IOSurfaceRef) callconv(.c) usize, "IOSurfaceGetWidth").?;
+    const heightOf = io_lib.lookup(*const fn (iosurface.IOSurfaceRef) callconv(.c) usize, "IOSurfaceGetHeight").?;
+    const typeIDOf = cf_lib.lookup(*const fn (?*anyopaque) callconv(.c) usize, "CFGetTypeID").?;
+    const equal = cf_lib.lookup(*const fn (?*const anyopaque, ?*const anyopaque) callconv(.c) u8, "CFEqual").?;
+
+    // 3x2 pixels in rows 16 bytes apart: the last 4 bytes of a row are not the sprite's. The
+    // second row is half clear, and its last pixel wholly.
+    const pix = [32]u8{
+        200, 40, 10, 255, 170, 90, 30, 255, 140, 140, 50, 255, 0x99, 0x99, 0x99, 0x99,
+        128, 64, 0,  128, 100, 64, 10, 128, 0,   0,   0,  0,   0x99, 0x99, 0x99, 0x99,
+    };
+    const tint = [4]u8{ 255, 128, 64, 128 };
+    var layer = testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 6, .y1 = 4 }, &.{});
+    layer.content = abi.motion_content_sprite;
+    layer.color = tint;
+    layer.sprite = &pix;
+    layer.sprite_width = 3;
+    layer.sprite_height = 2;
+    layer.sprite_stride = 16;
+
+    // A swap chain of sRGB (1), then one of Display P3 (2).
+    for ([_]u32{ 1, 2 }) |color_space| {
+        var m: Manager = .{};
+        defer m.clear();
+        try m.setPending(gpa, &.{layer});
+        ca.Transaction.begin();
+        ca.Transaction.setDisableActions(true);
+        m.apply(host.id, 800, 600, color_space);
+        ca.Transaction.commit();
+        try std.testing.expectEqual(@as(usize, 1), m.slots.items.len);
+
+        const contents = msg(?*anyopaque, m.slots.items[0].content_layer, objc.get().sel_registerName("contents"), .{});
+        try std.testing.expect(contents != null);
+        // Not a CGImage: Core Animation draws one again in this process to convert its colors.
+        try std.testing.expectEqual(surfaceTypeID(), typeIDOf(contents));
+        try std.testing.expectEqual(@as(usize, 3), widthOf(contents));
+        try std.testing.expectEqual(@as(usize, 2), heightOf(contents));
+        const name = copyValue(contents, io.k_color_space);
+        try std.testing.expect(name != null);
+        defer cff.cf_release(name);
+        try std.testing.expect(equal(name, cf.colorSpaceName(color_space)) != 0);
+        try std.testing.expect((equal(name, cf.colorSpaceName(1)) != 0) == (color_space == 1));
+
+        const px = iosurface.lock(contents) orelse return error.TestUnexpectedResult;
+        defer iosurface.unlock(contents);
+        for (0..2) |y| {
+            for (0..3) |x| {
+                const s = pix[y * 16 + x * 4 ..][0..4];
+                var want: [4]u8 = undefined;
+                for ([_]usize{ 2, 1, 0 }, 0..) |from, to| {
+                    want[to] = @intCast((@as(u32, s[from]) * tint[from] * tint[3] + 32512) / 65025);
+                }
+                want[3] = @intCast((@as(u32, s[3]) * tint[3] + 127) / 255);
+                try std.testing.expectEqualSlices(u8, &want, px.base[y * px.stride + x * 4 ..][0..4]);
+            }
+        }
+    }
 }
 
 test "a keyed sprite's pixels are read once for a name" {
