@@ -121,6 +121,7 @@ var (
 	_ graphicsdriver.DirectCompositionReporter = (*Graphics)(nil)
 	_ graphicsdriver.OcclusionReporter         = (*Graphics)(nil)
 	_ graphicsdriver.ForcedFrameFinisher       = (*Graphics)(nil)
+	_ graphicsdriver.MemoryReporter            = (*Graphics)(nil)
 	_ graphicsdriver.InstancedQuadDrawer       = (*Graphics)(nil)
 )
 
@@ -485,6 +486,36 @@ func (g *Graphics) DebugStats() (DebugStats, error) {
 		return DebugStats{}, statusToError("debug_stats", st, nil)
 	}
 	return out, nil
+}
+
+// MemoryStats implements graphicsdriver.MemoryReporter. It reports false for a closed device,
+// a driver library built before ggfx_memory_stats, and a backend that does not count.
+func (g *Graphics) MemoryStats() (graphicsdriver.MemoryStats, bool) {
+	g.devMu.RLock()
+	defer g.devMu.RUnlock()
+	if g.closed.Load() || g.dev == 0 || g.lib.fnMemoryStats == 0 {
+		return graphicsdriver.MemoryStats{}, false
+	}
+	out := MemoryStats{StructSize: uint32(unsafe.Sizeof(MemoryStats{}))}
+	if g.lib.memoryStats(g.dev, &out) != StatusOK {
+		return graphicsdriver.MemoryStats{}, false
+	}
+	st := graphicsdriver.MemoryStats{
+		ImageBytes:          int64(out.ImageBytes),
+		Images:              int(out.ImageCount),
+		ReleasedImageBytes:  int64(out.ReleasedImageBytes),
+		PooledBufferBytes:   int64(out.PooledBufferBytes),
+		PooledBuffers:       int(out.PooledBufferCount),
+		InFlightBufferBytes: int64(out.InFlightBufferBytes),
+		InFlightBuffers:     int(out.InFlightBufferCount),
+		InFlightSubmissions: int(out.InFlightSubmissions),
+		UploadArenaBytes:    int64(out.UploadArenaBytes),
+		ReadbackBufferBytes: int64(out.ReadbackBufferBytes),
+	}
+	if out.Flags&memoryStatsDeviceAllocated != 0 {
+		st.DeviceAllocatedBytes = int64(out.DeviceAllocatedBytes)
+	}
+	return st, true
 }
 
 // Begin implements graphicsdriver.Graphics.

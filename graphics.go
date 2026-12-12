@@ -18,6 +18,7 @@ import (
 	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/builtinshader"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
+	"github.com/ironpark/ggfx/internal/render"
 )
 
 // Filter represents the type of texture filter to be used when an image is magnified or minified.
@@ -58,6 +59,49 @@ type DebugInfo struct {
 	// ScreenBytes is what TotalGPUImageMemoryUsageInBytes counts for the screens, which on Metal
 	// are the layer's drawables, counted by the window system's memory rather than as images.
 	ScreenBytes int64
+
+	// Driver is what the graphics driver holds on the GPU by its own count, to set beside what
+	// the OS reports for the process.
+	Driver DriverMemory
+}
+
+// DriverMemory is what the graphics driver holds on the GPU, in bytes and counts. Only the
+// native Metal driver reports it so far; Reported is false with the others.
+//
+// What the OS charges a process for graphics can be far more than this: on Apple silicon the
+// OS's own GPU driver keeps a working pool of 16 MiB blocks, some 270 MB, from a process's first
+// render pass until a second or two after its last one, whatever the process draws. That pool
+// is in no count here, DeviceAllocatedBytes included.
+type DriverMemory struct {
+	Reported bool
+
+	// DeviceAllocatedBytes is all the graphics API says the device has allocated for the
+	// process: textures, buffers and what else it made, the driver's and anyone else's using
+	// the same device (Metal's currentAllocatedSize). 0 when the API does not say.
+	DeviceAllocatedBytes int64
+
+	// ImageBytes are the textures of the live offscreen images, depth attachments included,
+	// and Images how many there are. The screens are the window system's.
+	ImageBytes int64
+	Images     int
+	// ReleasedImageBytes are the textures of deallocated images that GPU work the driver has
+	// not seen complete may still hold: an upper bound.
+	ReleasedImageBytes int64
+
+	// PooledBufferBytes are idle buffers the driver keeps for reuse, which it lets go of when
+	// they stay unused.
+	PooledBufferBytes int64
+	PooledBuffers     int
+	// InFlightBufferBytes are the buffers of GPU work the driver has not seen complete, as of
+	// the last flush: they go to the pool at a later flush.
+	InFlightBufferBytes int64
+	InFlightBuffers     int
+	InFlightSubmissions int
+
+	// UploadArenaBytes is the buffer vertices and pixels are written into for the driver, and
+	// ReadbackBufferBytes the one kept for reading pixels back.
+	UploadArenaBytes    int64
+	ReadbackBufferBytes int64
 }
 
 // AtlasPage is a GPU image some images share: its size in pixels, the bytes the GPU keeps for it,
@@ -98,5 +142,22 @@ func ReadDebugInfo(d *DebugInfo) {
 			continue
 		}
 		d.AtlasPages = append(d.AtlasPages, p)
+	}
+	d.Driver = DriverMemory{}
+	if m, ok := render.DriverMemory(); ok {
+		d.Driver = DriverMemory{
+			Reported:             true,
+			DeviceAllocatedBytes: m.DeviceAllocatedBytes,
+			ImageBytes:           m.ImageBytes,
+			Images:               m.Images,
+			ReleasedImageBytes:   m.ReleasedImageBytes,
+			PooledBufferBytes:    m.PooledBufferBytes,
+			PooledBuffers:        m.PooledBuffers,
+			InFlightBufferBytes:  m.InFlightBufferBytes,
+			InFlightBuffers:      m.InFlightBuffers,
+			InFlightSubmissions:  m.InFlightSubmissions,
+			UploadArenaBytes:     m.UploadArenaBytes,
+			ReadbackBufferBytes:  m.ReadbackBufferBytes,
+		}
 	}
 }

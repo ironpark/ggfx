@@ -31,6 +31,8 @@
  *    - ggfx_surface_set_window_state
  *    - ggfx_surface_kept
  *    - ggfx_surface_reset_kept
+ *    - ggfx_memory_stats            (optional export; counts the render thread
+ *                                    publishes through atomics)
  *
  * 3. Render-serialized ([render-serialized] — externally serialized, never
  *    concurrent with another [render-serialized] call):
@@ -458,6 +460,26 @@ typedef struct GgfxDebugStats {
     uint64_t uploaded_bytes;
 } GgfxDebugStats;
 
+/* GgfxMemoryStats.flags: device_allocated_bytes is the device's own count. */
+#define GGFX_MEMORY_STATS_DEVICE_ALLOCATED (1u << 0)
+
+/* What a device holds on the GPU; every field is bytes or a count. */
+typedef struct GgfxMemoryStats {
+    uint32_t struct_size;            /* in: sizeof(GgfxMemoryStats) as the caller knows it */
+    uint32_t flags;
+    uint64_t device_allocated_bytes; /* all the graphics API says the device allocated */
+    uint64_t image_bytes;            /* textures of live offscreen images, depth included */
+    uint64_t image_count;
+    uint64_t released_image_bytes;   /* disposed images' textures a pending submission may still hold (upper bound) */
+    uint64_t pooled_buffer_bytes;    /* idle buffers kept for reuse */
+    uint64_t pooled_buffer_count;
+    uint64_t in_flight_buffer_bytes; /* buffers of submissions not yet reclaimed, as of the last submission */
+    uint64_t in_flight_buffer_count;
+    uint64_t in_flight_submissions;
+    uint64_t upload_arena_bytes;     /* the shared upload arena */
+    uint64_t readback_buffer_bytes;  /* the buffer kept for reading pixels back */
+} GgfxMemoryStats;
+
 typedef struct GgfxUploadArena {
     uint32_t struct_size;
     uint32_t arena_id;
@@ -733,6 +755,11 @@ void       ggfx_surface_reset_kept(GgfxDevice* dev, uint64_t surface_handle);
 /* [render-serialized] Snapshots non-atomic backend diagnostic counters into out.
  * Must not run concurrently with render execution; remains safe to call after device_lost. */
 GgfxStatus ggfx_debug_stats(GgfxDevice* dev, GgfxDebugStats* out);
+
+/* [any-thread] Reports what the device holds on the GPU into out, whose struct_size the caller
+ * sets. GGFX_ERR_UNSUPPORTED where the backend does not count it. Not part of the required
+ * symbol set of ABI v3: a host looks it up and does without it in an older driver. */
+GgfxStatus ggfx_memory_stats(GgfxDevice* dev, GgfxMemoryStats* out);
 
 /* [render-serialized] Acquires or grows the shared upload arena (called during init before render
  * thread startup or on the render thread during frame encoding). */

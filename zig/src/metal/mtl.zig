@@ -288,6 +288,14 @@ pub const Device = struct {
         return 8192;
     }
 
+    /// Bytes the device has allocated for this process's resources, or null on a system
+    /// without the property (before macOS 10.13). Safe to call from any thread.
+    pub fn currentAllocatedSize(self: Device) ?u64 {
+        const rt = objc.get();
+        if (!objc.respondsToSelector(self.id, rt.sels.currentAllocatedSize)) return null;
+        return objc.send(*const fn (Id, Sel) callconv(.c) usize)(self.id, rt.sels.currentAllocatedSize);
+    }
+
     pub fn supportsFamily(self: Device, family: GPUFamily) bool {
         const rt = objc.get();
         return objc.send(*const fn (Id, Sel, isize) callconv(.c) u8)(self.id, rt.sels.supportsFamily, @backingInt(family)) != 0;

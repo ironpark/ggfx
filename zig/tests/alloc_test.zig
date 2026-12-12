@@ -65,6 +65,14 @@ test "C ABI device create/destroy lifecycle has zero leaks" {
     try std.testing.expectEqual(abi.Status.ok, ggfx.ggfx_debug_stats(dev, &stats));
     try std.testing.expectEqual(@as(u64, 0), stats.live_images);
 
+    // The null backend counts no GPU memory; a caller that knows a smaller struct is refused
+    // before anything is written.
+    var mem = std.mem.zeroInit(abi.MemoryStats, .{ .struct_size = @sizeOf(abi.MemoryStats) });
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx.ggfx_memory_stats(dev, &mem));
+    mem.struct_size = @sizeOf(abi.MemoryStats) - 8;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_memory_stats(dev, &mem));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx.ggfx_memory_stats(null, &mem));
+
     try std.testing.expectEqual(
         abi.Status.ok,
         ggfx.ggfx_device_trim(dev, &err_buf, err_buf.len),

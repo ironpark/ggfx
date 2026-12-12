@@ -237,10 +237,36 @@ const Image = struct {
         };
     }
 
+    /// Bytes of the textures an offscreen image owns; a screen's belong to its surface.
+    fn textureBytes(self: *const Image) u64 {
+        if (self.is_screen) return 0;
+        const bpp: u64 = switch (self.format) {
+            .rgba8 => 4,
+            .a8 => 1,
+        };
+        const depth: u64 = if (self.has_depth) 4 else 0; // Depth32Float
+        return @as(u64, self.internal_width) * self.internal_height * (bpp + depth);
+    }
+
     fn viewportSize(self: *const Image) [2]u32 {
         if (self.is_screen) return .{ self.width, self.height };
         return .{ self.internal_width, self.internal_height };
     }
+};
+
+/// What `memoryStats` reports beyond the device's own count and the buffer pool. The rendering
+/// thread stores them as resources come and go and after each submission; any thread reads.
+const MemoryCounters = struct {
+    const Count = std.atomic.Value(u64);
+
+    image_bytes: Count = .init(0),
+    image_count: Count = .init(0),
+    released_image_bytes: Count = .init(0),
+    in_flight_buffer_bytes: Count = .init(0),
+    in_flight_buffer_count: Count = .init(0),
+    in_flight_submissions: Count = .init(0),
+    upload_arena_bytes: Count = .init(0),
+    readback_buffer_bytes: Count = .init(0),
 };
 
 pub const Backend = struct {
@@ -339,6 +365,10 @@ pub const Backend = struct {
     binds_skipped: u64 = 0,
     uploaded_bytes: u64 = 0,
     completed_frames: u64 = 0,
+
+    mem: MemoryCounters = .{},
+    /// Textures of disposed images that submissions in flight may still hold.
+    released_images: buffers.ReleasedBytes = .{},
 
     /// Optional autorelease pool hooks called by `root.zig` around every exported C entry point.
     pub fn enterAutoreleasePool() ?*anyopaque {
@@ -554,6 +584,8 @@ pub const Backend = struct {
         self.surfaces_lock.unlock();
         self.surfaces_lock.deinit();
 
+        self.released_images.deinit(gpa);
+
         // 8. Release command queue and device.
         self.cq.release();
         self.device.release();
@@ -763,6 +795,7 @@ pub const Backend = struct {
         if (!img.sampled.isNull()) {
             self.cache.invalidateTexture(@intFromPtr(img.sampled.id));
         }
+        self.noteImageReleased(&img);
         if (!img.depth_texture.isNull()) img.depth_texture.release();
         if (!img.sampled.isNull()) img.sampled.release();
         if (!img.texture.isNull()) img.texture.release();
@@ -1053,6 +1086,9 @@ pub const Backend = struct {
             .depth_texture = depth_tex,
             .has_depth = with_depth,
         });
+        const created = self.images.get(id) catch return;
+        _ = self.mem.image_bytes.fetchAdd(created.textureBytes(), .monotonic);
+        _ = self.mem.image_count.fetchAdd(1, .monotonic);
     }
 
     pub fn newScreenImage(
@@ -1109,9 +1145,54 @@ pub const Backend = struct {
         if (!img.sampled.isNull()) {
             self.cache.invalidateTexture(@intFromPtr(img.sampled.id));
         }
+        self.noteImageReleased(&img);
         if (!img.depth_texture.isNull()) img.depth_texture.release();
         if (!img.sampled.isNull()) img.sampled.release();
         if (!img.texture.isNull()) img.texture.release();
+    }
+
+    /// Takes an offscreen image the driver is letting go of out of the live count. A submission
+    /// in flight may have drawn with its textures, which the GPU then keeps until it is done.
+    fn noteImageReleased(self: *Backend, img: *const Image) void {
+        const bytes = img.textureBytes();
+        _ = self.mem.image_bytes.fetchSub(bytes, .monotonic);
+        _ = self.mem.image_count.fetchSub(1, .monotonic);
+        if (self.ring.oldestEpoch() == null) return;
+        self.released_images.add(self.gpa, self.ring.epoch, bytes);
+        self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
+    }
+
+    /// Stores what the ring and the standalone buffers hold, for `memoryStats`.
+    fn publishMemory(self: *Backend) void {
+        self.released_images.reclaim(self.ring.oldestEpoch());
+        self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
+        const held = self.ring.inFlight();
+        self.mem.in_flight_buffer_bytes.store(held.bytes, .monotonic);
+        self.mem.in_flight_buffer_count.store(held.count, .monotonic);
+        self.mem.in_flight_submissions.store(self.ring.in_flight.items.len, .monotonic);
+        self.mem.upload_arena_bytes.store(self.shared_upload_buf.length, .monotonic);
+        self.mem.readback_buffer_bytes.store(self.readback_buf.length, .monotonic);
+    }
+
+    /// Reports what the device holds on the GPU. Safe to call from any thread.
+    pub fn memoryStats(self: *Backend, out: *abi.MemoryStats) void {
+        const pooled = self.ring.inPool();
+        const allocated = self.device.currentAllocatedSize();
+        out.* = .{
+            .struct_size = @sizeOf(abi.MemoryStats),
+            .flags = if (allocated != null) abi.memory_stats_device_allocated else 0,
+            .device_allocated_bytes = allocated orelse 0,
+            .image_bytes = self.mem.image_bytes.load(.monotonic),
+            .image_count = self.mem.image_count.load(.monotonic),
+            .released_image_bytes = self.mem.released_image_bytes.load(.monotonic),
+            .pooled_buffer_bytes = pooled.bytes,
+            .pooled_buffer_count = pooled.count,
+            .in_flight_buffer_bytes = self.mem.in_flight_buffer_bytes.load(.monotonic),
+            .in_flight_buffer_count = self.mem.in_flight_buffer_count.load(.monotonic),
+            .in_flight_submissions = self.mem.in_flight_submissions.load(.monotonic),
+            .upload_arena_bytes = self.mem.upload_arena_bytes.load(.monotonic),
+            .readback_buffer_bytes = self.mem.readback_buffer_bytes.load(.monotonic),
+        };
     }
 
     pub fn disposeShader(self: *Backend, id: u32) Error!void {
@@ -2213,6 +2294,7 @@ pub const Backend = struct {
         self.inline_quad_count = 0;
         self.using_inline_quads = false;
         self.bound_vb_offset = 0;
+        self.publishMemory();
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
             diag.set("metal: command buffer execution failed");
@@ -2531,6 +2613,7 @@ pub const Backend = struct {
 
     pub fn gcBuffers(self: *Backend) void {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
+        self.publishMemory();
         // The housekeeping thread evicts what stays idle in the pool, should no further gc come.
         if (self.ring.hasPooledBuffers()) self.armHousekeeping();
     }
@@ -2981,6 +3064,75 @@ test "large uploads and readbacks use buffers of their own (real Metal)" {
     try std.testing.expectEqualSlices(u8, payload, got);
     try std.testing.expectEqual(kept.id, be.readback_buf.id);
     try std.testing.expect(!be.isDeviceLost());
+}
+
+test "memoryStats follows images, in-flight buffers and the pool (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var st: abi.MemoryStats = undefined;
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u32, @sizeOf(abi.MemoryStats)), st.struct_size);
+    try std.testing.expectEqual(@as(u64, 0), st.image_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.image_count);
+
+    try be.beginBatch(&diag);
+    // Color and depth, then alpha only.
+    try be.newImage(1, 256, 128, 0, 0, .rgba8, true, &diag);
+    try be.newImage(2, 64, 64, 0, 0, .a8, false, &diag);
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 256 * 128 * 8 + 64 * 64), st.image_bytes);
+    try std.testing.expectEqual(@as(u64, 2), st.image_count);
+    try std.testing.expect(st.flags & abi.memory_stats_device_allocated != 0);
+    try std.testing.expect(st.device_allocated_bytes > 0);
+
+    var payload: [64 * 64]u8 = @splat(9);
+    const regions = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 },
+        .payload_offset = 0,
+        .payload_len = payload.len,
+    }};
+    try be.writePixels(2, &regions, &payload, 0, &diag);
+    // Disposed while the submission that wrote it is open: the GPU may still hold it.
+    try be.disposeImage(2);
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 256 * 128 * 8), st.image_bytes);
+    try std.testing.expectEqual(@as(u64, 1), st.image_count);
+    try std.testing.expectEqual(@as(u64, 64 * 64), st.released_image_bytes);
+
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.end_frame, &res, &diag);
+    // Once the GPU is done the submission is reclaimed and holds the texture no more. The
+    // frame's upload buffer is still counted: in the pool, or in the record that carried it
+    // past the frame's last commit until a later submission lets go of it.
+    try be.finishForcedFrame(&diag);
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 0), st.released_image_bytes);
+    try std.testing.expect(st.in_flight_buffer_bytes + st.pooled_buffer_bytes >= buffers.min_upload_buffer_bytes);
+    try std.testing.expect(st.in_flight_buffer_count + st.pooled_buffer_count >= 1);
+
+    try be.trim(&diag);
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 0), st.pooled_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 256 * 128 * 8), st.image_bytes);
+
+    try be.disposeImage(1);
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 0), st.image_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.released_image_bytes);
 }
 
 test "a frame commits once as it takes its drawable and once at its end (real Metal)" {

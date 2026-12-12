@@ -519,6 +519,21 @@ pub export fn ggfx_debug_stats(
     return .ok;
 }
 
+pub export fn ggfx_memory_stats(
+    dev_opt: ?*Device,
+    out_opt: ?*abi.MemoryStats,
+) callconv(.c) abi.Status {
+    const dev = dev_opt orelse return .err_invalid_argument;
+    const out = out_opt orelse return .err_invalid_argument;
+    if (out.struct_size < @sizeOf(abi.MemoryStats)) return .err_invalid_argument;
+    if (!@hasDecl(backend.Impl, "memoryStats")) return .err_unsupported;
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+    out.* = std.mem.zeroes(abi.MemoryStats);
+    dev.impl.memoryStats(out);
+    return .ok;
+}
+
 pub export fn ggfx_acquire_upload_arena(
     dev_opt: ?*Device,
     min_bytes: u64,

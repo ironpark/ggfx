@@ -387,6 +387,38 @@ pub const DebugStats = extern struct {
     uploaded_bytes: u64,
 };
 
+/// `MemoryStats.flags`: `device_allocated_bytes` is the device's own count.
+pub const memory_stats_device_allocated: u32 = 1 << 0;
+
+/// What a device holds on the GPU, for a host to set beside the OS's memory report.
+/// `struct_size` is set by the caller to the size it knows; every field is bytes or a count.
+pub const MemoryStats = extern struct {
+    struct_size: u32,
+    flags: u32,
+    /// Everything the graphics API says the device has allocated (Metal:
+    /// `MTLDevice.currentAllocatedSize`), with `memory_stats_device_allocated` set in `flags`.
+    device_allocated_bytes: u64,
+    /// Textures of the live offscreen images, their depth attachments included.
+    image_bytes: u64,
+    image_count: u64,
+    /// Textures of disposed images that a submission not yet reclaimed may still hold: an upper
+    /// bound, as the driver lets go of them at once and the GPU frees them once it is done.
+    released_image_bytes: u64,
+    /// Idle buffers kept for reuse.
+    pooled_buffer_bytes: u64,
+    pooled_buffer_count: u64,
+    /// Buffers of submissions not yet reclaimed, the frame's upload buffer among them, as of
+    /// the last submission: they return to the pool once the GPU completes and a later
+    /// submission reclaims them.
+    in_flight_buffer_bytes: u64,
+    in_flight_buffer_count: u64,
+    in_flight_submissions: u64,
+    /// The shared upload arena the host writes vertices and pixels into.
+    upload_arena_bytes: u64,
+    /// The buffer kept for reading pixels back.
+    readback_buffer_bytes: u64,
+};
+
 pub const UploadArena = extern struct {
     struct_size: u32,
     arena_id: u32,
@@ -687,6 +719,21 @@ comptime {
     checkOffset(DebugStats, "draws", 40);
     checkOffset(DebugStats, "binds_skipped", 48);
     checkOffset(DebugStats, "uploaded_bytes", 56);
+
+    checkSize(MemoryStats, 96);
+    checkOffset(MemoryStats, "struct_size", 0);
+    checkOffset(MemoryStats, "flags", 4);
+    checkOffset(MemoryStats, "device_allocated_bytes", 8);
+    checkOffset(MemoryStats, "image_bytes", 16);
+    checkOffset(MemoryStats, "image_count", 24);
+    checkOffset(MemoryStats, "released_image_bytes", 32);
+    checkOffset(MemoryStats, "pooled_buffer_bytes", 40);
+    checkOffset(MemoryStats, "pooled_buffer_count", 48);
+    checkOffset(MemoryStats, "in_flight_buffer_bytes", 56);
+    checkOffset(MemoryStats, "in_flight_buffer_count", 64);
+    checkOffset(MemoryStats, "in_flight_submissions", 72);
+    checkOffset(MemoryStats, "upload_arena_bytes", 80);
+    checkOffset(MemoryStats, "readback_buffer_bytes", 88);
 
     checkSize(UploadArena, 40);
     checkOffset(UploadArena, "struct_size", 0);

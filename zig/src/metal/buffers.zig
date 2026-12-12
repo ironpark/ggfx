@@ -307,6 +307,58 @@ pub const FrameResources = struct {
     }
 };
 
+/// Bytes and count of a set of buffers, for the memory report.
+pub const Held = struct {
+    bytes: u64 = 0,
+    count: u64 = 0,
+};
+
+/// Bytes of resources the driver has let go of that the GPU may still hold: each amount is
+/// remembered with the epoch of the submission open when it was let go, and forgotten once
+/// that submission and every earlier one has been reclaimed. An upper bound, since nothing
+/// says whether a submission really used the resource.
+pub const ReleasedBytes = struct {
+    const Entry = struct { epoch: u64, bytes: u64 };
+
+    /// In epoch order: epochs only grow.
+    entries: std.ArrayList(Entry) = .empty,
+    total: u64 = 0,
+
+    pub fn deinit(self: *ReleasedBytes, gpa: Allocator) void {
+        self.entries.deinit(gpa);
+    }
+
+    /// Remembers `bytes` let go of while the submission of `epoch` was open. Out of memory,
+    /// the bytes go uncounted.
+    pub fn add(self: *ReleasedBytes, gpa: Allocator, epoch: u64, bytes: u64) void {
+        if (bytes == 0) return;
+        const n = self.entries.items.len;
+        if (n > 0 and self.entries.items[n - 1].epoch == epoch) {
+            self.entries.items[n - 1].bytes += bytes;
+        } else {
+            self.entries.append(gpa, .{ .epoch = epoch, .bytes = bytes }) catch return;
+        }
+        self.total += bytes;
+    }
+
+    /// Forgets what was let go of in submissions before `oldest`, the oldest one not yet
+    /// reclaimed, or everything when none is left.
+    pub fn reclaim(self: *ReleasedBytes, oldest: ?u64) void {
+        var done: usize = 0;
+        for (self.entries.items) |e| {
+            if (oldest) |o| {
+                if (e.epoch >= o) break;
+            }
+            self.total -= e.bytes;
+            done += 1;
+        }
+        if (done == 0) return;
+        const rest = self.entries.items.len - done;
+        std.mem.copyForwards(Entry, self.entries.items[0..rest], self.entries.items[done..]);
+        self.entries.shrinkRetainingCapacity(rest);
+    }
+};
+
 /// Manages per-submission command buffers, transient buffer pooling, and upload staging.
 ///
 /// Every tracked command buffer and every transient buffer belongs to a submission record.
@@ -393,6 +445,29 @@ pub const ResourceRing = struct {
         defer self.pool_mu.unlock();
         self.unused_buffers.evictIdle(null, now);
         return self.unused_buffers.count > 0;
+    }
+
+    /// The idle buffers kept for reuse. Safe to call from any thread.
+    pub fn inPool(self: *ResourceRing) Held {
+        self.pool_mu.lock();
+        defer self.pool_mu.unlock();
+        return .{ .bytes = self.unused_buffers.bytes, .count = self.unused_buffers.count };
+    }
+
+    /// The buffers of the submissions not yet reclaimed, the open one's among them.
+    pub fn inFlight(self: *const ResourceRing) Held {
+        var held: Held = .{};
+        for (self.in_flight.items) |r| {
+            for (r.buffers.items) |b| held.bytes += b.length;
+            held.count += r.buffers.items.len;
+        }
+        return held;
+    }
+
+    /// Epoch of the oldest submission not yet reclaimed, or null when every one has been.
+    pub fn oldestEpoch(self: *const ResourceRing) ?u64 {
+        if (self.in_flight.items.len == 0) return null;
+        return self.in_flight.items[0].epoch;
     }
 
     /// Whether the pool holds any buffer. Safe to call from any thread.
@@ -1006,6 +1081,35 @@ test "BufferPool: a steady heavy batch reuses its large buffers, a one-off spike
     pool.evictIdle(null, t_end + max_idle_large_buffer_ns + 1);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
     try std.testing.expectEqual(@as(usize, 2), PolicyTestBuf.released);
+}
+
+test "ReleasedBytes forgets what was let go of once its submission is reclaimed" {
+    const gpa = std.testing.allocator;
+    var released: ReleasedBytes = .{};
+    defer released.deinit(gpa);
+
+    released.add(gpa, 3, 100);
+    released.add(gpa, 3, 20); // the same submission: one entry
+    released.add(gpa, 5, 7);
+    released.add(gpa, 6, 0); // nothing to remember
+    try std.testing.expectEqual(@as(usize, 2), released.entries.items.len);
+    try std.testing.expectEqual(@as(u64, 127), released.total);
+
+    // Submission 3 is still in flight: nothing is forgotten.
+    released.reclaim(3);
+    try std.testing.expectEqual(@as(u64, 127), released.total);
+
+    // 3 and 4 reclaimed, 5 in flight.
+    released.reclaim(5);
+    try std.testing.expectEqual(@as(u64, 7), released.total);
+    try std.testing.expectEqual(@as(usize, 1), released.entries.items.len);
+    try std.testing.expectEqual(@as(u64, 5), released.entries.items[0].epoch);
+
+    // Nothing in flight any more.
+    released.add(gpa, 9, 1);
+    released.reclaim(null);
+    try std.testing.expectEqual(@as(u64, 0), released.total);
+    try std.testing.expectEqual(@as(usize, 0), released.entries.items.len);
 }
 
 test "ResourceRing gc enforces strict FIFO prefix reclamation and reports CB errors" {

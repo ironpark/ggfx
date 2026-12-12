@@ -102,6 +102,9 @@ type library struct {
 	fnSurfaceResetKept      uintptr
 	fnDebugStats            uintptr
 	fnAcquireUploadArena    uintptr
+
+	// fnMemoryStats is ggfx_memory_stats, which a driver built before it was added lacks: 0 then.
+	fnMemoryStats uintptr
 }
 
 type libSymbol struct {
@@ -271,6 +274,12 @@ func (l *library) surfaceResetKept(dev uintptr, surfaceHandle uint64) {
 
 func (l *library) debugStats(dev uintptr, out *DebugStats) int32 {
 	r := call2(l.fnDebugStats, dev, uintptr(unsafe.Pointer(out)))
+	runtime.KeepAlive(out)
+	return int32(r)
+}
+
+func (l *library) memoryStats(dev uintptr, out *MemoryStats) int32 {
+	r := call2(l.fnMemoryStats, dev, uintptr(unsafe.Pointer(out)))
 	runtime.KeepAlive(out)
 	return int32(r)
 }
@@ -574,6 +583,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 			return nil, fmt.Errorf("%w: open %q: missing symbol %s: %v", ErrBackendUnavailable, path, sym.name, err)
 		}
 		*sym.dst = addr
+	}
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_memory_stats"); err == nil {
+		lib.fnMemoryStats = addr
 	}
 	return lib, nil
 }

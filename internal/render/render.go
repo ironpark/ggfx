@@ -256,6 +256,18 @@ func runningDriver() (g graphicsdriver.Graphics, running bool, ready bool) {
 	return g, running, ready
 }
 
+// DriverMemory reports what the graphics driver holds on the GPU, and false before Init or
+// with a driver that does not count it.
+func DriverMemory() (graphicsdriver.MemoryStats, bool) {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+	r, ok := driver.(graphicsdriver.MemoryReporter)
+	if !ok {
+		return graphicsdriver.MemoryStats{}, false
+	}
+	return r.MemoryStats()
+}
+
 // IsOpenGLES reports whether the OpenGL driver draws with OpenGL ES, which decides the context a
 // window system creates for it. It is false for the other drivers.
 func IsOpenGLES() bool {

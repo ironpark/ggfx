@@ -58,6 +58,38 @@ type OcclusionReporter interface {
 	IsOccluded() bool
 }
 
+// MemoryStats is what a driver holds on the GPU, in bytes and counts, as the driver counts it.
+type MemoryStats struct {
+	// DeviceAllocatedBytes is all the graphics API says the device has allocated for the
+	// process (Metal's currentAllocatedSize), or 0 when the API does not say.
+	DeviceAllocatedBytes int64
+	// ImageBytes are the textures of the live offscreen images, depth attachments included.
+	ImageBytes int64
+	Images     int
+	// ReleasedImageBytes are the textures of disposed images that a submission the driver has
+	// not reclaimed yet may still hold: an upper bound.
+	ReleasedImageBytes int64
+	// PooledBufferBytes are the idle buffers kept for reuse.
+	PooledBufferBytes int64
+	PooledBuffers     int
+	// InFlightBufferBytes are the buffers of submissions the driver has not reclaimed yet, as
+	// of the last submission.
+	InFlightBufferBytes int64
+	InFlightBuffers     int
+	InFlightSubmissions int
+	// UploadArenaBytes is the buffer vertices and pixels are written into for the driver.
+	UploadArenaBytes int64
+	// ReadbackBufferBytes is the buffer kept for reading pixels back.
+	ReadbackBufferBytes int64
+}
+
+// MemoryReporter is an optional capability for drivers that count what they hold on the GPU.
+type MemoryReporter interface {
+	// MemoryStats reports the counts, and false when there are none to report (a closed
+	// device, a backend that does not count). It is safe to call from any goroutine.
+	MemoryStats() (MemoryStats, bool)
+}
+
 // ForcedFrameFinisher is an optional capability for pipelined drivers (e.g. DirectX 12)
 // to synchronize a frame forced while the main loop is blocked (such as during live resize).
 type ForcedFrameFinisher interface {
