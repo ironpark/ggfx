@@ -249,9 +249,9 @@ func TestWritePixelsWithoutDriverWaitsForFlush(t *testing.T) {
 	}
 }
 
-// A flush, at the end of a frame or between, enqueues the writes of an image not drawn yet, so
-// that they do not wait, with their pixels, for the image to be drawn.
-func TestWritePixelsBufferedWritesDoNotOutliveFlush(t *testing.T) {
+// A flush asked for between frames enqueues the writes of an image not drawn yet, so that they do
+// not wait, with their pixels, for the image to be drawn.
+func TestWritePixelsBufferedWritesDoNotOutliveIntermediateFlush(t *testing.T) {
 	const w, h = 16, 16
 	img := graphicscommand.NewImage(w, h, nil, "")
 	flushQueue(t)
@@ -260,9 +260,7 @@ func TestWritePixelsBufferedWritesDoNotOutliveFlush(t *testing.T) {
 	if got := len(img.BufferedWritePixelsArgsForTesting()); got != 1 {
 		t.Fatalf("buffered writes before the flush: got %d, want 1", got)
 	}
-	if err := graphicscommand.FlushCommands(render.GraphicsDriver(), graphicsdriver.FlushModeEndFrame); err != nil {
-		t.Fatal(err)
-	}
+	flushQueue(t)
 	if got := len(img.BufferedWritePixelsArgsForTesting()); got != 0 {
 		t.Errorf("buffered writes after the flush: got %d, want 0", got)
 	}
@@ -272,6 +270,146 @@ func TestWritePixelsBufferedWritesDoNotOutliveFlush(t *testing.T) {
 	if got, want := pixelAt(t, img, 3, 3), (color.RGBA{B: 0xff, A: 0xff}); got != want {
 		t.Errorf("got %v, want %v", got, want)
 	}
+}
+
+func endFrame(t *testing.T, mode graphicsdriver.FlushMode) {
+	t.Helper()
+	if err := graphicscommand.FlushCommands(render.GraphicsDriver(), mode); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A frame that draws nothing leaves the pixels written in it buffered instead of submitting them
+// alone, frame after frame, until a frame draws: that frame's flush uploads them with its own work.
+func TestWritePixelsWaitForAFrameThatDraws(t *testing.T) {
+	const w, h = 16, 16
+	for _, mode := range []graphicsdriver.FlushMode{graphicsdriver.FlushModeEndFrame, graphicsdriver.FlushModePresent} {
+		img := graphicscommand.NewImage(w, h, nil, "")
+		other := graphicscommand.NewImage(w, h, nil, "")
+		gone := graphicscommand.NewImage(w, h, nil, "")
+		dst := graphicscommand.NewImage(w, h, nil, "")
+		flushQueue(t)
+		deferred := graphicscommand.DeferredUploadFlushes()
+
+		writeColor(img, image.Rect(0, 0, w, h), color.RGBA{B: 0xff, A: 0xff})
+		writeColor(gone, image.Rect(0, 0, w, h), color.RGBA{R: 0xff, A: 0xff})
+		endFrame(t, mode)
+		if got := len(img.BufferedWritePixelsArgsForTesting()); got != 1 {
+			t.Fatalf("mode %d: buffered writes after a frame that drew nothing: got %d, want 1", mode, got)
+		}
+		if got, want := graphicscommand.PendingUploadBytesForTesting(), 2*4*w*h; got != want {
+			t.Errorf("mode %d: pending upload bytes: got %d, want %d", mode, got, want)
+		}
+		if got := graphicscommand.DeferredUploadFlushes() - deferred; got != 1 {
+			t.Errorf("mode %d: deferred upload flushes: got %d, want 1", mode, got)
+		}
+
+		// More frames that draw nothing: later writes join the earlier, and an image disposed of
+		// takes its writes with it.
+		writeColor(img, image.Rect(0, 0, w, 4), color.RGBA{G: 0xff, A: 0xff})
+		gone.Dispose()
+		endFrame(t, mode)
+		endFrame(t, mode)
+		if got := len(img.BufferedWritePixelsArgsForTesting()); got != 2 {
+			t.Fatalf("mode %d: buffered writes after more idle frames: got %d, want 2", mode, got)
+		}
+		if got, want := graphicscommand.PendingUploadBytesForTesting(), 4*w*h+4*w*4; got != want {
+			t.Errorf("mode %d: pending upload bytes after the disposal: got %d, want %d", mode, got, want)
+		}
+		// Only frames with writes left count: the third had img's.
+		if got := graphicscommand.DeferredUploadFlushes() - deferred; got != 3 {
+			t.Errorf("mode %d: deferred upload flushes: got %d, want 3", mode, got)
+		}
+
+		// A frame that draws anything, here to another image, takes the writes along.
+		writeColor(other, image.Rect(0, 0, w, h), color.RGBA{R: 0xff, G: 0xff, A: 0xff})
+		copyRegion(dst, other, image.Rect(0, 0, w, h))
+		endFrame(t, mode)
+		if got := len(img.BufferedWritePixelsArgsForTesting()); got != 0 {
+			t.Errorf("mode %d: buffered writes after a frame that drew: got %d, want 0", mode, got)
+		}
+		if got := graphicscommand.PendingUploadBytesForTesting(); got != 0 {
+			t.Errorf("mode %d: pending upload bytes after a frame that drew: got %d, want 0", mode, got)
+		}
+		if got := graphicscommand.DeferredUploadFlushes() - deferred; got != 3 {
+			t.Errorf("mode %d: deferred upload flushes after a frame that drew: got %d, want 3", mode, got)
+		}
+		if got, want := pixelAt(t, img, 3, 2), (color.RGBA{G: 0xff, A: 0xff}); got != want {
+			t.Errorf("mode %d: the later write: got %v, want %v", mode, got, want)
+		}
+		if got, want := pixelAt(t, img, 3, 9), (color.RGBA{B: 0xff, A: 0xff}); got != want {
+			t.Errorf("mode %d: the earlier write: got %v, want %v", mode, got, want)
+		}
+		if got, want := pixelAt(t, dst, 3, 3), (color.RGBA{R: 0xff, G: 0xff, A: 0xff}); got != want {
+			t.Errorf("mode %d: the draw: got %v, want %v", mode, got, want)
+		}
+		for _, i := range []*graphicscommand.Image{img, other, dst} {
+			i.Dispose()
+		}
+		flushQueue(t)
+	}
+}
+
+// Pixels left by frames that drew nothing are drawn right when their image is, and read right.
+func TestWritePixelsLeftByIdleFramesAreSeenByDrawAndRead(t *testing.T) {
+	const w, h = 16, 16
+	img := graphicscommand.NewImage(w, h, nil, "")
+	dst := graphicscommand.NewImage(w, h, nil, "")
+	flushQueue(t)
+
+	writeColor(img, image.Rect(0, 0, w, h), color.RGBA{B: 0xff, A: 0xff})
+	endFrame(t, graphicsdriver.FlushModePresent)
+	// Read with the write still buffered.
+	if got, want := pixelAt(t, img, 5, 5), (color.RGBA{B: 0xff, A: 0xff}); got != want {
+		t.Errorf("read: got %v, want %v", got, want)
+	}
+
+	writeColor(img, image.Rect(0, 0, w, h), color.RGBA{R: 0xff, A: 0xff})
+	endFrame(t, graphicsdriver.FlushModePresent)
+	copyRegion(dst, img, image.Rect(0, 0, w, h))
+	endFrame(t, graphicsdriver.FlushModePresent)
+	if got, want := pixelAt(t, dst, 5, 5), (color.RGBA{R: 0xff, A: 0xff}); got != want {
+		t.Errorf("draw: got %v, want %v", got, want)
+	}
+	img.Dispose()
+	dst.Dispose()
+	flushQueue(t)
+}
+
+// Frames that draw nothing hold at most maxPendingUploadBytes of pixels: the write that reaches it
+// flushes them all.
+func TestWritePixelsLeftByIdleFramesAreBounded(t *testing.T) {
+	const w, h = 512, 512 // 1 MiB of pixels a write
+	limit := graphicscommand.MaxPendingUploadBytesForTesting()
+	imgs := make([]*graphicscommand.Image, 0, limit/(4*w*h)+1)
+	flushQueue(t)
+	for n := 0; n < cap(imgs); n++ {
+		img := graphicscommand.NewImage(w, h, nil, "")
+		imgs = append(imgs, img)
+		writeColor(img, image.Rect(0, 0, w, h), color.RGBA{B: byte(n + 1), A: 0xff})
+		if got := graphicscommand.PendingUploadBytesForTesting(); got >= limit {
+			t.Fatalf("after write %d, %d bytes are pending, at or over the limit of %d", n, got, limit)
+		}
+		endFrame(t, graphicsdriver.FlushModePresent)
+	}
+	// The write that reached the limit flushed itself and every one before it; the one after it
+	// waits again.
+	for n, img := range imgs {
+		want := 0
+		if n == len(imgs)-1 {
+			want = 1
+		}
+		if got := len(img.BufferedWritePixelsArgsForTesting()); got != want {
+			t.Errorf("image %d buffers %d writes, want %d", n, got, want)
+		}
+	}
+	for n, img := range imgs {
+		if got, want := pixelAt(t, img, 1, 1), (color.RGBA{B: byte(n + 1), A: 0xff}); got != want {
+			t.Errorf("image %d: got %v, want %v", n, got, want)
+		}
+		img.Dispose()
+	}
+	flushQueue(t)
 }
 
 // A write that reaches the limit flushes the queue with the writes buffered in every image, each

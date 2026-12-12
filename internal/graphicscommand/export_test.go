@@ -200,6 +200,10 @@ const MaxPendingUploadBytes = maxPendingUploadBytes
 
 // PendingUploadBytesForTesting reports the size of the pixels written since the last flush and not
 // released yet.
+func MaxPendingUploadBytesForTesting() int {
+	return maxPendingUploadBytes
+}
+
 func PendingUploadBytesForTesting() int {
 	return theCommandQueueManager.pendingUploadBytes
 }

@@ -59,8 +59,8 @@ type Image struct {
 	id int
 
 	// bufferedWritePixelsArgs are the writes not enqueued yet, and bufferedBounds the union of their
-	// regions, or more. No write stays buffered past the next flush (see
-	// commandQueueManager.enqueueBufferedWrites).
+	// regions, or more. No write stays buffered past the next flush that gives the GPU work (see
+	// commandQueueManager.detach).
 	bufferedWritePixelsArgs []writePixelsCommandArgs
 	bufferedBounds          image.Rectangle
 
@@ -440,10 +440,11 @@ func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, args []graphi
 // once they are uploaded.
 //
 // The write is buffered, to join the image's other writes, until the image is next drawn or read
-// or the queue is next flushed. Once the pixels written since the last flush reach
-// maxPendingUploadBytes, WritePixels flushes the queue to graphicsDriver as an intermediate flush,
-// so that large uploads give their pixels back promptly rather than at the end of the frame. A nil
-// graphicsDriver, before the driver is made, leaves them to the next flush.
+// or the queue is next flushed with work for the GPU: a frame that draws nothing leaves its writes
+// buffered (see commandQueueManager.detach). Once the pixels written and not yet given to a flush
+// reach maxPendingUploadBytes, WritePixels flushes the queue to graphicsDriver as an intermediate
+// flush, so that large uploads give their pixels back promptly rather than at the end of the
+// frame. A nil graphicsDriver, before the driver is made, leaves them to the next flush.
 func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pixels *graphics.ManagedBytes, region image.Rectangle) {
 	if got, want := pixels.Len(), i.format.BytesPerPixel()*region.Dx()*region.Dy(); got != want {
 		panic(fmt.Sprintf("graphicscommand: len(pixels) must be %d but %d at WritePixels", want, got))

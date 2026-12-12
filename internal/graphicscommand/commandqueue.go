@@ -1354,12 +1354,12 @@ type commandQueueManager struct {
 	// still in the current queue.
 	generation uint64
 
-	// bufferedImages are the images that buffered writes since the last flush, which enqueues
-	// their writes first (see enqueueBufferedWrites).
+	// bufferedImages are the images that buffered writes since the last flush that enqueued them
+	// (see enqueueBufferedWrites and detach).
 	bufferedImages []*Image
 
-	// pendingUploadBytes is the size of the pixels written since the last flush and not released:
-	// those buffered in images and those of the write-pixels commands of the current queue.
+	// pendingUploadBytes is the size of the pixels written and not given to a flush yet: those
+	// buffered in images and those of the write-pixels commands of the current queue.
 	pendingUploadBytes int
 
 	// asyncErr holds the error reported by an asynchronous flush until the next flush drains it.
@@ -1709,6 +1709,26 @@ func (c *commandQueueManager) enqueueBufferedWrites() {
 	c.bufferedImages = keepSmall(c.bufferedImages, maxKeptWrites)
 }
 
+// keepBufferedWrites leaves the buffered writes in their images, forgetting the images that have
+// none left: those drawn, disposed of or failed since they were written. It reports whether any
+// write is left.
+func (c *commandQueueManager) keepBufferedWrites() bool {
+	kept := c.bufferedImages[:0]
+	for _, img := range c.bufferedImages {
+		if img.IsInvalidated() {
+			img.discardBufferedWritePixels()
+		}
+		if len(img.bufferedWritePixelsArgs) == 0 {
+			img.listedForFlush = false
+			continue
+		}
+		kept = append(kept, img)
+	}
+	clear(c.bufferedImages[len(kept):])
+	c.bufferedImages = kept
+	return len(kept) > 0
+}
+
 // flushUploads flushes the queue as an intermediate flush, so that the pixels written are uploaded
 // and given back now. Its caller has no error to return: the flush's error is kept, as an
 // asynchronous flush's is, for the next flush to return. While an error is pending or the driver is
@@ -1717,19 +1737,46 @@ func (c *commandQueueManager) flushUploads(graphicsDriver graphicsdriver.Graphic
 	if c.hasAsyncErr() || c.loadTerminalErr() != nil {
 		return
 	}
-	prev := c.detach()
+	prev := c.detach(false)
 	if prev == nil {
 		return
 	}
 	_ = prev.flushQueued(graphicsDriver, graphicsdriver.FlushModeIntermediate, false, nil, true)
 }
 
+// submitsWork reports whether the current queue holds a command that gives the GPU work: a draw, a
+// depth clear, a write of pixels, or a callback, which may do any of them. Making and disposing of
+// images and shaders gives it none.
+func (c *commandQueueManager) submitsWork() bool {
+	if c.current == nil {
+		return false
+	}
+	for _, cmd := range c.current.commands {
+		switch cmd.(type) {
+		case *drawTrianglesCommand, *drawQuadsCommand, *clearDepthCommand, *writePixelsCommand, *callbackCommand:
+			return true
+		}
+	}
+	return false
+}
+
 // detach enqueues the buffered writes, then unconditionally switches c.current to a fresh queue and
 // advances c.generation so no queued commands can ever remain stranded in c.current across a flush
 // or error path.
-func (c *commandQueueManager) detach() *commandQueue {
-	c.enqueueBufferedWrites()
-	c.pendingUploadBytes = 0
+//
+// With endOfFrame, a queue that gives the GPU no work leaves the writes buffered in their images,
+// for the flush of a later frame that draws, the draw or read of their image, or
+// maxPendingUploadBytes of them, whichever comes first. Uploading them now would be the frame's
+// only submission, and on Apple silicon any submission makes the OS's GPU driver hold some 270 MB
+// for the two seconds that follow: a window that draws nothing but keeps receiving pixels, say
+// images decoded ahead of their use, would hold them for good.
+func (c *commandQueueManager) detach(endOfFrame bool) *commandQueue {
+	if endOfFrame && !c.submitsWork() && c.keepBufferedWrites() {
+		deferredUploadFlushes.Add(1)
+	} else {
+		c.enqueueBufferedWrites()
+		c.pendingUploadBytes = 0
+	}
 	prev := c.current
 	if prev != nil {
 		c.observeBuffers(len(prev.vertices), len(prev.indices), len(prev.quads))
@@ -1740,7 +1787,9 @@ func (c *commandQueueManager) detach() *commandQueue {
 }
 
 func (c *commandQueueManager) flush(graphicsDriver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
-	prev := c.detach()
+	// An intermediate flush is asked for by something that wants the queue run now: a trim, a
+	// drain. The end of a frame may leave uploads for a frame that draws.
+	prev := c.detach(mode != graphicsdriver.FlushModeIntermediate)
 	if prev == nil {
 		prev = c.getQueue()
 	}
@@ -1748,7 +1797,7 @@ func (c *commandQueueManager) flush(graphicsDriver graphicsdriver.Graphics, mode
 }
 
 func (c *commandQueueManager) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics, borrowed func(graphicsdriver.Graphics) error) error {
-	prev := c.detach()
+	prev := c.detach(false)
 	if prev == nil {
 		prev = c.getQueue()
 	}
@@ -1837,6 +1886,10 @@ func retainedFor(limit int) int { return limit + limit/4 }
 // uniformBufferBytes, which track the capacity of staging buffers kept between flushes.
 var flushes, commandsRun, verticesSent, bufferBytes, uniformBufferBytes atomic.Int64
 
+// deferredUploadFlushes counts the frames that ended with pixels written and nothing drawn (see
+// commandQueueManager.detach).
+var deferredUploadFlushes atomic.Int64
+
 // completedFrames counts final (non-intermediate) flushes whose driver End returned without error
 // on the render thread.
 var completedFrames atomic.Uint64
@@ -1845,6 +1898,12 @@ var completedFrames atomic.Uint64
 // completed without error on the render thread.
 func CompletedFrames() uint64 {
 	return completedFrames.Load()
+}
+
+// DeferredUploadFlushes reports how many frames ended with pixels written and nothing drawn, and so
+// left their uploads for a later frame instead of submitting them alone.
+func DeferredUploadFlushes() int64 {
+	return deferredUploadFlushes.Load()
 }
 
 // Counts reports how many flushes and commands have run and vertices been

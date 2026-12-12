@@ -2303,6 +2303,52 @@ func TestPrepareCloseDriverSeparatesContextAndMainThreadClose(t *testing.T) {
 	}
 }
 
+// A frame that draws nothing leaves its writes buffered, except those of an image that failed to
+// be made, which are given back at once: nothing can see them, and they would wait for good.
+func TestIdleFrameDropsBufferedWritesOfFailedImage(t *testing.T) {
+	h := newFaultHarness(t, false)
+	drv := h.driver
+
+	imgErr := errors.New("oom creating image")
+	drv.setHooks(faultHooks{NewImage: func(int, int, graphicsdriver.PixelFormat) error { return imgErr }})
+	failedImg := NewImage(4, 4, nil, "failed-img")
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, imgErr) {
+		t.Fatalf("NewImage flush err = %v, want %v", err, imgErr)
+	}
+
+	written := 0
+	drv.setHooks(faultHooks{WritePixels: func(*faultImage, []graphicsdriver.PixelsArgs) error {
+		written++
+		return nil
+	}})
+	liveImg := NewImage(4, 4, nil, "live-img")
+	failedMB := makeFilledManagedBytes(4*4*4, 0x11)
+	liveMB := makeFilledManagedBytes(4*4*4, 0x22)
+	failedImg.WritePixels(drv, failedMB, image.Rect(0, 0, 4, 4))
+	liveImg.WritePixels(drv, liveMB, image.Rect(0, 0, 4, 4))
+	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("frame with a write buffered in a failed image: %v", err)
+	}
+	if failedMB.Len() != 0 {
+		t.Errorf("the failed image's pixels were not given back: %d bytes", failedMB.Len())
+	}
+	if liveMB.Len() == 0 || written != 0 {
+		t.Errorf("the live image's write did not wait: %d bytes kept, %d writes run", liveMB.Len(), written)
+	}
+	if got, want := theCommandQueueManager.pendingUploadBytes, 4*4*4; got != want {
+		t.Errorf("pending upload bytes after the frame: got %d, want %d", got, want)
+	}
+	if got := len(theCommandQueueManager.bufferedImages); got != 1 {
+		t.Errorf("images with buffered writes: got %d, want 1", got)
+	}
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+		t.Fatal(err)
+	}
+	if liveMB.Len() != 0 || written != 1 {
+		t.Errorf("after a flush between frames: %d bytes kept, %d writes run, want 0 and 1", liveMB.Len(), written)
+	}
+}
+
 // A flush enqueues the writes buffered in images not drawn yet, except for an image that failed to
 // be made: its writes are given back rather than failing the flush, as nothing can see them.
 func TestFlushDropsBufferedWritesOfFailedImage(t *testing.T) {
@@ -2326,7 +2372,7 @@ func TestFlushDropsBufferedWritesOfFailedImage(t *testing.T) {
 	liveMB := makeFilledManagedBytes(4*4*4, 0x22)
 	failedImg.WritePixels(drv, failedMB, image.Rect(0, 0, 4, 4))
 	liveImg.WritePixels(drv, liveMB, image.Rect(0, 0, 4, 4))
-	if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil {
+	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("flush with a write buffered in a failed image: %v", err)
 	}
 	if failedMB.Len() != 0 || liveMB.Len() != 0 {
@@ -2365,7 +2411,7 @@ func TestBufferedWriteLostWithFailedFlushInvalidatesImage(t *testing.T) {
 			drv.setHooks(tc.hooks(failErr))
 			mb := makeFilledManagedBytes(4*4*4, 1)
 			img.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
-			if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); !errors.Is(err, failErr) {
+			if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, failErr) {
 				t.Fatalf("flush err = %v, want %v", err, failErr)
 			}
 			drv.setHooks(faultHooks{})

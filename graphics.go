@@ -51,6 +51,11 @@ type DebugInfo struct {
 	// QueueBufferBytes is what the queue keeps between flushes for
 	// vertices and indices, as large as the largest batch so far.
 	QueueBufferBytes int64
+	// DeferredUploadFlushes counts the frames that wrote pixels and drew
+	// nothing: their pixels wait, up to 8 MiB of them, for a frame that
+	// draws, instead of going to the GPU alone. Each is a submission
+	// that did not happen.
+	DeferredUploadFlushes int64
 
 	// AtlasPages are the GPU images that images share, an atlas page each, and Isolated sums
 	// the rest, one image's each, the screens among them.
@@ -130,6 +135,7 @@ type AtlasPage struct {
 func ReadDebugInfo(d *DebugInfo) {
 	d.TotalGPUImageMemoryUsageInBytes = atlas.TotalGPUImageMemoryUsageInBytes()
 	d.Flushes, d.Commands, d.Vertices, d.QueueBufferBytes = graphicscommand.Counts()
+	d.DeferredUploadFlushes = graphicscommand.DeferredUploadFlushes()
 	d.AtlasPages, d.Isolated, d.ScreenBytes = d.AtlasPages[:0], AtlasPage{}, 0
 	for _, b := range atlas.ReadBackendStats(nil) {
 		bpp := int64(b.Format.BytesPerPixel())
