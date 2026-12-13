@@ -569,13 +569,27 @@ pub export fn ggfx_surface_set_motion_layers(
 ) callconv(.c) abi.Status {
     const dev = dev_opt orelse return .err_invalid_argument;
     if (dev.isLost()) return .err_device_lost;
-    if (layer_size != @sizeOf(abi.MotionLayer) or track_size != @sizeOf(abi.MotionTrack)) return .err_invalid_argument;
+    const legacy_size = @offsetOf(abi.MotionLayer, "clip_fade");
+    if ((layer_size != @sizeOf(abi.MotionLayer) and layer_size != legacy_size) or track_size != @sizeOf(abi.MotionTrack)) return .err_invalid_argument;
     if (count != 0 and layers == null) return .err_invalid_argument;
     if (flags & ~abi.motion_commit_now != 0) return .err_invalid_argument;
     if (!@hasDecl(backend.Impl, "surfaceSetMotionLayers")) return .err_unsupported;
     const pool = enterAutoreleasePool();
     defer leaveAutoreleasePool(pool);
-    const list: []const abi.MotionLayer = if (layers) |p| p[0..count] else &.{};
+    // Older callers pass the prefix alone, packed at the old stride.
+    const gpa = dev.alloc_state.allocator();
+    var expanded: ?[]abi.MotionLayer = null;
+    defer if (expanded) |buf| gpa.free(buf);
+    const list: []const abi.MotionLayer = if (layer_size == legacy_size and count != 0) blk: {
+        const src: [*]const [legacy_size]u8 = @ptrCast(layers.?);
+        const buf = gpa.alloc(abi.MotionLayer, count) catch return .err_out_of_memory;
+        expanded = buf;
+        for (buf, 0..) |*dst, i| {
+            @memcpy(std.mem.asBytes(dst)[0..legacy_size], &src[i]);
+            dst.clip_fade = @splat(0);
+        }
+        break :blk buf;
+    } else if (layers) |p| p[0..count] else &.{};
     dev.impl.surfaceSetMotionLayers(surface_handle, list, flags & abi.motion_commit_now != 0) catch |err| return errors.toStatus(err);
     return .ok;
 }

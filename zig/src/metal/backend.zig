@@ -2292,7 +2292,7 @@ pub const Backend = struct {
         defer self.surfaces_lock.unlock();
         const p = self.surfaces.getOpt(handle) orelse return 0;
         if (p.*.swap_chain) |*sc| {
-            if (sc.supportsLoops()) return abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames;
+            if (sc.supportsLoops()) return abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames | abi.motion_caps_clip_fade;
         }
         return 0;
     }

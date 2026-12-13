@@ -197,6 +197,7 @@ func TestSurfaceSetMotionLayersEncoding(t *testing.T) {
 		{0, graphicsdriver.MotionCaps{}},
 		{MotionCapsTracks, graphicsdriver.MotionCaps{Tracks: true}},
 		{MotionCapsImages, graphicsdriver.MotionCaps{Images: true}},
+		{MotionCapsClipFade, graphicsdriver.MotionCaps{ClipFade: true}},
 		{MotionCapsCommitNow, graphicsdriver.MotionCaps{CommitNow: true}},
 		// Bits this side does not know are no capability of it.
 		{MotionCapsTracks | MotionCapsCommitNow | 1<<7, graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}},
@@ -205,6 +206,12 @@ func TestSurfaceSetMotionLayersEncoding(t *testing.T) {
 		if got := s.MotionCaps(); got != c.want {
 			t.Errorf("MotionCaps() with %#x = %+v, want %+v", c.native, got, c.want)
 		}
+	}
+
+	// A library without clip fades must never receive a silently unfaded layer.
+	faded := []graphicsdriver.MotionLayer{{ClipFade: graphicsdriver.MotionInsets{Top: 10}}}
+	if s.SetMotionLayers(faded, graphicsdriver.MotionNow) || len(calls) != 0 {
+		t.Fatal("sent faded layers to an older driver")
 	}
 
 	// A sprite that is a part of a larger image, each of whose pixels says where it is.

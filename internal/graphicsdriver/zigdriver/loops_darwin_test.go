@@ -102,7 +102,7 @@ func TestSurfaceMotionOnMetal(t *testing.T) {
 		s, _ := newTestViewSurface(t, g)
 		want := graphicsdriver.MotionCaps{}
 		if !noIOSurface {
-			want = graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}
+			want = graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true}
 		}
 		if got := s.MotionCaps(); got != want {
 			t.Fatalf("MetalNoIOSurface %v: MotionCaps() = %+v, want %+v", noIOSurface, got, want)
@@ -114,6 +114,11 @@ func TestSurfaceMotionOnMetal(t *testing.T) {
 			}
 		}
 		if !noIOSurface {
+			// Older callers pack layers at the original stride, with no clip fade.
+			legacy := []MotionLayer{{ID: 1}, {ID: 2, Parent: 1}}
+			if got := setNativeMotionLayers(g.lib, g.dev, s.id, legacy, MotionCommitNow); got != StatusOK {
+				t.Errorf("legacy motion layers returned %d", got)
+			}
 			// A part of a larger image, and a sprite with no pixels.
 			whole := image.NewRGBA(image.Rect(0, 0, 16, 16))
 			layers[1].Content.Sprite = whole.SubImage(image.Rect(3, 5, 9, 16)).(*image.RGBA)

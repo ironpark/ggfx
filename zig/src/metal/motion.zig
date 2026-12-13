@@ -120,6 +120,7 @@ fn frameOf(v: f32) u32 {
 
 /// The classes, selectors, functions and strings motion layers need beyond what `objc.zig` loads.
 const Runtime = struct {
+    CAGradientLayer: Class,
     CAKeyframeAnimation: Class,
     CAMediaTimingFunction: Class,
     NSNumber: Class,
@@ -136,6 +137,11 @@ const Runtime = struct {
     setOpacity: Sel,
     setValue_forKeyPath: Sel,
     setGeometryFlipped: Sel,
+    setMask: Sel,
+    setColors: Sel,
+    setLocations: Sel,
+    setStartPoint: Sel,
+    setEndPoint: Sel,
     setMasksToBounds: Sel,
     setAllowsGroupOpacity: Sel,
     setCornerRadius: Sel,
@@ -192,6 +198,7 @@ fn loadRuntime() ?Runtime {
     const class = rt.objc_getClass;
     const sel = rt.sel_registerName;
     var r: Runtime = .{
+        .CAGradientLayer = class("CAGradientLayer") orelse return null,
         .CAKeyframeAnimation = class("CAKeyframeAnimation") orelse return null,
         .CAMediaTimingFunction = class("CAMediaTimingFunction") orelse return null,
         .NSNumber = class("NSNumber") orelse return null,
@@ -208,6 +215,11 @@ fn loadRuntime() ?Runtime {
         .setOpacity = sel("setOpacity:"),
         .setValue_forKeyPath = sel("setValue:forKeyPath:"),
         .setGeometryFlipped = sel("setGeometryFlipped:"),
+        .setMask = sel("setMask:"),
+        .setColors = sel("setColors:"),
+        .setLocations = sel("setLocations:"),
+        .setStartPoint = sel("setStartPoint:"),
+        .setEndPoint = sel("setEndPoint:"),
         .setMasksToBounds = sel("setMasksToBounds:"),
         .setAllowsGroupOpacity = sel("setAllowsGroupOpacity:"),
         .setCornerRadius = sel("setCornerRadius:"),
@@ -377,6 +389,7 @@ const Layer = struct {
     frame: abi.Rect,
     clip: abi.Rect,
     clip_radius: f32,
+    clip_fade: [4]f32,
     scale: f64,
     anchor_x: f32,
     anchor_y: f32,
@@ -438,6 +451,7 @@ const Slot = struct {
     /// Tells this slot from one made where it was, once it is gone.
     serial: u64,
     clip_layer: Id,
+    fade: ?Fade = null,
     content_layer: Id,
     /// The clip layer is in a layer: the content layer of the slot `parent_serial`, or the root
     /// for 0.
@@ -751,6 +765,9 @@ pub const Manager = struct {
             if (!finite(src.scale) or !finite(src.anchor_x) or !finite(src.anchor_y) or !finite(src.clip_radius) or !finite(src.corner_radius)) {
                 return error.InvalidArgument;
             }
+            for (src.clip_fade) |width| {
+                if (!finite(width) or width < 0) return error.InvalidArgument;
+            }
             if (src.track_count > prop_count or (src.track_count != 0 and src.tracks == null)) return error.InvalidArgument;
 
             var sprite: ?*Sprite = null;
@@ -783,6 +800,7 @@ pub const Manager = struct {
                 .frame = src.frame,
                 .clip = src.clip,
                 .clip_radius = src.clip_radius,
+                .clip_fade = src.clip_fade,
                 .scale = src.scale,
                 .anchor_x = src.anchor_x,
                 .anchor_y = src.anchor_y,
@@ -1179,9 +1197,10 @@ pub const Manager = struct {
             // Later in the list is nearer the viewer, among the layers of one parent.
             msg(void, s.clip_layer, r.setZPosition, .{@as(f64, @floatFromInt(i))});
 
-            // No clip and no clip radius leaves the layer clipped by what holds it alone (the
+            // No clip, radius or fade leaves the layer clipped by what holds it alone (the
             // root masks to the surface), so a hop or a turned corner is never cut to the frame.
-            const has_clip = !rectEmpty(l.clip) or l.clip_radius > 0;
+            const faded = !std.mem.allEqual(f32, &l.clip_fade, 0);
+            const has_clip = !rectEmpty(l.clip) or l.clip_radius > 0 or faded;
             msg(void, s.clip_layer, r.setMasksToBounds, .{@as(u8, @intFromBool(has_clip))});
             var clip_px: abi.Rect = .{ .x0 = 0, .y0 = 0, .x1 = 0, .y1 = 0 };
             var clip_frame: CGRect = .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 0, .height = 0 } };
@@ -1194,6 +1213,17 @@ pub const Manager = struct {
             }
             msg(void, s.clip_layer, r.setFrame, .{clip_frame});
             msg(void, s.clip_layer, r.setCornerRadius, .{@as(f64, l.clip_radius) * sx});
+            const fade: ?Fade = if (faded and !rectEmpty(clip_px)) .{
+                .insets = l.clip_fade,
+                .width = f(clip_px.x1) - f(clip_px.x0),
+                .height = f(clip_px.y1) - f(clip_px.y0),
+                .size = clip_frame.size,
+            } else null;
+            if (!std.meta.eql(s.fade, fade)) {
+                const mask: Id = if (fade) |key| key.mask(r, cs) else null;
+                msg(void, s.clip_layer, r.setMask, .{mask});
+                s.fade = fade;
+            }
 
             // The content layer is placed by its anchor, the point its transform leaves alone,
             // as a frame means nothing on a layer that is turned or scaled. A layer with no
@@ -1433,6 +1463,61 @@ fn setTiming(r: *const Runtime, anim: Id, t: *const Track) void {
     // would otherwise take the track for one it never had.
     msg(void, anim, r.setRemovedOnCompletion, .{@as(u8, 0)});
 }
+
+/// A mask depends on the clip's size in both pixels and points, but not its position.
+const Fade = struct {
+    insets: [4]f32,
+    width: f64,
+    height: f64,
+    size: objc.CGSize,
+
+    fn mask(self: Fade, r: *const Runtime, cs: cf.CGColorSpaceRef) Id {
+        const v = self.gradient(r, cs, self.insets[0], self.insets[1], self.height, .{ .x = 0.5, .y = 0 }, .{ .x = 0.5, .y = 1 });
+        const h = self.gradient(r, cs, self.insets[2], self.insets[3], self.width, .{ .x = 0, .y = 0.5 }, .{ .x = 1, .y = 0.5 });
+        if (v == null) return h;
+        if (h != null) msg(void, v, r.setMask, .{h});
+        return v;
+    }
+
+    fn smooth(x: f64, width: f64) f64 {
+        if (x >= width) return 1;
+        const t = x / width;
+        return t * t * (3 - 2 * t);
+    }
+
+    // Sample each band independently so a narrow fade on a long list still has 16 segments.
+    fn gradient(self: Fade, r: *const Runtime, cs: cf.CGColorSpaceRef, first: f64, last: f64, length: f64, start: CGPoint, end: CGPoint) Id {
+        if (first == 0 and last == 0) return null;
+        const a = @min(first / length, 1);
+        const b = @min(last / length, 1);
+        const steps = 16;
+        var stops: [2 * (steps + 1)]f64 = undefined;
+        for (0..steps + 1) |i| {
+            const t = @as(f64, @floatFromInt(i)) / steps;
+            stops[2 * i] = a * t;
+            stops[2 * i + 1] = 1 - b * t;
+        }
+        std.mem.sort(f64, &stops, {}, std.sort.asc(f64));
+        var colors: [stops.len]Id = undefined;
+        var locations: [stops.len]Id = undefined;
+        var n: usize = 0;
+        defer for (colors[0..n]) |color| r.cg_color_release(color);
+        for (stops, 0..) |x, i| {
+            if (i != 0 and x == stops[i - 1]) continue;
+            const alpha = smooth(x, a) * smooth(1 - x, b);
+            colors[n] = r.cg_color_create(cs, &.{ 0, 0, 0, alpha }) orelse return null;
+            locations[n] = number(r, x);
+            n += 1;
+        }
+        const layer = msg(Id, r.CAGradientLayer, objc.get().sels.layer, .{});
+        msg(void, layer, r.setFrame, .{CGRect{ .origin = .{ .x = 0, .y = 0 }, .size = self.size }});
+        msg(void, layer, r.setStartPoint, .{start});
+        msg(void, layer, r.setEndPoint, .{end});
+        msg(void, layer, r.setColors, .{array(r, colors[0..n])});
+        msg(void, layer, r.setLocations, .{array(r, locations[0..n])});
+        return layer;
+    }
+};
 
 /// An autoreleased CALayer.
 fn newLayer() Id {
@@ -2847,7 +2932,7 @@ test "a surface on the swap chain takes loops, one on a CAMetalLayer or disposed
             try std.testing.expectError(error.Unsupported, be.surfaceSetLoops(surface, &loops));
         }
         const layers = [_]abi.MotionLayer{testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 }, &.{})};
-        try std.testing.expectEqual(if (chained) abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames else @as(u32, 0), be.surfaceMotionCaps(surface));
+        try std.testing.expectEqual(if (chained) abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames | abi.motion_caps_clip_fade else @as(u32, 0), be.surfaceMotionCaps(surface));
         if (chained) {
             try be.surfaceSetMotionLayers(surface, &layers, true);
             try be.surfaceSetMotionLayers(surface, &layers, false);

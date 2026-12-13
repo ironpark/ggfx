@@ -484,6 +484,7 @@ pub const motion_caps_images: u32 = 1 << 1;
 pub const motion_caps_commit_now: u32 = 1 << 2;
 /// `motion_content_frames` and tracks of `motion_frame`.
 pub const motion_caps_frames: u32 = 1 << 3;
+pub const motion_caps_clip_fade: u32 = 1 << 4;
 
 /// `ggfx_surface_set_motion_layers` flags: the layers show before the call returns, with no
 /// frame and no GPU work, rather than with the surface's next present. A surface that shows
@@ -556,7 +557,7 @@ pub const MotionLayer = extern struct {
     /// parent's frame. It may be empty, for a layer that only holds others.
     frame: Rect,
     /// What of the layer and of those in it shows, in `frame`'s coordinates; it does not move
-    /// with the layer. Empty with no `clip_radius` is no clip.
+    /// with the layer. Empty with no `clip_radius` or `clip_fade` is no clip.
     clip: Rect,
     /// Pixels per point; 0 or less takes the first layer's, or 1.
     scale: f64,
@@ -587,6 +588,8 @@ pub const MotionLayer = extern struct {
     track_count: u32,
     /// `track_count` tracks, one a property at most.
     tracks: ?[*]const MotionTrack,
+    /// Top, bottom, left, right in pixels. Zero leaves an edge hard.
+    clip_fade: [4]f32 = @splat(0),
 };
 
 /// `MemoryStats.flags`: `device_allocated_bytes` is the device's own count.
@@ -961,7 +964,8 @@ comptime {
     checkOffset(MotionTrack, "repeat", 40);
     checkOffset(MotionTrack, "begin_ns", 48);
 
-    checkSize(MotionLayer, 128);
+    checkSize(MotionLayer, 144);
+    checkOffset(MotionLayer, "clip_fade", 128);
     checkOffset(MotionLayer, "id", 0);
     checkOffset(MotionLayer, "parent", 8);
     checkOffset(MotionLayer, "frame", 16);

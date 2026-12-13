@@ -835,7 +835,7 @@ func TestSurfaceRefusesMotionLayersItCannotShow(t *testing.T) {
 	s.view.chain = c
 	defer c.release()
 
-	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}); got != want {
+	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true}); got != want {
 		t.Errorf("MotionCaps = %+v, want %+v", got, want)
 	}
 	good := loopLayers(testLoops(), time.Now())

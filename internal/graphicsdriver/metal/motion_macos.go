@@ -23,6 +23,7 @@ import (
 	"image/color"
 	"math"
 	"runtime"
+	"slices"
 	"structs"
 	"sync"
 	"time"
@@ -74,7 +75,7 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 	if !s.SupportsLoops() || loadCALoops() != nil {
 		return graphicsdriver.MotionCaps{}
 	}
-	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}
+	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true}
 }
 
 // SetMotionLayers implements graphicsdriver.MotionSurface: the layers are Core Animation
@@ -111,6 +112,7 @@ var (
 	class_CAKeyframeAnimation   objc.Class
 	class_CAMediaTimingFunction objc.Class
 	class_NSNumber              objc.Class
+	class_CAGradientLayer       objc.Class
 	class_NSValue               objc.Class
 	class_NSArray               objc.Class
 
@@ -125,6 +127,11 @@ var (
 	sel_setOpacity                = objc.RegisterName("setOpacity:")
 	sel_setValueForKeyPath        = objc.RegisterName("setValue:forKeyPath:")
 	sel_setGeometryFlipped        = objc.RegisterName("setGeometryFlipped:")
+	sel_setMask                   = objc.RegisterName("setMask:")
+	sel_setColors                 = objc.RegisterName("setColors:")
+	sel_setLocations              = objc.RegisterName("setLocations:")
+	sel_setStartPoint             = objc.RegisterName("setStartPoint:")
+	sel_setEndPoint               = objc.RegisterName("setEndPoint:")
 	sel_setMasksToBounds          = objc.RegisterName("setMasksToBounds:")
 	sel_setAllowsGroupOpacity     = objc.RegisterName("setAllowsGroupOpacity:")
 	sel_setCornerRadius           = objc.RegisterName("setCornerRadius:")
@@ -195,10 +202,11 @@ func loadCALoops() error {
 		}
 		class_CAKeyframeAnimation = objc.GetClass("CAKeyframeAnimation")
 		class_CAMediaTimingFunction = objc.GetClass("CAMediaTimingFunction")
+		class_CAGradientLayer = objc.GetClass("CAGradientLayer")
 		class_NSNumber = objc.GetClass("NSNumber")
 		class_NSValue = objc.GetClass("NSValue")
 		class_NSArray = objc.GetClass("NSArray")
-		if class_CAKeyframeAnimation == 0 || class_CAMediaTimingFunction == 0 || class_NSNumber == 0 || class_NSValue == 0 || class_NSArray == 0 {
+		if class_CAGradientLayer == 0 || class_CAKeyframeAnimation == 0 || class_CAMediaTimingFunction == 0 || class_NSNumber == 0 || class_NSValue == 0 || class_NSArray == 0 {
 			caLoopErr = errors.New("metal: Core Animation classes unavailable")
 			return
 		}
@@ -345,6 +353,7 @@ type motionLayer struct {
 	id, parent       uint64
 	frame, clip      image.Rectangle
 	clipRadius       float32
+	clipFade         graphicsdriver.MotionInsets
 	scale            float64
 	anchorX, anchorY float32
 	kind             graphicsdriver.MotionContentKind
@@ -451,6 +460,7 @@ type appliedTrack struct {
 type motionSlot struct {
 	id           uint64
 	clipLayer    objc.ID
+	fade         motionFade
 	contentLayer objc.ID
 	// attached reports that clipLayer is in a layer: parent's content layer, or with no parent
 	// the root.
@@ -528,7 +538,7 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 		l := &next[i]
 		*l = motionLayer{
 			id: src.ID, parent: src.Parent,
-			frame: src.Frame, clip: src.Clip, clipRadius: src.ClipRadius,
+			frame: src.Frame, clip: src.Clip, clipRadius: src.ClipRadius, clipFade: src.ClipFade,
 			scale:   src.Scale,
 			anchorX: src.AnchorX, anchorY: src.AnchorY,
 			kind: src.Content.Kind, col: src.Content.Color, cornerRadius: src.Content.CornerRadius,
@@ -978,9 +988,9 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 		// Later in the list is nearer the viewer, among the layers of one parent.
 		slot.clipLayer.Send(sel_setZPosition, float64(i))
 
-		// No clip and no clip radius leaves the layer clipped by what holds it alone (m.root
+		// No clip, radius or fade leaves the layer clipped by what holds it alone (m.root
 		// masks to the surface), so a hop or a turned corner is never cut to the frame.
-		hasClip := !l.clip.Empty() || l.clipRadius > 0
+		hasClip := !l.clip.Empty() || l.clipRadius > 0 || l.clipFade != (graphicsdriver.MotionInsets{})
 		slot.clipLayer.Send(sel_setMasksToBounds, hasClip)
 		var clipPx image.Rectangle
 		var clipFrame cgRect
@@ -996,6 +1006,14 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 		}
 		slot.clipLayer.Send(sel_setFrame, clipFrame)
 		slot.clipLayer.Send(sel_setCornerRadius, float64(l.clipRadius)*sx)
+		var fade motionFade
+		if l.clipFade != (graphicsdriver.MotionInsets{}) {
+			fade = motionFade{l.clipFade, clipPx.Size(), clipFrame.Size}
+		}
+		if slot.fade != fade {
+			slot.clipLayer.Send(sel_setMask, fade.mask())
+			slot.fade = fade
+		}
 
 		// The content layer is placed by its anchor, the point its transform leaves alone, as
 		// a frame means nothing on a layer that is turned or scaled. A layer with no width or
@@ -1341,4 +1359,73 @@ func setMotionTiming(anim objc.ID, t *motionTrack) {
 	// An animation that ended stays, to no effect unless it holds: the layer is not told, and
 	// would otherwise take the track for one it never had.
 	anim.Send(sel_setRemovedOnCompletion, false)
+}
+
+// A mask depends on the clip's size in both pixels and points, but not its position.
+type motionFade struct {
+	insets graphicsdriver.MotionInsets
+	pixels image.Point
+	size   cocoa.CGSize
+}
+
+func (f motionFade) mask() objc.ID {
+	if f.pixels.X <= 0 || f.pixels.Y <= 0 {
+		return 0
+	}
+	v := f.gradient(f.insets.Top, f.insets.Bottom, f.pixels.Y, cgPoint{X: .5}, cgPoint{X: .5, Y: 1})
+	h := f.gradient(f.insets.Left, f.insets.Right, f.pixels.X, cgPoint{Y: .5}, cgPoint{X: 1, Y: .5})
+	if v == 0 {
+		return h
+	}
+	if h != 0 {
+		v.Send(sel_setMask, h)
+	}
+	return v
+}
+
+// Sample each band independently so even a narrow fade on a long list has
+// enough stops. Sixteen linear segments approximate smoothstep within 1/255.
+func (f motionFade) gradient(first, last float32, length int, start, end cgPoint) objc.ID {
+	if first == 0 && last == 0 {
+		return 0
+	}
+	a, b := min(float64(first)/float64(length), 1), min(float64(last)/float64(length), 1)
+	const steps = 16
+	var stops [2 * (steps + 1)]float64
+	for i := 0; i <= steps; i++ {
+		t := float64(i) / steps
+		stops[2*i], stops[2*i+1] = a*t, 1-b*t
+	}
+	slices.Sort(stops[:])
+	positions := slices.Compact(stops[:])
+	smooth := func(x, width float64) float64 {
+		if x >= width {
+			return 1
+		}
+		t := x / width
+		return t * t * (3 - 2*t)
+	}
+	var colors, locations [len(stops)]objc.ID
+	for i, x := range positions {
+		alpha := smooth(x, a) * smooth(1-x, b)
+		comps := [4]float64{0, 0, 0, alpha}
+		colors[i] = objc.ID(cgColorCreate(sharedRGBSpace, &comps[0]))
+		if colors[i] == 0 {
+			for _, c := range colors[:i] {
+				cgColorRelease(uintptr(c))
+			}
+			return 0
+		}
+		locations[i] = nsNumber(x)
+	}
+	layer := objc.ID(class_CAGradientLayer).Send(sel_layer)
+	layer.Send(sel_setFrame, cgRect{Size: f.size})
+	layer.Send(sel_setStartPoint, start)
+	layer.Send(sel_setEndPoint, end)
+	layer.Send(sel_setColors, nsArray(colors[:len(positions)]...))
+	layer.Send(sel_setLocations, nsArray(locations[:len(positions)]...))
+	for _, c := range colors[:len(positions)] {
+		cgColorRelease(uintptr(c))
+	}
+	return layer
 }

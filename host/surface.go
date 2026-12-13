@@ -289,6 +289,9 @@ type MotionContent = graphicsdriver.MotionContent
 // picture.
 type MotionLayer = graphicsdriver.MotionLayer
 
+// MotionInsets gives the distances a MotionLayer's clip fades inward in physical pixels.
+type MotionInsets = graphicsdriver.MotionInsets
+
 const (
 	// MaxMotionFrames is the most frames a layer of MotionFrames has.
 	MaxMotionFrames = graphicsdriver.MaxMotionFrames

@@ -299,15 +299,15 @@ func (l *library) surfaceMotionCaps(dev uintptr, surface uint64) uint32 {
 	return uint32(call2(l.fnSurfaceMotionCaps, dev, uintptr(surface)))
 }
 
-// surfaceSetMotionLayers calls ggfx_surface_set_motion_layers. The caller keeps alive what the
+// setNativeMotionLayers calls ggfx_surface_set_motion_layers. The caller keeps alive what the
 // layers point at until it returns.
-func (l *library) surfaceSetMotionLayers(dev uintptr, surface uint64, layers []MotionLayer, flags uint32) int32 {
+func setNativeMotionLayers[T MotionLayer | motionLayerWithFade](l *library, dev uintptr, surface uint64, layers []T, flags uint32) int32 {
 	var p unsafe.Pointer
 	if len(layers) > 0 {
 		p = unsafe.Pointer(&layers[0])
 	}
 	r := call7(l.fnSurfaceSetMotionLayers, dev, uintptr(surface), uintptr(p), uintptr(len(layers)),
-		unsafe.Sizeof(MotionLayer{}), unsafe.Sizeof(MotionTrack{}), uintptr(flags))
+		unsafe.Sizeof(layers[0]), unsafe.Sizeof(MotionTrack{}), uintptr(flags))
 	runtime.KeepAlive(layers)
 	return int32(r)
 }

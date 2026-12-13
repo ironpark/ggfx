@@ -363,6 +363,7 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 		Images:    caps&MotionCapsImages != 0,
 		CommitNow: caps&MotionCapsCommitNow != 0,
 		Frames:    caps&MotionCapsFrames != 0,
+		ClipFade:  caps&MotionCapsClipFade != 0,
 	}
 }
 
@@ -390,11 +391,26 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 
 	// The native layers point into the caller's slices and into these, all kept alive until
 	// the call returns.
+	var required uint32
 	tracks := 0
 	for i := range layers {
+		if layers[i].ClipFade != (graphicsdriver.MotionInsets{}) {
+			required |= MotionCapsClipFade
+		}
+		if layers[i].Content.Kind == graphicsdriver.MotionFrames {
+			required |= MotionCapsFrames
+		}
 		tracks += len(layers[i].Tracks)
 	}
+	var caps uint32
+	if len(layers) > 0 && s.g.lib.fnSurfaceMotionCaps != 0 {
+		caps = s.g.lib.surfaceMotionCaps(s.g.dev, s.id)
+	}
+	if caps&required != required {
+		return false
+	}
 	var (
+		extended     []motionLayerWithFade
 		native       []MotionLayer
 		nativeTracks = make([]MotionTrack, 0, tracks)
 		eases        [][]MotionEase
@@ -402,17 +418,24 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 		// their tracks as a pass shows them.
 		frames    [][]MotionFramePixels
 		frameKeys [][]float32
-		// showsFrames is whether the library shows flip books, asked once.
-		showsFrames, askedFrames bool
 	)
-	if len(layers) > 0 {
+	if caps&MotionCapsClipFade != 0 {
+		extended = make([]motionLayerWithFade, len(layers))
+	} else if len(layers) > 0 {
 		native = make([]MotionLayer, len(layers))
 	}
 	// A track's Begin is sent as its distance from now, which the driver reads on its own clock.
 	now := time.Now()
 	for i := range layers {
 		l := &layers[i]
-		n := &native[i]
+		var n *MotionLayer
+		if extended != nil {
+			f := l.ClipFade
+			extended[i].ClipFade = [4]float32{f.Top, f.Bottom, f.Left, f.Right}
+			n = &extended[i].MotionLayer
+		} else {
+			n = &native[i]
+		}
 		*n = MotionLayer{
 			ID:           l.ID,
 			Parent:       l.Parent,
@@ -438,14 +461,6 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 				n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = pix, w, h, uint32(l.Content.Sprite.Stride)
 			}
 		case graphicsdriver.MotionFrames:
-			if !askedFrames {
-				askedFrames = true
-				showsFrames = s.g.lib.surfaceMotionCaps(s.g.dev, s.id)&MotionCapsFrames != 0
-			}
-			if !showsFrames {
-				// A library from before flip books.
-				return false
-			}
 			// Frames without their pixels show nothing, as a sprite without its does.
 			if fs, w, h, ok := nativeFrames(l.Content.Frames); ok {
 				frames = append(frames, fs)
@@ -517,7 +532,12 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 			n.Tracks = unsafe.Pointer(&nativeTracks[first])
 		}
 	}
-	st := s.g.lib.surfaceSetMotionLayers(s.g.dev, s.id, native, flags)
+	var st int32
+	if extended != nil {
+		st = setNativeMotionLayers(s.g.lib, s.g.dev, s.id, extended, flags)
+	} else {
+		st = setNativeMotionLayers(s.g.lib, s.g.dev, s.id, native, flags)
+	}
 	runtime.KeepAlive(layers)
 	runtime.KeepAlive(nativeTracks)
 	runtime.KeepAlive(eases)

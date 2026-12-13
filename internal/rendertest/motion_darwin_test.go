@@ -511,6 +511,69 @@ func TestSurfaceMotionTracks(t *testing.T) {
 	})
 }
 
+// The clip stays put over a translated group, with two physical pixels per point.
+func TestSurfaceMotionClipFade(t *testing.T) {
+	shots := motionTest(t)
+	now := coreAnimation.currentMediaTime()
+	if !viewSurface.MotionCaps().ClipFade {
+		t.Skip("no clip fades")
+	}
+	group := host.MotionLayer{
+		ID: 9, Frame: image.Rect(20, 20, 220, 220), Scale: motionScale,
+		Clip:     image.Rect(40, 40, 200, 200),
+		ClipFade: host.MotionInsets{Top: 80, Bottom: 40, Left: 80},
+		Tracks:   []host.MotionTrack{{Property: host.MotionTranslateY, Values: []float32{20}}},
+	}
+	child := host.MotionLayer{
+		ID: 1, Parent: 9, Frame: image.Rect(0, 0, 200, 200), Scale: motionScale,
+		Content: host.MotionContent{Kind: host.MotionRect, Color: white},
+	}
+	setNow(t, group, child)
+	img := shots.at(now)
+	check := func(x, y int, want float64) {
+		if got := float64(img.RGBAAt(x, y).R) / 255; math.Abs(got-want) > .04 {
+			t.Errorf("at (%d,%d) got %.3f, want %.3f", x, y, got, want)
+		}
+	}
+	check(80, 29, .15625)
+	check(80, 39, .5)
+	check(80, 70, 1)
+	check(80, 90, .5)
+	check(39, 39, .25)
+	check(99, 70, 1)
+	check(100, 70, 0)
+	// Both fades span the full width of Frame. At its center each is half opaque.
+	group.Clip = image.Rectangle{}
+	group.ClipFade = host.MotionInsets{Left: 200, Right: 300}
+	setNow(t, group, child)
+	img = shots.at(now)
+	check(60, 70, .25)
+	check(85, 70, .15625*(1-.15625))
+
+	group.ClipFade = host.MotionInsets{}
+	setNow(t, group, child)
+	img = shots.at(now)
+	check(39, 39, 1)
+
+	// One submission moves a child through the fade on every pass.
+	group.Clip = image.Rect(40, 40, 200, 200)
+	group.ClipFade = host.MotionInsets{Top: 80}
+	child.Frame = image.Rect(0, 0, 200, 20)
+	begin, hostBegin := time.Now(), coreAnimation.currentMediaTime()
+	child.Tracks = []host.MotionTrack{{
+		Property: host.MotionTranslateY, Values: []float32{0, 160},
+		Begin: begin, Duration: 8 * time.Second, Repeat: math.Inf(1),
+	}}
+	setNow(t, group, child)
+	img = shots.at(hostBegin + 1.5)
+	check(80, 39, .5)
+	img = shots.at(hostBegin + 4.5)
+	check(80, 39, 0)
+	check(80, 69, 1)
+	img = shots.at(hostBegin + 9.5)
+	check(80, 39, .5)
+}
+
 // TestSurfaceMotionLayers checks where layers show, on either Metal driver: the order of a
 // layer's scale, turn and move, its anchor, a layer in another, the order of the list, a clip,
 // and a sprite.

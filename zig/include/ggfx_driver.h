@@ -528,6 +528,7 @@ typedef struct GgfxNativeLoop {
 #define GGFX_MOTION_CAPS_IMAGES     (1u << 1) /* GGFX_MOTION_CONTENT_IMAGE */
 #define GGFX_MOTION_CAPS_COMMIT_NOW (1u << 2) /* GGFX_MOTION_COMMIT_NOW */
 #define GGFX_MOTION_CAPS_FRAMES     (1u << 3) /* GGFX_MOTION_CONTENT_FRAMES and GGFX_MOTION_FRAME */
+#define GGFX_MOTION_CAPS_CLIP_FADE  (1u << 4) /* GgfxMotionLayer.clip_fade */
 
 /* ggfx_surface_set_motion_layers flags: the layers show before the call returns, with no frame
  * and no GPU work. A surface that shows nothing yet shows them with its next present. */
@@ -581,7 +582,7 @@ typedef struct GgfxMotionLayer {
     uint64_t id;              /* names the layer across calls; 0: its place in the list. Unique. */
     uint64_t parent;          /* the ID of the layer this one is in, earlier in the list; 0: the surface */
     GgfxRect frame;           /* at rest, from the top left of the surface or of the parent's frame */
-    GgfxRect clip;            /* what shows, in frame's coordinates; it does not move. Empty: none */
+    GgfxRect clip;            /* what shows, fixed in frame coordinates. Empty with radius or fade uses frame */
     double   scale;           /* pixels per point; 0 or less: the first layer's, or 1 */
     float    anchor_x;        /* the point it scales and turns about, from frame's top left */
     float    anchor_y;
@@ -601,6 +602,10 @@ typedef struct GgfxMotionLayer {
      * number and color. */
     uint32_t track_count;
     const GgfxMotionTrack* tracks;  /* one a property at most */
+    /* Top, bottom, left, right in pixels. Smoothstep inward from clear to opaque.
+     * Zero leaves an edge hard. Empty clip uses frame. Requires GGFX_MOTION_CAPS_CLIP_FADE.
+     * Drivers also accept the original 128-byte layer without this field. */
+    float clip_fade[4];
 } GgfxMotionLayer;
 
 /* GgfxMemoryStats.flags: device_allocated_bytes is the device's own count. */

@@ -319,7 +319,8 @@ CHECK_OFF(GgfxMotionTrack, duration_ns, 32);
 CHECK_OFF(GgfxMotionTrack, repeat, 40);
 CHECK_OFF(GgfxMotionTrack, begin_ns, 48);
 
-CHECK_SIZE(GgfxMotionLayer, 128);
+CHECK_SIZE(GgfxMotionLayer, 144);
+CHECK_OFF(GgfxMotionLayer, clip_fade, 128);
 CHECK_OFF(GgfxMotionLayer, id, 0);
 CHECK_OFF(GgfxMotionLayer, parent, 8);
 CHECK_OFF(GgfxMotionLayer, frame, 16);

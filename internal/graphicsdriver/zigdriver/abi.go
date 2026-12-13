@@ -437,6 +437,7 @@ const (
 	MotionCapsImages    uint32 = 1 << 1
 	MotionCapsCommitNow uint32 = 1 << 2
 	MotionCapsFrames    uint32 = 1 << 3
+	MotionCapsClipFade  uint32 = 1 << 4
 )
 
 // MotionCommitNow is GGFX_MOTION_COMMIT_NOW, a flag of ggfx_surface_set_motion_layers.
@@ -464,7 +465,7 @@ type MotionTrack struct {
 	BeginNs    int64
 }
 
-// MotionLayer mirrors GgfxMotionLayer (128 B).
+// MotionLayer is the original 128-byte prefix of GgfxMotionLayer.
 type MotionLayer struct {
 	_             structs.HostLayout
 	ID            uint64
@@ -486,6 +487,13 @@ type MotionLayer struct {
 	SpriteStride  uint32
 	TrackCount    uint32
 	Tracks        unsafe.Pointer
+}
+
+// motionLayerWithFade mirrors GgfxMotionLayer on drivers with MotionCapsClipFade.
+type motionLayerWithFade struct {
+	_ structs.HostLayout
+	MotionLayer
+	ClipFade [4]float32
 }
 
 // MemoryStats mirrors GgfxMemoryStats (104 B).

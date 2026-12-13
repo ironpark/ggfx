@@ -164,6 +164,11 @@ type MotionContent struct {
 	Frames []*image.RGBA
 }
 
+// MotionInsets gives distances inward from the edges of a rectangle in physical pixels.
+type MotionInsets struct {
+	Top, Bottom, Left, Right float32
+}
+
 // MotionLayer is something the system's compositor shows over a surface and moves by itself: a
 // spinner, a caret that blinks, a part of an animated picture. While only motion layers move,
 // the app submits no GPU work.
@@ -179,10 +184,15 @@ type MotionLayer struct {
 	// empty, for a layer that only holds others.
 	Frame image.Rectangle
 	// Clip is what of the layer and of the layers in it shows, in Frame's coordinates. It
-	// does not move with the layer. Empty with no ClipRadius is no clip but the surface's.
+	// does not move with the layer. Empty with no ClipRadius or ClipFade is no clip but the surface's.
 	Clip image.Rectangle
 	// ClipRadius rounds Clip's corners, in physical pixels; Clip empty, it rounds Frame's.
 	ClipRadius float32
+	// ClipFade fades the layer and its children from clear at each edge of Clip to
+	// full opacity at the given distance inward, using smoothstep. An empty Clip
+	// uses Frame. Zero leaves an edge hard. Distances must be finite and nonnegative.
+	// Each fade is limited to the clip extent. Overlapping fades multiply.
+	ClipFade MotionInsets
 	// Scale is physical pixels per point; 0 or less takes the first layer's, or 1.
 	Scale float64
 	// AnchorX and AnchorY are the point the layer scales and turns about, in physical pixels
@@ -214,6 +224,8 @@ type MotionCaps struct {
 	CommitNow bool
 	// Frames: MotionFrames content, and tracks of MotionFrame.
 	Frames bool
+	// ClipFade reports support for MotionLayer.ClipFade.
+	ClipFade bool
 }
 
 // MotionSurface is an optional capability for a surface that shows MotionLayers.
@@ -246,6 +258,10 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 				return false
 			}
 			ids[l.ID] = struct{}{}
+		}
+		fade := l.ClipFade
+		if !finite32(fade.Top, fade.Bottom, fade.Left, fade.Right) || min(fade.Top, fade.Bottom, fade.Left, fade.Right) < 0 {
+			return false
 		}
 		if !finite32(l.AnchorX, l.AnchorY, l.ClipRadius, l.Content.CornerRadius) || math.IsNaN(l.Scale) || math.IsInf(l.Scale, 0) {
 			return false
