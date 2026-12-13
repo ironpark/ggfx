@@ -45,16 +45,85 @@ const key_path_names = [prop_count][]const u8{
     "transform.scale.x",
     "transform.scale.y",
     "transform.rotation.z",
+    // A frame of a flip book is a part of the one image its frames lie in.
+    "contentsRect",
 };
 
-/// The value each property has with no track: opaque, unmoved, unscaled, unturned.
-const rest = [prop_count]f64{ 1, 0, 0, 1, 1, 1, 0 };
+/// The value each property has with no track: opaque, unmoved, unscaled, unturned, at the first
+/// frame.
+const rest = [prop_count]f64{ 1, 0, 0, 1, 1, 1, 0, 0 };
+
+/// How the frames of a flip book lie in one image: `count` frames of `w` by `h` pixels in rows
+/// of `cols`, each with one pixel around it that repeats its edge, so that a frame shown larger
+/// or smaller than it is takes nothing from the frames beside it. No frames is no flip book.
+const Grid = struct {
+    count: u32 = 0,
+    cols: u32 = 0,
+    rows: u32 = 0,
+    w: u32 = 0,
+    h: u32 = 0,
+
+    /// The grid of `n` frames of `w` by `h` pixels: the one of the fewest columns that is no
+    /// higher than it is wide, or of fewer rows when that is too high. Null when there is no
+    /// frame or more than `abi.motion_max_frames`, a frame has no pixels, or no grid is within
+    /// `abi.motion_max_frames_side`.
+    fn of(w: u32, h: u32, n: u32) ?Grid {
+        const side: u64 = abi.motion_max_frames_side;
+        if (w == 0 or h == 0 or n == 0 or n > abi.motion_max_frames) return null;
+        const cell_w: u64 = @as(u64, w) + 2;
+        const cell_h: u64 = @as(u64, h) + 2;
+        if (cell_w > side or cell_h > side) return null;
+        const max_cols: u64 = @min(side / cell_w, n);
+        var cols: u64 = 1;
+        while (cols < max_cols and cols * cell_w < (n + cols - 1) / cols * cell_h) cols += 1;
+        var rows: u64 = (n + cols - 1) / cols;
+        if (rows * cell_h > side) {
+            cols = max_cols;
+            rows = (n + cols - 1) / cols;
+            if (rows * cell_h > side) return null;
+        }
+        return .{ .count = n, .cols = @intCast(cols), .rows = @intCast(rows), .w = w, .h = h };
+    }
+
+    fn width(self: Grid) u32 {
+        return self.cols * (self.w + 2);
+    }
+
+    fn height(self: Grid) u32 {
+        return self.rows * (self.h + 2);
+    }
+
+    /// Where in the image the top left pixel of frame `i` is.
+    fn origin(self: Grid, i: u32) struct { x: u32, y: u32 } {
+        const at = @min(i, self.count - 1);
+        return .{ .x = (at % self.cols) * (self.w + 2) + 1, .y = (at / self.cols) * (self.h + 2) + 1 };
+    }
+
+    /// The part frame `i` is of the image, as a layer's `contentsRect` has it: the image is 1
+    /// wide and 1 high. No flip book is the whole image.
+    fn rect(self: Grid, i: u32) CGRect {
+        if (self.count == 0) return .{ .origin = .{ .x = 0, .y = 0 }, .size = .{ .width = 1, .height = 1 } };
+        const at = self.origin(i);
+        const aw: f64 = @floatFromInt(self.width());
+        const ah: f64 = @floatFromInt(self.height());
+        return .{
+            .origin = .{ .x = @as(f64, @floatFromInt(at.x)) / aw, .y = @as(f64, @floatFromInt(at.y)) / ah },
+            .size = .{ .width = @as(f64, @floatFromInt(self.w)) / aw, .height = @as(f64, @floatFromInt(self.h)) / ah },
+        };
+    }
+};
+
+/// The frame a value of a track of `abi.motion_frame` is.
+fn frameOf(v: f32) u32 {
+    return @intFromFloat(std.math.clamp(@floor(v), 0, @as(f32, @floatFromInt(abi.motion_max_frames))));
+}
 
 /// The classes, selectors, functions and strings motion layers need beyond what `objc.zig` loads.
 const Runtime = struct {
     CAKeyframeAnimation: Class,
     CAMediaTimingFunction: Class,
     NSNumber: Class,
+    NSValue: Class,
     NSArray: Class,
 
     addSublayer: Sel,
@@ -71,6 +140,7 @@ const Runtime = struct {
     setAllowsGroupOpacity: Sel,
     setCornerRadius: Sel,
     setContentsScale: Sel,
+    setContentsRect: Sel,
     setBackgroundColor: Sel,
     addAnimation_forKey: Sel,
     removeAnimationForKey: Sel,
@@ -80,6 +150,7 @@ const Runtime = struct {
     setValues: Sel,
     setKeyTimes: Sel,
     setTimingFunctions: Sel,
+    setCalculationMode: Sel,
     setDuration: Sel,
     setBeginTime: Sel,
     setRepeatCount: Sel,
@@ -90,6 +161,7 @@ const Runtime = struct {
     functionWithControlPoints: Sel,
     numberWithDouble: Sel,
     doubleValue: Sel,
+    valueWithRect: Sel,
     arrayWithObjects_count: Sel,
     valueForKeyPath: Sel,
 
@@ -104,6 +176,8 @@ const Runtime = struct {
     key_bounds_height: Id,
     fill_mode_both: Id,
     fill_mode_removed: Id,
+    /// kCAAnimationDiscrete: each value until the next one's time.
+    calculation_discrete: Id,
     timing_linear: Id,
 };
 
@@ -121,6 +195,7 @@ fn loadRuntime() ?Runtime {
         .CAKeyframeAnimation = class("CAKeyframeAnimation") orelse return null,
         .CAMediaTimingFunction = class("CAMediaTimingFunction") orelse return null,
         .NSNumber = class("NSNumber") orelse return null,
+        .NSValue = class("NSValue") orelse return null,
         .NSArray = class("NSArray") orelse return null,
 
         .addSublayer = sel("addSublayer:"),
@@ -137,6 +212,7 @@ fn loadRuntime() ?Runtime {
         .setAllowsGroupOpacity = sel("setAllowsGroupOpacity:"),
         .setCornerRadius = sel("setCornerRadius:"),
         .setContentsScale = sel("setContentsScale:"),
+        .setContentsRect = sel("setContentsRect:"),
         .setBackgroundColor = sel("setBackgroundColor:"),
         .addAnimation_forKey = sel("addAnimation:forKey:"),
         .removeAnimationForKey = sel("removeAnimationForKey:"),
@@ -146,6 +222,7 @@ fn loadRuntime() ?Runtime {
         .setValues = sel("setValues:"),
         .setKeyTimes = sel("setKeyTimes:"),
         .setTimingFunctions = sel("setTimingFunctions:"),
+        .setCalculationMode = sel("setCalculationMode:"),
         .setDuration = sel("setDuration:"),
         .setBeginTime = sel("setBeginTime:"),
         .setRepeatCount = sel("setRepeatCount:"),
@@ -156,6 +233,7 @@ fn loadRuntime() ?Runtime {
         .functionWithControlPoints = sel("functionWithControlPoints::::"),
         .numberWithDouble = sel("numberWithDouble:"),
         .doubleValue = sel("doubleValue"),
+        .valueWithRect = sel("valueWithRect:"),
         .arrayWithObjects_count = sel("arrayWithObjects:count:"),
         .valueForKeyPath = sel("valueForKeyPath:"),
 
@@ -169,6 +247,7 @@ fn loadRuntime() ?Runtime {
         .key_bounds_height = objc.nsStringFromSlice("bounds.size.height"),
         .fill_mode_both = objc.nsStringFromSlice("both"),
         .fill_mode_removed = objc.nsStringFromSlice("removed"),
+        .calculation_discrete = objc.nsStringFromSlice("discrete"),
         .timing_linear = null,
     };
     inline for (key_path_names, 0..) |name, p| {
@@ -191,14 +270,80 @@ const Sprite = struct {
     sum: u64,
     pix: []u8,
     refs: u32,
+    /// A flip book's: how its frames lie in the one image of them, `width` by `height`. That
+    /// image is `surface`, and `pix` is empty: a book is kept once, as what its layers show.
+    grid: Grid = .{},
+    /// A flip book's one image, multiplied by `color`. The sprite holds a reference.
+    surface: iosurface.IOSurfaceRef = null,
+    color: [4]u8 = .{ 0, 0, 0, 0 },
 
     fn unref(self: *Sprite, gpa: Allocator) void {
         self.refs -= 1;
         if (self.refs != 0) return;
+        if (self.surface != null) cf.release(self.surface);
         gpa.free(self.pix);
         gpa.destroy(self);
     }
 };
+
+/// What a sprite or a flip book with no color is multiplied by.
+const untinted = [4]u8{ 255, 255, 255, 255 };
+
+/// The color that content of `color` is multiplied by: none is white.
+fn tintOf(color: [4]u8) [4]u8 {
+    return if (std.mem.eql(u8, &color, &.{ 0, 0, 0, 0 })) untinted else color;
+}
+
+/// Returns a +1 IOSurface of the `w` by `h` premultiplied RGBA pixels `pix`, in rows of `w`,
+/// multiplied by `color`, or null when none can be made. The caller releases it.
+///
+/// A layer shows an IOSurface as the window server has it, which matches its colors to the
+/// display on the GPU. A CGImage it would first draw again in this process, to convert its
+/// colors on the CPU, and keep two copies more of.
+fn tintedSurface(pix: []const u8, width: u32, height: u32, color: [4]u8, color_space: u32) iosurface.IOSurfaceRef {
+    const cff = cf.ensureLoaded() orelse return null;
+    const w: usize = width;
+    const h: usize = height;
+    if (w == 0 or h == 0) return null;
+    const surface = iosurface.createBGRA(width, height, color_space) orelse return null;
+    const px = iosurface.lock(surface) orelse {
+        cff.cf_release(surface);
+        return null;
+    };
+    if (px.stride < w * 4) {
+        iosurface.unlock(surface);
+        cff.cf_release(surface);
+        return null;
+    }
+    // Premultiplied BGRA of the pixels multiplied by the tint: a white premultiplied mask
+    // (r==g==b==a) comes out as the tint by its alpha, and colored pixels keep their own
+    // colors.
+    const tr: u32 = color[0];
+    const tg: u32 = color[1];
+    const tb: u32 = color[2];
+    const ta: u32 = color[3];
+    for (0..h) |y| {
+        const src = pix[y * w * 4 ..][0 .. w * 4];
+        const dst = px.base[y * px.stride ..][0 .. w * 4];
+        var i: usize = 0;
+        while (i < w * 4) : (i += 4) {
+            const sa: u32 = src[i + 3];
+            if (sa == 0 or ta == 0) {
+                dst[i..][0..4].* = .{ 0, 0, 0, 0 };
+                continue;
+            }
+            const sr: u32 = src[i + 0];
+            const sg: u32 = src[i + 1];
+            const sb: u32 = src[i + 2];
+            dst[i + 0] = @intCast((sb * tb * ta + 32512) / 65025);
+            dst[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
+            dst[i + 2] = @intCast((sr * tr * ta + 32512) / 65025);
+            dst[i + 3] = @intCast((sa * ta + 127) / 255);
+        }
+    }
+    iosurface.unlock(surface);
+    return surface;
+}
 
 /// A track as `setPending` recorded it. Two tracks with the same `shape` are the same motion,
 /// whenever each starts.
@@ -248,6 +393,9 @@ const SpriteKey = struct {
     width: u32 = 0,
     height: u32 = 0,
     color: [4]u8 = .{ 0, 0, 0, 0 },
+    /// How many frames the image holds, for a flip book's; `width` and `height` are then a
+    /// frame's.
+    frames: u32 = 0,
 };
 
 const ContentKey = struct {
@@ -258,6 +406,9 @@ const ContentKey = struct {
     sprite_sum: u64 = 0,
     color: [4]u8 = .{ 0, 0, 0, 0 },
     corner_radius: f64 = 0,
+    /// The address of a flip book's image, which the layer that shows it holds: a book made
+    /// again under its name is another image.
+    book: usize = 0,
 };
 
 const CachedSprite = struct {
@@ -294,6 +445,8 @@ const Slot = struct {
     parent_serial: u64 = 0,
     content: ?ContentKey = null,
     tracks: [prop_count]Applied = @splat(.at_rest),
+    /// The grid the frame that `tracks[abi.motion_frame]` says was taken from.
+    frame_grid: Grid = .{},
     used: bool = false,
 
     fn destroy(self: *Slot, gpa: Allocator, r: *const Runtime) void {
@@ -366,6 +519,8 @@ fn recordTrack(arena: Allocator, t: *const abi.MotionTrack, host_now: f64) Error
         };
     }
     if (t.duration_ns == 0 or std.math.isNan(t.repeat) or t.repeat < 0) return error.InvalidArgument;
+    // A track of frames jumps from each to the next.
+    if (t.property == abi.motion_frame and t.eases != null) return error.InvalidArgument;
 
     const times = arena.alloc(f32, n) catch return error.OutOfMemory;
     if (t.times) |given| {
@@ -610,6 +765,15 @@ pub const Manager = struct {
                         sprite = try self.ownSprite(gpa, next[0..made], src);
                     }
                 },
+                abi.motion_content_frames => {
+                    if (src.sprite_stride == 0 or src.sprite_stride > abi.motion_max_frames) return error.InvalidArgument;
+                    if (src.sprite_width == 0 or src.sprite_height == 0) {
+                        // Frames with no pixels show nothing.
+                        content = abi.motion_content_none;
+                    } else {
+                        sprite = try self.ownFrames(gpa, next[0..made], src);
+                    }
+                },
                 abi.motion_content_image => return error.Unsupported,
                 else => return error.InvalidArgument,
             }
@@ -642,11 +806,19 @@ pub const Manager = struct {
                 break :blk null;
             };
             const tracks = a.alloc(Track, src.track_count) catch return error.OutOfMemory;
+            var kept: usize = 0;
             var seen: [prop_count]bool = @splat(false);
-            for (tracks, 0..) |*t, j| {
+            for (0..src.track_count) |j| {
+                const t = &tracks[kept];
                 t.* = try recordTrack(a, &src.tracks.?[j], host_now);
                 if (seen[t.prop]) return error.InvalidArgument;
                 seen[t.prop] = true;
+                if (t.prop == abi.motion_frame) {
+                    // Only a flip book has frames, and one that shows nothing none to show.
+                    if (src.content != abi.motion_content_frames) return error.InvalidArgument;
+                    if (content != abi.motion_content_frames) continue;
+                }
+                kept += 1;
                 if (t.constant()) continue;
                 for ((old orelse continue).tracks) |*o| {
                     if (o.prop != t.prop or o.constant() or o.shape != t.shape) continue;
@@ -655,7 +827,7 @@ pub const Manager = struct {
                 }
             }
             if (seen[abi.motion_scale] and (seen[abi.motion_scale_x] or seen[abi.motion_scale_y])) return error.InvalidArgument;
-            next[i].tracks = tracks;
+            next[i].tracks = tracks[0..kept];
         }
 
         self.releasePending(gpa);
@@ -681,7 +853,7 @@ pub const Manager = struct {
         for ([_][]const Layer{ next, self.pending }) |list| {
             for (list) |l| {
                 const s = l.sprite orelse continue;
-                if (s.id != src.sprite_id or s.width != w or s.height != h) continue;
+                if (s.grid.count != 0 or s.id != src.sprite_id or s.width != w or s.height != h) continue;
                 if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
                     s.refs += 1;
                     return s;
@@ -699,6 +871,91 @@ pub const Manager = struct {
         };
         s.* = .{ .id = src.sprite_id, .version = src.sprite_version, .width = w, .height = h, .sum = sum, .pix = pix, .refs = 1 };
         self.sprites_copied += 1;
+        return s;
+    }
+
+    /// Returns the referenced flip book of `src`'s frames, sharing the one a layer in `next` or
+    /// one still pending already holds: of the same name for keyed frames, whose pixels are then
+    /// not read, or of the same pixels. A book is the one image of its frames in the layer's
+    /// color, as an IOSurface: what its layers show is all that is kept of it.
+    fn ownFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+        const w = src.sprite_width;
+        const h = src.sprite_height;
+        const n = src.sprite_stride;
+        const grid = Grid.of(w, h, n) orelse return error.InvalidArgument;
+        const keyed = src.sprite_id != 0;
+        const tint = tintOf(src.color);
+        const row: usize = @as(usize, w) * 4;
+        // Every frame has its pixels, in rows wide enough, or none is read.
+        const frames: ?[]const abi.MotionFrame = blk: {
+            const given: [*]const abi.MotionFrame = @ptrCast(@alignCast(src.sprite orelse break :blk null));
+            for (given[0..n]) |fr| {
+                if (fr.pixels == null or fr.stride < row) break :blk null;
+            }
+            break :blk given[0..n];
+        };
+        var sum: u64 = 0;
+        if (!keyed) {
+            var hasher = std.hash.Wyhash.init(0x67676678);
+            for (frames orelse return error.InvalidArgument) |fr| {
+                for (0..h) |y| hasher.update(fr.pixels.?[y * @as(usize, fr.stride) ..][0..row]);
+            }
+            sum = hasher.final();
+            self.sprites_hashed += 1;
+        }
+        for ([_][]const Layer{ next, self.pending }) |list| {
+            for (list) |l| {
+                const s = l.sprite orelse continue;
+                if (s.id != src.sprite_id or !std.meta.eql(s.grid, grid) or !std.mem.eql(u8, &s.color, &tint)) continue;
+                if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
+                    s.refs += 1;
+                    return s;
+                }
+            }
+        }
+        const from = frames orelse return error.InvalidArgument;
+        const aw: usize = grid.width();
+        const ah: usize = grid.height();
+        const pix = gpa.alloc(u8, aw * ah * 4) catch return error.OutOfMemory;
+        defer gpa.free(pix);
+        @memset(pix, 0);
+        const cell_row = row + 8;
+        for (from, 0..) |fr, i| {
+            const at = grid.origin(@intCast(i));
+            for (0..h) |y| {
+                const line = fr.pixels.?[y * @as(usize, fr.stride) ..][0..row];
+                // The frame's row, with its first and last pixels again on either side.
+                const out = pix[((at.y + y) * aw + at.x - 1) * 4 ..][0..cell_row];
+                @memcpy(out[4..][0..row], line);
+                @memcpy(out[0..4], line[0..4]);
+                @memcpy(out[4 + row ..][0..4], line[row - 4 ..][0..4]);
+            }
+            // The rows above and below repeat the first and the last, corners included.
+            const first = (at.y * aw + at.x - 1) * 4;
+            const last = ((at.y + h - 1) * aw + at.x - 1) * 4;
+            @memcpy(pix[first - aw * 4 ..][0..cell_row], pix[first..][0..cell_row]);
+            @memcpy(pix[last + aw * 4 ..][0..cell_row], pix[last..][0..cell_row]);
+        }
+        // The color space is the swap chain's when the book is shown.
+        const surface = tintedSurface(pix, grid.width(), grid.height(), tint, 1) orelse return error.OutOfMemory;
+        const s = gpa.create(Sprite) catch {
+            cf.release(surface);
+            return error.OutOfMemory;
+        };
+        s.* = .{
+            .id = src.sprite_id,
+            .version = src.sprite_version,
+            .width = grid.width(),
+            .height = grid.height(),
+            .sum = sum,
+            .pix = &.{},
+            .refs = 1,
+            .grid = grid,
+            .surface = surface,
+            .color = tint,
+        };
+        self.sprites_copied += 1;
+        self.sprites_built += 1;
         return s;
     }
 
@@ -763,10 +1020,6 @@ pub const Manager = struct {
 
     /// Returns a +1 IOSurface of `sprite` multiplied by `key.color`, from the cache when the
     /// sprite is keyed, or null when none can be made. The caller releases it.
-    ///
-    /// A layer shows an IOSurface as the window server has it, which matches its colors to the
-    /// display on the GPU. A CGImage it would first draw again in this process, to convert its
-    /// colors on the CPU, and keep two copies more of.
     fn surfaceForSprite(self: *Manager, gpa: Allocator, key: SpriteKey, sprite: *const Sprite, color_space: u32) iosurface.IOSurfaceRef {
         const cff = cf.ensureLoaded() orelse return null;
         if (key.sprite_id != 0) {
@@ -777,46 +1030,7 @@ pub const Manager = struct {
                 return cff.cf_retain(e.surface);
             }
         }
-        const w: usize = sprite.width;
-        const h: usize = sprite.height;
-        if (w == 0 or h == 0) return null;
-        const surface = iosurface.createBGRA(sprite.width, sprite.height, color_space) orelse return null;
-        const px = iosurface.lock(surface) orelse {
-            cff.cf_release(surface);
-            return null;
-        };
-        if (px.stride < w * 4) {
-            iosurface.unlock(surface);
-            cff.cf_release(surface);
-            return null;
-        }
-        // Premultiplied BGRA of the sprite multiplied by the tint: a white premultiplied mask
-        // (r==g==b==a) comes out as the tint by its alpha, and a colored sprite keeps its own
-        // colors.
-        const tr: u32 = key.color[0];
-        const tg: u32 = key.color[1];
-        const tb: u32 = key.color[2];
-        const ta: u32 = key.color[3];
-        for (0..h) |y| {
-            const src = sprite.pix[y * w * 4 ..][0 .. w * 4];
-            const dst = px.base[y * px.stride ..][0 .. w * 4];
-            var i: usize = 0;
-            while (i < w * 4) : (i += 4) {
-                const sa: u32 = src[i + 3];
-                if (sa == 0 or ta == 0) {
-                    dst[i..][0..4].* = .{ 0, 0, 0, 0 };
-                    continue;
-                }
-                const sr: u32 = src[i + 0];
-                const sg: u32 = src[i + 1];
-                const sb: u32 = src[i + 2];
-                dst[i + 0] = @intCast((sb * tb * ta + 32512) / 65025);
-                dst[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
-                dst[i + 2] = @intCast((sr * tr * ta + 32512) / 65025);
-                dst[i + 3] = @intCast((sa * ta + 127) / 255);
-            }
-        }
-        iosurface.unlock(surface);
+        const surface = tintedSurface(sprite.pix, sprite.width, sprite.height, key.color, color_space) orelse return null;
         self.sprites_built += 1;
         if (key.sprite_id != 0) {
             if (self.sprite_cache.items.len >= max_cached_sprites) self.evictLeastRecentlyUsed();
@@ -1010,21 +1224,41 @@ pub const Manager = struct {
                 },
                 abi.motion_content_sprite => {
                     const sp = l.sprite.?;
-                    const untinted = std.mem.eql(u8, &l.color, &.{ 0, 0, 0, 0 });
                     ck.sprite = .{
                         .sprite_id = sp.id,
                         .version = sp.version,
                         .width = sp.width,
                         .height = sp.height,
-                        .color = if (untinted) .{ 255, 255, 255, 255 } else l.color,
+                        .color = tintOf(l.color),
                     };
                     if (sp.id == 0) ck.sprite_sum = sp.sum;
+                },
+                abi.motion_content_frames => {
+                    const sp = l.sprite.?;
+                    ck.sprite = .{
+                        .sprite_id = sp.id,
+                        .version = sp.version,
+                        .width = sp.grid.w,
+                        .height = sp.grid.h,
+                        .color = sp.color,
+                        .frames = sp.grid.count,
+                    };
+                    if (sp.id == 0) ck.sprite_sum = sp.sum;
+                    // The layer shows the book's own image, and holds it while it does.
+                    ck.book = @intFromPtr(sp.surface);
                 },
                 else => {},
             }
             if (s.content == null or !std.meta.eql(s.content.?, ck)) {
                 const set_contents = objc.get().sels.setContents;
                 switch (l.content) {
+                    abi.motion_content_frames => {
+                        const surface = l.sprite.?.surface;
+                        iosurface.setColorSpace(surface, color_space);
+                        msg(void, s.content_layer, r.setBackgroundColor, .{@as(CGColorRef, null)});
+                        msg(void, s.content_layer, r.setCornerRadius, .{@as(f64, 0)});
+                        msg(void, s.content_layer, set_contents, .{@as(?*anyopaque, surface)});
+                    },
                     abi.motion_content_sprite => {
                         const surface = self.surfaceForSprite(gpa, ck.sprite, l.sprite.?, color_space);
                         msg(void, s.content_layer, r.setBackgroundColor, .{@as(CGColorRef, null)});
@@ -1070,7 +1304,9 @@ pub const Manager = struct {
     fn applyTracks(self: *Manager, gpa: Allocator, r: *const Runtime, s: *Slot, l: *const Layer, sx: f64, sy: f64) void {
         var want: [prop_count]?*const Track = @splat(null);
         for (l.tracks) |*t| want[t.prop] = t;
+        self.applyFrame(gpa, r, s, l, want[abi.motion_frame]);
         for (&s.tracks, want, 0..) |*cur, wanted, p| {
+            if (p == abi.motion_frame) continue;
             // A translation is in pixels, the layer's in points.
             const unit: f64 = switch (p) {
                 abi.motion_translate_x => sx,
@@ -1112,10 +1348,90 @@ pub const Manager = struct {
             self.animations_set += 1;
         }
     }
+
+    /// Makes `s`'s content layer show the frame of `l`'s flip book that `track` says, or the
+    /// first with no track: the part of the one image that the frame is. A layer of anything
+    /// else shows the whole of what it has.
+    fn applyFrame(self: *Manager, gpa: Allocator, r: *const Runtime, s: *Slot, l: *const Layer, track: ?*const Track) void {
+        const p = abi.motion_frame;
+        const cur = &s.tracks[p];
+        const flips = l.content == abi.motion_content_frames;
+        const grid: Grid = if (flips) l.sprite.?.grid else .{};
+        const same_grid = std.meta.eql(s.frame_grid, grid);
+        if (flips) if (track) |t| if (!t.constant()) {
+            switch (cur.*) {
+                .animated => |have| if (same_grid and have.shape == t.shape and have.begin == t.begin) return,
+                else => {},
+            }
+            // Out of memory, the frames are tried again when the layers are next set.
+            const anim = buildFrameAnimation(gpa, r, t, grid) orelse return;
+            // At rest, before a track that does not hold begins and after it ends, the first
+            // frame shows.
+            msg(void, s.content_layer, r.setContentsRect, .{grid.rect(0)});
+            msg(void, s.content_layer, r.addAnimation_forKey, .{ anim, r.anim_keys[p] });
+            cur.* = .{ .animated = .{ .shape = t.shape, .begin = t.begin, .unit = 1 } };
+            s.frame_grid = grid;
+            self.animations_set += 1;
+            return;
+        };
+        const held: ?f64 = if (flips) if (track) |t| @floatFromInt(frameOf(t.values[0])) else null else null;
+        switch (cur.*) {
+            .at_rest => if (same_grid and held == null) return,
+            .constant => |have| if (same_grid and held != null and held.? == have) return,
+            .animated => msg(void, s.content_layer, r.removeAnimationForKey, .{r.anim_keys[p]}),
+        }
+        msg(void, s.content_layer, r.setContentsRect, .{grid.rect(@intFromFloat(held orelse 0))});
+        s.frame_grid = grid;
+        if (held) |v| {
+            cur.* = .{ .constant = v };
+            self.constants_set += 1;
+        } else {
+            cur.* = .at_rest;
+        }
+    }
 };
 
 inline fn f(v: i32) f64 {
     return @floatFromInt(v);
+}
+
+/// An autoreleased animation of `t`, a track of `abi.motion_frame` whose values are the frames a
+/// pass shows and whose times are when each begins to: an animation that jumps from each part of
+/// the image to the next. Null out of memory.
+fn buildFrameAnimation(gpa: Allocator, r: *const Runtime, t: *const Track, grid: Grid) ?Id {
+    // The last value is the one before it over again, at the end of the pass: Core Animation
+    // takes one time more than values for an animation that jumps.
+    const n = t.values.len;
+    const ids = gpa.alloc(Id, 2 * n) catch return null;
+    defer gpa.free(ids);
+    const values = ids[0 .. n - 1];
+    const times = ids[n..];
+    for (values, t.values[0 .. n - 1]) |*v, frame| {
+        v.* = msg(Id, r.NSValue, r.valueWithRect, .{grid.rect(frameOf(frame))});
+    }
+    for (times, t.times) |*at, time| at.* = number(r, time);
+
+    const anim = msg(Id, r.CAKeyframeAnimation, r.animationWithKeyPath, .{r.key_paths[t.prop]});
+    if (anim == null) return null;
+    msg(void, anim, r.setValues, .{array(r, values)});
+    msg(void, anim, r.setKeyTimes, .{array(r, times)});
+    msg(void, anim, r.setCalculationMode, .{r.calculation_discrete});
+    setTiming(r, anim, t);
+    return anim;
+}
+
+/// Gives `anim` `t`'s duration, start, passes and what it does before and after them.
+fn setTiming(r: *const Runtime, anim: Id, t: *const Track) void {
+    msg(void, anim, r.setDuration, .{t.duration});
+    msg(void, anim, r.setBeginTime, .{t.begin});
+    // With autoreverses, Core Animation counts a pass there and back as one.
+    const passes = if (t.alternate) t.repeat / 2 else t.repeat;
+    msg(void, anim, r.setAutoreverses, .{@as(u8, @intFromBool(t.alternate))});
+    msg(void, anim, r.setRepeatCount, .{@as(f32, @floatCast(@min(passes, @as(f64, std.math.floatMax(f32)))))});
+    msg(void, anim, r.setFillMode, .{if (t.hold) r.fill_mode_both else r.fill_mode_removed});
+    // An animation that ended stays, to no effect unless it holds: the layer is not told, and
+    // would otherwise take the track for one it never had.
+    msg(void, anim, r.setRemovedOnCompletion, .{@as(u8, 0)});
 }
 
 /// An autoreleased CALayer.
@@ -1201,16 +1517,7 @@ fn buildAnimation(gpa: Allocator, r: *const Runtime, t: *const Track, unit: f64)
     msg(void, anim, r.setValues, .{array(r, values[0..n])});
     msg(void, anim, r.setKeyTimes, .{array(r, times[0..n])});
     msg(void, anim, r.setTimingFunctions, .{array(r, eases[0 .. n - 1])});
-    msg(void, anim, r.setDuration, .{t.duration});
-    msg(void, anim, r.setBeginTime, .{t.begin});
-    // With autoreverses, Core Animation counts a pass there and back as one.
-    const passes = if (t.alternate) t.repeat / 2 else t.repeat;
-    msg(void, anim, r.setAutoreverses, .{@as(u8, @intFromBool(t.alternate))});
-    msg(void, anim, r.setRepeatCount, .{@as(f32, @floatCast(@min(passes, @as(f64, std.math.floatMax(f32)))))});
-    msg(void, anim, r.setFillMode, .{if (t.hold) r.fill_mode_both else r.fill_mode_removed});
-    // An animation that ended stays, to no effect unless it holds: the layer is not told, and
-    // would otherwise take the track for one it never had.
-    msg(void, anim, r.setRemovedOnCompletion, .{@as(u8, 0)});
+    setTiming(r, anim, t);
     return anim;
 }
 
@@ -1727,6 +2034,422 @@ test "a sprite is shown as an IOSurface of its pixels, tinted, in the swap chain
     }
 }
 
+test "the frames of a flip book lie in the squarest grid that is not higher than wide" {
+    const cases = [_]struct { w: u32, h: u32, n: u32, cols: u32 = 0, rows: u32 = 0 }{
+        .{ .w = 2, .h = 2, .n = 1, .cols = 1, .rows = 1 },
+        // 100 frames of 130 by 50: 7 columns of 132 are 924 wide, 15 rows of 52 are 780 high.
+        .{ .w = 130, .h = 50, .n = 100, .cols = 7, .rows = 15 },
+        .{ .w = 1, .h = 98, .n = 5, .cols = 5, .rows = 1 },
+        .{ .w = 98, .h = 1, .n = 5, .cols = 1, .rows = 5 },
+        .{ .w = 3, .h = 2, .n = 5, .cols = 3, .rows = 2 },
+        // Too high in the squarest grid, they take the columns there are.
+        .{ .w = 4094, .h = 1022, .n = 16, .cols = 2, .rows = 8 },
+        .{ .w = 4094, .h = 1022, .n = 17 },
+        .{ .w = abi.motion_max_frames_side - 1, .h = 1, .n = 1 },
+        .{ .w = 1, .h = abi.motion_max_frames_side - 1, .n = 1 },
+        .{ .w = 0, .h = 4, .n = 1 },
+        .{ .w = 4, .h = 4, .n = 0 },
+        .{ .w = 1, .h = 1, .n = abi.motion_max_frames + 1 },
+        .{ .w = std.math.maxInt(u32), .h = std.math.maxInt(u32), .n = abi.motion_max_frames },
+    };
+    for (cases) |c| {
+        const g = Grid.of(c.w, c.h, c.n) orelse {
+            try std.testing.expectEqual(@as(u32, 0), c.cols);
+            continue;
+        };
+        try std.testing.expectEqual(c.cols, g.cols);
+        try std.testing.expectEqual(c.rows, g.rows);
+        try std.testing.expectEqual(c.cols * (c.w + 2), g.width());
+        try std.testing.expectEqual(c.rows * (c.h + 2), g.height());
+        // A frame after the last is the last.
+        const last = g.origin(c.n - 1);
+        try std.testing.expectEqual(((c.n - 1) % c.cols) * (c.w + 2) + 1, last.x);
+        try std.testing.expectEqual(((c.n - 1) / c.cols) * (c.h + 2) + 1, last.y);
+        try std.testing.expectEqual(last, g.origin(c.n + 3));
+    }
+    // No flip book shows the whole of what the layer has.
+    const whole = (Grid{}).rect(0);
+    try std.testing.expectEqual(@as(f64, 0), whole.origin.x);
+    try std.testing.expectEqual(@as(f64, 1), whole.size.width);
+    try std.testing.expectEqual(@as(f64, 1), whole.size.height);
+}
+
+/// The parts of `layer`'s `contentsRect`, read one by one: reading it whole would need
+/// `objc_msgSend_stret` on x86_64.
+fn contentsRectOf(r: *const Runtime, layer: Id) [4]f64 {
+    return .{
+        layerNumber(r, layer, objc.nsStringFromSlice("contentsRect.origin.x")),
+        layerNumber(r, layer, objc.nsStringFromSlice("contentsRect.origin.y")),
+        layerNumber(r, layer, objc.nsStringFromSlice("contentsRect.size.width")),
+        layerNumber(r, layer, objc.nsStringFromSlice("contentsRect.size.height")),
+    };
+}
+
+fn expectRect(want: CGRect, got: [4]f64) !void {
+    try std.testing.expectApproxEqAbs(want.origin.x, got[0], 1e-9);
+    try std.testing.expectApproxEqAbs(want.origin.y, got[1], 1e-9);
+    try std.testing.expectApproxEqAbs(want.size.width, got[2], 1e-9);
+    try std.testing.expectApproxEqAbs(want.size.height, got[3], 1e-9);
+}
+
+test "a flip book's frames are kept in one image, and its layer shows the part a track says" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+    const r = runtime.get().?;
+    const sel = objc.get().sel_registerName;
+
+    // Five frames of 3 by 2 pixels in rows 16 bytes apart, of which the last 4 are not the
+    // frame's. Each pixel says its frame and where in it it is.
+    const w = 3;
+    const h = 2;
+    const n = 5;
+    var pixels: [n][h * 16]u8 = undefined;
+    var frames: [n]abi.MotionFrame = undefined;
+    for (&pixels, &frames, 0..) |*px, *fr, i| {
+        @memset(px, 0x99);
+        for (0..h) |y| {
+            for (0..w) |x| {
+                px[y * 16 + x * 4 ..][0..4].* = .{ @intCast(40 * (i + 1)), @intCast(10 * x), @intCast(10 * y), 255 };
+            }
+        }
+        fr.* = .{ .pixels = px, .stride = 16, .reserved = 0 };
+    }
+    const flip_values = [_]f32{ 0, 1, 2, 3, 4, 4 };
+    const flip_times = [_]f32{ 0, 0.2, 0.4, 0.6, 0.8, 1 };
+    var flip = testTrack(abi.motion_frame, &flip_values);
+    flip.times = &flip_times;
+    const turn = testTrack(abi.motion_rotate, &.{ 0, 1 });
+    var layer = testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, &.{ flip, turn });
+    layer.content = abi.motion_content_frames;
+    layer.color = .{ 0, 0, 0, 0 };
+    layer.sprite_id = 4;
+    layer.sprite_version = 1;
+    layer.sprite = @ptrCast(&frames);
+    layer.sprite_width = w;
+    layer.sprite_height = h;
+    layer.sprite_stride = n;
+
+    var m: Manager = .{};
+    defer m.clear();
+    try m.setPending(gpa, &.{layer});
+    try std.testing.expectEqual(@as(u64, 1), m.sprites_copied);
+    try std.testing.expectEqual(@as(u64, 0), m.sprites_hashed);
+
+    // The one image: three frames by two, every frame where the grid says with its edge again
+    // around it, and nothing where no frame is. It is kept as what the layer will show, an
+    // IOSurface of BGRA, and nowhere else.
+    const book = m.pending[0].sprite.?;
+    const grid = book.grid;
+    try std.testing.expectEqual(Grid{ .count = n, .cols = 3, .rows = 2, .w = w, .h = h }, grid);
+    try std.testing.expectEqual(@as(u32, 15), book.width);
+    try std.testing.expectEqual(@as(u32, 8), book.height);
+    try std.testing.expectEqual(@as(usize, 0), book.pix.len);
+    try std.testing.expect(book.surface != null);
+    const book_px = iosurface.lock(book.surface).?;
+    for (0..n) |i| {
+        const at = grid.origin(@intCast(i));
+        var y: i32 = -1;
+        while (y <= h) : (y += 1) {
+            var x: i32 = -1;
+            while (x <= w) : (x += 1) {
+                const px: usize = @intCast(@as(i32, @intCast(at.x)) + x);
+                const py: usize = @intCast(@as(i32, @intCast(at.y)) + y);
+                const want = [4]u8{ @intCast(10 * std.math.clamp(y, 0, h - 1)), @intCast(10 * std.math.clamp(x, 0, w - 1)), @intCast(40 * (i + 1)), 255 };
+                try std.testing.expectEqualSlices(u8, &want, book_px.base[py * book_px.stride + px * 4 ..][0..4]);
+            }
+        }
+    }
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, book_px.base[5 * book_px.stride + 11 * 4 ..][0..4]);
+    iosurface.unlock(book.surface);
+
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(u64, 1), m.sprites_built);
+    const s = m.slots.items[0];
+    // The layer shows the book's own image, in the swap chain's color space.
+    try std.testing.expect(msg(?*anyopaque, s.content_layer, sel("contents"), .{}) == book.surface);
+    // Under the animation the layer's own value is the first frame, for a track that does not
+    // hold to show before and after.
+    try expectRect(grid.rect(0), contentsRectOf(r, s.content_layer));
+    const anim = msg(Id, s.content_layer, r.animationForKey, .{r.anim_keys[abi.motion_frame]});
+    try std.testing.expect(anim != null);
+    const mode = msg(Id, anim, sel("calculationMode"), .{});
+    try std.testing.expect(msg(u8, mode, sel("isEqualToString:"), .{r.calculation_discrete}) != 0);
+    // One time more than frames: the last is the end of the pass.
+    try std.testing.expectEqual(@as(usize, n), msg(usize, msg(Id, anim, sel("values"), .{}), sel("count"), .{}));
+    try std.testing.expectEqual(@as(usize, n + 1), msg(usize, msg(Id, anim, sel("keyTimes"), .{}), sel("count"), .{}));
+    try std.testing.expect(msg(Id, s.content_layer, r.animationForKey, .{r.anim_keys[abi.motion_rotate]}) != null);
+
+    // Given again under the same name, its pixels need not be there: nothing is read, copied
+    // or made again.
+    const animated = m.animations_set;
+    const contents = m.contents_set;
+    var again = layer;
+    again.sprite = null;
+    again.frame.x0 += 7;
+    again.frame.x1 += 7;
+    try m.setPending(gpa, &.{again});
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(u64, 1), m.sprites_copied);
+    try std.testing.expectEqual(@as(u64, 1), m.sprites_built);
+    try std.testing.expectEqual(animated, m.animations_set);
+    try std.testing.expectEqual(contents, m.contents_set);
+    // A name not given before has to come with its pixels.
+    again.sprite_version = 2;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{again}));
+    again.sprite = @ptrCast(&frames);
+    try m.setPending(gpa, &.{again});
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(u64, 2), m.sprites_copied);
+    try std.testing.expectEqual(@as(u64, 2), m.sprites_built);
+    try std.testing.expectEqual(animated, m.animations_set);
+
+    // A track of one frame is no animation: the layer shows that part. A frame beyond the last
+    // is the last.
+    for ([_]f32{ 3, 3.7, 99 }, [_]u32{ 3, 3, 4 }) |value, frame| {
+        var held = layer;
+        const one = testTrack(abi.motion_frame, &.{value});
+        held.tracks = @ptrCast(&one);
+        held.track_count = 1;
+        try m.setPending(gpa, &.{held});
+        testApply(&m, host);
+        try expectRect(grid.rect(frame), contentsRectOf(r, m.slots.items[0].content_layer));
+        try std.testing.expect(msg(Id, m.slots.items[0].content_layer, r.animationForKey, .{r.anim_keys[abi.motion_frame]}) == null);
+    }
+    // With no track the first frame shows.
+    var still = layer;
+    still.track_count = 0;
+    try m.setPending(gpa, &.{still});
+    testApply(&m, host);
+    try expectRect(grid.rect(0), contentsRectOf(r, m.slots.items[0].content_layer));
+
+    // A sprite on the layer that showed a flip book shows whole.
+    try m.setPending(gpa, &.{layer});
+    testApply(&m, host);
+    var sprite = layer;
+    sprite.track_count = 0;
+    sprite.content = abi.motion_content_sprite;
+    sprite.sprite = &pixels[0];
+    sprite.sprite_stride = 16;
+    try m.setPending(gpa, &.{sprite});
+    testApply(&m, host);
+    try expectRect((Grid{}).rect(0), contentsRectOf(r, m.slots.items[0].content_layer));
+    try std.testing.expect(msg(Id, m.slots.items[0].content_layer, r.animationForKey, .{r.anim_keys[abi.motion_frame]}) == null);
+    // A sprite named as a flip book, and as large as the book's one image, is not that image,
+    // nor is the book then the sprite.
+    try m.setPending(gpa, &.{layer});
+    var named_alike = sprite;
+    var image_sized: [8 * 60]u8 = @splat(0x55);
+    named_alike.sprite = &image_sized;
+    named_alike.sprite_width = 15;
+    named_alike.sprite_height = 8;
+    named_alike.sprite_stride = 60;
+    const copied_before = m.sprites_copied;
+    try m.setPending(gpa, &.{named_alike});
+    try std.testing.expectEqual(copied_before + 1, m.sprites_copied);
+    try std.testing.expect(m.pending[0].sprite.?.grid.count == 0);
+    try m.setPending(gpa, &.{layer});
+    try std.testing.expectEqual(copied_before + 2, m.sprites_copied);
+    try std.testing.expect(m.pending[0].sprite.?.grid.count == n);
+
+    // Frames of another size lie otherwise in their image: the same track is then another
+    // animation, and one frame held another part.
+    testApply(&m, host);
+    var wide_pixels: [h * 24]u8 = @splat(0x33);
+    var wide_frames: [n]abi.MotionFrame = @splat(.{ .pixels = &wide_pixels, .stride = 24, .reserved = 0 });
+    var wider = layer;
+    wider.sprite_version = 3;
+    wider.sprite = @ptrCast(&wide_frames);
+    wider.sprite_width = 2 * w;
+    const wide_grid = Grid.of(2 * w, h, n).?;
+    const animated_before = m.animations_set;
+    try m.setPending(gpa, &.{wider});
+    testApply(&m, host);
+    try std.testing.expectEqual(animated_before + 1, m.animations_set);
+    wider.track_count = 0;
+    try m.setPending(gpa, &.{wider});
+    testApply(&m, host);
+    try expectRect(wide_grid.rect(0), contentsRectOf(r, m.slots.items[0].content_layer));
+    try m.setPending(gpa, &.{still});
+    testApply(&m, host);
+    try expectRect(grid.rect(0), contentsRectOf(r, m.slots.items[0].content_layer));
+
+    // With no name the pixels name the frames: the same from other memory are the same book.
+    var unnamed = layer;
+    unnamed.sprite_id = 0;
+    unnamed.sprite_version = 0;
+    try m.setPending(gpa, &.{unnamed});
+    const copied = m.sprites_copied;
+    var other_pixels = pixels;
+    var other: [n]abi.MotionFrame = undefined;
+    for (&other, &other_pixels) |*fr, *px| fr.* = .{ .pixels = px, .stride = 16, .reserved = 0 };
+    unnamed.sprite = @ptrCast(&other);
+    try m.setPending(gpa, &.{unnamed});
+    try std.testing.expectEqual(copied, m.sprites_copied);
+    // What is between a frame's rows is not the frame's.
+    other_pixels[4][12] ^= 0xff;
+    try m.setPending(gpa, &.{unnamed});
+    try std.testing.expectEqual(copied, m.sprites_copied);
+    other_pixels[4][5] ^= 0xff;
+    try m.setPending(gpa, &.{unnamed});
+    try std.testing.expectEqual(copied + 1, m.sprites_copied);
+
+    // In another color a book is another image, the frames' pixels by the color, and in one
+    // color one image. With no color it is as it was given.
+    try m.setPending(gpa, &.{layer});
+    const plain = m.pending[0].sprite.?;
+    const colored_before = m.sprites_copied;
+    var red = layer;
+    red.color = .{ 255, 0, 0, 128 };
+    var red_too = red;
+    red_too.id = 2;
+    var white = layer;
+    white.id = 3;
+    white.color = .{ 255, 255, 255, 255 };
+    try m.setPending(gpa, &.{ red, red_too, white });
+    try std.testing.expectEqual(colored_before + 1, m.sprites_copied);
+    try std.testing.expect(m.pending[0].sprite.? == m.pending[1].sprite.?);
+    try std.testing.expect(m.pending[0].sprite.? != m.pending[2].sprite.?);
+    try std.testing.expect(m.pending[2].sprite.? == plain);
+    {
+        const red_book = m.pending[0].sprite.?;
+        const red_px = iosurface.lock(red_book.surface).?;
+        defer iosurface.unlock(red_book.surface);
+        // The second pixel of the first frame is (40, 10, 0, 255): BGRA by red at half.
+        const at = grid.origin(0);
+        try std.testing.expectEqualSlices(u8, &.{ 0, 0, 20, 128 }, red_px.base[at.y * red_px.stride + (at.x + 1) * 4 ..][0..4]);
+    }
+    // The layer shows the image of its color, and each is tagged with the swap chain's color
+    // space when it is shown: Display P3 here.
+    {
+        const io = iosurface.ensureLoaded().?;
+        var io_lib = io.lib_iosurface;
+        var cf_lib = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return error.SkipZigTest;
+        const copyValue = io_lib.lookup(*const fn (iosurface.IOSurfaceRef, cf.CFStringRef) callconv(.c) ?*anyopaque, "IOSurfaceCopyValue").?;
+        const equal = cf_lib.lookup(*const fn (?*const anyopaque, ?*const anyopaque) callconv(.c) u8, "CFEqual").?;
+        ca.Transaction.begin();
+        ca.Transaction.setDisableActions(true);
+        m.apply(host.id, 800, 600, 2);
+        ca.Transaction.commit();
+        for (m.slots.items, m.pending) |slot, l| {
+            const shown = msg(?*anyopaque, slot.content_layer, sel("contents"), .{});
+            try std.testing.expect(shown == l.sprite.?.surface);
+            const name = copyValue(shown, io.k_color_space);
+            try std.testing.expect(name != null);
+            defer cf.release(name);
+            try std.testing.expect(equal(name, cf.colorSpaceName(2)) != 0);
+            try std.testing.expect(equal(name, cf.colorSpaceName(1)) == 0);
+        }
+    }
+
+    // A book that left the list and comes back under its name is made again, and the layer
+    // shows the one that is kept: the one it showed before is not held on to.
+    try m.setPending(gpa, &.{still});
+    testApply(&m, host);
+    const shown_before = msg(?*anyopaque, m.slots.items[0].content_layer, sel("contents"), .{});
+    try std.testing.expect(shown_before == m.pending[0].sprite.?.surface);
+    var gone = still;
+    gone.content = abi.motion_content_none;
+    try m.setPending(gpa, &.{gone});
+    try m.setPending(gpa, &.{still});
+    testApply(&m, host);
+    try std.testing.expect(msg(?*anyopaque, m.slots.items[0].content_layer, sel("contents"), .{}) == m.pending[0].sprite.?.surface);
+
+    // Frames of another size under a name are not the book that has it.
+    {
+        try m.setPending(gpa, &.{still});
+        const named = m.pending[0].sprite.?;
+        var tall_pixels: [2 * h * 16]u8 = @splat(0x44);
+        var tall_frames: [n]abi.MotionFrame = @splat(.{ .pixels = &tall_pixels, .stride = 16, .reserved = 0 });
+        var taller = still;
+        taller.sprite = @ptrCast(&tall_frames);
+        taller.sprite_height = 2 * h;
+        const before = m.sprites_copied;
+        try m.setPending(gpa, &.{taller});
+        try std.testing.expectEqual(before + 1, m.sprites_copied);
+        try std.testing.expect(m.pending[0].sprite.? != named);
+        try std.testing.expectEqual(@as(u32, 2 * h), m.pending[0].sprite.?.grid.h);
+    }
+
+    // A book is held by the pending layers that show it, and let go with the last of them.
+    {
+        var cf_lib = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return error.SkipZigTest;
+        const retainCount = cf_lib.lookup(*const fn (?*const anyopaque) callconv(.c) isize, "CFGetRetainCount").?;
+        var fresh: Manager = .{};
+        defer fresh.clear();
+        var second = layer;
+        second.id = 2;
+        try fresh.setPending(gpa, &.{ layer, second });
+        const held = fresh.pending[0].sprite.?;
+        try std.testing.expect(fresh.pending[1].sprite.? == held);
+        try std.testing.expectEqual(@as(u32, 2), held.refs);
+        const surface = held.surface;
+        try std.testing.expectEqual(@as(isize, 1), retainCount(surface));
+        // Another reference keeps the image to look at when the layers are gone.
+        _ = cf.ensureLoaded().?.cf_retain(surface);
+        defer cf.release(surface);
+        try fresh.setPending(gpa, &.{layer});
+        try std.testing.expectEqual(@as(isize, 2), retainCount(surface));
+        try fresh.setPending(gpa, &.{});
+        try std.testing.expectEqual(@as(isize, 1), retainCount(surface));
+    }
+
+    // Frames of no size show nothing, and their track is not kept: the turn is.
+    var none = layer;
+    none.sprite_width = 0;
+    try m.setPending(gpa, &.{none});
+    try std.testing.expectEqual(abi.motion_content_none, m.pending[0].content);
+    try std.testing.expect(m.pending[0].sprite == null);
+    try std.testing.expectEqual(@as(usize, 1), m.pending[0].tracks.len);
+    try std.testing.expectEqual(abi.motion_rotate, m.pending[0].tracks[0].prop);
+
+    // What is not a flip book is refused, and what was pending stays.
+    var bad = layer;
+    bad.sprite_stride = 0;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    bad.sprite_stride = abi.motion_max_frames + 1;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    // Not even of frames that have no size.
+    bad.sprite_height = 0;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    bad.sprite_stride = 0;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    // Frames too large for one image.
+    bad = layer;
+    bad.sprite_version = 9;
+    bad.sprite_width = abi.motion_max_frames_side;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    // A frame without pixels, or with rows too narrow.
+    var broken = frames;
+    broken[3].pixels = null;
+    bad = layer;
+    bad.sprite_version = 9;
+    bad.sprite = @ptrCast(&broken);
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    broken = frames;
+    broken[1].stride = 8;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    // A track of frames with an easing: it jumps.
+    var eased = flip;
+    const eases: [5]abi.MotionEase = @splat(.{ .kind = abi.motion_ease_linear, .x1 = 0, .y1 = 0, .x2 = 0, .y2 = 0 });
+    eased.eases = &eases;
+    bad = layer;
+    bad.tracks = @ptrCast(&eased);
+    bad.track_count = 1;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    // A track of frames on what has none.
+    bad = sprite;
+    bad.tracks = @ptrCast(&flip);
+    bad.track_count = 1;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{bad}));
+    var rect = testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 30, .y1 = 20 }, &.{flip});
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &.{rect}));
+    rect.track_count = 0;
+    try std.testing.expectEqual(abi.motion_content_none, m.pending[0].content);
+}
+
 test "a keyed sprite's pixels are read once for a name" {
     const gpa = std.testing.allocator;
     const host = testHost() orelse return error.SkipZigTest;
@@ -2124,7 +2847,7 @@ test "a surface on the swap chain takes loops, one on a CAMetalLayer or disposed
             try std.testing.expectError(error.Unsupported, be.surfaceSetLoops(surface, &loops));
         }
         const layers = [_]abi.MotionLayer{testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 }, &.{})};
-        try std.testing.expectEqual(if (chained) abi.motion_caps_tracks | abi.motion_caps_commit_now else @as(u32, 0), be.surfaceMotionCaps(surface));
+        try std.testing.expectEqual(if (chained) abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames else @as(u32, 0), be.surfaceMotionCaps(surface));
         if (chained) {
             try be.surfaceSetMotionLayers(surface, &layers, true);
             try be.surfaceSetMotionLayers(surface, &layers, false);

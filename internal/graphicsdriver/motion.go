@@ -38,6 +38,12 @@ const (
 	MotionScaleY
 	// MotionRotate turns the layer about its anchor, in radians, clockwise on the screen.
 	MotionRotate
+	// MotionFrame is which of the Frames of a layer of MotionFrames shows: the whole part of
+	// the value, counted from 0, and no less than the first frame nor more than the last. A
+	// track from 0 to the number of frames shows each for as long as the others. Its values
+	// are gone between at a constant rate or by MotionStep: it has no MotionBezier. Only a
+	// layer of MotionFrames has one.
+	MotionFrame
 
 	motionPropertyCount
 )
@@ -45,7 +51,8 @@ const (
 // MotionPropertyCount is the number of MotionProperty values.
 const MotionPropertyCount = int(motionPropertyCount)
 
-// Rest returns the value p has with no track: opaque, unmoved, unscaled, unturned.
+// Rest returns the value p has with no track: opaque, unmoved, unscaled, unturned, at the first
+// frame.
 func (p MotionProperty) Rest() float32 {
 	switch p {
 	case MotionOpacity, MotionScale, MotionScaleX, MotionScaleY:
@@ -125,24 +132,36 @@ const (
 	MotionSprite
 	// MotionImage is an image the GPU drew. No driver shows one yet.
 	MotionImage
+	// MotionFrames is Frames' pixels, one frame at a time, tinted with Color: a flip book, for
+	// what no track moves, such as dashes that run along a path. The first frame shows unless
+	// a track of MotionFrame says another.
+	MotionFrames
 )
 
 // MotionContent is what a MotionLayer shows, filling its Frame.
 type MotionContent struct {
 	Kind MotionContentKind
-	// Color fills a MotionRect and tints a MotionSprite: each pixel of the sprite is multiplied
-	// by it. The zero value leaves a sprite as it is.
+	// Color fills a MotionRect and tints a MotionSprite or MotionFrames: each pixel is
+	// multiplied by it. The zero value leaves the pixels as they are.
 	Color color.NRGBA
 	// CornerRadius rounds a MotionRect's corners, in physical pixels.
 	CornerRadius float32
-	// SpriteID and SpriteVersion name Sprite's pixels: a driver keeps the image it made of
-	// them, and does not look at pixels it was given under the same name before. A sprite with
-	// SpriteID 0 is named by its pixels, which are then hashed at every call.
+	// SpriteID and SpriteVersion name Sprite's pixels, or Frames': a driver keeps the image it
+	// made of them, and does not look at pixels it was given under the same name before. With
+	// SpriteID 0 they are named by the pixels, which are then hashed at every call.
 	SpriteID      uint64
 	SpriteVersion uint64
 	// Sprite is premultiplied RGBA. It is copied when it has to be: the caller may change it
 	// as soon as SetMotionLayers returns, under a new SpriteVersion.
 	Sprite *image.RGBA
+	// Frames are the pictures of MotionFrames: premultiplied RGBA images of one size, each of
+	// which fills Frame as a Sprite does. They are copied as Sprite is. A driver keeps them
+	// once, in the one image its layers show, side by side with a pixel around each, for as
+	// long as a layer of the last layers set shows them in that Color: frames that were left
+	// out of a list are read again when they come back. More than MaxMotionFrames, or frames
+	// whose image would be more than MaxMotionFramesSide pixels wide or high (see
+	// MotionFramesGrid), are refused.
+	Frames []*image.RGBA
 }
 
 // MotionLayer is something the system's compositor shows over a surface and moves by itself: a
@@ -193,6 +212,8 @@ type MotionCaps struct {
 	Images bool
 	// CommitNow: MotionNow.
 	CommitNow bool
+	// Frames: MotionFrames content, and tracks of MotionFrame.
+	Frames bool
 }
 
 // MotionSurface is an optional capability for a surface that shows MotionLayers.
@@ -235,6 +256,10 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 			if l.Content.Sprite == nil {
 				return false
 			}
+		case MotionFrames:
+			if !validMotionFrames(l.Content.Frames) {
+				return false
+			}
 		default:
 			return false
 		}
@@ -247,6 +272,19 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 			seen[t.Property] = true
 			if !validMotionTrack(t) {
 				return false
+			}
+			if t.Property == MotionFrame {
+				if l.Content.Kind != MotionFrames {
+					return false
+				}
+				for _, e := range t.Eases {
+					if e.Kind == MotionBezier {
+						return false
+					}
+				}
+				if _, _, ok := MotionFrameKeys(t, len(l.Content.Frames)); !ok {
+					return false
+				}
 			}
 		}
 		if seen[MotionScale] && (seen[MotionScaleX] || seen[MotionScaleY]) {
@@ -295,6 +333,179 @@ func validMotionTrack(t *MotionTrack) bool {
 		}
 	}
 	return true
+}
+
+// validMotionFrames reports whether frames are the pictures of a flip book: some, of one size,
+// that fit in one image.
+func validMotionFrames(frames []*image.RGBA) bool {
+	if len(frames) == 0 || len(frames) > MaxMotionFrames || frames[0] == nil {
+		return false
+	}
+	size := frames[0].Bounds().Size()
+	for _, f := range frames[1:] {
+		if f == nil || f.Bounds().Size() != size {
+			return false
+		}
+	}
+	if size.X <= 0 || size.Y <= 0 {
+		// As a sprite of no pixels, they show nothing.
+		return true
+	}
+	_, ok := MotionFramesGrid(size.X, size.Y, len(frames))
+	return ok
+}
+
+// MaxMotionFrames is the most frames a flip book has.
+const MaxMotionFrames = 4096
+
+// MaxMotionFramesSide is the most pixels, wide or high, of the one image that holds the frames
+// of a flip book.
+const MaxMotionFramesSide = 8192
+
+// MotionFrameGrid is how the frames of a flip book lie in one image: Count frames of W by H
+// pixels in rows of Cols, each with one pixel around it that repeats its edge, so that a frame
+// shown larger or smaller than it is takes nothing from the frames beside it.
+type MotionFrameGrid struct {
+	Count, Cols, Rows int
+	W, H              int
+}
+
+// Size returns the size of the image, in pixels.
+func (g MotionFrameGrid) Size() (w, h int) {
+	return g.Cols * (g.W + 2), g.Rows * (g.H + 2)
+}
+
+// Origin returns where in the image the top left pixel of frame i is. A frame before the first
+// is the first, and one after the last the last.
+func (g MotionFrameGrid) Origin(i int) (x, y int) {
+	i = min(max(i, 0), g.Count-1)
+	return (i%g.Cols)*(g.W+2) + 1, (i/g.Cols)*(g.H+2) + 1
+}
+
+// MotionFramesGrid returns the grid of n frames of w by h pixels: the one of the fewest columns
+// that is no higher than it is wide, or of fewer rows when that is too high. It reports false
+// when there is no frame or more than MaxMotionFrames, a frame has no pixels, or no grid is
+// within MaxMotionFramesSide.
+func MotionFramesGrid(w, h, n int) (MotionFrameGrid, bool) {
+	if w <= 0 || h <= 0 || n <= 0 || n > MaxMotionFrames || w+2 > MaxMotionFramesSide || h+2 > MaxMotionFramesSide {
+		return MotionFrameGrid{}, false
+	}
+	cellW, cellH := w+2, h+2
+	maxCols := min(MaxMotionFramesSide/cellW, n)
+	cols := 1
+	for cols < maxCols && cols*cellW < (n+cols-1)/cols*cellH {
+		cols++
+	}
+	rows := (n + cols - 1) / cols
+	if rows*cellH > MaxMotionFramesSide {
+		cols = maxCols
+		rows = (n + cols - 1) / cols
+		if rows*cellH > MaxMotionFramesSide {
+			return MotionFrameGrid{}, false
+		}
+	}
+	return MotionFrameGrid{Count: n, Cols: cols, Rows: rows, W: w, H: h}, true
+}
+
+// PackMotionFrames returns the one image of frames as g lays them out, which is the grid of
+// their size and number. Every frame has the pixels its bounds say.
+func PackMotionFrames(frames []*image.RGBA, g MotionFrameGrid) *image.RGBA {
+	aw, ah := g.Size()
+	atlas := image.NewRGBA(image.Rect(0, 0, aw, ah))
+	for i, f := range frames {
+		x0, y0 := g.Origin(i)
+		for y := range g.H {
+			src := f.Pix[y*f.Stride : y*f.Stride+4*g.W]
+			row := atlas.Pix[(y0+y)*atlas.Stride+4*(x0-1):]
+			copy(row[4:], src)
+			copy(row[:4], src[:4])
+			copy(row[4*(g.W+1):4*(g.W+2)], src[4*(g.W-1):])
+		}
+		// The rows above and below repeat the first and the last, corners included.
+		rowLen := 4 * (g.W + 2)
+		first := (y0)*atlas.Stride + 4*(x0-1)
+		last := (y0+g.H-1)*atlas.Stride + 4*(x0-1)
+		copy(atlas.Pix[first-atlas.Stride:first-atlas.Stride+rowLen], atlas.Pix[first:first+rowLen])
+		copy(atlas.Pix[last+atlas.Stride:last+atlas.Stride+rowLen], atlas.Pix[last:last+rowLen])
+	}
+	return atlas
+}
+
+// motionFrameEnd is how long before the end of a pass, as a part of it, a frame first reached at
+// the very end shows from: a track that holds stays at what shows just short of its end.
+const motionFrameEnd = 1e-6
+
+// MotionFrameKeys returns what a track of MotionFrame shows of n frames in the course of a pass:
+// frame values[i] from times[i] until times[i+1]. The last time is 1 and the last value the one
+// before it over again, so that they are a track's values and times. A track that shows one
+// frame throughout has that one value and no times. It reports false for more than
+// MaxMotionKeys values.
+func MotionFrameKeys(t *MotionTrack, n int) (values, times []float32, ok bool) {
+	count := len(t.Values)
+	if count == 0 || n <= 0 {
+		return nil, nil, false
+	}
+	last := float64(n - 1)
+	frame := func(v float64) float32 {
+		return float32(min(max(math.Floor(v), 0), last))
+	}
+	at := func(k int) float64 {
+		if t.Times != nil {
+			return float64(t.Times[k])
+		}
+		return float64(k) / float64(count-1)
+	}
+	var ats []float64
+	// show says that f shows from when on. What shows from a moment on is the last frame said
+	// for it, and a frame that shows already goes on.
+	show := func(when float64, f float32) {
+		for len(ats) > 0 && ats[len(ats)-1] >= when {
+			values, ats = values[:len(values)-1], ats[:len(ats)-1]
+		}
+		if len(values) > 0 && values[len(values)-1] == f {
+			return
+		}
+		values, ats = append(values, f), append(ats, when)
+	}
+	show(0, frame(float64(t.Values[0])))
+	for k := 0; k+1 < count; k++ {
+		a, b := float64(t.Values[k]), float64(t.Values[k+1])
+		t0, t1 := at(k), at(k+1)
+		switch {
+		case a == b:
+		case t1 <= t0 || (t.Eases != nil && t.Eases[k].Kind == MotionStep):
+			show(t1, frame(b))
+		case b > a:
+			// The whole part changes where the value passes a whole number. Those below the
+			// first frame and above the last change nothing.
+			for m := max(math.Floor(a)+1, 1); m <= b && m <= last; m++ {
+				show(t0+(m-a)/(b-a)*(t1-t0), frame(m))
+			}
+		default:
+			// Going down, frame m-1 shows from where the value is below m.
+			for m := min(math.Floor(a), last); m > b && m >= 1; m-- {
+				show(t0+(a-m)/(a-b)*(t1-t0), frame(m-1))
+			}
+		}
+		if len(values) > MaxMotionKeys {
+			return nil, nil, false
+		}
+	}
+	if len(values) == 1 {
+		return values, nil, true
+	}
+	if i := len(ats) - 1; ats[i] >= 1 {
+		ats[i] = max(ats[i-1], 1-motionFrameEnd)
+	}
+	values, ats = append(values, values[len(values)-1]), append(ats, 1)
+	if len(values) > MaxMotionKeys {
+		return nil, nil, false
+	}
+	times = make([]float32, len(ats))
+	for i, v := range ats {
+		times[i] = float32(v)
+	}
+	return values, times, true
 }
 
 func finite32(vs ...float32) bool {

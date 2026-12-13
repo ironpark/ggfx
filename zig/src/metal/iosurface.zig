@@ -110,6 +110,14 @@ pub fn createBGRA(width: u32, height: u32, color_space: u32) IOSurfaceRef {
     return surf;
 }
 
+/// Says that the colors of `surf` are of `color_space` (2 = DisplayP3, else sRGB).
+pub fn setColorSpace(surf: IOSurfaceRef, color_space: u32) void {
+    if (surf == null) return;
+    const f = ensureLoaded() orelse return;
+    const name = cf.colorSpaceName(color_space);
+    if (name != null) f.set_value(surf, f.k_color_space, name);
+}
+
 /// The pixels of a surface locked to be written, `stride` bytes a row.
 pub const Pixels = struct { base: [*]u8, stride: usize };
 

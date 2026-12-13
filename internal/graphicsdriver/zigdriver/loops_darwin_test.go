@@ -102,7 +102,7 @@ func TestSurfaceMotionOnMetal(t *testing.T) {
 		s, _ := newTestViewSurface(t, g)
 		want := graphicsdriver.MotionCaps{}
 		if !noIOSurface {
-			want = graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}
+			want = graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}
 		}
 		if got := s.MotionCaps(); got != want {
 			t.Fatalf("MetalNoIOSurface %v: MotionCaps() = %+v, want %+v", noIOSurface, got, want)

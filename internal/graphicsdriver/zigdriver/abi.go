@@ -395,7 +395,8 @@ const (
 	MotionScaleX        uint8 = 4
 	MotionScaleY        uint8 = 5
 	MotionRotate        uint8 = 6
-	MotionPropertyCount uint8 = 7
+	MotionFrame         uint8 = 7
+	MotionPropertyCount uint8 = 8
 )
 
 // MotionEase kinds, mirroring GGFX_MOTION_EASE_*.
@@ -418,13 +419,24 @@ const (
 	MotionContentRect   uint32 = 1
 	MotionContentSprite uint32 = 2
 	MotionContentImage  uint32 = 3
+	MotionContentFrames uint32 = 4
 )
+
+// MotionFramePixels mirrors GgfxMotionFrame (16 B): one frame of MotionContentFrames, which
+// MotionLayer.Sprite then points at SpriteStride of.
+type MotionFramePixels struct {
+	_        structs.HostLayout
+	Pixels   unsafe.Pointer
+	Stride   uint32
+	Reserved uint32
+}
 
 // What ggfx_surface_motion_caps reports, mirroring GGFX_MOTION_CAPS_*.
 const (
 	MotionCapsTracks    uint32 = 1 << 0
 	MotionCapsImages    uint32 = 1 << 1
 	MotionCapsCommitNow uint32 = 1 << 2
+	MotionCapsFrames    uint32 = 1 << 3
 )
 
 // MotionCommitNow is GGFX_MOTION_COMMIT_NOW, a flag of ggfx_surface_set_motion_layers.

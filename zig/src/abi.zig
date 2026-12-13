@@ -441,7 +441,12 @@ pub const motion_scale_x: u8 = 4;
 pub const motion_scale_y: u8 = 5;
 /// About the layer's anchor, in radians, clockwise on the screen.
 pub const motion_rotate: u8 = 6;
-pub const motion_property_count: u8 = 7;
+/// Which frame of `motion_content_frames` shows. The track's values are frames, counted from 0
+/// and held within those there are, each of which shows from its time until the next one's: it
+/// jumps, and has no easings. The last value, at time 1, is the one before it over again. Only
+/// a layer of `motion_content_frames` has such a track; with none the first frame shows.
+pub const motion_frame: u8 = 7;
+pub const motion_property_count: u8 = 8;
 
 /// `MotionEase.kind`: at a constant rate.
 pub const motion_ease_linear: u32 = 0;
@@ -467,6 +472,9 @@ pub const motion_content_rect: u32 = 1;
 pub const motion_content_sprite: u32 = 2;
 /// An image the GPU drew. No driver shows one yet.
 pub const motion_content_image: u32 = 3;
+/// Frames shown one at a time, multiplied by `color` as a sprite is: `sprite` points at
+/// `sprite_stride` `MotionFrame`s of `sprite_width` by `sprite_height` pixels each.
+pub const motion_content_frames: u32 = 4;
 
 /// `ggfx_surface_motion_caps`: layers of no content, rectangles and sprites, with any tracks.
 pub const motion_caps_tracks: u32 = 1 << 0;
@@ -474,6 +482,8 @@ pub const motion_caps_tracks: u32 = 1 << 0;
 pub const motion_caps_images: u32 = 1 << 1;
 /// `motion_commit_now`.
 pub const motion_caps_commit_now: u32 = 1 << 2;
+/// `motion_content_frames` and tracks of `motion_frame`.
+pub const motion_caps_frames: u32 = 1 << 3;
 
 /// `ggfx_surface_set_motion_layers` flags: the layers show before the call returns, with no
 /// frame and no GPU work, rather than with the surface's next present. A surface that shows
@@ -482,6 +492,20 @@ pub const motion_commit_now: u32 = 1 << 0;
 
 /// The most values a `MotionTrack` has.
 pub const motion_max_keys: u32 = 1024;
+
+/// The most frames of `motion_content_frames`.
+pub const motion_max_frames: u32 = 4096;
+/// The most pixels, wide or high, of the one image the driver keeps the frames of a layer in:
+/// side by side, with a pixel around each.
+pub const motion_max_frames_side: u32 = 8192;
+
+/// One frame of `motion_content_frames`: rows of premultiplied RGBA pixels, `stride` bytes
+/// apart. Read only during the call.
+pub const MotionFrame = extern struct {
+    pixels: ?[*]const u8,
+    stride: u32,
+    reserved: u32,
+};
 
 /// How a track gets from one value to the next.
 pub const MotionEase = extern struct {
@@ -552,7 +576,10 @@ pub const MotionLayer = extern struct {
     sprite_id: u64,
     sprite_version: u64,
     /// `sprite_height` rows of `sprite_width` premultiplied RGBA pixels, `sprite_stride` bytes
-    /// apart. Read only during the call.
+    /// apart. Read only during the call. For `motion_content_frames` it points at
+    /// `sprite_stride` `MotionFrame`s instead, each of `sprite_width` by `sprite_height`
+    /// pixels, and may be null for frames that a layer of the last layers set shows under the
+    /// same name, size, number and color.
     sprite: ?[*]const u8,
     sprite_width: u32,
     sprite_height: u32,

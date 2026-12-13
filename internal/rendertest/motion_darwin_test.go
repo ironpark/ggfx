@@ -22,6 +22,7 @@ import (
 	"image/color"
 	"math"
 	"runtime"
+	"strconv"
 	"structs"
 	"sync"
 	"testing"
@@ -956,4 +957,275 @@ func TestSurfaceMotionGoesOn(t *testing.T) {
 	if got := boxOf(shots.at(hopBegin), reddish); !boxNear(got, hop) {
 		t.Errorf("a hop that starts half a period in: shows at %v, want %v", got, hop)
 	}
+}
+
+// TestSurfaceMotionFrames checks a flip book, on either Metal driver: which of its frames shows
+// with no track, with a track of one value and in the course of a track, that a frame shows
+// whole and upright with nothing of the frames beside it, and that the layer moves and is tinted
+// and named as a sprite is.
+func TestSurfaceMotionFrames(t *testing.T) {
+	shots := motionTest(t)
+	if !viewSurface.MotionCaps().Frames {
+		t.Fatalf("a Metal surface of driver %q shows no flip books", gpuDriverUsed())
+	}
+
+	// Four frames of 8 by 4 pixels, which lie two by two in their one image: red, green, blue,
+	// and one that is red above and blue below. Shown 20 by 10 points at (10, 50), five times
+	// their size, so that a frame's edge would take from the frame beside it if it could.
+	var (
+		red   = color.RGBA{R: 0xff, A: 0xff}
+		green = color.RGBA{G: 0xff, A: 0xff}
+		blue  = color.RGBA{B: 0xff, A: 0xff}
+	)
+	paint := func(top, bottom color.RGBA) *image.RGBA {
+		f := image.NewRGBA(image.Rect(0, 0, 8, 4))
+		for y := range 4 {
+			for x := range 8 {
+				c := top
+				if y >= 2 {
+					c = bottom
+				}
+				f.SetRGBA(x, y, c)
+			}
+		}
+		return f
+	}
+	frames := []*image.RGBA{paint(red, red), paint(green, green), paint(blue, blue), paint(red, blue)}
+	rest := image.Rect(10, 50, 30, 60)
+	layer := host.MotionLayer{
+		ID: 1, Frame: image.Rect(20, 100, 60, 120), Scale: motionScale, AnchorX: 20, AnchorY: 10,
+		Content: host.MotionContent{Kind: host.MotionFrames, Frames: frames},
+	}
+	// frameIn returns which frame img shows in box, or -1 for none of them, and reports whether
+	// the frame fills box with nothing else in it.
+	frameIn := func(img *image.RGBA, box image.Rectangle) (frame int, whole bool) {
+		r, g, b := boxOf(img, reddish), boxOf(img, greenish), boxOf(img, bluish)
+		top := image.Rect(box.Min.X, box.Min.Y, box.Max.X, box.Min.Y+box.Dy()/2)
+		bottom := image.Rect(box.Min.X, box.Min.Y+box.Dy()/2, box.Max.X, box.Max.Y)
+		switch {
+		case !r.Empty() && g.Empty() && b.Empty():
+			return 0, boxNear(r, box)
+		case r.Empty() && !g.Empty() && b.Empty():
+			return 1, boxNear(g, box)
+		case r.Empty() && g.Empty() && !b.Empty():
+			return 2, boxNear(b, box)
+		case !r.Empty() && g.Empty() && !b.Empty():
+			return 3, boxNear(r, top) && boxNear(b, bottom)
+		}
+		return -1, false
+	}
+	expect := func(what string, img *image.RGBA, box image.Rectangle, want int) {
+		t.Helper()
+		if got, whole := frameIn(img, box); got != want || !whole {
+			t.Errorf("%s: frame %d shows (whole: %v; red %v, green %v, blue %v), want frame %d in %v",
+				what, got, whole, boxOf(img, reddish), boxOf(img, greenish), boxOf(img, bluish), want, box)
+		}
+	}
+	now := func() float64 { return coreAnimation.currentMediaTime() }
+
+	part(t, "with no track the first frame shows", func() {
+		setNow(t, layer)
+		expect("no track", shots.at(now()), rest, 0)
+	})
+
+	part(t, "a track of one value shows that frame, whole", func() {
+		for value, want := range map[float32]int{0: 0, 1: 1, 2: 2, 3: 3, 1.9: 1, -3: 0, 9: 3} {
+			l := layer
+			l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{value}}}
+			setNow(t, l)
+			expect("held at "+strconv.FormatFloat(float64(value), 'g', -1, 32), shots.at(now()), rest, want)
+		}
+	})
+
+	const sec = time.Second
+	inf := math.Inf(1)
+	step := host.MotionEase{Kind: host.MotionStep}
+	tests := []struct {
+		name  string
+		track host.MotionTrack
+		// at are seconds from the track's begin, and want the frame that shows then.
+		at   []float64
+		want []int
+	}{
+		{
+			name:  "from 0 to the number of frames: each as long as the others, without end",
+			track: host.MotionTrack{Property: host.MotionFrame, Values: []float32{0, 4}, Duration: 8 * sec, Repeat: inf},
+			at:    []float64{0.1, 1.9, 2.1, 3.9, 4.1, 5.9, 6.1, 7.9, 8.1, 803},
+			want:  []int{0, 0, 1, 1, 2, 2, 3, 3, 0, 1},
+		},
+		{
+			name:  "backwards, one pass, not held: the first frame before and after",
+			track: host.MotionTrack{Property: host.MotionFrame, Values: []float32{4, 0}, Duration: 8 * sec},
+			at:    []float64{-5, 1, 3, 5, 7, 20},
+			want:  []int{0, 3, 2, 1, 0, 0},
+		},
+		{
+			name:  "backwards, held: the first value's frame before, the last's after",
+			track: host.MotionTrack{Property: host.MotionFrame, Values: []float32{4, 1}, Duration: 6 * sec, Hold: true},
+			at:    []float64{-5, 1, 3, 5, 20},
+			want:  []int{3, 3, 2, 1, 1},
+		},
+		{
+			name:  "one pass held: the last frame stays",
+			track: host.MotionTrack{Property: host.MotionFrame, Values: []float32{0, 4}, Duration: 8 * sec, Hold: true},
+			at:    []float64{-5, 7, 20},
+			want:  []int{0, 3, 3},
+		},
+		{
+			name:  "alternate: every other pass backwards",
+			track: host.MotionTrack{Property: host.MotionFrame, Values: []float32{0, 4}, Duration: 8 * sec, Repeat: 2, Alternate: true, Hold: true},
+			at:    []float64{1, 7, 9, 11, 13, 15, 30},
+			want:  []int{0, 3, 3, 2, 1, 0, 0},
+		},
+		{
+			name: "steps at times of their own",
+			track: host.MotionTrack{
+				Property: host.MotionFrame, Values: []float32{0, 2, 1}, Times: []float32{0, 0.25, 1},
+				Eases: []host.MotionEase{step, step}, Duration: 8 * sec, Hold: true,
+			},
+			at:   []float64{1, 3, 7, 20},
+			want: []int{0, 2, 2, 1},
+		},
+		{
+			name: "a step, then at a constant rate",
+			track: host.MotionTrack{
+				Property: host.MotionFrame, Values: []float32{3, 0, 2}, Times: []float32{0, 0.5, 1},
+				Eases: []host.MotionEase{step, {}}, Duration: 8 * sec, Repeat: inf,
+			},
+			at:   []float64{1, 3.9, 5, 7, 9},
+			want: []int{3, 3, 0, 1, 3},
+		},
+	}
+	for _, tc := range tests {
+		part(t, tc.name, func() {
+			track := tc.track
+			begin, hostBegin := time.Now(), coreAnimation.currentMediaTime()
+			track.Begin = begin
+			l := layer
+			l.Tracks = []host.MotionTrack{track}
+			setNow(t, l)
+			for i, at := range tc.at {
+				expect(tc.name+", at "+strconv.FormatFloat(at, 'g', -1, 64)+" s", shots.at(hostBegin+at), rest, tc.want[i])
+			}
+		})
+	}
+
+	part(t, "the layer moves and fades as it flips", func() {
+		begin, hostBegin := time.Now(), coreAnimation.currentMediaTime()
+		l := layer
+		l.Tracks = []host.MotionTrack{
+			{Property: host.MotionFrame, Values: []float32{0, 4}, Duration: 8 * sec, Repeat: inf, Begin: begin},
+			{Property: host.MotionTranslateX, Values: []float32{0, 80}, Duration: 8 * sec, Repeat: inf, Begin: begin},
+			{Property: host.MotionOpacity, Values: []float32{0.5}},
+		}
+		setNow(t, l)
+		// 3 s in: the second frame, 30 pixels along, half as bright.
+		img := shots.at(hostBegin + 3)
+		expect("3 s in", img, rest.Add(image.Pt(15, 0)), 1)
+		if got := img.RGBAAt(30, 55); got.G < 0x68 || got.G > 0x98 {
+			t.Errorf("3 s in, half clear: %v, want green half as bright", got)
+		}
+		// Given again, with a new place for its frame, it goes on.
+		l.Frame = l.Frame.Add(image.Pt(0, 40))
+		setNow(t, l)
+		expect("moved, 5 s in", shots.at(hostBegin+5), rest.Add(image.Pt(25, 20)), 2)
+	})
+
+	part(t, "a flip book in a group moves with the group", func() {
+		begin, hostBegin := time.Now(), coreAnimation.currentMediaTime()
+		// The group is a point at (40, 20), moved 20 pixels along and then, from 2 s on, 40
+		// down as well. Its book's frame is counted from that point.
+		group := host.MotionLayer{
+			ID: 2, Frame: image.Rectangle{Min: image.Pt(40, 20), Max: image.Pt(40, 20)}, Scale: motionScale,
+			Tracks: []host.MotionTrack{
+				{Property: host.MotionTranslateX, Values: []float32{20}},
+				{Property: host.MotionTranslateY, Values: []float32{0, 40}, Eases: []host.MotionEase{{Kind: host.MotionStep}}, Duration: 2 * sec, Hold: true, Begin: begin},
+			},
+		}
+		l := layer
+		l.Parent = 2
+		l.Frame = image.Rect(0, 0, 40, 20)
+		l.AnchorX, l.AnchorY = 0, 0
+		l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{0, 4}, Duration: 4 * sec, Hold: true, Begin: begin}}
+		setNow(t, group, l)
+		inGroup := image.Rect(30, 10, 50, 20)
+		expect("in a group, 1.5 s in", shots.at(hostBegin+1.5), inGroup, 1)
+		expect("in a group that moved, 3.5 s in", shots.at(hostBegin+3.5), inGroup.Add(image.Pt(0, 20)), 3)
+	})
+
+	part(t, "a tint multiplies the frames", func() {
+		l := layer
+		l.Content.Color = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0x80}
+		l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{1}}}
+		setNow(t, l)
+		if got := shots.at(now()).RGBAAt(20, 55); !greenish(got) || got.G < 0x68 || got.G > 0x98 {
+			t.Errorf("tinted half clear: %v, want green half as bright", got)
+		}
+	})
+
+	part(t, "frames are named by an ID and a version", func() {
+		named := []*image.RGBA{paint(red, red), paint(green, green)}
+		l := layer
+		l.Content = host.MotionContent{Kind: host.MotionFrames, Frames: named, SpriteID: 8, SpriteVersion: 1}
+		l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{1}}}
+		setNow(t, l)
+		expect("named", shots.at(now()), rest, 1)
+		// The same name: the pixels are not looked at.
+		named[1] = paint(blue, blue)
+		setNow(t, l)
+		expect("new pixels under the same version", shots.at(now()), rest, 1)
+		l.Content.SpriteVersion = 2
+		setNow(t, l)
+		expect("a new version", shots.at(now()), rest, 2)
+		// With no name the pixels name them.
+		l.Content.SpriteID, l.Content.SpriteVersion = 0, 0
+		named[1] = paint(red, blue)
+		setNow(t, l)
+		expect("with no name", shots.at(now()), rest, 3)
+		named[1] = paint(green, green)
+		setNow(t, l)
+		expect("with no name, new pixels", shots.at(now()), rest, 1)
+	})
+
+	part(t, "a layer that showed frames shows a sprite whole", func() {
+		l := layer
+		l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{0, 4}, Duration: 8 * sec, Repeat: inf}}
+		setNow(t, l)
+		l.Tracks = nil
+		l.Content = host.MotionContent{Kind: host.MotionSprite, Sprite: paint(red, blue)}
+		setNow(t, l)
+		expect("a sprite after frames", shots.at(now()+5), rest, 3)
+		// And frames again, after a sprite.
+		l.Content = host.MotionContent{Kind: host.MotionFrames, Frames: frames}
+		l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{2}}}
+		setNow(t, l)
+		expect("frames after a sprite", shots.at(now()), rest, 2)
+	})
+
+	part(t, "frames that are not well formed are refused, and what shows stays", func() {
+		l := layer
+		l.Tracks = []host.MotionTrack{{Property: host.MotionFrame, Values: []float32{1}}}
+		setNow(t, l)
+		bad := l
+		bad.Content.Frames = []*image.RGBA{frames[0], image.NewRGBA(image.Rect(0, 0, 8, 5))}
+		if viewSurface.SetMotionLayers([]host.MotionLayer{bad}, host.MotionNow) {
+			t.Error("frames of two sizes: SetMotionLayers = true")
+		}
+		bad = l
+		bad.Tracks = []host.MotionTrack{{
+			Property: host.MotionFrame, Values: []float32{0, 4}, Duration: sec,
+			Eases: []host.MotionEase{{Kind: host.MotionBezier, X1: 0.4, X2: 0.6, Y2: 1}},
+		}}
+		if viewSurface.SetMotionLayers([]host.MotionLayer{bad}, host.MotionNow) {
+			t.Error("a track of frames with a bezier: SetMotionLayers = true")
+		}
+		expect("after what was refused", shots.at(now()), rest, 1)
+		// Frames without their pixels show nothing, as a sprite without its does.
+		none := l
+		none.Content.Frames = []*image.RGBA{{Rect: image.Rect(0, 0, 8, 4), Stride: 32}, {Rect: image.Rect(0, 0, 8, 4), Stride: 32}}
+		setNow(t, none)
+		if got, _ := frameIn(shots.at(now()), rest); got != -1 {
+			t.Errorf("frames without pixels: frame %d shows", got)
+		}
+	})
 }

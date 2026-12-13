@@ -405,3 +405,162 @@ func equalFloats(a, b []float32) bool {
 	}
 	return true
 }
+
+// What the native driver is handed for a flip book: its frames one by one, each where its own
+// pixels start, and for its track the frames a pass shows and when, not the values they are the
+// whole parts of. A library from before flip books is handed none.
+func TestSurfaceSetMotionFramesEncoding(t *testing.T) {
+	type call struct {
+		layers []MotionLayer
+		tracks [][]MotionTrack
+		values [][][]float32
+		times  [][][]float32
+		// frames are the first pixel of every frame of a layer, and strides their rows' lengths.
+		frames  [][][4]byte
+		strides [][]uint32
+	}
+	var calls []call
+	fnSet := purego.NewCallback(func(dev, surface uintptr, layers *MotionLayer, count, layerSize, trackSize, flags uintptr) uintptr {
+		var c call
+		c.layers = append(c.layers, unsafe.Slice(layers, count)...)
+		for i := range c.layers {
+			l := &c.layers[i]
+			var tracks []MotionTrack
+			if l.TrackCount > 0 {
+				tracks = append(tracks, unsafe.Slice((*MotionTrack)(l.Tracks), l.TrackCount)...)
+			}
+			var values, times [][]float32
+			for j := range tracks {
+				tr := &tracks[j]
+				values = append(values, append([]float32(nil), unsafe.Slice((*float32)(tr.Values), tr.Count)...))
+				var ts []float32
+				if tr.Times != nil {
+					ts = append(ts, unsafe.Slice((*float32)(tr.Times), tr.Count)...)
+				}
+				times = append(times, ts)
+			}
+			c.tracks = append(c.tracks, tracks)
+			c.values = append(c.values, values)
+			c.times = append(c.times, times)
+			var first [][4]byte
+			var strides []uint32
+			if l.Content == MotionContentFrames {
+				for _, f := range unsafe.Slice((*MotionFramePixels)(l.Sprite), l.SpriteStride) {
+					first = append(first, *(*[4]byte)(f.Pixels))
+					strides = append(strides, f.Stride)
+				}
+			}
+			c.frames = append(c.frames, first)
+			c.strides = append(c.strides, strides)
+		}
+		calls = append(calls, c)
+		return uintptr(StatusOK)
+	})
+	caps := uintptr(MotionCapsTracks | MotionCapsCommitNow | MotionCapsFrames)
+	fnCaps := purego.NewCallback(func(dev, surface uintptr) uintptr { return caps })
+	s := &Surface{g: &Graphics{lib: &library{fnSurfaceMotionCaps: fnCaps, fnSurfaceSetMotionLayers: fnSet}, dev: 1}, id: 7}
+
+	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}); got != want {
+		t.Errorf("MotionCaps() = %+v, want %+v", got, want)
+	}
+
+	// Three frames of 4 by 2, parts of larger images each of whose pixels says where it is.
+	frames := make([]*image.RGBA, 3)
+	for i := range frames {
+		whole := image.NewRGBA(image.Rect(0, 0, 8+i, 6))
+		for y := range 6 {
+			for x := range 8 + i {
+				whole.SetRGBA(x, y, color.RGBA{R: uint8(x), G: uint8(y), B: uint8(i), A: 255})
+			}
+		}
+		frames[i] = whole.SubImage(image.Rect(1+i, 2, 5+i, 4)).(*image.RGBA)
+	}
+	book := graphicsdriver.MotionLayer{
+		ID: 3, Frame: image.Rect(0, 0, 8, 4), Scale: 2,
+		Content: graphicsdriver.MotionContent{
+			Kind: graphicsdriver.MotionFrames, Frames: frames, SpriteID: 21, SpriteVersion: 2, Color: color.NRGBA{R: 1, G: 2, B: 3, A: 4},
+		},
+		Tracks: []graphicsdriver.MotionTrack{
+			{
+				Property: graphicsdriver.MotionFrame, Values: []float32{0, 3}, Duration: 3 * time.Second, Repeat: math.Inf(1),
+				Hold: true, Begin: time.Now().Add(-100 * time.Millisecond),
+			},
+			{Property: graphicsdriver.MotionOpacity, Values: []float32{0.5}},
+		},
+	}
+	held := book
+	held.ID = 4
+	held.Tracks = []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionFrame, Values: []float32{9}}}
+	// Frames without their pixels show nothing, and have no frame for a track to say.
+	bare := book
+	bare.ID = 5
+	bare.Content.Frames = []*image.RGBA{frames[0], {Rect: image.Rect(0, 0, 4, 2), Stride: 16}, frames[2]}
+	if !s.SetMotionLayers([]graphicsdriver.MotionLayer{book, held, bare}, graphicsdriver.MotionNow) {
+		t.Fatal("SetMotionLayers() = false")
+	}
+	if len(calls) != 1 {
+		t.Fatalf("the native driver was called %d times, want 1", len(calls))
+	}
+	c := calls[0]
+	got := c.layers[0]
+	got.Sprite, got.Tracks = nil, nil
+	if want := (MotionLayer{
+		ID: 3, Frame: Rect{X1: 8, Y1: 4}, Scale: 2, Color: [4]uint8{1, 2, 3, 4}, Content: MotionContentFrames,
+		SpriteID: 21, SpriteVersion: 2, SpriteWidth: 4, SpriteHeight: 2, SpriteStride: 3, TrackCount: 2,
+	}); got != want {
+		t.Errorf("the flip book = %+v\nwant %+v", got, want)
+	}
+	for i, first := range c.frames[0] {
+		// Frame i starts at (1+i, 2) of its image, whose rows are 8+i pixels.
+		if want := [4]byte{uint8(1 + i), 2, uint8(i), 255}; first != want {
+			t.Errorf("frame %d starts with %v, want %v", i, first, want)
+		}
+		if got, want := c.strides[0][i], uint32(4*(8+i)); got != want {
+			t.Errorf("frame %d has rows of %d bytes, want %d", i, got, want)
+		}
+	}
+	flip := c.tracks[0][0]
+	if flip.Property != MotionFrame || flip.Count != 4 || flip.Flags != MotionTrackHold || flip.Eases != nil ||
+		flip.DurationNs != 3_000_000_000 || !math.IsInf(flip.Repeat, 1) {
+		t.Errorf("the track of frames = %+v", flip)
+	}
+	if d := time.Duration(flip.BeginNs); d > -100*time.Millisecond || d < -2*time.Second {
+		t.Errorf("the track of frames begins %v from the call, want 100ms before it", d)
+	}
+	if got, want := c.values[0][0], []float32{0, 1, 2, 2}; !equalFloats(got, want) {
+		t.Errorf("the frames a pass shows = %v, want %v", got, want)
+	}
+	if got, want := c.times[0][0], []float32{0, 1.0 / 3, 2.0 / 3, 1}; !equalFloats(got, want) {
+		t.Errorf("when they show = %v, want %v", got, want)
+	}
+	if fade := c.tracks[0][1]; fade.Property != MotionOpacity || fade.Count != 1 || c.values[0][1][0] != 0.5 {
+		t.Errorf("the track beside the frames = %+v with %v", fade, c.values[0][1])
+	}
+
+	// A frame beyond the last is the last.
+	if len(c.tracks[1]) != 1 || c.tracks[1][0].Property != MotionFrame || c.tracks[1][0].Count != 1 || c.values[1][0][0] != 2 {
+		t.Errorf("the track of one frame = %+v with %v", c.tracks[1], c.values[1])
+	}
+
+	none := c.layers[2]
+	none.Tracks = nil
+	if want := (MotionLayer{ID: 5, Frame: Rect{X1: 8, Y1: 4}, Scale: 2, Color: [4]uint8{1, 2, 3, 4}, TrackCount: 1}); none != want {
+		t.Errorf("frames without their pixels = %+v\nwant %+v", none, want)
+	}
+	if len(c.tracks[2]) != 1 || c.tracks[2][0].Property != MotionOpacity {
+		t.Errorf("frames without their pixels keep the tracks %+v, want the fade alone", c.tracks[2])
+	}
+
+	// A library that shows no flip books is not asked to, and layers without one still go.
+	calls = nil
+	caps = uintptr(MotionCapsTracks | MotionCapsCommitNow)
+	if s.SetMotionLayers([]graphicsdriver.MotionLayer{book}, graphicsdriver.MotionNow) {
+		t.Error("SetMotionLayers() = true for a flip book with a library that shows none")
+	}
+	if len(calls) != 0 {
+		t.Errorf("the native driver was called %d times with a flip book it does not show", len(calls))
+	}
+	if !s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionNow) || len(calls) != 1 {
+		t.Errorf("layers without a flip book: %d calls, want 1", len(calls))
+	}
+}

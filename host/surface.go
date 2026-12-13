@@ -240,6 +240,10 @@ const (
 	MotionScaleY = graphicsdriver.MotionScaleY
 	// MotionRotate turns the layer about its anchor, in radians, clockwise on the screen.
 	MotionRotate = graphicsdriver.MotionRotate
+	// MotionFrame is which of the Frames of a layer of MotionFrames shows: the whole part of
+	// the value, counted from 0. A track from 0 to the number of frames shows each for as long
+	// as the others. It has no MotionBezier.
+	MotionFrame = graphicsdriver.MotionFrame
 )
 
 // MotionEaseKind is how a MotionTrack gets from one value to the next.
@@ -272,6 +276,9 @@ const (
 	MotionSprite = graphicsdriver.MotionSprite
 	// MotionImage is an image the GPU drew. No driver shows one yet: see MotionCaps.Images.
 	MotionImage = graphicsdriver.MotionImage
+	// MotionFrames is premultiplied RGBA pictures of one size, shown one at a time as a track
+	// of MotionFrame says: a flip book. See MotionCaps.Frames.
+	MotionFrames = graphicsdriver.MotionFrames
 )
 
 // MotionContent is what a MotionLayer shows.
@@ -281,6 +288,21 @@ type MotionContent = graphicsdriver.MotionContent
 // while the app submits no GPU work: a spinner, a caret that blinks, a part of an animated
 // picture.
 type MotionLayer = graphicsdriver.MotionLayer
+
+const (
+	// MaxMotionFrames is the most frames a layer of MotionFrames has.
+	MaxMotionFrames = graphicsdriver.MaxMotionFrames
+	// MaxMotionFramesSide is the most pixels, wide or high, of the one image a driver keeps
+	// the frames of a layer in: see MotionFramesFit.
+	MaxMotionFramesSide = graphicsdriver.MaxMotionFramesSide
+)
+
+// MotionFramesFit reports whether n frames of w by h pixels can be a layer of MotionFrames:
+// SetMotionLayers refuses those that are too many or too large for one image.
+func MotionFramesFit(w, h, n int) bool {
+	_, ok := graphicsdriver.MotionFramesGrid(w, h, n)
+	return ok
+}
 
 // MotionCommit is when a surface shows the motion layers it was given.
 type MotionCommit = graphicsdriver.MotionCommit

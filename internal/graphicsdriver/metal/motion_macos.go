@@ -74,7 +74,7 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 	if !s.SupportsLoops() || loadCALoops() != nil {
 		return graphicsdriver.MotionCaps{}
 	}
-	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}
+	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}
 }
 
 // SetMotionLayers implements graphicsdriver.MotionSurface: the layers are Core Animation
@@ -111,6 +111,7 @@ var (
 	class_CAKeyframeAnimation   objc.Class
 	class_CAMediaTimingFunction objc.Class
 	class_NSNumber              objc.Class
+	class_NSValue               objc.Class
 	class_NSArray               objc.Class
 
 	sel_addSublayer               = objc.RegisterName("addSublayer:")
@@ -135,6 +136,9 @@ var (
 	sel_animationWithKeyPath      = objc.RegisterName("animationWithKeyPath:")
 	sel_setValues                 = objc.RegisterName("setValues:")
 	sel_setKeyTimes               = objc.RegisterName("setKeyTimes:")
+	sel_setCalculationMode        = objc.RegisterName("setCalculationMode:")
+	sel_setContentsRect           = objc.RegisterName("setContentsRect:")
+	sel_valueWithRect             = objc.RegisterName("valueWithRect:")
 	sel_setTimingFunctions        = objc.RegisterName("setTimingFunctions:")
 	sel_setDuration               = objc.RegisterName("setDuration:")
 	sel_setBeginTime              = objc.RegisterName("setBeginTime:")
@@ -156,14 +160,16 @@ var (
 
 	// Cached NSStrings (retained for process lifetime): the key path a property is animated
 	// and set by, and the key its animation is kept under.
-	nsMotionKeyPaths   [graphicsdriver.MotionPropertyCount]objc.ID
-	nsMotionAnimKeys   [graphicsdriver.MotionPropertyCount]objc.ID
-	nsTimingLinear     objc.ID
-	nsFillModeBoth     objc.ID
-	nsFillModeRemoved  objc.ID
-	sharedRGBSpace     uintptr
-	timingFuncLinear   objc.ID
-	motionKeyPathNames = [graphicsdriver.MotionPropertyCount]string{
+	nsMotionKeyPaths [graphicsdriver.MotionPropertyCount]objc.ID
+	nsMotionAnimKeys [graphicsdriver.MotionPropertyCount]objc.ID
+	nsTimingLinear   objc.ID
+	nsFillModeBoth   objc.ID
+	// nsCalculationDiscrete is kCAAnimationDiscrete: each value until the next one's time.
+	nsCalculationDiscrete objc.ID
+	nsFillModeRemoved     objc.ID
+	sharedRGBSpace        uintptr
+	timingFuncLinear      objc.ID
+	motionKeyPathNames    = [graphicsdriver.MotionPropertyCount]string{
 		graphicsdriver.MotionOpacity:    "opacity",
 		graphicsdriver.MotionTranslateX: "transform.translation.x",
 		graphicsdriver.MotionTranslateY: "transform.translation.y",
@@ -171,6 +177,7 @@ var (
 		graphicsdriver.MotionScaleX:     "transform.scale.x",
 		graphicsdriver.MotionScaleY:     "transform.scale.y",
 		graphicsdriver.MotionRotate:     "transform.rotation.z",
+		graphicsdriver.MotionFrame:      "contentsRect",
 	}
 )
 
@@ -189,8 +196,9 @@ func loadCALoops() error {
 		class_CAKeyframeAnimation = objc.GetClass("CAKeyframeAnimation")
 		class_CAMediaTimingFunction = objc.GetClass("CAMediaTimingFunction")
 		class_NSNumber = objc.GetClass("NSNumber")
+		class_NSValue = objc.GetClass("NSValue")
 		class_NSArray = objc.GetClass("NSArray")
-		if class_CAKeyframeAnimation == 0 || class_CAMediaTimingFunction == 0 || class_NSNumber == 0 || class_NSArray == 0 {
+		if class_CAKeyframeAnimation == 0 || class_CAMediaTimingFunction == 0 || class_NSNumber == 0 || class_NSValue == 0 || class_NSArray == 0 {
 			caLoopErr = errors.New("metal: Core Animation classes unavailable")
 			return
 		}
@@ -208,6 +216,7 @@ func loadCALoops() error {
 		}
 		nsTimingLinear = cocoa.NSString_alloc().InitWithUTF8String("linear").ID
 		nsFillModeBoth = cocoa.NSString_alloc().InitWithUTF8String("both").ID
+		nsCalculationDiscrete = cocoa.NSString_alloc().InitWithUTF8String("discrete").ID
 		nsFillModeRemoved = cocoa.NSString_alloc().InitWithUTF8String("removed").ID
 		timingFuncLinear = objc.ID(class_CAMediaTimingFunction).Send(sel_functionWithName, nsTimingLinear)
 		timingFuncLinear.Send(sel_retain)
@@ -310,6 +319,9 @@ type motionSpriteKey struct {
 	spriteID, version uint64
 	w, h              int
 	col               color.NRGBA
+	// frames is how many frames the image holds, for a flip book's: w and h are then a
+	// frame's.
+	frames int
 }
 
 type motionContentKey struct {
@@ -321,6 +333,9 @@ type motionContentKey struct {
 	spriteSum    uint64
 	col          color.NRGBA
 	cornerRadius float64
+	// book is a flip book's image, which the layer that shows it holds: a book made again under
+	// its name is another image.
+	book uintptr
 }
 
 // motionLayer is a MotionLayer as SetMotionLayers saw it. sprite points at a copy the
@@ -340,7 +355,31 @@ type motionLayer struct {
 	sprite           *image.RGBA
 	// spriteSum is the content hash of an unkeyed sprite's pixels.
 	spriteSum uint64
-	tracks    []motionTrack
+	// book is a flip book: the one image of its frames, multiplied by the layer's color, as the
+	// IOSurface its layer shows. The layer holds a reference, and nothing else is kept of the
+	// frames. grid is how they lie in it.
+	book   uintptr
+	grid   graphicsdriver.MotionFrameGrid
+	tracks []motionTrack
+}
+
+// motionTint returns the color that a sprite or a flip book of color c is multiplied by: none is
+// white.
+func motionTint(c color.NRGBA) color.NRGBA {
+	if c == (color.NRGBA{}) {
+		return color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+	}
+	return c
+}
+
+// releaseMotionBooks gives up the references that layers hold to their flip books.
+func releaseMotionBooks(layers []motionLayer) {
+	for i := range layers {
+		if l := &layers[i]; l.book != 0 {
+			purego.SyscallN(ioSurface.cfRelease, l.book)
+			l.book = 0
+		}
+	}
 }
 
 // spriteHasPixels reports whether sp has the pixels its bounds say it has.
@@ -402,6 +441,8 @@ type appliedTrack struct {
 	// track is the animation's track, and unit the points per pixel its values were scaled by.
 	track motionTrack
 	unit  float64
+	// grid is the grid the frames of MotionFrame were taken from.
+	grid graphicsdriver.MotionFrameGrid
 }
 
 // motionSlot holds the retained Core Animation clip + content CALayer pair of one layer: the
@@ -465,6 +506,7 @@ type motionManager struct {
 func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow float64, now time.Time) {
 	if len(layers) == 0 {
 		if len(m.pending) > 0 || len(m.slots) > 0 {
+			releaseMotionBooks(m.pending)
 			clear(m.pending)
 			m.pending = m.pending[:0]
 			m.dirty = true
@@ -491,13 +533,20 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 			anchorX: src.AnchorX, anchorY: src.AnchorY,
 			kind: src.Content.Kind, col: src.Content.Color, cornerRadius: src.Content.CornerRadius,
 		}
-		if l.kind == graphicsdriver.MotionSprite {
+		switch l.kind {
+		case graphicsdriver.MotionSprite:
 			if sp := src.Content.Sprite; !spriteHasPixels(sp) {
 				// A sprite with no pixels, or fewer than its bounds say, shows nothing.
 				l.kind = graphicsdriver.MotionNone
 			} else {
 				l.spriteID, l.spriteVersion = src.Content.SpriteID, src.Content.SpriteVersion
 				m.ownSprite(l, sp, prev, next[:i])
+			}
+		case graphicsdriver.MotionFrames:
+			l.spriteID, l.spriteVersion = src.Content.SpriteID, src.Content.SpriteVersion
+			if !m.ownFrames(l, src.Content.Frames, prev, next[:i]) {
+				// As a sprite does, frames without their pixels show nothing.
+				l.kind = graphicsdriver.MotionNone
 			}
 		}
 
@@ -507,9 +556,23 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 		} else if i < len(prev) && prev[i].id == 0 {
 			old = &prev[i]
 		}
-		l.tracks = make([]motionTrack, len(src.Tracks))
+		l.tracks = make([]motionTrack, 0, len(src.Tracks))
 		for j := range src.Tracks {
-			t := newMotionTrack(&src.Tracks[j], hostNow, now)
+			st := &src.Tracks[j]
+			if st.Property == graphicsdriver.MotionFrame {
+				if l.kind != graphicsdriver.MotionFrames {
+					continue
+				}
+				// The frames a pass shows, and when, are the track the layer runs.
+				values, times, ok := graphicsdriver.MotionFrameKeys(st, l.grid.Count)
+				if !ok {
+					continue
+				}
+				frames := *st
+				frames.Values, frames.Times, frames.Eases = values, times, nil
+				st = &frames
+			}
+			t := newMotionTrack(st, hostNow, now)
 			if old != nil && !t.constant() {
 				for k := range old.tracks {
 					o := &old.tracks[k]
@@ -519,11 +582,13 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 					}
 				}
 			}
-			l.tracks[j] = t
+			l.tracks = append(l.tracks, t)
 		}
 	}
 	m.pending = next
 	m.dirty = true
+	// What next shows of them it holds itself.
+	releaseMotionBooks(prev)
 }
 
 // ownSprite gives l a copy of sp that the manager owns: the one a layer of prev or of next
@@ -537,7 +602,7 @@ func (m *motionManager) ownSprite(l *motionLayer, sp *image.RGBA, prev, next []m
 	for _, list := range [2][]motionLayer{next, prev} {
 		for i := range list {
 			o := &list[i]
-			if o.sprite == nil || o.spriteID != l.spriteID || o.sprite.Bounds().Size() != size {
+			if o.kind != graphicsdriver.MotionSprite || o.sprite == nil || o.spriteID != l.spriteID || o.sprite.Bounds().Size() != size {
 				continue
 			}
 			if (l.spriteID != 0 && o.spriteVersion == l.spriteVersion) || (l.spriteID == 0 && o.spriteSum == l.spriteSum) {
@@ -550,9 +615,62 @@ func (m *motionManager) ownSprite(l *motionLayer, sp *image.RGBA, prev, next []m
 	m.spritesCopied++
 }
 
+// ownFrames gives l the flip book of frames and its grid: the one a layer of prev or of next
+// already holds for frames of the same name, or of the same pixels when they have no name, in
+// the same color. A book is the one image of its frames as an IOSurface, which is all that is
+// kept of them: a layer shows it as it is. It reports false for frames that have not the pixels
+// their bounds say, and when no image can be made.
+func (m *motionManager) ownFrames(l *motionLayer, frames []*image.RGBA, prev, next []motionLayer) bool {
+	for _, f := range frames {
+		if !spriteHasPixels(f) {
+			return false
+		}
+	}
+	size := frames[0].Bounds().Size()
+	grid, ok := graphicsdriver.MotionFramesGrid(size.X, size.Y, len(frames))
+	if !ok {
+		return false
+	}
+	l.grid = grid
+	if l.spriteID == 0 {
+		var h maphash.Hash
+		h.SetSeed(loopSpriteSeed)
+		for _, f := range frames {
+			for y := range size.Y {
+				h.Write(f.Pix[y*f.Stride : y*f.Stride+4*size.X])
+			}
+		}
+		l.spriteSum = h.Sum64()
+		m.spritesHashed++
+	}
+	tint := motionTint(l.col)
+	for _, list := range [2][]motionLayer{next, prev} {
+		for i := range list {
+			o := &list[i]
+			if o.book == 0 || o.spriteID != l.spriteID || o.grid != grid || motionTint(o.col) != tint {
+				continue
+			}
+			if (l.spriteID != 0 && o.spriteVersion == l.spriteVersion) || (l.spriteID == 0 && o.spriteSum == l.spriteSum) {
+				purego.SyscallN(ioSurface.cfRetain, o.book)
+				l.book = o.book
+				return true
+			}
+		}
+	}
+	// The color space is the swap chain's when the book is shown.
+	l.book = newTintedSurface(graphicsdriver.PackMotionFrames(frames, grid), tint, 0)
+	if l.book == 0 {
+		return false
+	}
+	m.spritesCopied++
+	m.spritesBuilt++
+	return true
+}
+
 // clearLocked forgets the pending layers and tears down every layer and cached sprite, for a swap
 // chain released for good.
 func (m *motionManager) clearLocked() {
+	releaseMotionBooks(m.pending)
 	clear(m.pending)
 	m.pending = m.pending[:0]
 	m.dirty = false
@@ -627,10 +745,6 @@ const maxCachedLoopSprites = 32
 // surfaceForSprite returns an IOSurface of src's pixels multiplied by key.col, from the cache when
 // the sprite has a name, or 0 when none can be made. The cache owns the surface of a named
 // sprite; the caller releases an unnamed one's.
-//
-// A layer shows an IOSurface as the window server has it, which matches its colors to the
-// display on the GPU. A CGImage it would first draw again in this process, to convert its colors
-// on the CPU, and keep two copies more of.
 func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, colorSpace uintptr) uintptr {
 	if m.spriteCache == nil {
 		m.spriteCache = make(map[motionSpriteKey]motionSpriteEntry, 8)
@@ -643,6 +757,29 @@ func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, c
 			return e.surface
 		}
 	}
+	surface := newTintedSurface(src, key.col, colorSpace)
+	if surface == 0 {
+		return 0
+	}
+	m.spritesBuilt++
+	if key.spriteID != 0 {
+		if len(m.spriteCache) >= maxCachedLoopSprites {
+			m.evictLRUSpriteLocked()
+		}
+		m.spriteClock++
+		m.spriteCache[key] = motionSpriteEntry{surface: surface, used: m.spriteClock}
+	}
+	return surface
+}
+
+// newTintedSurface returns an IOSurface of src's pixels multiplied by col, whose colors are of
+// the color space that the CFString colorSpace names, sRGB for none. It returns 0 when none can
+// be made; the caller releases what it returns.
+//
+// A layer shows an IOSurface as the window server has it, which matches its colors to the
+// display on the GPU. A CGImage it would first draw again in this process, to convert its colors
+// on the CPU, and keep two copies more of.
+func newTintedSurface(src *image.RGBA, col color.NRGBA, colorSpace uintptr) uintptr {
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
 	if w <= 0 || h <= 0 || !spriteHasPixels(src) || loadIOSurface() != nil {
@@ -669,13 +806,13 @@ func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, c
 	}
 	// The surface's memory is not Go's: the address is taken as a pointer where it is used.
 	dst := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), (h-1)*int(stride)+w*4)
-	// Premultiplied BGRA of the source multiplied by the tint key.col. A white premultiplied
-	// alpha mask (r==g==b==a) comes out as the tint by its alpha, and a sprite of many colors
-	// keeps its own.
-	cr := uint32(key.col.R)
-	cg := uint32(key.col.G)
-	cb := uint32(key.col.B)
-	ca := uint32(key.col.A)
+	// Premultiplied BGRA of the source multiplied by the tint col. A white premultiplied alpha
+	// mask (r==g==b==a) comes out as the tint by its alpha, and a sprite of many colors keeps
+	// its own.
+	cr := uint32(col.R)
+	cg := uint32(col.G)
+	cb := uint32(col.B)
+	ca := uint32(col.A)
 	for y := range h {
 		srcRow := src.Pix[y*src.Stride:] // Pix begins at the first pixel of the bounds
 		dstRow := dst[y*int(stride):]
@@ -696,14 +833,6 @@ func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, c
 		}
 	}
 	purego.SyscallN(io.unlock, surface, 0, 0)
-	m.spritesBuilt++
-	if key.spriteID != 0 {
-		if len(m.spriteCache) >= maxCachedLoopSprites {
-			m.evictLRUSpriteLocked()
-		}
-		m.spriteClock++
-		m.spriteCache[key] = motionSpriteEntry{surface: surface, used: m.spriteClock}
-	}
 	return surface
 }
 
@@ -907,18 +1036,28 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 			ck.col = l.col
 			ck.cornerRadius = float64(l.cornerRadius) * sx
 		case graphicsdriver.MotionSprite:
-			tint := l.col
-			if tint == (color.NRGBA{}) {
-				tint = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
-			}
 			sb := l.sprite.Bounds()
-			ck.sprite = motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: sb.Dx(), h: sb.Dy(), col: tint}
+			ck.sprite = motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: sb.Dx(), h: sb.Dy(), col: motionTint(l.col)}
 			if l.spriteID == 0 {
 				ck.spriteSum = l.spriteSum
 			}
+		case graphicsdriver.MotionFrames:
+			ck.sprite = motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: l.grid.W, h: l.grid.H, col: motionTint(l.col), frames: l.grid.Count}
+			if l.spriteID == 0 {
+				ck.spriteSum = l.spriteSum
+			}
+			ck.book = l.book
 		}
 		if !slot.hasContent || slot.content != ck {
 			switch l.kind {
+			case graphicsdriver.MotionFrames:
+				// The layer shows the book's own image, whose colors are the swap chain's.
+				if colorSpace != 0 {
+					purego.SyscallN(ioSurface.setValue, l.book, ioSurface.kColorSpace, colorSpace)
+				}
+				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
+				slot.contentLayer.Send(sel_setContents, l.book)
 			case graphicsdriver.MotionSprite:
 				surface := m.surfaceForSprite(ck.sprite, l.sprite, colorSpace)
 				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
@@ -971,8 +1110,12 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 	for j := range l.tracks {
 		want[l.tracks[j].prop] = &l.tracks[j]
 	}
+	m.applyFrame(slot, l, want[graphicsdriver.MotionFrame])
 	for p := range want {
 		prop := graphicsdriver.MotionProperty(p)
+		if prop == graphicsdriver.MotionFrame {
+			continue
+		}
 		// A translation is in pixels, the layer's in points.
 		unit := 1.0
 		switch prop {
@@ -1017,6 +1160,83 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 			m.animationsSet++
 		}
 	}
+}
+
+// applyFrame makes slot's content layer show the frame of l's flip book that t says, or the first
+// with no track: the part of the one image that the frame is. A layer of anything else shows the
+// whole of what it has.
+func (m *motionManager) applyFrame(slot *motionSlot, l *motionLayer, t *motionTrack) {
+	p := graphicsdriver.MotionFrame
+	cur := &slot.tracks[p]
+	var grid graphicsdriver.MotionFrameGrid
+	if l.kind == graphicsdriver.MotionFrames {
+		grid = l.grid
+	} else {
+		t = nil
+	}
+	if t != nil && !t.constant() {
+		if cur.state == trackAnimated && cur.grid == grid && cur.track.begin == t.begin && cur.track.sameShape(t) {
+			return
+		}
+		// At rest, before a track that does not hold begins and after it ends, the first frame
+		// shows.
+		slot.contentLayer.Send(sel_setContentsRect, motionFrameRect(grid, 0))
+		slot.contentLayer.Send(sel_addAnimationForKey, buildFrameAnimation(t, grid), nsMotionAnimKeys[p])
+		*cur = appliedTrack{state: trackAnimated, track: *t, grid: grid}
+		m.animationsSet++
+		return
+	}
+	state, frame := uint8(trackAtRest), 0.0
+	if t != nil {
+		state, frame = trackConstant, float64(t.values[0])
+	}
+	if cur.state == state && cur.grid == grid && cur.value == frame {
+		return
+	}
+	if cur.state == trackAnimated {
+		slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
+	}
+	slot.contentLayer.Send(sel_setContentsRect, motionFrameRect(grid, int(frame)))
+	*cur = appliedTrack{state: state, value: frame, grid: grid}
+	if t != nil {
+		m.constantsSet++
+	}
+}
+
+// motionFrameRect returns the part frame i of g is of the one image, as a layer's contentsRect
+// has it: the image is 1 wide and 1 high. No grid is the whole image.
+func motionFrameRect(g graphicsdriver.MotionFrameGrid, i int) cgRect {
+	if g.Count == 0 {
+		return cgRect{Size: cocoa.CGSize{Width: 1, Height: 1}}
+	}
+	aw, ah := g.Size()
+	x, y := g.Origin(i)
+	return cgRect{
+		Origin: cgPoint{X: float64(x) / float64(aw), Y: float64(y) / float64(ah)},
+		Size:   cocoa.CGSize{Width: float64(g.W) / float64(aw), Height: float64(g.H) / float64(ah)},
+	}
+}
+
+// buildFrameAnimation returns an autoreleased animation of t, a track of MotionFrame whose values
+// are the frames a pass shows and whose times are when each begins to: an animation that jumps
+// from each part of the image to the next.
+func buildFrameAnimation(t *motionTrack, g graphicsdriver.MotionFrameGrid) objc.ID {
+	// The last value is the one before it over again, at the end of the pass: Core Animation
+	// takes one time more than values for an animation that jumps.
+	nsValues := make([]objc.ID, len(t.values)-1)
+	for i := range nsValues {
+		nsValues[i] = objc.ID(class_NSValue).Send(sel_valueWithRect, motionFrameRect(g, int(t.values[i])))
+	}
+	nsTimes := make([]objc.ID, len(t.times))
+	for i, at := range t.times {
+		nsTimes[i] = nsNumber(float64(at))
+	}
+	anim := objc.ID(class_CAKeyframeAnimation).Send(sel_animationWithKeyPath, nsMotionKeyPaths[t.prop])
+	anim.Send(sel_setValues, nsArray(nsValues...))
+	anim.Send(sel_setKeyTimes, nsArray(nsTimes...))
+	anim.Send(sel_setCalculationMode, nsCalculationDiscrete)
+	setMotionTiming(anim, t)
+	return anim
 }
 
 // setLayerProperty sets the value layer has for prop when no animation says otherwise.
@@ -1098,6 +1318,12 @@ func buildMotionAnimation(t *motionTrack, unit float64) objc.ID {
 	anim.Send(sel_setValues, nsArray(nsValues...))
 	anim.Send(sel_setKeyTimes, nsArray(nsTimes...))
 	anim.Send(sel_setTimingFunctions, nsArray(nsEases...))
+	setMotionTiming(anim, t)
+	return anim
+}
+
+// setMotionTiming gives anim t's duration, start, passes and what it does before and after them.
+func setMotionTiming(anim objc.ID, t *motionTrack) {
 	anim.Send(sel_setDuration, t.duration)
 	anim.Send(sel_setBeginTime, t.begin)
 	// With autoreverses, Core Animation counts a pass there and back as one.
@@ -1115,5 +1341,4 @@ func buildMotionAnimation(t *motionTrack, unit float64) objc.ID {
 	// An animation that ended stays, to no effect unless it holds: the layer is not told, and
 	// would otherwise take the track for one it never had.
 	anim.Send(sel_setRemovedOnCompletion, false)
-	return anim
 }

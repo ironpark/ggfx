@@ -835,7 +835,7 @@ func TestSurfaceRefusesMotionLayersItCannotShow(t *testing.T) {
 	s.view.chain = c
 	defer c.release()
 
-	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true}); got != want {
+	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true}); got != want {
 		t.Errorf("MotionCaps = %+v, want %+v", got, want)
 	}
 	good := loopLayers(testLoops(), time.Now())
@@ -976,4 +976,404 @@ func TestSpriteIsShownAsAnIOSurface(t *testing.T) {
 	}
 	defer purego.SyscallN(ioSurface.cfRelease, surface)
 	check("of Display P3", surface, ioSurface.kDisplayP3)
+}
+
+// TestMotionFramesOnALayer checks a flip book as the manager keeps and shows it: its frames in
+// one image with a pixel around each, the part of the image the layer shows with no track, with
+// a track of one frame and under an animation that jumps, and that neither the image nor the
+// animation is made again for the same book given again.
+func TestMotionFramesOnALayer(t *testing.T) {
+	host := newTestHostLayer(t)
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+	if err := loadIOSurface(); err != nil {
+		t.Fatalf("loadIOSurface: %v", err)
+	}
+	var (
+		sel_contentsRect    = objc.RegisterName("contentsRect")
+		sel_contents        = objc.RegisterName("contents")
+		sel_calculationMode = objc.RegisterName("calculationMode")
+		sel_values          = objc.RegisterName("values")
+		sel_keyTimes        = objc.RegisterName("keyTimes")
+		sel_count           = objc.RegisterName("count")
+		sel_objectAtIndex   = objc.RegisterName("objectAtIndex:")
+		sel_rectValue       = objc.RegisterName("rectValue")
+		sel_doubleValue     = objc.RegisterName("doubleValue")
+		sel_beginTime       = objc.RegisterName("beginTime")
+		sel_isEqualToString = objc.RegisterName("isEqualToString:")
+	)
+
+	// Five frames of 3 by 2 pixels lie three by two in an image of 15 by 8. Each pixel says its
+	// frame and where in it it is.
+	const w, h, n = 3, 2, 5
+	newFrames := func() []*image.RGBA {
+		frames := make([]*image.RGBA, n)
+		for i := range frames {
+			f := image.NewRGBA(image.Rect(0, 0, w, h))
+			for y := range h {
+				for x := range w {
+					f.SetRGBA(x, y, color.RGBA{R: uint8(40 * (i + 1)), G: uint8(10 * x), B: uint8(10 * y), A: 0xff})
+				}
+			}
+			frames[i] = f
+		}
+		return frames
+	}
+	frames := newFrames()
+	grid, ok := graphicsdriver.MotionFramesGrid(w, h, n)
+	if !ok || grid.Cols != 3 || grid.Rows != 2 {
+		t.Fatalf("grid = %+v, %v, want 3 columns and 2 rows", grid, ok)
+	}
+	rectOf := func(i int) cgRect {
+		x, y := grid.Origin(i)
+		return cgRect{Origin: cgPoint{X: float64(x) / 15, Y: float64(y) / 8}, Size: cocoa.CGSize{Width: 3.0 / 15, Height: 2.0 / 8}}
+	}
+	whole := cgRect{Size: cocoa.CGSize{Width: 1, Height: 1}}
+	near := func(a, b cgRect) bool {
+		return closeTo(a.Origin.X, b.Origin.X) && closeTo(a.Origin.Y, b.Origin.Y) && closeTo(a.Size.Width, b.Size.Width) && closeTo(a.Size.Height, b.Size.Height)
+	}
+	begin := time.Now()
+	flip := graphicsdriver.MotionTrack{Property: graphicsdriver.MotionFrame, Values: []float32{0, n}, Duration: 2 * time.Second, Repeat: math.Inf(1), Begin: begin}
+	layer := graphicsdriver.MotionLayer{
+		ID: 1, Frame: image.Rect(0, 0, 30, 20), Scale: 2,
+		Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: frames, SpriteID: 4, SpriteVersion: 1},
+		Tracks: []graphicsdriver.MotionTrack{
+			flip,
+			{Property: graphicsdriver.MotionRotate, Values: []float32{0, 1}, Duration: time.Second, Repeat: math.Inf(1), Begin: begin},
+		},
+	}
+	var m motionManager
+	defer m.clearLocked()
+	set := func(l graphicsdriver.MotionLayer) *motionSlot {
+		t.Helper()
+		m.setLayers(t, []graphicsdriver.MotionLayer{l})
+		m.applyTo(host)
+		if len(m.slots) != 1 {
+			t.Fatalf("%d slots, want 1", len(m.slots))
+		}
+		return m.slots[0]
+	}
+	rectShown := func(s *motionSlot) cgRect { return objc.Send[cgRect](s.contentLayer, sel_contentsRect) }
+
+	slot := set(layer)
+	// The one image: every frame where the grid says, with its edge again around it.
+	surface := uintptr(slot.contentLayer.Send(sel_contents))
+	if surface == 0 {
+		t.Fatal("the flip book's layer has no contents")
+	}
+	if r, _, _ := purego.SyscallN(ioSurface.lock, surface, 1, 0); int32(r) != 0 {
+		t.Fatalf("IOSurfaceLock = %d", int32(r))
+	}
+	base, _, _ := purego.SyscallN(ioSurface.baseAddress, surface)
+	stride, _, _ := purego.SyscallN(ioSurface.bytesPerRow, surface)
+	pix := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), 8*int(stride))
+	clamp := func(v, hi int) int { return min(max(v, 0), hi) }
+	for i := range n {
+		x0, y0 := grid.Origin(i)
+		for y := -1; y <= h; y++ {
+			for x := -1; x <= w; x++ {
+				at := (y0+y)*int(stride) + (x0+x)*4
+				// BGRA of the frame's nearest pixel.
+				want := [4]uint8{uint8(10 * clamp(y, h-1)), uint8(10 * clamp(x, w-1)), uint8(40 * (i + 1)), 0xff}
+				if got := [4]uint8(pix[at:]); got != want {
+					t.Errorf("frame %d, pixel (%d, %d) of the image: BGRA %v, want %v", i, x, y, got, want)
+				}
+			}
+		}
+	}
+	purego.SyscallN(ioSurface.unlock, surface, 1, 0)
+
+	// Under the animation the layer's own value is the first frame, for a track that does not
+	// hold to show before and after.
+	if got := rectShown(slot); !near(got, rectOf(0)) {
+		t.Errorf("with a track: contentsRect = %+v, want the first frame's %+v", got, rectOf(0))
+	}
+	anim := slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionFrame])
+	if anim == 0 {
+		t.Fatal("no animation of frames")
+	}
+	if !objc.Send[bool](anim.Send(sel_calculationMode), sel_isEqualToString, nsCalculationDiscrete) {
+		t.Error("the animation of frames does not jump from frame to frame")
+	}
+	values, times := anim.Send(sel_values), anim.Send(sel_keyTimes)
+	if got := objc.Send[uint](values, sel_count); got != n {
+		t.Fatalf("the animation has %d frames, want %d", got, n)
+	}
+	// One time more than frames: the last is the end of the pass.
+	if got := objc.Send[uint](times, sel_count); got != n+1 {
+		t.Fatalf("the animation has %d times, want %d", got, n+1)
+	}
+	for i := range n {
+		if got := objc.Send[cgRect](values.Send(sel_objectAtIndex, uint(i)), sel_rectValue); !near(got, rectOf(i)) {
+			t.Errorf("frame %d of the animation = %+v, want %+v", i, got, rectOf(i))
+		}
+		if got, want := objc.Send[float64](times.Send(sel_objectAtIndex, uint(i)), sel_doubleValue), float64(i)/n; !closeTo(got, want) {
+			t.Errorf("frame %d shows from %g of a pass, want %g", i, got, want)
+		}
+	}
+	if got := objc.Send[float64](times.Send(sel_objectAtIndex, uint(n)), sel_doubleValue); got != 1 {
+		t.Errorf("the last time = %g, want 1", got)
+	}
+	// It and the turn start at one moment.
+	turn := slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionRotate])
+	if a, b := objc.Send[float64](anim, sel_beginTime), objc.Send[float64](turn, sel_beginTime); a != b {
+		t.Errorf("the frames begin at %g and the turn at %g", a, b)
+	}
+
+	// Given again, in new images that hold other pixels under the same name: nothing is read,
+	// copied or made again.
+	copied, built, animated, contents := m.spritesCopied, m.spritesBuilt, m.animationsSet, m.contentsSet
+	again := layer
+	again.Content.Frames = newFrames()
+	again.Content.Frames[2].Pix[0] ^= 0xff
+	again.Frame = again.Frame.Add(image.Pt(7, 0))
+	set(again)
+	if m.spritesCopied != copied || m.spritesBuilt != built || m.animationsSet != animated || m.contentsSet != contents || m.spritesHashed != 0 {
+		t.Errorf("given again: %d copies, %d images, %d animations, %d contents, %d hashes more",
+			m.spritesCopied-copied, m.spritesBuilt-built, m.animationsSet-animated, m.contentsSet-contents, m.spritesHashed)
+	}
+	// A new version is a new image, under the animation that runs.
+	again.Content.SpriteVersion = 2
+	set(again)
+	if m.spritesCopied != copied+1 || m.spritesBuilt != built+1 || m.animationsSet != animated {
+		t.Errorf("a new version: %d copies, %d images, %d animations more, want 1, 1 and 0",
+			m.spritesCopied-copied, m.spritesBuilt-built, m.animationsSet-animated)
+	}
+
+	// A track of one frame is no animation: the layer shows that part.
+	held := layer
+	held.Tracks = []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionFrame, Values: []float32{3.7}}}
+	slot = set(held)
+	if got := rectShown(slot); !near(got, rectOf(3)) {
+		t.Errorf("held at 3.7: contentsRect = %+v, want frame 3's %+v", got, rectOf(3))
+	}
+	if slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionFrame]) != 0 {
+		t.Error("held at one frame, the animation of frames is still there")
+	}
+	// With no track the first frame shows.
+	held.Tracks = nil
+	if got := rectShown(set(held)); !near(got, rectOf(0)) {
+		t.Errorf("with no track: contentsRect = %+v, want the first frame's %+v", got, rectOf(0))
+	}
+
+	// Frames of another size lie otherwise in their image: the same track, of as many frames at
+	// the same times, is then another animation, and one frame held another part.
+	set(layer)
+	animated = m.animationsSet
+	wider := layer
+	wider.Content.SpriteVersion = 3
+	wider.Content.Frames = make([]*image.RGBA, n)
+	for i := range wider.Content.Frames {
+		wider.Content.Frames[i] = image.NewRGBA(image.Rect(0, 0, 2*w, h))
+	}
+	wideGrid, _ := graphicsdriver.MotionFramesGrid(2*w, h, n)
+	slot = set(wider)
+	if m.animationsSet != animated+1 {
+		t.Errorf("frames of another size under the same track: %d animations more, want 1", m.animationsSet-animated)
+	}
+	anim = slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionFrame])
+	if got, want := objc.Send[cgRect](anim.Send(sel_values).Send(sel_objectAtIndex, uint(4)), sel_rectValue), motionFrameRect(wideGrid, 4); !near(got, want) {
+		t.Errorf("frame 4 of the animation of wider frames = %+v, want %+v", got, want)
+	}
+	set(held)
+	held.Content = wider.Content
+	if got, want := rectShown(set(held)), motionFrameRect(wideGrid, 0); !near(got, want) {
+		t.Errorf("wider frames with no track: contentsRect = %+v, want %+v", got, want)
+	}
+
+	// A sprite named as a flip book, and as large as the book's one image, is not that image.
+	set(layer)
+	copied = m.spritesCopied
+	same := layer
+	same.Tracks = nil
+	same.Content = graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 4, SpriteVersion: 1, Sprite: image.NewRGBA(image.Rect(0, 0, 15, 8))}
+	slot = set(same)
+	if m.spritesCopied != copied+1 {
+		t.Errorf("a sprite named as a flip book: %d copies more, want 1", m.spritesCopied-copied)
+	}
+	// And a flip book named as a sprite is not the sprite.
+	set(layer)
+	if m.spritesCopied != copied+2 {
+		t.Errorf("a flip book named as a sprite: %d copies more, want 2", m.spritesCopied-copied)
+	}
+
+	// A sprite on the layer that showed a flip book shows whole.
+	sprite := layer
+	sprite.Tracks = nil
+	sprite.Content = graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, Sprite: frames[0]}
+	slot = set(sprite)
+	if got := rectShown(slot); !near(got, whole) {
+		t.Errorf("a sprite after a flip book: contentsRect = %+v, want the whole image", got)
+	}
+	if slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionFrame]) != 0 {
+		t.Error("a sprite after a flip book still has the animation of frames")
+	}
+
+	// With no name the pixels name the frames: the same in other images are the same book.
+	unnamed := layer
+	unnamed.Content.SpriteID, unnamed.Content.SpriteVersion = 0, 0
+	set(unnamed)
+	copied = m.spritesCopied
+	unnamed.Content.Frames = newFrames()
+	set(unnamed)
+	if m.spritesCopied != copied {
+		t.Errorf("the same pixels with no name: %d copies more", m.spritesCopied-copied)
+	}
+	unnamed.Content.Frames[4].Pix[5] ^= 0xff
+	set(unnamed)
+	if m.spritesCopied != copied+1 {
+		t.Errorf("other pixels with no name: %d copies more, want 1", m.spritesCopied-copied)
+	}
+
+	// In another color a book is another image, the frames' pixels by the color, and in one
+	// color one image. With no color it is as it was given. Each is tagged with the swap chain's
+	// color space when it is shown, and the layer shows the very image that is kept.
+	set(layer)
+	plain := m.pending[0].book
+	copied = m.spritesCopied
+	red := layer
+	red.Content.Color = color.NRGBA{R: 0xff, A: 0x80}
+	redToo := red
+	redToo.ID = 2
+	white := layer
+	white.ID = 3
+	white.Content.Color = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+	m.setLayers(t, []graphicsdriver.MotionLayer{red, redToo, white})
+	if m.spritesCopied != copied+1 {
+		t.Errorf("a book in two colors: %d copies more, want 1", m.spritesCopied-copied)
+	}
+	if a, b, c := m.pending[0].book, m.pending[1].book, m.pending[2].book; a == 0 || a != b || a == c || c != plain {
+		t.Errorf("books of red, red and white = %#x, %#x, %#x; the plain one was %#x", a, b, c, plain)
+	}
+	objc.ID(class_CATransaction).Send(sel_begin)
+	objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+	m.applyLocked(host, 800, 600, ioSurface.kDisplayP3)
+	objc.ID(class_CATransaction).Send(sel_commit)
+	copyValue, err := purego.Dlsym(purego.RTLD_DEFAULT, "IOSurfaceCopyValue")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfEqual, err := purego.Dlsym(purego.RTLD_DEFAULT, "CFEqual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, slot := range m.slots {
+		shown := uintptr(slot.contentLayer.Send(sel_contents))
+		if shown != m.pending[i].book {
+			t.Errorf("layer %d shows %#x, want its book %#x", i, shown, m.pending[i].book)
+		}
+		name, _, _ := purego.SyscallN(copyValue, shown, ioSurface.kColorSpace)
+		if eq, _, _ := purego.SyscallN(cfEqual, name, ioSurface.kDisplayP3); name == 0 || uint8(eq) == 0 {
+			t.Errorf("layer %d: the book's color space is not Display P3", i)
+		}
+		if name != 0 {
+			purego.SyscallN(ioSurface.cfRelease, name)
+		}
+	}
+	{
+		book := m.pending[0].book
+		purego.SyscallN(ioSurface.lock, book, 1, 0)
+		base, _, _ := purego.SyscallN(ioSurface.baseAddress, book)
+		stride, _, _ := purego.SyscallN(ioSurface.bytesPerRow, book)
+		x0, y0 := grid.Origin(0)
+		// The second pixel of the first frame is (40, 10, 0, 255): BGRA by red at half.
+		px := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), 8*int(stride))[y0*int(stride)+(x0+1)*4:]
+		if got, want := [4]uint8(px), [4]uint8{0, 0, 20, 0x80}; got != want {
+			t.Errorf("the red book's pixel = %v, want %v", got, want)
+		}
+		purego.SyscallN(ioSurface.unlock, book, 1, 0)
+	}
+
+	// A book that left the list and comes back under its name is made again, and the layer
+	// shows the one that is kept: the one it showed before is not held on to.
+	plainLayer := layer
+	plainLayer.Tracks = nil
+	set(plainLayer)
+	gone := plainLayer
+	gone.Content = graphicsdriver.MotionContent{}
+	m.setLayers(t, []graphicsdriver.MotionLayer{gone})
+	slot = set(plainLayer)
+	if shown := uintptr(slot.contentLayer.Send(sel_contents)); shown != m.pending[0].book {
+		t.Errorf("a book made again: the layer shows %#x, want %#x", shown, m.pending[0].book)
+	}
+	// No layers hold no books.
+	m.setLayers(t, nil)
+	if len(m.pending) != 0 {
+		t.Errorf("%d layers pending after none were set", len(m.pending))
+	}
+	set(layer)
+
+	// Each pending layer holds its book once, and a list that is replaced gives its books up:
+	// before any layer shows it, a book is held by the layers pending alone.
+	{
+		retainCount, err := purego.Dlsym(purego.RTLD_DEFAULT, "CFGetRetainCount")
+		if err != nil {
+			t.Fatal(err)
+		}
+		held := func(book uintptr) int {
+			n, _, _ := purego.SyscallN(retainCount, book)
+			return int(n)
+		}
+		var fresh motionManager
+		defer fresh.clearLocked()
+		second := layer
+		second.ID = 2
+		fresh.setLayers(t, []graphicsdriver.MotionLayer{layer, second})
+		book := fresh.pending[0].book
+		if got := held(book); got != 2 || fresh.pending[1].book != book {
+			t.Errorf("a book of two pending layers is held %d times, want 2", got)
+		}
+		for range 3 {
+			fresh.setLayers(t, []graphicsdriver.MotionLayer{layer})
+		}
+		if got := held(book); got != 1 || fresh.pending[0].book != book {
+			t.Errorf("a book of one pending layer, set three times, is held %d times, want 1", got)
+		}
+		// The list goes while another reference keeps the book to look at.
+		purego.SyscallN(ioSurface.cfRetain, book)
+		fresh.setLayers(t, nil)
+		if got := held(book); got != 1 {
+			t.Errorf("a book of no pending layer is held %d times besides here, want 0", got-1)
+		}
+		purego.SyscallN(ioSurface.cfRelease, book)
+		// So does a manager that is cleared.
+		fresh.setLayers(t, []graphicsdriver.MotionLayer{layer, second})
+		book = fresh.pending[0].book
+		purego.SyscallN(ioSurface.cfRetain, book)
+		fresh.clearLocked()
+		if got := held(book); got != 1 {
+			t.Errorf("after the manager is cleared its book is held %d times besides here, want 0", got-1)
+		}
+		purego.SyscallN(ioSurface.cfRelease, book)
+
+		// Frames of another size under a name are not the book that has it.
+		fresh.setLayers(t, []graphicsdriver.MotionLayer{layer})
+		book = fresh.pending[0].book
+		sized := layer
+		sized.Content.Frames = make([]*image.RGBA, n)
+		for i := range sized.Content.Frames {
+			sized.Content.Frames[i] = image.NewRGBA(image.Rect(0, 0, w, 2*h))
+		}
+		fresh.setLayers(t, []graphicsdriver.MotionLayer{sized})
+		if fresh.pending[0].book == book || fresh.pending[0].grid.H != 2*h {
+			t.Errorf("frames of another size under the same name took the book of the others: grid %+v", fresh.pending[0].grid)
+		}
+	}
+
+	// Frames without their pixels show nothing, and their track is not kept.
+	bare := layer
+	bare.Content.Frames = []*image.RGBA{frames[0], {Rect: image.Rect(0, 0, w, h), Stride: 4 * w}}
+	slot = set(bare)
+	if slot.contentLayer.Send(sel_contents) != 0 {
+		t.Error("frames without their pixels show something")
+	}
+	if slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionFrame]) != 0 {
+		t.Error("frames without their pixels have an animation of frames")
+	}
+	if got := rectShown(slot); !near(got, whole) {
+		t.Errorf("frames without their pixels: contentsRect = %+v, want the whole image", got)
+	}
+	if slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionRotate]) == 0 {
+		t.Error("frames without their pixels lost the turn too")
+	}
 }

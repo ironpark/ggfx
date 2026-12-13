@@ -18,6 +18,8 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -39,6 +41,24 @@ func TestValidMotionLayers(t *testing.T) {
 		return []layer{{ID: 1, Tracks: []track{tr}}}
 	}
 	many := make([]float32, graphicsdriver.MaxMotionKeys+1)
+	// flip is a layer of n frames, with tr when there is one.
+	flip := func(n int, tr *track) []layer {
+		frames := make([]*image.RGBA, n)
+		for i := range frames {
+			frames[i] = sprite
+		}
+		l := layer{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: frames}}
+		if tr != nil {
+			l.Tracks = []track{*tr}
+		}
+		return []layer{l}
+	}
+	// 17 frames half a side wide and a quarter high: 16 fill the image, in 2 columns and 8 rows
+	// less the pixel around each.
+	big := make([]*image.RGBA, 17)
+	for i := range big {
+		big[i] = &image.RGBA{Rect: image.Rect(0, 0, graphicsdriver.MaxMotionFramesSide/2-2, graphicsdriver.MaxMotionFramesSide/8-2)}
+	}
 	tests := []struct {
 		name   string
 		layers []layer
@@ -92,6 +112,40 @@ func TestValidMotionLayers(t *testing.T) {
 		{"a bezier that is no number", moving(func(t *track) {
 			t.Eases = []ease{{Kind: graphicsdriver.MotionBezier, Y1: nan}, {}}
 		}), false},
+
+		{"frames", flip(4, nil), true},
+		{"no frames", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames}}}, false},
+		{"a frame that is not there", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{sprite, nil}}}}, false},
+		{"frames of two sizes", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{sprite, image.NewRGBA(image.Rect(0, 0, 2, 3))}}}}, false},
+		{"frames of the same size elsewhere", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{sprite, image.NewRGBA(image.Rect(5, 5, 7, 7))}}}}, true},
+		{"frames of no pixels, which show nothing", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{{}, {}}}}}, true},
+		{"as many frames as there may be", flip(graphicsdriver.MaxMotionFrames, nil), true},
+		{"too many frames", flip(graphicsdriver.MaxMotionFrames+1, nil), false},
+		{"frames too wide for one image", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{{Rect: image.Rect(0, 0, graphicsdriver.MaxMotionFramesSide-1, 1)}}}}}, false},
+		{"frames too many for one image", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: big}}}, false},
+		{"frames that fill one image", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: big[:16]}}}, true},
+		{"a track of frames", flip(4, &track{Property: graphicsdriver.MotionFrame, Values: []float32{0, 4}, Duration: time.Second, Repeat: math.Inf(1)}), true},
+		{"one frame held", flip(4, &track{Property: graphicsdriver.MotionFrame, Values: []float32{2}}), true},
+		{"frames stepped through, there and back", flip(4, &track{
+			Property: graphicsdriver.MotionFrame, Values: []float32{0, 3, 1}, Duration: time.Second, Alternate: true,
+			Eases: []ease{{Kind: graphicsdriver.MotionStep}, {}},
+		}), true},
+		{"frames beyond those there are", flip(4, &track{Property: graphicsdriver.MotionFrame, Values: []float32{-5, 90}, Duration: time.Second}), true},
+		{"a track of frames with a bezier", flip(4, &track{
+			Property: graphicsdriver.MotionFrame, Values: []float32{0, 4}, Duration: time.Second,
+			Eases: []ease{{Kind: graphicsdriver.MotionBezier, X1: 0.4, X2: 0.6, Y2: 1}},
+		}), false},
+		{"a track of frames on a sprite", []layer{{
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, Sprite: sprite},
+			Tracks:  []track{{Property: graphicsdriver.MotionFrame, Values: []float32{0, 4}, Duration: time.Second}},
+		}}, false},
+		{"a track of frames on a layer with none", []layer{{Tracks: []track{{Property: graphicsdriver.MotionFrame, Values: []float32{1}}}}}, false},
+		{"a track that shows more frames in a pass than a track has values", flip(graphicsdriver.MaxMotionFrames, &track{
+			Property: graphicsdriver.MotionFrame, Values: []float32{0, graphicsdriver.MaxMotionFrames}, Duration: time.Second,
+		}), false},
+		{"a track that shows as many", flip(graphicsdriver.MaxMotionFrames, &track{
+			Property: graphicsdriver.MotionFrame, Values: []float32{0, graphicsdriver.MaxMotionKeys - 2}, Duration: time.Second,
+		}), true},
 
 		{"a property twice", []layer{{Tracks: []track{
 			{Property: graphicsdriver.MotionRotate, Values: []float32{1}}, {Property: graphicsdriver.MotionRotate, Values: []float32{2}},
@@ -211,9 +265,272 @@ func TestMotionPropertyRest(t *testing.T) {
 	for p, want := range map[graphicsdriver.MotionProperty]float32{
 		graphicsdriver.MotionOpacity: 1, graphicsdriver.MotionTranslateX: 0, graphicsdriver.MotionTranslateY: 0,
 		graphicsdriver.MotionScale: 1, graphicsdriver.MotionScaleX: 1, graphicsdriver.MotionScaleY: 1, graphicsdriver.MotionRotate: 0,
+		graphicsdriver.MotionFrame: 0,
 	} {
 		if got := p.Rest(); got != want {
 			t.Errorf("property %d rests at %g, want %g", p, got, want)
 		}
+	}
+}
+
+func TestMotionFramesGrid(t *testing.T) {
+	for _, tc := range []struct {
+		w, h, n          int
+		cols, rows       int
+		ok               bool
+		atlasW, atlasH   int
+		lastX, lastY     int
+		beyondX, beyondY int
+	}{
+		{w: 2, h: 2, n: 1, cols: 1, rows: 1, ok: true, atlasW: 4, atlasH: 4, lastX: 1, lastY: 1, beyondX: 1, beyondY: 1},
+		// 100 frames of 130 by 50: 7 columns of 132 are 924 wide, 15 rows of 52 are 780 high.
+		{w: 130, h: 50, n: 100, cols: 7, rows: 15, ok: true, atlasW: 924, atlasH: 780, lastX: 1*132 + 1, lastY: 14*52 + 1, beyondX: 133, beyondY: 729},
+		// Tall frames lie side by side.
+		{w: 1, h: 98, n: 5, cols: 5, rows: 1, ok: true, atlasW: 15, atlasH: 100, lastX: 13, lastY: 1, beyondX: 13, beyondY: 1},
+		// Wide ones one under another.
+		{w: 98, h: 1, n: 5, cols: 1, rows: 5, ok: true, atlasW: 100, atlasH: 15, lastX: 1, lastY: 13, beyondX: 1, beyondY: 13},
+		// Too high in the squarest grid, they take the columns there are.
+		{w: 4094, h: 1022, n: 16, cols: 2, rows: 8, ok: true, atlasW: 8192, atlasH: 8192, lastX: 4097, lastY: 7*1024 + 1, beyondX: 4097, beyondY: 7169},
+		{w: 4094, h: 1022, n: 17},
+		{w: graphicsdriver.MaxMotionFramesSide - 1, h: 1, n: 1},
+		{w: 1, h: graphicsdriver.MaxMotionFramesSide - 1, n: 1},
+		{w: 0, h: 4, n: 1},
+		{w: 4, h: 4, n: 0},
+		{w: 1, h: 1, n: graphicsdriver.MaxMotionFrames + 1},
+	} {
+		g, ok := graphicsdriver.MotionFramesGrid(tc.w, tc.h, tc.n)
+		if ok != tc.ok {
+			t.Errorf("%d frames of %dx%d: ok = %v, want %v", tc.n, tc.w, tc.h, ok, tc.ok)
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if g.Cols != tc.cols || g.Rows != tc.rows || g.Count != tc.n || g.W != tc.w || g.H != tc.h {
+			t.Errorf("%d frames of %dx%d: grid %+v, want %d columns and %d rows", tc.n, tc.w, tc.h, g, tc.cols, tc.rows)
+		}
+		if w, h := g.Size(); w != tc.atlasW || h != tc.atlasH {
+			t.Errorf("%d frames of %dx%d: image of %dx%d, want %dx%d", tc.n, tc.w, tc.h, w, h, tc.atlasW, tc.atlasH)
+		}
+		if x, y := g.Origin(tc.n - 1); x != tc.lastX || y != tc.lastY {
+			t.Errorf("%d frames of %dx%d: the last is at (%d, %d), want (%d, %d)", tc.n, tc.w, tc.h, x, y, tc.lastX, tc.lastY)
+		}
+		if x, y := g.Origin(tc.n + 3); x != tc.beyondX || y != tc.beyondY {
+			t.Errorf("%d frames of %dx%d: one after the last is at (%d, %d), want the last's (%d, %d)", tc.n, tc.w, tc.h, x, y, tc.beyondX, tc.beyondY)
+		}
+		if x, y := g.Origin(-2); x != 1 || y != 1 {
+			t.Errorf("%d frames of %dx%d: one before the first is at (%d, %d), want (1, 1)", tc.n, tc.w, tc.h, x, y)
+		}
+	}
+}
+
+// TestPackMotionFrames checks that every frame's pixels are where the grid says, whatever the
+// frame's own rows are like, and that the pixel around a frame repeats the frame's edge.
+func TestPackMotionFrames(t *testing.T) {
+	const w, h, n = 3, 2, 5
+	frames := make([]*image.RGBA, n)
+	for i := range frames {
+		// Each frame is part of a larger image, so its rows are wider than it is.
+		whole := image.NewRGBA(image.Rect(0, 0, w+4, h+3))
+		for j := range whole.Pix {
+			whole.Pix[j] = 0xee
+		}
+		f := whole.SubImage(image.Rect(2, 1, 2+w, 1+h)).(*image.RGBA)
+		for y := range h {
+			for x := range w {
+				f.SetRGBA(2+x, 1+y, color.RGBA{R: uint8(10 * i), G: uint8(x), B: uint8(y), A: 0xff})
+			}
+		}
+		frames[i] = f
+	}
+	g, ok := graphicsdriver.MotionFramesGrid(w, h, n)
+	if !ok {
+		t.Fatal("no grid")
+	}
+	atlas := graphicsdriver.PackMotionFrames(frames, g)
+	if aw, ah := g.Size(); atlas.Bounds() != image.Rect(0, 0, aw, ah) {
+		t.Fatalf("the image is %v, want %dx%d", atlas.Bounds(), aw, ah)
+	}
+	clamp := func(v, hi int) int { return min(max(v, 0), hi) }
+	for i := range frames {
+		x0, y0 := g.Origin(i)
+		for y := -1; y <= h; y++ {
+			for x := -1; x <= w; x++ {
+				want := color.RGBA{R: uint8(10 * i), G: uint8(clamp(x, w-1)), B: uint8(clamp(y, h-1)), A: 0xff}
+				if got := atlas.RGBAAt(x0+x, y0+y); got != want {
+					t.Errorf("frame %d, pixel (%d, %d): %v, want %v", i, x, y, got, want)
+				}
+			}
+		}
+	}
+	// The cells no frame is in stay clear.
+	if g.Cols*g.Rows > n {
+		x0, y0 := (n%g.Cols)*(w+2), (n/g.Cols)*(h+2)
+		if got := atlas.RGBAAt(x0+1, y0+1); got != (color.RGBA{}) {
+			t.Errorf("the cell after the last frame holds %v", got)
+		}
+	}
+}
+
+// TestMotionFrameKeys checks what a track of MotionFrame shows against the track's own values
+// worked out moment by moment.
+func TestMotionFrameKeys(t *testing.T) {
+	type (
+		track = graphicsdriver.MotionTrack
+		ease  = graphicsdriver.MotionEase
+	)
+	step := ease{Kind: graphicsdriver.MotionStep}
+	for _, tc := range []struct {
+		name   string
+		tr     track
+		n      int
+		values []float32
+		times  []float32
+	}{
+		{"each frame as long as the others", track{Values: []float32{0, 4}}, 4,
+			[]float32{0, 1, 2, 3, 3}, []float32{0, 0.25, 0.5, 0.75, 1}},
+		{"one frame", track{Values: []float32{2}}, 4, []float32{2}, nil},
+		{"one frame, beyond the last", track{Values: []float32{9}}, 4, []float32{3}, nil},
+		{"values that stay in one frame", track{Values: []float32{1.2, 1.9, 1.5}}, 4, []float32{1}, nil},
+		{"there and back", track{Values: []float32{0, 3, 0}}, 3,
+			[]float32{0, 1, 2, 1, 0, 0}, []float32{0, 1.0 / 6, 2.0 / 6, 4.0 / 6, 5.0 / 6, 1}},
+		{"backwards", track{Values: []float32{4, 0}}, 4,
+			[]float32{3, 2, 1, 0, 0}, []float32{0, 0.25, 0.5, 0.75, 1}},
+		{"beyond both ends", track{Values: []float32{-2, 6}}, 4,
+			[]float32{0, 1, 2, 3, 3}, []float32{0, 3.0 / 8, 4.0 / 8, 5.0 / 8, 1}},
+		{"steps", track{Values: []float32{0, 2, 1}, Eases: []ease{step, step}}, 4,
+			[]float32{0, 2, 1, 1}, []float32{0, 0.5, 1 - 1e-6, 1}},
+		{"a step to a frame at the very end, taken just short of it", track{Values: []float32{0, 1}, Eases: []ease{step}}, 2,
+			[]float32{0, 1, 1}, []float32{0, 1 - 1e-6, 1}},
+		{"a frame reached at the very end", track{Values: []float32{0, 1}}, 2,
+			[]float32{0, 1, 1}, []float32{0, 1 - 1e-6, 1}},
+		{"times of its own", track{Values: []float32{0, 2, 4}, Times: []float32{0, 0.2, 1}}, 4,
+			[]float32{0, 1, 2, 3, 3}, []float32{0, 0.1, 0.2, 0.6, 1}},
+		{"two values at one time, the later of which shows", track{Values: []float32{0, 0, 3, 3}, Times: []float32{0, 0.5, 0.5, 1}}, 4,
+			[]float32{0, 3, 3}, []float32{0, 0.5, 1}},
+		{"two values at the start", track{Values: []float32{2, 0, 0}, Times: []float32{0, 0, 1}}, 4, []float32{0}, nil},
+	} {
+		values, times, ok := graphicsdriver.MotionFrameKeys(&tc.tr, tc.n)
+		if !ok {
+			t.Errorf("%s: not ok", tc.name)
+			continue
+		}
+		same := len(values) == len(tc.values) && len(times) == len(tc.times)
+		for i := 0; same && i < len(values); i++ {
+			same = values[i] == tc.values[i] && (times == nil || math.Abs(float64(times[i]-tc.times[i])) < 1e-6)
+		}
+		if !same {
+			t.Errorf("%s: frames %v at %v, want %v at %v", tc.name, values, times, tc.values, tc.times)
+		}
+	}
+
+	// Tracks made by chance, against the whole part of their values at many moments.
+	rnd := rand.New(rand.NewPCG(1, 2))
+	for trial := range 400 {
+		n := 1 + rnd.IntN(12)
+		count := 2 + rnd.IntN(6)
+		tr := track{Values: make([]float32, count)}
+		for i := range tr.Values {
+			// Whole numbers now and then: a value that rests on one is where it goes wrong.
+			if rnd.IntN(3) == 0 {
+				tr.Values[i] = float32(rnd.IntN(n+4) - 2)
+			} else {
+				tr.Values[i] = rnd.Float32()*float32(n+4) - 2
+			}
+		}
+		if rnd.IntN(2) == 0 {
+			tr.Times = make([]float32, count)
+			for i := 1; i < count-1; i++ {
+				tr.Times[i] = float32(rnd.IntN(9)) / 8
+			}
+			tr.Times[count-1] = 1
+			slices.Sort(tr.Times)
+		}
+		if rnd.IntN(2) == 0 {
+			tr.Eases = make([]ease, count-1)
+			for i := range tr.Eases {
+				if rnd.IntN(2) == 0 {
+					tr.Eases[i] = step
+				}
+			}
+		}
+		values, times, ok := graphicsdriver.MotionFrameKeys(&tr, n)
+		if !ok {
+			t.Fatalf("trial %d: not ok for %+v", trial, tr)
+		}
+		for i := 1; i < len(times); i++ {
+			if times[i] < times[i-1] {
+				t.Fatalf("trial %d: times go back: %v", trial, times)
+			}
+		}
+		if times != nil && (times[0] != 0 || times[len(times)-1] != 1 || len(times) != len(values)) {
+			t.Fatalf("trial %d: %d values at times %v", trial, len(values), times)
+		}
+		for i := 1; i+1 < len(values); i++ {
+			if values[i] == values[i-1] {
+				t.Fatalf("trial %d: frame %g shows twice in a row: %v", trial, values[i], values)
+			}
+		}
+		at := func(k int) float64 {
+			if tr.Times != nil {
+				return float64(tr.Times[k])
+			}
+			return float64(k) / float64(count-1)
+		}
+		// want is the frame of the track's value at the moment x of a pass.
+		want := func(x float64) float32 {
+			v := float64(tr.Values[count-1])
+			for k := 0; k+1 < count; k++ {
+				t0, t1 := at(k), at(k+1)
+				if x >= t1 {
+					continue
+				}
+				a, b := float64(tr.Values[k]), float64(tr.Values[k+1])
+				v = a
+				if tr.Eases == nil || tr.Eases[k].Kind != graphicsdriver.MotionStep {
+					v = a + (b-a)*(x-t0)/(t1-t0)
+				}
+				break
+			}
+			return float32(min(max(math.Floor(v), 0), float64(n-1)))
+		}
+		got := func(x float64) float32 {
+			if times == nil {
+				return values[0]
+			}
+			f := values[0]
+			for i := range times {
+				if float64(times[i]) <= x {
+					f = values[i]
+				}
+			}
+			return f
+		}
+		// Moments away from where a frame gives way to the next, which is where the two may
+		// differ by the least there is.
+		for s := range 2000 {
+			x := (float64(s) + 0.5) / 2000
+			near := false
+			for _, at := range times {
+				if math.Abs(float64(at)-x) < 2e-6 {
+					near = true
+				}
+			}
+			if near || x > 1-3e-6 {
+				continue
+			}
+			w := want(x)
+			// A value that rests on a whole number is the frame on either side of it.
+			if g := got(x); g != w && want(x-1e-6) != g && want(x+1e-6) != g {
+				t.Fatalf("trial %d: at %g of a pass frame %g shows, want %g; track %+v of %d frames gives %v at %v", trial, x, g, w, tr, n, values, times)
+			}
+		}
+	}
+
+	if _, _, ok := graphicsdriver.MotionFrameKeys(&track{Values: []float32{0, 4096}}, 4096); ok {
+		t.Error("a track of more frames in a pass than a track has values: ok")
+	}
+	if _, _, ok := graphicsdriver.MotionFrameKeys(&track{}, 4); ok {
+		t.Error("a track of no values: ok")
 	}
 }

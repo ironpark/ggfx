@@ -331,6 +331,21 @@ func nativeSprite(sp *image.RGBA) (pix unsafe.Pointer, w, h uint32, ok bool) {
 	return unsafe.Pointer(&sp.Pix[first]), uint32(b.Dx()), uint32(b.Dy()), true
 }
 
+// nativeFrames returns frames as the native driver takes them, and the size of one. It reports
+// false when a frame has not the pixels its bounds say.
+func nativeFrames(frames []*image.RGBA) (native []MotionFramePixels, w, h uint32, ok bool) {
+	native = make([]MotionFramePixels, len(frames))
+	for i, f := range frames {
+		pix, fw, fh, ok := nativeSprite(f)
+		if !ok {
+			return nil, 0, 0, false
+		}
+		native[i] = MotionFramePixels{Pixels: pix, Stride: uint32(f.Stride)}
+		w, h = fw, fh
+	}
+	return native, w, h, true
+}
+
 // MotionCaps implements graphicsdriver.MotionSurface: what of motion layers the native driver
 // shows over this surface. Safe to call from any goroutine.
 func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
@@ -347,6 +362,7 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 		Tracks:    caps&MotionCapsTracks != 0,
 		Images:    caps&MotionCapsImages != 0,
 		CommitNow: caps&MotionCapsCommitNow != 0,
+		Frames:    caps&MotionCapsFrames != 0,
 	}
 }
 
@@ -382,6 +398,12 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 		native       []MotionLayer
 		nativeTracks = make([]MotionTrack, 0, tracks)
 		eases        [][]MotionEase
+		// frames are the frames of the flip books, and frameKeys the values and times of
+		// their tracks as a pass shows them.
+		frames    [][]MotionFramePixels
+		frameKeys [][]float32
+		// showsFrames is whether the library shows flip books, asked once.
+		showsFrames, askedFrames bool
 	)
 	if len(layers) > 0 {
 		native = make([]MotionLayer, len(layers))
@@ -415,6 +437,22 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 				n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
 				n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = pix, w, h, uint32(l.Content.Sprite.Stride)
 			}
+		case graphicsdriver.MotionFrames:
+			if !askedFrames {
+				askedFrames = true
+				showsFrames = s.g.lib.surfaceMotionCaps(s.g.dev, s.id)&MotionCapsFrames != 0
+			}
+			if !showsFrames {
+				// A library from before flip books.
+				return false
+			}
+			// Frames without their pixels show nothing, as a sprite without its does.
+			if fs, w, h, ok := nativeFrames(l.Content.Frames); ok {
+				frames = append(frames, fs)
+				n.Content = MotionContentFrames
+				n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
+				n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = unsafe.Pointer(&fs[0]), w, h, uint32(len(fs))
+			}
 		default:
 			// An image, which no native driver shows yet.
 			return false
@@ -425,6 +463,21 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 		first := len(nativeTracks)
 		for j := range l.Tracks {
 			t := &l.Tracks[j]
+			if t.Property == graphicsdriver.MotionFrame {
+				if n.Content != MotionContentFrames {
+					continue
+				}
+				// The driver takes the frames a pass shows and when, not the values they are
+				// the whole parts of.
+				values, times, ok := graphicsdriver.MotionFrameKeys(t, len(l.Content.Frames))
+				if !ok {
+					return false
+				}
+				frameKeys = append(frameKeys, values, times)
+				shown := *t
+				shown.Values, shown.Times, shown.Eases = values, times, nil
+				t = &shown
+			}
 			nt := MotionTrack{
 				Values:   unsafe.Pointer(&t.Values[0]),
 				Count:    uint32(len(t.Values)),
@@ -459,13 +512,17 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 			}
 			nativeTracks = append(nativeTracks, nt)
 		}
-		n.TrackCount = uint32(len(l.Tracks))
-		n.Tracks = unsafe.Pointer(&nativeTracks[first])
+		if len(nativeTracks) > first {
+			n.TrackCount = uint32(len(nativeTracks) - first)
+			n.Tracks = unsafe.Pointer(&nativeTracks[first])
+		}
 	}
 	st := s.g.lib.surfaceSetMotionLayers(s.g.dev, s.id, native, flags)
 	runtime.KeepAlive(layers)
 	runtime.KeepAlive(nativeTracks)
 	runtime.KeepAlive(eases)
+	runtime.KeepAlive(frames)
+	runtime.KeepAlive(frameKeys)
 	return st == StatusOK
 }
 

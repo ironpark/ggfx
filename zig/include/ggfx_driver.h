@@ -503,7 +503,8 @@ typedef struct GgfxNativeLoop {
 #define GGFX_MOTION_SCALE_X     4u
 #define GGFX_MOTION_SCALE_Y     5u
 #define GGFX_MOTION_ROTATE      6u /* about the anchor, radians, clockwise on the screen */
-#define GGFX_MOTION_PROPERTY_COUNT 7u
+#define GGFX_MOTION_FRAME       7u /* which frame of GGFX_MOTION_CONTENT_FRAMES shows: see below */
+#define GGFX_MOTION_PROPERTY_COUNT 8u
 
 /* GgfxMotionEase.kind */
 #define GGFX_MOTION_EASE_LINEAR 0u
@@ -520,11 +521,13 @@ typedef struct GgfxNativeLoop {
 #define GGFX_MOTION_CONTENT_RECT   1u /* a rectangle of color with corner_radius */
 #define GGFX_MOTION_CONTENT_SPRITE 2u /* the sprite times color; color all zero: as it is */
 #define GGFX_MOTION_CONTENT_IMAGE  3u /* an image the GPU drew; no driver shows one yet */
+#define GGFX_MOTION_CONTENT_FRAMES 4u /* frames shown one at a time, times color: see GgfxMotionFrame */
 
 /* ggfx_surface_motion_caps */
 #define GGFX_MOTION_CAPS_TRACKS     (1u << 0) /* none, rect and sprite layers with any tracks */
 #define GGFX_MOTION_CAPS_IMAGES     (1u << 1) /* GGFX_MOTION_CONTENT_IMAGE */
 #define GGFX_MOTION_CAPS_COMMIT_NOW (1u << 2) /* GGFX_MOTION_COMMIT_NOW */
+#define GGFX_MOTION_CAPS_FRAMES     (1u << 3) /* GGFX_MOTION_CONTENT_FRAMES and GGFX_MOTION_FRAME */
 
 /* ggfx_surface_set_motion_layers flags: the layers show before the call returns, with no frame
  * and no GPU work. A surface that shows nothing yet shows them with its next present. */
@@ -533,6 +536,19 @@ typedef struct GgfxNativeLoop {
 /* The most values a GgfxMotionTrack has. */
 #define GGFX_MOTION_MAX_KEYS 1024u
 
+/* The most frames of GGFX_MOTION_CONTENT_FRAMES, and the most pixels, wide or high, of the one
+ * image the driver keeps them in: side by side, with a pixel around each. */
+#define GGFX_MOTION_MAX_FRAMES 4096u
+#define GGFX_MOTION_MAX_FRAMES_SIDE 8192u
+
+/* One frame of GGFX_MOTION_CONTENT_FRAMES: rows of premultiplied RGBA pixels, stride bytes apart.
+ * Read only during the call. */
+typedef struct GgfxMotionFrame {
+    const uint8_t* pixels;
+    uint32_t stride;
+    uint32_t reserved;
+} GgfxMotionFrame;
+
 /* How a track gets from one value to the next. */
 typedef struct GgfxMotionEase {
     uint32_t kind;
@@ -540,7 +556,12 @@ typedef struct GgfxMotionEase {
 } GgfxMotionEase;
 
 /* Moves one property of a GgfxMotionLayer through values over duration_ns. The arrays are read
- * only during the call. */
+ * only during the call.
+ *
+ * A track of GGFX_MOTION_FRAME is on a layer of GGFX_MOTION_CONTENT_FRAMES alone. Its values are
+ * frames, counted from 0 and held within those there are, each of which shows from its time until
+ * the next one's: it jumps, and eases is NULL. The last value, at time 1, is the one before it
+ * over again. With no such track the first frame shows. */
 typedef struct GgfxMotionTrack {
     const float* values;          /* count values; one: no motion, the fields after flags ignored */
     const float* times;           /* count times in a pass, 0 first, 1 last, none going back; NULL: even */
@@ -574,6 +595,10 @@ typedef struct GgfxMotionLayer {
     uint32_t sprite_width;
     uint32_t sprite_height;
     uint32_t sprite_stride;
+    /* GGFX_MOTION_CONTENT_FRAMES: sprite points at sprite_stride GgfxMotionFrames instead, each
+     * of sprite_width by sprite_height pixels, at most GGFX_MOTION_MAX_FRAMES of them. It may be
+     * NULL for frames that a layer of the last layers set shows under the same name, size,
+     * number and color. */
     uint32_t track_count;
     const GgfxMotionTrack* tracks;  /* one a property at most */
 } GgfxMotionLayer;

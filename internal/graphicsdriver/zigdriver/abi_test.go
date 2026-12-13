@@ -79,6 +79,10 @@ func TestABILayout(t *testing.T) {
 		{"MotionTrack.Repeat", unsafe.Offsetof(MotionTrack{}.Repeat), 40},
 		{"MotionTrack.BeginNs", unsafe.Offsetof(MotionTrack{}.BeginNs), 48},
 
+		{"sizeof(MotionFramePixels)", unsafe.Sizeof(MotionFramePixels{}), 16},
+		{"MotionFramePixels.Pixels", unsafe.Offsetof(MotionFramePixels{}.Pixels), 0},
+		{"MotionFramePixels.Stride", unsafe.Offsetof(MotionFramePixels{}.Stride), 8},
+
 		{"sizeof(MotionLayer)", unsafe.Sizeof(MotionLayer{}), 128},
 		{"MotionLayer.ID", unsafe.Offsetof(MotionLayer{}.ID), 0},
 		{"MotionLayer.Parent", unsafe.Offsetof(MotionLayer{}.Parent), 8},
