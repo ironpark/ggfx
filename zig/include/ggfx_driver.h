@@ -333,6 +333,14 @@ enum {
  * color rgba, custom xyzw). */
 #define GGFX_VERTEX_FLOAT_COUNT      12u
 
+/* Linux DRM/DMA-BUF constants (ABI v4 optional Vulkan extension exports) */
+#define GGFX_DMABUF_MAX_PLANES       4u
+#define GGFX_DRM_FORMAT_MOD_INVALID  0x00ffffffffffffffULL
+#define GGFX_DRM_FORMAT_ARGB8888     0x34325241u /* 'AR24' -> VK_FORMAT_B8G8R8A8_UNORM */
+#define GGFX_DRM_FORMAT_XRGB8888     0x34325258u /* 'XR24' -> VK_FORMAT_B8G8R8A8_UNORM (a=1) */
+#define GGFX_DRM_FORMAT_ABGR8888     0x34324241u /* 'AB24' -> VK_FORMAT_R8G8B8A8_UNORM */
+#define GGFX_DRM_FORMAT_XBGR8888     0x34324258u /* 'XB24' -> VK_FORMAT_R8G8B8A8_UNORM (a=1) */
+
 /* Opaque device handle */
 typedef struct GgfxDevice GgfxDevice;
 
@@ -639,6 +647,40 @@ typedef struct GgfxUploadArena {
     uint32_t row_pitch_alignment;
     uint32_t reserved;
 } GgfxUploadArena;
+
+/* Linux Vulkan DMA-BUF import & DRM query structs (ABI v4 optional exports) */
+typedef struct GgfxDMABufPlane {
+    int32_t  fd;
+    uint32_t stride;
+    uint32_t offset;
+    uint32_t reserved;
+    uint64_t modifier;
+} GgfxDMABufPlane;
+
+typedef struct GgfxDMABufDesc {
+    uint32_t        struct_size;
+    uint32_t        width;
+    uint32_t        height;
+    uint32_t        fourcc;
+    int32_t         sync_file_fd; /* -1 if none */
+    uint32_t        plane_count;  /* 1..GGFX_DMABUF_MAX_PLANES */
+    GgfxDMABufPlane planes[4];
+} GgfxDMABufDesc;
+
+typedef struct GgfxVulkanDRMModifier {
+    uint32_t fourcc;
+    uint32_t reserved;
+    uint64_t modifier;
+} GgfxVulkanDRMModifier;
+
+typedef struct GgfxVulkanDRMInfo {
+    uint32_t struct_size;
+    uint32_t available;      /* 1 if Vulkan DMA-BUF import extensions are active */
+    uint32_t has_render;     /* 1 if render_major/render_minor are valid */
+    uint32_t modifier_count; /* total supported (fourcc, modifier) pairs */
+    int64_t  render_major;
+    int64_t  render_minor;
+} GgfxVulkanDRMInfo;
 
 /* Command records (8-byte aligned inside GgfxBatch.cmds) */
 typedef struct GgfxVerticesHost {
@@ -956,6 +998,54 @@ void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uin
 /* [any-thread] Requests that the next present of surface_handle defer to ggfx_present_on_main_thread
  * (one-shot, consumed on endBatch). No-op if lost, stale, or unsupported. An optional export. */
 void       ggfx_surface_request_main_thread_present(GgfxDevice* dev, uint64_t surface_handle);
+
+/* [any-thread] Returns the borrowed IDCompositionDevice* backing surface_handle on Windows DX12
+ * DirectComposition surfaces, or NULL otherwise. Optional ABI v4 export. */
+void*      ggfx_surface_dcomp_device(GgfxDevice* dev, uint64_t surface_handle);
+
+/* [any-thread] Allocates a new IDCompositionVisual* inserted into surface_handle's DirectComposition
+ * root container visual BELOW the swapchain visual. Optional ABI v4 export. */
+GgfxStatus ggfx_surface_dcomp_create_underlay_visual(GgfxDevice* dev, uint64_t surface_handle,
+                                                     void** out_visual, char* err, size_t cap);
+
+/* [any-thread] Updates offset (bx, by), visual-local clip derived from (bx, by, bw, bh) and
+ * surface-space clip (cx, cy, cw, ch), and visibility of an underlay visual owned by surface_handle.
+ * Optional ABI v4 export. */
+GgfxStatus ggfx_surface_dcomp_set_underlay_visual_bounds(GgfxDevice* dev, uint64_t surface_handle,
+                                                         void* visual,
+                                                         int32_t bx, int32_t by, int32_t bw, int32_t bh,
+                                                         int32_t cx, int32_t cy, int32_t cw, int32_t ch,
+                                                         uint32_t visible, char* err, size_t cap);
+
+/* [any-thread] Removes visual from surface_handle's DirectComposition root visual and releases it.
+ * Optional ABI v4 export. */
+void       ggfx_surface_dcomp_remove_underlay_visual(GgfxDevice* dev, uint64_t surface_handle, void* visual);
+
+/* [any-thread] Commits surface_handle's IDCompositionDevice under the surface lock so commits are
+ * strictly single-owner serialized against swapchain updates. Optional ABI v4 export. */
+GgfxStatus ggfx_surface_dcomp_commit(GgfxDevice* dev, uint64_t surface_handle, char* err, size_t cap);
+
+/* [any-thread] Queries the Vulkan physical device's DRM render node and supported DMA-BUF
+ * (fourcc, modifier) pairs. Writes up to mod_cap entries into out_mods (if non-NULL) and always
+ * stores the total available pair count in out_info->modifier_count. Optional ABI v4 export. */
+GgfxStatus ggfx_vulkan_drm_info(GgfxDevice* dev, GgfxVulkanDRMInfo* out_info,
+                                GgfxVulkanDRMModifier* out_mods, uint32_t mod_cap,
+                                char* err, size_t cap);
+
+/* [render-serialized] Imports a Linux DMA-BUF as an unmanaged read-only sampled texture under
+ * image_id. The caller retains ownership of all FDs in desc (the driver duplicates FDs it hands
+ * to Vulkan and closes duplicates on error). release_token (optional, 0 for none) is reported by
+ * ggfx_image_retire_poll only after image_id has been disposed AND every GPU submission referencing
+ * it has completed. Optional ABI v4 export. */
+GgfxStatus ggfx_image_import_dmabuf(GgfxDevice* dev, uint32_t image_id,
+                                    const GgfxDMABufDesc* desc, uint64_t release_token,
+                                    char* err, size_t cap);
+
+/* [render-serialized] Non-blockingly polls GPU submission fences, destroys retired deferred
+ * resources, and pops up to token_cap retired external image release tokens into out_tokens,
+ * writing the popped count to *out_count. Optional ABI v4 export. */
+GgfxStatus ggfx_image_retire_poll(GgfxDevice* dev, uint64_t* out_tokens, uint32_t token_cap,
+                                  uint32_t* out_count, char* err, size_t cap);
 
 /* [render-serialized] Acquires or grows the shared upload arena (called during init before render
  * thread startup or on the render thread during frame encoding). */

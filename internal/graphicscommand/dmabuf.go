@@ -1,0 +1,64 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package graphicscommand
+
+import (
+	"errors"
+
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+)
+
+// QueryVulkanDRMInfo queries Linux Vulkan DRM render-node and format/modifier
+// capabilities from graphicsDriver. Returns a zero VulkanDRMInfo when the
+// driver does not support Vulkan DMA-BUF import.
+func QueryVulkanDRMInfo(graphicsDriver graphicsdriver.Graphics) graphicsdriver.VulkanDRMInfo {
+	importer, ok := graphicsDriver.(graphicsdriver.DMABufImporter)
+	if !ok {
+		return graphicsdriver.VulkanDRMInfo{}
+	}
+	return importer.QueryVulkanDRMInfo()
+}
+
+// NewExternalDMABufImage synchronously imports a Linux DMA-BUF image on the
+// render thread and returns a live, non-screen, RGBA8 Image proxy.
+func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.DMABufDesc, onRelease func()) (*Image, error) {
+	importer, ok := graphicsDriver.(graphicsdriver.DMABufImporter)
+	if !ok {
+		return nil, errors.ErrUnsupported
+	}
+
+	var drvImg graphicsdriver.Image
+	var err error
+	if threadErr := runOnRenderThread(func() {
+		drvImg, err = importer.NewExternalDMABufImage(desc, onRelease)
+	}, true); threadErr != nil {
+		return nil, threadErr
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return &Image{
+		image:          drvImg,
+		state:          proxyLive,
+		width:          desc.Width,
+		height:         desc.Height,
+		internalWidth:  desc.Width,
+		internalHeight: desc.Height,
+		format:         graphicsdriver.PixelFormatRGBA8,
+		attribute:      "dmabuf",
+		id:             genNextImageID(),
+	}, nil
+}

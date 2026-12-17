@@ -77,6 +77,21 @@ func call7(fn, a1, a2, a3, a4, a5, a6, a7 uintptr) uintptr {
 	return r
 }
 
+// call4 invokes a 4-argument C function.
+//
+//go:uintptrescapes
+func call4(fn, a1, a2, a3, a4 uintptr) uintptr {
+	return callN(fn, 4, a1, a2, a3, a4, 0, 0)
+}
+
+// call14 invokes a 14-argument C function (all integer/pointer scalars).
+//
+//go:uintptrescapes
+func call14(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 uintptr) uintptr {
+	r, _, _ := purego.SyscallN(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
+	return r
+}
+
 func callN(fn uintptr, n int, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
 	buf := syscallArgsPool.Get().(*[maxSyscallArgs]uintptr)
 	buf[0], buf[1], buf[2], buf[3], buf[4], buf[5] = a1, a2, a3, a4, a5, a6
@@ -129,6 +144,18 @@ type library struct {
 	fnSurfaceRequestMainThreadPresent uintptr
 	fnPresentOnMainThreadNoFlush      uintptr
 	fnPresentNextOnMainThread         uintptr
+
+	// Optional Windows DX12 DirectComposition underlay exports (ABI v4 extension).
+	fnSurfaceDCompDevice                  uintptr
+	fnSurfaceDCompCreateUnderlayVisual    uintptr
+	fnSurfaceDCompSetUnderlayVisualBounds uintptr
+	fnSurfaceDCompRemoveUnderlayVisual    uintptr
+	fnSurfaceDCompCommit                  uintptr
+
+	// Optional Linux Vulkan DRM query & DMA-BUF external image import exports (ABI v4 extension).
+	fnVulkanDRMInfo     uintptr
+	fnImageImportDMABuf uintptr
+	fnImageRetirePoll   uintptr
 }
 
 type libSymbol struct {
@@ -318,6 +345,139 @@ func (l *library) surfaceRequestMainThreadPresent(dev uintptr, surface uint64) {
 		return
 	}
 	call2(l.fnSurfaceRequestMainThreadPresent, dev, uintptr(surface))
+}
+
+func (l *library) surfaceDCompDevice(dev uintptr, surface uint64) uintptr {
+	if l.fnSurfaceDCompDevice == 0 {
+		return 0
+	}
+	return call2(l.fnSurfaceDCompDevice, dev, uintptr(surface))
+}
+
+func (l *library) surfaceDCompCreateUnderlayVisual(dev uintptr, surface uint64, outVisual *uintptr, errBuf *byte, errCap uintptr) int32 {
+	if l.fnSurfaceDCompCreateUnderlayVisual == 0 {
+		return StatusErrUnsupported
+	}
+	r := call5(l.fnSurfaceDCompCreateUnderlayVisual,
+		dev,
+		uintptr(surface),
+		uintptr(unsafe.Pointer(outVisual)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outVisual)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) surfaceDCompSetUnderlayVisualBounds(
+	dev uintptr,
+	surface uint64,
+	visual uintptr,
+	bx, by, bw, bh, cx, cy, cw, ch int32,
+	visible bool,
+	errBuf *byte,
+	errCap uintptr,
+) int32 {
+	if l.fnSurfaceDCompSetUnderlayVisualBounds == 0 {
+		return StatusErrUnsupported
+	}
+	var vis uintptr
+	if visible {
+		vis = 1
+	}
+	r := call14(l.fnSurfaceDCompSetUnderlayVisualBounds,
+		dev,
+		uintptr(surface),
+		visual,
+		uintptr(uint32(bx)),
+		uintptr(uint32(by)),
+		uintptr(uint32(bw)),
+		uintptr(uint32(bh)),
+		uintptr(uint32(cx)),
+		uintptr(uint32(cy)),
+		uintptr(uint32(cw)),
+		uintptr(uint32(ch)),
+		vis,
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) surfaceDCompRemoveUnderlayVisual(dev uintptr, surface uint64, visual uintptr) {
+	if l.fnSurfaceDCompRemoveUnderlayVisual == 0 {
+		return
+	}
+	call3(l.fnSurfaceDCompRemoveUnderlayVisual, dev, uintptr(surface), visual)
+}
+
+func (l *library) surfaceDCompCommit(dev uintptr, surface uint64, errBuf *byte, errCap uintptr) int32 {
+	if l.fnSurfaceDCompCommit == 0 {
+		return StatusErrUnsupported
+	}
+	r := call4(l.fnSurfaceDCompCommit,
+		dev,
+		uintptr(surface),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) vulkanDRMInfo(dev uintptr, outInfo *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uint32, errBuf *byte, errCap uintptr) int32 {
+	if l.fnVulkanDRMInfo == 0 {
+		return StatusErrUnsupported
+	}
+	r := call6(l.fnVulkanDRMInfo,
+		dev,
+		uintptr(unsafe.Pointer(outInfo)),
+		uintptr(unsafe.Pointer(outMods)),
+		uintptr(modCap),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outInfo)
+	runtime.KeepAlive(outMods)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) imageImportDMABuf(dev uintptr, imageID uint32, desc *DMABufDesc, releaseToken uint64, errBuf *byte, errCap uintptr) int32 {
+	if l.fnImageImportDMABuf == 0 {
+		return StatusErrUnsupported
+	}
+	r := call6(l.fnImageImportDMABuf,
+		dev,
+		uintptr(imageID),
+		uintptr(unsafe.Pointer(desc)),
+		uintptr(releaseToken),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(desc)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) imageRetirePoll(dev uintptr, outTokens *uint64, tokenCap uint32, outCount *uint32, errBuf *byte, errCap uintptr) int32 {
+	if l.fnImageRetirePoll == 0 {
+		return StatusOK
+	}
+	r := call6(l.fnImageRetirePoll,
+		dev,
+		uintptr(unsafe.Pointer(outTokens)),
+		uintptr(tokenCap),
+		uintptr(unsafe.Pointer(outCount)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outTokens)
+	runtime.KeepAlive(outCount)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
 }
 
 func (l *library) isOccluded(dev uintptr) uint32 {
@@ -726,6 +886,29 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_present_next_on_main_thread"); err == nil {
 		lib.fnPresentNextOnMainThread = addr
+	}
+	// Optional DirectComposition underlay visual exports (all 5 needed together).
+	dcDev, errDCDev := lookupLibrarySymbolFn(h, "ggfx_surface_dcomp_device")
+	dcCreate, errDCCreate := lookupLibrarySymbolFn(h, "ggfx_surface_dcomp_create_underlay_visual")
+	dcBounds, errDCBounds := lookupLibrarySymbolFn(h, "ggfx_surface_dcomp_set_underlay_visual_bounds")
+	dcRemove, errDCRemove := lookupLibrarySymbolFn(h, "ggfx_surface_dcomp_remove_underlay_visual")
+	dcCommit, errDCCommit := lookupLibrarySymbolFn(h, "ggfx_surface_dcomp_commit")
+	if errDCDev == nil && errDCCreate == nil && errDCBounds == nil && errDCRemove == nil && errDCCommit == nil {
+		lib.fnSurfaceDCompDevice = dcDev
+		lib.fnSurfaceDCompCreateUnderlayVisual = dcCreate
+		lib.fnSurfaceDCompSetUnderlayVisualBounds = dcBounds
+		lib.fnSurfaceDCompRemoveUnderlayVisual = dcRemove
+		lib.fnSurfaceDCompCommit = dcCommit
+	}
+	// Optional Vulkan DRM info & DMA-BUF external image import exports.
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_vulkan_drm_info"); err == nil {
+		lib.fnVulkanDRMInfo = addr
+	}
+	dmabufImport, errDMABufImport := lookupLibrarySymbolFn(h, "ggfx_image_import_dmabuf")
+	dmabufRetire, errDMABufRetire := lookupLibrarySymbolFn(h, "ggfx_image_retire_poll")
+	if errDMABufImport == nil && errDMABufRetire == nil {
+		lib.fnImageImportDMABuf = dmabufImport
+		lib.fnImageRetirePoll = dmabufRetire
 	}
 	return lib, nil
 }

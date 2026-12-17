@@ -216,6 +216,17 @@ type UnderlaySurface interface {
 	SyncNextPresent(fn func()) bool
 }
 
+// DCompSurface is an optional capability for a Windows DirectComposition surface that exposes
+// its IDCompositionDevice and manages underlay IDCompositionVisual nodes inserted below the
+// swapchain visual in the surface's root visual tree.
+type DCompSurface interface {
+	DCompDevice() uintptr
+	CreateUnderlayVisual() (uintptr, error)
+	SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error
+	RemoveUnderlayVisual(visual uintptr)
+	CommitDComp() error
+}
+
 // Optional capabilities implemented by Image instances.
 
 // UncommittedImage is an optional capability for a graphicsdriver.Image whose native

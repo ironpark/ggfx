@@ -197,6 +197,14 @@ pub const max_src_images: usize = 4;
 /// (dst xy, src uv, color rgba, custom xyzw), for 2D and 3D shaders alike.
 pub const vertex_floats: u32 = 12;
 
+// Linux DRM/DMA-BUF constants (ABI v4 optional Vulkan extension exports)
+pub const dmabuf_max_planes: u32 = 4;
+pub const drm_format_mod_invalid: u64 = 0x00ff_ffff_ffff_ffff;
+pub const drm_format_argb8888: u32 = 0x34325241; // 'AR24'
+pub const drm_format_xrgb8888: u32 = 0x34325258; // 'XR24'
+pub const drm_format_abgr8888: u32 = 0x34324241; // 'AB24'
+pub const drm_format_xbgr8888: u32 = 0x34324258; // 'XB24'
+
 pub const Rect = extern struct {
     x0: i32,
     y0: i32,
@@ -637,6 +645,39 @@ pub const UploadArena = extern struct {
     flags: u32,
     row_pitch_alignment: u32,
     reserved: u32,
+};
+
+pub const DMABufPlane = extern struct {
+    fd: i32,
+    stride: u32,
+    offset: u32,
+    reserved: u32 = 0,
+    modifier: u64,
+};
+
+pub const DMABufDesc = extern struct {
+    struct_size: u32,
+    width: u32,
+    height: u32,
+    fourcc: u32,
+    sync_file_fd: i32,
+    plane_count: u32,
+    planes: [4]DMABufPlane,
+};
+
+pub const VulkanDRMModifier = extern struct {
+    fourcc: u32,
+    reserved: u32 = 0,
+    modifier: u64,
+};
+
+pub const VulkanDRMInfo = extern struct {
+    struct_size: u32,
+    available: u32,
+    has_render: u32,
+    modifier_count: u32,
+    render_major: i64,
+    render_minor: i64,
 };
 
 pub const VerticesHost = extern struct {
@@ -1125,6 +1166,35 @@ comptime {
     checkOffset(CmdSetQuads, "quad_count", 8);
     checkOffset(CmdSetQuads, "reserved", 12);
     checkOffset(CmdSetQuads, "data", 16);
+
+    checkSize(DMABufPlane, 24);
+    checkOffset(DMABufPlane, "fd", 0);
+    checkOffset(DMABufPlane, "stride", 4);
+    checkOffset(DMABufPlane, "offset", 8);
+    checkOffset(DMABufPlane, "reserved", 12);
+    checkOffset(DMABufPlane, "modifier", 16);
+
+    checkSize(DMABufDesc, 120);
+    checkOffset(DMABufDesc, "struct_size", 0);
+    checkOffset(DMABufDesc, "width", 4);
+    checkOffset(DMABufDesc, "height", 8);
+    checkOffset(DMABufDesc, "fourcc", 12);
+    checkOffset(DMABufDesc, "sync_file_fd", 16);
+    checkOffset(DMABufDesc, "plane_count", 20);
+    checkOffset(DMABufDesc, "planes", 24);
+
+    checkSize(VulkanDRMModifier, 16);
+    checkOffset(VulkanDRMModifier, "fourcc", 0);
+    checkOffset(VulkanDRMModifier, "reserved", 4);
+    checkOffset(VulkanDRMModifier, "modifier", 8);
+
+    checkSize(VulkanDRMInfo, 32);
+    checkOffset(VulkanDRMInfo, "struct_size", 0);
+    checkOffset(VulkanDRMInfo, "available", 4);
+    checkOffset(VulkanDRMInfo, "has_render", 8);
+    checkOffset(VulkanDRMInfo, "modifier_count", 12);
+    checkOffset(VulkanDRMInfo, "render_major", 16);
+    checkOffset(VulkanDRMInfo, "render_minor", 24);
 }
 
 test "abi version and status constants" {

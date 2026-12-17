@@ -55,6 +55,10 @@ type Image struct {
 	// readable reports whether a screen image can be a rendering source (see CanBeSource).
 	readable bool
 
+	// external reports whether this image wraps an externally imported GPU texture
+	// (such as a Linux DMA-BUF) that is read-only, non-atlased, and bypasses pixelCache.
+	external bool
+
 	// id determines the order to lock mu among multiple images.
 	id int64
 
@@ -312,6 +316,15 @@ func (i *Image) Deallocate() {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	if i.external {
+		if i.disposed.Swap(true) {
+			return
+		}
+		i.deallocateLevels()
+		i.unregisterLevels()
+		i.img.Deallocate()
+		return
+	}
 	if i.disposed.Load() {
 		return
 	}
@@ -350,6 +363,9 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 
 // drawTriangles must be called with the mutexes of the image and the source images locked.
 func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *atlas.Shader, uniforms []uint32, canSkipMipmap bool) {
+	if i.external {
+		panic("render: cannot draw into an external DMA-BUF image")
+	}
 	if i.disposed.Load() {
 		return
 	}
@@ -368,12 +384,12 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	// The level every source is drawn from: 0, the image itself, unless the draw shrinks the
 	// first source and every mipmap-capable source's region is aligned for that level.
 	var level int
-	if !canSkipMipmap && srcs[0] != nil && canUseMipmap(srcs[0].imageType) {
+	if !canSkipMipmap && srcs[0] != nil && !srcs[0].external && canUseMipmap(srcs[0].imageType) {
 		level = mipmapLevelFor(vertices, indices)
 		if level > 0 {
 			readsSrcRegions := shader != nil && shader.Program() != nil && shader.Program().ReadsSrcRegions
 			for k, src := range srcs {
-				if src == nil || !canUseMipmap(src.imageType) {
+				if src == nil || src.external || !canUseMipmap(src.imageType) {
 					continue
 				}
 				level = clampMipmapLevelForMode(srcRegions[k], src.width, src.height, level, readsSrcRegions)
@@ -395,9 +411,11 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 		}
 		// src's pending pixel writes have to be applied to the GPU, but its cache doesn't have to
 		// be cleared since src is not modified here.
-		src.cache.writeBackPixelsIfNeeded(src.img)
+		if !src.external {
+			src.cache.writeBackPixelsIfNeeded(src.img)
+		}
 		imgs[k] = src.img
-		if level == 0 || !canUseMipmap(src.imageType) {
+		if level == 0 || src.external || !canUseMipmap(src.imageType) {
 			continue
 		}
 		if img := src.level(level); img != nil {
@@ -437,6 +455,9 @@ func (i *Image) WritePixel(x, y int, pix [4]byte) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	if i.external {
+		panic("render: cannot modify an external DMA-BUF image")
+	}
 	if i.disposed.Load() {
 		return
 	}
@@ -449,6 +470,9 @@ func (i *Image) WritePixels(pix []byte, region image.Rectangle) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	if i.external {
+		panic("render: cannot modify an external DMA-BUF image")
+	}
 	if i.disposed.Load() {
 		return
 	}
@@ -489,6 +513,14 @@ func (i *Image) readPixel(x, y int) ([4]byte, error) {
 	if i.disposed.Load() {
 		return [4]byte{}, nil
 	}
+	if i.external {
+		var pix [4]byte
+		if x < 0 || y < 0 || x >= i.width || y >= i.height {
+			return pix, nil
+		}
+		_, err := i.img.ReadPixels(driver, pix[:i.format.BytesPerPixel()], image.Rect(x, y, x+1, y+1))
+		return pix, err
+	}
 	return i.cache.readPixel(i.img, driver, x, y)
 }
 
@@ -499,6 +531,10 @@ func (i *Image) readPixels(pixels []byte, region image.Rectangle) error {
 	if i.disposed.Load() {
 		clear(pixels)
 		return nil
+	}
+	if i.external {
+		_, err := i.img.ReadPixels(driver, pixels, region)
+		return err
 	}
 	return i.cache.readPixels(i.img, driver, pixels, region)
 }
@@ -535,6 +571,9 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
+	if i.external {
+		panic("render: cannot modify an external DMA-BUF image")
+	}
 	if i.disposed.Load() {
 		return
 	}

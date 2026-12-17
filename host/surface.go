@@ -212,6 +212,52 @@ func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 // underlay presentation.
 func (s *Surface) SyncNextPresent(fn func()) bool { return s.surface.SyncNextPresent(fn) }
 
+// DCompDevice returns the Windows DirectComposition IDCompositionDevice pointer backing s,
+// or 0 on platforms or drivers without DirectComposition underlay support.
+func (s *Surface) DCompDevice() uintptr {
+	if s == nil {
+		return 0
+	}
+	return s.surface.DCompDevice()
+}
+
+// CreateUnderlayVisual allocates an IDCompositionVisual attached to s's DirectComposition
+// root container below the swapchain visual. Returns (0, errors.ErrUnsupported) on non-DComp drivers.
+func (s *Surface) CreateUnderlayVisual() (uintptr, error) {
+	if s == nil {
+		return 0, errors.ErrUnsupported
+	}
+	return s.surface.CreateUnderlayVisual()
+}
+
+// SetUnderlayVisualBounds sets the surface-pixel bounds, optional surface-pixel clip (empty
+// clips to bounds), and visibility of an underlay visual created by CreateUnderlayVisual.
+// Returns errors.ErrUnsupported on non-DComp drivers.
+func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error {
+	if s == nil {
+		return errors.ErrUnsupported
+	}
+	return s.surface.SetUnderlayVisualBounds(visual, bounds, clip, visible)
+}
+
+// RemoveUnderlayVisual detaches visual from s's DirectComposition root visual and releases it.
+// No-op on non-DComp drivers.
+func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
+	if s == nil {
+		return
+	}
+	s.surface.RemoveUnderlayVisual(visual)
+}
+
+// CommitDComp commits pending DirectComposition mutations on s's IDCompositionDevice.
+// Returns errors.ErrUnsupported on non-DComp drivers.
+func (s *Surface) CommitDComp() error {
+	if s == nil {
+		return errors.ErrUnsupported
+	}
+	return s.surface.CommitDComp()
+}
+
 // Dispose deallocates the screen and releases s after the commands queued before it. A window
 // system disposes a window's surface before it destroys the window.
 func (s *Surface) Dispose() {

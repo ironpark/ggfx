@@ -87,18 +87,27 @@ const FrameSlot = struct {
 
 const Surface = struct {
     hwnd: win32.HWND,
+    dcomp: ?swapchain_mod.DCompTree = null,
     swapchain: ?swapchain_mod.SwapChain = null,
     screen_image_id: u32 = 0,
     screen_width: u32 = 0,
     screen_height: u32 = 0,
     drawn: bool = false,
+    target_opaque: std.atomic.Value(bool) = .init(true),
     window_state: std.atomic.Value(u32) = .init(0),
     shrink_check_pending: std.atomic.Value(bool) = .init(false),
 
-    fn deinit(self: *Surface) void {
+    fn deinit(self: *Surface, gpa: Allocator) void {
+        if (self.dcomp) |*dc| {
+            _ = dc.swapchain_visual.setContent(null);
+        }
         if (self.swapchain) |*sc| {
             sc.deinit();
             self.swapchain = null;
+        }
+        if (self.dcomp) |*dc| {
+            dc.deinit(gpa);
+            self.dcomp = null;
         }
     }
 };
@@ -154,6 +163,7 @@ pub const Backend = struct {
     debug: ?*d3d12.ID3D12Debug = null,
     dred_enabled: bool = false,
     allow_tearing: bool = false,
+    supports_dcomp: bool = false,
     factory4: *dxgi.IDXGIFactory4,
     device: *d3d12.ID3D12Device,
     cmd_queue: *d3d12.ID3D12CommandQueue,
@@ -447,6 +457,7 @@ pub const Backend = struct {
             .debug = debug_iface,
             .dred_enabled = dred_enabled,
             .allow_tearing = allow_tearing,
+            .supports_dcomp = supports_dcomp,
             .factory4 = factory4,
             .device = device,
             .cmd_queue = cmd_queue,
@@ -557,7 +568,7 @@ pub const Backend = struct {
         var surf_it = self.surfaces.iterator();
         while (surf_it.next()) |entry| {
             const surf = entry.value.*;
-            surf.deinit();
+            surf.deinit(gpa);
             gpa.destroy(surf);
         }
         self.surfaces.deinit(gpa);
@@ -1249,18 +1260,21 @@ pub const Backend = struct {
         };
         self.surfaces_lock.unlock();
 
+        const desired_opaque = surf.target_opaque.load(.acquire);
         if (surf.swapchain == null) {
+            const dcomp_ptr: ?*swapchain_mod.DCompTree = if (surf.dcomp != null) &surf.dcomp.? else null;
             const sc = try swapchain_mod.SwapChain.create(
                 self.device,
                 self.factory4,
                 self.cmd_queue,
-                &self.dcomp_lib,
-                &self.user32_lib,
+                dcomp_ptr,
+                &self.surfaces_lock,
                 surf.hwnd,
                 w,
                 h,
                 self.frames_in_flight,
                 self.allow_tearing,
+                desired_opaque,
                 self.descriptors.rtv_size,
                 diag,
             );
@@ -1272,7 +1286,9 @@ pub const Backend = struct {
                 _ = surf.shrink_check_pending.swap(false, .acq_rel);
                 surf.swapchain.?.requestShrinkAfterNonLiveResize(w, h);
             }
-            if (!surf.swapchain.?.canReuseBuffers(w, h)) {
+            if (surf.dcomp != null and surf.swapchain.?.needsAlphaModeRecreate(desired_opaque)) {
+                try self.recreateSurfaceSwapChainForOpaque(surf, w, h, desired_opaque, diag);
+            } else if (!surf.swapchain.?.canReuseBuffers(w, h)) {
                 try self.resizeSurfaceSwapChain(surf, w, h, diag);
             }
         }
@@ -1382,7 +1398,7 @@ pub const Backend = struct {
         };
         self.surfaces_lock.unlock();
 
-        surf.deinit();
+        surf.deinit(self.gpa);
         self.gpa.destroy(surf);
         self.bound_rtv = 0;
         self.bound_dsv = 0;
@@ -2134,10 +2150,7 @@ pub const Backend = struct {
         caps: *abi.SurfaceCaps,
         diag: *Diag,
     ) Error!u64 {
-        if ((desc.flags & abi.surface_transparent) != 0) {
-            diag.set("directx: a transparent surface is not supported");
-            return error.Unsupported;
-        }
+        const want_transparent = (desc.flags & abi.surface_transparent) != 0;
         const kind: abi.SurfaceKind = @fromBackingInt(@intCast(desc.kind));
         if (kind != .hwnd) {
             diag.print("directx: NewSurface needs SurfaceKindHWND, got {d}", .{desc.kind});
@@ -2149,9 +2162,34 @@ pub const Backend = struct {
         }
         const hwnd: win32.HWND = @ptrFromInt(@as(usize, @intCast(desc.handle1)));
 
+        const can_dcomp = self.supports_dcomp and self.user32_lib.windowHasNoRedirectionBitmap(hwnd);
+        if (want_transparent and !can_dcomp) {
+            diag.set("directx: a transparent surface requires DirectComposition and WS_EX_NOREDIRECTIONBITMAP");
+            return error.Unsupported;
+        }
+
+        var dcomp_tree: ?swapchain_mod.DCompTree = null;
+        if (can_dcomp) {
+            var dcomp_diag = Diag.none();
+            if (swapchain_mod.DCompTree.init(&self.dcomp_lib, hwnd, if (want_transparent) diag else &dcomp_diag)) |tree| {
+                dcomp_tree = tree;
+            } else |err| {
+                if (want_transparent) return err;
+                // Opaque surface falls back gracefully to a plain HWND swapchain if DComp init fails.
+            }
+        }
+        errdefer if (dcomp_tree) |*dc| dc.deinit(self.gpa);
+
         const surf = self.gpa.create(Surface) catch return error.OutOfMemory;
         errdefer self.gpa.destroy(surf);
-        surf.* = .{ .hwnd = hwnd };
+        surf.* = .{
+            .hwnd = hwnd,
+            .dcomp = dcomp_tree,
+            .target_opaque = .init(!want_transparent),
+        };
+        // Ownership of `dcomp_tree` moved to `surf`.
+        dcomp_tree = null;
+        errdefer surf.deinit(self.gpa);
 
         self.surfaces_lock.lock();
         const handle = self.surfaces.insert(self.gpa, surf) catch |err| {
@@ -2167,6 +2205,117 @@ pub const Backend = struct {
             .reserved = 0,
         };
         return handle;
+    }
+
+    pub fn surfaceSupportsUnderlay(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse return false;
+        return slot.*.dcomp != null;
+    }
+
+    pub fn surfaceSetOpaque(self: *Backend, handle: u64, opaque_flag: bool) void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse return;
+        const surf = slot.*;
+        if (surf.dcomp == null) return;
+        surf.target_opaque.store(opaque_flag, .release);
+    }
+
+    pub fn surfaceRequestMainThreadPresent(self: *Backend, handle: u64) void {
+        _ = self;
+        _ = handle;
+    }
+
+    pub fn surfaceDCompDevice(self: *Backend, handle: u64) ?*anyopaque {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse return null;
+        const dc = if (slot.*.dcomp) |*t| t else return null;
+        return @ptrCast(dc.device);
+    }
+
+    pub fn surfaceDCompCreateUnderlayVisual(
+        self: *Backend,
+        handle: u64,
+        diag: *Diag,
+    ) Error!*anyopaque {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse {
+            diag.print("directx: unknown surface_handle 0x{x}", .{handle});
+            return error.UnknownHandle;
+        };
+        const dc = if (slot.*.dcomp) |*t| t else {
+            diag.set("directx: surface does not use DirectComposition");
+            return error.Unsupported;
+        };
+        const vis = try dc.createUnderlayVisual(self.gpa, diag);
+        return @ptrCast(vis);
+    }
+
+    pub fn surfaceDCompSetUnderlayVisualBounds(
+        self: *Backend,
+        handle: u64,
+        visual_raw: ?*anyopaque,
+        bx: i32,
+        by: i32,
+        bw: i32,
+        bh: i32,
+        cx: i32,
+        cy: i32,
+        cw: i32,
+        ch: i32,
+        visible: bool,
+        diag: *Diag,
+    ) Error!void {
+        const ptr = visual_raw orelse {
+            diag.set("directx: underlay visual is null");
+            return error.InvalidArgument;
+        };
+        const vis: *dcomp.IDCompositionVisual = @ptrCast(@alignCast(ptr));
+
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse {
+            diag.print("directx: unknown surface_handle 0x{x}", .{handle});
+            return error.UnknownHandle;
+        };
+        const dc = if (slot.*.dcomp) |*t| t else {
+            diag.set("directx: surface does not use DirectComposition");
+            return error.Unsupported;
+        };
+        try dc.setUnderlayVisualBounds(vis, bx, by, bw, bh, cx, cy, cw, ch, visible, diag);
+    }
+
+    pub fn surfaceDCompRemoveUnderlayVisual(
+        self: *Backend,
+        handle: u64,
+        visual_raw: ?*anyopaque,
+    ) void {
+        const ptr = visual_raw orelse return;
+        const vis: *dcomp.IDCompositionVisual = @ptrCast(@alignCast(ptr));
+
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse return;
+        const dc = if (slot.*.dcomp) |*t| t else return;
+        dc.removeUnderlayVisual(vis);
+    }
+
+    pub fn surfaceDCompCommit(self: *Backend, handle: u64, diag: *Diag) Error!void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse {
+            diag.print("directx: unknown surface_handle 0x{x}", .{handle});
+            return error.UnknownHandle;
+        };
+        const dc = if (slot.*.dcomp) |*t| t else {
+            diag.set("directx: surface does not use DirectComposition");
+            return error.Unsupported;
+        };
+        try dc.commit(diag);
     }
 
     pub fn setWindowState(self: *Backend, handle: u64, flags: u32) void {
@@ -2446,22 +2595,65 @@ pub const Backend = struct {
             return;
         };
         const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
+        const desired_opaque = surf.target_opaque.load(.acquire);
         var need_resize = false;
+        var need_alpha_recreate = false;
         if (surf.swapchain) |*sc| {
             if (!live_resizing and surf.shrink_check_pending.swap(false, .acq_rel)) {
                 sc.requestShrinkAfterNonLiveResize(w, h);
             }
-            // ResizeBuffers discards the current back buffer, so a shrink must only run before
-            // the frame's first draw to this surface (`!surf.drawn`); once the frame has drawn
-            // to it, keep `shrink_requested` latched until the next frame's first screen draw
-            // instead of losing the draws already recorded this frame.
-            need_resize = (!live_resizing and sc.shrink_requested and !surf.drawn) or !sc.buffers_valid;
+            if (!surf.drawn and surf.dcomp != null and sc.needsAlphaModeRecreate(desired_opaque)) {
+                need_alpha_recreate = true;
+            } else {
+                // ResizeBuffers discards the current back buffer, so a shrink must only run before
+                // the frame's first draw to this surface (`!surf.drawn`); once the frame has drawn
+                // to it, keep `shrink_requested` latched until the next frame's first screen draw
+                // instead of losing the draws already recorded this frame.
+                need_resize = (!live_resizing and sc.shrink_requested and !surf.drawn) or !sc.buffers_valid;
+            }
         }
         self.surfaces_lock.unlock();
 
-        if (need_resize) {
+        if (need_alpha_recreate) {
+            try self.recreateSurfaceSwapChainForOpaque(surf, w, h, desired_opaque, diag);
+        } else if (need_resize) {
             try self.resizeSurfaceSwapChain(surf, w, h, diag);
         }
+    }
+
+    fn recreateSurfaceSwapChainForOpaque(
+        self: *Backend,
+        surf: *Surface,
+        w: u32,
+        h: u32,
+        target_opaque: bool,
+        diag: *Diag,
+    ) Error!void {
+        const slot = try self.readySlot(diag);
+        if (self.cmd_list_open) {
+            try self.closeAndExecuteCmdList(diag);
+        }
+        try self.waitForQueueIdle(diag);
+        self.releaseDeferredForFrame(slot.index);
+        self.descriptors.resetFrame(slot.index);
+        slot.allocator_needs_reset = true;
+        self.bound_rtv = 0;
+        self.bound_dsv = 0;
+        surf.drawn = false;
+
+        surf.swapchain.?.recreateForOpaque(
+            self.device,
+            self.factory4,
+            self.cmd_queue,
+            &surf.dcomp.?,
+            &self.surfaces_lock,
+            w,
+            h,
+            target_opaque,
+            diag,
+        ) catch |err| {
+            return self.checkDeviceRemovedOr(err, "RecreateSwapChainForAlphaMode", diag);
+        };
     }
 
     fn resizeSurfaceSwapChain(self: *Backend, surf: *Surface, w: u32, h: u32, diag: *Diag) Error!void {
@@ -2481,7 +2673,8 @@ pub const Backend = struct {
         // present_snapshot with invalid buffers on a subsequent frame.
         surf.drawn = false;
 
-        surf.swapchain.?.resize(self.device, w, h, diag) catch |err| {
+        const dcomp_ptr: ?*swapchain_mod.DCompTree = if (surf.dcomp != null) &surf.dcomp.? else null;
+        surf.swapchain.?.resize(self.device, dcomp_ptr, &self.surfaces_lock, w, h, diag) catch |err| {
             return self.checkDeviceRemovedOr(err, "ResizeBuffers", diag);
         };
     }
@@ -2786,6 +2979,7 @@ test {
     _ = com;
     _ = dxgi;
     _ = d3d12;
+    _ = dcomp;
     _ = descriptors;
     _ = upload;
     _ = swapchain_mod;

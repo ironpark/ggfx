@@ -110,6 +110,12 @@ type Graphics struct {
 	syncHooksMu sync.Mutex
 	syncHooks   map[uint64][]func()
 
+	// Release callbacks registered for imported external DMA-BUF images, keyed
+	// by monotonic non-zero tokens retired once the GPU finishes using each image.
+	extReleaseMu   sync.Mutex
+	extReleaseNext uint64
+	extReleases    map[uint64]func()
+
 	// verticesLost and quadsLost report that a submission failed since the last SetVertices or
 	// SetQuadInstances, so the buffer a draw would read may have been discarded with the batch
 	// that carried it. The native driver cannot tell: a batch rejected before execution leaves
@@ -436,6 +442,9 @@ func (g *Graphics) Trim() error {
 	}
 	g.errBuf[0] = 0
 	st := g.lib.deviceTrim(g.dev, &g.errBuf[0], uintptr(len(g.errBuf)))
+	if st == StatusOK {
+		g.pollRetiredExternalImages()
+	}
 	return statusToError("device_trim", st, g.errBuf[:])
 }
 
@@ -683,6 +692,7 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	}
 
 	g.shrinkSharedArena()
+	g.pollRetiredExternalImages()
 
 	// Re-acquire the shared upload arena at frame boundaries if initial
 	// acquisition failed transiently or Trim() reclaimed the previous mapping.
@@ -942,6 +952,9 @@ func (g *Graphics) DrawQuads(
 	if dstImg.disposed || dstImg.createFailed {
 		return fmt.Errorf("%w: destination image is not live", ErrUnknownHandle)
 	}
+	if dstImg.external {
+		return fmt.Errorf("%w: cannot draw into an external image", ErrInvalidArgument)
+	}
 	sh, ok := shader.(*Shader)
 	if !ok || sh == nil || sh.g != g {
 		return fmt.Errorf("%w: invalid shader", ErrInvalidArgument)
@@ -1075,6 +1088,9 @@ func (g *Graphics) DrawTriangles(
 	if dstImg.disposed || dstImg.createFailed {
 		return fmt.Errorf("%w: destination image is not live", ErrUnknownHandle)
 	}
+	if dstImg.external {
+		return fmt.Errorf("%w: cannot draw into an external image", ErrInvalidArgument)
+	}
 	sh, ok := shader.(*Shader)
 	if !ok || sh == nil || sh.g != g {
 		return fmt.Errorf("%w: invalid shader", ErrInvalidArgument)
@@ -1185,9 +1201,10 @@ func (g *Graphics) Close() error {
 	}
 
 	g.devMu.Lock()
-	defer g.devMu.Unlock()
 	g.shared.clear()
 	if g.dev == 0 {
+		g.devMu.Unlock()
+		g.drainExternalReleases()
 		return flushErr
 	}
 
@@ -1195,6 +1212,9 @@ func (g *Graphics) Close() error {
 	st := g.lib.deviceDestroy(g.dev, &g.errBuf[0], uintptr(len(g.errBuf)))
 	g.dev = 0
 	destroyErr := statusToError("device_destroy", st, g.errBuf[:])
+	g.devMu.Unlock()
+
+	g.drainExternalReleases()
 	return errors.Join(flushErr, destroyErr)
 }
 

@@ -12,6 +12,9 @@ const ext_surface = "VK_KHR_surface";
 const ext_xlib_surface = "VK_KHR_xlib_surface";
 const ext_wayland_surface = "VK_KHR_wayland_surface";
 const ext_debug_utils = "VK_EXT_debug_utils";
+const ext_get_phys_props2 = "VK_KHR_get_physical_device_properties2";
+const ext_ext_mem_caps = "VK_KHR_external_memory_capabilities";
+const ext_ext_sem_caps = "VK_KHR_external_semaphore_capabilities";
 const layer_validation = "VK_LAYER_KHRONOS_validation";
 
 /// Ring buffer collecting validation ERROR messages from VK_EXT_debug_utils.
@@ -110,7 +113,7 @@ pub const Instance = struct {
             );
         }
 
-        var enabled_exts_buf: [4][*:0]const u8 = undefined;
+        var enabled_exts_buf: [7][*:0]const u8 = undefined;
         var enabled_ext_count: u32 = 0;
 
         // Enable available surface extensions only — headless works with 0 surface extensions.
@@ -132,6 +135,17 @@ pub const Instance = struct {
                 has_wayland = true;
                 enabled_exts_buf[enabled_ext_count] = ext_wayland_surface;
                 enabled_ext_count += 1;
+            }
+        }
+
+        // On Vulkan 1.0, enable KHR capability/property2 extensions needed by DRM & DMA-BUF
+        // device extensions (all three are core in Vulkan 1.1+).
+        if (api_version < vk.API_VERSION_1_1) {
+            for ([_][*:0]const u8{ ext_get_phys_props2, ext_ext_mem_caps, ext_ext_sem_caps }) |ext| {
+                if (hasExtension(avail_exts[0..ext_count], std.mem.span(ext))) {
+                    enabled_exts_buf[enabled_ext_count] = ext;
+                    enabled_ext_count += 1;
+                }
             }
         }
 

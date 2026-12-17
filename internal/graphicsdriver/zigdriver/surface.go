@@ -52,6 +52,7 @@ var (
 	_ graphicsdriver.DamagedSurface     = (*Surface)(nil)
 	_ graphicsdriver.WindowStateSurface = (*Surface)(nil)
 	_ graphicsdriver.UnderlaySurface    = (*Surface)(nil)
+	_ graphicsdriver.DCompSurface       = (*Surface)(nil)
 	_ graphicsdriver.ReadableSurface    = (*Surface)(nil)
 )
 
@@ -579,15 +580,22 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 }
 
 // SupportsUnderlay implements graphicsdriver.UnderlaySurface.
-// Requires a main-thread runner and per-surface atomic transaction support so
-// hooks never run off the main thread or cross surface boundaries.
+// On Metal, requires a main-thread runner and per-surface atomic transaction support so
+// hooks never run off the main thread or cross surface boundaries. On DX12 DirectComposition,
+// underlay compositing does not defer Present to the main thread and is queried directly.
 func (s *Surface) SupportsUnderlay() bool {
-	if s.disposed.Load() || !s.g.hasMainThreadRunner() {
+	if s.disposed.Load() {
+		return false
+	}
+	if s.g.caps.Backend == BackendMetal && !s.g.hasMainThreadRunner() {
 		return false
 	}
 	s.g.devMu.RLock()
 	defer s.g.devMu.RUnlock()
-	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnPresentNextOnMainThread == 0 {
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return false
+	}
+	if s.g.caps.Backend == BackendMetal && s.g.lib.fnPresentNextOnMainThread == 0 {
 		return false
 	}
 	return s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) != 0
@@ -611,6 +619,11 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 	if fn == nil || s.disposed.Load() || !s.g.hasMainThreadRunner() {
 		return false
 	}
+	// DX12 Present and DirectComposition Commit are separate transactions; only Metal
+	// supports synchronized main-thread presentation transactions.
+	if s.g.caps.Backend == BackendDX12 {
+		return false
+	}
 	s.g.devMu.RLock()
 	defer s.g.devMu.RUnlock()
 	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnPresentNextOnMainThread == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
@@ -619,6 +632,122 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 	s.g.appendSyncPresentHook(s.id, fn)
 	s.g.lib.surfaceRequestMainThreadPresent(s.g.dev, s.id)
 	return true
+}
+
+// DCompDevice implements graphicsdriver.DCompSurface.
+func (s *Surface) DCompDevice() uintptr {
+	if s.disposed.Load() {
+		return 0
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceDCompDevice == 0 {
+		return 0
+	}
+	return s.g.lib.surfaceDCompDevice(s.g.dev, s.id)
+}
+
+// CreateUnderlayVisual implements graphicsdriver.DCompSurface.
+func (s *Surface) CreateUnderlayVisual() (uintptr, error) {
+	if s.disposed.Load() {
+		return 0, ErrUnknownHandle
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return 0, ErrClosed
+	}
+	if s.g.lib.fnSurfaceDCompCreateUnderlayVisual == 0 {
+		return 0, ErrUnsupported
+	}
+	var vis uintptr
+	s.g.mainErrMu.Lock()
+	s.g.mainErrBuf[0] = 0
+	st := s.g.lib.surfaceDCompCreateUnderlayVisual(s.g.dev, s.id, &vis, &s.g.mainErrBuf[0], uintptr(len(s.g.mainErrBuf)))
+	err := statusToError("surface_dcomp_create_underlay_visual", st, s.g.mainErrBuf[:])
+	s.g.mainErrMu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return vis, nil
+}
+
+// SetUnderlayVisualBounds implements graphicsdriver.DCompSurface.
+func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error {
+	if s.disposed.Load() {
+		return ErrUnknownHandle
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return ErrClosed
+	}
+	if s.g.lib.fnSurfaceDCompSetUnderlayVisualBounds == 0 {
+		return ErrUnsupported
+	}
+	var bx, by, bw, bh int32
+	if !bounds.Empty() {
+		bx = int32(bounds.Min.X)
+		by = int32(bounds.Min.Y)
+		bw = int32(bounds.Dx())
+		bh = int32(bounds.Dy())
+	}
+	var cx, cy, cw, ch int32
+	if !clip.Empty() {
+		cx = int32(clip.Min.X)
+		cy = int32(clip.Min.Y)
+		cw = int32(clip.Dx())
+		ch = int32(clip.Dy())
+	}
+	s.g.mainErrMu.Lock()
+	s.g.mainErrBuf[0] = 0
+	st := s.g.lib.surfaceDCompSetUnderlayVisualBounds(
+		s.g.dev,
+		s.id,
+		visual,
+		bx, by, bw, bh,
+		cx, cy, cw, ch,
+		visible,
+		&s.g.mainErrBuf[0],
+		uintptr(len(s.g.mainErrBuf)),
+	)
+	err := statusToError("surface_dcomp_set_underlay_visual_bounds", st, s.g.mainErrBuf[:])
+	s.g.mainErrMu.Unlock()
+	return err
+}
+
+// RemoveUnderlayVisual implements graphicsdriver.DCompSurface.
+func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
+	if visual == 0 || s.disposed.Load() {
+		return
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceDCompRemoveUnderlayVisual == 0 {
+		return
+	}
+	s.g.lib.surfaceDCompRemoveUnderlayVisual(s.g.dev, s.id, visual)
+}
+
+// CommitDComp implements graphicsdriver.DCompSurface.
+func (s *Surface) CommitDComp() error {
+	if s.disposed.Load() {
+		return ErrUnknownHandle
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return ErrClosed
+	}
+	if s.g.lib.fnSurfaceDCompCommit == 0 {
+		return ErrUnsupported
+	}
+	s.g.mainErrMu.Lock()
+	s.g.mainErrBuf[0] = 0
+	st := s.g.lib.surfaceDCompCommit(s.g.dev, s.id, &s.g.mainErrBuf[0], uintptr(len(s.g.mainErrBuf)))
+	err := statusToError("surface_dcomp_commit", st, s.g.mainErrBuf[:])
+	s.g.mainErrMu.Unlock()
+	return err
 }
 
 // Dispose implements graphicsdriver.Surface. Called on the render thread.

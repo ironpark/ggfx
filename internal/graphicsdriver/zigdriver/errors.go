@@ -39,7 +39,7 @@ var (
 	ErrUnknownHandle            = errors.New("zigdriver: unknown handle")
 	ErrDuplicateHandle          = errors.New("zigdriver: duplicate handle")
 	ErrShaderCompile            = errors.New("zigdriver: shader compile failed")
-	ErrUnsupported              = errors.New("zigdriver: unsupported")
+	ErrUnsupported              = fmt.Errorf("zigdriver: %w", errors.ErrUnsupported)
 	ErrMalformedBatch           = errors.New("zigdriver: malformed batch")
 	ErrSurfaceLost              = errors.New("zigdriver: surface lost")
 	ErrInternal                 = errors.New("zigdriver: internal error")
