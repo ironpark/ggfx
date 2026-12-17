@@ -115,8 +115,9 @@ type Surface struct {
 }
 
 // NewSurface makes a surface for target. transparent asks for a surface that composites with
-// what is behind it; DirectX returns an error for one. NewSurface is called on the main thread,
-// after [Init].
+// what is behind it. The Go DirectX driver returns an error for one; the Zig DirectX 12 driver
+// makes one only for a window with WS_EX_NOREDIRECTIONBITMAP, through DirectComposition, and
+// returns an error otherwise. NewSurface is called on the main thread, after [Init].
 func NewSurface(target SurfaceTarget, transparent bool) (*Surface, error) {
 	if target == nil {
 		return nil, errors.New("host: target must not be nil")
@@ -207,7 +208,10 @@ func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() 
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole
 // for native underlay views behind s; true restores opaque compositing). The change
-// takes effect atomically with the next present.
+// takes effect from the next present. On Metal it lands in the same transaction as
+// that present; on DirectX 12 DirectComposition the swapchain is recreated and
+// committed just before it, not in the same transaction, so the window may briefly
+// show the new swapchain before its first frame.
 func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 
 // SyncNextPresent registers a one-shot hook fn to run on the main thread inside

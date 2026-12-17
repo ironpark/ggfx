@@ -987,11 +987,17 @@ uint32_t   ggfx_surface_motion_caps(GgfxDevice* dev, uint64_t surface_handle);
  * when they are not well formed; nothing changes on any error. An optional export. */
 GgfxStatus ggfx_surface_set_motion_layers(GgfxDevice* dev, uint64_t surface_handle, const GgfxMotionLayer* layers, uint32_t count, uint32_t layer_size, uint32_t track_size, uint32_t flags);
 
-/* [any-thread] Whether surface_handle supports dynamic layer opacity and synchronized main-thread
- * presentation for hole-punch native child underlays: 1 on Metal, 0 otherwise. An optional export. */
+/* [any-thread] Whether surface_handle supports dynamic layer opacity (ggfx_surface_set_opaque) for
+ * hole-punch native child underlays: 1 on Metal and on DirectX 12 DirectComposition surfaces, 0
+ * otherwise. Synchronized main-thread presentation is a separate matter: only Metal supports
+ * ggfx_surface_request_main_thread_present; on DirectComposition, underlay visuals are positioned with
+ * the ggfx_surface_dcomp_* exports instead. An optional export. */
 uint32_t   ggfx_surface_supports_underlay(GgfxDevice* dev, uint64_t surface_handle);
 
-/* [any-thread] Updates target opacity for surface_handle, applied atomically on the next present.
+/* [any-thread] Updates target opacity for surface_handle, applied from its next present on. On Metal
+ * the change lands in the same transaction as that present; on DirectX 12 DirectComposition it
+ * recreates and commits the swapchain before that present, not in the same transaction, so the new
+ * swapchain may briefly show before its first frame.
  * No-op if lost, stale, or unsupported. An optional export. */
 void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uint32_t opaque_flag);
 

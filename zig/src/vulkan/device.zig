@@ -371,6 +371,8 @@ pub const Device = struct {
         var enabled_ext_count: u32 = 0;
         const addExt = struct {
             fn push(buf: *[16][*:0]const u8, count: *u32, name: [*:0]const u8) void {
+                // A full buffer would drop an extension while its has_* flag stays true.
+                std.debug.assert(count.* < buf.len);
                 if (count.* < buf.len) {
                     buf[count.*] = name;
                     count.* += 1;

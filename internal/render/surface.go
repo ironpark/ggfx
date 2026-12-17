@@ -270,7 +270,8 @@ func (s *Surface) SupportsUnderlay() bool {
 	return false
 }
 
-// SetOpaque sets the surface's target compositor opacity, applied atomically on the next present.
+// SetOpaque sets the surface's target compositor opacity, applied from the next present (in the
+// same transaction on Metal, just before it on DirectComposition).
 func (s *Surface) SetOpaque(opaque bool) {
 	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
 		u.SetOpaque(opaque)
