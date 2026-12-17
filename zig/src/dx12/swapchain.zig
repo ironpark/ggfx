@@ -451,7 +451,12 @@ pub const SwapChain = struct {
         };
         _ = sc1.?.release();
         sc1 = null;
-        errdefer _ = new_sc3.release();
+        // `new_sc3` is owned locally until it is stored in `self.swapchain`; after that the
+        // SwapChain owns it (deinit releases it), so the errdefer must not release it again.
+        var new_sc3_owned_locally = true;
+        errdefer if (new_sc3_owned_locally) {
+            _ = new_sc3.release();
+        };
 
         // Bind new swapchain to the existing swapchain visual and commit before releasing the old
         // swapchain so transient creation/bind errors leave the previous swapchain intact.
@@ -463,6 +468,7 @@ pub const SwapChain = struct {
         self.releaseBackBuffers();
         const old_sc3 = self.swapchain;
         self.swapchain = new_sc3;
+        new_sc3_owned_locally = false;
         _ = old_sc3.release();
         self.buffer_width = new_w;
         self.buffer_height = new_h;

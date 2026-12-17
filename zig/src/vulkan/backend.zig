@@ -37,6 +37,11 @@ const Image = struct {
     is_screen: bool,
     is_external: bool = false,
     supports_transfer_src: bool = true,
+    /// External image stored as B8G8R8A8 (ARGB8888/XRGB8888) but reported as RGBA8:
+    /// readback must swap R and B.
+    readback_swap_rb: bool = false,
+    /// External XRGB/XBGR image whose X byte is undefined: readback must force alpha to 0xff.
+    readback_force_opaque: bool = false,
     needs_foreign_acquire: bool = false,
     used_in_active_cb: bool = false,
     last_used_serial: u64 = 0,
@@ -71,6 +76,16 @@ const DestroyedImage = struct {
     depth_view: vk.ImageView = .null_handle,
     framebuffer: vk.Framebuffer,
 };
+
+/// Converts tightly packed 4-byte texels read back from an external image to RGBA8: swaps
+/// B and R for B8G8R8A8-backed formats and forces alpha to 0xff for X formats.
+pub fn fixupExternalReadback(px: []u8, swap_rb: bool, force_opaque: bool) void {
+    var i: usize = 0;
+    while (i + 4 <= px.len) : (i += 4) {
+        if (swap_rb) std.mem.swap(u8, &px[i], &px[i + 2]);
+        if (force_opaque) px[i + 3] = 0xff;
+    }
+}
 
 const DeferredImage = struct {
     img: DestroyedImage,
@@ -405,6 +420,11 @@ pub const Backend = struct {
     deferred_images: std.ArrayList(DeferredImage) = .empty,
     deferred_shaders: std.ArrayList(DeferredShader) = .empty,
     retired_release_tokens: std.ArrayList(u64) = .empty,
+    /// Release tokens owned by live or deferred-destroy external images that have not reached
+    /// `retired_release_tokens` yet. Invariant:
+    /// `retired_release_tokens.capacity >= retired_release_tokens.items.len + outstanding_release_tokens`,
+    /// so retiring a token is always infallible.
+    outstanding_release_tokens: usize = 0,
     /// External image IDs sampled in the currently recording command buffer; stamped with the
     /// submission serial on `submitActiveCommandBuffer` and cleared on `abortBatch`.
     active_cb_ext_images: std.ArrayList(u32) = .empty,
@@ -714,10 +734,7 @@ pub const Backend = struct {
                 _ = self.deferred_images.swapRemove(i);
                 self.evictImageViewFromReadySlots(entry.img.sample_view);
                 destroyImageResources(&self.dev, &self.mem, entry.img);
-                if (entry.img.release_token != 0) {
-                    // Capacity was pre-reserved in `disposeImage`, so this is infallible.
-                    self.retired_release_tokens.appendAssumeCapacity(entry.img.release_token);
-                }
+                self.retireReleaseToken(entry.img.release_token);
             } else {
                 i += 1;
             }
@@ -734,12 +751,19 @@ pub const Backend = struct {
         }
     }
 
+    /// Moves an outstanding release token to `retired_release_tokens`. Capacity for every
+    /// outstanding token is reserved at import time, so this never allocates.
+    fn retireReleaseToken(self: *Backend, token: u64) void {
+        if (token == 0) return;
+        std.debug.assert(self.outstanding_release_tokens > 0);
+        self.outstanding_release_tokens -= 1;
+        self.retired_release_tokens.appendAssumeCapacity(token);
+    }
+
     fn drainAllDeferred(self: *Backend) void {
         for (self.deferred_images.items) |entry| {
             destroyImageResources(&self.dev, &self.mem, entry.img);
-            if (entry.img.release_token != 0 and self.retired_release_tokens.items.len < self.retired_release_tokens.capacity) {
-                self.retired_release_tokens.appendAssumeCapacity(entry.img.release_token);
-            }
+            self.retireReleaseToken(entry.img.release_token);
         }
         self.deferred_images.clearRetainingCapacity();
 
@@ -2051,9 +2075,8 @@ pub const Backend = struct {
             // images in case of rollback) before removing ownership so an OOM leaves the image
             // handle intact and never resets descriptor pools used by an open CB.
             self.deferred_images.ensureUnusedCapacity(self.gpa, self.batch_new_images + 1) catch return error.OutOfMemory;
-            if (img_ptr.release_token != 0) {
-                self.retired_release_tokens.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
-            }
+            // Release-token capacity was reserved when the external image was imported
+            // (see `outstanding_release_tokens`).
         }
         if (self.in_render_pass and self.current_dst_id == id) {
             self.endRenderPass();
@@ -2863,6 +2886,10 @@ pub const Backend = struct {
             diag.set("vulkan: external DMA-BUF image does not support TRANSFER_SRC readback");
             return error.Unsupported;
         }
+        // vkCmdCopyImageToBuffer copies raw texel bytes; the view swizzle that fixes BGRA order
+        // and X-byte alpha for sampling does not apply, so fix those up on the CPU below.
+        const fix_swap_rb = img.readback_swap_rb;
+        const fix_force_opaque = img.readback_force_opaque;
         const bpp: u32 = img.format.bytesPerPixel();
         const copy_align = @max(@max(self.dev.props.limits.optimalBufferCopyOffsetAlignment, bpp), 4);
 
@@ -3018,6 +3045,9 @@ pub const Backend = struct {
             const off: usize = @intCast(offsets[i]);
             const len: usize = @intCast(r.dst_len);
             @memcpy(dst_ptr[0..len], mapped[off .. off + len]);
+            if (fix_swap_rb or fix_force_opaque) {
+                fixupExternalReadback(dst_ptr[0..len], fix_swap_rb, fix_force_opaque);
+            }
         }
     }
 
@@ -3261,10 +3291,26 @@ pub const Backend = struct {
             }
         }
 
-        // Determine whether transfer_src is supported for this format/modifier.
+        // Determine whether transfer_src is supported for this format/modifier. An explicit
+        // modifier must be one the device advertises for this format, with the same plane count:
+        // anything else is invalid usage of VK_EXT_image_drm_format_modifier.
         var supports_transfer_src = false;
         if (self.dev.lookupModifierFeatures(desc.fourcc, modifier)) |mod_entry| {
+            if (explicit_mod and mod_entry.plane_count != desc.plane_count) {
+                diag.print("vulkan: DMA-BUF modifier 0x{x} needs {d} planes, got {d}", .{
+                    modifier,
+                    mod_entry.plane_count,
+                    desc.plane_count,
+                });
+                return error.InvalidArgument;
+            }
             supports_transfer_src = (mod_entry.tiling_features & vk.FormatFeature.transfer_src_bit) != 0;
+        } else if (explicit_mod) {
+            diag.print("vulkan: DMA-BUF modifier 0x{x} is not supported for fourcc 0x{x:0>8}", .{
+                modifier,
+                desc.fourcc,
+            });
+            return error.Unsupported;
         }
         var usage: vk.Flags = vk.ImageUsage.sampled_bit;
         if (supports_transfer_src) {
@@ -3477,10 +3523,11 @@ pub const Backend = struct {
             sync_fd_owned = true;
         }
 
-        // Pre-reserve deferred destruction capacity so disposal is infallible.
+        // Pre-reserve deferred destruction capacity so disposal is infallible, and room in
+        // `retired_release_tokens` for every outstanding token plus this one so retiring is too.
         self.deferred_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         if (release_token != 0) {
-            self.retired_release_tokens.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            self.retired_release_tokens.ensureUnusedCapacity(self.gpa, self.outstanding_release_tokens + 1) catch return error.OutOfMemory;
         }
 
         try self.images.put(self.gpa, id, .{
@@ -3494,6 +3541,8 @@ pub const Backend = struct {
             .is_screen = false,
             .is_external = true,
             .supports_transfer_src = supports_transfer_src,
+            .readback_swap_rb = mapping.vk_format == .b8g8r8a8_unorm,
+            .readback_force_opaque = mapping.opaque_alpha,
             .needs_foreign_acquire = true,
             .used_in_active_cb = false,
             .last_used_serial = 0,
@@ -3508,6 +3557,7 @@ pub const Backend = struct {
             .layout = .undefined,
             .depth_layout = .undefined,
         });
+        if (release_token != 0) self.outstanding_release_tokens += 1;
     }
 
     pub fn pollRetiredExternalImages(

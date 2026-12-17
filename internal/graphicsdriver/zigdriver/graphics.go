@@ -115,6 +115,10 @@ type Graphics struct {
 	extReleaseMu   sync.Mutex
 	extReleaseNext uint64
 	extReleases    map[uint64]func()
+	// extReleaseQueue holds retired release callbacks waiting for the dispatcher goroutine;
+	// extReleaseIdle is non-nil while that goroutine runs and is closed when it exits.
+	extReleaseQueue []func()
+	extReleaseIdle  chan struct{}
 
 	// verticesLost and quadsLost report that a submission failed since the last SetVertices or
 	// SetQuadInstances, so the buffer a draw would read may have been discarded with the batch

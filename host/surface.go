@@ -197,8 +197,12 @@ func (s *Surface) SupportsLoops() bool { return s.surface.SupportsLoops() }
 // the current frame. Returns false when s does not support native loops.
 func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(loops) }
 
-// SupportsUnderlay reports whether s supports dynamic backing opacity and
-// synchronized main-thread presentation hooks for hole-punch native child views.
+// SupportsUnderlay reports whether s supports dynamic backing opacity (SetOpaque)
+// for hole-punch native child views. It does not promise SyncNextPresent: on
+// Metal, SyncNextPresent aligns a sibling view with the next present; on Windows
+// DirectComposition it always returns false, and underlay content is positioned
+// with CreateUnderlayVisual, SetUnderlayVisualBounds and CommitDComp instead.
+// Callers must check SyncNextPresent's result.
 func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() }
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole
@@ -208,8 +212,9 @@ func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 
 // SyncNextPresent registers a one-shot hook fn to run on the main thread inside
 // s's next presentation transaction (e.g. aligning a sibling WKWebView frame with
-// the newly presented hole). Returns false when s does not support synchronized
-// underlay presentation.
+// the newly presented hole). Returns false, without running fn, when s does not
+// support synchronized underlay presentation; that includes every Windows
+// DirectComposition surface, even when SupportsUnderlay reports true.
 func (s *Surface) SyncNextPresent(fn func()) bool { return s.surface.SyncNextPresent(fn) }
 
 // DCompDevice returns the Windows DirectComposition IDCompositionDevice pointer backing s,

@@ -582,7 +582,8 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 // SupportsUnderlay implements graphicsdriver.UnderlaySurface.
 // On Metal, requires a main-thread runner and per-surface atomic transaction support so
 // hooks never run off the main thread or cross surface boundaries. On DX12 DirectComposition,
-// underlay compositing does not defer Present to the main thread and is queried directly.
+// underlay compositing does not defer Present to the main thread and is queried directly;
+// there SupportsUnderlay may be true while SyncNextPresent always reports false.
 func (s *Surface) SupportsUnderlay() bool {
 	if s.disposed.Load() {
 		return false

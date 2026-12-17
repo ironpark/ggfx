@@ -155,7 +155,7 @@ func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRele
 }
 
 // pollRetiredExternalImages drains retired external image release tokens from the
-// native driver and invokes their registered Go callbacks lock-free.
+// native driver and hands their registered Go callbacks to the release dispatcher.
 // Must be called on the render thread.
 func (g *Graphics) pollRetiredExternalImages() {
 	if g.lib == nil || g.lib.fnImageRetirePoll == 0 || g.dev == 0 {
@@ -193,13 +193,12 @@ func (g *Graphics) pollRetiredExternalImages() {
 		}
 	}
 
-	for _, fn := range callbacks {
-		fn()
-	}
+	g.dispatchExternalReleases(callbacks)
 }
 
-// drainExternalReleases invokes any remaining external image release callbacks
-// after the native device has been destroyed and GPU use has fully retired.
+// drainExternalReleases dispatches any remaining external image release callbacks
+// after the native device has been destroyed and GPU use has fully retired. It does
+// not wait for them: Close may run on the render thread, and a callback may call ggfx.
 func (g *Graphics) drainExternalReleases() {
 	g.extReleaseMu.Lock()
 	if len(g.extReleases) == 0 {
@@ -218,7 +217,59 @@ func (g *Graphics) drainExternalReleases() {
 	}
 	g.extReleaseMu.Unlock()
 
-	for _, fn := range callbacks {
-		fn()
+	g.dispatchExternalReleases(callbacks)
+}
+
+// dispatchExternalReleases queues release callbacks to run on a dispatcher goroutine,
+// never on the render thread. The render thread polls retirements from inside frame
+// submission and Trim, so a callback that called back into ggfx (for example to import
+// the next decoded buffer) would wait on the render thread from the render thread and
+// deadlock. Callbacks run one at a time, in the order they were queued (which is not
+// retirement order: the native driver hands tokens back unordered).
+func (g *Graphics) dispatchExternalReleases(callbacks []func()) {
+	if len(callbacks) == 0 {
+		return
+	}
+	g.extReleaseMu.Lock()
+	g.extReleaseQueue = append(g.extReleaseQueue, callbacks...)
+	if g.extReleaseIdle != nil {
+		// A dispatcher goroutine is running and will pick these up.
+		g.extReleaseMu.Unlock()
+		return
+	}
+	idle := make(chan struct{})
+	g.extReleaseIdle = idle
+	g.extReleaseMu.Unlock()
+
+	go g.runExternalReleases(idle)
+}
+
+func (g *Graphics) runExternalReleases(idle chan struct{}) {
+	for {
+		g.extReleaseMu.Lock()
+		queue := g.extReleaseQueue
+		g.extReleaseQueue = nil
+		if len(queue) == 0 {
+			g.extReleaseIdle = nil
+			g.extReleaseMu.Unlock()
+			close(idle)
+			return
+		}
+		g.extReleaseMu.Unlock()
+
+		for _, fn := range queue {
+			fn()
+		}
+	}
+}
+
+// waitExternalReleases blocks until every release callback queued so far has returned.
+// It must not be called from a release callback.
+func (g *Graphics) waitExternalReleases() {
+	g.extReleaseMu.Lock()
+	idle := g.extReleaseIdle
+	g.extReleaseMu.Unlock()
+	if idle != nil {
+		<-idle
 	}
 }

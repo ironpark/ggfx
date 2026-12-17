@@ -208,8 +208,12 @@ type LoopedSurface interface {
 }
 
 // UnderlaySurface is an optional capability for a surface whose backing compositor layer can
-// dynamically toggle opacity (for hole-punch native child views) and synchronize a one-shot
-// main-thread hook into the surface's next presentation transaction.
+// dynamically toggle opacity (for hole-punch native child views), and may be able to
+// synchronize a one-shot main-thread hook into the surface's next presentation transaction.
+//
+// SupportsUnderlay reports only the opacity part. SyncNextPresent reports per call whether
+// the hook was accepted: Metal accepts it, DirectComposition never does (its underlay visuals
+// are driven through DCompSurface instead).
 type UnderlaySurface interface {
 	SupportsUnderlay() bool
 	SetOpaque(opaque bool)

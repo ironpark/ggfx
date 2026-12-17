@@ -44,6 +44,13 @@ type DMABufDesc struct {
 
 // NewExternalDMABufImage imports a Linux DMA-BUF into an unmanaged, non-atlased
 // *ggfx.Image. onRelease (optional) is invoked after Deallocate once GPU use retires.
+//
+// onRelease runs on a goroutine of its own, never on the render thread, one callback at
+// a time and in no particular order. Unless the host runs with SingleThread, it may call
+// ggfx functions (for example to import the next buffer). With [github.com/ironpark/ggfx/host.Options] SingleThread,
+// operations that execute graphics commands—NewExternalDMABufImage among them—must run on
+// the renderer's thread, so the callback must hand such work over to it instead. Callbacks still pending when the driver closes are run after
+// its GPU device is destroyed, possibly after Close has returned.
 func NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (*Image, error) {
 	if render.Terminated() {
 		return nil, errors.New("ggfx: NewExternalDMABufImage cannot be called after Terminate")

@@ -391,6 +391,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatalf("End failed: %v", err)
 	}
+	g.waitExternalReleases()
 	if len(released) != 0 {
 		t.Fatalf("onRelease fired prematurely before GPU fence retirement: %v", released)
 	}
@@ -400,11 +401,13 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatalf("End failed: %v", err)
 	}
+	// onRelease runs on the release dispatcher goroutine, not the render thread.
+	g.waitExternalReleases()
 	if !slices.Equal(released, []string{"img1"}) {
 		t.Fatalf("after img1 GPU retirement: released = %v, want [img1]", released)
 	}
 
-	// Closing the device destroys the GPU device first and drains remaining onRelease callbacks.
+	// Closing the device destroys the GPU device first and dispatches remaining onRelease callbacks.
 	_ = img2
 	if err := g.Close(); err != nil {
 		t.Fatalf("Close failed: %v", err)
@@ -412,6 +415,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	if !destroyed {
 		t.Fatal("deviceDestroy was not invoked by Close")
 	}
+	g.waitExternalReleases()
 	if !slices.Equal(released, []string{"img1", "img2"}) {
 		t.Fatalf("after Close: released = %v, want [img1 img2]", released)
 	}
