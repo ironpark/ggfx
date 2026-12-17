@@ -148,6 +148,10 @@ pub const StructureType = enum(u32) {
     debug_utils_messenger_create_info_ext = 1000128004,
     physical_device_properties_2 = 1000059001,
     format_properties_2 = 1000059002,
+    image_format_properties_2 = 1000059003,
+    physical_device_image_format_info_2 = 1000059004,
+    physical_device_external_image_format_info = 1000071000,
+    external_image_format_properties = 1000071001,
     external_memory_image_create_info = 1000072001,
     import_memory_fd_info_khr = 1000074000,
     memory_fd_properties_khr = 1000074001,
@@ -155,10 +159,9 @@ pub const StructureType = enum(u32) {
     memory_dedicated_allocate_info = 1000127001,
     image_memory_requirements_info_2 = 1000146001,
     memory_requirements_2 = 1000146003,
-    image_plane_memory_requirements_info = 1000156003,
     bind_image_memory_info = 1000157001,
-    bind_image_plane_memory_info = 1000157002,
     drm_format_modifier_properties_list_ext = 1000158000,
+    physical_device_image_drm_format_modifier_info_ext = 1000158002,
     image_drm_format_modifier_explicit_create_info_ext = 1000158004,
     physical_device_drm_properties_ext = 1000353000,
     _,
@@ -441,24 +444,6 @@ pub const ImageUsage = struct {
 pub const ImageAspect = struct {
     pub const color_bit: Flags = 0x00000001;
     pub const depth_bit: Flags = 0x00000002;
-    pub const memory_plane_0_bit_ext: Flags = 0x00000080;
-    pub const memory_plane_1_bit_ext: Flags = 0x00000100;
-    pub const memory_plane_2_bit_ext: Flags = 0x00000200;
-    pub const memory_plane_3_bit_ext: Flags = 0x00000400;
-
-    pub fn memoryPlaneBit(plane_idx: usize) Flags {
-        return switch (plane_idx) {
-            0 => memory_plane_0_bit_ext,
-            1 => memory_plane_1_bit_ext,
-            2 => memory_plane_2_bit_ext,
-            3 => memory_plane_3_bit_ext,
-            else => color_bit,
-        };
-    }
-};
-
-pub const ImageCreate = struct {
-    pub const disjoint_bit: Flags = 0x00000200;
 };
 
 pub const ExternalMemoryHandleType = struct {
@@ -1527,12 +1512,6 @@ pub const ImageMemoryRequirementsInfo2 = extern struct {
     image: Image = .null_handle,
 };
 
-pub const ImagePlaneMemoryRequirementsInfo = extern struct {
-    sType: StructureType = .image_plane_memory_requirements_info,
-    pNext: ?*const anyopaque = null,
-    planeAspect: Flags = 0,
-};
-
 pub const MemoryRequirements2 = extern struct {
     sType: StructureType = .memory_requirements_2,
     pNext: ?*anyopaque = null,
@@ -1547,10 +1526,61 @@ pub const BindImageMemoryInfo = extern struct {
     memoryOffset: DeviceSize = 0,
 };
 
-pub const BindImagePlaneMemoryInfo = extern struct {
-    sType: StructureType = .bind_image_plane_memory_info,
+pub const ExternalMemoryFeature = struct {
+    pub const dedicated_only_bit: Flags = 0x00000001;
+    pub const exportable_bit: Flags = 0x00000002;
+    pub const importable_bit: Flags = 0x00000004;
+};
+
+pub const ImageFormatProperties = extern struct {
+    maxExtent: Extent3D = .{ .width = 0, .height = 0, .depth = 0 },
+    maxMipLevels: u32 = 0,
+    maxArrayLayers: u32 = 0,
+    sampleCounts: Flags = 0,
+    maxResourceSize: DeviceSize = 0,
+};
+
+pub const ImageFormatProperties2 = extern struct {
+    sType: StructureType = .image_format_properties_2,
+    pNext: ?*anyopaque = null,
+    imageFormatProperties: ImageFormatProperties = .{},
+};
+
+pub const PhysicalDeviceImageFormatInfo2 = extern struct {
+    sType: StructureType = .physical_device_image_format_info_2,
     pNext: ?*const anyopaque = null,
-    planeAspect: Flags = 0,
+    format: Format = .undefined,
+    type: ImageType = .@"2d",
+    tiling: ImageTiling = .optimal,
+    usage: Flags = 0,
+    flags: Flags = 0,
+};
+
+pub const PhysicalDeviceExternalImageFormatInfo = extern struct {
+    sType: StructureType = .physical_device_external_image_format_info,
+    pNext: ?*const anyopaque = null,
+    handleType: Flags = 0,
+};
+
+pub const ExternalMemoryProperties = extern struct {
+    externalMemoryFeatures: Flags = 0,
+    exportFromImportedHandleTypes: Flags = 0,
+    compatibleHandleTypes: Flags = 0,
+};
+
+pub const ExternalImageFormatProperties = extern struct {
+    sType: StructureType = .external_image_format_properties,
+    pNext: ?*anyopaque = null,
+    externalMemoryProperties: ExternalMemoryProperties = .{},
+};
+
+pub const PhysicalDeviceImageDrmFormatModifierInfoEXT = extern struct {
+    sType: StructureType = .physical_device_image_drm_format_modifier_info_ext,
+    pNext: ?*const anyopaque = null,
+    drmFormatModifier: u64 = 0,
+    sharingMode: SharingMode = .exclusive,
+    queueFamilyIndexCount: u32 = 0,
+    pQueueFamilyIndices: ?[*]const u32 = null,
 };
 
 // Function pointer typedefs.
@@ -1586,6 +1616,7 @@ pub const PFN_vkCreateDebugUtilsMessengerEXT = *const fn (Instance, *const Debug
 pub const PFN_vkDestroyDebugUtilsMessengerEXT = *const fn (Instance, DebugUtilsMessengerEXT, ?*const AllocationCallbacks) callconv(.c) void;
 pub const PFN_vkGetPhysicalDeviceProperties2 = *const fn (PhysicalDevice, *PhysicalDeviceProperties2) callconv(.c) void;
 pub const PFN_vkGetPhysicalDeviceFormatProperties2 = *const fn (PhysicalDevice, Format, *FormatProperties2) callconv(.c) void;
+pub const PFN_vkGetPhysicalDeviceImageFormatProperties2 = *const fn (PhysicalDevice, *const PhysicalDeviceImageFormatInfo2, *ImageFormatProperties2) callconv(.c) Result;
 
 // Device commands.
 pub const PFN_vkDestroyDevice = *const fn (Device, ?*const AllocationCallbacks) callconv(.c) void;
@@ -1802,8 +1833,15 @@ comptime {
     assertOffset(ImportSemaphoreFdInfoKHR, "handleType", 28);
     assertOffset(ImportSemaphoreFdInfoKHR, "fd", 32);
     assertSize(ImageMemoryRequirementsInfo2, 24);
-    assertSize(ImagePlaneMemoryRequirementsInfo, 24);
     assertSize(MemoryRequirements2, 40);
     assertSize(BindImageMemoryInfo, 40);
-    assertSize(BindImagePlaneMemoryInfo, 24);
+    assertSize(ImageFormatProperties, 32);
+    assertSize(ImageFormatProperties2, 48);
+    assertSize(PhysicalDeviceImageFormatInfo2, 40);
+    assertOffset(PhysicalDeviceImageFormatInfo2, "usage", 28);
+    assertSize(PhysicalDeviceExternalImageFormatInfo, 24);
+    assertSize(ExternalImageFormatProperties, 32);
+    assertSize(PhysicalDeviceImageDrmFormatModifierInfoEXT, 40);
+    assertOffset(PhysicalDeviceImageDrmFormatModifierInfoEXT, "sharingMode", 24);
+    assertOffset(PhysicalDeviceImageDrmFormatModifierInfoEXT, "pQueueFamilyIndices", 32);
 }

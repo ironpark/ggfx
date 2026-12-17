@@ -41,6 +41,7 @@ pub const InstanceDispatch = struct {
     // Optional Vulkan 1.1 / KHR physical device property2 functions (for DRM & format modifiers).
     vkGetPhysicalDeviceProperties2: ?vk.PFN_vkGetPhysicalDeviceProperties2 = null,
     vkGetPhysicalDeviceFormatProperties2: ?vk.PFN_vkGetPhysicalDeviceFormatProperties2 = null,
+    vkGetPhysicalDeviceImageFormatProperties2: ?vk.PFN_vkGetPhysicalDeviceImageFormatProperties2 = null,
 };
 
 pub const DeviceDispatch = struct {
@@ -203,6 +204,8 @@ pub const Loader = struct {
                 loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceProperties2, "vkGetPhysicalDeviceProperties2KHR"),
             .vkGetPhysicalDeviceFormatProperties2 = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceFormatProperties2, "vkGetPhysicalDeviceFormatProperties2") orelse
                 loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceFormatProperties2, "vkGetPhysicalDeviceFormatProperties2KHR"),
+            .vkGetPhysicalDeviceImageFormatProperties2 = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2") orelse
+                loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2KHR"),
         };
     }
 

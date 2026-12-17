@@ -3021,6 +3021,11 @@ test "validateDMABufDesc enforces strict descriptor invariants" {
     bad.height = 4097;
     try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
 
+    // Implicit modifier: the producer's layout cannot be described, so it is refused.
+    bad = valid;
+    bad.planes[0].modifier = abi.drm_format_mod_invalid;
+    try std.testing.expectError(error.Unsupported, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
     // Unsupported FourCC.
     bad = valid;
     bad.fourcc = 0x12345678;

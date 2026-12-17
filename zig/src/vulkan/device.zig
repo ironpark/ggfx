@@ -54,12 +54,49 @@ pub const supported_drm_fourccs = [_]u32{
     abi.drm_format_xbgr8888,
 };
 
+/// A (fourcc, modifier) pair this device can import as a DMA-BUF and sample, as confirmed by
+/// vkGetPhysicalDeviceImageFormatProperties2 with the DMA-BUF handle type.
 pub const DrmModifierEntry = struct {
     fourcc: u32,
     modifier: u64,
     plane_count: u32,
-    tiling_features: vk.Flags,
+    max_width: u32,
+    max_height: u32,
+    /// The image can also be imported with TRANSFER_SRC usage (needed for readback).
+    supports_transfer_src: bool,
 };
+
+/// Returns the image format limits for importing a DMA-BUF of `format` with `modifier` and
+/// `usage`, or null when that combination cannot be imported.
+fn queryDMABufImport(
+    get_props: vk.PFN_vkGetPhysicalDeviceImageFormatProperties2,
+    phys: vk.PhysicalDevice,
+    format: vk.Format,
+    modifier: u64,
+    usage: vk.Flags,
+) ?vk.ImageFormatProperties {
+    const mod_info = vk.PhysicalDeviceImageDrmFormatModifierInfoEXT{
+        .drmFormatModifier = modifier,
+        .sharingMode = .exclusive,
+    };
+    const ext_info = vk.PhysicalDeviceExternalImageFormatInfo{
+        .pNext = &mod_info,
+        .handleType = vk.ExternalMemoryHandleType.dma_buf_bit_ext,
+    };
+    const info = vk.PhysicalDeviceImageFormatInfo2{
+        .pNext = &ext_info,
+        .format = format,
+        .type = .@"2d",
+        .tiling = .drm_format_modifier_ext,
+        .usage = usage,
+        .flags = 0,
+    };
+    var ext_props = vk.ExternalImageFormatProperties{};
+    var props = vk.ImageFormatProperties2{ .pNext = &ext_props };
+    if (get_props(phys, &info, &props) != .success) return null;
+    if ((ext_props.externalMemoryProperties.externalMemoryFeatures & vk.ExternalMemoryFeature.importable_bit) == 0) return null;
+    return props.imageFormatProperties;
+}
 
 /// Validates a `GgfxDMABufDesc` strictly before issuing any OS/Vulkan calls.
 pub fn validateDMABufDesc(desc: *const abi.DMABufDesc, max_image_size: u32, diag: *Diag) Error!FourCCMapping {
@@ -99,9 +136,11 @@ pub fn validateDMABufDesc(desc: *const abi.DMABufDesc, max_image_size: u32, diag
     };
 
     const modifier = desc.planes[0].modifier;
-    if (modifier == abi.drm_format_mod_invalid and desc.plane_count != 1) {
-        diag.set("vulkan: implicit DRM_FORMAT_MOD_INVALID requires plane_count == 1");
-        return error.InvalidArgument;
+    if (modifier == abi.drm_format_mod_invalid) {
+        // Without an explicit modifier there is no way to tell Vulkan the producer's layout:
+        // offsets and strides would be ignored and OPTIMAL tiling may not match the buffer.
+        diag.set("vulkan: DMA-BUF import needs an explicit DRM format modifier, not DRM_FORMAT_MOD_INVALID");
+        return error.Unsupported;
     }
     const min_row_bytes: u64 = @as(u64, desc.width) * 4;
     for (desc.planes[0..desc.plane_count], 0..) |p, idx| {
@@ -113,7 +152,7 @@ pub fn validateDMABufDesc(desc: *const abi.DMABufDesc, max_image_size: u32, diag
             diag.print("vulkan: DMA-BUF plane {d} has zero stride", .{idx});
             return error.InvalidArgument;
         }
-        if (idx == 0 and (modifier == 0 or desc.plane_count == 1) and @as(u64, p.stride) < min_row_bytes) {
+        if (idx == 0 and @as(u64, p.stride) < min_row_bytes) {
             diag.print("vulkan: DMA-BUF plane 0 stride {d} < minimum row bytes {d}", .{ p.stride, min_row_bytes });
             return error.InvalidArgument;
         }
@@ -249,9 +288,14 @@ pub const Device = struct {
     drm_render_minor: i64 = 0,
     drm_modifiers: []DrmModifierEntry = &.{},
 
+    /// DMA-BUF import needs explicit DRM format modifiers (so the producer's layout can be
+    /// described) and VK_EXT_queue_family_foreign (so ownership and layout can be acquired from
+    /// the producer without discarding its contents).
     pub fn supportsDMABufImport(self: *const Device) bool {
         return self.has_external_memory_fd and
             self.has_external_memory_dma_buf and
+            self.has_drm_format_modifier and
+            self.has_queue_family_foreign and
             self.disp.vkGetMemoryFdPropertiesKHR != null;
     }
 
@@ -433,48 +477,39 @@ pub const Device = struct {
         var drm_mod_list: std.ArrayList(DrmModifierEntry) = .empty;
         errdefer drm_mod_list.deinit(gpa);
 
-        if (has_ext_mem_dmabuf and dev_disp.vkGetMemoryFdPropertiesKHR != null) {
-            if (can_drm_mod and inst.disp.vkGetPhysicalDeviceFormatProperties2 != null) {
-                const get_fmt2 = inst.disp.vkGetPhysicalDeviceFormatProperties2.?;
-                for (supported_drm_fourccs) |fourcc| {
-                    const mapping = mapFourCC(fourcc).?;
-                    var mod_list = vk.DrmFormatModifierPropertiesListEXT{};
-                    var fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
-                    get_fmt2(best_phys, mapping.vk_format, &fmt2);
-                    if (mod_list.drmFormatModifierCount == 0) continue;
+        // Only modifiers that can actually be imported are listed; see `supportsDMABufImport`.
+        const get_img_fmt2 = inst.disp.vkGetPhysicalDeviceImageFormatProperties2;
+        if (has_ext_mem_dmabuf and can_drm_mod and has_qf_foreign and dev_disp.vkGetMemoryFdPropertiesKHR != null and
+            inst.disp.vkGetPhysicalDeviceFormatProperties2 != null and get_img_fmt2 != null)
+        {
+            const get_fmt2 = inst.disp.vkGetPhysicalDeviceFormatProperties2.?;
+            for (supported_drm_fourccs) |fourcc| {
+                const mapping = mapFourCC(fourcc).?;
+                var mod_list = vk.DrmFormatModifierPropertiesListEXT{};
+                var fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
+                get_fmt2(best_phys, mapping.vk_format, &fmt2);
+                if (mod_list.drmFormatModifierCount == 0) continue;
 
-                    const tmp = gpa.alloc(vk.DrmFormatModifierPropertiesEXT, mod_list.drmFormatModifierCount) catch return error.OutOfMemory;
-                    defer gpa.free(tmp);
-                    mod_list.pDrmFormatModifierProperties = tmp.ptr;
-                    fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
-                    get_fmt2(best_phys, mapping.vk_format, &fmt2);
+                const tmp = gpa.alloc(vk.DrmFormatModifierPropertiesEXT, mod_list.drmFormatModifierCount) catch return error.OutOfMemory;
+                defer gpa.free(tmp);
+                mod_list.pDrmFormatModifierProperties = tmp.ptr;
+                fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
+                get_fmt2(best_phys, mapping.vk_format, &fmt2);
 
-                    for (tmp[0..mod_list.drmFormatModifierCount]) |mp| {
-                        if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.sampled_image_bit) == 0) continue;
-                        if (mp.drmFormatModifierPlaneCount == 0 or mp.drmFormatModifierPlaneCount > abi.dmabuf_max_planes) continue;
-                        drm_mod_list.append(gpa, .{
-                            .fourcc = fourcc,
-                            .modifier = mp.drmFormatModifier,
-                            .plane_count = mp.drmFormatModifierPlaneCount,
-                            .tiling_features = mp.drmFormatModifierTilingFeatures,
-                        }) catch return error.OutOfMemory;
-                    }
-                }
-            } else {
-                // Without VK_EXT_image_drm_format_modifier, advertise implicit modifier for formats
-                // supporting optimal sampled images.
-                for (supported_drm_fourccs) |fourcc| {
-                    const mapping = mapFourCC(fourcc).?;
-                    var fp: vk.FormatProperties = undefined;
-                    inst.disp.vkGetPhysicalDeviceFormatProperties(best_phys, mapping.vk_format, &fp);
-                    if ((fp.optimalTilingFeatures & vk.FormatFeature.sampled_image_bit) != 0) {
-                        drm_mod_list.append(gpa, .{
-                            .fourcc = fourcc,
-                            .modifier = abi.drm_format_mod_invalid,
-                            .plane_count = 1,
-                            .tiling_features = fp.optimalTilingFeatures,
-                        }) catch return error.OutOfMemory;
-                    }
+                for (tmp[0..mod_list.drmFormatModifierCount]) |mp| {
+                    if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.sampled_image_bit) == 0) continue;
+                    if (mp.drmFormatModifierPlaneCount == 0 or mp.drmFormatModifierPlaneCount > abi.dmabuf_max_planes) continue;
+                    const limits = queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit) orelse continue;
+                    const can_transfer_src = (mp.drmFormatModifierTilingFeatures & vk.FormatFeature.transfer_src_bit) != 0 and
+                        queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit | vk.ImageUsage.transfer_src_bit) != null;
+                    drm_mod_list.append(gpa, .{
+                        .fourcc = fourcc,
+                        .modifier = mp.drmFormatModifier,
+                        .plane_count = mp.drmFormatModifierPlaneCount,
+                        .max_width = limits.maxExtent.width,
+                        .max_height = limits.maxExtent.height,
+                        .supports_transfer_src = can_transfer_src,
+                    }) catch return error.OutOfMemory;
                 }
             }
         }

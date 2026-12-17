@@ -24,7 +24,8 @@ import (
 const DMABufMaxPlanes = 4
 
 // DRMFormatModInvalid is DRM_FORMAT_MOD_INVALID ((1ULL << 56) - 1), signaling implicit
-// modifier negotiation rather than an explicit DRM format modifier.
+// modifier negotiation rather than an explicit DRM format modifier. Import refuses it:
+// without an explicit modifier the buffer's layout cannot be described to the GPU.
 const DRMFormatModInvalid uint64 = 0x00ffffffffffffff
 
 // Supported DRM FourCC pixel formats for external DMA-BUF import (matching drm_fourcc.h).
@@ -107,6 +108,9 @@ func ValidateDMABufDesc(desc DMABufDesc, maxImageSize int) error {
 		return errors.New("graphicsdriver: DMA-BUF row stride overflows uint32")
 	}
 	mod0 := desc.Planes[0].Modifier
+	if mod0 == DRMFormatModInvalid {
+		return errors.New("graphicsdriver: DMA-BUF import needs an explicit DRM format modifier, not DRM_FORMAT_MOD_INVALID")
+	}
 	for idx, p := range desc.Planes {
 		if p.FD < 0 || p.FD > math.MaxInt32 {
 			return fmt.Errorf("graphicsdriver: invalid DMA-BUF plane %d FD %d", idx, p.FD)

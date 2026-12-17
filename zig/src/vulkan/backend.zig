@@ -3264,60 +3264,57 @@ pub const Backend = struct {
         const mapping = try device_mod.validateDMABufDesc(desc, self.dev.max_image_size, diag);
         const plane_count: usize = desc.plane_count;
         const modifier = desc.planes[0].modifier;
-        const explicit_mod = modifier != abi.drm_format_mod_invalid;
 
-        if (explicit_mod and !self.dev.has_drm_format_modifier) {
-            diag.set("vulkan: VK_EXT_image_drm_format_modifier is not supported");
-            return error.Unsupported;
-        }
         if (desc.sync_file_fd >= 0 and !self.dev.has_external_semaphore_fd) {
             diag.set("vulkan: VK_KHR_external_semaphore_fd is not supported for sync_file import");
             return error.Unsupported;
         }
 
-        // Determine whether planes live in disjoint DMA-BUF objects.
-        var disjoint = false;
-        if (plane_count > 1) {
-            const fd0 = desc.planes[0].fd;
-            for (desc.planes[1..plane_count]) |p| {
-                if (!fdsShareInode(fd0, p.fd)) {
-                    disjoint = true;
-                    break;
-                }
-            }
-            if (disjoint and (self.dev.disp.vkBindImageMemory2 == null or self.dev.disp.vkGetImageMemoryRequirements2 == null)) {
-                diag.set("vulkan: disjoint multi-plane DMA-BUF requires vkBindImageMemory2/vkGetImageMemoryRequirements2");
-                return error.Unsupported;
-            }
-        }
-
-        // Determine whether transfer_src is supported for this format/modifier. An explicit
-        // modifier must be one the device advertises for this format, with the same plane count:
-        // anything else is invalid usage of VK_EXT_image_drm_format_modifier.
-        var supports_transfer_src = false;
-        if (self.dev.lookupModifierFeatures(desc.fourcc, modifier)) |mod_entry| {
-            if (explicit_mod and mod_entry.plane_count != desc.plane_count) {
-                diag.print("vulkan: DMA-BUF modifier 0x{x} needs {d} planes, got {d}", .{
-                    modifier,
-                    mod_entry.plane_count,
-                    desc.plane_count,
-                });
-                return error.InvalidArgument;
-            }
-            supports_transfer_src = (mod_entry.tiling_features & vk.FormatFeature.transfer_src_bit) != 0;
-        } else if (explicit_mod) {
-            diag.print("vulkan: DMA-BUF modifier 0x{x} is not supported for fourcc 0x{x:0>8}", .{
+        // The modifier must be one this device can import for the format (see Device.init), with
+        // the plane count it defines and within its size limits.
+        const mod_entry = self.dev.lookupModifierFeatures(desc.fourcc, modifier) orelse {
+            diag.print("vulkan: DMA-BUF modifier 0x{x} is not importable for fourcc 0x{x:0>8}", .{
                 modifier,
                 desc.fourcc,
             });
             return error.Unsupported;
+        };
+        if (mod_entry.plane_count != desc.plane_count) {
+            diag.print("vulkan: DMA-BUF modifier 0x{x} needs {d} planes, got {d}", .{
+                modifier,
+                mod_entry.plane_count,
+                desc.plane_count,
+            });
+            return error.InvalidArgument;
         }
+        if (desc.width > mod_entry.max_width or desc.height > mod_entry.max_height) {
+            diag.print("vulkan: DMA-BUF {d}x{d} exceeds {d}x{d} for modifier 0x{x}", .{
+                desc.width,
+                desc.height,
+                mod_entry.max_width,
+                mod_entry.max_height,
+                modifier,
+            });
+            return error.InvalidArgument;
+        }
+
+        // All planes must live in one DMA-BUF object. The supported fourccs are single-plane
+        // formats, so extra memory planes are modifier planes (e.g. compression metadata), which
+        // cannot be bound as disjoint format planes.
+        for (desc.planes[1..plane_count]) |p| {
+            if (!fdsShareInode(desc.planes[0].fd, p.fd)) {
+                diag.set("vulkan: DMA-BUF planes in separate buffer objects (disjoint) are not supported");
+                return error.Unsupported;
+            }
+        }
+
+        const supports_transfer_src = mod_entry.supports_transfer_src;
         var usage: vk.Flags = vk.ImageUsage.sampled_bit;
         if (supports_transfer_src) {
             usage |= vk.ImageUsage.transfer_src_bit;
         }
 
-        // 1. Create external VkImage.
+        // 1. Create external VkImage with the producer's explicit plane layout.
         const ext_mem_ci = vk.ExternalMemoryImageCreateInfo{
             .handleTypes = vk.ExternalMemoryHandleType.dma_buf_bit_ext,
         };
@@ -3331,22 +3328,22 @@ pub const Backend = struct {
                 .depthPitch = 0,
             };
         }
-        var drm_mod_ci = vk.ImageDrmFormatModifierExplicitCreateInfoEXT{
+        const drm_mod_ci = vk.ImageDrmFormatModifierExplicitCreateInfoEXT{
             .pNext = &ext_mem_ci,
             .drmFormatModifier = modifier,
             .drmFormatModifierPlaneCount = desc.plane_count,
             .pPlaneLayouts = &plane_layouts,
         };
         const img_ci = vk.ImageCreateInfo{
-            .pNext = if (explicit_mod) @ptrCast(&drm_mod_ci) else @ptrCast(&ext_mem_ci),
-            .flags = if (disjoint) vk.ImageCreate.disjoint_bit else 0,
+            .pNext = @ptrCast(&drm_mod_ci),
+            .flags = 0,
             .imageType = .@"2d",
             .format = mapping.vk_format,
             .extent = .{ .width = desc.width, .height = desc.height, .depth = 1 },
             .mipLevels = 1,
             .arrayLayers = 1,
             .samples = vk.SampleCount.@"1_bit",
-            .tiling = if (explicit_mod) .drm_format_modifier_ext else .optimal,
+            .tiling = .drm_format_modifier_ext,
             .usage = usage,
             .sharingMode = .exclusive,
             .initialLayout = .undefined,
@@ -3360,114 +3357,67 @@ pub const Backend = struct {
         );
         errdefer self.dev.disp.vkDestroyImage(self.dev.handle, vk_img, null);
 
-        // 2. Import DMA-BUF VkDeviceMemory (single dedicated object or disjoint per-plane).
-        const get_fd_props = self.dev.disp.vkGetMemoryFdPropertiesKHR.?;
-        const mem_count: usize = if (disjoint) plane_count else 1;
+        // 2. Import the DMA-BUF as one dedicated VkDeviceMemory.
+        var req: vk.MemoryRequirements = undefined;
+        self.dev.disp.vkGetImageMemoryRequirements(self.dev.handle, vk_img, &req);
+
+        var fd_props = vk.MemoryFdPropertiesKHR{};
+        try loader_mod.check(
+            self.dev.disp.vkGetMemoryFdPropertiesKHR.?(self.dev.handle, vk.ExternalMemoryHandleType.dma_buf_bit_ext, desc.planes[0].fd, &fd_props),
+            diag,
+            "vkGetMemoryFdPropertiesKHR(dmabuf)",
+        );
+
+        const type_bits = req.memoryTypeBits & fd_props.memoryTypeBits;
+        const mem_type = memory_mod.findMemoryType(
+            &self.dev.mem_props,
+            type_bits,
+            0,
+            vk.MemoryProperty.device_local_bit,
+        ) orelse {
+            diag.print("vulkan: no compatible memory type for DMA-BUF (img=0x{x}, fd=0x{x})", .{
+                req.memoryTypeBits,
+                fd_props.memoryTypeBits,
+            });
+            return error.Unsupported;
+        };
+
+        // Duplicate caller's FD so caller retains ownership of its FD; Vulkan takes ownership
+        // of `dup_fd` ONLY if `vkAllocateMemory` returns VK_SUCCESS.
+        const dup_fd = try dupFdCloexec(desc.planes[0].fd);
+        var fd_owned_by_vk = false;
+        errdefer if (!fd_owned_by_vk) closeFd(dup_fd);
+
+        const dedicated = vk.MemoryDedicatedAllocateInfo{ .image = vk_img };
+        const import_fd = vk.ImportMemoryFdInfoKHR{
+            .pNext = @ptrCast(&dedicated),
+            .handleType = vk.ExternalMemoryHandleType.dma_buf_bit_ext,
+            .fd = dup_fd,
+        };
+        const alloc_info = vk.MemoryAllocateInfo{
+            .pNext = @ptrCast(&import_fd),
+            .allocationSize = req.size,
+            .memoryTypeIndex = mem_type,
+        };
+
+        var dev_mem: vk.DeviceMemory = .null_handle;
+        try loader_mod.check(
+            self.dev.disp.vkAllocateMemory(self.dev.handle, &alloc_info, null, &dev_mem),
+            diag,
+            "vkAllocateMemory(dmabuf)",
+        );
+        fd_owned_by_vk = true;
+        errdefer self.dev.disp.vkFreeMemory(self.dev.handle, dev_mem, null);
         var ext_memories: [abi.dmabuf_max_planes]vk.DeviceMemory = @splat(.null_handle);
-        var allocated_mems: usize = 0;
-        errdefer {
-            for (ext_memories[0..allocated_mems]) |m| {
-                if (m != .null_handle) self.dev.disp.vkFreeMemory(self.dev.handle, m, null);
-            }
-        }
+        ext_memories[0] = dev_mem;
+        const mem_count: usize = 1;
 
-        for (0..mem_count) |mi| {
-            const plane_fd = desc.planes[mi].fd;
-
-            var req: vk.MemoryRequirements = undefined;
-            if (disjoint) {
-                var plane_req_info = vk.ImagePlaneMemoryRequirementsInfo{
-                    .planeAspect = vk.ImageAspect.memoryPlaneBit(mi),
-                };
-                const req_info = vk.ImageMemoryRequirementsInfo2{
-                    .pNext = &plane_req_info,
-                    .image = vk_img,
-                };
-                var req2 = vk.MemoryRequirements2{};
-                self.dev.disp.vkGetImageMemoryRequirements2.?(self.dev.handle, &req_info, &req2);
-                req = req2.memoryRequirements;
-            } else {
-                self.dev.disp.vkGetImageMemoryRequirements(self.dev.handle, vk_img, &req);
-            }
-
-            var fd_props = vk.MemoryFdPropertiesKHR{};
-            try loader_mod.check(
-                get_fd_props(self.dev.handle, vk.ExternalMemoryHandleType.dma_buf_bit_ext, plane_fd, &fd_props),
-                diag,
-                "vkGetMemoryFdPropertiesKHR(dmabuf)",
-            );
-
-            const type_bits = req.memoryTypeBits & fd_props.memoryTypeBits;
-            const mem_type = memory_mod.findMemoryType(
-                &self.dev.mem_props,
-                type_bits,
-                0,
-                vk.MemoryProperty.device_local_bit,
-            ) orelse {
-                diag.print("vulkan: no compatible memory type for DMA-BUF plane {d} (img=0x{x}, fd=0x{x})", .{
-                    mi,
-                    req.memoryTypeBits,
-                    fd_props.memoryTypeBits,
-                });
-                return error.Unsupported;
-            };
-
-            // Duplicate caller's FD so caller retains ownership of its FD; Vulkan takes ownership
-            // of `dup_fd` ONLY if `vkAllocateMemory` returns VK_SUCCESS.
-            const dup_fd = try dupFdCloexec(plane_fd);
-            var fd_owned_by_vk = false;
-            errdefer if (!fd_owned_by_vk) closeFd(dup_fd);
-
-            var dedicated = vk.MemoryDedicatedAllocateInfo{
-                .image = if (disjoint) .null_handle else vk_img,
-            };
-            var import_fd = vk.ImportMemoryFdInfoKHR{
-                .pNext = if (disjoint) null else @ptrCast(&dedicated),
-                .handleType = vk.ExternalMemoryHandleType.dma_buf_bit_ext,
-                .fd = dup_fd,
-            };
-            const alloc_info = vk.MemoryAllocateInfo{
-                .pNext = @ptrCast(&import_fd),
-                .allocationSize = req.size,
-                .memoryTypeIndex = mem_type,
-            };
-
-            var dev_mem: vk.DeviceMemory = .null_handle;
-            try loader_mod.check(
-                self.dev.disp.vkAllocateMemory(self.dev.handle, &alloc_info, null, &dev_mem),
-                diag,
-                "vkAllocateMemory(dmabuf)",
-            );
-            fd_owned_by_vk = true;
-            ext_memories[mi] = dev_mem;
-            allocated_mems += 1;
-        }
-
-        // 3. Bind imported memory to VkImage.
-        if (disjoint) {
-            var plane_binds: [abi.dmabuf_max_planes]vk.BindImagePlaneMemoryInfo = undefined;
-            var bind_infos: [abi.dmabuf_max_planes]vk.BindImageMemoryInfo = undefined;
-            for (0..mem_count) |mi| {
-                plane_binds[mi] = .{ .planeAspect = vk.ImageAspect.memoryPlaneBit(mi) };
-                bind_infos[mi] = .{
-                    .pNext = @ptrCast(&plane_binds[mi]),
-                    .image = vk_img,
-                    .memory = ext_memories[mi],
-                    .memoryOffset = 0,
-                };
-            }
-            try loader_mod.check(
-                self.dev.disp.vkBindImageMemory2.?(self.dev.handle, @intCast(mem_count), &bind_infos),
-                diag,
-                "vkBindImageMemory2(dmabuf)",
-            );
-        } else {
-            try loader_mod.check(
-                self.dev.disp.vkBindImageMemory(self.dev.handle, vk_img, ext_memories[0], 0),
-                diag,
-                "vkBindImageMemory(dmabuf)",
-            );
-        }
+        // 3. Bind imported memory to VkImage (plane offsets are part of the explicit layout).
+        try loader_mod.check(
+            self.dev.disp.vkBindImageMemory(self.dev.handle, vk_img, dev_mem, 0),
+            diag,
+            "vkBindImageMemory(dmabuf)",
+        );
 
         // 4. Create sampled VkImageView (force alpha = 1.0 for XRGB8888 / XBGR8888).
         const sample_view_ci = vk.ImageViewCreateInfo{

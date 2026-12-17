@@ -67,13 +67,6 @@ func TestValidateDMABufDesc(t *testing.T) {
 		t.Fatalf("valid multi-plane desc failed: %v", err)
 	}
 
-	// Valid implicit modifier (DRM_FORMAT_MOD_INVALID).
-	implicit := valid()
-	implicit.Planes[0].Modifier = DRMFormatModInvalid
-	if err := ValidateDMABufDesc(implicit, 0); err != nil {
-		t.Fatalf("valid implicit modifier desc failed: %v", err)
-	}
-
 	badCases := []struct {
 		name    string
 		maxSize int
@@ -98,6 +91,7 @@ func TestValidateDMABufDesc(t *testing.T) {
 		{"aux_plane_zero_stride", 4096, func(d *DMABufDesc) {
 			d.Planes = append(d.Planes, DMABufPlane{FD: 8, Stride: 0, Modifier: 0})
 		}},
+		{"implicit_modifier", 4096, func(d *DMABufDesc) { d.Planes[0].Modifier = DRMFormatModInvalid }},
 		{"mismatched_modifier", 4096, func(d *DMABufDesc) {
 			d.Planes = append(d.Planes, DMABufPlane{FD: 8, Stride: 64, Modifier: 1})
 		}},

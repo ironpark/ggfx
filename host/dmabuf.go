@@ -32,7 +32,9 @@ type VulkanDRMInfo struct {
 }
 
 // QueryVulkanDRMInfo reports the Linux Vulkan device's DRM render node and
-// supported DMA-BUF formats and modifiers. It returns a zero VulkanDRMInfo
+// supported DMA-BUF formats and modifiers. Only modifiers the device can import
+// and sample are listed; import needs VK_EXT_image_drm_format_modifier and
+// VK_EXT_queue_family_foreign, so devices without them list none. It returns a zero VulkanDRMInfo
 // (Available == false) before [Init], after [Terminate], or when the active
 // graphics driver does not support Linux Vulkan DMA-BUF import.
 func QueryVulkanDRMInfo() VulkanDRMInfo {

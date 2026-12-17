@@ -32,6 +32,11 @@ type DMABufPlane struct {
 
 // DMABufDesc describes a Linux DMA-BUF image to import via [NewExternalDMABufImage].
 //
+// Every plane must carry the same explicit DRM format modifier, one that
+// [github.com/ironpark/ggfx/host.QueryVulkanDRMInfo] lists for FourCC with as many planes as
+// the modifier defines; DRM_FORMAT_MOD_INVALID (implicit modifiers) is refused. All planes
+// must live in one DMA-BUF object: planes in separate objects (disjoint) are refused.
+//
 // The caller retains ownership of all file descriptors in Planes and SyncFileFD and
 // may close them once [NewExternalDMABufImage] returns.
 type DMABufDesc struct {
