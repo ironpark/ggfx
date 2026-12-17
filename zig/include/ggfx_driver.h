@@ -1008,13 +1008,13 @@ void*      ggfx_surface_dcomp_device(GgfxDevice* dev, uint64_t surface_handle);
 GgfxStatus ggfx_surface_dcomp_create_underlay_visual(GgfxDevice* dev, uint64_t surface_handle,
                                                      void** out_visual, char* err, size_t cap);
 
-/* [any-thread] Updates offset (bx, by), visual-local clip derived from (bx, by, bw, bh) and
- * surface-space clip (cx, cy, cw, ch), and visibility of an underlay visual owned by surface_handle.
- * Optional ABI v4 export. */
+/* [any-thread] Updates the surface-pixel bounds (offset and visual-local clip), the surface-pixel
+ * clip (NULL or empty clips to bounds), and the visibility of an underlay visual owned by
+ * surface_handle. bounds must not be NULL. Returns GGFX_ERR_UNSUPPORTED on backends without
+ * DirectComposition. Optional ABI v4 export. */
 GgfxStatus ggfx_surface_dcomp_set_underlay_visual_bounds(GgfxDevice* dev, uint64_t surface_handle,
                                                          void* visual,
-                                                         int32_t bx, int32_t by, int32_t bw, int32_t bh,
-                                                         int32_t cx, int32_t cy, int32_t cw, int32_t ch,
+                                                         const GgfxRect* bounds, const GgfxRect* clip,
                                                          uint32_t visible, char* err, size_t cap);
 
 /* [any-thread] Removes visual from surface_handle's DirectComposition root visual and releases it.

@@ -84,11 +84,15 @@ func call4(fn, a1, a2, a3, a4 uintptr) uintptr {
 	return callN(fn, 4, a1, a2, a3, a4, 0, 0)
 }
 
-// call14 invokes a 14-argument C function (all integer/pointer scalars).
+// call8 is for calls that are rare: its arguments are not pooled.
+//
+// No helper takes more than eight arguments, and no export may: purego passes stack arguments
+// in 8-byte slots, while darwin/arm64 packs arguments smaller than 8 bytes on the stack, so a
+// ninth argument narrower than a pointer would be read from the wrong place.
 //
 //go:uintptrescapes
-func call14(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14 uintptr) uintptr {
-	r, _, _ := purego.SyscallN(fn, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14)
+func call8(fn, a1, a2, a3, a4, a5, a6, a7, a8 uintptr) uintptr {
+	r, _, _ := purego.SyscallN(fn, a1, a2, a3, a4, a5, a6, a7, a8)
 	return r
 }
 
@@ -374,7 +378,7 @@ func (l *library) surfaceDCompSetUnderlayVisualBounds(
 	dev uintptr,
 	surface uint64,
 	visual uintptr,
-	bx, by, bw, bh, cx, cy, cw, ch int32,
+	bounds, clip *Rect,
 	visible bool,
 	errBuf *byte,
 	errCap uintptr,
@@ -386,22 +390,18 @@ func (l *library) surfaceDCompSetUnderlayVisualBounds(
 	if visible {
 		vis = 1
 	}
-	r := call14(l.fnSurfaceDCompSetUnderlayVisualBounds,
+	r := call8(l.fnSurfaceDCompSetUnderlayVisualBounds,
 		dev,
 		uintptr(surface),
 		visual,
-		uintptr(uint32(bx)),
-		uintptr(uint32(by)),
-		uintptr(uint32(bw)),
-		uintptr(uint32(bh)),
-		uintptr(uint32(cx)),
-		uintptr(uint32(cy)),
-		uintptr(uint32(cw)),
-		uintptr(uint32(ch)),
+		uintptr(unsafe.Pointer(bounds)),
+		uintptr(unsafe.Pointer(clip)),
 		vis,
 		uintptr(unsafe.Pointer(errBuf)),
 		errCap,
 	)
+	runtime.KeepAlive(bounds)
+	runtime.KeepAlive(clip)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
 }

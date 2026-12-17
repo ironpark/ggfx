@@ -19,6 +19,7 @@ package zigdriver
 import (
 	"fmt"
 	"image"
+	"math"
 	"runtime"
 	"slices"
 	"sync/atomic"
@@ -686,28 +687,15 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 	if s.g.lib.fnSurfaceDCompSetUnderlayVisualBounds == 0 {
 		return ErrUnsupported
 	}
-	var bx, by, bw, bh int32
-	if !bounds.Empty() {
-		bx = int32(bounds.Min.X)
-		by = int32(bounds.Min.Y)
-		bw = int32(bounds.Dx())
-		bh = int32(bounds.Dy())
-	}
-	var cx, cy, cw, ch int32
-	if !clip.Empty() {
-		cx = int32(clip.Min.X)
-		cy = int32(clip.Min.Y)
-		cw = int32(clip.Dx())
-		ch = int32(clip.Dy())
-	}
+	b := clampedRect(bounds)
+	c := clampedRect(clip)
 	s.g.mainErrMu.Lock()
 	s.g.mainErrBuf[0] = 0
 	st := s.g.lib.surfaceDCompSetUnderlayVisualBounds(
 		s.g.dev,
 		s.id,
 		visual,
-		bx, by, bw, bh,
-		cx, cy, cw, ch,
+		&b, &c,
 		visible,
 		&s.g.mainErrBuf[0],
 		uintptr(len(s.g.mainErrBuf)),
@@ -771,4 +759,16 @@ func (s *Surface) Dispose() {
 	if !s.g.closed.Load() {
 		s.g.queueDisposeSurface(s.id)
 	}
+}
+
+// clampedRect converts r to the ABI rect, clamping each edge to the int32 range so a rectangle far
+// outside it stays far outside instead of wrapping around. An empty r becomes the zero rect.
+func clampedRect(r image.Rectangle) Rect {
+	if r.Empty() {
+		return Rect{}
+	}
+	clamp := func(v int) int32 {
+		return int32(min(max(v, math.MinInt32), math.MaxInt32))
+	}
+	return Rect{X0: clamp(r.Min.X), Y0: clamp(r.Min.Y), X1: clamp(r.Max.X), Y1: clamp(r.Max.Y)}
 }

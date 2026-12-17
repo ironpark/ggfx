@@ -19,6 +19,7 @@ package zigdriver
 import (
 	"errors"
 	"image"
+	"math"
 	"slices"
 	"testing"
 	"unsafe"
@@ -418,5 +419,41 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	g.waitExternalReleases()
 	if !slices.Equal(released, []string{"img1", "img2"}) {
 		t.Fatalf("after Close: released = %v, want [img1 img2]", released)
+	}
+}
+
+// TestUnderlayVisualBoundsRealDriver calls ggfx_surface_dcomp_set_underlay_visual_bounds in the
+// real driver on every backend. On darwin/arm64 a call with more than eight arguments passes the
+// extra ones on the stack, where Apple packs 4-byte values but purego writes 8-byte slots, so the
+// driver would read err_buf and err_cap from the wrong slots and crash. Non-DComp backends must
+// report the call as unsupported instead.
+func TestUnderlayVisualBoundsRealDriver(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() { _ = g.Close() }()
+	if g.lib.fnSurfaceDCompSetUnderlayVisualBounds == 0 {
+		t.Skip("driver does not export ggfx_surface_dcomp_set_underlay_visual_bounds")
+	}
+	s := &Surface{g: g, id: 1}
+	far := image.Rect(1<<40, -(1 << 40), 1<<40+1, -(1<<40)+1)
+	err := s.SetUnderlayVisualBounds(1, image.Rect(0, 0, 100, 100), far, true)
+	if g.Caps().Backend != BackendDX12 && !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("SetUnderlayVisualBounds on %v = %v, want ErrUnsupported", g.Caps().Backend, err)
+	}
+}
+
+func TestClampedRect(t *testing.T) {
+	for _, tc := range []struct {
+		in   image.Rectangle
+		want Rect
+	}{
+		{image.Rect(1, 2, 3, 4), Rect{X0: 1, Y0: 2, X1: 3, Y1: 4}},
+		{image.Rectangle{}, Rect{}},
+		{image.Rect(5, 5, 5, 9), Rect{}},
+		{image.Rect(1<<40, 0, 1<<40+1, 1), Rect{X0: math.MaxInt32, Y0: 0, X1: math.MaxInt32, Y1: 1}},
+		{image.Rect(-(1 << 40), -(1 << 40), 10, 10), Rect{X0: math.MinInt32, Y0: math.MinInt32, X1: 10, Y1: 10}},
+	} {
+		if got := clampedRect(tc.in); got != tc.want {
+			t.Errorf("clampedRect(%v) = %+v, want %+v", tc.in, got, tc.want)
+		}
 	}
 }

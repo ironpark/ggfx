@@ -738,18 +738,29 @@ pub export fn ggfx_surface_dcomp_create_underlay_visual(
     return .ok;
 }
 
+/// Origin and size of an `abi.Rect`; an empty or inverted rect is all zeros, and a size too large
+/// for i32 saturates.
+const RectParts = struct { x: i32, y: i32, w: i32, h: i32 };
+
+fn rectParts(r: abi.Rect) RectParts {
+    if (r.x1 <= r.x0 or r.y1 <= r.y0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+    const max: i64 = std.math.maxInt(i32);
+    return .{
+        .x = r.x0,
+        .y = r.y0,
+        .w = @intCast(@min(@as(i64, r.x1) - r.x0, max)),
+        .h = @intCast(@min(@as(i64, r.y1) - r.y0, max)),
+    };
+}
+
+// Keep this export at no more than eight arguments: Go calls it through purego, which passes
+// stack arguments in 8-byte slots, while darwin/arm64 packs smaller ones.
 pub export fn ggfx_surface_dcomp_set_underlay_visual_bounds(
     dev_opt: ?*Device,
     surface_handle: u64,
     visual: ?*anyopaque,
-    bx: i32,
-    by: i32,
-    bw: i32,
-    bh: i32,
-    cx: i32,
-    cy: i32,
-    cw: i32,
-    ch: i32,
+    bounds_opt: ?*const abi.Rect,
+    clip_opt: ?*const abi.Rect,
     visible: u32,
     err_buf: ?[*]u8,
     err_cap: usize,
@@ -759,6 +770,11 @@ pub export fn ggfx_surface_dcomp_set_underlay_visual_bounds(
         diag.set("dev is null");
         return .err_invalid_argument;
     };
+    const bounds = rectParts((bounds_opt orelse {
+        diag.set("bounds is null");
+        return .err_invalid_argument;
+    }).*);
+    const clip = if (clip_opt) |c| rectParts(c.*) else RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 };
     if (!checkNotLost(dev, &diag)) return .err_device_lost;
     if (!@hasDecl(backend.Impl, "surfaceDCompSetUnderlayVisualBounds")) {
         diag.set("DirectComposition underlay visuals are not supported by this backend");
@@ -767,14 +783,14 @@ pub export fn ggfx_surface_dcomp_set_underlay_visual_bounds(
     dev.impl.surfaceDCompSetUnderlayVisualBounds(
         surface_handle,
         visual,
-        bx,
-        by,
-        bw,
-        bh,
-        cx,
-        cy,
-        cw,
-        ch,
+        bounds.x,
+        bounds.y,
+        bounds.w,
+        bounds.h,
+        clip.x,
+        clip.y,
+        clip.w,
+        clip.h,
         visible != 0,
         &diag,
     ) catch |err| {
@@ -1173,6 +1189,7 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
 
     var err_buf: [256]u8 = @splat(0);
     var visual: ?*anyopaque = @ptrFromInt(0x1234);
+    const underlay_rect = abi.Rect{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 };
     var drm_info: abi.VulkanDRMInfo = std.mem.zeroes(abi.VulkanDRMInfo);
     drm_info.struct_size = @sizeOf(abi.VulkanDRMInfo);
     var retired_count: u32 = 99;
@@ -1182,7 +1199,8 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
     // Null device checks.
     try std.testing.expectEqual(@as(?*anyopaque, null), ggfx_surface_dcomp_device(null, 1));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_create_underlay_visual(null, 1, &visual, &err_buf, err_buf.len));
-    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(null, 1, visual, 0, 0, 10, 10, 0, 0, 10, 10, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(null, 1, visual, &underlay_rect, &underlay_rect, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(@ptrFromInt(0x10), 1, visual, null, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_commit(null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_info(null, &drm_info, null, 0, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf(null, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
@@ -1208,7 +1226,7 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
     try std.testing.expectEqual(@as(?*anyopaque, null), ggfx_surface_dcomp_device(dev, 1));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_create_underlay_visual(dev, 1, &visual, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(?*anyopaque, null), visual);
-    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), 0, 0, 10, 10, 0, 0, 10, 10, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
     ggfx_surface_dcomp_remove_underlay_visual(dev, 1, @ptrFromInt(0x10));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
 
@@ -1222,7 +1240,7 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
     // Lost device rejects every export with err_device_lost.
     dev.?.markLost();
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_create_underlay_visual(dev, 1, &visual, &err_buf, err_buf.len));
-    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), 0, 0, 10, 10, 0, 0, 10, 10, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_vulkan_drm_info(dev, &drm_info, null, 0, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_dmabuf(dev, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
@@ -1242,4 +1260,13 @@ test {
     _ = pixel_regions;
     _ = vertex_cache;
     _ = null_backend;
+}
+
+test "rectParts turns an ABI rect into origin and size, saturating and zeroing empty rects" {
+    const max = std.math.maxInt(i32);
+    const min = std.math.minInt(i32);
+    try std.testing.expectEqual(RectParts{ .x = 2, .y = 3, .w = 5, .h = 7 }, rectParts(.{ .x0 = 2, .y0 = 3, .x1 = 7, .y1 = 10 }));
+    try std.testing.expectEqual(RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 }, rectParts(.{ .x0 = 5, .y0 = 0, .x1 = 5, .y1 = 10 }));
+    try std.testing.expectEqual(RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 }, rectParts(.{ .x0 = 9, .y0 = 9, .x1 = 1, .y1 = 1 }));
+    try std.testing.expectEqual(RectParts{ .x = min, .y = min, .w = max, .h = max }, rectParts(.{ .x0 = min, .y0 = min, .x1 = max, .y1 = max }));
 }
