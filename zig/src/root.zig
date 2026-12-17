@@ -452,6 +452,48 @@ pub export fn ggfx_present_on_main_thread_no_flush(
     return .ok;
 }
 
+pub export fn ggfx_present_next_on_main_thread(
+    dev_opt: ?*Device,
+    flush_flag: u32,
+    out_surface_handle_opt: ?*u64,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    const out_surface_handle = out_surface_handle_opt orelse {
+        diag.set("out_surface_handle is null");
+        return .err_invalid_argument;
+    };
+    out_surface_handle.* = 0;
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
+    if (!@hasDecl(backend.Impl, "presentNextOnMainThread")) {
+        dev.impl.presentOnMainThread(&diag) catch |err| {
+            if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+                dev.markLost();
+                return .err_device_lost;
+            }
+            return errors.toStatus(err);
+        };
+        return .ok;
+    }
+    const handle = dev.impl.presentNextOnMainThread(flush_flag != 0, &diag) catch |err| {
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    out_surface_handle.* = handle;
+    return .ok;
+}
+
 pub export fn ggfx_device_is_occluded(dev_opt: ?*Device) callconv(.c) u32 {
     const dev = dev_opt orelse return 0;
     if (dev.isLost()) return 0;

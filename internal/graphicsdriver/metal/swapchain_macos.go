@@ -400,15 +400,29 @@ func (c *swapChain) discardDrawing() {
 // thread once it is completed when the window is being resized, so that the new contents and the
 // window's new bounds are shown together.
 func (c *swapChain) present(cb mtl.CommandBuffer, onMainThread func(func())) {
-	c.presentWithHook(cb, onMainThread, nil)
+	c.presentWithHooks(cb, onMainThread, nil)
 }
 
-func (c *swapChain) presentWithHook(cb mtl.CommandBuffer, onMainThread func(func()), hook func()) {
+// presentWithHooks presents the drawn IOSurface and runs hooks in FIFO order inside the same
+// CATransaction on onMainThread, strictly AFTER releasing c.mu so hooks may safely call SetOpaque
+// or other surface methods without deadlocking.
+func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(func()), hooks []func()) {
 	c.mu.Lock()
 	i := c.drawing
 	c.drawing = -1
 	if c.released || i < 0 || c.bufs[i].surface == 0 {
 		c.mu.Unlock()
+		if len(hooks) > 0 && onMainThread != nil {
+			onMainThread(func() {
+				objc.ID(class_CATransaction).Send(sel_begin)
+				objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+				for _, fn := range hooks {
+					fn()
+				}
+				objc.ID(class_CATransaction).Send(sel_commit)
+				ca.FlushTransaction()
+			})
+		}
 		return
 	}
 	surface := c.bufs[i].surface
@@ -429,22 +443,27 @@ func (c *swapChain) presentWithHook(cb mtl.CommandBuffer, onMainThread func(func
 			purego.SyscallN(ioSurface.cfRelease, surface)
 			layer.Send(sel_release)
 		}()
+		objc.ID(class_CATransaction).Send(sel_begin)
+		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+
 		c.mu.Lock()
 		valid := !c.released && !c.dropped && c.layer == layer && c.front == i && c.bufs[i].surface == surface
 		if valid {
-			objc.ID(class_CATransaction).Send(sel_begin)
-			objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
 			layer.Send(sel_setOpaque, c.opaqueFlag)
 			layer.Send(sel_setContents, surface)
 			c.onScreen = true
 			c.motion.applyLocked(layer, c.width, c.height, c.colorSpace)
-			if hook != nil {
-				hook()
-			}
-			objc.ID(class_CATransaction).Send(sel_commit)
 		}
 		c.mu.Unlock()
-		if valid {
+
+		// Run hooks outside c.mu so re-entrant calls (e.g. SetOpaque) cannot deadlock,
+		// while still committing inside the exact same CATransaction.
+		for _, fn := range hooks {
+			fn()
+		}
+
+		objc.ID(class_CATransaction).Send(sel_commit)
+		if valid || len(hooks) > 0 {
 			// The rendering thread has no run loop to commit its implicit transaction.
 			ca.FlushTransaction()
 		}

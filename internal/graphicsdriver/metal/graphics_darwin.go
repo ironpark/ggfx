@@ -255,9 +255,10 @@ type Surface struct {
 	damaged    bool
 	lastDamage []image.Rectangle
 
-	syncPresent bool
-	syncHook    func()
-	opaqueFlag  bool
+	syncPresent   bool
+	syncHooks     []func()
+	opaqueFlag    bool
+	appliedOpaque bool
 }
 
 // SetDamage tells the surface what the frame being drawn changes of the last, in pixels.
@@ -451,7 +452,7 @@ func (s *Surface) resetKeptAndDamage() {
 	s.pendingState = drawableFresh
 	s.damage, s.damaged = s.damage[:0], false
 	s.syncPresent = false
-	s.syncHook = nil
+	s.syncHooks = nil
 	s.mu.Unlock()
 }
 
@@ -474,7 +475,7 @@ func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdr
 	}
 	nsView := desc.NSView
 	transparent := desc.Transparent
-	s := &Surface{graphics: g, opaqueFlag: !transparent}
+	s := &Surface{graphics: g, opaqueFlag: !transparent, appliedOpaque: !transparent}
 	s.view.runOnMainThread = g.runOnMainThread
 	if err := s.view.initialize(g.device, g.colorSpace); err != nil {
 		s.view.release()
@@ -536,8 +537,15 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 }
 
 // SupportsUnderlay implements graphicsdriver.UnderlaySurface.
+// Requires a main-thread runner so native view hooks never touch NSViews off the main thread.
 func (s *Surface) SupportsUnderlay() bool {
-	return s.view.chain != nil || s.view.ml != (ca.MetalLayer{})
+	if s.view.runOnMainThread == nil {
+		return false
+	}
+	if s.view.chain != nil {
+		return true
+	}
+	return s.view.ml != (ca.MetalLayer{}) && s.view.shouldPresentWithTransaction()
 }
 
 // SetOpaque implements graphicsdriver.UnderlaySurface.
@@ -560,20 +568,33 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 		return false
 	}
 	s.mu.Lock()
-	s.syncHook = fn
+	s.syncHooks = append(s.syncHooks, fn)
 	s.syncPresent = true
 	s.mu.Unlock()
 	return true
 }
 
-func (s *Surface) takeSyncPresent() (bool, func()) {
+func (s *Surface) takeSyncPresent() (bool, []func()) {
 	s.mu.Lock()
 	sync := s.syncPresent
-	hook := s.syncHook
+	hooks := s.syncHooks
 	s.syncPresent = false
-	s.syncHook = nil
+	s.syncHooks = nil
 	s.mu.Unlock()
-	return sync, hook
+	return sync, hooks
+}
+
+func (s *Surface) applyMLOpaqueIfChanged() {
+	s.mu.Lock()
+	want := s.opaqueFlag
+	changed := s.appliedOpaque != want
+	if changed {
+		s.appliedOpaque = want
+	}
+	s.mu.Unlock()
+	if changed && s.view.ml != (ca.MetalLayer{}) {
+		s.view.ml.SetOpaque(want)
+	}
 }
 
 func (s *Surface) Dispose() {
@@ -592,7 +613,7 @@ func (s *Surface) Dispose() {
 	s.pendingState = drawableFresh
 	s.damage, s.damaged = s.damage[:0], false
 	s.syncPresent = false
-	s.syncHook = nil
+	s.syncHooks = nil
 	s.mu.Unlock()
 	s.view.releaseResources()
 	g.surfacesMu.Lock()
@@ -974,39 +995,36 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	cb.Commit()
 
 	for _, s := range withTransaction {
-		syncP, hook := s.takeSyncPresent()
-		s.mu.Lock()
-		opaque := s.opaqueFlag
-		s.mu.Unlock()
-		if (syncP || hook != nil) && s.view.runOnMainThread != nil {
+		syncP, hooks := s.takeSyncPresent()
+		if (syncP || len(hooks) > 0) && s.view.runOnMainThread != nil {
 			s.view.runOnMainThread(func() {
 				cb.WaitUntilCompleted()
 				objc.ID(class_CATransaction).Send(sel_begin)
 				objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-				s.view.ml.SetOpaque(opaque)
+				s.applyMLOpaqueIfChanged()
 				s.drawable.Present()
-				if hook != nil {
-					hook()
+				for _, fn := range hooks {
+					fn()
 				}
 				objc.ID(class_CATransaction).Send(sel_commit)
 				ca.FlushTransaction()
 			})
 		} else {
-			s.view.ml.SetOpaque(opaque)
+			s.applyMLOpaqueIfChanged()
 			s.view.presentDrawableWithTransaction(cb, s.drawable)
-			if hook != nil {
-				hook()
-			}
 		}
 	}
 
 	for _, s := range chained {
-		syncP, hook := s.takeSyncPresent()
+		syncP, hooks := s.takeSyncPresent()
 		var onMainThread func(func())
-		if s.view.liveResizing.Load() || syncP {
+		if s.view.liveResizing.Load() || syncP || len(hooks) > 0 {
 			onMainThread = s.view.runOnMainThread
 		}
-		s.view.chain.presentWithHook(cb, onMainThread, hook)
+		if onMainThread == nil {
+			hooks = nil
+		}
+		s.view.chain.presentWithHooks(cb, onMainThread, hooks)
 		s.presented(s.drawableTex)
 		s.chained, s.drawableTex = false, mtl.Texture{}
 		s.view.clearPendingDrawable()
@@ -1015,10 +1033,42 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	g.cb = mtl.CommandBuffer{}
 
 	for _, s := range presented {
+		// Non-transaction CAMetalLayer fallback: apply opacity changes and flush any hooks on main thread.
+		if !s.view.shouldPresentWithTransaction() {
+			s.applyMLOpaqueIfChanged()
+			if _, hooks := s.takeSyncPresent(); len(hooks) > 0 && s.view.runOnMainThread != nil {
+				s.view.runOnMainThread(func() {
+					objc.ID(class_CATransaction).Send(sel_begin)
+					objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+					for _, fn := range hooks {
+						fn()
+					}
+					objc.ID(class_CATransaction).Send(sel_commit)
+					ca.FlushTransaction()
+				})
+			}
+		}
 		s.presented(s.drawableTex)
 		s.drawable.Release()
 		s.drawable, s.drawableTex = ca.MetalDrawable{}, mtl.Texture{}
 		s.view.clearPendingDrawable()
+	}
+
+	// Drain any hooks queued for surfaces that skipped drawing on this present frame.
+	if present {
+		for _, s := range surfaces {
+			if _, hooks := s.takeSyncPresent(); len(hooks) > 0 && s.view.runOnMainThread != nil {
+				s.view.runOnMainThread(func() {
+					objc.ID(class_CATransaction).Send(sel_begin)
+					objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+					for _, fn := range hooks {
+						fn()
+					}
+					objc.ID(class_CATransaction).Send(sel_commit)
+					ca.FlushTransaction()
+				})
+			}
+		}
 	}
 
 	return g.commandBufferError(cb)

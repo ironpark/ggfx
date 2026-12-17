@@ -1,42 +1,58 @@
 package zigdriver
 
 import (
-	"sync/atomic"
+	"slices"
 	"testing"
 )
 
-func TestSyncPresentHooksLifecycle(t *testing.T) {
+func TestSyncPresentHooksPerSurfaceFIFO(t *testing.T) {
 	g := &Graphics{}
-	var ran1, ran2, ran3 atomic.Int32
+	var order []string
 
-	// Replacing a hook on the same surface keeps only the latest hook.
-	g.setSyncPresentHook(1, func() { ran1.Add(1) })
-	g.setSyncPresentHook(1, func() { ran2.Add(1) })
-	g.setSyncPresentHook(2, func() { ran3.Add(1) })
+	// Multiple hooks on the same surface run in strict FIFO order (never overwrite).
+	g.appendSyncPresentHook(1, func() { order = append(order, "s1-a") })
+	g.appendSyncPresentHook(1, func() { order = append(order, "s1-b") })
+	g.appendSyncPresentHook(2, func() { order = append(order, "s2-a") })
+	g.appendSyncPresentHook(3, func() { order = append(order, "s3-a") })
 
-	// Deleting a disposed surface's hook drops it before present.
-	g.deleteSyncPresentHook(2)
+	// Deleting a disposed surface drops only that surface's hooks.
+	g.deleteSyncPresentHook(3)
 
-	hooks := g.takeSyncPresentHooks(nil)
-	if len(hooks) != 1 {
-		t.Fatalf("takeSyncPresentHooks len = %d, want 1", len(hooks))
-	}
-	for _, fn := range hooks {
+	// Presenting surface 1 drains ONLY surface 1's hooks; surface 2 remains untouched.
+	for _, fn := range g.takeSurfaceSyncHooks(1) {
 		fn()
 	}
-	if ran1.Load() != 0 || ran2.Load() != 1 || ran3.Load() != 0 {
-		t.Fatalf("ran = (%d, %d, %d), want (0, 1, 0)", ran1.Load(), ran2.Load(), ran3.Load())
+	if !slices.Equal(order, []string{"s1-a", "s1-b"}) {
+		t.Fatalf("after surface 1 present: order = %v, want [s1-a s1-b]", order)
+	}
+	if again := g.takeSurfaceSyncHooks(1); len(again) != 0 {
+		t.Fatalf("surface 1 hooks not cleared: len = %d", len(again))
 	}
 
-	// Second take returns empty (one-shot).
-	if again := g.takeSyncPresentHooks(nil); len(again) != 0 {
-		t.Fatalf("second take len = %d, want 0", len(again))
+	// Presenting surface 2 drains surface 2's hooks cleanly.
+	for _, fn := range g.takeSurfaceSyncHooks(2) {
+		fn()
+	}
+	if !slices.Equal(order, []string{"s1-a", "s1-b", "s2-a"}) {
+		t.Fatalf("after surface 2 present: order = %v, want [s1-a s1-b s2-a]", order)
+	}
+
+	// takeAllSyncHooksOrdered drains remaining surfaces in deterministic ID order.
+	order = order[:0]
+	g.appendSyncPresentHook(20, func() { order = append(order, "20") })
+	g.appendSyncPresentHook(5, func() { order = append(order, "5a") })
+	g.appendSyncPresentHook(5, func() { order = append(order, "5b") })
+	for _, fn := range g.takeAllSyncHooksOrdered() {
+		fn()
+	}
+	if !slices.Equal(order, []string{"5a", "5b", "20"}) {
+		t.Fatalf("ordered drain = %v, want [5a 5b 20]", order)
 	}
 
 	// clearSyncPresentHooks discards all hooks (e.g. on submit failure).
-	g.setSyncPresentHook(3, func() { ran1.Add(1) })
+	g.appendSyncPresentHook(9, func() { order = append(order, "9") })
 	g.clearSyncPresentHooks()
-	if after := g.takeSyncPresentHooks(nil); len(after) != 0 {
-		t.Fatalf("after clear len = %d, want 0", len(after))
+	if rem := g.takeAllSyncHooksOrdered(); len(rem) != 0 {
+		t.Fatalf("after clear len = %d, want 0", len(rem))
 	}
 }

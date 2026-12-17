@@ -579,13 +579,15 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 }
 
 // SupportsUnderlay implements graphicsdriver.UnderlaySurface.
+// Requires a main-thread runner and per-surface atomic transaction support so
+// hooks never run off the main thread or cross surface boundaries.
 func (s *Surface) SupportsUnderlay() bool {
-	if s.disposed.Load() {
+	if s.disposed.Load() || !s.g.hasMainThreadRunner() {
 		return false
 	}
 	s.g.devMu.RLock()
 	defer s.g.devMu.RUnlock()
-	if s.g.closed.Load() || s.g.dev == 0 {
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnPresentNextOnMainThread == 0 {
 		return false
 	}
 	return s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) != 0
@@ -606,15 +608,15 @@ func (s *Surface) SetOpaque(opaque bool) {
 
 // SyncNextPresent implements graphicsdriver.UnderlaySurface.
 func (s *Surface) SyncNextPresent(fn func()) bool {
-	if fn == nil || s.disposed.Load() {
+	if fn == nil || s.disposed.Load() || !s.g.hasMainThreadRunner() {
 		return false
 	}
 	s.g.devMu.RLock()
 	defer s.g.devMu.RUnlock()
-	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnPresentNextOnMainThread == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
 		return false
 	}
-	s.g.setSyncPresentHook(s.id, fn)
+	s.g.appendSyncPresentHook(s.id, fn)
 	s.g.lib.surfaceRequestMainThreadPresent(s.g.dev, s.id)
 	return true
 }

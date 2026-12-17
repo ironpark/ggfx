@@ -888,6 +888,12 @@ GgfxStatus ggfx_present_on_main_thread(GgfxDevice* dev, char* err, size_t cap);
  * An optional export. */
 GgfxStatus ggfx_present_on_main_thread_no_flush(GgfxDevice* dev, char* err, size_t cap);
 
+/* [main-thread] Presents at most one queued main-thread surface item, writing its surface_handle
+ * to out_surface_handle (0 when the queue is empty). When flush_flag is 0 on Metal, skips the
+ * trailing CATransaction flush so the caller can run hooks for that specific surface inside the
+ * same transaction. An optional export. */
+GgfxStatus ggfx_present_next_on_main_thread(GgfxDevice* dev, uint32_t flush_flag, uint64_t* out_surface_handle, char* err, size_t cap);
+
 /* [any-thread] Returns 1 if the device/window is currently occluded, 0 otherwise (or if lost). */
 uint32_t   ggfx_device_is_occluded(GgfxDevice* dev);
 

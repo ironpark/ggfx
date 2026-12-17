@@ -128,6 +128,7 @@ type library struct {
 	fnSurfaceSetOpaque                uintptr
 	fnSurfaceRequestMainThreadPresent uintptr
 	fnPresentOnMainThreadNoFlush      uintptr
+	fnPresentNextOnMainThread         uintptr
 }
 
 type libSymbol struct {
@@ -273,6 +274,23 @@ func (l *library) presentOnMainThreadNoFlush(dev uintptr, errBuf *byte, errCap u
 		uintptr(unsafe.Pointer(errBuf)),
 		errCap,
 	)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) presentNextOnMainThread(dev uintptr, flush bool, outSurface *uint64, errBuf *byte, errCap uintptr) int32 {
+	var f uintptr
+	if flush {
+		f = 1
+	}
+	r := call5(l.fnPresentNextOnMainThread,
+		dev,
+		f,
+		uintptr(unsafe.Pointer(outSurface)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outSurface)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
 }
@@ -705,6 +723,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_present_on_main_thread_no_flush"); err == nil {
 		lib.fnPresentOnMainThreadNoFlush = addr
+	}
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_present_next_on_main_thread"); err == nil {
+		lib.fnPresentNextOnMainThread = addr
 	}
 	return lib, nil
 }

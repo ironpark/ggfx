@@ -24,6 +24,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,8 +108,7 @@ type Graphics struct {
 	presentErr error
 
 	syncHooksMu sync.Mutex
-	syncHooks   map[uint64]func()
-	pendingSync []func()
+	syncHooks   map[uint64][]func()
 
 	// verticesLost and quadsLost report that a submission failed since the last SetVertices or
 	// SetQuadInstances, so the buffer a draw would read may have been discarded with the batch
@@ -693,7 +693,6 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	g.occluded.Store(g.submitRes.Flags&ResultFlagOccluded != 0)
 
 	if g.submitRes.Flags&ResultFlagNeedsMainThreadPresent != 0 {
-		g.pendingSync = g.takeSyncPresentHooks(g.pendingSync[:0])
 		g.mainThreadMu.Lock()
 		runner := g.runOnMainThread
 		g.mainThreadMu.Unlock()
@@ -704,40 +703,39 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 		} else {
 			g.presentOnMainThread()
 		}
-		clear(g.pendingSync)
-		g.pendingSync = g.pendingSync[:0]
-		return g.presentErr
+		if g.presentErr != nil {
+			g.clearSyncPresentHooks()
+			return g.presentErr
+		}
+		if flushMode == FlushPresent {
+			g.flushRemainingSyncHooks(runner)
+		}
+		return nil
 	}
 
 	if flushMode == FlushPresent {
-		if hooks := g.takeSyncPresentHooks(nil); len(hooks) > 0 {
-			g.mainThreadMu.Lock()
-			runner := g.runOnMainThread
-			g.mainThreadMu.Unlock()
-			runHooks := func() {
-				withCATransaction(func() {
-					for _, fn := range hooks {
-						fn()
-					}
-				})
-			}
-			if runner != nil {
-				runner(runHooks)
-			} else {
-				runHooks()
-			}
-		}
+		g.mainThreadMu.Lock()
+		runner := g.runOnMainThread
+		g.mainThreadMu.Unlock()
+		g.flushRemainingSyncHooks(runner)
 	}
 
 	return nil
 }
 
-func (g *Graphics) setSyncPresentHook(surfaceID uint64, fn func()) {
+func (g *Graphics) hasMainThreadRunner() bool {
+	g.mainThreadMu.Lock()
+	ok := g.runOnMainThread != nil
+	g.mainThreadMu.Unlock()
+	return ok
+}
+
+func (g *Graphics) appendSyncPresentHook(surfaceID uint64, fn func()) {
 	g.syncHooksMu.Lock()
 	if g.syncHooks == nil {
-		g.syncHooks = make(map[uint64]func())
+		g.syncHooks = make(map[uint64][]func())
 	}
-	g.syncHooks[surfaceID] = fn
+	g.syncHooks[surfaceID] = append(g.syncHooks[surfaceID], fn)
 	g.syncHooksMu.Unlock()
 }
 
@@ -753,40 +751,78 @@ func (g *Graphics) clearSyncPresentHooks() {
 	g.syncHooksMu.Unlock()
 }
 
-func (g *Graphics) takeSyncPresentHooks(dst []func()) []func() {
+func (g *Graphics) takeSurfaceSyncHooks(surfaceID uint64) []func() {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	hooks := g.syncHooks[surfaceID]
+	delete(g.syncHooks, surfaceID)
+	return hooks
+}
+
+func (g *Graphics) takeAllSyncHooksOrdered() []func() {
 	g.syncHooksMu.Lock()
 	defer g.syncHooksMu.Unlock()
 	if len(g.syncHooks) == 0 {
-		return dst
+		return nil
 	}
-	for id, fn := range g.syncHooks {
-		if fn != nil {
-			dst = append(dst, fn)
-		}
+	ids := make([]uint64, 0, len(g.syncHooks))
+	for id := range g.syncHooks {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	var out []func()
+	for _, id := range ids {
+		out = append(out, g.syncHooks[id]...)
 		delete(g.syncHooks, id)
 	}
-	return dst
+	return out
+}
+
+func (g *Graphics) flushRemainingSyncHooks(runner func(func())) {
+	if runner == nil {
+		g.clearSyncPresentHooks()
+		return
+	}
+	hooks := g.takeAllSyncHooksOrdered()
+	if len(hooks) == 0 {
+		return
+	}
+	runner(func() {
+		withCATransaction(func() {
+			for _, fn := range hooks {
+				fn()
+			}
+		})
+	})
 }
 
 func (g *Graphics) presentOnMainThread() {
 	g.mainErrMu.Lock()
 	defer g.mainErrMu.Unlock()
 	g.mainErrBuf[0] = 0
-	if len(g.pendingSync) > 0 && g.lib.fnPresentOnMainThreadNoFlush != 0 {
-		var st int32
-		withCATransaction(func() {
-			st = g.lib.presentOnMainThreadNoFlush(g.dev, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
-			for _, fn := range g.pendingSync {
-				fn()
+	if g.lib.fnPresentNextOnMainThread != 0 {
+		for {
+			var sid uint64
+			var st int32
+			withCATransaction(func() {
+				st = g.lib.presentNextOnMainThread(g.dev, false, &sid, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
+				if st == StatusOK && sid != 0 {
+					for _, fn := range g.takeSurfaceSyncHooks(sid) {
+						fn()
+					}
+				}
+			})
+			if st != StatusOK {
+				g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
+				return
 			}
-		})
-		g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
-		return
+			if sid == 0 {
+				g.presentErr = nil
+				return
+			}
+		}
 	}
 	st := g.lib.presentOnMainThread(g.dev, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
-	for _, fn := range g.pendingSync {
-		fn()
-	}
 	g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
 }
 

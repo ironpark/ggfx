@@ -16,6 +16,7 @@ pub const LayerSurface = struct {
     drawable_size_dirty: bool = false,
     drawables_dropped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     opaque_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+    applied_opaque: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     presents_with_transaction: bool = false,
 
     pub fn create(device: mtl.Device, color_space: u32, transparent: bool) ?LayerSurface {
@@ -30,6 +31,7 @@ pub const LayerSurface = struct {
         return .{
             .ml = ml,
             .opaque_flag = std.atomic.Value(bool).init(!transparent),
+            .applied_opaque = std.atomic.Value(bool).init(!transparent),
         };
     }
 
@@ -38,8 +40,10 @@ pub const LayerSurface = struct {
     }
 
     pub fn applyOpaque(self: *LayerSurface) void {
-        if (self.ml.id != null) {
-            self.ml.setOpaque(self.opaque_flag.load(.acquire));
+        if (self.ml.id == null) return;
+        const want = self.opaque_flag.load(.acquire);
+        if (self.applied_opaque.swap(want, .acq_rel) != want) {
+            self.ml.setOpaque(want);
         }
     }
 
@@ -80,7 +84,7 @@ pub const LayerSurface = struct {
         main_thread_mode: u32,
         ring: *buffers.ResourceRing,
     ) void {
-        const want = !fullscreen;
+        const want = !fullscreen or !self.opaque_flag.load(.acquire);
         if (self.presents_with_transaction == want) return;
 
         if (want) {

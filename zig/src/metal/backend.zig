@@ -2206,6 +2206,28 @@ pub const Backend = struct {
         }
     }
 
+    /// Presents at most one queued main-thread item and returns its surface handle (0 when empty).
+    pub fn presentNextOnMainThread(self: *Backend, flush: bool, diag: *Diag) Error!u64 {
+        self.present_exec_lock.lock();
+        defer self.present_exec_lock.unlock();
+
+        self.main_present_lock.lock();
+        if (self.main_presents.items.len == 0) {
+            self.main_present_lock.unlock();
+            return 0;
+        }
+        var item = self.main_presents.orderedRemove(0);
+        const handle = item.surface_handle;
+        self.main_present_lock.unlock();
+
+        if (item.executeEx(flush)) {
+            self.markDeviceLost();
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
+        return handle;
+    }
+
     pub fn createSurface(
         self: *Backend,
         desc: *const abi.SurfaceDesc,
@@ -2904,7 +2926,8 @@ pub const Backend = struct {
                     s.presented(self.gpa, tex);
                     presented_count += 1;
 
-                    const need_main = s.live_resizing.load(.acquire) or s.sync_present.swap(false, .acq_rel);
+                    const sync_req = s.sync_present.swap(false, .acq_rel);
+                    const need_main = s.live_resizing.load(.acquire) or sync_req;
                     if (need_main and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
@@ -2956,7 +2979,8 @@ pub const Backend = struct {
                     // Already scheduled via cb.presentDrawable before commit.
                     d.release();
                 } else {
-                    const need_main = s.live_resizing.load(.acquire) or s.sync_present.swap(false, .acq_rel);
+                    const sync_req = s.sync_present.swap(false, .acq_rel);
+                    const need_main = s.live_resizing.load(.acquire) or sync_req;
                     const ls_ptr = if (s.layer_surf) |*ls| ls else null;
                     if (need_main and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
