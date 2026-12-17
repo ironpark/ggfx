@@ -610,10 +610,15 @@ func TestInstancedQuadsParityWithTriangles(t *testing.T) {
 		}
 
 		// 2. Interleaved DrawTriangles in the middle of the frame.
+		// The triangle maps 30 pixels to 8 texels each way, so a texel edge falls every 3.75
+		// pixels. At offsets of 10 and 100, columns 17 and 32 and rows 107 and 122 have their pixel
+		// centers exactly on one, where nearest sampling rounds either way depending on where dst
+		// is on the atlas. A 1/8 pixel offset keeps every pixel center off the texel edges.
+		const o = 0.125
 		triVerts := []ggfx.Vertex{
-			{DstX: 10, DstY: 100, SrcX: 0, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
-			{DstX: 40, DstY: 100, SrcX: 8, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
-			{DstX: 25, DstY: 130, SrcX: 4, SrcY: 8, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+			{DstX: 10 + o, DstY: 100 + o, SrcX: 0, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+			{DstX: 40 + o, DstY: 100 + o, SrcX: 8, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+			{DstX: 25 + o, DstY: 130 + o, SrcX: 4, SrcY: 8, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
 		}
 		dst.DrawTriangles(triVerts, []uint16{0, 1, 2}, rgbaSrc, &ggfx.DrawTrianglesOptions{
 			ColorScaleMode: ggfx.ColorScaleModePremultipliedAlpha,
