@@ -425,8 +425,9 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 // TestUnderlayVisualBoundsRealDriver calls ggfx_surface_dcomp_set_underlay_visual_bounds in the
 // real driver on every backend. On darwin/arm64 a call with more than eight arguments passes the
 // extra ones on the stack, where Apple packs 4-byte values but purego writes 8-byte slots, so the
-// driver would read err_buf and err_cap from the wrong slots and crash. Non-DComp backends must
-// report the call as unsupported instead.
+// driver would read err_buf and err_cap from the wrong slots and crash. The visual is null so
+// that no backend dereferences it: DX12 must reject it as an invalid argument, writing its
+// message through err_buf, and the other backends must report the call as unsupported.
 func TestUnderlayVisualBoundsRealDriver(t *testing.T) {
 	g := newTestGraphics(t, Options{Slots: 2})
 	defer func() { _ = g.Close() }()
@@ -435,9 +436,13 @@ func TestUnderlayVisualBoundsRealDriver(t *testing.T) {
 	}
 	s := &Surface{g: g, id: 1}
 	far := image.Rect(1<<40, -(1 << 40), 1<<40+1, -(1<<40)+1)
-	err := s.SetUnderlayVisualBounds(1, image.Rect(0, 0, 100, 100), far, true)
-	if g.Caps().Backend != BackendDX12 && !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("SetUnderlayVisualBounds on %v = %v, want ErrUnsupported", g.Caps().Backend, err)
+	err := s.SetUnderlayVisualBounds(0, image.Rect(0, 0, 100, 100), far, true)
+	want := ErrUnsupported
+	if g.Caps().Backend == BackendDX12 {
+		want = ErrInvalidArgument
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("SetUnderlayVisualBounds on %v = %v, want %v", g.Caps().Backend, err, want)
 	}
 }
 
