@@ -713,6 +713,19 @@ pub const Backend = struct {
         }
     }
 
+    /// Resources disposed while the now-discarded CB was open were given that CB's serial
+    /// (`last_submitted_serial + 1`), which no submit will ever reach. Only earlier submits can
+    /// still use them, so retire them with the last submitted serial instead: otherwise they (and
+    /// an external image's release callback) would wait for an unrelated later submit.
+    fn clampUnsubmittedRetireSerials(self: *Backend) void {
+        for (self.deferred_images.items) |*entry| {
+            entry.retire_serial = @min(entry.retire_serial, self.last_submitted_serial);
+        }
+        for (self.deferred_shaders.items) |*entry| {
+            entry.retire_serial = @min(entry.retire_serial, self.last_submitted_serial);
+        }
+    }
+
     fn currentRetireSerial(self: *const Backend) u64 {
         return if (self.active_cb != null) self.last_submitted_serial + 1 else self.last_submitted_serial;
     }
@@ -1524,6 +1537,7 @@ pub const Backend = struct {
                     }
                     self.active_cb = null;
                 }
+                self.clampUnsubmittedRetireSerials();
             },
             .leave_pending_and_lose_device => {
                 self.markDeviceLost();
