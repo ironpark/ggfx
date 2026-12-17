@@ -100,8 +100,12 @@ jobs:
       # stencil buffers and the cached stencil buffers TestStencilCacheIsExact clears and draws
       # again through sub-images do, and now and then all of the wide image
       # TestDrawImagesLinearShrinkMatchesDrawImage draws across its sub-image destination's edge.
-      # The tiling tests and FuzzVectorGeometryAndTiling fill large paths tile by tile through
-      # scissored stencil sub-images, so they lose the same pixels at the tile edges.
+      # The tiling tests and FuzzVectorGeometryAndTiling fill large paths tile by tile, drawing
+      # each path's whole fan of triangles into a tile's small stencil image. This renderer
+      # rasterizes triangles that reach far outside the image wrongly: in a 96x96 image it gets
+      # thousands of pixels wrong for triangles reaching 150 pixels out, where a GPU gets none.
+      # So whole wedges of a tiled path are lost. TestTileStencilReusedAcrossPathsAndFlushes
+      # compares two such tiled draws with each other, and now and then their wrong pixels differ.
       # TestStrokeRoundCapRendering's butt-cap destination now and then reuses a sub-image region
       # whose scissored clear drops pixels, so a white pixel from an earlier draw stays outside it.
       # Those tests run on Metal and DirectX.
@@ -109,7 +113,7 @@ jobs:
       - name: go test (macOS OpenGL)
         if: runner.os == 'macOS'
         run: |
-          env GGFX_GRAPHICS_LIBRARY=opengl go test -shuffle=on -v -skip '^(TestFillPathBatching(WithGeneratedPaths|IsExact|AlternatingRulesAndAA)|TestImageClip|TestFillRects|TestStencilCacheIsExact|TestDrawImagesLinearShrinkMatchesDrawImage|TestTiling(LargeRectInteriorTile|ComplexWindingAndCurves|PreservesBlendOrderWithNormalPaths)|TestStrokeRoundCapRendering|FuzzVectorGeometryAndTiling)$' . ./internal/atlas ./internal/graphicscommand ./internal/render ./vector
+          env GGFX_GRAPHICS_LIBRARY=opengl go test -shuffle=on -v -skip '^(TestFillPathBatching(WithGeneratedPaths|IsExact|AlternatingRulesAndAA)|TestImageClip|TestFillRects|TestStencilCacheIsExact|TestDrawImagesLinearShrinkMatchesDrawImage|TestTiling(LargeRectInteriorTile|ComplexWindingAndCurves|PreservesBlendOrderWithNormalPaths)|TestTileStencilReusedAcrossPathsAndFlushes|TestStrokeRoundCapRendering|FuzzVectorGeometryAndTiling)$' . ./internal/atlas ./internal/graphicscommand ./internal/render ./vector
 
       # Runners have no GPU, so DirectX draws with WARP, its software rasterizer.
       - name: go test (Windows DirectX 11)
