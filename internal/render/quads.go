@@ -40,6 +40,9 @@ var quadScratches = sync.Pool{New: func() any { return new(quadScratch) }}
 // as one DrawTriangles a quad would with canSkipMipmap, in order: the vertices are in the
 // sources' own coordinates. A source may be listed more than once, and none may be i.
 func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *atlas.Shader) {
+	if i.external {
+		panic("render: cannot draw into an external DMA-BUF image")
+	}
 	if len(srcs) == 0 {
 		return
 	}
@@ -154,6 +157,9 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 // DrawQuad draws a single axis-aligned quad from src onto i without mipmaps via index-free
 // instanced rendering.
 func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *atlas.Shader) {
+	if i.external {
+		panic("render: cannot draw into an external DMA-BUF image")
+	}
 	if src == nil {
 		return
 	}
@@ -181,6 +187,9 @@ func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 // DrawQuadInstances draws axis-aligned quads from srcs[k] within srcRegions[k] via index-free
 // instanced rendering.
 func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *atlas.Shader) {
+	if i.external {
+		panic("render: cannot draw into an external DMA-BUF image")
+	}
 	if len(srcs) == 0 {
 		return
 	}

@@ -40,27 +40,46 @@ type DMABufPlane struct {
 // The caller retains ownership of all file descriptors in Planes and SyncFileFD and
 // may close them once [NewExternalDMABufImage] returns.
 type DMABufDesc struct {
-	Width      int
-	Height     int
-	FourCC     uint32
-	SyncFileFD int // -1 if none
+	Width  int
+	Height int
+	FourCC uint32
+	// SyncFileFD is a sync_file the GPU waits on before it first reads the buffer.
+	// Zero or a negative value means none, so a zero DMABufDesc waits on nothing
+	// (a sync_file at descriptor 0 cannot be passed).
+	SyncFileFD int
 	Planes     []DMABufPlane
 }
 
 // NewExternalDMABufImage imports a Linux DMA-BUF into an unmanaged, non-atlased
 // *ggfx.Image. onRelease (optional) is invoked after Deallocate once GPU use retires.
 //
+// The returned image is read-only: it can be drawn from, read with At or ReadPixels
+// (when the driver supports readback for its modifier), and deallocated, but drawing into
+// it, writing its pixels or filling it panics. Deallocate disposes of it for good; unlike
+// other images it is not reallocated on next use.
+//
 // onRelease runs on a goroutine of its own, never on the render thread, one callback at
 // a time and in no particular order. Unless the host runs with SingleThread, it may call
-// ggfx functions (for example to import the next buffer). With [github.com/ironpark/ggfx/host.Options] SingleThread,
-// operations that execute graphics commands—NewExternalDMABufImage among them—must run on
-// the renderer's thread, so the callback must hand such work over to it instead. Callbacks still pending when the driver closes are run after
-// its GPU device is destroyed, possibly after Close has returned.
+// ggfx functions (for example to import the next buffer). With
+// [github.com/ironpark/ggfx/host.Options] SingleThread, operations that execute graphics
+// commands—NewExternalDMABufImage among them—must run on the renderer's thread, so the
+// callback must hand such work over to it instead.
+//
+// onRelease is not called the moment the GPU is done with the buffer: retirements are
+// collected when the renderer next submits a frame or trims, so an application that only
+// renders when a new buffer arrives should not wait for the release of the buffer it last
+// showed before rendering the next one. Callbacks still pending when the driver closes are
+// always delivered, after its GPU device is destroyed (or abandoned, if it could not be
+// confirmed idle), possibly after Close has returned.
 func NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (*Image, error) {
 	if render.Terminated() {
 		return nil, errors.New("ggfx: NewExternalDMABufImage cannot be called after Terminate")
 	}
 
+	syncFD := desc.SyncFileFD
+	if syncFD <= 0 {
+		syncFD = -1
+	}
 	drvPlanes := make([]graphicsdriver.DMABufPlane, len(desc.Planes))
 	for i, p := range desc.Planes {
 		drvPlanes[i] = graphicsdriver.DMABufPlane{
@@ -74,7 +93,7 @@ func NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (*Image, error) {
 		Width:      desc.Width,
 		Height:     desc.Height,
 		FourCC:     desc.FourCC,
-		SyncFileFD: desc.SyncFileFD,
+		SyncFileFD: syncFD,
 		Planes:     drvPlanes,
 	}
 	if err := graphicsdriver.ValidateDMABufDesc(drvDesc, 0); err != nil {
