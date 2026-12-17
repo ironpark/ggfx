@@ -111,13 +111,20 @@ pub const DCompTree = struct {
         _ = self.device.release();
     }
 
-    pub fn bindSwapChain(self: *DCompTree, sc: *dxgi.IDXGISwapChain3, diag: *Diag) Error!void {
+    /// Makes `sc` the content of the swapchain visual and commits. `previous` is the content it
+    /// replaces (null if none): if the commit fails, the visual's pending content is set back to
+    /// it, so a later successful commit (resize, CommitDComp) cannot put `sc` on screen after the
+    /// caller has released it and kept presenting `previous`.
+    pub fn bindSwapChain(self: *DCompTree, sc: *dxgi.IDXGISwapChain3, previous: ?*dxgi.IDXGISwapChain3, diag: *Diag) Error!void {
         const cnt_hr = self.swapchain_visual.setContent(@ptrCast(sc));
         if (win32.failed(cnt_hr)) {
             diag.print("directx: IDCompositionVisual::SetContent failed (0x{x:0>8})", .{win32.hrHex(cnt_hr)});
             return win32.hrToError(cnt_hr);
         }
-        return self.commit(diag);
+        self.commit(diag) catch |err| {
+            _ = self.swapchain_visual.setContent(if (previous) |p| @ptrCast(p) else null);
+            return err;
+        };
     }
 
     pub fn createUnderlayVisual(self: *DCompTree, gpa: Allocator, diag: *Diag) Error!*dcomp.IDCompositionVisual {
@@ -383,7 +390,7 @@ pub const SwapChain = struct {
 
         if (dcomp_tree) |tree| {
             dcomp_lock.lock();
-            const bind_res = tree.bindSwapChain(sc3, diag);
+            const bind_res = tree.bindSwapChain(sc3, null, diag);
             dcomp_lock.unlock();
             try bind_res;
         }
@@ -461,7 +468,7 @@ pub const SwapChain = struct {
         // Bind new swapchain to the existing swapchain visual and commit before releasing the old
         // swapchain so transient creation/bind errors leave the previous swapchain intact.
         dcomp_lock.lock();
-        const bind_res = dcomp_tree.bindSwapChain(new_sc3, diag);
+        const bind_res = dcomp_tree.bindSwapChain(new_sc3, self.swapchain, diag);
         dcomp_lock.unlock();
         try bind_res;
 
