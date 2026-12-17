@@ -15,6 +15,7 @@ pub const LayerSurface = struct {
     drawable_height: u32 = 0,
     drawable_size_dirty: bool = false,
     drawables_dropped: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    opaque_flag: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
     presents_with_transaction: bool = false,
 
     pub fn create(device: mtl.Device, color_space: u32, transparent: bool) ?LayerSurface {
@@ -26,7 +27,20 @@ pub const LayerSurface = struct {
         ml.setPresentsWithTransaction(false);
         ml.setMaximumDrawableCount(maximum_drawable_count);
         ml.setOpaque(!transparent);
-        return .{ .ml = ml };
+        return .{
+            .ml = ml,
+            .opaque_flag = std.atomic.Value(bool).init(!transparent),
+        };
+    }
+
+    pub fn setOpaque(self: *LayerSurface, opaque_flag: bool) bool {
+        return self.opaque_flag.swap(opaque_flag, .acq_rel) != opaque_flag;
+    }
+
+    pub fn applyOpaque(self: *LayerSurface) void {
+        if (self.ml.id != null) {
+            self.ml.setOpaque(self.opaque_flag.load(.acquire));
+        }
     }
 
     pub fn release(self: *LayerSurface) void {

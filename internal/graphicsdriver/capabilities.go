@@ -207,6 +207,15 @@ type LoopedSurface interface {
 	SetLoops(loops []NativeLoop) bool
 }
 
+// UnderlaySurface is an optional capability for a surface whose backing compositor layer can
+// dynamically toggle opacity (for hole-punch native child views) and synchronize a one-shot
+// main-thread hook into the surface's next presentation transaction.
+type UnderlaySurface interface {
+	SupportsUnderlay() bool
+	SetOpaque(opaque bool)
+	SyncNextPresent(fn func()) bool
+}
+
 // Optional capabilities implemented by Image instances.
 
 // UncommittedImage is an optional capability for a graphicsdriver.Image whose native

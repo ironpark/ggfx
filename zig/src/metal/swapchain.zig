@@ -52,6 +52,8 @@ pub const SwapChain = struct {
     last_present_ns: u64 = 0,
     /// The compositor-driven layers shown over the layer, changed with a present or at once.
     motion: motion.Manager = .{},
+    /// Target opacity applied atomically on the layer in `finishShow`.
+    opaque_flag: bool = true,
     /// Whether the layer shows a frame of the chain: from the first present shown until the chain
     /// is dropped.
     on_screen: bool = false,
@@ -64,11 +66,18 @@ pub const SwapChain = struct {
             .layer = layer,
             .device = device,
             .color_space = color_space,
+            .opaque_flag = !transparent,
         };
     }
 
-    pub fn setOpaque(self: *SwapChain, opaque_flag: bool) void {
-        self.layer.setOpaque(opaque_flag);
+    /// Updates target opacity to apply atomically inside the next present's CATransaction.
+    /// Returns true if the opacity changed. Safe to call from any thread.
+    pub fn setOpaque(self: *SwapChain, opaque_flag: bool) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.released or self.opaque_flag == opaque_flag) return false;
+        self.opaque_flag = opaque_flag;
+        return true;
     }
 
     /// Whether loops set now would be shown. Safe to call from any thread.
@@ -240,6 +249,13 @@ pub const SwapChain = struct {
 
     /// Presents `tok` on the CALayer inside a disabled-actions CATransaction, then releases `tok`.
     pub fn finishShow(self: *SwapChain, tok: PresentToken) void {
+        self.finishShowEx(tok, true);
+    }
+
+    /// Presents `tok` on the CALayer inside a disabled-actions CATransaction, optionally flushing
+    /// the transaction. Passing `flush = false` lets a main-thread caller nest this inside an
+    /// outer CATransaction together with sibling NSView geometry/visibility mutations.
+    pub fn finishShowEx(self: *SwapChain, tok: PresentToken, flush: bool) void {
         defer {
             cf.release(tok.surface);
             tok.layer.release();
@@ -253,13 +269,14 @@ pub const SwapChain = struct {
         if (valid) {
             ca.Transaction.begin();
             ca.Transaction.setDisableActions(true);
+            tok.layer.setOpaque(self.opaque_flag);
             tok.layer.setContents(tok.surface);
             self.on_screen = true;
             self.motion.apply(tok.layer.id, self.width, self.height, self.color_space);
             ca.Transaction.commit();
         }
         self.mu.unlock();
-        if (valid) {
+        if (valid and flush) {
             ca.Transaction.flush();
         }
     }

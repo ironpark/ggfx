@@ -260,6 +260,31 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 	}
 }
 
+// SupportsUnderlay reports whether the surface supports dynamic opacity and synchronized
+// main-thread presentation hooks for hole-punch native child views.
+func (s *Surface) SupportsUnderlay() bool {
+	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
+		return u.SupportsUnderlay()
+	}
+	return false
+}
+
+// SetOpaque sets the surface's target compositor opacity, applied atomically on the next present.
+func (s *Surface) SetOpaque(opaque bool) {
+	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
+		u.SetOpaque(opaque)
+	}
+}
+
+// SyncNextPresent schedules fn to run on the main thread inside the surface's next presentation
+// transaction. Reports false when the surface does not support synchronized underlay presents.
+func (s *Surface) SyncNextPresent(fn func()) bool {
+	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
+		return u.SyncNextPresent(fn)
+	}
+	return false
+}
+
 // Dispose deallocates the screen and releases s once the commands queued before it ran.
 func (s *Surface) Dispose() {
 	if s.surface == nil {

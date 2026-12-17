@@ -883,6 +883,11 @@ GgfxStatus ggfx_finish_forced_frame(GgfxDevice* dev, char* err, size_t cap);
  * (or inline on the serialized caller thread when no main-thread runner is installed). */
 GgfxStatus ggfx_present_on_main_thread(GgfxDevice* dev, char* err, size_t cap);
 
+/* [main-thread] Same as ggfx_present_on_main_thread, but skips the trailing CATransaction flush
+ * on Metal so the caller can commit sibling native view mutations in the same transaction.
+ * An optional export. */
+GgfxStatus ggfx_present_on_main_thread_no_flush(GgfxDevice* dev, char* err, size_t cap);
+
 /* [any-thread] Returns 1 if the device/window is currently occluded, 0 otherwise (or if lost). */
 uint32_t   ggfx_device_is_occluded(GgfxDevice* dev);
 
@@ -933,6 +938,18 @@ uint32_t   ggfx_surface_motion_caps(GgfxDevice* dev, uint64_t surface_handle);
  * GGFX_ERR_UNSUPPORTED when the surface shows no layers such as these, GGFX_ERR_INVALID_ARGUMENT
  * when they are not well formed; nothing changes on any error. An optional export. */
 GgfxStatus ggfx_surface_set_motion_layers(GgfxDevice* dev, uint64_t surface_handle, const GgfxMotionLayer* layers, uint32_t count, uint32_t layer_size, uint32_t track_size, uint32_t flags);
+
+/* [any-thread] Whether surface_handle supports dynamic layer opacity and synchronized main-thread
+ * presentation for hole-punch native child underlays: 1 on Metal, 0 otherwise. An optional export. */
+uint32_t   ggfx_surface_supports_underlay(GgfxDevice* dev, uint64_t surface_handle);
+
+/* [any-thread] Updates target opacity for surface_handle, applied atomically on the next present.
+ * No-op if lost, stale, or unsupported. An optional export. */
+void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uint32_t opaque_flag);
+
+/* [any-thread] Requests that the next present of surface_handle defer to ggfx_present_on_main_thread
+ * (one-shot, consumed on endBatch). No-op if lost, stale, or unsupported. An optional export. */
+void       ggfx_surface_request_main_thread_present(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [render-serialized] Acquires or grows the shared upload arena (called during init before render
  * thread startup or on the render thread during frame encoding). */

@@ -106,6 +106,10 @@ type Graphics struct {
 	runPresent func()
 	presentErr error
 
+	syncHooksMu sync.Mutex
+	syncHooks   map[uint64]func()
+	pendingSync []func()
+
 	// verticesLost and quadsLost report that a submission failed since the last SetVertices or
 	// SetQuadInstances, so the buffer a draw would read may have been discarded with the batch
 	// that carried it. The native driver cannot tell: a batch rejected before execution leaves
@@ -670,6 +674,7 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	}
 
 	if st != StatusOK {
+		g.clearSyncPresentHooks()
 		g.verticesLost, g.quadsLost = true, true
 		if st != StatusErrDeviceLost && !g.closed.Load() {
 			g.requeuePendingDisposals()
@@ -688,6 +693,7 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	g.occluded.Store(g.submitRes.Flags&ResultFlagOccluded != 0)
 
 	if g.submitRes.Flags&ResultFlagNeedsMainThreadPresent != 0 {
+		g.pendingSync = g.takeSyncPresentHooks(g.pendingSync[:0])
 		g.mainThreadMu.Lock()
 		runner := g.runOnMainThread
 		g.mainThreadMu.Unlock()
@@ -698,17 +704,89 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 		} else {
 			g.presentOnMainThread()
 		}
+		clear(g.pendingSync)
+		g.pendingSync = g.pendingSync[:0]
 		return g.presentErr
 	}
 
+	if flushMode == FlushPresent {
+		if hooks := g.takeSyncPresentHooks(nil); len(hooks) > 0 {
+			g.mainThreadMu.Lock()
+			runner := g.runOnMainThread
+			g.mainThreadMu.Unlock()
+			runHooks := func() {
+				withCATransaction(func() {
+					for _, fn := range hooks {
+						fn()
+					}
+				})
+			}
+			if runner != nil {
+				runner(runHooks)
+			} else {
+				runHooks()
+			}
+		}
+	}
+
 	return nil
+}
+
+func (g *Graphics) setSyncPresentHook(surfaceID uint64, fn func()) {
+	g.syncHooksMu.Lock()
+	if g.syncHooks == nil {
+		g.syncHooks = make(map[uint64]func())
+	}
+	g.syncHooks[surfaceID] = fn
+	g.syncHooksMu.Unlock()
+}
+
+func (g *Graphics) deleteSyncPresentHook(surfaceID uint64) {
+	g.syncHooksMu.Lock()
+	delete(g.syncHooks, surfaceID)
+	g.syncHooksMu.Unlock()
+}
+
+func (g *Graphics) clearSyncPresentHooks() {
+	g.syncHooksMu.Lock()
+	clear(g.syncHooks)
+	g.syncHooksMu.Unlock()
+}
+
+func (g *Graphics) takeSyncPresentHooks(dst []func()) []func() {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	if len(g.syncHooks) == 0 {
+		return dst
+	}
+	for id, fn := range g.syncHooks {
+		if fn != nil {
+			dst = append(dst, fn)
+		}
+		delete(g.syncHooks, id)
+	}
+	return dst
 }
 
 func (g *Graphics) presentOnMainThread() {
 	g.mainErrMu.Lock()
 	defer g.mainErrMu.Unlock()
 	g.mainErrBuf[0] = 0
+	if len(g.pendingSync) > 0 && g.lib.fnPresentOnMainThreadNoFlush != 0 {
+		var st int32
+		withCATransaction(func() {
+			st = g.lib.presentOnMainThreadNoFlush(g.dev, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
+			for _, fn := range g.pendingSync {
+				fn()
+			}
+		})
+		g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
+		return
+	}
 	st := g.lib.presentOnMainThread(g.dev, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
+	for _, fn := range g.pendingSync {
+		fn()
+	}
 	g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
 }
 

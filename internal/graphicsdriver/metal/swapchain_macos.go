@@ -73,6 +73,7 @@ type swapChain struct {
 	drawing       int // the buffer the frame draws into, or -1
 	dropped       bool
 	released      bool
+	opaqueFlag    bool
 	idleTimer     *time.Timer
 	motion        motionManager
 	// onScreen is whether the layer shows a frame of the chain: from the first present shown
@@ -231,7 +232,7 @@ func newSwapChain(device mtl.Device, colorSpace color.ColorSpace) (*swapChain, e
 	if err := loadIOSurface(); err != nil {
 		return nil, err
 	}
-	c := &swapChain{device: device, front: -1, drawing: -1}
+	c := &swapChain{device: device, front: -1, drawing: -1, opaqueFlag: true}
 	switch colorSpace {
 	case color.ColorSpaceDisplayP3:
 		c.colorSpace = ioSurface.kDisplayP3
@@ -246,9 +247,17 @@ func newSwapChain(device mtl.Device, colorSpace color.ColorSpace) (*swapChain, e
 	return c, nil
 }
 
-// setOpaque tells the layer whether its contents cover it.
-func (c *swapChain) setOpaque(opaque bool) {
-	c.layer.Send(sel_setOpaque, opaque)
+// setOpaque tells the layer whether its contents cover it, applied immediately on init or
+// atomically in the next present's CATransaction. Reports whether the target opacity changed.
+func (c *swapChain) setOpaque(opaque bool) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	changed := c.opaqueFlag != opaque
+	c.opaqueFlag = opaque
+	if !c.onScreen && c.layer != 0 {
+		c.layer.Send(sel_setOpaque, opaque)
+	}
+	return changed
 }
 
 // newBGRASurface makes an IOSurface of width by height BGRA pixels, whose colors are of the color
@@ -391,6 +400,10 @@ func (c *swapChain) discardDrawing() {
 // thread once it is completed when the window is being resized, so that the new contents and the
 // window's new bounds are shown together.
 func (c *swapChain) present(cb mtl.CommandBuffer, onMainThread func(func())) {
+	c.presentWithHook(cb, onMainThread, nil)
+}
+
+func (c *swapChain) presentWithHook(cb mtl.CommandBuffer, onMainThread func(func()), hook func()) {
 	c.mu.Lock()
 	i := c.drawing
 	c.drawing = -1
@@ -421,9 +434,13 @@ func (c *swapChain) present(cb mtl.CommandBuffer, onMainThread func(func())) {
 		if valid {
 			objc.ID(class_CATransaction).Send(sel_begin)
 			objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+			layer.Send(sel_setOpaque, c.opaqueFlag)
 			layer.Send(sel_setContents, surface)
 			c.onScreen = true
 			c.motion.applyLocked(layer, c.width, c.height, c.colorSpace)
+			if hook != nil {
+				hook()
+			}
 			objc.ID(class_CATransaction).Send(sel_commit)
 		}
 		c.mu.Unlock()

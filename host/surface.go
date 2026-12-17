@@ -197,6 +197,21 @@ func (s *Surface) SupportsLoops() bool { return s.surface.SupportsLoops() }
 // the current frame. Returns false when s does not support native loops.
 func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(loops) }
 
+// SupportsUnderlay reports whether s supports dynamic backing opacity and
+// synchronized main-thread presentation hooks for hole-punch native child views.
+func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() }
+
+// SetOpaque updates s's target backing opacity (false punches a transparent hole
+// for native underlay views behind s; true restores opaque compositing). The change
+// takes effect atomically with the next present.
+func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
+
+// SyncNextPresent registers a one-shot hook fn to run on the main thread inside
+// s's next presentation transaction (e.g. aligning a sibling WKWebView frame with
+// the newly presented hole). Returns false when s does not support synchronized
+// underlay presentation.
+func (s *Surface) SyncNextPresent(fn func()) bool { return s.surface.SyncNextPresent(fn) }
+
 // Dispose deallocates the screen and releases s after the commands queued before it. A window
 // system disposes a window's surface before it destroys the window.
 func (s *Surface) Dispose() {

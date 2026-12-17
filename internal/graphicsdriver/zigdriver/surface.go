@@ -51,6 +51,7 @@ var (
 	_ graphicsdriver.KeptResetter       = (*Surface)(nil)
 	_ graphicsdriver.DamagedSurface     = (*Surface)(nil)
 	_ graphicsdriver.WindowStateSurface = (*Surface)(nil)
+	_ graphicsdriver.UnderlaySurface    = (*Surface)(nil)
 	_ graphicsdriver.ReadableSurface    = (*Surface)(nil)
 )
 
@@ -577,11 +578,53 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 	s.g.lib.surfaceSetWindowState(s.g.dev, s.id, flags)
 }
 
+// SupportsUnderlay implements graphicsdriver.UnderlaySurface.
+func (s *Surface) SupportsUnderlay() bool {
+	if s.disposed.Load() {
+		return false
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return false
+	}
+	return s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) != 0
+}
+
+// SetOpaque implements graphicsdriver.UnderlaySurface.
+func (s *Surface) SetOpaque(opaque bool) {
+	if s.disposed.Load() {
+		return
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return
+	}
+	s.g.lib.surfaceSetOpaque(s.g.dev, s.id, opaque)
+}
+
+// SyncNextPresent implements graphicsdriver.UnderlaySurface.
+func (s *Surface) SyncNextPresent(fn func()) bool {
+	if fn == nil || s.disposed.Load() {
+		return false
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
+		return false
+	}
+	s.g.setSyncPresentHook(s.id, fn)
+	s.g.lib.surfaceRequestMainThreadPresent(s.g.dev, s.id)
+	return true
+}
+
 // Dispose implements graphicsdriver.Surface. Called on the render thread.
 func (s *Surface) Dispose() {
 	if !s.disposed.CompareAndSwap(false, true) {
 		return
 	}
+	s.g.deleteSyncPresentHook(s.id)
 	s.g.surfacesMu.Lock()
 	for i, existing := range s.g.surfaces {
 		if existing == s {

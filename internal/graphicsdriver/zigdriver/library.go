@@ -122,6 +122,12 @@ type library struct {
 	// ggfx_surface_set_motion_layers, which a driver built before they were added lacks: 0 then.
 	fnSurfaceMotionCaps      uintptr
 	fnSurfaceSetMotionLayers uintptr
+
+	// Optional underlay & synchronized main-thread present exports.
+	fnSurfaceSupportsUnderlay         uintptr
+	fnSurfaceSetOpaque                uintptr
+	fnSurfaceRequestMainThreadPresent uintptr
+	fnPresentOnMainThreadNoFlush      uintptr
 }
 
 type libSymbol struct {
@@ -255,6 +261,45 @@ func (l *library) presentOnMainThread(dev uintptr, errBuf *byte, errCap uintptr)
 	)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
+}
+
+func (l *library) presentOnMainThreadNoFlush(dev uintptr, errBuf *byte, errCap uintptr) int32 {
+	fn := l.fnPresentOnMainThreadNoFlush
+	if fn == 0 {
+		fn = l.fnPresentOnMainThread
+	}
+	r := call3(fn,
+		dev,
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) surfaceSupportsUnderlay(dev uintptr, surface uint64) uint32 {
+	if l.fnSurfaceSupportsUnderlay == 0 {
+		return 0
+	}
+	return uint32(call2(l.fnSurfaceSupportsUnderlay, dev, uintptr(surface)))
+}
+
+func (l *library) surfaceSetOpaque(dev uintptr, surface uint64, opaqueFlag bool) {
+	if l.fnSurfaceSetOpaque == 0 {
+		return
+	}
+	var v uintptr
+	if opaqueFlag {
+		v = 1
+	}
+	call3(l.fnSurfaceSetOpaque, dev, uintptr(surface), v)
+}
+
+func (l *library) surfaceRequestMainThreadPresent(dev uintptr, surface uint64) {
+	if l.fnSurfaceRequestMainThreadPresent == 0 {
+		return
+	}
+	call2(l.fnSurfaceRequestMainThreadPresent, dev, uintptr(surface))
 }
 
 func (l *library) isOccluded(dev uintptr) uint32 {
@@ -648,6 +693,18 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	if errCaps == nil && errSetLayers == nil {
 		lib.fnSurfaceMotionCaps = caps
 		lib.fnSurfaceSetMotionLayers = setLayers
+	}
+	// Underlay support needs supports + set_opaque + request_main_thread_present.
+	supUnderlay, errSupU := lookupLibrarySymbolFn(h, "ggfx_surface_supports_underlay")
+	setOpaque, errSetOp := lookupLibrarySymbolFn(h, "ggfx_surface_set_opaque")
+	reqMain, errReqMain := lookupLibrarySymbolFn(h, "ggfx_surface_request_main_thread_present")
+	if errSupU == nil && errSetOp == nil && errReqMain == nil {
+		lib.fnSurfaceSupportsUnderlay = supUnderlay
+		lib.fnSurfaceSetOpaque = setOpaque
+		lib.fnSurfaceRequestMainThreadPresent = reqMain
+	}
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_present_on_main_thread_no_flush"); err == nil {
+		lib.fnPresentOnMainThreadNoFlush = addr
 	}
 	return lib, nil
 }

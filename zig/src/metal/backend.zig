@@ -2196,7 +2196,11 @@ pub const Backend = struct {
     }
 
     pub fn presentOnMainThread(self: *Backend, diag: *Diag) Error!void {
-        if (self.drainMainPresents()) {
+        return self.presentOnMainThreadEx(true, diag);
+    }
+
+    pub fn presentOnMainThreadEx(self: *Backend, flush: bool, diag: *Diag) Error!void {
+        if (self.drainMainPresentsEx(flush)) {
             diag.set("metal: command buffer execution failed");
             return error.DeviceLost;
         }
@@ -2305,6 +2309,32 @@ pub const Backend = struct {
         const p = self.surfaces.getOpt(handle) orelse return error.Unsupported;
         if (p.*.swap_chain) |*sc| return sc.setMotionLayers(self.gpa, layers, now);
         return error.Unsupported;
+    }
+
+    /// Whether the surface supports dynamic opacity and synchronized main-thread present for underlays.
+    pub fn surfaceSupportsUnderlay(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return false;
+        return p.*.supportsUnderlay();
+    }
+
+    /// Updates the surface's target layer opacity, applied atomically on the next present.
+    pub fn surfaceSetOpaque(self: *Backend, handle: u64, opaque_flag: bool) void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        if (self.surfaces.getOpt(handle)) |p| {
+            p.*.setOpaque(opaque_flag);
+        }
+    }
+
+    /// Requests that the surface's next presentation run on the main thread (synchronized CATransaction).
+    pub fn surfaceRequestMainThreadPresent(self: *Backend, handle: u64) void {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        if (self.surfaces.getOpt(handle)) |p| {
+            p.*.requestMainThreadPresent();
+        }
     }
 
     pub fn surfaceResetKept(self: *Backend, handle: u64) void {
@@ -2765,6 +2795,10 @@ pub const Backend = struct {
     }
 
     fn drainMainPresents(self: *Backend) bool {
+        return self.drainMainPresentsEx(true);
+    }
+
+    fn drainMainPresentsEx(self: *Backend, flush: bool) bool {
         var had_err = false;
         while (true) {
             self.present_exec_lock.lock();
@@ -2776,7 +2810,7 @@ pub const Backend = struct {
             }
             var item = self.main_presents.orderedRemove(0);
             self.main_present_lock.unlock();
-            if (item.execute()) {
+            if (item.executeEx(flush)) {
                 self.markDeviceLost();
                 had_err = true;
             }
@@ -2870,8 +2904,8 @@ pub const Backend = struct {
                     s.presented(self.gpa, tex);
                     presented_count += 1;
 
-                    const live_resizing = s.live_resizing.load(.acquire);
-                    if (live_resizing and mode == @backingInt(abi.MainThreadMode.deferred)) {
+                    const need_main = s.live_resizing.load(.acquire) or s.sync_present.swap(false, .acq_rel);
+                    if (need_main and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
                         const push_err = self.main_presents.append(self.gpa, .{
@@ -2889,7 +2923,7 @@ pub const Backend = struct {
                             cb.release();
                             sc.finishShow(tok);
                         }
-                    } else if (live_resizing and mode == @backingInt(abi.MainThreadMode.dispatch)) {
+                    } else if (need_main and mode == @backingInt(abi.MainThreadMode.dispatch)) {
                         var ctx = DispatchSwapCtx{ .sc = sc, .cb = cb, .tok = tok };
                         objc.dispatchSyncMain(&ctx, dispatchSwapShow);
                         if (ctx.failed) cb_failed = true;
@@ -2917,17 +2951,20 @@ pub const Backend = struct {
 
                 const with_tx = if (s.layer_surf) |*ls| ls.shouldPresentWithTransaction() else false;
                 if (!with_tx) {
+                    _ = s.sync_present.swap(false, .acq_rel);
+                    if (s.layer_surf) |*ls| ls.applyOpaque();
                     // Already scheduled via cb.presentDrawable before commit.
                     d.release();
                 } else {
-                    const live_resizing = s.live_resizing.load(.acquire);
-                    if (live_resizing and mode == @backingInt(abi.MainThreadMode.deferred)) {
+                    const need_main = s.live_resizing.load(.acquire) or s.sync_present.swap(false, .acq_rel);
+                    const ls_ptr = if (s.layer_surf) |*ls| ls else null;
+                    if (need_main and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
                         const push_err = self.main_presents.append(self.gpa, .{
                             .surface_handle = s.handle,
                             .cb = cb,
-                            .kind = .{ .metal_drawable = d },
+                            .kind = .{ .metal_drawable = .{ .ls = ls_ptr, .drawable = d } },
                         });
                         self.main_present_lock.unlock();
                         if (push_err) |_| {
@@ -2936,18 +2973,21 @@ pub const Backend = struct {
                             cb.waitUntilCompleted();
                             if (cb.hasError()) cb_failed = true;
                             cb.release();
+                            if (ls_ptr) |ls| ls.applyOpaque();
                             d.present();
                             ca.Transaction.flush();
                             d.release();
                         }
-                    } else if (live_resizing and mode == @backingInt(abi.MainThreadMode.dispatch)) {
+                    } else if (need_main and mode == @backingInt(abi.MainThreadMode.dispatch)) {
                         var ctx = DispatchDrawableCtx{ .cb = cb, .drawable = d };
+                        if (ls_ptr) |ls| ls.applyOpaque();
                         objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
                         if (ctx.failed) cb_failed = true;
                         d.release();
                     } else {
                         cb.waitUntilScheduled();
                         if (cb.hasError()) cb_failed = true;
+                        if (ls_ptr) |ls| ls.applyOpaque();
                         d.present();
                         ca.Transaction.flush();
                         d.release();

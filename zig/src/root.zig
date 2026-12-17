@@ -424,6 +424,34 @@ pub export fn ggfx_present_on_main_thread(
     return .ok;
 }
 
+pub export fn ggfx_present_on_main_thread_no_flush(
+    dev_opt: ?*Device,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
+    const res = if (@hasDecl(backend.Impl, "presentOnMainThreadEx"))
+        dev.impl.presentOnMainThreadEx(false, &diag)
+    else
+        dev.impl.presentOnMainThread(&diag);
+    res catch |err| {
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    return .ok;
+}
+
 pub export fn ggfx_device_is_occluded(dev_opt: ?*Device) callconv(.c) u32 {
     const dev = dev_opt orelse return 0;
     if (dev.isLost()) return 0;
@@ -592,6 +620,37 @@ pub export fn ggfx_surface_set_motion_layers(
     } else if (layers) |p| p[0..count] else &.{};
     dev.impl.surfaceSetMotionLayers(surface_handle, list, flags & abi.motion_commit_now != 0) catch |err| return errors.toStatus(err);
     return .ok;
+}
+
+pub export fn ggfx_surface_supports_underlay(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+) callconv(.c) u32 {
+    const dev = dev_opt orelse return 0;
+    if (dev.isLost()) return 0;
+    if (!@hasDecl(backend.Impl, "surfaceSupportsUnderlay")) return 0;
+    return @intFromBool(dev.impl.surfaceSupportsUnderlay(surface_handle));
+}
+
+pub export fn ggfx_surface_set_opaque(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+    opaque_flag: u32,
+) callconv(.c) void {
+    const dev = dev_opt orelse return;
+    if (dev.isLost()) return;
+    if (!@hasDecl(backend.Impl, "surfaceSetOpaque")) return;
+    dev.impl.surfaceSetOpaque(surface_handle, opaque_flag != 0);
+}
+
+pub export fn ggfx_surface_request_main_thread_present(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+) callconv(.c) void {
+    const dev = dev_opt orelse return;
+    if (dev.isLost()) return;
+    if (!@hasDecl(backend.Impl, "surfaceRequestMainThreadPresent")) return;
+    dev.impl.surfaceRequestMainThreadPresent(surface_handle);
 }
 
 pub export fn ggfx_memory_stats(

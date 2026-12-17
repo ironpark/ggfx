@@ -23,19 +23,30 @@ pub const MainPresentItem = struct {
             sc: *swapchain.SwapChain,
             tok: swapchain.PresentToken,
         },
-        metal_drawable: ca.MetalDrawable,
+        metal_drawable: struct {
+            ls: ?*layer_surface.LayerSurface,
+            drawable: ca.MetalDrawable,
+        },
     },
 
     pub fn execute(self: *MainPresentItem) bool {
+        return self.executeEx(true);
+    }
+
+    pub fn executeEx(self: *MainPresentItem, flush: bool) bool {
         self.cb.waitUntilCompleted();
         const failed = self.cb.hasError();
         self.cb.release();
         switch (self.kind) {
-            .swap_chain => |s| s.sc.finishShow(s.tok),
-            .metal_drawable => |d| {
-                d.present();
-                ca.Transaction.flush();
-                d.release();
+            .swap_chain => |s| s.sc.finishShowEx(s.tok, flush),
+            .metal_drawable => |m| {
+                ca.Transaction.begin();
+                ca.Transaction.setDisableActions(true);
+                if (m.ls) |ls| ls.applyOpaque();
+                m.drawable.present();
+                ca.Transaction.commit();
+                if (flush) ca.Transaction.flush();
+                m.drawable.release();
             },
         }
         return failed;
@@ -45,7 +56,7 @@ pub const MainPresentItem = struct {
         self.cb.release();
         switch (self.kind) {
             .swap_chain => |s| swapchain.SwapChain.cancelPresentToken(s.tok),
-            .metal_drawable => |d| d.release(),
+            .metal_drawable => |m| m.drawable.release(),
         }
     }
 };
@@ -78,6 +89,9 @@ pub const Surface = struct {
     window_fullscreen: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     window_hidden: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     live_resizing: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// One-shot flag armed by `setOpaque` (when changed) or `requestMainThreadPresent`
+    /// so the next present runs on the main thread inside a synchronized CATransaction.
+    sync_present: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
 
     // Current-frame render-thread state.
     screen_image_id: u32 = 0,
@@ -310,6 +324,26 @@ pub const Surface = struct {
         if (self.layer_surf) |*ls| {
             ls.updatePresentationState(self.window_fullscreen.load(.acquire), main_thread_mode, ring);
         }
+    }
+
+    pub fn supportsUnderlay(self: *Surface) bool {
+        return self.swap_chain != null or self.layer_surf != null;
+    }
+
+    pub fn setOpaque(self: *Surface, opaque_flag: bool) void {
+        var changed = false;
+        if (self.swap_chain) |*sc| {
+            changed = sc.setOpaque(opaque_flag);
+        } else if (self.layer_surf) |*ls| {
+            changed = ls.setOpaque(opaque_flag);
+        }
+        if (changed) {
+            self.sync_present.store(true, .release);
+        }
+    }
+
+    pub fn requestMainThreadPresent(self: *Surface) void {
+        self.sync_present.store(true, .release);
     }
 
     pub fn setWindowState(self: *Surface, flags: u32) void {
