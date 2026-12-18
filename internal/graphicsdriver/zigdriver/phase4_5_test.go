@@ -1,0 +1,487 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//go:build ((darwin && !ios) || windows || (linux && !android)) && (amd64 || arm64)
+
+package zigdriver
+
+import (
+	"errors"
+	"image"
+	"math"
+	"slices"
+	"testing"
+	"unsafe"
+
+	"github.com/ebitengine/purego"
+	"github.com/ironpark/ggfx/internal/graphics"
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+)
+
+func TestLibraryOptionalPhase4And5Symbols(t *testing.T) {
+	origOpen, origLookup, origClose, origVersion := openLibraryHandleFn, lookupLibrarySymbolFn, closeLibraryFn, callABIVersionFn
+	defer func() {
+		openLibraryHandleFn, lookupLibrarySymbolFn, closeLibraryFn, callABIVersionFn = origOpen, origLookup, origClose, origVersion
+	}()
+	openLibraryHandleFn = func(path string) (string, uintptr, error) { return path, 0xD00D, nil }
+	callABIVersionFn = func(uintptr) uint32 { return DriverABIVersion }
+	closeLibraryFn = func(uintptr) {}
+
+	dcompNames := []string{
+		"ggfx_surface_dcomp_device",
+		"ggfx_surface_dcomp_create_underlay_visual",
+		"ggfx_surface_dcomp_set_underlay_visual_bounds",
+		"ggfx_surface_dcomp_remove_underlay_visual",
+		"ggfx_surface_dcomp_commit",
+	}
+
+	// Missing any single DComp symbol disables the whole group (all-or-nothing).
+	for _, missing := range dcompNames {
+		lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
+			if name == missing {
+				return 0, errors.New("missing: " + name)
+			}
+			return 0x1000, nil
+		}
+		lib, err := openAndVerifyLibrary("/nonexistent/fake.so")
+		if err != nil {
+			t.Fatalf("missing %s: openAndVerifyLibrary failed: %v", missing, err)
+		}
+		if lib.fnSurfaceDCompDevice != 0 || lib.fnSurfaceDCompCreateUnderlayVisual != 0 ||
+			lib.fnSurfaceDCompSetUnderlayVisualBounds != 0 || lib.fnSurfaceDCompRemoveUnderlayVisual != 0 ||
+			lib.fnSurfaceDCompCommit != 0 {
+			t.Fatalf("missing %s: DComp symbols partially resolved", missing)
+		}
+	}
+
+	// Missing either DMA-BUF import or retire_poll disables both, while vulkan_drm_info resolves independently.
+	for _, missing := range []string{"ggfx_image_import_dmabuf", "ggfx_image_retire_poll"} {
+		lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
+			if name == missing {
+				return 0, errors.New("missing: " + name)
+			}
+			return 0x2000, nil
+		}
+		lib, err := openAndVerifyLibrary("/nonexistent/fake.so")
+		if err != nil {
+			t.Fatalf("missing %s: openAndVerifyLibrary failed: %v", missing, err)
+		}
+		if lib.fnImageImportDMABuf != 0 || lib.fnImageRetirePoll != 0 {
+			t.Fatalf("missing %s: DMA-BUF symbols partially resolved", missing)
+		}
+		if lib.fnVulkanDRMInfo == 0 {
+			t.Fatalf("missing %s: ggfx_vulkan_drm_info should still resolve", missing)
+		}
+	}
+
+	// All symbols present resolves everything cleanly.
+	lookupLibrarySymbolFn = func(_ uintptr, _ string) (uintptr, error) { return 0x3000, nil }
+	lib, err := openAndVerifyLibrary("/nonexistent/fake.so")
+	if err != nil {
+		t.Fatalf("all present: openAndVerifyLibrary failed: %v", err)
+	}
+	if lib.fnSurfaceDCompDevice == 0 || lib.fnSurfaceDCompCommit == 0 ||
+		lib.fnVulkanDRMInfo == 0 || lib.fnImageImportDMABuf == 0 || lib.fnImageRetirePoll == 0 {
+		t.Fatal("expected all Phase 4 & 5 optional symbols to resolve")
+	}
+}
+
+func TestSurfaceUnderlayAndDCompWiring(t *testing.T) {
+	// Unsupported fallback when DComp symbols are absent.
+	gNoSym := &Graphics{
+		lib:  &library{},
+		dev:  0x1,
+		caps: DriverCaps{Backend: BackendDX12},
+	}
+	sNoSym := &Surface{g: gNoSym, id: 7}
+	if got := sNoSym.DCompDevice(); got != 0 {
+		t.Fatalf("DCompDevice without symbols = %#x, want 0", got)
+	}
+	if _, err := sNoSym.CreateUnderlayVisual(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("CreateUnderlayVisual without symbols = %v, want ErrUnsupported", err)
+	}
+	if err := sNoSym.SetUnderlayVisualBounds(0x10, image.Rect(0, 0, 10, 10), image.Rect(0, 0, 10, 10), true); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("SetUnderlayVisualBounds without symbols = %v, want ErrUnsupported", err)
+	}
+	sNoSym.RemoveUnderlayVisual(0x10) // must not panic
+	if err := sNoSym.CommitDComp(); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("CommitDComp without symbols = %v, want ErrUnsupported", err)
+	}
+
+	// Verify DX12 SupportsUnderlay does not require a main-thread runner, whereas Metal does,
+	// and SyncNextPresent is false on DX12.
+	fnSupportsUnderlay := purego.NewCallback(func(dev, surface uintptr) uintptr {
+		if dev == 0xAA && surface == 7 {
+			return 1
+		}
+		return 0
+	})
+	fnDCompDev := purego.NewCallback(func(dev, surface uintptr) uintptr {
+		if dev == 0xAA && surface == 7 {
+			return 0xCAFEBABE
+		}
+		return 0
+	})
+	var createdSurface uintptr
+	fnCreateVis := purego.NewCallback(func(dev, surface uintptr, outVisPtr *uintptr, errBuf *byte, errCap uintptr) uintptr {
+		createdSurface = surface
+		*outVisPtr = 0xDEADBEEF
+		return uintptr(StatusOK)
+	})
+	var removedVis uintptr
+	fnRemoveVis := purego.NewCallback(func(dev, surface, vis uintptr) uintptr {
+		removedVis = vis
+		return 0
+	})
+	var committed bool
+	fnCommit := purego.NewCallback(func(dev, surface, errBuf, errCap uintptr) uintptr {
+		committed = (dev == 0xAA && surface == 7)
+		return uintptr(StatusOK)
+	})
+
+	lib := &library{
+		fnSurfaceSupportsUnderlay:          fnSupportsUnderlay,
+		fnSurfaceDCompDevice:               fnDCompDev,
+		fnSurfaceDCompCreateUnderlayVisual: fnCreateVis,
+		fnSurfaceDCompRemoveUnderlayVisual: fnRemoveVis,
+		fnSurfaceDCompCommit:               fnCommit,
+	}
+
+	gMetal := &Graphics{lib: lib, dev: 0xAA, caps: DriverCaps{Backend: BackendMetal}}
+	sMetal := &Surface{g: gMetal, id: 7}
+	if sMetal.SupportsUnderlay() {
+		t.Fatal("Metal SupportsUnderlay without mainThreadRunner = true, want false")
+	}
+	gMetal.runOnMainThread = func(f func()) { f() }
+	if sMetal.SupportsUnderlay() {
+		t.Fatal("Metal SupportsUnderlay without fnPresentNextOnMainThread = true, want false")
+	}
+	libWithPresent := *lib
+	libWithPresent.fnPresentNextOnMainThread = 0x1
+	gMetal.lib = &libWithPresent
+	if !sMetal.SupportsUnderlay() {
+		t.Fatal("Metal SupportsUnderlay with mainThreadRunner and fnPresentNextOnMainThread = false, want true")
+	}
+
+	gDX := &Graphics{lib: lib, dev: 0xAA, caps: DriverCaps{Backend: BackendDX12}}
+	sDX := &Surface{g: gDX, id: 7}
+	if !sDX.SupportsUnderlay() {
+		t.Fatal("DX12 SupportsUnderlay without mainThreadRunner = false, want true")
+	}
+	if sDX.SyncNextPresent(func() {}) {
+		t.Fatal("DX12 SyncNextPresent = true, want false")
+	}
+	if got := sDX.DCompDevice(); got != 0xCAFEBABE {
+		t.Fatalf("DCompDevice = %#x, want 0xCAFEBABE", got)
+	}
+	vis, err := sDX.CreateUnderlayVisual()
+	if err != nil || vis != 0xDEADBEEF || createdSurface != 7 {
+		t.Fatalf("CreateUnderlayVisual = (%#x, %v, surface=%d), want (0xDEADBEEF, nil, 7)", vis, err, createdSurface)
+	}
+	sDX.RemoveUnderlayVisual(vis)
+	if removedVis != 0xDEADBEEF {
+		t.Fatalf("RemoveUnderlayVisual received %#x, want 0xDEADBEEF", removedVis)
+	}
+	if err := sDX.CommitDComp(); err != nil || !committed {
+		t.Fatalf("CommitDComp = (%v, committed=%v), want (nil, true)", err, committed)
+	}
+
+	// Disposed surface fails closed cleanly.
+	sDX.disposed.Store(true)
+	if sDX.DCompDevice() != 0 {
+		t.Fatal("disposed surface DCompDevice != 0")
+	}
+	if _, err := sDX.CreateUnderlayVisual(); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("disposed surface CreateUnderlayVisual = %v, want ErrUnknownHandle", err)
+	}
+	if err := sDX.CommitDComp(); !errors.Is(err, ErrUnknownHandle) {
+		t.Fatalf("disposed surface CommitDComp = %v, want ErrUnknownHandle", err)
+	}
+}
+
+func TestVulkanDRMInfoQuery(t *testing.T) {
+	// Missing symbol or closed device returns Available == false.
+	gEmpty := &Graphics{lib: &library{}, dev: 0x1}
+	if info := gEmpty.QueryVulkanDRMInfo(); info.Available {
+		t.Fatalf("QueryVulkanDRMInfo without symbol = %+v, want Available=false", info)
+	}
+
+	nativeMods := []VulkanDRMModifier{
+		{FourCC: graphicsdriver.DRMFormatARGB8888, Modifier: 0},
+		{FourCC: graphicsdriver.DRMFormatARGB8888, Modifier: 0x0100000000000001},
+		{FourCC: graphicsdriver.DRMFormatXRGB8888, Modifier: 0},
+	}
+	var calls int
+	fnDRMInfo := purego.NewCallback(func(dev uintptr, info *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uintptr, errBuf *byte, errCap uintptr) uintptr {
+		calls++
+		info.Available = 1
+		info.HasRender = 1
+		info.RenderMajor = 226
+		info.RenderMinor = 128
+		info.ModifierCount = uint32(len(nativeMods))
+		if outMods != nil && modCap > 0 {
+			dst := unsafe.Slice(outMods, modCap)
+			copy(dst, nativeMods)
+		}
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		lib: &library{fnVulkanDRMInfo: fnDRMInfo},
+		dev: 0xBB,
+	}
+	got := g.QueryVulkanDRMInfo()
+	if calls != 2 {
+		t.Fatalf("expected two-pass DRM query (count + fill), got %d calls", calls)
+	}
+	if !got.Available || got.RenderMajor != 226 || got.RenderMinor != 128 || got.RenderNode != "/dev/dri/renderD128" {
+		t.Fatalf("unexpected DRM info: %+v", got)
+	}
+	wantFormats := []uint32{graphicsdriver.DRMFormatARGB8888, graphicsdriver.DRMFormatXRGB8888}
+	if !slices.Equal(got.Formats, wantFormats) {
+		t.Fatalf("Formats = %v, want %v", got.Formats, wantFormats)
+	}
+	if !slices.Equal(got.Modifiers[graphicsdriver.DRMFormatARGB8888], []uint64{0, 0x0100000000000001}) {
+		t.Fatalf("ARGB8888 modifiers = %v", got.Modifiers[graphicsdriver.DRMFormatARGB8888])
+	}
+	if !slices.Equal(got.Modifiers[graphicsdriver.DRMFormatXRGB8888], []uint64{0}) {
+		t.Fatalf("XRGB8888 modifiers = %v", got.Modifiers[graphicsdriver.DRMFormatXRGB8888])
+	}
+}
+
+func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
+	var (
+		failImport    bool
+		lastDesc      DMABufDesc
+		lastImageID   uint32
+		importedToks  []uint64
+		readyToRetire []uint64
+		destroyed     bool
+	)
+
+	fnImport := purego.NewCallback(func(dev, imageID uintptr, desc *DMABufDesc, releaseToken uintptr, errBuf *byte, errCap uintptr) uintptr {
+		if failImport {
+			return uintptr(StatusErrInvalidArgument)
+		}
+		lastImageID = uint32(imageID)
+		lastDesc = *desc
+		if releaseToken != 0 {
+			importedToks = append(importedToks, uint64(releaseToken))
+		}
+		return uintptr(StatusOK)
+	})
+	fnRetirePoll := purego.NewCallback(func(dev uintptr, outTokens *uint64, tokenCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
+		n := min(len(readyToRetire), int(tokenCap))
+		if n > 0 && outTokens != nil {
+			dst := unsafe.Slice(outTokens, n)
+			copy(dst, readyToRetire[:n])
+			readyToRetire = readyToRetire[n:]
+		}
+		*outCount = uint32(n)
+		return uintptr(StatusOK)
+	})
+	fnSubmit := purego.NewCallback(func(dev, batchPtr, flushMode, outResPtr, errBuf, errCap uintptr) uintptr {
+		return uintptr(StatusOK)
+	})
+	fnDestroy := purego.NewCallback(func(dev, errBuf, errCap uintptr) uintptr {
+		destroyed = true
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		lib: &library{
+			fnImageImportDMABuf: fnImport,
+			fnImageRetirePoll:   fnRetirePoll,
+			fnSubmit:            fnSubmit,
+			fnDeviceDestroy:     fnDestroy,
+		},
+		dev:  0xCC,
+		caps: DriverCaps{Backend: BackendVulkan, MaxImageSize: 4096},
+	}
+	g.ring.init(2)
+
+	desc := graphicsdriver.DMABufDesc{
+		Width:      320,
+		Height:     240,
+		FourCC:     graphicsdriver.DRMFormatARGB8888,
+		SyncFileFD: 15,
+		Planes: []graphicsdriver.DMABufPlane{
+			{FD: 11, Stride: 320 * 4, Offset: 64, Modifier: 0x0100000000000001},
+		},
+	}
+
+	// Failed import must not invoke onRelease and must recycle the allocated image ID.
+	failImport = true
+	failedReleaseCalled := false
+	if _, err := g.NewExternalDMABufImage(desc, func() { failedReleaseCalled = true }); err == nil {
+		t.Fatal("expected import failure")
+	}
+	if failedReleaseCalled {
+		t.Fatal("onRelease must not be called when import fails")
+	}
+	failImport = false
+
+	// Successful import marshals descriptor accurately and reuses recycled image ID 1.
+	var released []string
+	img1, err := g.NewExternalDMABufImage(desc, func() {
+		// Verify lock-free callback execution by querying DRM info / acquiring no deadlock.
+		_ = g.QueryVulkanDRMInfo()
+		released = append(released, "img1")
+	})
+	if err != nil {
+		t.Fatalf("NewExternalDMABufImage img1 failed: %v", err)
+	}
+	if lastImageID != 1 {
+		t.Fatalf("img1 imageID = %d, want recycled 1", lastImageID)
+	}
+	if lastDesc.StructSize != uint32(unsafe.Sizeof(DMABufDesc{})) ||
+		lastDesc.Width != 320 || lastDesc.Height != 240 ||
+		lastDesc.FourCC != graphicsdriver.DRMFormatARGB8888 ||
+		lastDesc.SyncFileFD != 15 || lastDesc.PlaneCount != 1 ||
+		lastDesc.Planes[0].FD != 11 || lastDesc.Planes[0].Stride != 1280 ||
+		lastDesc.Planes[0].Offset != 64 || lastDesc.Planes[0].Modifier != 0x0100000000000001 {
+		t.Fatalf("marshalled DMABufDesc mismatch: %+v", lastDesc)
+	}
+
+	// External images are read-only: WritePixels and DrawTriangles-as-dst must be rejected.
+	if err := img1.WritePixels([]graphicsdriver.PixelsArgs{{
+		Pixels: make([]byte, 4),
+		Region: image.Rect(0, 0, 1, 1),
+	}}); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("WritePixels on external image = %v, want ErrInvalidArgument", err)
+	}
+	fakeShader := &Shader{g: g, id: 1}
+	if err := g.DrawTriangles(
+		img1,
+		[graphics.ShaderSrcImageCount]graphicsdriver.Image{},
+		fakeShader,
+		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 1, 1), IndexCount: 3}},
+		0,
+		graphicsdriver.BlendCopy,
+		graphicsdriver.RenderState{},
+		make([]uint32, InternalUniformDwords),
+		graphicsdriver.UniformVersions{Internal: 1},
+	); !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("DrawTriangles into external image = %v, want ErrInvalidArgument", err)
+	}
+
+	// Second external image stays un-retired until Close().
+	img2, err := g.NewExternalDMABufImage(desc, func() {
+		released = append(released, "img2")
+	})
+	if err != nil {
+		t.Fatalf("NewExternalDMABufImage img2 failed: %v", err)
+	}
+	if len(importedToks) != 2 {
+		t.Fatalf("expected 2 release tokens, got %v", importedToks)
+	}
+
+	// Disposing img1 and submitting before GPU signals fence must NOT fire onRelease prematurely.
+	img1.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End failed: %v", err)
+	}
+	g.waitExternalReleases()
+	if len(released) != 0 {
+		t.Fatalf("onRelease fired prematurely before GPU fence retirement: %v", released)
+	}
+
+	// Once GPU fence retires img1's token, next submission poll fires ONLY img1's callback.
+	readyToRetire = append(readyToRetire, importedToks[0])
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End failed: %v", err)
+	}
+	// onRelease runs on the release dispatcher goroutine, not the render thread.
+	g.waitExternalReleases()
+	if !slices.Equal(released, []string{"img1"}) {
+		t.Fatalf("after img1 GPU retirement: released = %v, want [img1]", released)
+	}
+
+	// Closing the device destroys the GPU device first and dispatches remaining onRelease callbacks.
+	_ = img2
+	if err := g.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if !destroyed {
+		t.Fatal("deviceDestroy was not invoked by Close")
+	}
+	g.waitExternalReleases()
+	if !slices.Equal(released, []string{"img1", "img2"}) {
+		t.Fatalf("after Close: released = %v, want [img1 img2]", released)
+	}
+}
+
+// TestUnderlayVisualBoundsRealDriver calls ggfx_surface_dcomp_set_underlay_visual_bounds in the
+// real driver on every backend. On darwin/arm64 a call with more than eight arguments passes the
+// extra ones on the stack, where Apple packs 4-byte values but purego writes 8-byte slots, so the
+// driver would read err_buf and err_cap from the wrong slots and crash. The visual is null so
+// that no backend dereferences it: DX12 must reject it as an invalid argument, writing its
+// message through err_buf, and the other backends must report the call as unsupported.
+func TestUnderlayVisualBoundsRealDriver(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() { _ = g.Close() }()
+	if g.lib.fnSurfaceDCompSetUnderlayVisualBounds == 0 {
+		t.Skip("driver does not export ggfx_surface_dcomp_set_underlay_visual_bounds")
+	}
+	s := &Surface{g: g, id: 1}
+	far := image.Rect(1<<40, -(1 << 40), 1<<40+1, -(1<<40)+1)
+	err := s.SetUnderlayVisualBounds(0, image.Rect(0, 0, 100, 100), far, true)
+	want := ErrUnsupported
+	if g.Caps().Backend == BackendDX12 {
+		want = ErrInvalidArgument
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("SetUnderlayVisualBounds on %v = %v, want %v", g.Caps().Backend, err, want)
+	}
+}
+
+func TestUnderlayClip(t *testing.T) {
+	bounds := image.Rect(0, 0, 100, 100)
+	for _, tc := range []struct {
+		name        string
+		clip        image.Rectangle
+		visible     bool
+		wantClip    image.Rectangle
+		wantVisible bool
+	}{
+		{"no clip", image.Rectangle{}, true, image.Rectangle{}, true},
+		{"inside", image.Rect(10, 10, 20, 20), true, image.Rect(10, 10, 20, 20), true},
+		{"partly outside", image.Rect(90, -5, 150, 10), true, image.Rect(90, 0, 100, 10), true},
+		{"disjoint", image.Rect(200, 0, 300, 10), true, image.Rectangle{}, false},
+		{"beyond int32", image.Rect(1<<40, 0, 1<<40+1, 1), true, image.Rectangle{}, false},
+		{"hidden stays hidden", image.Rect(10, 10, 20, 20), false, image.Rect(10, 10, 20, 20), false},
+	} {
+		gotClip, gotVisible := underlayClip(bounds, tc.clip, tc.visible)
+		if gotClip != tc.wantClip || gotVisible != tc.wantVisible {
+			t.Errorf("%s: underlayClip = %v, %v, want %v, %v", tc.name, gotClip, gotVisible, tc.wantClip, tc.wantVisible)
+		}
+	}
+}
+
+func TestClampedRect(t *testing.T) {
+	for _, tc := range []struct {
+		in   image.Rectangle
+		want Rect
+	}{
+		{image.Rect(1, 2, 3, 4), Rect{X0: 1, Y0: 2, X1: 3, Y1: 4}},
+		{image.Rectangle{}, Rect{}},
+		{image.Rect(5, 5, 5, 9), Rect{}},
+		{image.Rect(1<<40, 0, 1<<40+1, 1), Rect{X0: math.MaxInt32, Y0: 0, X1: math.MaxInt32, Y1: 1}},
+		{image.Rect(-(1 << 40), -(1 << 40), 10, 10), Rect{X0: math.MinInt32, Y0: math.MinInt32, X1: 10, Y1: 10}},
+	} {
+		if got := clampedRect(tc.in); got != tc.want {
+			t.Errorf("clampedRect(%v) = %+v, want %+v", tc.in, got, tc.want)
+		}
+	}
+}

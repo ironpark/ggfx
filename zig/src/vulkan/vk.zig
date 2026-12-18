@@ -17,6 +17,8 @@ pub const SampleMask = u32;
 
 pub const WHOLE_SIZE: DeviceSize = ~@as(DeviceSize, 0);
 pub const QUEUE_FAMILY_IGNORED: u32 = ~@as(u32, 0);
+pub const QUEUE_FAMILY_EXTERNAL: u32 = ~@as(u32, 1);
+pub const QUEUE_FAMILY_FOREIGN_EXT: u32 = ~@as(u32, 2);
 pub const REMAINING_MIP_LEVELS: u32 = ~@as(u32, 0);
 pub const REMAINING_ARRAY_LAYERS: u32 = ~@as(u32, 0);
 pub const SUBPASS_EXTERNAL: u32 = ~@as(u32, 0);
@@ -92,6 +94,7 @@ pub const Result = enum(i32) {
     error_fragmented_pool = -12,
     error_unknown = -13,
     error_out_of_pool_memory = -1000069000,
+    error_invalid_external_handle = -1000072003,
     error_surface_lost_khr = -1000000000,
     error_native_window_in_use_khr = -1000000001,
     error_out_of_date_khr = -1000001004,
@@ -143,6 +146,26 @@ pub const StructureType = enum(u32) {
     wayland_surface_create_info_khr = 1000006000,
     debug_utils_messenger_callback_data_ext = 1000128003,
     debug_utils_messenger_create_info_ext = 1000128004,
+    physical_device_properties_2 = 1000059001,
+    format_properties_2 = 1000059002,
+    image_format_properties_2 = 1000059003,
+    physical_device_image_format_info_2 = 1000059004,
+    physical_device_external_image_format_info = 1000071000,
+    external_image_format_properties = 1000071001,
+    external_memory_image_create_info = 1000072001,
+    physical_device_external_semaphore_info = 1000076000,
+    external_semaphore_properties = 1000076001,
+    import_memory_fd_info_khr = 1000074000,
+    memory_fd_properties_khr = 1000074001,
+    import_semaphore_fd_info_khr = 1000079000,
+    memory_dedicated_allocate_info = 1000127001,
+    image_memory_requirements_info_2 = 1000146001,
+    memory_requirements_2 = 1000146003,
+    bind_image_memory_info = 1000157001,
+    drm_format_modifier_properties_list_ext = 1000158000,
+    physical_device_image_drm_format_modifier_info_ext = 1000158002,
+    image_drm_format_modifier_explicit_create_info_ext = 1000158004,
+    physical_device_drm_properties_ext = 1000353000,
     _,
 };
 
@@ -175,6 +198,8 @@ pub const ImageType = enum(u32) {
 pub const ImageTiling = enum(u32) {
     optimal = 0,
     linear = 1,
+    drm_format_modifier_ext = 1000158000,
+    _,
 };
 
 pub const ImageLayout = enum(u32) {
@@ -421,6 +446,20 @@ pub const ImageUsage = struct {
 pub const ImageAspect = struct {
     pub const color_bit: Flags = 0x00000001;
     pub const depth_bit: Flags = 0x00000002;
+};
+
+pub const ExternalMemoryHandleType = struct {
+    pub const opaque_fd_bit: Flags = 0x00000001;
+    pub const dma_buf_bit_ext: Flags = 0x00000200;
+};
+
+pub const ExternalSemaphoreHandleType = struct {
+    pub const opaque_fd_bit: Flags = 0x00000001;
+    pub const sync_fd_bit: Flags = 0x00000010;
+};
+
+pub const SemaphoreImport = struct {
+    pub const temporary_bit: Flags = 0x00000001;
 };
 
 pub const SampleCount = struct {
@@ -1377,6 +1416,194 @@ pub const DebugUtilsMessengerCreateInfoEXT = extern struct {
     pUserData: ?*anyopaque = null,
 };
 
+// External memory (DMA-BUF), DRM format modifiers, DRM properties, and sync_file structs.
+pub const PhysicalDeviceProperties2 = extern struct {
+    sType: StructureType = .physical_device_properties_2,
+    pNext: ?*anyopaque = null,
+    properties: PhysicalDeviceProperties = undefined,
+};
+
+pub const PhysicalDeviceDrmPropertiesEXT = extern struct {
+    sType: StructureType = .physical_device_drm_properties_ext,
+    pNext: ?*anyopaque = null,
+    hasPrimary: Bool32 = FALSE,
+    hasRender: Bool32 = FALSE,
+    primaryMajor: i64 = 0,
+    primaryMinor: i64 = 0,
+    renderMajor: i64 = 0,
+    renderMinor: i64 = 0,
+};
+
+pub const FormatProperties2 = extern struct {
+    sType: StructureType = .format_properties_2,
+    pNext: ?*anyopaque = null,
+    formatProperties: FormatProperties = .{
+        .linearTilingFeatures = 0,
+        .optimalTilingFeatures = 0,
+        .bufferFeatures = 0,
+    },
+};
+
+pub const DrmFormatModifierPropertiesEXT = extern struct {
+    drmFormatModifier: u64 = 0,
+    drmFormatModifierPlaneCount: u32 = 0,
+    drmFormatModifierTilingFeatures: Flags = 0,
+};
+
+pub const DrmFormatModifierPropertiesListEXT = extern struct {
+    sType: StructureType = .drm_format_modifier_properties_list_ext,
+    pNext: ?*anyopaque = null,
+    drmFormatModifierCount: u32 = 0,
+    pDrmFormatModifierProperties: ?[*]DrmFormatModifierPropertiesEXT = null,
+};
+
+pub const ExternalMemoryImageCreateInfo = extern struct {
+    sType: StructureType = .external_memory_image_create_info,
+    pNext: ?*const anyopaque = null,
+    handleTypes: Flags = 0,
+};
+
+pub const SubresourceLayout = extern struct {
+    offset: DeviceSize = 0,
+    size: DeviceSize = 0,
+    rowPitch: DeviceSize = 0,
+    arrayPitch: DeviceSize = 0,
+    depthPitch: DeviceSize = 0,
+};
+
+pub const ImageDrmFormatModifierExplicitCreateInfoEXT = extern struct {
+    sType: StructureType = .image_drm_format_modifier_explicit_create_info_ext,
+    pNext: ?*const anyopaque = null,
+    drmFormatModifier: u64 = 0,
+    drmFormatModifierPlaneCount: u32 = 0,
+    pPlaneLayouts: ?[*]const SubresourceLayout = null,
+};
+
+pub const ImportMemoryFdInfoKHR = extern struct {
+    sType: StructureType = .import_memory_fd_info_khr,
+    pNext: ?*const anyopaque = null,
+    handleType: Flags = 0,
+    fd: i32 = -1,
+};
+
+pub const MemoryFdPropertiesKHR = extern struct {
+    sType: StructureType = .memory_fd_properties_khr,
+    pNext: ?*anyopaque = null,
+    memoryTypeBits: u32 = 0,
+};
+
+pub const MemoryDedicatedAllocateInfo = extern struct {
+    sType: StructureType = .memory_dedicated_allocate_info,
+    pNext: ?*const anyopaque = null,
+    image: Image = .null_handle,
+    buffer: Buffer = .null_handle,
+};
+
+pub const ImportSemaphoreFdInfoKHR = extern struct {
+    sType: StructureType = .import_semaphore_fd_info_khr,
+    pNext: ?*const anyopaque = null,
+    semaphore: Semaphore = .null_handle,
+    flags: Flags = 0,
+    handleType: Flags = 0,
+    fd: i32 = -1,
+};
+
+pub const ImageMemoryRequirementsInfo2 = extern struct {
+    sType: StructureType = .image_memory_requirements_info_2,
+    pNext: ?*const anyopaque = null,
+    image: Image = .null_handle,
+};
+
+pub const MemoryRequirements2 = extern struct {
+    sType: StructureType = .memory_requirements_2,
+    pNext: ?*anyopaque = null,
+    memoryRequirements: MemoryRequirements = .{ .size = 0, .alignment = 0, .memoryTypeBits = 0 },
+};
+
+pub const BindImageMemoryInfo = extern struct {
+    sType: StructureType = .bind_image_memory_info,
+    pNext: ?*const anyopaque = null,
+    image: Image = .null_handle,
+    memory: DeviceMemory = .null_handle,
+    memoryOffset: DeviceSize = 0,
+};
+
+pub const ExternalMemoryFeature = struct {
+    pub const dedicated_only_bit: Flags = 0x00000001;
+    pub const exportable_bit: Flags = 0x00000002;
+    pub const importable_bit: Flags = 0x00000004;
+};
+
+pub const ImageFormatProperties = extern struct {
+    maxExtent: Extent3D = .{ .width = 0, .height = 0, .depth = 0 },
+    maxMipLevels: u32 = 0,
+    maxArrayLayers: u32 = 0,
+    sampleCounts: Flags = 0,
+    maxResourceSize: DeviceSize = 0,
+};
+
+pub const ImageFormatProperties2 = extern struct {
+    sType: StructureType = .image_format_properties_2,
+    pNext: ?*anyopaque = null,
+    imageFormatProperties: ImageFormatProperties = .{},
+};
+
+pub const PhysicalDeviceImageFormatInfo2 = extern struct {
+    sType: StructureType = .physical_device_image_format_info_2,
+    pNext: ?*const anyopaque = null,
+    format: Format = .undefined,
+    type: ImageType = .@"2d",
+    tiling: ImageTiling = .optimal,
+    usage: Flags = 0,
+    flags: Flags = 0,
+};
+
+pub const PhysicalDeviceExternalImageFormatInfo = extern struct {
+    sType: StructureType = .physical_device_external_image_format_info,
+    pNext: ?*const anyopaque = null,
+    handleType: Flags = 0,
+};
+
+pub const ExternalSemaphoreFeature = struct {
+    pub const exportable_bit: Flags = 0x00000001;
+    pub const importable_bit: Flags = 0x00000002;
+};
+
+pub const PhysicalDeviceExternalSemaphoreInfo = extern struct {
+    sType: StructureType = .physical_device_external_semaphore_info,
+    pNext: ?*const anyopaque = null,
+    handleType: Flags = 0,
+};
+
+pub const ExternalSemaphoreProperties = extern struct {
+    sType: StructureType = .external_semaphore_properties,
+    pNext: ?*anyopaque = null,
+    exportFromImportedHandleTypes: Flags = 0,
+    compatibleHandleTypes: Flags = 0,
+    externalSemaphoreFeatures: Flags = 0,
+};
+
+pub const ExternalMemoryProperties = extern struct {
+    externalMemoryFeatures: Flags = 0,
+    exportFromImportedHandleTypes: Flags = 0,
+    compatibleHandleTypes: Flags = 0,
+};
+
+pub const ExternalImageFormatProperties = extern struct {
+    sType: StructureType = .external_image_format_properties,
+    pNext: ?*anyopaque = null,
+    externalMemoryProperties: ExternalMemoryProperties = .{},
+};
+
+pub const PhysicalDeviceImageDrmFormatModifierInfoEXT = extern struct {
+    sType: StructureType = .physical_device_image_drm_format_modifier_info_ext,
+    pNext: ?*const anyopaque = null,
+    drmFormatModifier: u64 = 0,
+    sharingMode: SharingMode = .exclusive,
+    queueFamilyIndexCount: u32 = 0,
+    pQueueFamilyIndices: ?[*]const u32 = null,
+};
+
 // Function pointer typedefs.
 pub const PFN_vkVoidFunction = *const fn () callconv(.c) void;
 pub const PFN_vkGetInstanceProcAddr = *const fn (Instance, [*:0]const u8) callconv(.c) ?PFN_vkVoidFunction;
@@ -1408,6 +1635,10 @@ pub const PFN_vkCreateXlibSurfaceKHR = *const fn (Instance, *const XlibSurfaceCr
 pub const PFN_vkCreateWaylandSurfaceKHR = *const fn (Instance, *const WaylandSurfaceCreateInfoKHR, ?*const AllocationCallbacks, *SurfaceKHR) callconv(.c) Result;
 pub const PFN_vkCreateDebugUtilsMessengerEXT = *const fn (Instance, *const DebugUtilsMessengerCreateInfoEXT, ?*const AllocationCallbacks, *DebugUtilsMessengerEXT) callconv(.c) Result;
 pub const PFN_vkDestroyDebugUtilsMessengerEXT = *const fn (Instance, DebugUtilsMessengerEXT, ?*const AllocationCallbacks) callconv(.c) void;
+pub const PFN_vkGetPhysicalDeviceProperties2 = *const fn (PhysicalDevice, *PhysicalDeviceProperties2) callconv(.c) void;
+pub const PFN_vkGetPhysicalDeviceFormatProperties2 = *const fn (PhysicalDevice, Format, *FormatProperties2) callconv(.c) void;
+pub const PFN_vkGetPhysicalDeviceImageFormatProperties2 = *const fn (PhysicalDevice, *const PhysicalDeviceImageFormatInfo2, *ImageFormatProperties2) callconv(.c) Result;
+pub const PFN_vkGetPhysicalDeviceExternalSemaphoreProperties = *const fn (PhysicalDevice, *const PhysicalDeviceExternalSemaphoreInfo, *ExternalSemaphoreProperties) callconv(.c) void;
 
 // Device commands.
 pub const PFN_vkDestroyDevice = *const fn (Device, ?*const AllocationCallbacks) callconv(.c) void;
@@ -1471,6 +1702,7 @@ pub const PFN_vkResetCommandBuffer = *const fn (CommandBuffer, Flags) callconv(.
 pub const PFN_vkCreateFence = *const fn (Device, *const FenceCreateInfo, ?*const AllocationCallbacks, *Fence) callconv(.c) Result;
 pub const PFN_vkDestroyFence = *const fn (Device, Fence, ?*const AllocationCallbacks) callconv(.c) void;
 pub const PFN_vkResetFences = *const fn (Device, u32, [*]const Fence) callconv(.c) Result;
+pub const PFN_vkGetFenceStatus = *const fn (Device, Fence) callconv(.c) Result;
 pub const PFN_vkWaitForFences = *const fn (Device, u32, [*]const Fence, Bool32, u64) callconv(.c) Result;
 
 pub const PFN_vkCreateSemaphore = *const fn (Device, *const SemaphoreCreateInfo, ?*const AllocationCallbacks, *Semaphore) callconv(.c) Result;
@@ -1497,6 +1729,12 @@ pub const PFN_vkDestroySwapchainKHR = *const fn (Device, SwapchainKHR, ?*const A
 pub const PFN_vkGetSwapchainImagesKHR = *const fn (Device, SwapchainKHR, *u32, ?[*]Image) callconv(.c) Result;
 pub const PFN_vkAcquireNextImageKHR = *const fn (Device, SwapchainKHR, u64, Semaphore, Fence, *u32) callconv(.c) Result;
 pub const PFN_vkQueuePresentKHR = *const fn (Queue, *const PresentInfoKHR) callconv(.c) Result;
+
+// External memory / semaphore / bind2 device commands.
+pub const PFN_vkGetMemoryFdPropertiesKHR = *const fn (Device, Flags, i32, *MemoryFdPropertiesKHR) callconv(.c) Result;
+pub const PFN_vkImportSemaphoreFdKHR = *const fn (Device, *const ImportSemaphoreFdInfoKHR) callconv(.c) Result;
+pub const PFN_vkGetImageMemoryRequirements2 = *const fn (Device, *const ImageMemoryRequirementsInfo2, *MemoryRequirements2) callconv(.c) void;
+pub const PFN_vkBindImageMemory2 = *const fn (Device, u32, [*]const BindImageMemoryInfo) callconv(.c) Result;
 
 // Static ABI verification of critical Vulkan C struct sizes & offsets on 64-bit Linux.
 fn assertSize(comptime T: type, comptime expected: usize) void {
@@ -1585,4 +1823,50 @@ comptime {
     assertSize(WaylandSurfaceCreateInfoKHR, 40);
     assertSize(DebugUtilsMessengerCallbackDataEXT, 96);
     assertSize(DebugUtilsMessengerCreateInfoEXT, 48);
+
+    // External memory / DRM / sync_file layouts.
+    assertSize(PhysicalDeviceProperties2, 840);
+    assertOffset(PhysicalDeviceProperties2, "properties", 16);
+    assertSize(PhysicalDeviceDrmPropertiesEXT, 56);
+    assertOffset(PhysicalDeviceDrmPropertiesEXT, "hasPrimary", 16);
+    assertOffset(PhysicalDeviceDrmPropertiesEXT, "hasRender", 20);
+    assertOffset(PhysicalDeviceDrmPropertiesEXT, "primaryMajor", 24);
+    assertOffset(PhysicalDeviceDrmPropertiesEXT, "renderMajor", 40);
+    assertOffset(PhysicalDeviceDrmPropertiesEXT, "renderMinor", 48);
+    assertSize(FormatProperties2, 32);
+    assertSize(DrmFormatModifierPropertiesEXT, 16);
+    assertSize(DrmFormatModifierPropertiesListEXT, 32);
+    assertOffset(DrmFormatModifierPropertiesListEXT, "drmFormatModifierCount", 16);
+    assertOffset(DrmFormatModifierPropertiesListEXT, "pDrmFormatModifierProperties", 24);
+    assertSize(ExternalMemoryImageCreateInfo, 24);
+    assertSize(SubresourceLayout, 40);
+    assertSize(ImageDrmFormatModifierExplicitCreateInfoEXT, 40);
+    assertOffset(ImageDrmFormatModifierExplicitCreateInfoEXT, "drmFormatModifier", 16);
+    assertOffset(ImageDrmFormatModifierExplicitCreateInfoEXT, "drmFormatModifierPlaneCount", 24);
+    assertOffset(ImageDrmFormatModifierExplicitCreateInfoEXT, "pPlaneLayouts", 32);
+    assertSize(ImportMemoryFdInfoKHR, 24);
+    assertOffset(ImportMemoryFdInfoKHR, "handleType", 16);
+    assertOffset(ImportMemoryFdInfoKHR, "fd", 20);
+    assertSize(MemoryFdPropertiesKHR, 24);
+    assertSize(MemoryDedicatedAllocateInfo, 32);
+    assertSize(ImportSemaphoreFdInfoKHR, 40);
+    assertOffset(ImportSemaphoreFdInfoKHR, "semaphore", 16);
+    assertOffset(ImportSemaphoreFdInfoKHR, "flags", 24);
+    assertOffset(ImportSemaphoreFdInfoKHR, "handleType", 28);
+    assertOffset(ImportSemaphoreFdInfoKHR, "fd", 32);
+    assertSize(ImageMemoryRequirementsInfo2, 24);
+    assertSize(MemoryRequirements2, 40);
+    assertSize(BindImageMemoryInfo, 40);
+    assertSize(ImageFormatProperties, 32);
+    assertSize(ImageFormatProperties2, 48);
+    assertSize(PhysicalDeviceImageFormatInfo2, 40);
+    assertOffset(PhysicalDeviceImageFormatInfo2, "usage", 28);
+    assertSize(PhysicalDeviceExternalImageFormatInfo, 24);
+    assertSize(ExternalImageFormatProperties, 32);
+    assertSize(PhysicalDeviceExternalSemaphoreInfo, 24);
+    assertSize(ExternalSemaphoreProperties, 32);
+    assertOffset(ExternalSemaphoreProperties, "externalSemaphoreFeatures", 24);
+    assertSize(PhysicalDeviceImageDrmFormatModifierInfoEXT, 40);
+    assertOffset(PhysicalDeviceImageDrmFormatModifierInfoEXT, "sharingMode", 24);
+    assertOffset(PhysicalDeviceImageDrmFormatModifierInfoEXT, "pQueueFamilyIndices", 32);
 }

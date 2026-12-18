@@ -14,6 +14,8 @@ pub const ImageMeta = struct {
     format: abi.PixelFormat,
     is_screen: bool,
     surface_handle: u64 = 0,
+    /// An imported DMA-BUF: read-only, so never a write or draw destination.
+    is_external: bool = false,
 };
 
 pub const DrawCall = struct {
@@ -749,6 +751,10 @@ pub fn validateBatchEx(
                             diag.set("WRITE_PIXELS: cannot write pixels to a screen image");
                             return error.InvalidArgument;
                         }
+                        if (meta.is_external) {
+                            diag.set("WRITE_PIXELS: cannot write pixels to a read-only external image");
+                            return error.InvalidArgument;
+                        }
                         _ = try pixel_regions.validateWriteRegions(
                             regions,
                             meta.internal_width,
@@ -867,6 +873,10 @@ pub fn validateBatchEx(
                         return error.UnknownHandle;
                     }
                     if (getLiveImageMeta(be, &image_delta, cmd.dst_id)) |dst_meta| {
+                        if (dst_meta.is_external) {
+                            diag.print("draw: dst image {d} is a read-only external image", .{cmd.dst_id});
+                            return error.InvalidArgument;
+                        }
                         if (dst_meta.is_screen and !isSurfaceLive(be, &surface_disposed, dst_meta.surface_handle)) {
                             diag.print("draw: dst screen image {d} references disposed surface 0x{x}", .{
                                 cmd.dst_id,

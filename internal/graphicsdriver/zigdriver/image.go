@@ -37,6 +37,7 @@ type Image struct {
 	format         graphicsdriver.PixelFormat
 	withDepth      bool
 	screen         bool
+	external       bool
 	disposed       bool
 	createFailed   bool
 }
@@ -165,6 +166,9 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	}
 	if i.screen {
 		return fmt.Errorf("%w: cannot write pixels to a screen image", ErrInvalidArgument)
+	}
+	if i.external {
+		return fmt.Errorf("%w: cannot write pixels to an external image", ErrInvalidArgument)
 	}
 	if len(args) == 0 {
 		return nil

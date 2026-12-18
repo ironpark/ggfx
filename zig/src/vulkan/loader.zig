@@ -37,6 +37,12 @@ pub const InstanceDispatch = struct {
     // Optional EXT debug utils functions.
     vkCreateDebugUtilsMessengerEXT: ?vk.PFN_vkCreateDebugUtilsMessengerEXT = null,
     vkDestroyDebugUtilsMessengerEXT: ?vk.PFN_vkDestroyDebugUtilsMessengerEXT = null,
+
+    // Optional Vulkan 1.1 / KHR physical device property2 functions (for DRM & format modifiers).
+    vkGetPhysicalDeviceProperties2: ?vk.PFN_vkGetPhysicalDeviceProperties2 = null,
+    vkGetPhysicalDeviceFormatProperties2: ?vk.PFN_vkGetPhysicalDeviceFormatProperties2 = null,
+    vkGetPhysicalDeviceImageFormatProperties2: ?vk.PFN_vkGetPhysicalDeviceImageFormatProperties2 = null,
+    vkGetPhysicalDeviceExternalSemaphoreProperties: ?vk.PFN_vkGetPhysicalDeviceExternalSemaphoreProperties = null,
 };
 
 pub const DeviceDispatch = struct {
@@ -101,6 +107,7 @@ pub const DeviceDispatch = struct {
     vkCreateFence: vk.PFN_vkCreateFence,
     vkDestroyFence: vk.PFN_vkDestroyFence,
     vkResetFences: vk.PFN_vkResetFences,
+    vkGetFenceStatus: vk.PFN_vkGetFenceStatus,
     vkWaitForFences: vk.PFN_vkWaitForFences,
 
     vkCreateSemaphore: vk.PFN_vkCreateSemaphore,
@@ -127,6 +134,12 @@ pub const DeviceDispatch = struct {
     vkGetSwapchainImagesKHR: ?vk.PFN_vkGetSwapchainImagesKHR = null,
     vkAcquireNextImageKHR: ?vk.PFN_vkAcquireNextImageKHR = null,
     vkQueuePresentKHR: ?vk.PFN_vkQueuePresentKHR = null,
+
+    // Optional external memory (DMA-BUF) / semaphore / bind2 functions.
+    vkGetMemoryFdPropertiesKHR: ?vk.PFN_vkGetMemoryFdPropertiesKHR = null,
+    vkImportSemaphoreFdKHR: ?vk.PFN_vkImportSemaphoreFdKHR = null,
+    vkGetImageMemoryRequirements2: ?vk.PFN_vkGetImageMemoryRequirements2 = null,
+    vkBindImageMemory2: ?vk.PFN_vkBindImageMemory2 = null,
 };
 
 pub const Loader = struct {
@@ -187,6 +200,14 @@ pub const Loader = struct {
 
             .vkCreateDebugUtilsMessengerEXT = loadInstOpt(gipa, inst, vk.PFN_vkCreateDebugUtilsMessengerEXT, "vkCreateDebugUtilsMessengerEXT"),
             .vkDestroyDebugUtilsMessengerEXT = loadInstOpt(gipa, inst, vk.PFN_vkDestroyDebugUtilsMessengerEXT, "vkDestroyDebugUtilsMessengerEXT"),
+
+            .vkGetPhysicalDeviceProperties2 = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceProperties2, "vkGetPhysicalDeviceProperties2") orelse
+                loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceProperties2, "vkGetPhysicalDeviceProperties2KHR"),
+            .vkGetPhysicalDeviceFormatProperties2 = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceFormatProperties2, "vkGetPhysicalDeviceFormatProperties2") orelse
+                loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceFormatProperties2, "vkGetPhysicalDeviceFormatProperties2KHR"),
+            .vkGetPhysicalDeviceImageFormatProperties2 = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2") orelse
+                loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2KHR"),
+            .vkGetPhysicalDeviceExternalSemaphoreProperties = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceExternalSemaphoreProperties, "vkGetPhysicalDeviceExternalSemaphoreProperties"),
         };
     }
 
@@ -261,6 +282,7 @@ pub const Loader = struct {
             .vkCreateFence = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkCreateFence, "vkCreateFence", diag),
             .vkDestroyFence = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkDestroyFence, "vkDestroyFence", diag),
             .vkResetFences = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkResetFences, "vkResetFences", diag),
+            .vkGetFenceStatus = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkGetFenceStatus, "vkGetFenceStatus", diag),
             .vkWaitForFences = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkWaitForFences, "vkWaitForFences", diag),
 
             .vkCreateSemaphore = try loadDevReq(gdpa, gipa, inst, dev, vk.PFN_vkCreateSemaphore, "vkCreateSemaphore", diag),
@@ -286,6 +308,13 @@ pub const Loader = struct {
             .vkGetSwapchainImagesKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkGetSwapchainImagesKHR, "vkGetSwapchainImagesKHR"),
             .vkAcquireNextImageKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkAcquireNextImageKHR, "vkAcquireNextImageKHR"),
             .vkQueuePresentKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkQueuePresentKHR, "vkQueuePresentKHR"),
+
+            .vkGetMemoryFdPropertiesKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkGetMemoryFdPropertiesKHR, "vkGetMemoryFdPropertiesKHR"),
+            .vkImportSemaphoreFdKHR = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkImportSemaphoreFdKHR, "vkImportSemaphoreFdKHR"),
+            .vkGetImageMemoryRequirements2 = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkGetImageMemoryRequirements2, "vkGetImageMemoryRequirements2") orelse
+                loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkGetImageMemoryRequirements2, "vkGetImageMemoryRequirements2KHR"),
+            .vkBindImageMemory2 = loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkBindImageMemory2, "vkBindImageMemory2") orelse
+                loadDevOpt(gdpa, gipa, inst, dev, vk.PFN_vkBindImageMemory2, "vkBindImageMemory2KHR"),
         };
     }
 };
@@ -348,6 +377,7 @@ pub fn check(res: vk.Result, diag: *Diag, ctx: []const u8) Error!void {
         .error_out_of_host_memory, .error_out_of_device_memory => error.OutOfMemory,
         .error_device_lost => error.DeviceLost,
         .error_surface_lost_khr, .error_out_of_date_khr => error.SurfaceLost,
+        .error_invalid_external_handle => error.InvalidArgument,
         .error_initialization_failed, .error_incompatible_driver, .error_extension_not_present, .error_layer_not_present => error.BackendUnavailable,
         else => error.Internal,
     };

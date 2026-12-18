@@ -2953,3 +2953,112 @@ test "discardAcquired recovers an unconsumed acquire; only a failed idle wait is
     mock.fail_on_call = 0;
     try expectNoSwapchainViolations(&mock);
 }
+
+test "mapFourCC maps supported DRM FourCCs to Vulkan formats and alpha swizzle" {
+    const argb = device_mod.mapFourCC(abi.drm_format_argb8888) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(vk.Format.b8g8r8a8_unorm, argb.vk_format);
+    try std.testing.expect(!argb.opaque_alpha);
+
+    const xrgb = device_mod.mapFourCC(abi.drm_format_xrgb8888) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(vk.Format.b8g8r8a8_unorm, xrgb.vk_format);
+    try std.testing.expect(xrgb.opaque_alpha);
+
+    const abgr = device_mod.mapFourCC(abi.drm_format_abgr8888) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(vk.Format.r8g8b8a8_unorm, abgr.vk_format);
+    try std.testing.expect(!abgr.opaque_alpha);
+
+    const xbgr = device_mod.mapFourCC(abi.drm_format_xbgr8888) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(vk.Format.r8g8b8a8_unorm, xbgr.vk_format);
+    try std.testing.expect(xbgr.opaque_alpha);
+
+    try std.testing.expectEqual(@as(?device_mod.FourCCMapping, null), device_mod.mapFourCC(0));
+    try std.testing.expectEqual(@as(?device_mod.FourCCMapping, null), device_mod.mapFourCC(0x3231564E)); // NV12
+}
+
+test "validateDMABufDesc enforces strict descriptor invariants" {
+    var diag = Diag.none();
+
+    var valid = std.mem.zeroes(abi.DMABufDesc);
+    valid.struct_size = @sizeOf(abi.DMABufDesc);
+    valid.width = 640;
+    valid.height = 480;
+    valid.fourcc = abi.drm_format_argb8888;
+    valid.sync_file_fd = -1;
+    valid.plane_count = 1;
+    valid.planes[0] = .{
+        .fd = 10,
+        .stride = 640 * 4,
+        .offset = 0,
+        .modifier = 0,
+    };
+
+    const mapping = try device_mod.validateDMABufDesc(&valid, 4096, &diag);
+    try std.testing.expectEqual(vk.Format.b8g8r8a8_unorm, mapping.vk_format);
+
+    // Multi-plane with matching explicit modifier and valid sync_file_fd succeeds.
+    var multi = valid;
+    multi.sync_file_fd = 12;
+    multi.plane_count = 2;
+    multi.planes[0].modifier = 0x0100000000000001;
+    multi.planes[1] = .{
+        .fd = 11,
+        .stride = 64,
+        .offset = 640 * 480 * 4,
+        .modifier = 0x0100000000000001,
+    };
+    _ = try device_mod.validateDMABufDesc(&multi, 4096, &diag);
+
+    // Wrong struct_size.
+    var bad = valid;
+    bad.struct_size = 4;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Zero or oversized dimensions.
+    bad = valid;
+    bad.width = 0;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+    bad = valid;
+    bad.height = 4097;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Implicit modifier: the producer's layout cannot be described, so it is refused.
+    bad = valid;
+    bad.planes[0].modifier = abi.drm_format_mod_invalid;
+    try std.testing.expectError(error.Unsupported, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Unsupported FourCC.
+    bad = valid;
+    bad.fourcc = 0x12345678;
+    try std.testing.expectError(error.Unsupported, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Invalid plane counts.
+    bad = valid;
+    bad.plane_count = 0;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+    bad = valid;
+    bad.plane_count = 5;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Invalid FDs.
+    bad = valid;
+    bad.sync_file_fd = -2;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+    bad = valid;
+    bad.planes[0].fd = -1;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Plane 0 stride smaller than width * 4.
+    bad = valid;
+    bad.planes[0].stride = 640 * 4 - 1;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Auxiliary plane stride == 0.
+    bad = multi;
+    bad.planes[1].stride = 0;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+
+    // Mismatched modifiers across planes.
+    bad = multi;
+    bad.planes[1].modifier = 0;
+    try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+}

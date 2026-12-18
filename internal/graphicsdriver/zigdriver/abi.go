@@ -195,6 +195,8 @@ const (
 	InternalUniformBytes  uint32 = InternalUniformDwords * 4
 	MaxUserUniformDwords  uint32 = 16384
 	MaxSrcImages                 = 4
+	DMABufMaxPlanes              = 4
+	DRMFormatModInvalid   uint64 = 0x00ffffffffffffff
 )
 
 // Rect mirrors GgfxRect (16 B).
@@ -528,6 +530,47 @@ type UploadArena struct {
 	Reserved          uint32
 }
 
+// DMABufPlane mirrors GgfxDMABufPlane (24 B).
+type DMABufPlane struct {
+	_        structs.HostLayout
+	FD       int32
+	Stride   uint32
+	Offset   uint32
+	Reserved uint32
+	Modifier uint64
+}
+
+// DMABufDesc mirrors GgfxDMABufDesc (120 B).
+type DMABufDesc struct {
+	_          structs.HostLayout
+	StructSize uint32
+	Width      uint32
+	Height     uint32
+	FourCC     uint32
+	SyncFileFD int32
+	PlaneCount uint32
+	Planes     [DMABufMaxPlanes]DMABufPlane
+}
+
+// VulkanDRMModifier mirrors GgfxVulkanDRMModifier (16 B).
+type VulkanDRMModifier struct {
+	_        structs.HostLayout
+	FourCC   uint32
+	Reserved uint32
+	Modifier uint64
+}
+
+// VulkanDRMInfo mirrors GgfxVulkanDRMInfo (32 B).
+type VulkanDRMInfo struct {
+	_             structs.HostLayout
+	StructSize    uint32
+	Available     uint32
+	HasRender     uint32
+	ModifierCount uint32
+	RenderMajor   int64
+	RenderMinor   int64
+}
+
 // VerticesHost mirrors GgfxVerticesHost (24 B).
 type VerticesHost struct {
 	_        structs.HostLayout
@@ -767,6 +810,18 @@ const (
 
 	_ = uint(unsafe.Sizeof(UploadArena{}) - 40)
 	_ = uint(40 - unsafe.Sizeof(UploadArena{}))
+
+	_ = uint(unsafe.Sizeof(DMABufPlane{}) - 24)
+	_ = uint(24 - unsafe.Sizeof(DMABufPlane{}))
+
+	_ = uint(unsafe.Sizeof(DMABufDesc{}) - 120)
+	_ = uint(120 - unsafe.Sizeof(DMABufDesc{}))
+
+	_ = uint(unsafe.Sizeof(VulkanDRMModifier{}) - 16)
+	_ = uint(16 - unsafe.Sizeof(VulkanDRMModifier{}))
+
+	_ = uint(unsafe.Sizeof(VulkanDRMInfo{}) - 32)
+	_ = uint(32 - unsafe.Sizeof(VulkanDRMInfo{}))
 
 	_ = uint(unsafe.Sizeof(VerticesHost{}) - 24)
 	_ = uint(24 - unsafe.Sizeof(VerticesHost{}))

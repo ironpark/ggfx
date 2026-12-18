@@ -257,6 +257,36 @@ func TestABILayout(t *testing.T) {
 		{"VerticesShared.IBytes", unsafe.Offsetof(VerticesShared{}.IBytes), 16},
 		{"VerticesShared.Reserved", unsafe.Offsetof(VerticesShared{}.Reserved), 20},
 
+		// Phase 5 Vulkan DRM & DMA-BUF descriptors (ABI v4 extension)
+		{"sizeof(DMABufPlane)", unsafe.Sizeof(DMABufPlane{}), 24},
+		{"DMABufPlane.FD", unsafe.Offsetof(DMABufPlane{}.FD), 0},
+		{"DMABufPlane.Stride", unsafe.Offsetof(DMABufPlane{}.Stride), 4},
+		{"DMABufPlane.Offset", unsafe.Offsetof(DMABufPlane{}.Offset), 8},
+		{"DMABufPlane.Reserved", unsafe.Offsetof(DMABufPlane{}.Reserved), 12},
+		{"DMABufPlane.Modifier", unsafe.Offsetof(DMABufPlane{}.Modifier), 16},
+
+		{"sizeof(DMABufDesc)", unsafe.Sizeof(DMABufDesc{}), 120},
+		{"DMABufDesc.StructSize", unsafe.Offsetof(DMABufDesc{}.StructSize), 0},
+		{"DMABufDesc.Width", unsafe.Offsetof(DMABufDesc{}.Width), 4},
+		{"DMABufDesc.Height", unsafe.Offsetof(DMABufDesc{}.Height), 8},
+		{"DMABufDesc.FourCC", unsafe.Offsetof(DMABufDesc{}.FourCC), 12},
+		{"DMABufDesc.SyncFileFD", unsafe.Offsetof(DMABufDesc{}.SyncFileFD), 16},
+		{"DMABufDesc.PlaneCount", unsafe.Offsetof(DMABufDesc{}.PlaneCount), 20},
+		{"DMABufDesc.Planes", unsafe.Offsetof(DMABufDesc{}.Planes), 24},
+
+		{"sizeof(VulkanDRMModifier)", unsafe.Sizeof(VulkanDRMModifier{}), 16},
+		{"VulkanDRMModifier.FourCC", unsafe.Offsetof(VulkanDRMModifier{}.FourCC), 0},
+		{"VulkanDRMModifier.Reserved", unsafe.Offsetof(VulkanDRMModifier{}.Reserved), 4},
+		{"VulkanDRMModifier.Modifier", unsafe.Offsetof(VulkanDRMModifier{}.Modifier), 8},
+
+		{"sizeof(VulkanDRMInfo)", unsafe.Sizeof(VulkanDRMInfo{}), 32},
+		{"VulkanDRMInfo.StructSize", unsafe.Offsetof(VulkanDRMInfo{}.StructSize), 0},
+		{"VulkanDRMInfo.Available", unsafe.Offsetof(VulkanDRMInfo{}.Available), 4},
+		{"VulkanDRMInfo.HasRender", unsafe.Offsetof(VulkanDRMInfo{}.HasRender), 8},
+		{"VulkanDRMInfo.ModifierCount", unsafe.Offsetof(VulkanDRMInfo{}.ModifierCount), 12},
+		{"VulkanDRMInfo.RenderMajor", unsafe.Offsetof(VulkanDRMInfo{}.RenderMajor), 16},
+		{"VulkanDRMInfo.RenderMinor", unsafe.Offsetof(VulkanDRMInfo{}.RenderMinor), 24},
+
 		// Command records
 		{"sizeof(CmdSetVertices)", unsafe.Sizeof(CmdSetVertices{}), 40},
 		{"CmdSetVertices.Hdr", unsafe.Offsetof(CmdSetVertices{}.Hdr), 0},

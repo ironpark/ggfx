@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const deps = @import("deps.zig");
 const abi = deps.abi;
 const errors = deps.errors;
@@ -34,9 +35,25 @@ const Image = struct {
     vk_format: vk.Format,
     has_depth: bool = false,
     is_screen: bool,
+    is_external: bool = false,
+    supports_transfer_src: bool = true,
+    /// External image stored as B8G8R8A8 (ARGB8888/XRGB8888) but reported as RGBA8:
+    /// readback must swap R and B.
+    readback_swap_rb: bool = false,
+    /// External XRGB/XBGR image whose X byte is undefined: readback must force alpha to 0xff.
+    readback_force_opaque: bool = false,
+    /// External images only: true while VK_QUEUE_FAMILY_FOREIGN_EXT owns the image (in GENERAL),
+    /// which is always the case at command-buffer boundaries. See `useExternalImage`.
+    needs_foreign_acquire: bool = false,
+    used_in_active_cb: bool = false,
+    last_used_serial: u64 = 0,
+    release_token: u64 = 0,
     surface_handle: u64,
     vk_image: vk.Image = .null_handle,
     alloc: memory_mod.Allocation = .{},
+    ext_memories: [abi.dmabuf_max_planes]vk.DeviceMemory = @splat(.null_handle),
+    ext_memory_count: u8 = 0,
+    acquire_semaphore: vk.Semaphore = .null_handle,
     sample_view: vk.ImageView = .null_handle,
     rt_view: vk.ImageView = .null_handle, // always identity swizzle; equals sample_view for RGBA8
     depth_image: vk.Image = .null_handle,
@@ -50,6 +67,10 @@ const Image = struct {
 const DestroyedImage = struct {
     vk_image: vk.Image,
     alloc: memory_mod.Allocation,
+    ext_memories: [abi.dmabuf_max_planes]vk.DeviceMemory = @splat(.null_handle),
+    ext_memory_count: u8 = 0,
+    acquire_semaphore: vk.Semaphore = .null_handle,
+    release_token: u64 = 0,
     sample_view: vk.ImageView,
     rt_view: vk.ImageView,
     depth_image: vk.Image = .null_handle,
@@ -57,6 +78,16 @@ const DestroyedImage = struct {
     depth_view: vk.ImageView = .null_handle,
     framebuffer: vk.Framebuffer,
 };
+
+/// Converts tightly packed 4-byte texels read back from an external image to RGBA8: swaps
+/// B and R for B8G8R8A8-backed formats and forces alpha to 0xff for X formats.
+pub fn fixupExternalReadback(px: []u8, swap_rb: bool, force_opaque: bool) void {
+    var i: usize = 0;
+    while (i + 4 <= px.len) : (i += 4) {
+        if (swap_rb) std.mem.swap(u8, &px[i], &px[i + 2]);
+        if (force_opaque) px[i + 3] = 0xff;
+    }
+}
 
 const DeferredImage = struct {
     img: DestroyedImage,
@@ -223,7 +254,49 @@ fn destroyImageResources(dev: *const device_mod.Device, mem: *memory_mod.MemoryA
     }
     if (img.sample_view != .null_handle) dev.disp.vkDestroyImageView(dev.handle, img.sample_view, null);
     if (img.vk_image != .null_handle) dev.disp.vkDestroyImage(dev.handle, img.vk_image, null);
+    if (img.acquire_semaphore != .null_handle) {
+        dev.disp.vkDestroySemaphore(dev.handle, img.acquire_semaphore, null);
+    }
+    if (img.ext_memory_count > 0) {
+        for (img.ext_memories[0..img.ext_memory_count]) |ext_mem| {
+            if (ext_mem != .null_handle) {
+                dev.disp.vkFreeMemory(dev.handle, ext_mem, null);
+            }
+        }
+    }
     mem.free(img.alloc);
+}
+
+fn dupFdCloexec(fd: i32) Error!i32 {
+    if (builtin.os.tag != .linux) return error.Unsupported;
+    const F_DUPFD_CLOEXEC: i32 = 1030;
+    const rc = std.os.linux.fcntl(fd, F_DUPFD_CLOEXEC, @as(usize, 0));
+    const err = std.os.linux.errno(rc);
+    if (err != .SUCCESS) {
+        return switch (err) {
+            .BADF, .INVAL => error.InvalidArgument,
+            .MFILE, .NFILE, .NOMEM => error.OutOfMemory,
+            else => error.Internal,
+        };
+    }
+    return @intCast(rc);
+}
+
+fn closeFd(fd: i32) void {
+    if (builtin.os.tag != .linux or fd < 0) return;
+    _ = std.os.linux.close(fd);
+}
+
+/// Checks whether two Linux FDs refer to the same underlying DMA-BUF inode.
+fn fdsShareInode(fd_a: i32, fd_b: i32) bool {
+    if (fd_a == fd_b) return true;
+    if (builtin.os.tag != .linux) return false;
+    var st_a: std.os.linux.Statx = undefined;
+    var st_b: std.os.linux.Statx = undefined;
+    const mask = std.os.linux.STATX{ .INO = true };
+    if (std.os.linux.errno(std.os.linux.statx(fd_a, "", std.os.linux.AT.EMPTY_PATH, mask, &st_a)) != .SUCCESS) return false;
+    if (std.os.linux.errno(std.os.linux.statx(fd_b, "", std.os.linux.AT.EMPTY_PATH, mask, &st_b)) != .SUCCESS) return false;
+    return st_a.dev_major == st_b.dev_major and st_a.dev_minor == st_b.dev_minor and st_a.ino == st_b.ino;
 }
 
 /// Argument arrays for vkQueueSubmit, kept across frames so that submitting
@@ -231,17 +304,20 @@ fn destroyImageResources(dev: *const device_mod.Device, mem: *memory_mod.MemoryA
 const SubmitScratch = struct {
     wait_sems: std.ArrayList(vk.Semaphore) = .empty,
     wait_stages: std.ArrayList(vk.Flags) = .empty,
+    signal_sems: std.ArrayList(vk.Semaphore) = .empty,
     pending_surfs: std.ArrayList(*swapchain_mod.Surface) = .empty,
 
     fn clear(self: *SubmitScratch) void {
         self.wait_sems.clearRetainingCapacity();
         self.wait_stages.clearRetainingCapacity();
+        self.signal_sems.clearRetainingCapacity();
         self.pending_surfs.clearRetainingCapacity();
     }
 
     fn deinit(self: *SubmitScratch, gpa: Allocator) void {
         self.wait_sems.deinit(gpa);
         self.wait_stages.deinit(gpa);
+        self.signal_sems.deinit(gpa);
         self.pending_surfs.deinit(gpa);
     }
 };
@@ -347,6 +423,29 @@ pub const Backend = struct {
     batch_had_submit: bool = false,
     deferred_images: std.ArrayList(DeferredImage) = .empty,
     deferred_shaders: std.ArrayList(DeferredShader) = .empty,
+    retired_release_tokens: std.ArrayList(u64) = .empty,
+    /// Release tokens owned by live or deferred-destroy external images that have not reached
+    /// `retired_release_tokens` yet. Invariant:
+    /// `retired_release_tokens.capacity >= retired_release_tokens.items.len + outstanding_release_tokens`,
+    /// so retiring a token is always infallible.
+    outstanding_release_tokens: usize = 0,
+    /// External image IDs sampled in the currently recording command buffer; stamped with the
+    /// submission serial on `submitActiveCommandBuffer` and cleared on `abortBatch`.
+    active_cb_ext_images: std.ArrayList(u32) = .empty,
+    /// External images disposed after the open CB acquired them: their release back to
+    /// VK_QUEUE_FAMILY_FOREIGN_EXT is recorded when that CB is submitted (their VkImage outlives
+    /// the CB, see `deferred_images`).
+    pending_ext_releases: std.ArrayList(struct { vk_image: vk.Image, layout: vk.ImageLayout }) = .empty,
+    /// One-shot external sync_file semaphores waiting to be attached to the next `vkQueueSubmit`.
+    pending_ext_waits: std.ArrayList(struct { id: u32, sem: vk.Semaphore }) = .empty,
+    /// The open CB acquires at least one external image from VK_QUEUE_FAMILY_FOREIGN_EXT (and so
+    /// also releases it back before it is submitted).
+    active_cb_acquires_foreign: bool = false,
+    /// Signaled by the last submission that released external images to the foreign queue
+    /// family, and not yet waited on. The next submission that acquires one waits on it: the
+    /// release's second synchronization scope and the acquire's first one do not apply, so
+    /// without it nothing orders a re-acquire after the previous release on this queue.
+    ext_release_sem: vk.Semaphore = .null_handle,
     device_lost: std.atomic.Value(bool) = .init(false),
     img_layout_undo: std.ArrayList(ImgLayoutUndo) = .empty,
     sc_undo: std.ArrayList(SwapchainUndo) = .empty,
@@ -381,7 +480,7 @@ pub const Backend = struct {
         errdefer inst.deinit(gpa);
 
         var dev = try device_mod.Device.init(gpa, &loader, &inst, opts, caps, diag);
-        errdefer dev.deinit();
+        errdefer dev.deinit(gpa);
 
         const frames_in_flight = caps.frames_in_flight;
 
@@ -448,6 +547,20 @@ pub const Backend = struct {
             }
         }
 
+        // Destroy sync_file semaphores queued for a submit that never happened, unless a live
+        // image still owns them (destroyed with it below).
+        for (self.pending_ext_waits.items) |pw| {
+            const owned_by_live = if (self.images.getOpt(pw.id)) |img| img.acquire_semaphore == pw.sem else false;
+            if (!owned_by_live and pw.sem != .null_handle) {
+                self.dev.disp.vkDestroySemaphore(self.dev.handle, pw.sem, null);
+            }
+        }
+        self.pending_ext_waits.clearRetainingCapacity();
+        if (self.ext_release_sem != .null_handle) {
+            self.dev.disp.vkDestroySemaphore(self.dev.handle, self.ext_release_sem, null);
+            self.ext_release_sem = .null_handle;
+        }
+
         // Destroy all remaining live offscreen images.
         for (self.images.items.items) |*slot| {
             if (slot.*) |img| {
@@ -455,6 +568,10 @@ pub const Backend = struct {
                     destroyImageResources(&self.dev, &self.mem, .{
                         .vk_image = img.vk_image,
                         .alloc = img.alloc,
+                        .ext_memories = img.ext_memories,
+                        .ext_memory_count = img.ext_memory_count,
+                        .acquire_semaphore = img.acquire_semaphore,
+                        .release_token = img.release_token,
                         .sample_view = img.sample_view,
                         .rt_view = img.rt_view,
                         .depth_image = img.depth_image,
@@ -499,6 +616,10 @@ pub const Backend = struct {
         self.drainAllDeferred();
         self.deferred_images.deinit(gpa);
         self.deferred_shaders.deinit(gpa);
+        self.retired_release_tokens.deinit(gpa);
+        self.active_cb_ext_images.deinit(gpa);
+        self.pending_ext_waits.deinit(gpa);
+        self.pending_ext_releases.deinit(gpa);
 
         for (0..self.frames_in_flight) |i| {
             self.slot_store[i].deinit(gpa, &self.dev, &self.mem);
@@ -508,7 +629,7 @@ pub const Backend = struct {
         self.rp_cache.deinit(gpa, &self.dev);
         self.descs.deinit(&self.dev, &self.mem);
         self.mem.deinit();
-        self.dev.deinit();
+        self.dev.deinit(gpa);
         self.inst.deinit(gpa);
         self.loader.close();
         gpa.destroy(self);
@@ -607,8 +728,46 @@ pub const Backend = struct {
         }
     }
 
+    /// Resources disposed while the now-discarded CB was open were given that CB's serial
+    /// (`last_submitted_serial + 1`), which no submit will ever reach. Only earlier submits can
+    /// still use them, so retire them with the last submitted serial instead: otherwise they (and
+    /// an external image's release callback) would wait for an unrelated later submit.
+    fn clampUnsubmittedRetireSerials(self: *Backend) void {
+        for (self.deferred_images.items) |*entry| {
+            entry.retire_serial = @min(entry.retire_serial, self.last_submitted_serial);
+        }
+        for (self.deferred_shaders.items) |*entry| {
+            entry.retire_serial = @min(entry.retire_serial, self.last_submitted_serial);
+        }
+    }
+
     fn currentRetireSerial(self: *const Backend) u64 {
         return if (self.active_cb != null) self.last_submitted_serial + 1 else self.last_submitted_serial;
+    }
+
+    /// Non-blockingly polls all submitted command buffer fences via `vkGetFenceStatus`, advances
+    /// `last_completed_serial`, and reclaims deferred resources whose GPU work has retired.
+    fn pollCompletedSubmissions(self: *Backend, diag: *Diag) Error!void {
+        var any_completed = false;
+        for (self.slot_store[0..self.frames_in_flight]) |*slot| {
+            for (slot.cmd_entries.items) |*entry| {
+                if (!entry.submitted) continue;
+                const st = self.dev.disp.vkGetFenceStatus(self.dev.handle, entry.fence);
+                if (st == .success) {
+                    entry.submitted = false;
+                    entry.submission_serial = 0;
+                    any_completed = true;
+                } else if (st == .error_device_lost) {
+                    self.markDeviceLost();
+                    return loader_mod.check(st, diag, "vkGetFenceStatus");
+                }
+            }
+        }
+        if (any_completed) {
+            self.refreshCompletedSerial();
+            self.reclaimCompletedSharedChunks();
+        }
+        self.reclaimCompletedDeferred();
     }
 
     fn reclaimCompletedDeferred(self: *Backend) void {
@@ -619,6 +778,7 @@ pub const Backend = struct {
                 _ = self.deferred_images.swapRemove(i);
                 self.evictImageViewFromReadySlots(entry.img.sample_view);
                 destroyImageResources(&self.dev, &self.mem, entry.img);
+                self.retireReleaseToken(entry.img.release_token);
             } else {
                 i += 1;
             }
@@ -635,9 +795,19 @@ pub const Backend = struct {
         }
     }
 
+    /// Moves an outstanding release token to `retired_release_tokens`. Capacity for every
+    /// outstanding token is reserved at import time, so this never allocates.
+    fn retireReleaseToken(self: *Backend, token: u64) void {
+        if (token == 0) return;
+        std.debug.assert(self.outstanding_release_tokens > 0);
+        self.outstanding_release_tokens -= 1;
+        self.retired_release_tokens.appendAssumeCapacity(token);
+    }
+
     fn drainAllDeferred(self: *Backend) void {
         for (self.deferred_images.items) |entry| {
             destroyImageResources(&self.dev, &self.mem, entry.img);
+            self.retireReleaseToken(entry.img.release_token);
         }
         self.deferred_images.clearRetainingCapacity();
 
@@ -769,10 +939,39 @@ pub const Backend = struct {
         // occurs between ending the CB and submitting it to the queue.
         const scratch = &self.submit_scratch;
         scratch.clear();
-        const max_waits = self.drawn_surfaces.items.len;
+        const ext_wait_count = self.pending_ext_waits.items.len;
+        // A CB that acquires external images waits for the previous release of them and
+        // signals its own release (see `ext_release_sem`). Every CB that releases also acquired,
+        // so an unwaited release semaphore is always consumed before a new one replaces it.
+        const acquires_foreign = self.active_cb_acquires_foreign;
+        const wait_release = acquires_foreign and self.ext_release_sem != .null_handle;
+        const max_waits = self.drawn_surfaces.items.len + ext_wait_count + @intFromBool(wait_release);
         scratch.wait_sems.ensureTotalCapacity(self.gpa, max_waits) catch return error.OutOfMemory;
         scratch.wait_stages.ensureTotalCapacity(self.gpa, max_waits) catch return error.OutOfMemory;
-        scratch.pending_surfs.ensureTotalCapacity(self.gpa, max_waits) catch return error.OutOfMemory;
+        scratch.signal_sems.ensureTotalCapacity(self.gpa, signal_sems.len + 1) catch return error.OutOfMemory;
+        scratch.pending_surfs.ensureTotalCapacity(self.gpa, self.drawn_surfaces.items.len) catch return error.OutOfMemory;
+
+        std.debug.assert(self.slot_ready[self.frame_index]);
+        const frame = &self.slot_store[self.frame_index];
+        const deferred_sems = ext_wait_count + @intFromBool(wait_release);
+        if (deferred_sems > 0) {
+            frame.deferred_semaphores.ensureUnusedCapacity(self.gpa, deferred_sems) catch return error.OutOfMemory;
+        }
+
+        var release_sem: vk.Semaphore = .null_handle;
+        if (acquires_foreign) {
+            const sem_ci = vk.SemaphoreCreateInfo{};
+            try loader_mod.check(
+                self.dev.disp.vkCreateSemaphore(self.dev.handle, &sem_ci, null, &release_sem),
+                diag,
+                "vkCreateSemaphore(external release)",
+            );
+        }
+        errdefer if (release_sem != .null_handle) self.dev.disp.vkDestroySemaphore(self.dev.handle, release_sem, null);
+        scratch.signal_sems.appendSliceAssumeCapacity(signal_sems);
+        if (release_sem != .null_handle) scratch.signal_sems.appendAssumeCapacity(release_sem);
+
+        self.releaseExternalImages(cb);
 
         const end_res = self.dev.disp.vkEndCommandBuffer(cb);
         self.cb_phase.onEndResult(end_res == .success);
@@ -787,11 +986,25 @@ pub const Backend = struct {
                 scratch.pending_surfs.appendAssumeCapacity(surf);
             }
         }
+        // Wait on any pending external DMA-BUF sync_file semaphores. The wait must block
+        // ALL_COMMANDS: the first synchronization scope of a pipeline barrier does not apply to
+        // the acquire from the foreign queue family it records, so only an all-stage wait orders
+        // that acquire (and its layout transition) after the producer's writes.
+        for (self.pending_ext_waits.items) |pw| {
+            if (pw.sem != .null_handle) {
+                scratch.wait_sems.appendAssumeCapacity(pw.sem);
+                scratch.wait_stages.appendAssumeCapacity(vk.PipelineStage.all_commands_bit);
+            }
+        }
+        // Order this CB's acquires after the previous submission's releases, for the same reason.
+        if (wait_release) {
+            scratch.wait_sems.appendAssumeCapacity(self.ext_release_sem);
+            scratch.wait_stages.appendAssumeCapacity(vk.PipelineStage.all_commands_bit);
+        }
         const wait_sems = scratch.wait_sems.items;
+        const all_signal_sems = scratch.signal_sems.items;
         const wait_stages = scratch.wait_stages.items;
 
-        std.debug.assert(self.slot_ready[self.frame_index]);
-        const frame = &self.slot_store[self.frame_index];
         const entry = &frame.cmd_entries.items[self.active_entry_idx];
         try loader_mod.check(
             self.dev.disp.vkResetFences(self.dev.handle, 1, @ptrCast(&entry.fence)),
@@ -805,8 +1018,8 @@ pub const Backend = struct {
             .pWaitDstStageMask = if (wait_stages.len > 0) wait_stages.ptr else null,
             .commandBufferCount = 1,
             .pCommandBuffers = @ptrCast(&cb),
-            .signalSemaphoreCount = @intCast(signal_sems.len),
-            .pSignalSemaphores = if (signal_sems.len > 0) signal_sems.ptr else null,
+            .signalSemaphoreCount = @intCast(all_signal_sems.len),
+            .pSignalSemaphores = if (all_signal_sems.len > 0) all_signal_sems.ptr else null,
         };
         self.cb_phase.onSubmitAttempt();
         const submit_res = self.dev.disp.vkQueueSubmit(self.dev.graphics_queue, 1, @ptrCast(&submit_info), entry.fence);
@@ -821,8 +1034,38 @@ pub const Backend = struct {
             surf.acquire_wait_pending = false;
         }
 
+        // Now that vkQueueSubmit succeeded, move waited external sync semaphores to frame-deferred
+        // destruction and detach them from any still-live external images.
+        for (self.pending_ext_waits.items) |pw| {
+            if (pw.sem != .null_handle) {
+                frame.deferred_semaphores.appendAssumeCapacity(pw.sem);
+            }
+            if (self.images.getOpt(pw.id)) |img| {
+                if (img.acquire_semaphore == pw.sem) {
+                    img.acquire_semaphore = .null_handle;
+                }
+            }
+        }
+        self.pending_ext_waits.clearRetainingCapacity();
+        if (wait_release) {
+            frame.deferred_semaphores.appendAssumeCapacity(self.ext_release_sem);
+            self.ext_release_sem = .null_handle;
+        }
+        if (release_sem != .null_handle) {
+            std.debug.assert(self.ext_release_sem == .null_handle);
+            self.ext_release_sem = release_sem;
+        }
+        self.active_cb_acquires_foreign = false;
+
         self.last_submitted_serial += 1;
         const serial = self.last_submitted_serial;
+        for (self.active_cb_ext_images.items) |ext_id| {
+            if (self.images.getOpt(ext_id)) |img| {
+                img.last_used_serial = serial;
+                img.used_in_active_cb = false;
+            }
+        }
+        self.active_cb_ext_images.clearRetainingCapacity();
         entry.submitted = true;
         entry.submission_serial = serial;
         frame.cmd_used = @max(frame.cmd_used, self.active_entry_idx + 1);
@@ -931,6 +1174,119 @@ pub const Backend = struct {
             1,
             @ptrCast(&barrier),
         );
+    }
+
+    const ExtOwnershipTransfer = enum { acquire, release };
+
+    fn readStage(layout: vk.ImageLayout) vk.Flags {
+        return switch (layout) {
+            .shader_read_only_optimal => vk.PipelineStage.fragment_shader_bit,
+            .transfer_src_optimal => vk.PipelineStage.transfer_bit,
+            else => vk.PipelineStage.all_commands_bit,
+        };
+    }
+
+    fn readAccess(layout: vk.ImageLayout) vk.Flags {
+        return switch (layout) {
+            .shader_read_only_optimal => vk.Access.shader_read_bit,
+            .transfer_src_optimal => vk.Access.transfer_read_bit,
+            else => vk.Access.memory_read_bit,
+        };
+    }
+
+    /// Records a queue family ownership transfer of an external image between
+    /// VK_QUEUE_FAMILY_FOREIGN_EXT (in GENERAL) and the graphics queue family (in a read layout).
+    /// The barrier's first synchronization scope does not apply to an acquire, nor its second
+    /// scope to a release, so those stage masks are ALL_COMMANDS. An acquire is ordered by
+    /// semaphore waits at ALL_COMMANDS instead: the producer's sync_file and the previous
+    /// submission's release (`ext_release_sem`).
+    fn cmdExternalOwnershipBarrier(
+        self: *Backend,
+        cb: vk.CommandBuffer,
+        vk_img: vk.Image,
+        read_layout: vk.ImageLayout,
+        transfer: ExtOwnershipTransfer,
+    ) void {
+        const foreign = vk.QUEUE_FAMILY_FOREIGN_EXT;
+        const graphics = self.dev.graphics_queue_family;
+        const acquire = transfer == .acquire;
+        const barrier = vk.ImageMemoryBarrier{
+            .srcAccessMask = 0,
+            .dstAccessMask = if (acquire) readAccess(read_layout) else 0,
+            .oldLayout = if (acquire) .general else read_layout,
+            .newLayout = if (acquire) read_layout else .general,
+            .srcQueueFamilyIndex = if (acquire) foreign else graphics,
+            .dstQueueFamilyIndex = if (acquire) graphics else foreign,
+            .image = vk_img,
+            .subresourceRange = .{
+                .aspectMask = vk.ImageAspect.color_bit,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        self.dev.disp.vkCmdPipelineBarrier(
+            cb,
+            if (acquire) vk.PipelineStage.all_commands_bit else readStage(read_layout),
+            if (acquire) readStage(read_layout) else vk.PipelineStage.all_commands_bit,
+            0,
+            0,
+            null,
+            0,
+            null,
+            1,
+            @ptrCast(&barrier),
+        );
+    }
+
+    /// Makes external image `id` readable in `layout` by the recording command buffer `cb`.
+    ///
+    /// At command-buffer boundaries an external image is owned by VK_QUEUE_FAMILY_FOREIGN_EXT in
+    /// GENERAL, the layout producers and consumers of DMA-BUFs share. Its first use in a CB
+    /// acquires it from there, later uses in the same CB transition between read layouts, and
+    /// `releaseExternalImages` hands it back before the CB is submitted, so an aborted CB leaves
+    /// nothing to undo. The caller reserves one slot in `active_cb_ext_images` and
+    /// `pending_ext_waits`.
+    fn useExternalImage(self: *Backend, cb: vk.CommandBuffer, id: u32, img: *Image, layout: vk.ImageLayout) void {
+        std.debug.assert(img.is_external);
+        if (!img.used_in_active_cb) {
+            img.used_in_active_cb = true;
+            self.active_cb_ext_images.appendAssumeCapacity(id);
+        }
+        if (img.needs_foreign_acquire) {
+            self.cmdExternalOwnershipBarrier(cb, img.vk_image, layout, .acquire);
+            img.needs_foreign_acquire = false;
+            self.active_cb_acquires_foreign = true;
+        } else if (img.layout != layout) {
+            self.cmdTransitionImage(cb, img.vk_image, img.layout, layout, false);
+        }
+        img.layout = layout;
+
+        // The producer's sync_file is waited on (once) by the submit of this CB.
+        if (img.acquire_semaphore != .null_handle) {
+            for (self.pending_ext_waits.items) |pw| {
+                if (pw.sem == img.acquire_semaphore) return;
+            }
+            self.pending_ext_waits.appendAssumeCapacity(.{ .id = id, .sem = img.acquire_semaphore });
+        }
+    }
+
+    /// Records the release of every external image the recording CB acquired back to
+    /// VK_QUEUE_FAMILY_FOREIGN_EXT in GENERAL, so the producer gets it back in the layout it
+    /// expects whatever happens next.
+    fn releaseExternalImages(self: *Backend, cb: vk.CommandBuffer) void {
+        for (self.active_cb_ext_images.items) |ext_id| {
+            const img = self.images.getOpt(ext_id) orelse continue;
+            if (!img.is_external or img.needs_foreign_acquire) continue;
+            self.cmdExternalOwnershipBarrier(cb, img.vk_image, img.layout, .release);
+            img.layout = .general;
+            img.needs_foreign_acquire = true;
+        }
+        for (self.pending_ext_releases.items) |r| {
+            self.cmdExternalOwnershipBarrier(cb, r.vk_image, r.layout, .release);
+        }
+        self.pending_ext_releases.clearRetainingCapacity();
     }
 
     fn cmdTransferWriteBarrier(self: *Backend, cb: vk.CommandBuffer, vk_img: vk.Image) void {
@@ -1141,6 +1497,7 @@ pub const Backend = struct {
             .format = img.format,
             .is_screen = img.is_screen,
             .surface_handle = img.surface_handle,
+            .is_external = img.is_external,
         };
     }
 
@@ -1235,6 +1592,7 @@ pub const Backend = struct {
                     }
                     self.active_cb = null;
                 }
+                self.clampUnsubmittedRetireSerials();
             },
             .leave_pending_and_lose_device => {
                 self.markDeviceLost();
@@ -1262,6 +1620,28 @@ pub const Backend = struct {
             }
         }
         self.img_layout_undo.clearRetainingCapacity();
+
+        // The discarded CB never acquired anything, so external images it used are still owned
+        // by the foreign queue family in GENERAL. Release any orphaned wait semaphores
+        // (still-live external images retain their `acquire_semaphore`).
+        for (self.active_cb_ext_images.items) |ext_id| {
+            if (self.images.getOpt(ext_id)) |img| {
+                if (!img.is_external) continue;
+                img.used_in_active_cb = false;
+                img.layout = .general;
+                img.needs_foreign_acquire = true;
+            }
+        }
+        self.active_cb_ext_images.clearRetainingCapacity();
+        self.pending_ext_releases.clearRetainingCapacity();
+        self.active_cb_acquires_foreign = false;
+        for (self.pending_ext_waits.items) |pw| {
+            const owned_by_live = if (self.images.getOpt(pw.id)) |img| img.acquire_semaphore == pw.sem else false;
+            if (!owned_by_live and pw.sem != .null_handle) {
+                self.dev.disp.vkDestroySemaphore(self.dev.handle, pw.sem, null);
+            }
+        }
+        self.pending_ext_waits.clearRetainingCapacity();
 
         // Roll back swapchain-image bookkeeping (layout, cleared, drawn) changed by the
         // discarded commands.
@@ -1839,6 +2219,11 @@ pub const Backend = struct {
             // images in case of rollback) before removing ownership so an OOM leaves the image
             // handle intact and never resets descriptor pools used by an open CB.
             self.deferred_images.ensureUnusedCapacity(self.gpa, self.batch_new_images + 1) catch return error.OutOfMemory;
+            // Release-token capacity was reserved when the external image was imported
+            // (see `outstanding_release_tokens`).
+            if (img_ptr.is_external and img_ptr.used_in_active_cb and !img_ptr.needs_foreign_acquire) {
+                self.pending_ext_releases.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            }
         }
         if (self.in_render_pass and self.current_dst_id == id) {
             self.endRenderPass();
@@ -1853,10 +2238,49 @@ pub const Backend = struct {
                 }
             }
             self.markAllDescsDirty();
+
+            // If this external image's acquire_semaphore is already queued for the open CB's
+            // upcoming vkQueueSubmit, ownership of that semaphore stays with `pending_ext_waits`
+            // so `destroyImageResources` does not double-destroy it.
+            var sem_to_destroy = img.acquire_semaphore;
+            if (sem_to_destroy != .null_handle) {
+                for (self.pending_ext_waits.items) |pw| {
+                    if (pw.id == id and pw.sem == sem_to_destroy) {
+                        sem_to_destroy = .null_handle;
+                        break;
+                    }
+                }
+            }
+
+            // The open CB acquired this image: record its release back to the producer when the
+            // CB is submitted (the VkImage stays alive until then, see `deferred_images`).
+            if (img.is_external and img.used_in_active_cb and !img.needs_foreign_acquire) {
+                self.pending_ext_releases.appendAssumeCapacity(.{ .vk_image = img.vk_image, .layout = img.layout });
+            }
+            // Its id may be reused before that submit (the C ABI allows it within a batch), so
+            // the open CB must stop tracking it by id.
+            if (img.is_external and img.used_in_active_cb) {
+                for (self.active_cb_ext_images.items, 0..) |ext_id, idx| {
+                    if (ext_id == id) {
+                        _ = self.active_cb_ext_images.swapRemove(idx);
+                        break;
+                    }
+                }
+            }
+
+            const retire_serial: u64 = if (img.is_external)
+                (if (img.used_in_active_cb) self.last_submitted_serial + 1 else img.last_used_serial)
+            else
+                self.currentRetireSerial();
+
             self.deferred_images.appendAssumeCapacity(.{
                 .img = .{
                     .vk_image = img.vk_image,
                     .alloc = img.alloc,
+                    .ext_memories = img.ext_memories,
+                    .ext_memory_count = img.ext_memory_count,
+                    .acquire_semaphore = sem_to_destroy,
+                    .release_token = img.release_token,
                     .sample_view = img.sample_view,
                     .rt_view = img.rt_view,
                     .depth_image = img.depth_image,
@@ -1864,7 +2288,7 @@ pub const Backend = struct {
                     .depth_view = img.depth_view,
                     .framebuffer = img.framebuffer,
                 },
-                .retire_serial = self.currentRetireSerial(),
+                .retire_serial = retire_serial,
             });
         }
     }
@@ -1939,6 +2363,10 @@ pub const Backend = struct {
         const img = try self.images.get(id);
         if (img.is_screen) {
             diag.set("vulkan: cannot writePixels to a screen image");
+            return error.InvalidArgument;
+        }
+        if (img.is_external) {
+            diag.set("vulkan: cannot writePixels to a read-only external DMA-BUF image");
             return error.InvalidArgument;
         }
         const bpp: u32 = img.format.bytesPerPixel();
@@ -2127,6 +2555,10 @@ pub const Backend = struct {
             diag.print("vulkan: drawTriangles unknown dst image {d}", .{dc.dst});
             return error.UnknownHandle;
         };
+        if (dst.is_external) {
+            diag.set("vulkan: cannot draw into a read-only external DMA-BUF image");
+            return error.InvalidArgument;
+        }
         const shader = self.shaders.get(dc.shader) catch {
             diag.print("vulkan: drawTriangles unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
@@ -2152,7 +2584,7 @@ pub const Backend = struct {
             }
             src_imgs[i] = s;
             src_views[i] = s.sample_view;
-            if (s.layout != .shader_read_only_optimal or (self.in_render_pass and self.current_dst_id == src_id)) {
+            if (s.layout != .shader_read_only_optimal or s.needs_foreign_acquire or (self.in_render_pass and self.current_dst_id == src_id)) {
                 need_src_barrier = true;
             }
         }
@@ -2181,9 +2613,11 @@ pub const Backend = struct {
         // has completed before acquiring a swapchain image or allocating upload memory.
         const frame = try self.readySlot(diag);
 
-        // Reserve undo-log and drawn-surface slots before acquiring or transitioning anything
+        // Reserve undo-log, external-image tracking, and drawn-surface slots before acquiring or transitioning anything
         // (up to 2 per source image + 1 destination color + 1 destination depth; 1 swapchain image).
         self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 2) catch return error.OutOfMemory;
+        self.active_cb_ext_images.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
+        self.pending_ext_waits.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
         self.sc_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         self.drawn_surfaces.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
 
@@ -2226,6 +2660,8 @@ pub const Backend = struct {
             for (src_imgs, 0..) |src_opt, i| {
                 const s = src_opt orelse continue;
                 const src_id = dc.srcs[i];
+                if (s.is_external) continue; // see below
+
                 if (s.layout == .undefined) {
                     try self.cmdClearUndefinedImage(cb, src_id, s);
                 }
@@ -2235,6 +2671,16 @@ pub const Backend = struct {
                     s.layout = .shader_read_only_optimal;
                 }
             }
+        }
+
+        // Acquire or transition external source images and track them in this CB, so their
+        // GPU-completion serial, release, and any one-shot sync_file wait are bound to
+        // `submitActiveCommandBuffer`. Outside a render pass: `need_src_barrier` ended it.
+        for (src_imgs, 0..) |src_opt, i| {
+            const s = src_opt orelse continue;
+            if (!s.is_external) continue;
+            if (s.used_in_active_cb and !s.needs_foreign_acquire and s.layout == .shader_read_only_optimal) continue;
+            self.useExternalImage(cb, dc.srcs[i], s, .shader_read_only_optimal);
         }
 
         // Begin render pass if not already active on `dst`.
@@ -2578,6 +3024,14 @@ pub const Backend = struct {
             diag.set("vulkan: cannot readPixels from a screen image");
             return error.InvalidArgument;
         }
+        if (img.is_external and !img.supports_transfer_src) {
+            diag.set("vulkan: external DMA-BUF image does not support TRANSFER_SRC readback");
+            return error.Unsupported;
+        }
+        // vkCmdCopyImageToBuffer copies raw texel bytes; the view swizzle that fixes BGRA order
+        // and X-byte alpha for sampling does not apply, so fix those up on the CPU below.
+        const fix_swap_rb = img.readback_swap_rb;
+        const fix_force_opaque = img.readback_force_opaque;
         const bpp: u32 = img.format.bytesPerPixel();
         const copy_align = @max(@max(self.dev.props.limits.optimalBufferCopyOffsetAlignment, bpp), 4);
 
@@ -2605,13 +3059,19 @@ pub const Backend = struct {
         defer self.readback.release(&rb, &self.dev, &self.mem, self.readback_in_flight);
 
         const cb = try self.ensureRecording(diag);
-        if (img.layout == .undefined) {
-            try self.cmdClearUndefinedImage(cb, id, img);
-        }
-        if (img.layout != .transfer_src_optimal) {
-            try self.recordImgLayoutUndo(id, img.layout, false);
-            self.cmdTransitionImage(cb, img.vk_image, img.layout, .transfer_src_optimal, false);
-            img.layout = .transfer_src_optimal;
+        if (img.is_external) {
+            self.active_cb_ext_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            self.pending_ext_waits.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            self.useExternalImage(cb, id, img, .transfer_src_optimal);
+        } else {
+            if (img.layout == .undefined) {
+                try self.cmdClearUndefinedImage(cb, id, img);
+            }
+            if (img.layout != .transfer_src_optimal) {
+                try self.recordImgLayoutUndo(id, img.layout, false);
+                self.cmdTransitionImage(cb, img.vk_image, img.layout, .transfer_src_optimal, false);
+                img.layout = .transfer_src_optimal;
+            }
         }
 
         self.readback_offsets.resize(self.gpa, regions.len) catch return error.OutOfMemory;
@@ -2706,6 +3166,9 @@ pub const Backend = struct {
             const off: usize = @intCast(offsets[i]);
             const len: usize = @intCast(r.dst_len);
             @memcpy(dst_ptr[0..len], mapped[off .. off + len]);
+            if (fix_swap_rb or fix_force_opaque) {
+                fixupExternalReadback(dst_ptr[0..len], fix_swap_rb, fix_force_opaque);
+            }
         }
     }
 
@@ -2871,5 +3334,317 @@ pub const Backend = struct {
             .binds_skipped = self.binds_skipped,
             .uploaded_bytes = self.uploaded_bytes,
         };
+    }
+
+    pub fn vulkanDRMInfo(
+        self: *const Backend,
+        out_info: *abi.VulkanDRMInfo,
+        out_mods: ?[]abi.VulkanDRMModifier,
+    ) void {
+        const available = self.dev.supportsDMABufImport();
+        out_info.* = .{
+            .struct_size = @sizeOf(abi.VulkanDRMInfo),
+            .available = @intFromBool(available),
+            .has_render = @intFromBool(self.dev.drm_has_render),
+            .modifier_count = @intCast(self.dev.drm_modifiers.len),
+            .render_major = self.dev.drm_render_major,
+            .render_minor = self.dev.drm_render_minor,
+        };
+        if (out_mods) |dst| {
+            const n = @min(dst.len, self.dev.drm_modifiers.len);
+            for (self.dev.drm_modifiers[0..n], 0..) |m, idx| {
+                dst[idx] = .{
+                    .fourcc = m.fourcc,
+                    .reserved = 0,
+                    .modifier = m.modifier,
+                };
+            }
+        }
+    }
+
+    pub fn importDMABufImage(
+        self: *Backend,
+        id: u32,
+        desc: *const abi.DMABufDesc,
+        release_token: u64,
+        diag: *Diag,
+    ) Error!void {
+        if (id == 0) {
+            diag.set("vulkan: image id must not be 0");
+            return error.InvalidArgument;
+        }
+        if (self.images.contains(id)) {
+            diag.print("vulkan: duplicate image id {d}", .{id});
+            return error.DuplicateHandle;
+        }
+        if (!self.dev.supportsDMABufImport()) {
+            diag.set("vulkan: DMA-BUF external memory import extensions are not supported");
+            return error.Unsupported;
+        }
+
+        const mapping = try device_mod.validateDMABufDesc(desc, self.dev.max_image_size, diag);
+        const plane_count: usize = desc.plane_count;
+        const modifier = desc.planes[0].modifier;
+
+        if (desc.sync_file_fd >= 0 and !self.dev.has_external_semaphore_fd) {
+            diag.set("vulkan: VK_KHR_external_semaphore_fd is not supported for sync_file import");
+            return error.Unsupported;
+        }
+
+        // The modifier must be one this device can import for the format (see Device.init), with
+        // the plane count it defines and within its size limits.
+        const mod_entry = self.dev.lookupModifierFeatures(desc.fourcc, modifier) orelse {
+            diag.print("vulkan: DMA-BUF modifier 0x{x} is not importable for fourcc 0x{x:0>8}", .{
+                modifier,
+                desc.fourcc,
+            });
+            return error.Unsupported;
+        };
+        if (mod_entry.plane_count != desc.plane_count) {
+            diag.print("vulkan: DMA-BUF modifier 0x{x} needs {d} planes, got {d}", .{
+                modifier,
+                mod_entry.plane_count,
+                desc.plane_count,
+            });
+            return error.InvalidArgument;
+        }
+        if (desc.width > mod_entry.max_width or desc.height > mod_entry.max_height) {
+            diag.print("vulkan: DMA-BUF {d}x{d} exceeds {d}x{d} for modifier 0x{x}", .{
+                desc.width,
+                desc.height,
+                mod_entry.max_width,
+                mod_entry.max_height,
+                modifier,
+            });
+            return error.InvalidArgument;
+        }
+
+        // All planes must live in one DMA-BUF object. The supported fourccs are single-plane
+        // formats, so extra memory planes are modifier planes (e.g. compression metadata), which
+        // cannot be bound as disjoint format planes.
+        for (desc.planes[1..plane_count]) |p| {
+            if (!fdsShareInode(desc.planes[0].fd, p.fd)) {
+                diag.set("vulkan: DMA-BUF planes in separate buffer objects (disjoint) are not supported");
+                return error.Unsupported;
+            }
+        }
+
+        // Readback (TRANSFER_SRC) is only added where the device allows it at this size.
+        const supports_transfer_src = mod_entry.supportsTransferSrc(desc.width, desc.height);
+        var usage: vk.Flags = vk.ImageUsage.sampled_bit;
+        if (supports_transfer_src) {
+            usage |= vk.ImageUsage.transfer_src_bit;
+        }
+
+        // 1. Create external VkImage with the producer's explicit plane layout.
+        const ext_mem_ci = vk.ExternalMemoryImageCreateInfo{
+            .handleTypes = vk.ExternalMemoryHandleType.dma_buf_bit_ext,
+        };
+        var plane_layouts: [abi.dmabuf_max_planes]vk.SubresourceLayout = @splat(.{});
+        for (desc.planes[0..plane_count], 0..) |p, idx| {
+            plane_layouts[idx] = .{
+                .offset = p.offset,
+                .size = 0,
+                .rowPitch = p.stride,
+                .arrayPitch = 0,
+                .depthPitch = 0,
+            };
+        }
+        const drm_mod_ci = vk.ImageDrmFormatModifierExplicitCreateInfoEXT{
+            .pNext = &ext_mem_ci,
+            .drmFormatModifier = modifier,
+            .drmFormatModifierPlaneCount = desc.plane_count,
+            .pPlaneLayouts = &plane_layouts,
+        };
+        const img_ci = vk.ImageCreateInfo{
+            .pNext = @ptrCast(&drm_mod_ci),
+            .flags = 0,
+            .imageType = .@"2d",
+            .format = mapping.vk_format,
+            .extent = .{ .width = desc.width, .height = desc.height, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = 1,
+            .samples = vk.SampleCount.@"1_bit",
+            .tiling = .drm_format_modifier_ext,
+            .usage = usage,
+            .sharingMode = .exclusive,
+            .initialLayout = .undefined,
+        };
+
+        var vk_img: vk.Image = .null_handle;
+        try loader_mod.check(
+            self.dev.disp.vkCreateImage(self.dev.handle, &img_ci, null, &vk_img),
+            diag,
+            "vkCreateImage(dmabuf)",
+        );
+        errdefer self.dev.disp.vkDestroyImage(self.dev.handle, vk_img, null);
+
+        // 2. Import the DMA-BUF as one dedicated VkDeviceMemory.
+        var req: vk.MemoryRequirements = undefined;
+        self.dev.disp.vkGetImageMemoryRequirements(self.dev.handle, vk_img, &req);
+
+        var fd_props = vk.MemoryFdPropertiesKHR{};
+        try loader_mod.check(
+            self.dev.disp.vkGetMemoryFdPropertiesKHR.?(self.dev.handle, vk.ExternalMemoryHandleType.dma_buf_bit_ext, desc.planes[0].fd, &fd_props),
+            diag,
+            "vkGetMemoryFdPropertiesKHR(dmabuf)",
+        );
+
+        const type_bits = req.memoryTypeBits & fd_props.memoryTypeBits;
+        const mem_type = memory_mod.findMemoryType(
+            &self.dev.mem_props,
+            type_bits,
+            0,
+            vk.MemoryProperty.device_local_bit,
+        ) orelse {
+            diag.print("vulkan: no compatible memory type for DMA-BUF (img=0x{x}, fd=0x{x})", .{
+                req.memoryTypeBits,
+                fd_props.memoryTypeBits,
+            });
+            return error.Unsupported;
+        };
+
+        // Duplicate caller's FD so caller retains ownership of its FD; Vulkan takes ownership
+        // of `dup_fd` ONLY if `vkAllocateMemory` returns VK_SUCCESS.
+        const dup_fd = try dupFdCloexec(desc.planes[0].fd);
+        var fd_owned_by_vk = false;
+        errdefer if (!fd_owned_by_vk) closeFd(dup_fd);
+
+        const dedicated = vk.MemoryDedicatedAllocateInfo{ .image = vk_img };
+        const import_fd = vk.ImportMemoryFdInfoKHR{
+            .pNext = @ptrCast(&dedicated),
+            .handleType = vk.ExternalMemoryHandleType.dma_buf_bit_ext,
+            .fd = dup_fd,
+        };
+        const alloc_info = vk.MemoryAllocateInfo{
+            .pNext = @ptrCast(&import_fd),
+            .allocationSize = req.size,
+            .memoryTypeIndex = mem_type,
+        };
+
+        var dev_mem: vk.DeviceMemory = .null_handle;
+        try loader_mod.check(
+            self.dev.disp.vkAllocateMemory(self.dev.handle, &alloc_info, null, &dev_mem),
+            diag,
+            "vkAllocateMemory(dmabuf)",
+        );
+        fd_owned_by_vk = true;
+        errdefer self.dev.disp.vkFreeMemory(self.dev.handle, dev_mem, null);
+        var ext_memories: [abi.dmabuf_max_planes]vk.DeviceMemory = @splat(.null_handle);
+        ext_memories[0] = dev_mem;
+        const mem_count: usize = 1;
+
+        // 3. Bind imported memory to VkImage (plane offsets are part of the explicit layout).
+        try loader_mod.check(
+            self.dev.disp.vkBindImageMemory(self.dev.handle, vk_img, dev_mem, 0),
+            diag,
+            "vkBindImageMemory(dmabuf)",
+        );
+
+        // 4. Create sampled VkImageView (force alpha = 1.0 for XRGB8888 / XBGR8888).
+        const sample_view_ci = vk.ImageViewCreateInfo{
+            .image = vk_img,
+            .viewType = .@"2d",
+            .format = mapping.vk_format,
+            .components = if (mapping.opaque_alpha)
+                .{ .r = .r, .g = .g, .b = .b, .a = .one }
+            else
+                .{},
+            .subresourceRange = .{
+                .aspectMask = vk.ImageAspect.color_bit,
+                .baseMipLevel = 0,
+                .levelCount = 1,
+                .baseArrayLayer = 0,
+                .layerCount = 1,
+            },
+        };
+        var sample_view: vk.ImageView = .null_handle;
+        try loader_mod.check(
+            self.dev.disp.vkCreateImageView(self.dev.handle, &sample_view_ci, null, &sample_view),
+            diag,
+            "vkCreateImageView(dmabuf)",
+        );
+        errdefer self.dev.disp.vkDestroyImageView(self.dev.handle, sample_view, null);
+
+        // 5. Optional sync_file import via VK_KHR_external_semaphore_fd (temporary payload).
+        var acquire_sem: vk.Semaphore = .null_handle;
+        errdefer if (acquire_sem != .null_handle) self.dev.disp.vkDestroySemaphore(self.dev.handle, acquire_sem, null);
+
+        if (desc.sync_file_fd >= 0) {
+            const sem_ci = vk.SemaphoreCreateInfo{};
+            try loader_mod.check(
+                self.dev.disp.vkCreateSemaphore(self.dev.handle, &sem_ci, null, &acquire_sem),
+                diag,
+                "vkCreateSemaphore(sync_file)",
+            );
+            const dup_sync_fd = try dupFdCloexec(desc.sync_file_fd);
+            var sync_fd_owned = false;
+            errdefer if (!sync_fd_owned) closeFd(dup_sync_fd);
+
+            const import_sem_info = vk.ImportSemaphoreFdInfoKHR{
+                .semaphore = acquire_sem,
+                .flags = vk.SemaphoreImport.temporary_bit,
+                .handleType = vk.ExternalSemaphoreHandleType.sync_fd_bit,
+                .fd = dup_sync_fd,
+            };
+            try loader_mod.check(
+                self.dev.disp.vkImportSemaphoreFdKHR.?(self.dev.handle, &import_sem_info),
+                diag,
+                "vkImportSemaphoreFdKHR(sync_file)",
+            );
+            sync_fd_owned = true;
+        }
+
+        // Pre-reserve deferred destruction capacity so disposal is infallible, and room in
+        // `retired_release_tokens` for every outstanding token plus this one so retiring is too.
+        self.deferred_images.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        if (release_token != 0) {
+            self.retired_release_tokens.ensureUnusedCapacity(self.gpa, self.outstanding_release_tokens + 1) catch return error.OutOfMemory;
+        }
+
+        try self.images.put(self.gpa, id, .{
+            .width = desc.width,
+            .height = desc.height,
+            .internal_width = desc.width,
+            .internal_height = desc.height,
+            .format = .rgba8,
+            .vk_format = mapping.vk_format,
+            .has_depth = false,
+            .is_screen = false,
+            .is_external = true,
+            .supports_transfer_src = supports_transfer_src,
+            .readback_swap_rb = mapping.vk_format == .b8g8r8a8_unorm,
+            .readback_force_opaque = mapping.opaque_alpha,
+            .needs_foreign_acquire = true,
+            .used_in_active_cb = false,
+            .last_used_serial = 0,
+            .release_token = release_token,
+            .surface_handle = 0,
+            .vk_image = vk_img,
+            .ext_memories = ext_memories,
+            .ext_memory_count = @intCast(mem_count),
+            .acquire_semaphore = acquire_sem,
+            .sample_view = sample_view,
+            .rt_view = sample_view,
+            // Owned by the producer's (foreign) queue family in GENERAL until a CB acquires it;
+            // see `useExternalImage`.
+            .layout = .general,
+            .depth_layout = .undefined,
+        });
+        if (release_token != 0) self.outstanding_release_tokens += 1;
+    }
+
+    pub fn pollRetiredExternalImages(
+        self: *Backend,
+        out_tokens: []u64,
+        diag: *Diag,
+    ) Error!u32 {
+        try self.pollCompletedSubmissions(diag);
+        const n = @min(out_tokens.len, self.retired_release_tokens.items.len);
+        if (n == 0) return 0;
+        const start = self.retired_release_tokens.items.len - n;
+        @memcpy(out_tokens[0..n], self.retired_release_tokens.items[start..]);
+        self.retired_release_tokens.shrinkRetainingCapacity(start);
+        return @intCast(n);
     }
 };

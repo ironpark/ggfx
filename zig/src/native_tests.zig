@@ -28,6 +28,7 @@ test {
         // Pulls in com/dxgi/d3d12/descriptors/upload/swapchain/pipeline via its test block.
         _ = @import("dx12/backend.zig");
     } else if (winapi_types_compile) {
+        _ = @import("dx12/dcomp.zig");
         _ = @import("dx12/descriptors.zig");
         _ = @import("dx12/upload.zig");
         _ = @import("dx12/pipeline.zig");

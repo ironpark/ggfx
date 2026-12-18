@@ -76,12 +76,10 @@ type Image struct {
 	touched                touchedSet
 }
 
-var nextImageID = 1
+var nextImageID atomic.Int64
 
 func genNextImageID() int {
-	id := nextImageID
-	nextImageID++
-	return id
+	return int(nextImageID.Add(1))
 }
 
 // markFailed demotes i to proxyFailed after its driver image could not be created (or its

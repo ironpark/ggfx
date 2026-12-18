@@ -85,6 +85,9 @@ func DrawExternallyMulti(dsts []*Image, f func(g graphicsdriver.Graphics, target
 		if dst.format != graphicsdriver.PixelFormatRGBA8 {
 			return errors.New("render: DrawExternally draws to an RGBA image alone")
 		}
+		if dst.external {
+			return errors.New("render: DrawExternally cannot draw into an external DMA-BUF image")
+		}
 	}
 
 	// Lock destinations in strictly ascending Image.id order to match Image.DrawQuads and prevent

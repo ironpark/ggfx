@@ -378,3 +378,32 @@ CHECK_OFF(GgfxCmdClearDepth, hdr, 0);
 CHECK_OFF(GgfxCmdClearDepth, image_id, 8);
 CHECK_OFF(GgfxCmdClearDepth, depth, 12);
 CHECK_OFF(GgfxCmdClearDepth, rect, 16);
+
+CHECK_SIZE(GgfxDMABufPlane, 24);
+CHECK_OFF(GgfxDMABufPlane, fd, 0);
+CHECK_OFF(GgfxDMABufPlane, stride, 4);
+CHECK_OFF(GgfxDMABufPlane, offset, 8);
+CHECK_OFF(GgfxDMABufPlane, reserved, 12);
+CHECK_OFF(GgfxDMABufPlane, modifier, 16);
+
+CHECK_SIZE(GgfxDMABufDesc, 120);
+CHECK_OFF(GgfxDMABufDesc, struct_size, 0);
+CHECK_OFF(GgfxDMABufDesc, width, 4);
+CHECK_OFF(GgfxDMABufDesc, height, 8);
+CHECK_OFF(GgfxDMABufDesc, fourcc, 12);
+CHECK_OFF(GgfxDMABufDesc, sync_file_fd, 16);
+CHECK_OFF(GgfxDMABufDesc, plane_count, 20);
+CHECK_OFF(GgfxDMABufDesc, planes, 24);
+
+CHECK_SIZE(GgfxVulkanDRMModifier, 16);
+CHECK_OFF(GgfxVulkanDRMModifier, fourcc, 0);
+CHECK_OFF(GgfxVulkanDRMModifier, reserved, 4);
+CHECK_OFF(GgfxVulkanDRMModifier, modifier, 8);
+
+CHECK_SIZE(GgfxVulkanDRMInfo, 32);
+CHECK_OFF(GgfxVulkanDRMInfo, struct_size, 0);
+CHECK_OFF(GgfxVulkanDRMInfo, available, 4);
+CHECK_OFF(GgfxVulkanDRMInfo, has_render, 8);
+CHECK_OFF(GgfxVulkanDRMInfo, modifier_count, 12);
+CHECK_OFF(GgfxVulkanDRMInfo, render_major, 16);
+CHECK_OFF(GgfxVulkanDRMInfo, render_minor, 24);

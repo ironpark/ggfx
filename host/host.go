@@ -86,8 +86,9 @@ type Options struct {
 	// says.
 	//
 	// In SingleThread mode every operation that executes graphics commands—including [BeginFrame],
-	// [Flush], [Trim], [Terminate], [Surface.DisposeSync], and [ggfx.Image] pixel reads
-	// ([ggfx.Image.At], [ggfx.Image.RGBA64At], [ggfx.Image.ReadPixels])—must be called on the
+	// [Flush], [Trim], [Terminate], [Surface.DisposeSync], [ggfx.NewExternalDMABufImage], and
+	// [ggfx.Image] pixel reads ([ggfx.Image.At], [ggfx.Image.RGBA64At], [ggfx.Image.ReadPixels])—
+	// must be called on the
 	// renderer's thread (on desktop OpenGL, the OS thread that holds the drawing context; Terminate
 	// makes the context current on the calling thread to release it).
 	SingleThread bool

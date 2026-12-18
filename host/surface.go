@@ -115,8 +115,9 @@ type Surface struct {
 }
 
 // NewSurface makes a surface for target. transparent asks for a surface that composites with
-// what is behind it; DirectX returns an error for one. NewSurface is called on the main thread,
-// after [Init].
+// what is behind it. The Go DirectX driver returns an error for one; the Zig DirectX 12 driver
+// makes one only for a window with WS_EX_NOREDIRECTIONBITMAP, through DirectComposition, and
+// returns an error otherwise. NewSurface is called on the main thread, after [Init].
 func NewSurface(target SurfaceTarget, transparent bool) (*Surface, error) {
 	if target == nil {
 		return nil, errors.New("host: target must not be nil")
@@ -197,20 +198,79 @@ func (s *Surface) SupportsLoops() bool { return s.surface.SupportsLoops() }
 // the current frame. Returns false when s does not support native loops.
 func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(loops) }
 
-// SupportsUnderlay reports whether s supports dynamic backing opacity and
-// synchronized main-thread presentation hooks for hole-punch native child views.
+// SupportsUnderlay reports whether s supports dynamic backing opacity (SetOpaque)
+// for hole-punch native child views. It does not promise SyncNextPresent: on
+// Metal, SyncNextPresent aligns a sibling view with the next present; on Windows
+// DirectComposition it always returns false, and underlay content is positioned
+// with CreateUnderlayVisual, SetUnderlayVisualBounds and CommitDComp instead.
+// Callers must check SyncNextPresent's result.
 func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() }
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole
-// for native underlay views behind s; true restores opaque compositing). The change
-// takes effect atomically with the next present.
+// for native underlay views behind s; true restores opaque compositing). On Metal
+// the change lands in the same transaction as the next present. On DirectX 12
+// DirectComposition it applies from the next frame drawn to s after the call, so a
+// frame already drawn but not yet presented keeps the old mode; the swapchain is
+// recreated and committed just before that frame's present, not in the same
+// transaction, so the window may briefly show the new swapchain before its first frame.
 func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 
 // SyncNextPresent registers a one-shot hook fn to run on the main thread inside
 // s's next presentation transaction (e.g. aligning a sibling WKWebView frame with
-// the newly presented hole). Returns false when s does not support synchronized
-// underlay presentation.
+// the newly presented hole). Returns false, without running fn, when s does not
+// support synchronized underlay presentation; that includes every Windows
+// DirectComposition surface, even when SupportsUnderlay reports true.
 func (s *Surface) SyncNextPresent(fn func()) bool { return s.surface.SyncNextPresent(fn) }
+
+// DCompDevice returns the Windows DirectComposition IDCompositionDevice pointer backing s,
+// or 0 on platforms or drivers without DirectComposition underlay support. The pointer is
+// borrowed: it is not AddRef'd and becomes invalid once s is disposed.
+func (s *Surface) DCompDevice() uintptr {
+	if s == nil {
+		return 0
+	}
+	return s.surface.DCompDevice()
+}
+
+// CreateUnderlayVisual allocates an IDCompositionVisual attached to s's DirectComposition
+// root container below the swapchain visual. Returns (0, errors.ErrUnsupported) on non-DComp drivers.
+func (s *Surface) CreateUnderlayVisual() (uintptr, error) {
+	if s == nil {
+		return 0, errors.ErrUnsupported
+	}
+	return s.surface.CreateUnderlayVisual()
+}
+
+// SetUnderlayVisualBounds sets the surface-pixel bounds, optional surface-pixel clip (empty
+// clips to bounds), and visibility of an underlay visual created by CreateUnderlayVisual.
+// Returns errors.ErrUnsupported on non-DComp drivers.
+func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error {
+	if s == nil {
+		return errors.ErrUnsupported
+	}
+	return s.surface.SetUnderlayVisualBounds(visual, bounds, clip, visible)
+}
+
+// RemoveUnderlayVisual detaches visual from s's DirectComposition root visual and releases it.
+// No-op on non-DComp drivers. Visuals are identified by pointer, and a later CreateUnderlayVisual
+// may return the same address, so a removed visual must not be used again.
+func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
+	if s == nil {
+		return
+	}
+	s.surface.RemoveUnderlayVisual(visual)
+}
+
+// CommitDComp commits pending DirectComposition mutations on s's IDCompositionDevice.
+// Returns errors.ErrUnsupported on non-DComp drivers. The driver also commits that device
+// when it creates, resizes or recreates s's swapchain, which publishes uncommitted changes
+// early, so changes that must appear together should be made back to back and committed at once.
+func (s *Surface) CommitDComp() error {
+	if s == nil {
+		return errors.ErrUnsupported
+	}
+	return s.surface.CommitDComp()
+}
 
 // Dispose deallocates the screen and releases s after the commands queued before it. A window
 // system disposes a window's surface before it destroys the window.
