@@ -1443,6 +1443,7 @@ pub const Backend = struct {
             .format = img.format,
             .is_screen = img.is_screen,
             .surface_handle = img.surface_handle,
+            .is_external = img.is_external,
         };
     }
 

@@ -717,12 +717,12 @@ pub export fn ggfx_surface_dcomp_create_underlay_visual(
         diag.set("dev is null");
         return .err_invalid_argument;
     };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     const out_visual = out_visual_opt orelse {
         diag.set("out_visual is null");
         return .err_invalid_argument;
     };
     out_visual.* = null;
-    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     if (!@hasDecl(backend.Impl, "surfaceDCompCreateUnderlayVisual")) {
         diag.set("DirectComposition underlay visuals are not supported by this backend");
         return .err_unsupported;
@@ -770,12 +770,12 @@ pub export fn ggfx_surface_dcomp_set_underlay_visual_bounds(
         diag.set("dev is null");
         return .err_invalid_argument;
     };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     const bounds = rectParts((bounds_opt orelse {
         diag.set("bounds is null");
         return .err_invalid_argument;
     }).*);
     const clip = if (clip_opt) |c| rectParts(c.*) else RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     if (!@hasDecl(backend.Impl, "surfaceDCompSetUnderlayVisualBounds")) {
         diag.set("DirectComposition underlay visuals are not supported by this backend");
         return .err_unsupported;
@@ -853,6 +853,7 @@ pub export fn ggfx_vulkan_drm_info(
         diag.set("dev is null");
         return .err_invalid_argument;
     };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     const out_info = out_info_opt orelse {
         diag.set("out_info is null");
         return .err_invalid_argument;
@@ -868,7 +869,6 @@ pub export fn ggfx_vulkan_drm_info(
         diag.set("out_mods is null with non-zero mod_cap");
         return .err_invalid_argument;
     }
-    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     out_info.* = std.mem.zeroes(abi.VulkanDRMInfo);
     out_info.struct_size = @sizeOf(abi.VulkanDRMInfo);
     if (!@hasDecl(backend.Impl, "vulkanDRMInfo")) {
@@ -924,6 +924,7 @@ pub export fn ggfx_image_retire_poll(
         diag.set("dev is null");
         return .err_invalid_argument;
     };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     const out_count = out_count_opt orelse {
         diag.set("out_count is null");
         return .err_invalid_argument;
@@ -933,7 +934,6 @@ pub export fn ggfx_image_retire_poll(
         diag.set("out_tokens is null with non-zero token_cap");
         return .err_invalid_argument;
     }
-    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     if (!@hasDecl(backend.Impl, "pollRetiredExternalImages")) {
         return .ok;
     }
@@ -1184,7 +1184,7 @@ test "read_pixels error clears vertices_valid to match abortBatch" {
     try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));
 }
 
-test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported fallback, and device-lost" {
+test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported fallback, and device-lost" {
     if (backend.Impl != null_backend.Backend) return;
 
     var err_buf: [256]u8 = @splat(0);
@@ -1200,7 +1200,6 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
     try std.testing.expectEqual(@as(?*anyopaque, null), ggfx_surface_dcomp_device(null, 1));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_create_underlay_visual(null, 1, &visual, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(null, 1, visual, &underlay_rect, &underlay_rect, 1, &err_buf, err_buf.len));
-    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(@ptrFromInt(0x10), 1, visual, null, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_commit(null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_info(null, &drm_info, null, 0, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf(null, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
@@ -1226,6 +1225,7 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
     try std.testing.expectEqual(@as(?*anyopaque, null), ggfx_surface_dcomp_device(dev, 1));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_create_underlay_visual(dev, 1, &visual, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(?*anyopaque, null), visual);
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), null, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
     ggfx_surface_dcomp_remove_underlay_visual(dev, 1, @ptrFromInt(0x10));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
@@ -1237,9 +1237,17 @@ test "ABI v4 DComp and Vulkan DMA-BUF exports enforce null checks, unsupported f
     try std.testing.expectEqual(abi.Status.ok, ggfx_image_retire_poll(dev, null, 0, &retired_count, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(u32, 0), retired_count);
 
-    // Lost device rejects every export with err_device_lost.
+    // Lost device rejects every export with err_device_lost, before checking the other
+    // arguments and without writing to its outputs.
     dev.?.markLost();
+    visual = @ptrFromInt(0x20);
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_create_underlay_visual(dev, 1, &visual, &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrFromInt(0x20)), visual);
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), null, null, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_vulkan_drm_info(dev, &drm_info, null, 4, &err_buf, err_buf.len));
+    retired_count = 7;
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_retire_poll(dev, null, 4, &retired_count, &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(u32, 7), retired_count);
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_vulkan_drm_info(dev, &drm_info, null, 0, &err_buf, err_buf.len));
