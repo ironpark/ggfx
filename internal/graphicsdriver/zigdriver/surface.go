@@ -687,6 +687,7 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 	if s.g.lib.fnSurfaceDCompSetUnderlayVisualBounds == 0 {
 		return ErrUnsupported
 	}
+	clip, visible = underlayClip(bounds, clip, visible)
 	b := clampedRect(bounds)
 	c := clampedRect(clip)
 	s.g.mainErrMu.Lock()
@@ -759,6 +760,20 @@ func (s *Surface) Dispose() {
 	if !s.g.closed.Load() {
 		s.g.queueDisposeSurface(s.id)
 	}
+}
+
+// underlayClip intersects a non-empty clip with bounds before either is narrowed to int32, where
+// the driver reads an empty clip as "no clip". A clip that misses bounds entirely hides the visual
+// instead.
+func underlayClip(bounds, clip image.Rectangle, visible bool) (image.Rectangle, bool) {
+	if clip.Empty() {
+		return image.Rectangle{}, visible
+	}
+	clip = clip.Intersect(bounds)
+	if clip.Empty() {
+		return image.Rectangle{}, false
+	}
+	return clip, visible
 }
 
 // clampedRect converts r to the ABI rect, clamping each edge to the int32 range so a rectangle far

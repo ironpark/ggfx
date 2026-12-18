@@ -446,6 +446,29 @@ func TestUnderlayVisualBoundsRealDriver(t *testing.T) {
 	}
 }
 
+func TestUnderlayClip(t *testing.T) {
+	bounds := image.Rect(0, 0, 100, 100)
+	for _, tc := range []struct {
+		name        string
+		clip        image.Rectangle
+		visible     bool
+		wantClip    image.Rectangle
+		wantVisible bool
+	}{
+		{"no clip", image.Rectangle{}, true, image.Rectangle{}, true},
+		{"inside", image.Rect(10, 10, 20, 20), true, image.Rect(10, 10, 20, 20), true},
+		{"partly outside", image.Rect(90, -5, 150, 10), true, image.Rect(90, 0, 100, 10), true},
+		{"disjoint", image.Rect(200, 0, 300, 10), true, image.Rectangle{}, false},
+		{"beyond int32", image.Rect(1<<40, 0, 1<<40+1, 1), true, image.Rectangle{}, false},
+		{"hidden stays hidden", image.Rect(10, 10, 20, 20), false, image.Rect(10, 10, 20, 20), false},
+	} {
+		gotClip, gotVisible := underlayClip(bounds, tc.clip, tc.visible)
+		if gotClip != tc.wantClip || gotVisible != tc.wantVisible {
+			t.Errorf("%s: underlayClip = %v, %v, want %v, %v", tc.name, gotClip, gotVisible, tc.wantClip, tc.wantVisible)
+		}
+	}
+}
+
 func TestClampedRect(t *testing.T) {
 	for _, tc := range []struct {
 		in   image.Rectangle
