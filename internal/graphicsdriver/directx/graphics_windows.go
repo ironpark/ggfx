@@ -314,20 +314,25 @@ func (g *graphicsInfra) appendAdapters(adapters []*_IDXGIAdapter1, warpForDX12 b
 	return adapters, nil
 }
 
-// swapChain is the swap chain of one surface, with the DirectComposition objects that present it
-// when the window has no redirection surface. The factory and the device are shared by all the swap
+// swapChain is the swap chain of one surface. The factory and the device are shared by all the swap
 // chains.
 type swapChain struct {
 	infra *graphicsInfra
 
+	// device is the Direct3D 11 device or the Direct3D 12 command queue the swap chain was created
+	// with, to create it anew in another alpha mode.
+	device unsafe.Pointer
+
 	swapChain  *_IDXGISwapChain
 	swapChain4 *_IDXGISwapChain4
 
-	// dcompDevice, dcompTarget, and dcompVisual are non-nil when the swap chain is presented through
-	// a DirectComposition visual tree instead of being bound directly to the window (#3477).
-	dcompDevice *_IDCompositionDevice
-	dcompTarget *_IDCompositionTarget
-	dcompVisual *_IDCompositionVisual
+	// tree is non-nil when the swap chain is presented through the surface's DirectComposition
+	// visual tree instead of being bound directly to the window (#3477). The surface owns the tree.
+	tree *dcompTree
+
+	// transparent reports whether a composition swap chain was created with premultiplied alpha
+	// rather than with its alpha ignored. It follows tree.transparent at the next reallocation.
+	transparent bool
 
 	bufferCount int
 
@@ -348,10 +353,12 @@ type swapChain struct {
 }
 
 // newSwapChain creates a swap chain presented in the given window. device is the Direct3D 11 device
-// or the Direct3D 12 command queue.
-func (g *graphicsInfra) newSwapChain(width, height int, device unsafe.Pointer, window windows.HWND) (_ *swapChain, ferr error) {
+// or the Direct3D 12 command queue. tree is the window's DirectComposition visual tree, or nil to
+// bind the swap chain directly to the window.
+func (g *graphicsInfra) newSwapChain(width, height int, device unsafe.Pointer, window windows.HWND, tree *dcompTree) (_ *swapChain, ferr error) {
 	s := &swapChain{
-		infra: g,
+		infra:  g,
+		device: device,
 	}
 	defer func() {
 		if ferr != nil {
@@ -363,8 +370,8 @@ func (g *graphicsInfra) newSwapChain(width, height int, device unsafe.Pointer, w
 	// display content through a DirectComposition visual tree. Presenting this way also avoids the
 	// momentary distortion that a plain HWND swap chain shows while the window is being resized
 	// (#3477).
-	if windowHasNoRedirectionBitmap(window) {
-		if err := s.initComposition(width, height, device, window); err != nil {
+	if tree != nil {
+		if err := s.initComposition(width, height, tree); err != nil {
 			return nil, err
 		}
 	}
@@ -408,14 +415,12 @@ func (g *graphicsInfra) newSwapChain(width, height int, device unsafe.Pointer, w
 		s.swapChain = sc
 	}
 
-	if s4, err := s.swapChain.QueryInterface(&_IID_IDXGISwapChain4); err == nil && s4 != nil {
-		s.swapChain4 = (*_IDXGISwapChain4)(s4)
-	}
+	s.querySwapChain4()
 
 	// MakeWindowAssociation should be called after swap chain creation. It only applies to a swap
 	// chain bound directly to a window, not to a composition swap chain.
 	// https://docs.microsoft.com/en-us/windows/win32/api/dxgi/nf-dxgi-idxgifactory-makewindowassociation
-	if s.dcompDevice == nil {
+	if s.tree == nil {
 		if err := g.factory.MakeWindowAssociation(window, _DXGI_MWA_NO_WINDOW_CHANGES|_DXGI_MWA_NO_ALT_ENTER); err != nil {
 			return nil, err
 		}
@@ -427,8 +432,19 @@ func (g *graphicsInfra) newSwapChain(width, height int, device unsafe.Pointer, w
 	return s, nil
 }
 
-// release releases the swap chain and the DirectComposition objects. The caller must make sure that
-// the GPU no longer uses the swap chain's buffers, and that no reference to them remains.
+func (s *swapChain) querySwapChain4() {
+	if s.swapChain4 != nil {
+		s.swapChain4.Release()
+		s.swapChain4 = nil
+	}
+	if s4, err := s.swapChain.QueryInterface(&_IID_IDXGISwapChain4); err == nil && s4 != nil {
+		s.swapChain4 = (*_IDXGISwapChain4)(s4)
+	}
+}
+
+// release releases the swap chain. The DirectComposition tree belongs to the surface, which releases
+// it. The caller must make sure that the GPU no longer uses the swap chain's buffers, and that no
+// reference to them remains.
 func (s *swapChain) release() {
 	if s.swapChain4 != nil {
 		s.swapChain4.Release()
@@ -438,18 +454,7 @@ func (s *swapChain) release() {
 		s.swapChain.Release()
 		s.swapChain = nil
 	}
-	if s.dcompVisual != nil {
-		s.dcompVisual.Release()
-		s.dcompVisual = nil
-	}
-	if s.dcompTarget != nil {
-		s.dcompTarget.Release()
-		s.dcompTarget = nil
-	}
-	if s.dcompDevice != nil {
-		s.dcompDevice.Release()
-		s.dcompDevice = nil
-	}
+	s.tree = nil
 }
 
 // windowHasNoRedirectionBitmap reports whether the window was created without a redirection surface
@@ -459,9 +464,19 @@ func windowHasNoRedirectionBitmap(window windows.HWND) bool {
 	return _GetWindowLongW(window, _GWL_EXSTYLE)&_WS_EX_NOREDIRECTIONBITMAP != 0
 }
 
+// newSurfaceDCompTree returns the DirectComposition visual tree for a new surface in window, or nil
+// if the window has a redirection surface and its swap chain is bound directly to it.
+func newSurfaceDCompTree(window windows.HWND) (*dcompTree, error) {
+	if !windowHasNoRedirectionBitmap(window) {
+		return nil, nil
+	}
+	return newDCompTree(window)
+}
+
 // createCompositionSwapChain creates a swap chain that can be presented through a
-// DirectComposition visual tree.
-func (g *graphicsInfra) createCompositionSwapChain(width, height int, device unsafe.Pointer) (*_IDXGISwapChain, error) {
+// DirectComposition visual tree. transparent creates it with premultiplied alpha, so what is below
+// it shows where it is transparent; otherwise its alpha is ignored.
+func (g *graphicsInfra) createCompositionSwapChain(width, height int, device unsafe.Pointer, transparent bool) (*_IDXGISwapChain, error) {
 	f, err := g.factory.QueryInterface(&_IID_IDXGIFactory4)
 	if err != nil {
 		return nil, err
@@ -472,6 +487,10 @@ func (g *graphicsInfra) createCompositionSwapChain(width, height int, device uns
 	factory4 := (*_IDXGIFactory4)(f)
 	defer factory4.Release()
 
+	alphaMode := _DXGI_ALPHA_MODE_IGNORE
+	if transparent {
+		alphaMode = _DXGI_ALPHA_MODE_PREMULTIPLIED
+	}
 	desc := &_DXGI_SWAP_CHAIN_DESC1{
 		Width:       uint32(width),
 		Height:      uint32(height),
@@ -481,7 +500,7 @@ func (g *graphicsInfra) createCompositionSwapChain(width, height int, device uns
 		BufferCount: frameCount,
 		Scaling:     _DXGI_SCALING_STRETCH,
 		SwapEffect:  _DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-		AlphaMode:   _DXGI_ALPHA_MODE_IGNORE,
+		AlphaMode:   alphaMode,
 	}
 	if g.allowTearing {
 		desc.Flags |= uint32(_DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)
@@ -495,7 +514,7 @@ func (g *graphicsInfra) createCompositionSwapChain(width, height int, device uns
 func (g *graphicsInfra) supportsComposition(device unsafe.Pointer) bool {
 	// Some Direct3D implementations export the required entry points without implementing them
 	// (#3489), so create the objects and release them right away.
-	swapChain, err := g.createCompositionSwapChain(1, 1, device)
+	swapChain, err := g.createCompositionSwapChain(1, 1, device, false)
 	if err != nil {
 		return false
 	}
@@ -510,69 +529,37 @@ func (g *graphicsInfra) supportsComposition(device unsafe.Pointer) bool {
 	return true
 }
 
-// initComposition creates a composition swap chain and sets up a DirectComposition visual tree that
-// presents it in the given window. On success, it stores the swap chain and the DirectComposition
-// objects in s.
-func (s *swapChain) initComposition(width, height int, device unsafe.Pointer, window windows.HWND) (ferr error) {
-	swapChain, err := s.infra.createCompositionSwapChain(width, height, device)
+// initComposition creates a composition swap chain in the alpha mode tree asks for and shows it in
+// tree. On success, it stores the swap chain and the tree in s.
+func (s *swapChain) initComposition(width, height int, tree *dcompTree) error {
+	transparent := tree.transparent.Load()
+	swapChain, err := s.infra.createCompositionSwapChain(width, height, s.device, transparent)
 	if err != nil {
 		return err
 	}
-	defer func() {
-		if ferr != nil {
-			swapChain.Release()
-		}
-	}()
-
-	// Each window has its own DirectComposition device, as the device commits the visual tree
-	// independently of the other windows.
-	dcompDevice, err := _DCompositionCreateDevice(nil)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ferr != nil {
-			dcompDevice.Release()
-		}
-	}()
-
-	dcompTarget, err := dcompDevice.CreateTargetForHwnd(window, true)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ferr != nil {
-			dcompTarget.Release()
-		}
-	}()
-
-	dcompVisual, err := dcompDevice.CreateVisual()
-	if err != nil {
-		return err
-	}
-	defer func() {
-		if ferr != nil {
-			dcompVisual.Release()
-		}
-	}()
-
-	if err := dcompVisual.SetContent(unsafe.Pointer(swapChain)); err != nil {
-		return err
-	}
-	if err := dcompTarget.SetRoot(dcompVisual); err != nil {
-		return err
-	}
-	if err := dcompDevice.Commit(); err != nil {
+	if err := tree.setSwapChain(swapChain); err != nil {
+		swapChain.Release()
 		return err
 	}
 
 	s.swapChain = swapChain
-	s.dcompDevice = dcompDevice
-	s.dcompTarget = dcompTarget
-	s.dcompVisual = dcompVisual
+	s.tree = tree
+	s.transparent = transparent
 	s.bufferCount = frameCount
 
 	return nil
+}
+
+// alphaModeChangeRequested reports whether the host asked, with SetOpaque, for the other alpha mode
+// than the composition swap chain has, so that it must be created anew.
+func (s *swapChain) alphaModeChangeRequested() bool {
+	return s.tree != nil && s.tree.transparent.Load() != s.transparent
+}
+
+// reallocRequested reports whether the swap chain must be reallocated before the next draw to its
+// screen, to shrink oversized buffers or to change the alpha mode.
+func (s *swapChain) reallocRequested() bool {
+	return s.shrinkRequested || s.alphaModeChangeRequested()
 }
 
 // alignSwapChainBufferSize rounds size up so a continuous resize does not reallocate the buffers on
@@ -586,7 +573,7 @@ func alignSwapChainBufferSize(size int) int {
 // window size before the next draw to its screen. Trim must never call ResizeBuffers outside a
 // frame.
 func (s *swapChain) requestShrinkIfOversized(width, height int) {
-	if s == nil || s.dcompDevice == nil || width <= 0 || height <= 0 {
+	if s == nil || s.tree == nil || width <= 0 || height <= 0 {
 		return
 	}
 	if s.bufferWidth > width || s.bufferHeight > height {
@@ -598,11 +585,12 @@ func (s *swapChain) requestShrinkIfOversized(width, height int) {
 // buffers, without reallocating them. Only composition swap chains qualify, since the window clips
 // their possibly oversized buffers; a plain HWND swap chain must always match the window (#3477).
 func (s *swapChain) canReuseBuffers(width, height int) bool {
-	return s.dcompDevice != nil && !s.shrinkRequested && width <= s.bufferWidth && height <= s.bufferHeight
+	return s.tree != nil && !s.reallocRequested() && width <= s.bufferWidth && height <= s.bufferHeight
 }
 
-// resize reallocates the back buffers. The caller must release all the references to the current
-// back buffers and make sure that the GPU no longer uses them.
+// resize reallocates the back buffers. A composition swap chain whose alpha mode the host changed
+// is created anew in that mode instead, in the same visual. The caller must release all the
+// references to the current back buffers and make sure that the GPU no longer uses them.
 func (s *swapChain) resize(width, height int) error {
 	if s.swapChain == nil {
 		return fmt.Errorf("directx: swap chain must be initialized at resize, but is not")
@@ -611,9 +599,33 @@ func (s *swapChain) resize(width, height int) error {
 	// Grow a composition swap chain's buffers with headroom unless Trim requested shrinking back
 	// to the actual window size. A plain HWND swap chain always matches its buffers to the window.
 	bufferWidth, bufferHeight := width, height
-	if s.dcompDevice != nil && !s.shrinkRequested {
+	if s.tree != nil && !s.shrinkRequested {
 		bufferWidth = alignSwapChainBufferSize(max(width, s.bufferWidth))
 		bufferHeight = alignSwapChainBufferSize(max(height, s.bufferHeight))
+	}
+
+	if s.alphaModeChangeRequested() {
+		// The alpha mode of a swap chain is fixed at its creation.
+		transparent := s.tree.transparent.Load()
+		sc, err := s.infra.createCompositionSwapChain(bufferWidth, bufferHeight, s.device, transparent)
+		if err != nil {
+			return err
+		}
+		if err := s.tree.setSwapChain(sc); err != nil {
+			sc.Release()
+			return err
+		}
+		if s.swapChain4 != nil {
+			s.swapChain4.Release()
+			s.swapChain4 = nil
+		}
+		s.swapChain.Release()
+		s.swapChain = sc
+		s.querySwapChain4()
+		s.transparent = transparent
+		s.bufferWidth = bufferWidth
+		s.bufferHeight = bufferHeight
+		return nil
 	}
 
 	var flag uint32
@@ -629,8 +641,8 @@ func (s *swapChain) resize(width, height int) error {
 	// Let the DirectComposition visual pick up the resized swap chain.
 	// Callers clear shrinkRequested only after resize (including Commit) and
 	// back-buffer / RTV recreation have all succeeded.
-	if s.dcompDevice != nil {
-		if err := s.dcompDevice.Commit(); err != nil {
+	if s.tree != nil {
+		if err := s.tree.commit(); err != nil {
 			return err
 		}
 	}

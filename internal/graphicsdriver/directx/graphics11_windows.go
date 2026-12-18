@@ -137,6 +137,10 @@ type drawState11 struct {
 
 // surface11 is the swap chain on one window.
 type surface11 struct {
+	// compositionHost holds the window's DirectComposition tree, if any, and gives the surface the
+	// underlay capabilities.
+	compositionHost
+
 	graphics *graphics11
 	window   windows.HWND
 
@@ -456,7 +460,7 @@ func (g *graphics11) beginSurfaceDraw(s *surface11) error {
 	if s.drawn {
 		return nil
 	}
-	if s.swapChain.shrinkRequested || s.screenImage.texture == nil {
+	if s.swapChain.reallocRequested() || s.screenImage.texture == nil {
 		w, h := s.screenImage.width, s.screenImage.height
 		// Release every reference to the back buffer, including the render target binding,
 		// before ResizeBuffers.
@@ -526,9 +530,14 @@ func (g *graphics11) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphics
 	if err != nil {
 		return nil, err
 	}
+	tree, err := newSurfaceDCompTree(w)
+	if err != nil {
+		return nil, err
+	}
 	return &surface11{
-		graphics: g,
-		window:   w,
+		compositionHost: compositionHost{tree: tree},
+		graphics:        g,
+		window:          w,
 	}, nil
 }
 
@@ -559,6 +568,9 @@ func (s *surface11) Dispose() {
 		s.swapChain.release()
 		s.swapChain = nil
 		g.deviceContext.Flush()
+	}
+	if s.tree != nil {
+		s.tree.release()
 	}
 	s.drawn = false
 }
@@ -722,7 +734,7 @@ func (g *graphics11) newScreenImage(s *surface11, width, height int) (graphicsdr
 	}
 
 	if s.swapChain == nil {
-		sc, err := g.graphicsInfra.newSwapChain(width, height, unsafe.Pointer(g.device), s.window)
+		sc, err := g.graphicsInfra.newSwapChain(width, height, unsafe.Pointer(g.device), s.window, s.tree)
 		if err != nil {
 			return nil, err
 		}

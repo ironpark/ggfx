@@ -775,6 +775,10 @@ func (g *graphics12) releasePendingReadbacks(frameIndex int) {
 
 // surface12 is the swap chain on one window.
 type surface12 struct {
+	// compositionHost holds the window's DirectComposition tree, if any, and gives the surface the
+	// underlay capabilities.
+	compositionHost
+
 	graphics *graphics12
 	window   windows.HWND
 
@@ -803,9 +807,14 @@ func (g *graphics12) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphics
 	if err != nil {
 		return nil, err
 	}
+	tree, err := newSurfaceDCompTree(w)
+	if err != nil {
+		return nil, err
+	}
 	return &surface12{
-		graphics: g,
-		window:   w,
+		compositionHost: compositionHost{tree: tree},
+		graphics:        g,
+		window:          w,
 	}, nil
 }
 
@@ -824,6 +833,9 @@ func (s *surface12) Dispose() {
 	s.drawn = false
 
 	if s.swapChain == nil && s.rtvDescriptorHeap == nil && s.renderTargets == [frameCount]*_ID3D12Resource{} {
+		if s.tree != nil {
+			s.tree.release()
+		}
 		return
 	}
 
@@ -848,6 +860,9 @@ func (s *surface12) Dispose() {
 	if s.swapChain != nil {
 		s.swapChain.release()
 		s.swapChain = nil
+	}
+	if s.tree != nil {
+		s.tree.release()
 	}
 }
 
@@ -904,7 +919,7 @@ func (g *graphics12) updateSwapChainImpl(s *surface12, width, height int) error 
 }
 
 func (g *graphics12) initSwapChainDesktop(s *surface12, width, height int) (ferr error) {
-	sc, err := g.graphicsInfra.newSwapChain(width, height, unsafe.Pointer(g.commandQueue), s.window)
+	sc, err := g.graphicsInfra.newSwapChain(width, height, unsafe.Pointer(g.commandQueue), s.window, s.tree)
 	if err != nil {
 		return err
 	}
@@ -1003,7 +1018,7 @@ func (g *graphics12) beginSurfaceDraw(s *surface12) error {
 	if s.drawn {
 		return nil
 	}
-	if s.swapChain.shrinkRequested || !s.hasRenderTargets() {
+	if s.swapChain.reallocRequested() || !s.hasRenderTargets() {
 		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {
 			return err
 		}

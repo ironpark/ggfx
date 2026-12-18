@@ -16,6 +16,7 @@ package directx
 
 import (
 	"encoding/binary"
+	"image"
 	"math"
 	"runtime"
 	"testing"
@@ -448,7 +449,7 @@ func TestSwapChainShrinkRequest(t *testing.T) {
 
 	// DirectComposition swap chains reuse oversized buffers until Trim sets shrinkRequested.
 	dcomp := &swapChain{
-		dcompDevice:  &_IDCompositionDevice{},
+		tree:         &dcompTree{},
 		bufferWidth:  3072,
 		bufferHeight: 2048,
 	}
@@ -465,5 +466,44 @@ func TestSwapChainShrinkRequest(t *testing.T) {
 	}
 	if dcomp.canReuseBuffers(800, 600) {
 		t.Fatal("DComp swapChain with shrinkRequested must not reuse oversized buffers")
+	}
+
+	// A host asking for the other alpha mode with SetOpaque reallocates the swap chain at the next
+	// draw, even when its buffers would fit.
+	dcomp.shrinkRequested = false
+	if dcomp.reallocRequested() {
+		t.Fatal("DComp swapChain in the requested alpha mode should not need reallocation")
+	}
+	host := compositionHost{tree: dcomp.tree}
+	host.SetOpaque(false)
+	if !dcomp.reallocRequested() || dcomp.canReuseBuffers(800, 600) {
+		t.Fatal("DComp swapChain should be reallocated after SetOpaque(false)")
+	}
+	dcomp.transparent = true
+	if dcomp.reallocRequested() {
+		t.Fatal("DComp swapChain recreated with premultiplied alpha should not need reallocation")
+	}
+	host.SetOpaque(true)
+	if !dcomp.reallocRequested() {
+		t.Fatal("DComp swapChain should be reallocated after SetOpaque(true)")
+	}
+}
+
+func TestUnderlayLocalClip(t *testing.T) {
+	b := image.Rect(100, 50, 500, 350)
+	for _, tc := range []struct {
+		name    string
+		clip    image.Rectangle
+		visible bool
+		want    _D2D_RECT_F
+	}{
+		{"no clip", image.Rectangle{}, true, _D2D_RECT_F{Right: 400, Bottom: 300}},
+		{"hidden", image.Rectangle{}, false, _D2D_RECT_F{}},
+		{"partial", image.Rect(0, 100, 300, 1000), true, _D2D_RECT_F{Left: 0, Top: 50, Right: 200, Bottom: 300}},
+		{"outside", image.Rect(600, 0, 700, 100), true, _D2D_RECT_F{}},
+	} {
+		if got := underlayLocalClip(b, tc.clip, tc.visible); got != tc.want {
+			t.Errorf("%s: underlayLocalClip = %+v, want %+v", tc.name, got, tc.want)
+		}
 	}
 }

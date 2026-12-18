@@ -154,7 +154,78 @@ type _IDCompositionVisual_Vtbl struct {
 	SetClip_Object             uintptr
 	SetClip                    uintptr
 	SetContent                 uintptr
+	AddVisual                  uintptr
+	RemoveVisual               uintptr
 	// The rest of the methods are not used.
+}
+
+// _D2D_RECT_F is a rectangle in DirectComposition's float coordinates.
+type _D2D_RECT_F struct {
+	_      structs.HostLayout
+	Left   float32
+	Top    float32
+	Right  float32
+	Bottom float32
+}
+
+// _D2D_MATRIX_3X2_F is a 2D affine transform, row-major as in d2d1.h.
+type _D2D_MATRIX_3X2_F struct {
+	_   structs.HostLayout
+	M11 float32
+	M12 float32
+	M21 float32
+	M22 float32
+	M31 float32
+	M32 float32
+}
+
+// SetTranslation moves the visual by (x, y) through its transform. It passes the transform by
+// pointer instead of calling SetOffsetX and SetOffsetY, whose float arguments syscall does not put
+// in the floating-point registers on every architecture.
+func (i *_IDCompositionVisual) SetTranslation(x, y float32) error {
+	m := _D2D_MATRIX_3X2_F{M11: 1, M22: 1, M31: x, M32: y}
+	r, _, _ := syscall.Syscall(i.vtbl.SetTransform, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(&m)), 0)
+	runtime.KeepAlive(&m)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::SetTransform failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// SetClipRect clips the visual and its children to rect, in the visual's own coordinates.
+func (i *_IDCompositionVisual) SetClipRect(rect *_D2D_RECT_F) error {
+	r, _, _ := syscall.Syscall(i.vtbl.SetClip, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(rect)), 0)
+	runtime.KeepAlive(rect)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::SetClip failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// AddVisual adds visual as a child. With insertAbove false, visual goes right below reference, or
+// on top of all the children when reference is nil.
+func (i *_IDCompositionVisual) AddVisual(visual *_IDCompositionVisual, insertAbove bool, reference *_IDCompositionVisual) error {
+	var above uintptr
+	if insertAbove {
+		above = 1
+	}
+	r, _, _ := syscall.Syscall6(i.vtbl.AddVisual, 4, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(visual)), above, uintptr(unsafe.Pointer(reference)), 0, 0)
+	runtime.KeepAlive(visual)
+	runtime.KeepAlive(reference)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::AddVisual failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// RemoveVisual removes the child visual.
+func (i *_IDCompositionVisual) RemoveVisual(visual *_IDCompositionVisual) error {
+	r, _, _ := syscall.Syscall(i.vtbl.RemoveVisual, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(visual)), 0)
+	runtime.KeepAlive(visual)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::RemoveVisual failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
 }
 
 func (i *_IDCompositionVisual) SetContent(content unsafe.Pointer) error {
