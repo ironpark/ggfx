@@ -17,17 +17,10 @@ const ext_external_semaphore_fd = "VK_KHR_external_semaphore_fd";
 const ext_queue_family_foreign = "VK_EXT_queue_family_foreign";
 const ext_physical_device_drm = "VK_EXT_physical_device_drm";
 
-// Prerequisite device extensions (VK_KHR_image_format_list is required by
-// VK_EXT_image_drm_format_modifier on Vulkan 1.1; the others are core in 1.1
-// and needed on Vulkan 1.0).
+// VK_EXT_image_drm_format_modifier needs VK_KHR_image_format_list on Vulkan 1.1. Its other
+// prerequisites, and those of the external memory and semaphore extensions, are core in 1.1,
+// so DMA-BUF import is only offered on Vulkan 1.1 or later.
 const ext_image_format_list = "VK_KHR_image_format_list";
-const ext_external_memory = "VK_KHR_external_memory";
-const ext_external_semaphore = "VK_KHR_external_semaphore";
-const ext_bind_memory2 = "VK_KHR_bind_memory2";
-const ext_get_memory_requirements2 = "VK_KHR_get_memory_requirements2";
-const ext_dedicated_allocation = "VK_KHR_dedicated_allocation";
-const ext_sampler_ycbcr_conversion = "VK_KHR_sampler_ycbcr_conversion";
-const ext_maintenance1 = "VK_KHR_maintenance1";
 
 pub const FourCCMapping = struct {
     vk_format: vk.Format,
@@ -60,11 +53,33 @@ pub const DrmModifierEntry = struct {
     fourcc: u32,
     modifier: u64,
     plane_count: u32,
+    /// Largest importable size with SAMPLED usage.
     max_width: u32,
     max_height: u32,
-    /// The image can also be imported with TRANSFER_SRC usage (needed for readback).
-    supports_transfer_src: bool,
+    /// Largest importable size with SAMPLED|TRANSFER_SRC usage (needed for readback); 0 when the
+    /// pair cannot be imported with TRANSFER_SRC at all.
+    transfer_max_width: u32,
+    transfer_max_height: u32,
+
+    /// Whether an import of `width`x`height` can also have TRANSFER_SRC usage.
+    pub fn supportsTransferSrc(self: DrmModifierEntry, width: u32, height: u32) bool {
+        return width <= self.transfer_max_width and height <= self.transfer_max_height;
+    }
 };
+
+/// Whether the device can import a sync_file as a binary semaphore payload.
+fn canImportSyncFd(
+    get_props: ?vk.PFN_vkGetPhysicalDeviceExternalSemaphoreProperties,
+    phys: vk.PhysicalDevice,
+) bool {
+    const get = get_props orelse return false;
+    const info = vk.PhysicalDeviceExternalSemaphoreInfo{
+        .handleType = vk.ExternalSemaphoreHandleType.sync_fd_bit,
+    };
+    var props = vk.ExternalSemaphoreProperties{};
+    get(phys, &info, &props);
+    return (props.externalSemaphoreFeatures & vk.ExternalSemaphoreFeature.importable_bit) != 0;
+}
 
 /// Returns the image format limits for importing a DMA-BUF of `format` with `modifier` and
 /// `usage`, or null when that combination cannot be imported.
@@ -289,14 +304,16 @@ pub const Device = struct {
     drm_modifiers: []DrmModifierEntry = &.{},
 
     /// DMA-BUF import needs explicit DRM format modifiers (so the producer's layout can be
-    /// described) and VK_EXT_queue_family_foreign (so ownership and layout can be acquired from
-    /// the producer without discarding its contents).
+    /// described), VK_EXT_queue_family_foreign (so ownership and layout can be acquired from
+    /// the producer without discarding its contents) and at least one (fourcc, modifier) pair
+    /// the device can import (see `drm_modifiers`).
     pub fn supportsDMABufImport(self: *const Device) bool {
         return self.has_external_memory_fd and
             self.has_external_memory_dma_buf and
             self.has_drm_format_modifier and
             self.has_queue_family_foreign and
-            self.disp.vkGetMemoryFdPropertiesKHR != null;
+            self.disp.vkGetMemoryFdPropertiesKHR != null and
+            self.drm_modifiers.len > 0;
     }
 
     pub fn lookupModifierFeatures(self: *const Device, fourcc: u32, modifier: u64) ?DrmModifierEntry {
@@ -384,45 +401,32 @@ pub const Device = struct {
             addExt(&enabled_exts, &enabled_ext_count, ext_swapchain);
         }
 
+        // The DMA-BUF extensions are only enabled on Vulkan 1.1, where their prerequisites
+        // (external memory and semaphores, dedicated allocation, physical device properties2,
+        // bind_memory2, get_memory_requirements2, sampler_ycbcr_conversion, maintenance1) are
+        // core, so a 1.0 device never gets an extension without its dependencies.
         const is_vk11 = inst.api_version >= vk.API_VERSION_1_1 and best_props.apiVersion >= vk.API_VERSION_1_1;
-        const has_ext_mem_core = is_vk11 or containsExtension(avail_dev_exts, ext_external_memory);
-        const has_ext_sem_core = is_vk11 or containsExtension(avail_dev_exts, ext_external_semaphore);
-        const has_bind2_core = is_vk11 or containsExtension(avail_dev_exts, ext_bind_memory2);
-        const has_memreq2_core = is_vk11 or containsExtension(avail_dev_exts, ext_get_memory_requirements2);
-        const has_ycbcr_core = is_vk11 or containsExtension(avail_dev_exts, ext_sampler_ycbcr_conversion);
-        const has_maint1_core = is_vk11 or containsExtension(avail_dev_exts, ext_maintenance1);
-        const has_img_fmt_list = containsExtension(avail_dev_exts, ext_image_format_list);
 
-        if (!is_vk11) {
-            if (containsExtension(avail_dev_exts, ext_external_memory)) addExt(&enabled_exts, &enabled_ext_count, ext_external_memory);
-            if (containsExtension(avail_dev_exts, ext_external_semaphore)) addExt(&enabled_exts, &enabled_ext_count, ext_external_semaphore);
-            if (containsExtension(avail_dev_exts, ext_bind_memory2)) addExt(&enabled_exts, &enabled_ext_count, ext_bind_memory2);
-            if (containsExtension(avail_dev_exts, ext_get_memory_requirements2)) addExt(&enabled_exts, &enabled_ext_count, ext_get_memory_requirements2);
-            if (containsExtension(avail_dev_exts, ext_dedicated_allocation)) addExt(&enabled_exts, &enabled_ext_count, ext_dedicated_allocation);
-            if (containsExtension(avail_dev_exts, ext_sampler_ycbcr_conversion)) addExt(&enabled_exts, &enabled_ext_count, ext_sampler_ycbcr_conversion);
-            if (containsExtension(avail_dev_exts, ext_maintenance1)) addExt(&enabled_exts, &enabled_ext_count, ext_maintenance1);
-        }
-
-        const has_ext_mem_fd = has_ext_mem_core and containsExtension(avail_dev_exts, ext_external_memory_fd);
+        const has_ext_mem_fd = is_vk11 and containsExtension(avail_dev_exts, ext_external_memory_fd);
         if (has_ext_mem_fd) addExt(&enabled_exts, &enabled_ext_count, ext_external_memory_fd);
 
         const has_ext_mem_dmabuf = has_ext_mem_fd and containsExtension(avail_dev_exts, ext_external_memory_dma_buf);
         if (has_ext_mem_dmabuf) addExt(&enabled_exts, &enabled_ext_count, ext_external_memory_dma_buf);
 
-        const can_drm_mod = has_bind2_core and has_memreq2_core and has_ycbcr_core and has_maint1_core and has_img_fmt_list and
+        const can_drm_mod = is_vk11 and containsExtension(avail_dev_exts, ext_image_format_list) and
             containsExtension(avail_dev_exts, ext_image_drm_format_modifier);
         if (can_drm_mod) {
             addExt(&enabled_exts, &enabled_ext_count, ext_image_format_list);
             addExt(&enabled_exts, &enabled_ext_count, ext_image_drm_format_modifier);
         }
 
-        const has_ext_sem_fd = has_ext_sem_core and containsExtension(avail_dev_exts, ext_external_semaphore_fd);
+        const has_ext_sem_fd = is_vk11 and containsExtension(avail_dev_exts, ext_external_semaphore_fd);
         if (has_ext_sem_fd) addExt(&enabled_exts, &enabled_ext_count, ext_external_semaphore_fd);
 
-        const has_qf_foreign = has_ext_mem_core and containsExtension(avail_dev_exts, ext_queue_family_foreign);
+        const has_qf_foreign = is_vk11 and containsExtension(avail_dev_exts, ext_queue_family_foreign);
         if (has_qf_foreign) addExt(&enabled_exts, &enabled_ext_count, ext_queue_family_foreign);
 
-        const has_phys_drm = containsExtension(avail_dev_exts, ext_physical_device_drm);
+        const has_phys_drm = is_vk11 and containsExtension(avail_dev_exts, ext_physical_device_drm);
         if (has_phys_drm) addExt(&enabled_exts, &enabled_ext_count, ext_physical_device_drm);
 
         const queue_priority: f32 = 1.0;
@@ -502,15 +506,19 @@ pub const Device = struct {
                     if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.sampled_image_bit) == 0) continue;
                     if (mp.drmFormatModifierPlaneCount == 0 or mp.drmFormatModifierPlaneCount > abi.dmabuf_max_planes) continue;
                     const limits = queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit) orelse continue;
-                    const can_transfer_src = (mp.drmFormatModifierTilingFeatures & vk.FormatFeature.transfer_src_bit) != 0 and
-                        queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit | vk.ImageUsage.transfer_src_bit) != null;
+                    // Adding TRANSFER_SRC can shrink the limits, so they are kept separately.
+                    const transfer_limits: ?vk.ImageFormatProperties = if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.transfer_src_bit) != 0)
+                        queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit | vk.ImageUsage.transfer_src_bit)
+                    else
+                        null;
                     drm_mod_list.append(gpa, .{
                         .fourcc = fourcc,
                         .modifier = mp.drmFormatModifier,
                         .plane_count = mp.drmFormatModifierPlaneCount,
                         .max_width = limits.maxExtent.width,
                         .max_height = limits.maxExtent.height,
-                        .supports_transfer_src = can_transfer_src,
+                        .transfer_max_width = if (transfer_limits) |t| t.maxExtent.width else 0,
+                        .transfer_max_height = if (transfer_limits) |t| t.maxExtent.height else 0,
                     }) catch return error.OutOfMemory;
                 }
             }
@@ -584,7 +592,8 @@ pub const Device = struct {
             .has_external_memory_fd = has_ext_mem_fd,
             .has_external_memory_dma_buf = has_ext_mem_dmabuf,
             .has_drm_format_modifier = can_drm_mod,
-            .has_external_semaphore_fd = has_ext_sem_fd and dev_disp.vkImportSemaphoreFdKHR != null,
+            .has_external_semaphore_fd = has_ext_sem_fd and dev_disp.vkImportSemaphoreFdKHR != null and
+                canImportSyncFd(inst.disp.vkGetPhysicalDeviceExternalSemaphoreProperties, best_phys),
             .has_queue_family_foreign = has_qf_foreign,
             .has_physical_device_drm = has_phys_drm,
             .drm_has_render = drm_has_render,

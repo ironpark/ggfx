@@ -153,6 +153,8 @@ pub const StructureType = enum(u32) {
     physical_device_external_image_format_info = 1000071000,
     external_image_format_properties = 1000071001,
     external_memory_image_create_info = 1000072001,
+    physical_device_external_semaphore_info = 1000076000,
+    external_semaphore_properties = 1000076001,
     import_memory_fd_info_khr = 1000074000,
     memory_fd_properties_khr = 1000074001,
     import_semaphore_fd_info_khr = 1000079000,
@@ -1562,6 +1564,25 @@ pub const PhysicalDeviceExternalImageFormatInfo = extern struct {
     handleType: Flags = 0,
 };
 
+pub const ExternalSemaphoreFeature = struct {
+    pub const exportable_bit: Flags = 0x00000001;
+    pub const importable_bit: Flags = 0x00000002;
+};
+
+pub const PhysicalDeviceExternalSemaphoreInfo = extern struct {
+    sType: StructureType = .physical_device_external_semaphore_info,
+    pNext: ?*const anyopaque = null,
+    handleType: Flags = 0,
+};
+
+pub const ExternalSemaphoreProperties = extern struct {
+    sType: StructureType = .external_semaphore_properties,
+    pNext: ?*anyopaque = null,
+    exportFromImportedHandleTypes: Flags = 0,
+    compatibleHandleTypes: Flags = 0,
+    externalSemaphoreFeatures: Flags = 0,
+};
+
 pub const ExternalMemoryProperties = extern struct {
     externalMemoryFeatures: Flags = 0,
     exportFromImportedHandleTypes: Flags = 0,
@@ -1617,6 +1638,7 @@ pub const PFN_vkDestroyDebugUtilsMessengerEXT = *const fn (Instance, DebugUtilsM
 pub const PFN_vkGetPhysicalDeviceProperties2 = *const fn (PhysicalDevice, *PhysicalDeviceProperties2) callconv(.c) void;
 pub const PFN_vkGetPhysicalDeviceFormatProperties2 = *const fn (PhysicalDevice, Format, *FormatProperties2) callconv(.c) void;
 pub const PFN_vkGetPhysicalDeviceImageFormatProperties2 = *const fn (PhysicalDevice, *const PhysicalDeviceImageFormatInfo2, *ImageFormatProperties2) callconv(.c) Result;
+pub const PFN_vkGetPhysicalDeviceExternalSemaphoreProperties = *const fn (PhysicalDevice, *const PhysicalDeviceExternalSemaphoreInfo, *ExternalSemaphoreProperties) callconv(.c) void;
 
 // Device commands.
 pub const PFN_vkDestroyDevice = *const fn (Device, ?*const AllocationCallbacks) callconv(.c) void;
@@ -1841,6 +1863,9 @@ comptime {
     assertOffset(PhysicalDeviceImageFormatInfo2, "usage", 28);
     assertSize(PhysicalDeviceExternalImageFormatInfo, 24);
     assertSize(ExternalImageFormatProperties, 32);
+    assertSize(PhysicalDeviceExternalSemaphoreInfo, 24);
+    assertSize(ExternalSemaphoreProperties, 32);
+    assertOffset(ExternalSemaphoreProperties, "externalSemaphoreFeatures", 24);
     assertSize(PhysicalDeviceImageDrmFormatModifierInfoEXT, 40);
     assertOffset(PhysicalDeviceImageDrmFormatModifierInfoEXT, "sharingMode", 24);
     assertOffset(PhysicalDeviceImageDrmFormatModifierInfoEXT, "pQueueFamilyIndices", 32);

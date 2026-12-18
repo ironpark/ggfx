@@ -3362,7 +3362,8 @@ pub const Backend = struct {
             }
         }
 
-        const supports_transfer_src = mod_entry.supports_transfer_src;
+        // Readback (TRANSFER_SRC) is only added where the device allows it at this size.
+        const supports_transfer_src = mod_entry.supportsTransferSrc(desc.width, desc.height);
         var usage: vk.Flags = vk.ImageUsage.sampled_bit;
         if (supports_transfer_src) {
             usage |= vk.ImageUsage.transfer_src_bit;

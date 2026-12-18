@@ -42,6 +42,7 @@ pub const InstanceDispatch = struct {
     vkGetPhysicalDeviceProperties2: ?vk.PFN_vkGetPhysicalDeviceProperties2 = null,
     vkGetPhysicalDeviceFormatProperties2: ?vk.PFN_vkGetPhysicalDeviceFormatProperties2 = null,
     vkGetPhysicalDeviceImageFormatProperties2: ?vk.PFN_vkGetPhysicalDeviceImageFormatProperties2 = null,
+    vkGetPhysicalDeviceExternalSemaphoreProperties: ?vk.PFN_vkGetPhysicalDeviceExternalSemaphoreProperties = null,
 };
 
 pub const DeviceDispatch = struct {
@@ -206,6 +207,7 @@ pub const Loader = struct {
                 loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceFormatProperties2, "vkGetPhysicalDeviceFormatProperties2KHR"),
             .vkGetPhysicalDeviceImageFormatProperties2 = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2") orelse
                 loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceImageFormatProperties2, "vkGetPhysicalDeviceImageFormatProperties2KHR"),
+            .vkGetPhysicalDeviceExternalSemaphoreProperties = loadInstOpt(gipa, inst, vk.PFN_vkGetPhysicalDeviceExternalSemaphoreProperties, "vkGetPhysicalDeviceExternalSemaphoreProperties"),
         };
     }
 
