@@ -149,14 +149,14 @@ type library struct {
 	fnPresentOnMainThreadNoFlush      uintptr
 	fnPresentNextOnMainThread         uintptr
 
-	// Optional Windows DX12 DirectComposition underlay exports (ABI v4 extension).
+	// Optional Windows DX12 DirectComposition underlay exports (optional; discovered by symbol, the ABI version is unchanged).
 	fnSurfaceDCompDevice                  uintptr
 	fnSurfaceDCompCreateUnderlayVisual    uintptr
 	fnSurfaceDCompSetUnderlayVisualBounds uintptr
 	fnSurfaceDCompRemoveUnderlayVisual    uintptr
 	fnSurfaceDCompCommit                  uintptr
 
-	// Optional Linux Vulkan DRM query & DMA-BUF external image import exports (ABI v4 extension).
+	// Optional Linux Vulkan DRM query & DMA-BUF external image import exports (optional; discovered by symbol, the ABI version is unchanged).
 	fnVulkanDRMInfo     uintptr
 	fnImageImportDMABuf uintptr
 	fnImageRetirePoll   uintptr

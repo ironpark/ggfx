@@ -197,7 +197,7 @@ pub const max_src_images: usize = 4;
 /// (dst xy, src uv, color rgba, custom xyzw), for 2D and 3D shaders alike.
 pub const vertex_floats: u32 = 12;
 
-// Linux DRM/DMA-BUF constants (ABI v4 optional Vulkan extension exports)
+// Linux DRM/DMA-BUF constants (optional exports, discovered by symbol; the ABI version is unchanged)
 pub const dmabuf_max_planes: u32 = 4;
 pub const drm_format_mod_invalid: u64 = 0x00ff_ffff_ffff_ffff;
 pub const drm_format_argb8888: u32 = 0x34325241; // 'AR24'

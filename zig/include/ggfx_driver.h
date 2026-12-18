@@ -333,7 +333,9 @@ enum {
  * color rgba, custom xyzw). */
 #define GGFX_VERTEX_FLOAT_COUNT      12u
 
-/* Linux DRM/DMA-BUF constants (ABI v4 optional Vulkan extension exports) */
+/* Linux DRM/DMA-BUF constants. The DirectComposition and DMA-BUF exports below are optional
+ * additions to ABI version GGFX_DRIVER_ABI_VERSION: they do not change it, so discover them by
+ * symbol (a driver without them still reports the same version). */
 #define GGFX_DMABUF_MAX_PLANES       4u
 #define GGFX_DRM_FORMAT_MOD_INVALID  0x00ffffffffffffffULL
 #define GGFX_DRM_FORMAT_ARGB8888     0x34325241u /* 'AR24' -> VK_FORMAT_B8G8R8A8_UNORM */
@@ -648,7 +650,7 @@ typedef struct GgfxUploadArena {
     uint32_t reserved;
 } GgfxUploadArena;
 
-/* Linux Vulkan DMA-BUF import & DRM query structs (ABI v4 optional exports) */
+/* Linux Vulkan DMA-BUF import & DRM query structs (optional exports) */
 typedef struct GgfxDMABufPlane {
     int32_t  fd;
     uint32_t stride;
@@ -994,10 +996,11 @@ GgfxStatus ggfx_surface_set_motion_layers(GgfxDevice* dev, uint64_t surface_hand
  * the ggfx_surface_dcomp_* exports instead. An optional export. */
 uint32_t   ggfx_surface_supports_underlay(GgfxDevice* dev, uint64_t surface_handle);
 
-/* [any-thread] Updates target opacity for surface_handle, applied from its next present on. On Metal
- * the change lands in the same transaction as that present; on DirectX 12 DirectComposition it
- * recreates and commits the swapchain before that present, not in the same transaction, so the new
- * swapchain may briefly show before its first frame.
+/* [any-thread] Updates target opacity for surface_handle. On Metal the change lands in the same
+ * transaction as the next present. On DirectX 12 DirectComposition it applies from the next frame
+ * drawn to the surface after the call (a frame already drawn but not yet presented keeps the old
+ * mode): the swapchain is recreated and committed before that frame's present, not in the same
+ * transaction, so the new swapchain may briefly show before its first frame.
  * No-op if lost, stale, or unsupported. An optional export. */
 void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uint32_t opaque_flag);
 
@@ -1006,34 +1009,40 @@ void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uin
 void       ggfx_surface_request_main_thread_present(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [any-thread] Returns the borrowed IDCompositionDevice* backing surface_handle on Windows DX12
- * DirectComposition surfaces, or NULL otherwise. Optional ABI v4 export. */
+ * DirectComposition surfaces, or NULL otherwise. It is not AddRef'd and is released when the
+ * surface is disposed. An optional export. */
 void*      ggfx_surface_dcomp_device(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [any-thread] Allocates a new IDCompositionVisual* inserted into surface_handle's DirectComposition
- * root container visual BELOW the swapchain visual. Optional ABI v4 export. */
+ * root container visual BELOW the swapchain visual. An optional export. */
 GgfxStatus ggfx_surface_dcomp_create_underlay_visual(GgfxDevice* dev, uint64_t surface_handle,
                                                      void** out_visual, char* err, size_t cap);
 
 /* [any-thread] Updates the surface-pixel bounds (offset and visual-local clip), the surface-pixel
  * clip (NULL or empty clips to bounds), and the visibility of an underlay visual owned by
  * surface_handle. bounds must not be NULL. Returns GGFX_ERR_UNSUPPORTED on backends without
- * DirectComposition. Optional ABI v4 export. */
+ * DirectComposition. An optional export. */
 GgfxStatus ggfx_surface_dcomp_set_underlay_visual_bounds(GgfxDevice* dev, uint64_t surface_handle,
                                                          void* visual,
                                                          const GgfxRect* bounds, const GgfxRect* clip,
                                                          uint32_t visible, char* err, size_t cap);
 
 /* [any-thread] Removes visual from surface_handle's DirectComposition root visual and releases it.
- * Optional ABI v4 export. */
+ * Visuals are identified by pointer, so a removed visual's address may be reused by a later
+ * ggfx_surface_dcomp_create_underlay_visual: callers must not use a removed visual again.
+ * An optional export. */
 void       ggfx_surface_dcomp_remove_underlay_visual(GgfxDevice* dev, uint64_t surface_handle, void* visual);
 
-/* [any-thread] Commits surface_handle's IDCompositionDevice under the surface lock so commits are
- * strictly single-owner serialized against swapchain updates. Optional ABI v4 export. */
+/* [any-thread] Commits surface_handle's IDCompositionDevice under the surface lock, serialized
+ * against the driver's own swapchain updates. The driver also commits the same device when it
+ * creates, resizes or recreates the swapchain, which publishes any visual changes the caller has
+ * made but not committed yet; callers that need several changes to appear together must make them
+ * back to back and commit without drawing in between. An optional export. */
 GgfxStatus ggfx_surface_dcomp_commit(GgfxDevice* dev, uint64_t surface_handle, char* err, size_t cap);
 
 /* [any-thread] Queries the Vulkan physical device's DRM render node and supported DMA-BUF
  * (fourcc, modifier) pairs. Writes up to mod_cap entries into out_mods (if non-NULL) and always
- * stores the total available pair count in out_info->modifier_count. Optional ABI v4 export. */
+ * stores the total available pair count in out_info->modifier_count. An optional export. */
 GgfxStatus ggfx_vulkan_drm_info(GgfxDevice* dev, GgfxVulkanDRMInfo* out_info,
                                 GgfxVulkanDRMModifier* out_mods, uint32_t mod_cap,
                                 char* err, size_t cap);
@@ -1042,14 +1051,14 @@ GgfxStatus ggfx_vulkan_drm_info(GgfxDevice* dev, GgfxVulkanDRMInfo* out_info,
  * image_id. The caller retains ownership of all FDs in desc (the driver duplicates FDs it hands
  * to Vulkan and closes duplicates on error). release_token (optional, 0 for none) is reported by
  * ggfx_image_retire_poll only after image_id has been disposed AND every GPU submission referencing
- * it has completed. Optional ABI v4 export. */
+ * it has completed. An optional export. */
 GgfxStatus ggfx_image_import_dmabuf(GgfxDevice* dev, uint32_t image_id,
                                     const GgfxDMABufDesc* desc, uint64_t release_token,
                                     char* err, size_t cap);
 
 /* [render-serialized] Non-blockingly polls GPU submission fences, destroys retired deferred
  * resources, and pops up to token_cap retired external image release tokens into out_tokens,
- * writing the popped count to *out_count. Optional ABI v4 export. */
+ * writing the popped count to *out_count. An optional export. */
 GgfxStatus ggfx_image_retire_poll(GgfxDevice* dev, uint64_t* out_tokens, uint32_t token_cap,
                                   uint32_t* out_count, char* err, size_t cap);
 

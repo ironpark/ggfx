@@ -207,11 +207,12 @@ func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(
 func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() }
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole
-// for native underlay views behind s; true restores opaque compositing). The change
-// takes effect from the next present. On Metal it lands in the same transaction as
-// that present; on DirectX 12 DirectComposition the swapchain is recreated and
-// committed just before it, not in the same transaction, so the window may briefly
-// show the new swapchain before its first frame.
+// for native underlay views behind s; true restores opaque compositing). On Metal
+// the change lands in the same transaction as the next present. On DirectX 12
+// DirectComposition it applies from the next frame drawn to s after the call, so a
+// frame already drawn but not yet presented keeps the old mode; the swapchain is
+// recreated and committed just before that frame's present, not in the same
+// transaction, so the window may briefly show the new swapchain before its first frame.
 func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 
 // SyncNextPresent registers a one-shot hook fn to run on the main thread inside
@@ -222,7 +223,8 @@ func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 func (s *Surface) SyncNextPresent(fn func()) bool { return s.surface.SyncNextPresent(fn) }
 
 // DCompDevice returns the Windows DirectComposition IDCompositionDevice pointer backing s,
-// or 0 on platforms or drivers without DirectComposition underlay support.
+// or 0 on platforms or drivers without DirectComposition underlay support. The pointer is
+// borrowed: it is not AddRef'd and becomes invalid once s is disposed.
 func (s *Surface) DCompDevice() uintptr {
 	if s == nil {
 		return 0
@@ -250,7 +252,8 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 }
 
 // RemoveUnderlayVisual detaches visual from s's DirectComposition root visual and releases it.
-// No-op on non-DComp drivers.
+// No-op on non-DComp drivers. Visuals are identified by pointer, and a later CreateUnderlayVisual
+// may return the same address, so a removed visual must not be used again.
 func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
 	if s == nil {
 		return
@@ -259,7 +262,9 @@ func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
 }
 
 // CommitDComp commits pending DirectComposition mutations on s's IDCompositionDevice.
-// Returns errors.ErrUnsupported on non-DComp drivers.
+// Returns errors.ErrUnsupported on non-DComp drivers. The driver also commits that device
+// when it creates, resizes or recreates s's swapchain, which publishes uncommitted changes
+// early, so changes that must appear together should be made back to back and committed at once.
 func (s *Surface) CommitDComp() error {
 	if s == nil {
 		return errors.ErrUnsupported

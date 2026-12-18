@@ -230,6 +230,9 @@ func (i *Image) ColorModel() color.Model {
 // If the image is a sub-image, Deallocate does nothing.
 //
 // If the image is disposed, Deallocate does nothing.
+//
+// An external image from [NewExternalDMABufImage] is the exception: Deallocate releases it
+// for good, and it is not allocated again. Draws from it afterwards draw nothing.
 func (i *Image) Deallocate() {
 	i.copyCheck()
 
