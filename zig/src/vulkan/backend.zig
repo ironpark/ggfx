@@ -304,17 +304,20 @@ fn fdsShareInode(fd_a: i32, fd_b: i32) bool {
 const SubmitScratch = struct {
     wait_sems: std.ArrayList(vk.Semaphore) = .empty,
     wait_stages: std.ArrayList(vk.Flags) = .empty,
+    signal_sems: std.ArrayList(vk.Semaphore) = .empty,
     pending_surfs: std.ArrayList(*swapchain_mod.Surface) = .empty,
 
     fn clear(self: *SubmitScratch) void {
         self.wait_sems.clearRetainingCapacity();
         self.wait_stages.clearRetainingCapacity();
+        self.signal_sems.clearRetainingCapacity();
         self.pending_surfs.clearRetainingCapacity();
     }
 
     fn deinit(self: *SubmitScratch, gpa: Allocator) void {
         self.wait_sems.deinit(gpa);
         self.wait_stages.deinit(gpa);
+        self.signal_sems.deinit(gpa);
         self.pending_surfs.deinit(gpa);
     }
 };
@@ -435,6 +438,14 @@ pub const Backend = struct {
     pending_ext_releases: std.ArrayList(struct { vk_image: vk.Image, layout: vk.ImageLayout }) = .empty,
     /// One-shot external sync_file semaphores waiting to be attached to the next `vkQueueSubmit`.
     pending_ext_waits: std.ArrayList(struct { id: u32, sem: vk.Semaphore }) = .empty,
+    /// The open CB acquires at least one external image from VK_QUEUE_FAMILY_FOREIGN_EXT (and so
+    /// also releases it back before it is submitted).
+    active_cb_acquires_foreign: bool = false,
+    /// Signaled by the last submission that released external images to the foreign queue
+    /// family, and not yet waited on. The next submission that acquires one waits on it: the
+    /// release's second synchronization scope and the acquire's first one do not apply, so
+    /// without it nothing orders a re-acquire after the previous release on this queue.
+    ext_release_sem: vk.Semaphore = .null_handle,
     device_lost: std.atomic.Value(bool) = .init(false),
     img_layout_undo: std.ArrayList(ImgLayoutUndo) = .empty,
     sc_undo: std.ArrayList(SwapchainUndo) = .empty,
@@ -545,6 +556,10 @@ pub const Backend = struct {
             }
         }
         self.pending_ext_waits.clearRetainingCapacity();
+        if (self.ext_release_sem != .null_handle) {
+            self.dev.disp.vkDestroySemaphore(self.dev.handle, self.ext_release_sem, null);
+            self.ext_release_sem = .null_handle;
+        }
 
         // Destroy all remaining live offscreen images.
         for (self.images.items.items) |*slot| {
@@ -925,16 +940,36 @@ pub const Backend = struct {
         const scratch = &self.submit_scratch;
         scratch.clear();
         const ext_wait_count = self.pending_ext_waits.items.len;
-        const max_waits = self.drawn_surfaces.items.len + ext_wait_count;
+        // A CB that acquires external images waits for the previous release of them and
+        // signals its own release (see `ext_release_sem`). Every CB that releases also acquired,
+        // so an unwaited release semaphore is always consumed before a new one replaces it.
+        const acquires_foreign = self.active_cb_acquires_foreign;
+        const wait_release = acquires_foreign and self.ext_release_sem != .null_handle;
+        const max_waits = self.drawn_surfaces.items.len + ext_wait_count + @intFromBool(wait_release);
         scratch.wait_sems.ensureTotalCapacity(self.gpa, max_waits) catch return error.OutOfMemory;
         scratch.wait_stages.ensureTotalCapacity(self.gpa, max_waits) catch return error.OutOfMemory;
+        scratch.signal_sems.ensureTotalCapacity(self.gpa, signal_sems.len + 1) catch return error.OutOfMemory;
         scratch.pending_surfs.ensureTotalCapacity(self.gpa, self.drawn_surfaces.items.len) catch return error.OutOfMemory;
 
         std.debug.assert(self.slot_ready[self.frame_index]);
         const frame = &self.slot_store[self.frame_index];
-        if (ext_wait_count > 0) {
-            frame.deferred_semaphores.ensureUnusedCapacity(self.gpa, ext_wait_count) catch return error.OutOfMemory;
+        const deferred_sems = ext_wait_count + @intFromBool(wait_release);
+        if (deferred_sems > 0) {
+            frame.deferred_semaphores.ensureUnusedCapacity(self.gpa, deferred_sems) catch return error.OutOfMemory;
         }
+
+        var release_sem: vk.Semaphore = .null_handle;
+        if (acquires_foreign) {
+            const sem_ci = vk.SemaphoreCreateInfo{};
+            try loader_mod.check(
+                self.dev.disp.vkCreateSemaphore(self.dev.handle, &sem_ci, null, &release_sem),
+                diag,
+                "vkCreateSemaphore(external release)",
+            );
+        }
+        errdefer if (release_sem != .null_handle) self.dev.disp.vkDestroySemaphore(self.dev.handle, release_sem, null);
+        scratch.signal_sems.appendSliceAssumeCapacity(signal_sems);
+        if (release_sem != .null_handle) scratch.signal_sems.appendAssumeCapacity(release_sem);
 
         self.releaseExternalImages(cb);
 
@@ -952,15 +987,22 @@ pub const Backend = struct {
             }
         }
         // Wait on any pending external DMA-BUF sync_file semaphores. The wait must block
-        // ALL_COMMANDS: the acquire from the foreign queue family ignores its srcStageMask, so
-        // only an all-stage wait orders its layout transition after the producer's writes.
+        // ALL_COMMANDS: the first synchronization scope of a pipeline barrier does not apply to
+        // the acquire from the foreign queue family it records, so only an all-stage wait orders
+        // that acquire (and its layout transition) after the producer's writes.
         for (self.pending_ext_waits.items) |pw| {
             if (pw.sem != .null_handle) {
                 scratch.wait_sems.appendAssumeCapacity(pw.sem);
                 scratch.wait_stages.appendAssumeCapacity(vk.PipelineStage.all_commands_bit);
             }
         }
+        // Order this CB's acquires after the previous submission's releases, for the same reason.
+        if (wait_release) {
+            scratch.wait_sems.appendAssumeCapacity(self.ext_release_sem);
+            scratch.wait_stages.appendAssumeCapacity(vk.PipelineStage.all_commands_bit);
+        }
         const wait_sems = scratch.wait_sems.items;
+        const all_signal_sems = scratch.signal_sems.items;
         const wait_stages = scratch.wait_stages.items;
 
         const entry = &frame.cmd_entries.items[self.active_entry_idx];
@@ -976,8 +1018,8 @@ pub const Backend = struct {
             .pWaitDstStageMask = if (wait_stages.len > 0) wait_stages.ptr else null,
             .commandBufferCount = 1,
             .pCommandBuffers = @ptrCast(&cb),
-            .signalSemaphoreCount = @intCast(signal_sems.len),
-            .pSignalSemaphores = if (signal_sems.len > 0) signal_sems.ptr else null,
+            .signalSemaphoreCount = @intCast(all_signal_sems.len),
+            .pSignalSemaphores = if (all_signal_sems.len > 0) all_signal_sems.ptr else null,
         };
         self.cb_phase.onSubmitAttempt();
         const submit_res = self.dev.disp.vkQueueSubmit(self.dev.graphics_queue, 1, @ptrCast(&submit_info), entry.fence);
@@ -1005,6 +1047,15 @@ pub const Backend = struct {
             }
         }
         self.pending_ext_waits.clearRetainingCapacity();
+        if (wait_release) {
+            frame.deferred_semaphores.appendAssumeCapacity(self.ext_release_sem);
+            self.ext_release_sem = .null_handle;
+        }
+        if (release_sem != .null_handle) {
+            std.debug.assert(self.ext_release_sem == .null_handle);
+            self.ext_release_sem = release_sem;
+        }
+        self.active_cb_acquires_foreign = false;
 
         self.last_submitted_serial += 1;
         const serial = self.last_submitted_serial;
@@ -1145,8 +1196,10 @@ pub const Backend = struct {
 
     /// Records a queue family ownership transfer of an external image between
     /// VK_QUEUE_FAMILY_FOREIGN_EXT (in GENERAL) and the graphics queue family (in a read layout).
-    /// The acquire ignores its srcStageMask and the release its dstStageMask, so those are
-    /// ALL_COMMANDS; ordering against the producer comes from the sync_file wait.
+    /// The barrier's first synchronization scope does not apply to an acquire, nor its second
+    /// scope to a release, so those stage masks are ALL_COMMANDS. An acquire is ordered by
+    /// semaphore waits at ALL_COMMANDS instead: the producer's sync_file and the previous
+    /// submission's release (`ext_release_sem`).
     fn cmdExternalOwnershipBarrier(
         self: *Backend,
         cb: vk.CommandBuffer,
@@ -1204,6 +1257,7 @@ pub const Backend = struct {
         if (img.needs_foreign_acquire) {
             self.cmdExternalOwnershipBarrier(cb, img.vk_image, layout, .acquire);
             img.needs_foreign_acquire = false;
+            self.active_cb_acquires_foreign = true;
         } else if (img.layout != layout) {
             self.cmdTransitionImage(cb, img.vk_image, img.layout, layout, false);
         }
@@ -1224,7 +1278,7 @@ pub const Backend = struct {
     fn releaseExternalImages(self: *Backend, cb: vk.CommandBuffer) void {
         for (self.active_cb_ext_images.items) |ext_id| {
             const img = self.images.getOpt(ext_id) orelse continue;
-            if (img.needs_foreign_acquire) continue;
+            if (!img.is_external or img.needs_foreign_acquire) continue;
             self.cmdExternalOwnershipBarrier(cb, img.vk_image, img.layout, .release);
             img.layout = .general;
             img.needs_foreign_acquire = true;
@@ -1572,6 +1626,7 @@ pub const Backend = struct {
         // (still-live external images retain their `acquire_semaphore`).
         for (self.active_cb_ext_images.items) |ext_id| {
             if (self.images.getOpt(ext_id)) |img| {
+                if (!img.is_external) continue;
                 img.used_in_active_cb = false;
                 img.layout = .general;
                 img.needs_foreign_acquire = true;
@@ -1579,6 +1634,7 @@ pub const Backend = struct {
         }
         self.active_cb_ext_images.clearRetainingCapacity();
         self.pending_ext_releases.clearRetainingCapacity();
+        self.active_cb_acquires_foreign = false;
         for (self.pending_ext_waits.items) |pw| {
             const owned_by_live = if (self.images.getOpt(pw.id)) |img| img.acquire_semaphore == pw.sem else false;
             if (!owned_by_live and pw.sem != .null_handle) {
@@ -2200,6 +2256,16 @@ pub const Backend = struct {
             // CB is submitted (the VkImage stays alive until then, see `deferred_images`).
             if (img.is_external and img.used_in_active_cb and !img.needs_foreign_acquire) {
                 self.pending_ext_releases.appendAssumeCapacity(.{ .vk_image = img.vk_image, .layout = img.layout });
+            }
+            // Its id may be reused before that submit (the C ABI allows it within a batch), so
+            // the open CB must stop tracking it by id.
+            if (img.is_external and img.used_in_active_cb) {
+                for (self.active_cb_ext_images.items, 0..) |ext_id, idx| {
+                    if (ext_id == id) {
+                        _ = self.active_cb_ext_images.swapRemove(idx);
+                        break;
+                    }
+                }
             }
 
             const retire_serial: u64 = if (img.is_external)
