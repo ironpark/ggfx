@@ -125,7 +125,24 @@ func translateNaga(src string, stage ir.ShaderStage, entry string) (string, map[
 	if err != nil {
 		return "", nil, err
 	}
-	return text, info.EntryPointNames, nil
+	return defineSelect(text), info.EntryPointNames, nil
+}
+
+// selectHLSL defines select for the vector types that the decoder writes. In a definition, the
+// ternary operator works on each component.
+const selectHLSL = `float4 select(bool4 c, float4 a, float4 b) { return c ? a : b; }
+uint4 select(bool4 c, uint4 a, uint4 b) { return c ? a : b; }
+bool4 select(bool4 c, bool4 a, bool4 b) { return c ? a : b; }
+`
+
+// defineSelect puts selectHLSL before a text that calls select. naga writes select for a vector
+// condition for each shader model. That function is part of HLSL 2021, and the compiler of
+// Direct3D 11 (shader model 5.0) does not have it.
+func defineSelect(text string) string {
+	if !strings.Contains(text, "select(") {
+		return text
+	}
+	return selectHLSL + text
 }
 
 // shaderBindings maps the constant buffer of binding 0 to register 0. It maps the texture and the

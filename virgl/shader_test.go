@@ -362,3 +362,27 @@ float4 fs_main() : SV_Target0
 		t.Errorf("the HLSL keeps a sampler heap:\n%s", pair.fragmentHLSL)
 	}
 }
+
+// TestSelectHasADefinition verifies that a text with a select of a vector condition also defines
+// select, and that a text without a select stays as it is. The compiler of Direct3D 11 refuses a
+// call of select without a definition.
+func TestSelectHasADefinition(t *testing.T) {
+	const src = "@vertex fn vs_main(@location(0) p: vec4<f32>) -> @builtin(position) vec4<f32> {\n" +
+		"  return select(vec4<f32>(0.0), p, p < vec4<f32>(1.0));\n}\n"
+	text, _, err := compileHLSL(src, ir.StageVertex, "vs_main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	call := strings.LastIndex(text, "select(")
+	def := strings.Index(text, "float4 select(bool4 c, float4 a, float4 b)")
+	if def < 0 || call <= def {
+		t.Fatalf("the definition of select is at %d and its last call is at %d, want the definition first:\n%s", def, call, text)
+	}
+	text, _, err = compileHLSL(validVertexWGSL, ir.StageVertex, "vs_main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(text, "select(") {
+		t.Fatalf("a text without a select has one:\n%s", text)
+	}
+}
