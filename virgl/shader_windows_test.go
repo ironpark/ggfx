@@ -45,14 +45,6 @@ IMM[0] FLT32 {0, 1, 0, 0}
   3: END
 `
 
-// varyingFS copies the varying GENERIC[0] to the color.
-const varyingFS = `FRAG
-DCL IN[0], GENERIC[0], PERSPECTIVE
-DCL OUT[0], COLOR
-  0: MOV OUT[0], IN[0]
-  1: END
-`
-
 // fragCoordFS writes the window position of the pixel, scaled by 1/64, to red and green. It declares
 // the coordinate properties that Mesa writes for gl_FragCoord.
 const fragCoordFS = `FRAG
@@ -565,20 +557,6 @@ func opSign(v float32) float32 {
 	return 0
 }
 
-// shaderText joins the lines of a shader, then its numbered instructions and END. RESULT in an
-// instruction becomes the register result.
-func shaderText(lines, insts []string, result string) string {
-	var b strings.Builder
-	for _, l := range lines {
-		b.WriteString(l + "\n")
-	}
-	for i, in := range insts {
-		fmt.Fprintf(&b, "  %d: %s\n", i, strings.ReplaceAll(in, "RESULT", result))
-	}
-	fmt.Fprintf(&b, "  %d: END\n", len(insts))
-	return b.String()
-}
-
 // opcodeVS returns the vertex shader of a vertex-stage opcode test. Its varying is OUT[1].
 func opcodeVS(body []string) string {
 	lines := []string{
@@ -647,25 +625,6 @@ func TestShaderOpcodes(t *testing.T) {
 		t.Run("vertex "+c.name, func(t *testing.T) { runOpcodeCase(t, d, c, true) })
 		t.Run("fragment "+c.name, func(t *testing.T) { runOpcodeCase(t, d, c, false) })
 	}
-}
-
-// lastConstantVS returns a vertex shader that declares n constants and copies only the last one.
-func lastConstantVS(n int) string {
-	lines := []string{
-		"VERT",
-		"DCL IN[0]",
-		"DCL OUT[0], POSITION",
-		"DCL OUT[1], GENERIC[0]",
-		fmt.Sprintf("DCL CONST[0..%d]", n-1),
-		"IMM[0] FLT32 {0, 1, 0, 0}",
-	}
-	insts := []string{
-		"MOV OUT[0].xy, IN[0].xyxx",
-		"MOV OUT[0].z, IMM[0].xxxx",
-		"MOV OUT[0].w, IMM[0].yyyy",
-		fmt.Sprintf("MOV RESULT, CONST[%d]", n-1),
-	}
-	return shaderText(lines, insts, "OUT[1]")
 }
 
 // TestShaderConstantsOffset verifies that the last declared constant arrives and that sys follows it.
