@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
 	"unicode/utf8"
 	"unsafe"
 
@@ -37,6 +38,9 @@ const (
 	// maxFailedCompileBytes is the largest error text that the record keeps for one failed compile, in
 	// bytes. The record keeps the start of a longer text.
 	maxFailedCompileBytes = 4 << 10
+	// internalCompilerError is the part of the text of D3DCompile that names a fault of the compiler. The
+	// compiler gives it when its own validator refuses the output of its optimizer.
+	internalCompilerError = "Internal Compiler Error"
 )
 
 // bytecodeKey names one compiled stage: the target profile, the entry point, and the SHA-256 of the
@@ -212,18 +216,40 @@ func (d *Device3D) bytecodeOf(src, entry, target string, record *failureRecord) 
 	return code, nil
 }
 
-// CompileStage compiles the HLSL text src of one stage in the calling process, with the flags of the
-// device. It returns a copy of the bytecode of the entry point for the target profile. A compiler process
-// calls it for a device with the option Compile.
+// CompileStage compiles the HLSL text src of one stage in the calling process, as a device without the
+// option Compile does. It returns a copy of the bytecode of the entry point for the target profile. A
+// compiler process calls it for a device with the option Compile.
 func CompileStage(src, entry, target string) ([]byte, error) {
 	return compileStage(src, entry, target)
 }
 
 // compileStage compiles the HLSL source of one stage and returns a copy of the bytecode of its entry
-// point. It releases the blob of D3DCompile before it returns. The source name is empty, so the
-// compiler text does not name a file or the working directory.
+// point.
 func compileStage(src, entry, target string) ([]byte, error) {
-	blob, err := _D3DCompile([]byte(src), "", nil, nil, entry, target, shaderCompileFlags, 0)
+	return withPlainCompile(func(flags uint32) ([]byte, error) {
+		return compileStageWith(src, entry, target, flags)
+	})
+}
+
+// withPlainCompile calls compile with shaderCompileFlags. When the optimizer makes output that the compiler
+// itself refuses, withPlainCompile calls compile one more time without optimization. When that call also
+// fails, the first error returns. Another error gives no second call, because it does not depend on the optimizer.
+func withPlainCompile(compile func(flags uint32) ([]byte, error)) ([]byte, error) {
+	code, err := compile(shaderCompileFlags)
+	if err == nil || !strings.Contains(err.Error(), internalCompilerError) {
+		return code, err
+	}
+	if code, plainErr := compile(uint32(_D3DCOMPILE_SKIP_OPTIMIZATION)); plainErr == nil {
+		return code, nil
+	}
+	return nil, err
+}
+
+// compileStageWith compiles the HLSL source of one stage with flags. It releases the blob of D3DCompile
+// before it returns. The source name is empty, so the compiler text does not name a file or the working
+// directory.
+func compileStageWith(src, entry, target string, flags uint32) ([]byte, error) {
+	blob, err := _D3DCompile([]byte(src), "", nil, nil, entry, target, flags, 0)
 	if err != nil {
 		return nil, err
 	}

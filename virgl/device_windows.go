@@ -67,9 +67,9 @@ func NewDeviceDecoder(o DeviceOptions) (*Decoder, string, error) {
 	return newRoot(dev, dev.Close, limit), dev.AdapterName(), nil
 }
 
-// CompileStage compiles the HLSL text src of one stage in the calling process, with the flags of the
-// device. It returns the bytecode of the entry point for the target profile. A compiler process calls
-// it for each request of a device with the option Compile.
+// CompileStage compiles the HLSL text src of one stage in the calling process, as a device without the
+// option Compile does. It returns the bytecode of the entry point for the target profile. A compiler process
+// calls it for each request of a device with the option Compile.
 func CompileStage(src, entry, target string) ([]byte, error) {
 	return directx.CompileStage(src, entry, target)
 }

@@ -302,3 +302,93 @@ func TestDevice3DFailureRecordUnavailable(t *testing.T) {
 		t.Errorf("the vertex text compiled %d times, want 3: the device recorded a failure of the compiler", n)
 	}
 }
+
+// swapPixelHLSL swaps two values, one with abs and one with a negation. The optimizer of D3DCompile
+// makes one swap instruction of it, and the validator then refuses the modifiers. So each optimization
+// level fails with an internal compiler error.
+const swapPixelHLSL = `
+struct PSIn {
+	float4 pos : SV_Position;
+	float3 col : TEXCOORD0;
+};
+
+float4 main(PSIn i) : SV_Target {
+	bool left = i.pos.x < 32.0;
+	float p = left ? abs(i.col.r) : -i.col.g;
+	float q = left ? -i.col.g : abs(i.col.r);
+	return float4(p, q, 0.0, 1.0);
+}
+`
+
+// TestDevice3DCompilerInternalError draws with a valid text that the optimizer of D3DCompile cannot
+// compile. The left half of the triangle has the red value in the red channel, and the right half has it
+// in the green channel. The target stores a negative value as 0.
+func TestDevice3DCompilerInternalError(t *testing.T) {
+	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
+		p := mustPipeline(t, d, drawPipelineDesc(swapPixelHLSL))
+		drawTriangleWith(t, d, "the pipeline of the swap", p, func(x, y int) [4]byte {
+			return triangleWantWith(func(c [4]byte) [4]byte {
+				if x < 32 {
+					return [4]byte{c[0], 0, 0, 255}
+				}
+				return [4]byte{0, c[0], 0, 255}
+			})(x, y)
+		})
+	})
+}
+
+// TestWithPlainCompile counts the calls of a compile function and reads their flags. Only an internal
+// compiler error gives a second call, and the first error returns when both calls fail.
+func TestWithPlainCompile(t *testing.T) {
+	internal := errors.New("error X8000: D3D11 Internal Compiler Error: Invalid Bytecode")
+	invalid := errors.New("error X3004: undeclared identifier")
+	second := errors.New("the second compile failed")
+	optimized, plain := shaderCompileFlags, uint32(_D3DCOMPILE_SKIP_OPTIMIZATION)
+	cases := []struct {
+		name    string
+		results []error // the result of each call
+		flags   []uint32
+		want    error
+	}{
+		{"valid text", []error{nil}, []uint32{optimized}, nil},
+		{"text that is not valid", []error{invalid}, []uint32{optimized}, invalid},
+		{"internal error", []error{internal, nil}, []uint32{optimized, plain}, nil},
+		{"two failures", []error{internal, second}, []uint32{optimized, plain}, internal},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			var flags []uint32
+			code, err := withPlainCompile(func(f uint32) ([]byte, error) {
+				flags = append(flags, f)
+				if len(flags) > len(c.results) {
+					return nil, errors.New("too many calls")
+				}
+				if err := c.results[len(flags)-1]; err != nil {
+					return nil, err
+				}
+				return []byte{byte(len(flags))}, nil
+			})
+			if !slices.Equal(flags, c.flags) {
+				t.Errorf("flags of the calls %#x, want %#x", flags, c.flags)
+			}
+			if err != c.want {
+				t.Errorf("error %v, want %v", err, c.want)
+			}
+			if c.want == nil && !slices.Equal(code, []byte{byte(len(c.flags))}) {
+				t.Errorf("code %v, want the code of call %d", code, len(c.flags))
+			}
+		})
+	}
+}
+
+// TestCompileStageErrors verifies the error text of a text that is not valid HLSL. The text names the
+// fault, and it does not name an internal compiler error.
+func TestCompileStageErrors(t *testing.T) {
+	_, err := CompileStage("float4 main() : SV_Target { return notDeclared; }", "main", "ps_5_0")
+	if err == nil {
+		t.Fatal("CompileStage compiled a text with an unknown name")
+	}
+	if text := err.Error(); !strings.Contains(text, "notDeclared") || strings.Contains(text, internalCompilerError) {
+		t.Errorf("CompileStage: error %q, want the unknown name and no internal compiler error", text)
+	}
+}
