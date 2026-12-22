@@ -310,7 +310,8 @@ var integerConsts = [8][4]uint32{
 	{4, 5, 2, 0},
 }
 
-// integerCases holds the integer opcodes. The TGSI page gives each result.
+// integerCases holds the integer opcodes. The TGSI page gives each result except the sign of MOD.
+// WGSL gives a remainder the sign of the dividend.
 var integerCases = []bitsCase{
 	{name: "AND", body: []string{"AND TEMP[0], CONST[1].xxxx, CONST[1].yyyy"}, consts: integerConsts, want: 0x30303030},
 	{name: "OR", body: []string{"OR TEMP[0], CONST[1].xxxx, CONST[0].zzzz"}, consts: integerConsts, want: 0xf0f0f0f7},
@@ -332,12 +333,90 @@ var integerCases = []bitsCase{
 	{name: "USHR", body: []string{"USHR TEMP[0], CONST[0].wwww, CONST[3].xxxx"}, consts: integerConsts, want: 0x08000000},
 	{name: "USHR count 36", body: []string{"USHR TEMP[0], CONST[0].wwww, CONST[2].wwww"}, consts: integerConsts, want: 0x08000000},
 	{name: "USHR all bits", body: []string{"USHR TEMP[0], CONST[0].xxxx, CONST[2].yyyy"}, consts: integerConsts, want: 3},
+	{name: "NOT of each component", body: []string{"NOT TEMP[1], CONST[1]", "MOV TEMP[0], TEMP[1].zzzz"}, consts: integerConsts, want: 1},
+	{name: "NOT", body: []string{"NOT TEMP[0], CONST[1].xxxx"}, consts: integerConsts, want: 0x0f0f0f0f},
+	{name: "NOT of all bits", body: []string{"NOT TEMP[0], CONST[0].xxxx"}, consts: integerConsts, want: 0},
+	{name: "XOR", body: []string{"XOR TEMP[0], CONST[1].xxxx, CONST[1].yyyy"}, consts: integerConsts, want: 0xcccccccc},
+	{name: "INEG", body: []string{"INEG TEMP[0], CONST[0].zzzz"}, consts: integerConsts, want: 0xfffffff9},
+	{name: "INEG of the sign bit", body: []string{"INEG TEMP[0], CONST[0].wwww"}, consts: integerConsts, want: signBit},
+	{name: "IABS negative", body: []string{"IABS TEMP[0], CONST[1].wwww"}, consts: integerConsts, want: 3},
+	{name: "IABS positive", body: []string{"IABS TEMP[0], CONST[0].zzzz"}, consts: integerConsts, want: 7},
+	{name: "IABS of the sign bit", body: []string{"IABS TEMP[0], CONST[0].wwww"}, consts: integerConsts, want: signBit},
+	{name: "ISSG negative", body: []string{"ISSG TEMP[0], CONST[1].wwww"}, consts: integerConsts, want: allBits},
+	{name: "ISSG zero", body: []string{"ISSG TEMP[0], CONST[3].wwww"}, consts: integerConsts, want: 0},
+	{name: "ISSG positive", body: []string{"ISSG TEMP[0], CONST[0].zzzz"}, consts: integerConsts, want: 1},
+	{name: "U2F all bits", body: []string{"U2F TEMP[0], CONST[0].xxxx"}, consts: integerConsts, want: f32(4294967296)},
+	{name: "U2F", body: []string{"U2F TEMP[0], CONST[2].yyyy"}, consts: integerConsts, want: f32(30)},
+	{name: "UMUL wraps", body: []string{"UMUL TEMP[0], CONST[0].xxxx, CONST[0].zzzz"}, consts: integerConsts, want: 0xfffffff9},
+	{name: "UMAD", body: []string{"UMAD TEMP[0], CONST[2].yyyy, CONST[0].zzzz, CONST[2].xxxx"}, consts: integerConsts, want: 213},
+	{name: "UMAD wraps", body: []string{"UMAD TEMP[0], CONST[0].wwww, CONST[3].zzzz, CONST[3].yyyy"}, consts: integerConsts, want: 5},
+	{name: "UDIV", body: []string{"UDIV TEMP[0], CONST[0].xxxx, CONST[3].zzzz"}, consts: integerConsts, want: 0x7fffffff},
+	{name: "UDIV by zero", body: []string{"UDIV TEMP[0], CONST[0].zzzz, CONST[3].wwww"}, consts: integerConsts, want: allBits},
+	{name: "UMOD", body: []string{"UMOD TEMP[0], CONST[0].xxxx, CONST[2].yyyy"}, consts: integerConsts, want: 15},
+	{name: "UMOD by zero", body: []string{"UMOD TEMP[0], CONST[0].zzzz, CONST[3].wwww"}, consts: integerConsts, want: allBits},
+	{name: "IDIV toward zero", body: []string{"INEG TEMP[1], CONST[0].zzzz", "IDIV TEMP[0], TEMP[1], CONST[3].zzzz"}, consts: integerConsts, want: 0xfffffffd},
+	{name: "MOD of a negative value", body: []string{"INEG TEMP[1], CONST[0].zzzz", "MOD TEMP[0], TEMP[1], CONST[3].xxxx"}, consts: integerConsts, want: 0xfffffffd},
+	{name: "MOD of a negative divisor", body: []string{"INEG TEMP[1], CONST[3].xxxx", "MOD TEMP[0], CONST[0].zzzz, TEMP[1]"}, consts: integerConsts, want: 3},
+	{name: "IMAX signed", body: []string{"IMAX TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: integerConsts, want: 1},
+	{name: "UMAX unsigned", body: []string{"UMAX TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: integerConsts, want: allBits},
+	{name: "UMIN unsigned", body: []string{"UMIN TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: integerConsts, want: 1},
+	{name: "ISHR keeps the sign", body: []string{"ISHR TEMP[0], CONST[0].wwww, CONST[3].xxxx"}, consts: integerConsts, want: 0xf8000000},
+	{name: "ISHR count 36", body: []string{"ISHR TEMP[0], CONST[0].wwww, CONST[2].wwww"}, consts: integerConsts, want: 0xf8000000},
+	{name: "USLT unsigned", body: []string{"USLT TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: integerConsts, want: 0},
+	{name: "USLT true", body: []string{"USLT TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: integerConsts, want: allBits},
+	{name: "USLT equal", body: []string{"USLT TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: integerConsts, want: 0},
+	{name: "USGE unsigned", body: []string{"USGE TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: integerConsts, want: allBits},
+	{name: "USGE false", body: []string{"USGE TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: integerConsts, want: 0},
+	{name: "USGE equal", body: []string{"USGE TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: integerConsts, want: allBits},
+	{name: "USEQ true", body: []string{"USEQ TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: integerConsts, want: allBits},
+	{name: "USEQ false", body: []string{"USEQ TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: integerConsts, want: 0},
+	{name: "USNE true", body: []string{"USNE TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: integerConsts, want: allBits},
+	{name: "USNE false", body: []string{"USNE TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: integerConsts, want: 0},
 	{name: "immediate", imms: []string{"UINT32 {4294967295, 2147483648, 2139095041, 1}"},
 		body: []string{"UADD TEMP[0], IMM[3].zzzz, IMM[3].wwww"}, consts: integerConsts, want: signalingNaN + 1},
 }
 
-// TestShaderCompareOpcodes runs each float compare in both stages. FSLT, FSEQ, FSGE, and FSNE write all
-// bits set or 0, and SLT and SGE write 1.0 or 0.0.
+// mathConsts holds the floats 2.75, -2.75, 4, and 0.125 in CONST[0]. CONST[1] holds half of pi, pi, 0, and
+// 3221225472, which is above the largest int. CONST[2] holds 2.25 and 2.5.
+var mathConsts = [8][4]uint32{
+	{f32(2.75), f32(-2.75), f32(4), f32(0.125)},
+	{f32(math.Pi / 2), f32(math.Pi), 0, f32(3221225472)},
+	{f32(2.25), f32(2.5), 0, 0},
+}
+
+// mathCases holds the float functions, the compares with a float result, and the conversions to an
+// integer. ROUND removes the error of SQRT, LG2, SIN, and COS, which WARP does not compute exactly.
+// The TGSI page does not define ROUND of a half, and WGSL gives the even integer.
+var mathCases = []bitsCase{
+	{name: "F2I toward zero", body: []string{"F2I TEMP[0], CONST[0].yyyy"}, consts: mathConsts, want: 0xfffffffe},
+	{name: "F2U toward zero", body: []string{"F2U TEMP[0], CONST[0].xxxx"}, consts: mathConsts, want: 2},
+	{name: "F2U above the int range", body: []string{"F2U TEMP[0], CONST[1].wwww"}, consts: mathConsts, want: 0xc0000000},
+	{name: "TRUNC", body: []string{"TRUNC TEMP[0], CONST[0].yyyy"}, consts: mathConsts, want: f32(-2)},
+	{name: "TRUNC positive", body: []string{"TRUNC TEMP[0], CONST[0].xxxx"}, consts: mathConsts, want: f32(2)},
+	{name: "TRUNC of each component", body: []string{"TRUNC TEMP[1], CONST[0]", "MOV TEMP[0], TEMP[1].zzzz"}, consts: mathConsts, want: f32(4)},
+	{name: "CEIL", body: []string{"CEIL TEMP[0], CONST[0].yyyy"}, consts: mathConsts, want: f32(-2)},
+	{name: "CEIL positive", body: []string{"CEIL TEMP[0], CONST[0].xxxx"}, consts: mathConsts, want: f32(3)},
+	{name: "ROUND", body: []string{"ROUND TEMP[0], CONST[0].xxxx"}, consts: mathConsts, want: f32(3)},
+	{name: "ROUND below a half", body: []string{"ROUND TEMP[0], CONST[2].xxxx"}, consts: mathConsts, want: f32(2)},
+	{name: "ROUND of a half", body: []string{"ROUND TEMP[0], CONST[2].yyyy"}, consts: mathConsts, want: f32(2)},
+	{name: "SEQ equal", body: []string{"SEQ TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: mathConsts, want: f32(1)},
+	{name: "SEQ different", body: []string{"SEQ TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: mathConsts, want: 0},
+	{name: "SNE different", body: []string{"SNE TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: mathConsts, want: f32(1)},
+	{name: "SNE equal", body: []string{"SNE TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: mathConsts, want: 0},
+	{name: "SGT greater", body: []string{"SGT TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: mathConsts, want: f32(1)},
+	{name: "SGT equal", body: []string{"SGT TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: mathConsts, want: 0},
+	{name: "SGT less", body: []string{"SGT TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: mathConsts, want: 0},
+	{name: "SLE equal", body: []string{"SLE TEMP[0], CONST[0].xxxx, CONST[0].xxxx"}, consts: mathConsts, want: f32(1)},
+	{name: "SLE greater", body: []string{"SLE TEMP[0], CONST[0].xxxx, CONST[0].yyyy"}, consts: mathConsts, want: 0},
+	{name: "SLE less", body: []string{"SLE TEMP[0], CONST[0].yyyy, CONST[0].xxxx"}, consts: mathConsts, want: f32(1)},
+	{name: "SQRT of x to each component", body: []string{"SQRT TEMP[1], CONST[0].zxyw", "ROUND TEMP[0], TEMP[1].wwww"}, consts: mathConsts, want: f32(2)},
+	{name: "LG2 of x to each component", body: []string{"LG2 TEMP[1], CONST[0].wxyz", "ROUND TEMP[0], TEMP[1].zzzz"}, consts: mathConsts, want: f32(-3)},
+	{name: "SIN of x to each component", body: []string{"SIN TEMP[1], CONST[1].xyyy", "ROUND TEMP[0], TEMP[1].yyyy"}, consts: mathConsts, want: f32(1)},
+	{name: "COS of x to each component", body: []string{"COS TEMP[1], CONST[1].yxxx", "ROUND TEMP[0], TEMP[1].wwww"}, consts: mathConsts, want: f32(-1)},
+}
+
+// TestShaderCompareOpcodes runs FSLT, FSEQ, FSGE, FSNE, SLT, and SGE in both stages. The first four
+// write all bits set or 0, and SLT and SGE write 1.0 or 0.0.
 func TestShaderCompareOpcodes(t *testing.T) {
 	runBitsCases(t, compareCases)
 }
@@ -345,6 +424,41 @@ func TestShaderCompareOpcodes(t *testing.T) {
 // TestShaderIntegerOpcodes runs each integer opcode in both stages and compares all 32 bits of the result.
 func TestShaderIntegerOpcodes(t *testing.T) {
 	runBitsCases(t, integerCases)
+}
+
+// TestShaderMathOpcodes runs the compares SEQ, SNE, SGT, and SLE, the float functions, and the
+// conversions to an integer in both stages.
+func TestShaderMathOpcodes(t *testing.T) {
+	runBitsCases(t, mathCases)
+}
+
+// edgeConsts holds a NaN, 1e20, -1e20, and -1.0 in CONST[0], and 7, 0, the sign bit, and -1 as int in
+// CONST[1].
+var edgeConsts = [8][4]uint32{
+	{quietNaN, f32(1e20), f32(-1e20), f32(-1)},
+	{7, 0, signBit, allBits},
+}
+
+// edgeCases holds operands for which the TGSI page defines no result. A guest can send them, so each one
+// must have a fixed result and must not stop the device. The values are the results of today.
+var edgeCases = []bitsCase{
+	{name: "IDIV by zero", body: []string{"IDIV TEMP[0], CONST[1].xxxx, CONST[1].yyyy"}, consts: edgeConsts, want: 7},
+	{name: "IDIV of the sign bit by -1", body: []string{"IDIV TEMP[0], CONST[1].zzzz, CONST[1].wwww"}, consts: edgeConsts, want: signBit},
+	{name: "MOD by zero", body: []string{"MOD TEMP[0], CONST[1].xxxx, CONST[1].yyyy"}, consts: edgeConsts, want: 0},
+	{name: "MOD of the sign bit by -1", body: []string{"MOD TEMP[0], CONST[1].zzzz, CONST[1].wwww"}, consts: edgeConsts, want: 0},
+	{name: "IDIV by a zero immediate", imms: []string{"INT32 {0, 0, 0, 0}"}, body: []string{"IDIV TEMP[0], CONST[1].xxxx, IMM[3].xxxx"}, consts: edgeConsts, want: 7},
+	{name: "UDIV by a zero immediate", imms: []string{"UINT32 {0, 0, 0, 0}"}, body: []string{"UDIV TEMP[0], CONST[1].xxxx, IMM[3].xxxx"}, consts: edgeConsts, want: allBits},
+	{name: "F2I of a NaN", body: []string{"F2I TEMP[0], CONST[0].xxxx"}, consts: edgeConsts, want: signBit},
+	{name: "F2I above the range", body: []string{"F2I TEMP[0], CONST[0].yyyy"}, consts: edgeConsts, want: 0x7fffff80},
+	{name: "F2I below the range", body: []string{"F2I TEMP[0], CONST[0].zzzz"}, consts: edgeConsts, want: signBit},
+	{name: "F2U of a NaN", body: []string{"F2U TEMP[0], CONST[0].xxxx"}, consts: edgeConsts, want: 0},
+	{name: "F2U above the range", body: []string{"F2U TEMP[0], CONST[0].yyyy"}, consts: edgeConsts, want: 0xffffff00},
+	{name: "F2U of a negative value", body: []string{"F2U TEMP[0], CONST[0].wwww"}, consts: edgeConsts, want: 0},
+}
+
+// TestShaderEdgeOpcodes runs the divisions and the conversions without a defined result in both stages.
+func TestShaderEdgeOpcodes(t *testing.T) {
+	runBitsCases(t, edgeCases)
 }
 
 // bitsConsts holds integers and bit patterns that a float move can change.

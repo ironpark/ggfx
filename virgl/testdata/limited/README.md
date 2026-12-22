@@ -728,6 +728,24 @@ This section lists the opcodes of the opcode scenes and the rules of their trans
 | DDX | deriv | `3: DDX TEMP[6].x, TEMP[3].xxxx`, and `18: DDX TEMP[16].x, TEMP[15].xxxx` inside `15: UIF` | Derivative along the x of the target. Section "DDY" |
 | DDY | deriv | `7: DDY TEMP[10].x, TEMP[9].xxxx`, and `21: DDY TEMP[19].x, TEMP[18].xxxx` inside `15: UIF` | Derivative along the rows of the target. Section "DDY" |
 
+No recording holds the opcodes of the next table. The TGSI page gives their results, and the tests `TestShaderIntegerOpcodes`, `TestShaderMathOpcodes`, and `TestShaderEdgeOpcodes` run them in both stages. Android 16 sends NOT when a click starts on a list entry.
+
+| Opcode | Result |
+| :--- | :--- |
+| NOT, XOR | Bitwise not, bitwise exclusive or |
+| INEG, IABS, ISSG | Negative value, absolute value, and sign of a signed integer. INEG and IABS of the sign bit give the sign bit |
+| UMUL, UMAD | Low 32 bits of the product, and of the product plus src2 |
+| UDIV, UMOD | Unsigned quotient and remainder. A divisor of 0 gives all bits set |
+| IDIV, MOD | Signed quotient toward zero, and a remainder with the sign of src0. The page gives no result for a divisor of 0. The translation gives src0 for IDIV and 0 for MOD |
+| IMAX, UMAX, UMIN | Signed maximum, unsigned maximum, unsigned minimum |
+| ISHR | Shift right by the low 5 bits of src1, with copies of the sign bit from the left |
+| USLT, USGE, USEQ, USNE | Unsigned compare, all bits set or 0 |
+| U2F | Unsigned integer to float |
+| F2I, F2U | Float to integer, toward zero. The page gives no result for a NaN or a value outside the range. The translation gives the nearest limit that a float holds. A NaN gives the sign bit for F2I and 0 for F2U |
+| SEQ, SNE, SGT, SLE | 1.0 or 0.0 |
+| TRUNC, CEIL, ROUND | Integer toward zero, next integer above, and nearest integer. ROUND of a half gives the even integer |
+| SQRT, LG2, SIN, COS | Function of src.x, in each component |
+
 The shader lines of UIF, ELSE, ENDIF, and TXB come from the program of branch row 0. The lines of BGNLOOP, BRK, ENDLOOP, and IMIN come from the program of loop row 0. No recording holds SLT, SGE, or an indirect index with an offset. Mesa writes FSLT and FSGE for the compares of OpenGL ES 2.0 on `Caps("ggfx")`. No recording and no shader of the corpus of `TestShaderCorpus` holds IF or CONT.
 
 ### Blocks
@@ -801,7 +819,7 @@ The parser refuses these opcodes with a reason. The CREATE_OBJECT of the shader 
 | :--- | :--- |
 | IF | `opcode IF is a branch on a float value, which the translation does not support` |
 | CONT | `opcode CONT is a jump to the next iteration, which the translation does not support` |
-| An opcode outside the table of the parser, such as F2I | `unknown opcode "F2I"` |
+| An opcode outside the table of the parser, such as BREV | `unknown opcode "BREV"` |
 
 The parser also refuses these forms:
 

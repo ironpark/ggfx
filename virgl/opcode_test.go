@@ -84,7 +84,7 @@ func TestShaderRefusals(t *testing.T) {
 			"DDX inside the BGNLOOP of instruction 0"},
 		{"DDY inside a branch of a loop", proto.StageFragment, refusedFS("BGNLOOP :0", "UIF IN[0].xxxx :3",
 			"DDY TEMP[0], IN[0]", "ENDIF", "BRK", "ENDLOOP :0"), "DDY inside the BGNLOOP of instruction 0"},
-		{"opcode outside the table", proto.StageFragment, refusedFS("F2I TEMP[0], IN[0]"), `unknown opcode "F2I"`},
+		{"opcode outside the table", proto.StageFragment, refusedFS("BREV TEMP[0], IN[0]"), `unknown opcode "BREV"`},
 	}
 	dec, dev := newDrawFixture(t, "fs")
 	for i, c := range cases {

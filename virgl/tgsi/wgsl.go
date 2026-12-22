@@ -188,10 +188,22 @@ func maskText(a, b, op string) string {
 	return "select(vec4<u32>(0u), vec4<u32>(4294967295u), " + a + " " + op + " " + b + ")"
 }
 
-// shiftText shifts a by the low 5 bits of b, as the TGSI page defines SHL and USHR.
+// shiftText shifts a by the low 5 bits of b, as the TGSI page defines SHL, USHR, and ISHR.
 func shiftText(a, b, op string) string {
 	return a + " " + op + " (" + b + " & vec4<u32>(31u))"
 }
+
+// divideText returns the quotient or the remainder of a and b. The TGSI page defines all bits set for a
+// divisor of 0.
+func divideText(a, b, op string) string {
+	return "select(" + a + " " + op + " " + b + ", vec4<u32>(4294967295u), " + b + " == vec4<u32>(0u))"
+}
+
+// scalarText applies the WGSL function name to component x of a and splats the result to a vector.
+func scalarText(name, a string) string { return "vec4<f32>(" + name + "(" + a + ".x))" }
+
+// bitsText returns the bits of an expression with a vec4<i32> result.
+func bitsText(expr string) string { return "bitcast<vec4<u32>>(" + expr + ")" }
 
 // floatExpr returns the WGSL expression of an opcode with a float result. Each argument is one
 // parenthesized operand of the type of the opcode.
@@ -229,6 +241,14 @@ func floatExpr(op string, a []string) (string, error) {
 		return compareText(a[0], a[1], "<"), nil
 	case "SGE":
 		return compareText(a[0], a[1], ">="), nil
+	case "SEQ":
+		return compareText(a[0], a[1], "=="), nil
+	case "SNE":
+		return compareText(a[0], a[1], "!="), nil
+	case "SGT":
+		return compareText(a[0], a[1], ">"), nil
+	case "SLE":
+		return compareText(a[0], a[1], "<="), nil
 	case "CMP":
 		return "select(" + a[2] + ", " + a[1] + ", " + a[0] + " < vec4<f32>(0.0))", nil
 	case "SSG":
@@ -239,8 +259,22 @@ func floatExpr(op string, a []string) (string, error) {
 	case "POW":
 		return "vec4<f32>(pow(" + a[0] + ".x, " + a[1] + ".x))", nil
 	case "EX2":
-		return "vec4<f32>(exp2(" + a[0] + ".x))", nil
-	case "I2F":
+		return scalarText("exp2", a[0]), nil
+	case "LG2":
+		return scalarText("log2", a[0]), nil
+	case "SQRT":
+		return scalarText("sqrt", a[0]), nil
+	case "SIN":
+		return scalarText("sin", a[0]), nil
+	case "COS":
+		return scalarText("cos", a[0]), nil
+	case "TRUNC":
+		return "trunc(" + a[0] + ")", nil
+	case "CEIL":
+		return "ceil(" + a[0] + ")", nil
+	case "ROUND":
+		return "round(" + a[0] + ")", nil
+	case "I2F", "U2F":
 		return "vec4<f32>(" + a[0] + ")", nil
 	case "DDX":
 		return "dpdx(" + a[0] + ")", nil
@@ -256,13 +290,13 @@ func uintExpr(op string, a []string) (string, error) {
 	switch op {
 	case "MOV", "UARL":
 		return a[0], nil
-	case "FSLT", "ISLT":
+	case "FSLT", "ISLT", "USLT":
 		return maskText(a[0], a[1], "<"), nil
-	case "FSEQ":
+	case "FSEQ", "USEQ":
 		return maskText(a[0], a[1], "=="), nil
-	case "FSGE", "ISGE":
+	case "FSGE", "ISGE", "USGE":
 		return maskText(a[0], a[1], ">="), nil
-	case "FSNE":
+	case "FSNE", "USNE":
 		return maskText(a[0], a[1], "!="), nil
 	case "UCMP":
 		return "select(" + a[2] + ", " + a[1] + ", " + a[0] + " != vec4<u32>(0u))", nil
@@ -270,14 +304,49 @@ func uintExpr(op string, a []string) (string, error) {
 		return a[0] + " & " + a[1], nil
 	case "OR":
 		return a[0] + " | " + a[1], nil
+	case "XOR":
+		return a[0] + " ^ " + a[1], nil
+	case "NOT":
+		return "~" + a[0], nil
 	case "UADD":
 		return a[0] + " + " + a[1], nil
+	case "INEG":
+		return "vec4<u32>(0u) - " + a[0], nil
+	case "UMUL":
+		return a[0] + " * " + a[1], nil
+	case "UMAD":
+		return a[0] + " * " + a[1] + " + " + a[2], nil
+	case "UDIV":
+		return divideText(a[0], a[1], "/"), nil
+	case "UMOD":
+		return divideText(a[0], a[1], "%"), nil
+	// The TGSI page gives no result for a divisor of 0. WGSL gives the dividend for "/" and 0 for "%".
+	case "IDIV":
+		return bitsText(a[0] + " / " + a[1]), nil
+	case "MOD":
+		return bitsText(a[0] + " % " + a[1]), nil
 	case "SHL":
 		return shiftText(a[0], a[1], "<<"), nil
 	case "USHR":
 		return shiftText(a[0], a[1], ">>"), nil
 	case "IMIN":
-		return "bitcast<vec4<u32>>(min(" + a[0] + ", " + a[1] + "))", nil
+		return bitsText("min(" + a[0] + ", " + a[1] + ")"), nil
+	case "IMAX":
+		return bitsText("max(" + a[0] + ", " + a[1] + ")"), nil
+	case "UMIN":
+		return "min(" + a[0] + ", " + a[1] + ")", nil
+	case "UMAX":
+		return "max(" + a[0] + ", " + a[1] + ")", nil
+	case "ISHR":
+		return bitsText(shiftText(a[0], bitsText(a[1]), ">>")), nil
+	case "IABS":
+		return bitsText("abs(" + a[0] + ")"), nil
+	case "ISSG":
+		return bitsText("sign(" + a[0] + ")"), nil
+	case "F2I":
+		return bitsText("vec4<i32>(" + a[0] + ")"), nil
+	case "F2U":
+		return "vec4<u32>(" + a[0] + ")", nil
 	}
 	return "", fmt.Errorf("tgsi: opcode %s has no WGSL form", op)
 }

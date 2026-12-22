@@ -304,6 +304,106 @@ var vertexRows = []vertexRow{
 	}},
 	{"SHL", "SHL TEMP[0], TEMP[1], TEMP[2].xxxx", []string{"  r = (t1.xyzw) << ((t2.xxxx) & vec4<u32>(31u));"}},
 	{"USHR", "USHR TEMP[0], TEMP[1], TEMP[2].xxxx", []string{"  r = (t1.xyzw) >> ((t2.xxxx) & vec4<u32>(31u));"}},
+	{"NOT", "NOT TEMP[0], TEMP[1]", []string{
+		"  r = ~(t1.xyzw);",
+	}},
+	{"XOR", "XOR TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = (t1.xyzw) ^ (t2.xyzw);",
+	}},
+	{"INEG", "INEG TEMP[0], TEMP[1]", []string{
+		"  r = vec4<u32>(0u) - (t1.xyzw);",
+	}},
+	{"IABS", "IABS TEMP[0], TEMP[1]", []string{
+		"  r = bitcast<vec4<u32>>(abs((bitcast<vec4<i32>>(t1.xyzw))));",
+	}},
+	{"ISSG", "ISSG TEMP[0], TEMP[1]", []string{
+		"  r = bitcast<vec4<u32>>(sign((bitcast<vec4<i32>>(t1.xyzw))));",
+	}},
+	{"U2F", "U2F TEMP[0], TEMP[1]", []string{
+		"  f = vec4<f32>((t1.xyzw));",
+		"  r = bitcast<vec4<u32>>(f);",
+	}},
+	{"F2I", "F2I TEMP[0], -IN[0]", []string{
+		"  r = bitcast<vec4<u32>>(vec4<i32>((-(in0.xyzw))));",
+	}},
+	{"F2U", "F2U TEMP[0], |IN[0]|", []string{
+		"  r = vec4<u32>((abs(in0.xyzw)));",
+	}},
+	{"UMUL", "UMUL TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = (t1.xyzw) * (t2.xyzw);",
+	}},
+	{"UMAD", "UMAD TEMP[0], TEMP[1], TEMP[2], TEMP[3]", []string{
+		"  r = (t1.xyzw) * (t2.xyzw) + (t3.xyzw);",
+	}},
+	{"UDIV", "UDIV TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = select((t1.xyzw) / (t2.xyzw), vec4<u32>(4294967295u), (t2.xyzw) == vec4<u32>(0u));",
+	}},
+	{"UMOD", "UMOD TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = select((t1.xyzw) % (t2.xyzw), vec4<u32>(4294967295u), (t2.xyzw) == vec4<u32>(0u));",
+	}},
+	{"IDIV", "IDIV TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = bitcast<vec4<u32>>((bitcast<vec4<i32>>(t1.xyzw)) / (bitcast<vec4<i32>>(t2.xyzw)));",
+	}},
+	{"MOD", "MOD TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = bitcast<vec4<u32>>((bitcast<vec4<i32>>(t1.xyzw)) % (bitcast<vec4<i32>>(t2.xyzw)));",
+	}},
+	{"IMAX", "IMAX TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = bitcast<vec4<u32>>(max((bitcast<vec4<i32>>(t1.xyzw)), (bitcast<vec4<i32>>(t2.xyzw))));",
+	}},
+	{"UMAX", "UMAX TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = max((t1.xyzw), (t2.xyzw));",
+	}},
+	{"UMIN", "UMIN TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = min((t1.xyzw), (t2.xyzw));",
+	}},
+	{"ISHR", "ISHR TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = bitcast<vec4<u32>>((bitcast<vec4<i32>>(t1.xyzw)) >> (bitcast<vec4<u32>>((bitcast<vec4<i32>>(t2.xyzw))) & vec4<u32>(31u)));",
+	}},
+	{"USLT", "USLT TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = select(vec4<u32>(0u), vec4<u32>(4294967295u), (t1.xyzw) < (t2.xyzw));",
+	}},
+	{"USGE", "USGE TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = select(vec4<u32>(0u), vec4<u32>(4294967295u), (t1.xyzw) >= (t2.xyzw));",
+	}},
+	{"USEQ", "USEQ TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = select(vec4<u32>(0u), vec4<u32>(4294967295u), (t1.xyzw) == (t2.xyzw));",
+	}},
+	{"USNE", "USNE TEMP[0], TEMP[1], TEMP[2]", []string{
+		"  r = select(vec4<u32>(0u), vec4<u32>(4294967295u), (t1.xyzw) != (t2.xyzw));",
+	}},
+	{"TRUNC", "TRUNC TEMP[0], IN[0]", []string{
+		"  f = trunc((in0.xyzw));",
+	}},
+	{"CEIL", "CEIL TEMP[0], IN[0]", []string{
+		"  f = ceil((in0.xyzw));",
+	}},
+	{"ROUND", "ROUND TEMP[0], IN[0]", []string{
+		"  f = round((in0.xyzw));",
+	}},
+	{"SQRT", "SQRT TEMP[0], IN[0]", []string{
+		"  f = vec4<f32>(sqrt((in0.xyzw).x));",
+	}},
+	{"LG2", "LG2 TEMP[0], IN[0]", []string{
+		"  f = vec4<f32>(log2((in0.xyzw).x));",
+	}},
+	{"SIN", "SIN TEMP[0], IN[0]", []string{
+		"  f = vec4<f32>(sin((in0.xyzw).x));",
+	}},
+	{"COS", "COS TEMP[0], IN[0]", []string{
+		"  f = vec4<f32>(cos((in0.xyzw).x));",
+	}},
+	{"SEQ", "SEQ TEMP[0], IN[0], TEMP[1]", []string{
+		"  f = select(vec4<f32>(0.0), vec4<f32>(1.0), (in0.xyzw) == (bitcast<vec4<f32>>(t1.xyzw)));",
+	}},
+	{"SNE", "SNE TEMP[0], IN[0], TEMP[1]", []string{
+		"  f = select(vec4<f32>(0.0), vec4<f32>(1.0), (in0.xyzw) != (bitcast<vec4<f32>>(t1.xyzw)));",
+	}},
+	{"SGT", "SGT TEMP[0], IN[0], TEMP[1]", []string{
+		"  f = select(vec4<f32>(0.0), vec4<f32>(1.0), (in0.xyzw) > (bitcast<vec4<f32>>(t1.xyzw)));",
+	}},
+	{"SLE", "SLE TEMP[0], IN[0], TEMP[1]", []string{
+		"  f = select(vec4<f32>(0.0), vec4<f32>(1.0), (in0.xyzw) <= (bitcast<vec4<f32>>(t1.xyzw)));",
+	}},
 	{"IMIN", "IMIN TEMP[0], TEMP[1], IN[0]", []string{
 		"  r = bitcast<vec4<u32>>(min((bitcast<vec4<i32>>(t1.xyzw)), (bitcast<vec4<i32>>(in0.xyzw))));",
 	}},
@@ -783,6 +883,39 @@ var opcodeInsts = []string{
 	"SHL TEMP[0], TEMP[1], IMM[0]",
 	"USHR TEMP[0], TEMP[1], CONST[1].wwww",
 	"IMIN TEMP[0], TEMP[1], CONST[1].xxxx",
+	"NOT TEMP[0], CONST[ADDR[0].x+1]",
+	"XOR TEMP[0].yw, TEMP[1], IMM[0]",
+	"INEG TEMP[0], IN[1].wzyx",
+	"IABS TEMP[0], CONST[1]",
+	"ISSG TEMP[0], TEMP[1]",
+	"U2F_SAT TEMP[0], CONST[1]",
+	"F2I TEMP[0], -|IN[0]|",
+	"F2U TEMP[0], IN[0]",
+	"UMUL TEMP[0], TEMP[1], IMM[0]",
+	"UMAD TEMP[0], TEMP[1], CONST[1], IN[1]",
+	"UDIV TEMP[0], TEMP[1], IMM[0].wwww",
+	"UMOD TEMP[0], TEMP[1], IMM[0].wwww",
+	"IDIV TEMP[0], TEMP[1], IMM[0].wwww",
+	"MOD TEMP[0], TEMP[1], IMM[0].wwww",
+	"IMAX TEMP[0], TEMP[1], CONST[1].xxxx",
+	"UMAX TEMP[0], TEMP[1], CONST[1]",
+	"UMIN TEMP[0], IN[0], CONST[1]",
+	"ISHR TEMP[0], TEMP[1], IMM[0].yyyy",
+	"USLT TEMP[0], TEMP[1], CONST[1]",
+	"USGE TEMP[0], TEMP[1], CONST[1]",
+	"USEQ TEMP[0], TEMP[1], CONST[1]",
+	"USNE TEMP[0].x, TEMP[1], IMM[0].wwww",
+	"SEQ TEMP[0], IN[0], CONST[1]",
+	"SNE TEMP[0], IN[0], -CONST[1]",
+	"SGT TEMP[0], IN[0], CONST[1]",
+	"SLE TEMP[0], IN[0], CONST[1]",
+	"TRUNC TEMP[0], -IN[0]",
+	"CEIL TEMP[0], IN[0]",
+	"ROUND TEMP[0], |IN[0]|",
+	"SQRT_SAT TEMP[0], IN[0].yyyy",
+	"LG2 TEMP[0], |IN[0].xxxx|",
+	"SIN TEMP[0], IN[0].xxxx",
+	"COS TEMP[0].z, -IN[0].xxxx",
 	"UARL ADDR[0].x, CONST[1].xxxx",
 	"MOV TEMP[0], CONST[ADDR[0].x+1]",
 }

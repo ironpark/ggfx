@@ -763,7 +763,7 @@ var errorCases = []errorCase{
 	{"lower case opcode", inBody("0: mov OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "mov"`},
 	{"bad saturate suffix", inBody("0: MOV_sat OUT[0], IN[0]", "1: END"), bodyLine(0), `unknown opcode "MOV_sat"`},
 	{"saturate on END", inBody("0: END_SAT"), bodyLine(0), "END takes no _SAT"},
-	{"opcode outside the table", inBody("0: F2I TEMP[0], TEMP[1]", "1: END"), bodyLine(0), `unknown opcode "F2I"`},
+	{"opcode outside the table", inBody("0: BREV TEMP[0], TEMP[1]", "1: END"), bodyLine(0), `unknown opcode "BREV"`},
 	{"IF", inBody("0: IF TEMP[0].xxxx :2", "1: ENDIF", "2: END"), bodyLine(0),
 		"opcode IF is a branch on a float value, which the translation does not support"},
 	{"CONT", inBody("0: BGNLOOP :2", "1: CONT", "2: ENDLOOP :0", "3: END"), bodyLine(1),
