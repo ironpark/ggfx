@@ -53,6 +53,42 @@ func TestConstattrStream(t *testing.T) {
 	})
 }
 
+// TestLinesStream replays the points, lines, strips, loops, and fans on each device. Each pixel must
+// equal the pixel of virgl_test_server. One line changes its color from red to blue, and each channel of
+// its pixels may differ by 1.
+func TestLinesStream(t *testing.T) {
+	forEachShaderDevice(t, func(t *testing.T, d *directx.Device3D) {
+		replayScene(t, d, limitedLines, 1, func(x, y int) int {
+			if y == 6 && x >= 50 {
+				return 1
+			}
+			return 0
+		})
+	})
+}
+
+// TestPointcoordStreamRefused replays the points that read gl_PointCoord. The first draw has no sprite word
+// and runs. The second draw is refused for the sprite word of its RASTERIZER. The same stream without the
+// sprite word is refused for the PCOORD input of the fragment shader.
+func TestPointcoordStreamRefused(t *testing.T) {
+	forEachShaderDevice(t, func(t *testing.T, d *directx.Device3D) {
+		client, _ := splitRecording(t, limitedPointcoord)
+		const want = "DRAW_VBO: point sprite coordinate 0x100 is not supported"
+		if err := serveClient(d, client); err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("Serve: error %v, want the text %q", err, want)
+		}
+		sprite := wordsToBytes([]uint32{0xa, 0x210000c2, 0x3f800000, 0x100})
+		if n := bytes.Count(client, sprite); n != 1 {
+			t.Fatalf("the recording holds %d RASTERIZER 0xa objects with the sprite word 0x100, want 1", n)
+		}
+		plain := bytes.Replace(client, sprite, wordsToBytes([]uint32{0xa, 0x210000c2, 0x3f800000, 0}), 1)
+		const semantic = "IN semantic PCOORD is not supported"
+		if err := serveClient(d, plain); err == nil || !strings.Contains(err.Error(), semantic) {
+			t.Fatalf("Serve without the sprite word: error %v, want the text %q", err, semantic)
+		}
+	})
+}
+
 // TestVformatsStreamRefused replays the scene of every vertex format. Its first attribute is GL_SHORT
 // with 2 components, format 61, which the decoder refuses with the reason.
 func TestVformatsStreamRefused(t *testing.T) {

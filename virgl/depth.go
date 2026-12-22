@@ -102,21 +102,26 @@ func (d *Decoder) drawDepth(handle uint32, color image.Rectangle) (gpu3d.Texture
 
 // depthStencil returns the depth and stencil state and the depth target of the draw. Both are zero
 // without a depth surface, and also when the state turns on no test. A test needs a depth texture.
-// The decoder does not give the polygon offset to Direct3D 11, so the depth test with the offset is an
-// error. Without the depth test, the offset changes no pixel.
-func (st drawState) depthStencil(sub *subContext) (gpu3d.DepthStencil, gpu3d.Texture, error) {
+// The decoder does not give the polygon offset to Direct3D 11, so the depth test of triangles with the
+// offset is an error. Without the depth test, the offset changes no pixel. The offset and the back stencil
+// face do not apply to lines and points, so the decoder ignores them there.
+func (st drawState) depthStencil(sub *subContext, topology gpu3d.Topology) (gpu3d.DepthStencil, gpu3d.Texture, error) {
 	if st.depthRes == nil {
 		return gpu3d.DepthStencil{}, nil, nil
 	}
 	format := st.depthRes.args.Format
-	ds, err := depthStencilOf(st.dsa, sub.stencilRef, hasStencilBits(format))
+	dsa := st.dsa
+	if topology != gpu3d.TopologyTriangles {
+		dsa.stencil[1].enabled = false
+	}
+	ds, err := depthStencilOf(dsa, sub.stencilRef, hasStencilBits(format))
 	if err != nil {
 		return gpu3d.DepthStencil{}, nil, err
 	}
 	if !ds.DepthTest && !ds.StencilTest {
 		return gpu3d.DepthStencil{}, nil, nil
 	}
-	if ds.DepthTest && st.rs.offsetTri {
+	if ds.DepthTest && st.rs.offsetTri && topology == gpu3d.TopologyTriangles {
 		return gpu3d.DepthStencil{}, nil, errors.New("virgl: polygon offset with the depth test is not supported")
 	}
 	if st.depth == nil {

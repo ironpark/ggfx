@@ -40,7 +40,9 @@ const (
 	vertexBindWords   = 3         // stride, offset, and resource of one vertex buffer
 	drawVBOWords      = 12        // words of DRAW_VBO
 	drawVBOWordsMax   = 14        // words of DRAW_VBO with two ignored words
-	drawTriangles     = 4         // mode of triangles
+	drawPoints        = 0         // mode of points, PIPE_PRIM_POINTS
+	drawLines         = 1         // mode of separate lines, PIPE_PRIM_LINES
+	drawTriangles     = 4         // mode of separate triangles, PIPE_PRIM_TRIANGLES
 	cullAll           = 3         // cull face that draws nothing
 	constantVector    = 16        // bytes of one constant vector
 )
@@ -49,7 +51,13 @@ const (
 const (
 	dsaAlphaEnableBit = 8  // VIRGL_OBJ_DSA_S0_ALPHA_ENABLED in S0 of DSA
 	rsPolyStippleBit  = 22 // VIRGL_OBJ_RS_S0_POLY_STIPPLE_ENABLE in S0 of RASTERIZER
+	rsPointSizeBit    = 24 // VIRGL_OBJ_RS_S0_POINT_SIZE_PER_VERTEX: the vertex shader gives the point size
+	rsLineStippleBit  = 27 // VIRGL_OBJ_RS_S0_LINE_STIPPLE_ENABLE in S0 of RASTERIZER
+	rsLineLastBit     = 28 // VIRGL_OBJ_RS_S0_LINE_LAST_PIXEL in S0 of RASTERIZER
+	rsWordPointSize   = 1  // index of the point size, a float32, in the words after the handle of RASTERIZER
+	rsWordSprite      = 2  // index of the sprite coordinate bits in the words after the handle of RASTERIZER
 	rsWordS3          = 3  // index of S3 in the words after the handle of RASTERIZER
+	rsWordLineWidth   = 4  // index of the line width, a float32, in the words after the handle of RASTERIZER
 	rsClipPlaneShift  = 24 // VIRGL_OBJ_RS_S3_CLIP_PLANE_ENABLE, eight bits from bit 24
 
 	// The polygon offset of RASTERIZER. offset.stream of testdata/limited proves each position.
@@ -89,6 +97,7 @@ type pipelineEntry struct {
 
 // drawArgs holds the words of DRAW_VBO that a draw uses.
 type drawArgs struct {
+	topology     gpu3d.Topology
 	first, count uint32
 	indexed      bool
 	bias         int32
@@ -246,9 +255,10 @@ func parseDrawArgs(args []uint32) (drawArgs, error) {
 	if n := len(args); n != drawVBOWords && n != drawVBOWordsMax {
 		return drawArgs{}, fmt.Errorf("virgl: got %d words, want %d or %d", n, drawVBOWords, drawVBOWordsMax)
 	}
+	topology, ok := topologyOf(args[2])
 	switch {
-	case args[2] != drawTriangles:
-		return drawArgs{}, fmt.Errorf("virgl: mode %d, want 4 (triangles)", args[2])
+	case !ok:
+		return drawArgs{}, fmt.Errorf("virgl: mode %d, want 0 (points), 1 (lines), or 4 (triangles)", args[2])
 	case args[3] > 1:
 		return drawArgs{}, fmt.Errorf("virgl: indexed %d, want 0 or 1", args[3])
 	case args[4] > maxDrawInstances:
@@ -267,7 +277,21 @@ func parseDrawArgs(args []uint32) (drawArgs, error) {
 	if v := uint64(args[1]) * uint64(n); v > maxDrawCount {
 		return drawArgs{}, fmt.Errorf("virgl: count %d times instance count %d is %d, above %d", args[1], n, v, maxDrawCount)
 	}
-	return drawArgs{first: args[0], count: args[1], indexed: args[3] == 1, bias: int32(args[5]), instances: n}, nil
+	return drawArgs{topology: topology, first: args[0], count: args[1], indexed: args[3] == 1, bias: int32(args[5]), instances: n}, nil
+}
+
+// topologyOf returns the topology of the draw mode. The flag is false for a mode outside primMask. The
+// guest driver converts each other mode, such as a strip or a fan, to one of these three.
+func topologyOf(mode uint32) (gpu3d.Topology, bool) {
+	switch mode {
+	case drawPoints:
+		return gpu3d.TopologyPoints, true
+	case drawLines:
+		return gpu3d.TopologyLines, true
+	case drawTriangles:
+		return gpu3d.TopologyTriangles, true
+	}
+	return 0, false
 }
 
 // draw runs one draw of the current sub-context. A draw that paints nothing returns nil.
@@ -283,7 +307,8 @@ func (d *Decoder) draw(p drawArgs) error {
 }
 
 // buildDraw checks the state and builds the call of one draw. The flag is false when the draw
-// paints nothing: the rasterizer discards it, the cull face removes it, or the scissor is empty.
+// paints nothing: the rasterizer discards it, the cull face removes its triangles, or the scissor is
+// empty. A line or a point has no face, so no cull face removes it.
 // Each sampler unit of the shaders needs a view and a sampler state in its slot.
 func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	sub := d.ctx.cur()
@@ -291,14 +316,14 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
-	if err := st.checkState(sub); err != nil {
+	if err := st.checkState(sub, p.topology); err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
-	ds, depthTarget, err := st.depthStencil(sub)
+	ds, depthTarget, err := st.depthStencil(sub, p.topology)
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
-	if st.rs.discard || st.rs.cullFace == cullAll {
+	if st.rs.discard || (st.rs.cullFace == cullAll && p.topology == gpu3d.TopologyTriangles) {
 		return gpu3d.DrawCall{}, false, nil
 	}
 	scissor, ok, err := scissorOf(sub, st.rs.scissor, st.bounds)
@@ -315,6 +340,9 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	key, err := pipelineKeyOf(sub, st)
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
+	}
+	if p.topology != gpu3d.TopologyTriangles {
+		key.cull = 0
 	}
 	vsTex, err := d.stageTextures(sub, st.vs, proto.StageVertex, st.target, depthTarget, &key.vsViews)
 	if err != nil {
@@ -352,6 +380,7 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 		Count:         int(p.count),
 		BaseVertex:    int(p.bias),
 		Instances:     int(p.instances),
+		Topology:      p.topology,
 		VSTextures:    vsTex,
 		FSTextures:    fsTex,
 		DepthTarget:   depthTarget,
@@ -430,17 +459,14 @@ func (d *Decoder) drawTarget(handle uint32) (gpu3d.Texture, image.Rectangle, err
 	return tex, image.Rect(0, 0, int(res.args.Width), int(res.args.Height)), nil
 }
 
-// checkState returns an error for a state that a draw does not support. Each fill mode must be fill,
-// flat shading needs a fragment with no COLOR input, and the logic op is refused.
-func (st drawState) checkState(sub *subContext) error {
+// checkState returns an error for a state that a draw of the topology does not support. Flat shading
+// needs a fragment with no COLOR input, and the logic op is refused.
+func (st drawState) checkState(sub *subContext, topology gpu3d.Topology) error {
 	if sub.viewport[0] < 0 {
 		return fmt.Errorf("virgl: viewport x scale %g is not supported", sub.viewport[0])
 	}
-	if st.rs.fillFront != 0 {
-		return fmt.Errorf("virgl: front fill mode %d, want 0 (fill)", st.rs.fillFront)
-	}
-	if st.rs.fillBack != 0 {
-		return fmt.Errorf("virgl: back fill mode %d, want 0 (fill)", st.rs.fillBack)
+	if err := st.checkTopology(topology); err != nil {
+		return err
 	}
 	if st.rs.flatShade && readsColor(st.fs) {
 		return errors.New("virgl: flat shading of a COLOR input is not supported")
@@ -451,14 +477,57 @@ func (st drawState) checkState(sub *subContext) error {
 	return st.checkPicture(sub)
 }
 
-// checkPicture refuses the alpha test, the polygon stipple, the clip planes, and a sample mask whose
-// lowest bit is 0. Each of these states changes the picture, and the decoder does not draw it.
+// checkTopology refuses the rasterizer state that changes the picture of one topology. For triangles, each
+// fill mode must be fill, and the stipple is refused. For points, a sprite coordinate is refused, because
+// the decoder does not compute it. Direct3D 11 draws a point of one pixel and a line of one pixel without
+// the last pixel, so a larger width, the line stipple, the last pixel, and a larger size of the rasterizer
+// state are refused. The decoder draws points and lines without smoothing, also when the smooth bit is 1,
+// and it ignores the size that a vertex shader writes. The state of another topology changes no pixel, so it
+// is ignored.
+func (st drawState) checkTopology(topology gpu3d.Topology) error {
+	switch topology {
+	case gpu3d.TopologyTriangles:
+		if st.rs.fillFront != 0 {
+			return fmt.Errorf("virgl: front fill mode %d, want 0 (fill)", st.rs.fillFront)
+		}
+		if st.rs.fillBack != 0 {
+			return fmt.Errorf("virgl: back fill mode %d, want 0 (fill)", st.rs.fillBack)
+		}
+		if bitSet(st.rs.raw[0], rsPolyStippleBit) {
+			return errors.New("virgl: polygon stipple is not supported")
+		}
+	case gpu3d.TopologyPoints:
+		if sprite := st.rs.raw[rsWordSprite]; sprite != 0 {
+			return fmt.Errorf("virgl: point sprite coordinate %#x is not supported", sprite)
+		}
+		if size := math.Float32frombits(st.rs.raw[rsWordPointSize]); !bitSet(st.rs.raw[0], rsPointSizeBit) && !(size <= 1) {
+			return fmt.Errorf("virgl: point size %g is not supported, the maximum is 1", size)
+		}
+	case gpu3d.TopologyLines:
+		return checkLine(st.rs)
+	}
+	return nil
+}
+
+// checkLine refuses the rasterizer state that changes the pixels of a line.
+func checkLine(rs rasterizerObject) error {
+	if bitSet(rs.raw[0], rsLineStippleBit) {
+		return errors.New("virgl: line stipple is not supported")
+	}
+	if bitSet(rs.raw[0], rsLineLastBit) {
+		return errors.New("virgl: the last pixel of a line is not supported")
+	}
+	if width := math.Float32frombits(rs.raw[rsWordLineWidth]); !(width <= 1) {
+		return fmt.Errorf("virgl: line width %g is not supported, the maximum is 1", width)
+	}
+	return nil
+}
+
+// checkPicture refuses the alpha test, the clip planes, and a sample mask whose lowest bit is 0. Each of
+// these states changes the picture, and the decoder does not draw it.
 func (st drawState) checkPicture(sub *subContext) error {
 	if bitSet(st.dsa.raw[0], dsaAlphaEnableBit) {
 		return errors.New("virgl: alpha test is not supported")
-	}
-	if bitSet(st.rs.raw[0], rsPolyStippleBit) {
-		return errors.New("virgl: polygon stipple is not supported")
 	}
 	if st.rs.raw[rsWordS3]>>rsClipPlaneShift != 0 {
 		return errors.New("virgl: clip plane is not supported")

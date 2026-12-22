@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"image"
 	"io"
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -684,6 +685,165 @@ func TestDrawRasterizerRules(t *testing.T) {
 	}
 }
 
+// TestDrawPolygonStateOfLinesAndPoints draws lines and points with a rasterizer state that changes
+// polygons only. The state changes no pixel of a line or a point, so each draw runs.
+func TestDrawPolygonStateOfLinesAndPoints(t *testing.T) {
+	states := []struct {
+		name string
+		s0   uint32
+	}{
+		{"front fill", 1 << 10},
+		{"back fill", 2 << 12},
+		{"polygon stipple", 1 << rsPolyStippleBit},
+		{"polygon offset", 1 << rsOffsetTriBit},
+		{"both faces culled", 3 << 8},
+	}
+	for _, mode := range []uint32{drawPoints, drawLines} {
+		for _, s := range states {
+			t.Run(fmt.Sprintf("mode %d %s", mode, s.name), func(t *testing.T) {
+				dec, dev := newDepthFixture(t, 64, 64, proto.BindDepthStencil)
+				mustSubmit(t, dec, flat(rasterizerCmd(20, s.s0), bindObjCmd(proto.ObjectRasterizer, 20),
+					dsaWordsCmd(8, 0x7, 0, 0), bindObjCmd(proto.ObjectDSA, 8),
+					drawCmd(0, 2, mode, 0, 1, 0, 0, 0, 0, 0, 0, 0)))
+				wantCounts(t, dev, 1, 1)
+				if got := dev.descs[0].CullFace; got != 0 {
+					t.Errorf("cull face %d, want 0", got)
+				}
+				want := gpu3d.DepthStencil{DepthTest: true, DepthWrite: true, DepthFunc: gpu3d.CompareLess}
+				if got := dev.draws[0].DepthStencil; got != want {
+					t.Errorf("depth and stencil %+v, want %+v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestDrawPointSprite refuses points with a sprite coordinate word, because the decoder does not compute
+// the coordinate. Lines and triangles have no sprite coordinate, so their draws run with the same word.
+func TestDrawPointSprite(t *testing.T) {
+	const generic8 = 1 << 8
+	for _, c := range []struct {
+		name string
+		mode uint32
+		text string
+	}{
+		{"points", drawPoints, "point sprite coordinate 0x100 is not supported"},
+		{"lines", drawLines, ""},
+		{"triangles", drawTriangles, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			dec, dev := newDrawFixture(t, "")
+			mustSubmit(t, dec, flat(
+				cmdWords(proto.CmdCreateObject, proto.ObjectRasterizer, 8, 0, 0, generic8, 0, 0, 0, 0, 0),
+				bindObjCmd(proto.ObjectRasterizer, 8)))
+			err := dec.Submit(drawCmd(0, 6, c.mode, 0, 1, 0, 0, 0, 0, 0, 0, 0))
+			if c.text != "" {
+				wantCommandErr(t, err, 0, "DRAW_VBO", c.text)
+				wantCounts(t, dev, 0, 0)
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantCounts(t, dev, 1, 1)
+		})
+	}
+}
+
+// rasterizerWordsCmd returns CREATE_OBJECT RASTERIZER with S0, the point size, and the line width.
+func rasterizerWordsCmd(handle, s0 uint32, size, width float32) []uint32 {
+	return cmdWords(proto.CmdCreateObject, proto.ObjectRasterizer, handle, s0, math.Float32bits(size), 0, 0, math.Float32bits(width), 0, 0, 0)
+}
+
+// TestDrawLineAndPointRules draws each topology with the rasterizer state of lines and points. The decoder
+// refuses a state that changes the pixels of its own topology, and it ignores the state of another topology.
+// The word driverS0 is S0 of the first RASTERIZER object of lines.stream, whose program writes gl_PointSize.
+func TestDrawLineAndPointRules(t *testing.T) {
+	const driverS0 = 0x210000c2
+	for _, c := range []struct {
+		name          string
+		s0            uint32
+		size, width   float32
+		points, lines string // the error text for this topology, or empty when the draw runs
+	}{
+		{"driver default", driverS0, 1, 1, "", ""},
+		{"line stipple", driverS0 | 1<<27, 1, 1, "", "line stipple is not supported"},
+		{"last pixel", driverS0 | 1<<28, 1, 1, "", "the last pixel of a line is not supported"},
+		{"wide line", driverS0, 1, 1.5, "", "line width 1.5 is not supported"},
+		{"line width NaN", driverS0, 1, float32(math.NaN()), "", "line width NaN is not supported"},
+		{"thin line", driverS0, 1, 0.5, "", ""},
+		{"large point", driverS0 &^ (1 << 24), 1.5, 1, "point size 1.5 is not supported", ""},
+		{"point size NaN", driverS0 &^ (1 << 24), float32(math.NaN()), 1, "point size NaN is not supported", ""},
+		{"small point", driverS0 &^ (1 << 24), 0.5, 1, "", ""},
+		{"size of the shader", driverS0, 8, 1, "", ""},
+		{"smooth", driverS0 | 1<<23 | 1<<26, 1, 1, "", ""},
+	} {
+		for _, m := range []struct {
+			name string
+			mode uint32
+			text string
+		}{{"points", drawPoints, c.points}, {"lines", drawLines, c.lines}, {"triangles", drawTriangles, ""}} {
+			t.Run(c.name+" "+m.name, func(t *testing.T) {
+				dec, dev := newDrawFixture(t, "")
+				mustSubmit(t, dec, flat(rasterizerWordsCmd(20, c.s0, c.size, c.width), bindObjCmd(proto.ObjectRasterizer, 20)))
+				err := dec.Submit(drawCmd(0, 6, m.mode, 0, 1, 0, 0, 0, 0, 0, 0, 0))
+				if m.text != "" {
+					wantCommandErr(t, err, 0, "DRAW_VBO", m.text)
+					wantCounts(t, dev, 0, 0)
+					return
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantCounts(t, dev, 1, 1)
+			})
+		}
+	}
+}
+
+// TestDrawStencilOfLinesAndPoints draws lines and points with a back stencil face that Direct3D 11 cannot
+// combine with the front face. Only the front face applies to a line and a point, so each draw runs with it.
+func TestDrawStencilOfLinesAndPoints(t *testing.T) {
+	const front = 0x1fffe10f
+	face := gpu3d.StencilFace{Func: gpu3d.CompareAlways, PassOp: gpu3d.StencilReplace}
+	want := gpu3d.DepthStencil{StencilTest: true, Front: face, Back: face, ReadMask: 0xff, WriteMask: 0xff, StencilRef: 1}
+	for _, mode := range []uint32{drawPoints, drawLines} {
+		for _, c := range []struct {
+			name        string
+			s1, s2, ref uint32
+			want        gpu3d.DepthStencil
+		}{
+			{"two references", front, front, 0x201, want},
+			{"two value masks", front, front &^ (1 << 13), 0x101, want},
+			{"two write masks", front, front &^ (1 << 21), 0x101, want},
+			{"two functions", front, front &^ (7 << 1), 0x101, want},
+			{"back without front", front &^ 1, front, 0x101, gpu3d.DepthStencil{}},
+		} {
+			t.Run(fmt.Sprintf("mode %d %s", mode, c.name), func(t *testing.T) {
+				dec, dev := newDepthFixture(t, 64, 64, proto.BindDepthStencil)
+				mustSubmit(t, dec, flat(dsaWordsCmd(8, 0, c.s1, c.s2), bindObjCmd(proto.ObjectDSA, 8), stencilRefCmd(c.ref),
+					drawCmd(0, 2, mode, 0, 1, 0, 0, 0, 0, 0, 0, 0)))
+				wantCounts(t, dev, 1, 1)
+				if got := dev.draws[0].DepthStencil; got != c.want {
+					t.Errorf("depth and stencil %+v, want %+v", got, c.want)
+				}
+			})
+		}
+	}
+}
+
+// TestDrawLineThenTriangle draws a line and then a triangle with one rasterizer state that culls front faces.
+// The cull face does not apply to the line, so each draw has its own pipeline.
+func TestDrawLineThenTriangle(t *testing.T) {
+	dec, dev := newDrawFixture(t, "")
+	mustSubmit(t, dec, flat(rasterizerCmd(8, 1<<8), bindObjCmd(proto.ObjectRasterizer, 8),
+		drawCmd(0, 2, drawLines, 0, 1, 0, 0, 0, 0, 0, 0, 0), plainDraw(3)))
+	wantCounts(t, dev, 2, 2)
+	if line, triangle := dev.descs[0].CullFace, dev.descs[1].CullFace; line != 0 || triangle != 1 {
+		t.Fatalf("cull face of the line %d and of the triangle %d, want 0 and 1", line, triangle)
+	}
+}
+
 // TestDrawRasterizerCullAndFront checks the cull face and the front face of the pipeline.
 func TestDrawRasterizerCullAndFront(t *testing.T) {
 	dec, dev := newDrawFixture(t, "")
@@ -941,7 +1101,8 @@ func TestDrawCountWords(t *testing.T) {
 		text string
 	}{
 		{"eleven words", cmdWords(proto.CmdDrawVBO, 0, make([]uint32, 11)...), "got 11 words, want 12 or 14"},
-		{"mode 5", drawCmd(0, 3, 5, 0, 1, 0, 0, 0, 0, 0, 0, 0), "mode 5, want 4 (triangles)"},
+		{"mode 2", drawCmd(0, 3, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0), "mode 2, want 0 (points), 1 (lines), or 4 (triangles)"},
+		{"mode 5", drawCmd(0, 3, 5, 0, 1, 0, 0, 0, 0, 0, 0, 0), "mode 5, want 0 (points), 1 (lines), or 4 (triangles)"},
 		{"indexed 2", drawCmd(0, 3, 4, 2, 1, 0, 0, 0, 0, 0, 0, 0), "indexed 2, want 0 or 1"},
 		{"instances above the limit", drawCmd(0, 3, 4, 0, 65537, 0, 0, 0, 0, 0, 0, 0), "instance count 65537 is above 65536"},
 		{"start instance", drawCmd(0, 3, 4, 0, 1, 0, 1, 0, 0, 0, 0, 0), "start instance 1, want 0"},

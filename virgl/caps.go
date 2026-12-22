@@ -35,8 +35,10 @@ const rendererField = 64
 // recording limited/kill.stream shows.
 const bsetBlendEqSep = 1 << 7
 
-// primTriangles is the bit of PIPE_PRIM_TRIANGLES in prim_mask.
-const primTriangles = 1 << 4
+// primMask is prim_mask: one bit for each mode of DRAW_VBO that topologyOf accepts. Mesa converts a
+// strip, a fan, or a loop to one of the listed modes, as the recording limited/lines.stream shows. A mask
+// without points and lines stopped the guest program at the first draw of a line. No recording shows that stop.
+const primMask = 1<<drawPoints | 1<<drawLines | 1<<drawTriangles
 
 // capsWriter appends little-endian words in the order of the header.
 type capsWriter struct{ b []byte }
@@ -86,7 +88,7 @@ func Caps(adapter string) (v1, v2 []byte) {
 	w.word(0)                                                                                                                                   // max_dual_source_render_targets
 	w.word(1)                                                                                                                                   // max_render_targets
 	w.word(0)                                                                                                                                   // max_samples
-	w.word(primTriangles)                                                                                                                       // prim_mask
+	w.word(primMask)                                                                                                                            // prim_mask
 	w.word(0)                                                                                                                                   // max_tbo_size
 	w.word(0)                                                                                                                                   // max_uniform_blocks
 	w.word(1)                                                                                                                                   // max_viewports

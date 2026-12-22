@@ -51,7 +51,7 @@ var capsScalars = []capsField{
 	{"glsl_level", 264, 130},
 	{"max_texture_array_layers", 268, 1},
 	{"max_render_targets", 280, 1},
-	{"prim_mask", 288, 1 << 4},
+	{"prim_mask", 288, 1<<0 | 1<<1 | 1<<4}, // points, lines, and triangles
 	{"max_viewports", 300, 1},
 	{"min_aliased_point_size", 308, bits1},
 	{"max_aliased_point_size", 312, bits1},

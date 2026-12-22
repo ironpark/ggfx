@@ -18,7 +18,7 @@
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
  * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|stencil|depth|dsclear|
  * dsafields|stencilref|stencilref2|depthtex|offset|offset2|copysub|copyimg|copyrgb|copypb|mipmap|vformats|
- * constattr|ushort2|instanced].
+ * constattr|ushort2|instanced|lines|pointcoord].
  * The argument clear skips the triangle. The argument scene draws the scene of draw_scene and prints its pixels. The argument
  * texture draws the scene of draw_textures and prints every fourth pixel. The arguments arith, integer,
  * kill, branch, loop, and deriv draw the scenes of draw_arith, draw_integer, draw_kill, draw_branch,
@@ -34,6 +34,8 @@
  * The argument mipmap calls glGenerateMipmap on a painted texture and draws its level 2.
  * The arguments vformats, constattr, ushort2, and instanced draw the vertex scenes of vertex_scenes and print every
  * fourth pixel. Their vertex attributes have the forms that change the vertex elements of Mesa.
+ * The argument lines draws points, lines, line strips, a line loop, a triangle strip, and a triangle fan,
+ * and prints every fourth pixel. The argument pointcoord draws points whose color is gl_PointCoord.
  * Without an argument, the program prints the renderer, the version, and five pixels.
  * It exits with 1 on an EGL error, a GL error, or a shader error.
  */
@@ -1936,6 +1938,155 @@ static void draw_instanced(void) {
 	gl_check("instanced row 3");
 }
 
+/*
+ * The lines scene draws each mode of GL ES in its own cell. The size of a point and the width of a line
+ * are 1 pixel, the largest values of the capsets.
+ */
+static const char line_vertex_src[] =
+	"attribute vec2 a;\n"
+	"attribute vec4 c;\n"
+	"varying vec4 v;\n"
+	"void main() {\n"
+	"  v = c;\n"
+	"  gl_PointSize = 1.0;\n"
+	"  gl_Position = vec4(a / 32.0 - 1.0, 0.0, 1.0);\n"
+	"}\n";
+
+/* One vertex of the lines scene: a position in pixels and a color. */
+struct line_vertex {
+	float x, y;
+	float r, g, b;
+};
+
+/* A vertex at the center of the pixel (x, y). */
+#define AT(x, y, r, g, b) {(x) + 0.5f, (y) + 0.5f, (r), (g), (b)}
+
+/*
+ * Upload the vertices to a new buffer and draw n of them with the mode. The argument size is the size of
+ * the list in bytes. A null list of indexes draws the vertices in their order.
+ */
+static void draw_mode(GLenum mode, const struct line_vertex *list, int size, const unsigned short *indexes, int n) {
+	GLuint vb, ib = 0;
+	glGenBuffers(1, &vb);
+	glBindBuffer(GL_ARRAY_BUFFER, vb);
+	glBufferData(GL_ARRAY_BUFFER, size, list, GL_STATIC_DRAW);
+	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, sizeof *list, (void *)0);
+	glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, sizeof *list, (void *)(2 * sizeof(float)));
+	glEnableVertexAttribArray(0);
+	glEnableVertexAttribArray(1);
+	if (indexes == NULL) {
+		glDrawArrays(mode, 0, n);
+		return;
+	}
+	glGenBuffers(1, &ib);
+	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+	glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * (int)sizeof *indexes, indexes, GL_STATIC_DRAW);
+	glDrawElements(mode, n, GL_UNSIGNED_SHORT, (void *)0);
+}
+
+/*
+ * The lines scene. Each vertex is at the center of a pixel.
+ * Row 0: GL_LINES that are horizontal, vertical, and diagonal, then one line of two colors.
+ * Row 1: GL_LINE_STRIP and GL_LINE_LOOP, then GL_LINES and GL_LINE_STRIP with indexes.
+ * Row 2: GL_POINTS without and with indexes, then GL_LINES and GL_POINTS with both faces culled.
+ * Row 3: GL_TRIANGLE_STRIP and GL_TRIANGLE_FAN.
+ */
+static void draw_lines(void) {
+	static const char *const names[] = {"a", "c"};
+	static const struct line_vertex horizontal[] = {
+		AT(1, 2, 1, 0, 0), AT(13, 2, 1, 0, 0), AT(13, 6, 0, 1, 0), AT(1, 6, 0, 1, 0),
+	};
+	static const struct line_vertex vertical[] = {
+		AT(18, 1, 0, 0, 1), AT(18, 13, 0, 0, 1), AT(22, 13, 1, 1, 0), AT(22, 1, 1, 1, 0),
+	};
+	static const struct line_vertex diagonal[] = {
+		AT(33, 1, 0, 1, 1), AT(45, 13, 0, 1, 1), AT(46, 2, 1, 0, 1), AT(38, 10, 1, 0, 1),
+	};
+	static const struct line_vertex colors[] = {AT(50, 6, 1, 0, 0), AT(62, 6, 0, 0, 1)};
+	static const struct line_vertex strip[] = {
+		AT(2, 18, 1, 0, 0), AT(14, 18, 1, 0, 0), AT(14, 30, 1, 0, 0), AT(2, 30, 1, 0, 0),
+	};
+	static const struct line_vertex loop[] = {
+		AT(18, 18, 0, 1, 0), AT(30, 18, 0, 1, 0), AT(30, 30, 0, 1, 0), AT(18, 30, 0, 1, 0),
+	};
+	static const struct line_vertex indexed[] = {
+		AT(34, 18, 0, 0, 1), AT(46, 18, 0, 0, 1), AT(34, 26, 0, 0, 1), AT(46, 26, 0, 0, 1),
+	};
+	static const struct line_vertex indexed_strip[] = {
+		AT(50, 18, 1, 1, 0), AT(62, 18, 1, 1, 0), AT(62, 30, 1, 1, 0),
+	};
+	static const struct line_vertex points[] = {
+		AT(2, 34, 1, 0, 0), AT(6, 38, 0, 1, 0), AT(10, 42, 0, 0, 1), AT(14, 46, 1, 1, 1),
+	};
+	static const struct line_vertex indexed_points[] = {
+		AT(18, 34, 1, 0, 0), AT(22, 38, 0, 1, 0), AT(26, 42, 0, 0, 1),
+	};
+	static const struct line_vertex culled_line[] = {AT(34, 38, 1, 0, 1), AT(46, 38, 1, 0, 1)};
+	static const struct line_vertex culled_point[] = {AT(54, 38, 0, 1, 1)};
+	static const struct line_vertex triangle_strip[] = {
+		{0, 48, 1, 0, 0}, {16, 48, 1, 0, 0}, {0, 64, 1, 0, 0}, {16, 64, 1, 0, 0},
+	};
+	static const struct line_vertex triangle_fan[] = {
+		{16, 48, 0, 1, 0}, {32, 48, 0, 1, 0}, {32, 64, 0, 1, 0}, {16, 64, 0, 1, 0},
+	};
+	static const unsigned short line_indexes[] = {2, 3};
+	static const unsigned short strip_indexes[] = {2, 1, 0};
+	static const unsigned short point_indexes[] = {2, 0};
+
+	link_program(line_vertex_src, color_fragment_src, names, 2);
+	draw_mode(GL_LINES, horizontal, sizeof horizontal, NULL, 4);
+	draw_mode(GL_LINES, vertical, sizeof vertical, NULL, 4);
+	draw_mode(GL_LINES, diagonal, sizeof diagonal, NULL, 4);
+	draw_mode(GL_LINES, colors, sizeof colors, NULL, 2);
+	gl_check("lines row 0");
+
+	draw_mode(GL_LINE_STRIP, strip, sizeof strip, NULL, 4);
+	draw_mode(GL_LINE_LOOP, loop, sizeof loop, NULL, 4);
+	draw_mode(GL_LINES, indexed, sizeof indexed, line_indexes, 2);
+	draw_mode(GL_LINE_STRIP, indexed_strip, sizeof indexed_strip, strip_indexes, 3);
+	gl_check("lines row 1");
+
+	draw_mode(GL_POINTS, points, sizeof points, NULL, 4);
+	draw_mode(GL_POINTS, indexed_points, sizeof indexed_points, point_indexes, 2);
+	glEnable(GL_CULL_FACE);
+	glCullFace(GL_FRONT_AND_BACK);
+	draw_mode(GL_LINES, culled_line, sizeof culled_line, NULL, 2);
+	draw_mode(GL_POINTS, culled_point, sizeof culled_point, NULL, 1);
+	glDisable(GL_CULL_FACE);
+	gl_check("lines row 2");
+
+	draw_mode(GL_TRIANGLE_STRIP, triangle_strip, sizeof triangle_strip, NULL, 4);
+	draw_mode(GL_TRIANGLE_FAN, triangle_fan, sizeof triangle_fan, NULL, 4);
+	gl_check("lines row 3");
+}
+
+/*
+ * The pointcoord scene. The fragment shader writes gl_PointCoord to the color. Row 0 holds a green point
+ * without gl_PointCoord, and row 1 holds two points with it. Row 2 holds a line that uses the same program
+ * as row 1.
+ */
+static void draw_pointcoord(void) {
+	static const char *const names[] = {"a", "c"};
+	static const char coord_fragment_src[] =
+		"precision mediump float;\n"
+		"varying vec4 v;\n"
+		"void main() {\n"
+		"  gl_FragColor = vec4(gl_PointCoord, v.b, 1.0);\n"
+		"}\n";
+	static const struct line_vertex plain[] = {AT(2, 2, 0, 1, 0)};
+	static const struct line_vertex coords[] = {AT(2, 18, 0, 0, 1), AT(6, 22, 0, 0, 0)};
+	static const struct line_vertex line[] = {AT(2, 34, 0, 0, 1), AT(14, 34, 0, 0, 1)};
+
+	link_program(line_vertex_src, color_fragment_src, names, 2);
+	draw_mode(GL_POINTS, plain, sizeof plain, NULL, 1);
+	gl_check("pointcoord row 0");
+	link_program(line_vertex_src, coord_fragment_src, names, 2);
+	draw_mode(GL_POINTS, coords, sizeof coords, NULL, 2);
+	gl_check("pointcoord row 1");
+	draw_mode(GL_LINES, line, sizeof line, NULL, 2);
+	gl_check("pointcoord row 2");
+}
+
 /* A vertex scene: its argument and its draw function. Each vertex scene prints every fourth pixel. */
 struct vertex_scene {
 	const char *name;
@@ -1947,6 +2098,8 @@ static const struct vertex_scene vertex_scenes[] = {
 	{"constattr", draw_constattr},
 	{"ushort2", draw_ushort2},
 	{"instanced", draw_instanced},
+	{"lines", draw_lines},
+	{"pointcoord", draw_pointcoord},
 };
 
 /* Return the vertex scene of the argument, or NULL. */
@@ -2187,7 +2340,7 @@ int main(int argc, char **argv) {
 	} else if (argc != 1) {
 		fprintf(stderr, "usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|"
 		                "stencil|depth|dsclear|dsafields|stencilref|stencilref2|depthtex|offset|offset2|"
-		                "copysub|copyimg|copyrgb|copypb|mipmap|vformats|constattr|ushort2|instanced]\n");
+		                "copysub|copyimg|copyrgb|copypb|mipmap|vformats|constattr|ushort2|instanced|lines|pointcoord]\n");
 		return 1;
 	}
 

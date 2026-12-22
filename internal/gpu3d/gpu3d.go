@@ -306,6 +306,15 @@ type VertexBuffer struct {
 	Offset int    // byte offset of the first vertex, 0 to 256 MiB
 }
 
+// Topology is the kind of primitive that the vertices of a draw form. The zero value is TopologyTriangles.
+type Topology int
+
+const (
+	TopologyTriangles Topology = iota // three vertices form a triangle
+	TopologyLines                     // two vertices form a line that is one pixel wide
+	TopologyPoints                    // one vertex forms a point of one pixel
+)
+
 // DrawCall describes one draw into a target.
 type DrawCall struct {
 	Target        Texture          // render target, not nil
@@ -321,6 +330,7 @@ type DrawCall struct {
 	First, Count  int              // first vertex and vertex count
 	BaseVertex    int              // added to each index
 	Instances     int              // instances, 0 to 65536; 0 draws one instance, as 1 does
+	Topology      Topology         // primitives that the vertices form
 	VSTextures    []TextureBinding // slot i binds texture i and sampler i of the vertex shader, at most 16
 	FSTextures    []TextureBinding // slot i binds texture i and sampler i of the fragment shader, at most 16
 	DepthTarget   Texture          // depth and stencil target with UsageDepthStencil, or nil
@@ -762,6 +772,9 @@ func (c DrawCall) Validate() error {
 		return err
 	}
 	if err := c.validateDepth(); err != nil {
+		return err
+	}
+	if err := validateRange("DrawCall.Topology", int(c.Topology), int(TopologyTriangles), int(TopologyPoints)); err != nil {
 		return err
 	}
 	if err := validateRange("DrawCall.Count", c.Count, 0, maxDrawCount); err != nil {

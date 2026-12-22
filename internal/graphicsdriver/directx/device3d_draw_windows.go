@@ -957,6 +957,17 @@ func rect3D(r image.Rectangle) _D3D11_RECT {
 	}
 }
 
+// topology3D returns the Direct3D topology of t. DrawCall.Validate refuses an unknown value.
+func topology3D(t gpu3d.Topology) _D3D11_PRIMITIVE_TOPOLOGY {
+	switch t {
+	case gpu3d.TopologyLines:
+		return _D3D11_PRIMITIVE_TOPOLOGY_LINELIST
+	case gpu3d.TopologyPoints:
+		return _D3D11_PRIMITIVE_TOPOLOGY_POINTLIST
+	}
+	return _D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+}
+
 // indexFormat3D returns the DXGI format of an index of size bytes. Every size but 4 is 2 bytes.
 func indexFormat3D(size int) _DXGI_FORMAT {
 	if size == 4 {
@@ -978,7 +989,7 @@ func (d *Device3D) bind(c gpu3d.DrawCall, b drawBinding) {
 		ibOffset = uint32(c.IndexOffset)
 	}
 	ctx.IASetIndexBuffer(ib, indexFormat3D(c.IndexSize), ibOffset)
-	ctx.IASetPrimitiveTopology(_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+	ctx.IASetPrimitiveTopology(topology3D(c.Topology))
 
 	ctx.VSSetShader(b.pipe.vs, nil)
 	ctx.PSSetShader(b.pipe.ps, nil)

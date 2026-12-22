@@ -15,6 +15,7 @@
 package virgl
 
 import (
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -26,10 +27,12 @@ import (
 
 // Paths of the recordings of the vertex scenes.
 const (
-	limitedVformats  = "testdata/limited/vformats.stream"
-	limitedConstattr = "testdata/limited/constattr.stream"
-	limitedUshort2   = "testdata/limited/ushort2.stream"
-	limitedInstanced = "testdata/limited/instanced.stream"
+	limitedVformats   = "testdata/limited/vformats.stream"
+	limitedConstattr  = "testdata/limited/constattr.stream"
+	limitedUshort2    = "testdata/limited/ushort2.stream"
+	limitedInstanced  = "testdata/limited/instanced.stream"
+	limitedLines      = "testdata/limited/lines.stream"
+	limitedPointcoord = "testdata/limited/pointcoord.stream"
 )
 
 // recordedFormats is the format of element 1 of each VERTEX_ELEMENTS object of vformats.stream. The
@@ -107,7 +110,7 @@ func TestVertexFormatsRecorded(t *testing.T) {
 // A constant attribute has the stride 0 and the divisor 0. The instanced draws have the divisors 1 and
 // 2, the instance counts 4, 1, 1, 2, and 4, and the start instance 0.
 func TestVertexScenesRecorded(t *testing.T) {
-	for _, path := range []string{limitedVformats, limitedConstattr, limitedUshort2, limitedInstanced} {
+	for _, path := range []string{limitedVformats, limitedConstattr, limitedUshort2, limitedInstanced, limitedLines, limitedPointcoord} {
 		for i, elems := range recordedElements(t, path) {
 			for j, e := range elems {
 				if e[0] != 0 {
@@ -208,6 +211,9 @@ func TestDrawInstanceRefusals(t *testing.T) {
 		{"input without an element", elementsOf(vertexElementsCmd(15,
 			[4]uint32{0, 0, 0, proto.FormatR32G32Float})), plainDraw(3),
 			"the vertex shader reads IN[1], and the vertex elements object has 1 element"},
+		{"point coordinate", flat(cmdWords(proto.CmdCreateObject, proto.ObjectRasterizer, 20, 0, 0, 1<<8, 0, 0, 0, 0, 0),
+			bindObjCmd(proto.ObjectRasterizer, 20)), drawCmd(0, 3, drawPoints, 0, 1, 0, 0, 0, 0, 0, 0, 0),
+			"point sprite coordinate 0x100 is not supported"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -290,5 +296,44 @@ func TestDrawElementOffset(t *testing.T) {
 	attrs := dev.descs[0].Attributes
 	if len(attrs) != 2 || attrs[0].Offset != 0 || attrs[1].Offset != 8 {
 		t.Fatalf("attributes %+v, want the offsets 0 and 8", attrs)
+	}
+}
+
+// TestLinesRecorded reads the mode of each draw of lines.stream. The scene draws points, lines, line
+// strips, a line loop, a triangle strip, and a triangle fan. The Mesa driver converts each of them to a
+// mode of prim_mask, and it gives each strip, loop, and fan an index list. The decoder accepts each mode.
+func TestLinesRecorded(t *testing.T) {
+	type draw struct{ mode, indexed, count uint32 }
+	want := []draw{
+		{drawLines, 0, 4}, {drawLines, 0, 4}, {drawLines, 0, 4}, {drawLines, 0, 2}, // GL_LINES
+		{drawLines, 1, 6}, {drawLines, 1, 8}, // GL_LINE_STRIP and GL_LINE_LOOP
+		{drawLines, 1, 2}, {drawLines, 1, 4}, // GL_LINES and GL_LINE_STRIP with indexes
+		{drawPoints, 0, 4}, {drawPoints, 1, 2}, // GL_POINTS without and with indexes
+		{drawLines, 0, 2}, {drawPoints, 0, 1}, // GL_LINES and GL_POINTS with both faces culled
+		{drawTriangles, 1, 6}, {drawTriangles, 1, 6}, // GL_TRIANGLE_STRIP and GL_TRIANGLE_FAN
+	}
+	var got []draw
+	for _, args := range recordedCommands(t, limitedLines, proto.CmdDrawVBO) {
+		got = append(got, draw{mode: args[2], indexed: args[3], count: args[1]})
+		if primMask&(1<<args[2]) == 0 {
+			t.Errorf("draw %d: mode %d is not in prim_mask %#x", len(got)-1, args[2], primMask)
+		}
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("draws %v, want %v", got, want)
+	}
+}
+
+// TestPointcoordRecorded reads the RASTERIZER objects of pointcoord.stream. The object of the program that
+// reads gl_PointCoord has the bit 8 in word 3, with the handle as word 0. The other object has 0 there.
+func TestPointcoordRecorded(t *testing.T) {
+	created := createdObjects(t, limitedPointcoord, proto.ObjectRasterizer)
+	want := map[uint32]uint32{0x6: 0, 0xa: 0x100}
+	got := map[uint32]uint32{}
+	for handle, args := range created {
+		got[handle] = decodeRasterizer(args).raw[rsWordSprite]
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("sprite words %#x, want %#x", got, want)
 	}
 }

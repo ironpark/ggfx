@@ -89,6 +89,12 @@ This directory holds Mesa streams that were recorded with the capability set of 
 | `instanced.stream` | Stream of a run that draws the `instanced` scene of section "Vertex scenes" below. |
 | `instanced.txt` | Output of the `instanced` scene over the recorder. |
 | `instanced_llvmpipe.txt` | Output of the `instanced` scene on llvmpipe in the same guest. |
+| `lines.stream` | Stream of a run that draws the `lines` scene of section "Vertex scenes" below. |
+| `lines.txt` | Output of the `lines` scene over the recorder. |
+| `lines_llvmpipe.txt` | Output of the `lines` scene on llvmpipe in the same guest. |
+| `pointcoord.stream` | Stream of a run that draws the `pointcoord` scene of section "Vertex scenes" below. The decoder refuses it. |
+| `pointcoord.txt` | Output of the `pointcoord` scene over the recorder. |
+| `pointcoord_llvmpipe.txt` | Output of the `pointcoord` scene on llvmpipe in the same guest. |
 | `probe.stream` | Stream of the probe program `record/probe.c`, recorded with the capabilities of `virgl_test_server`. |
 | `probe.txt` | Output of the probe over the recorder. It names each step. |
 
@@ -1076,7 +1082,7 @@ Each field below has a recording that changes only that field, or a line that ho
 
 The functions use the numbers NEVER 0, LESS 1, EQUAL 2, LEQUAL 3, GREATER 4, NOTEQUAL 5, GEQUAL 6, and ALWAYS 7. The operations use KEEP 0, ZERO 1, REPLACE 2, INCR 3, DECR 4, INCR_WRAP 5, DECR_WRAP 6, and INVERT 7. INCR and DECR stop at 255 and 0. The decoder ignores the alpha reference and S0 bits 5 to 31, except the alpha test bit 8, which it refuses.
 
-The RASTERIZER words count the handle as word 0. `glPolygonOffset(2, 0.5)` proves the order of words 6 and 7. The pbuffer draws of the scene give the same bit and words in `CREATE RS 0x11` and `CREATE RS 0x12`. OpenGL ES 2.0 has `GL_POLYGON_OFFSET_FILL` only, so no scene shows an offset bit of points or lines. The decoder draws filled triangles only, so such a bit changes no picture of a draw that it runs. `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`.
+The RASTERIZER words count the handle as word 0. `glPolygonOffset(2, 0.5)` proves the order of words 6 and 7. The pbuffer draws of the scene give the same bit and words in `CREATE RS 0x11` and `CREATE RS 0x12`. OpenGL ES 2.0 has `GL_POLYGON_OFFSET_FILL` only, so no scene shows the two other offset bits. These bits apply to polygons that the fill mode turns into points or lines, and the decoder refuses each such fill mode. No offset bit applies to a draw of points or lines. `TestRasterizerOffsetFields` decodes the RASTERIZER objects of `offset.stream`.
 
 ### Limits of the depth and stencil state
 
@@ -1084,14 +1090,14 @@ Direct3D 11 cannot run some states that GL ES accepts. The decoder refuses each 
 
 | State | Rule of the decoder |
 | :--- | :--- |
-| Two stencil faces | Direct3D 11 has one reference, one value mask, and one write mask. When S2 bit 0 is 1, the two faces must have the same reference and masks. The functions and the operations can differ. `stencilref2.stream` has the references 1 and 2, and the decoder refuses its first draw. |
-| Back face without the front face | A DSA with S2 bit 0 and without S1 bit 0 is refused. |
+| Two stencil faces | Direct3D 11 has one reference, one value mask, and one write mask. When S2 bit 0 is 1, the two faces must have the same reference and masks for a draw of triangles. The functions and the operations can differ. `stencilref2.stream` has the references 1 and 2, and the decoder refuses its first draw. |
+| Back face without the front face | A DSA with S2 bit 0 and without S1 bit 0 is refused for a draw of triangles. |
 | Size of the depth surface | A draw needs a depth surface of the size of the color surface. GL limits a draw to the intersection of the attachments, so the decoder refuses another size also when the DSA turns on no test. |
 | Viewport depth range | The range is tz - sz to tz + sz. With the rasterizer bit `clip_halfz`, it is tz to tz + sz. The decoder refuses a reversed range and a range outside 0 to 1. It moves a value within 1e-6 of 0 or 1 to 0 or 1. |
 | Depth formats 18, 19, and 21 | These formats make records without a GPU object. A test on such a record is refused. Formats 18 and 21 have no stencil bits, so their stencil test is off. |
 | Depth transfers | TRANSFER_PUT and TRANSFER_GET of a depth texture or a depth record are refused. No stream transfers a depth resource. |
 | Compare mode | A sampler state with S0 bit 15 is refused for a view of a depth texture. The `GL_EXTENSIONS` list of `configs.txt` holds `GL_EXT_shadow_samplers`, so a guest can ask for this mode. |
-| Polygon offset | A draw with S0 bit 20 of the RASTERIZER and the depth test is refused. The decoder does not give the offset to Direct3D 11. Without the depth test, the offset changes no pixel, so the draw runs. `offset2.stream` is refused at its second draw. |
+| Polygon offset | A draw of triangles with S0 bit 20 of the RASTERIZER and the depth test is refused. The decoder does not give the offset to Direct3D 11. Without the depth test, the offset changes no pixel, so the draw runs. `offset2.stream` is refused at its second draw. |
 | View of the depth target | A draw that tests the depth or the stencil cannot sample its depth surface. |
 | BLIT of a depth resource | The decoder refuses a BLIT of a depth format. Section "Refusals of BLIT" gives each rule of BLIT. |
 
@@ -1187,7 +1193,7 @@ The decoder refuses each other BLIT with a reason, and it copies nothing. `TestB
 
 ## Vertex scenes
 
-The arguments `vformats`, `constattr`, `ushort2`, and `instanced` of the triangle program draw the scenes of this section. Each scene draws cells of 16 x 16 pixels on the 64 x 64 RGBA target. Cell (c, r) starts at pixel (16c, 16r), and the program prints every fourth pixel. The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file.
+The arguments `vformats`, `constattr`, `ushort2`, `instanced`, `lines`, and `pointcoord` of the triangle program draw the scenes of this section. Each scene draws cells of 16 x 16 pixels on the 64 x 64 RGBA target. Cell (c, r) starts at pixel (16c, 16r), and the program prints every fourth pixel. The pixels of each `.txt` file equal the pixels of its `_llvmpipe.txt` file.
 
 | Scene | Draws | Decoder |
 | :--- | :--- | :--- |
@@ -1195,8 +1201,10 @@ The arguments `vformats`, `constattr`, `ushort2`, and `instanced` of the triangl
 | constattr | Attribute 1 comes from `glVertexAttrib4f` with its array off. Cell (0, 0) gets 0.2 0.4 0.6 0.8, and cell (1, 0) gets 1 0.6 0.2 1. | Draws each cell. |
 | ushort2 | Attribute 1 holds 2 unsigned shorts that are not normalized. The color is (x k.x, y k.y, 0, 1). | Draws each cell. |
 | instanced | `GL_EXT_instanced_arrays` draws the quad of cell (0, 0), moved by the offset of each instance, with the color of the instance. | Draws each cell. |
+| lines | Each draw mode of OpenGL ES 2 except `GL_TRIANGLES`, as section "Draw modes" gives. | Draws each cell. |
+| pointcoord | One green point, then two points and a line whose red and green values come from `gl_PointCoord`. | Draws the green point, and refuses the next draw. |
 
-`TestConstattrStream`, `TestUshort2Stream`, and `TestInstancedStream` replay their streams on WARP and on the hardware device. Each pixel of the target must be equal, with the tolerance 0. `TestVformatsStreamRefused` expects the refusal of format 61.
+`TestConstattrStream`, `TestUshort2Stream`, `TestInstancedStream`, and `TestLinesStream` replay their streams on WARP and on the hardware device. Each pixel of the target must be equal, with the tolerance 0. The line of two colors in `lines.stream` has the tolerance 1. `TestVformatsStreamRefused` expects the refusal of format 61, and `TestPointcoordStreamRefused` expects the refusal of `gl_PointCoord`.
 
 ### Formats of vertex attributes
 
@@ -1235,7 +1243,7 @@ The pipeline key holds the input type of each element. Two draws with one shader
 
 | Fact | Value |
 | :--- | :--- |
-| Element offset | 0 in each element of the four streams. Mesa puts each attribute in its own vertex buffer, and the buffer offset holds the position in an interleaved array. |
+| Element offset | 0 in each element of the six streams. Mesa puts each attribute in its own vertex buffer, and the buffer offset holds the position in an interleaved array. |
 | Constant attribute | `constattr.stream` gives attribute 1 a vertex buffer with the stride 0 and the divisor 0. |
 | Divisors | The two elements objects of `instanced.stream` have the divisors 0 1 1 and 0 1 2. |
 | Instance counts | The five DRAW_VBO commands of `instanced.stream` have the instance counts 4, 1, 1, 2, and 4. `glDrawArrays` sends 1. A draw of 0 instances sends no DRAW_VBO. |
@@ -1260,7 +1268,7 @@ A stream with format 53 stopped at `ID3D11Device::CreateInputLayout`, with E_INV
 
 ### Refusals of the vertex scenes
 
-The decoder refuses each of these draws with a reason, and it draws nothing. The next draw of the context runs. `TestDrawInstanceRefusals` and `TestDrawRefusedElementsKeepLayout` send each refusal, then a draw that runs.
+The decoder refuses each of these draws with a reason, and it draws nothing. The next draw of the context runs. `TestDrawInstanceRefusals` and `TestDrawRefusedElementsKeepLayout` send a refusal of each rule that has a draw, then a draw that runs. `TestDrawPointSprite` and `TestPointcoordStreamRefused` also refuse a point coordinate.
 
 | Rule | Refusal |
 | :--- | :--- |
@@ -1271,8 +1279,37 @@ The decoder refuses each of these draws with a reason, and it draws nothing. The
 | Divisors of one buffer | The elements of one vertex buffer must have one divisor. |
 | Input without an element | A vertex shader that reads IN[r] needs an elements object with more than r elements. |
 | Other formats | The 14 refused formats of section "Formats of vertex attributes" stay refused at CREATE_OBJECT. |
-| Other limits | Modes other than triangles, a constant buffer index other than 0, and mip levels stay refused. |
+| Point coordinate | A draw of points with a sprite coordinate word other than 0 is refused. So is a fragment shader with an input of the semantic PCOORD. |
+| Other limits | Modes other than points, lines, and triangles, a constant buffer index other than 0, and mip levels stay refused. |
 
 ### Streams recorded again for the vertex scenes
 
 The vertex scenes changed `record/triangle.c`, `record/guest.sh`, and `record/run.sh`. So each earlier scene was recorded again with the same `caps_v2.bin`. Each of the 72 earlier `.stream`, `.txt`, and `_llvmpipe.txt` files of this directory stayed equal, byte for byte.
+
+### Draw modes
+
+The field `prim_mask` of set 1 has one bit for each mode that the driver may send in DRAW_VBO. `Caps("ggfx")` sets the bits 0 (points), 1 (lines), and 4 (triangles). The driver converts each other mode to one of these three. The table gives the draws of `lines.stream` in their order. `TestLinesRecorded` reads the mode, the index flag, and the count of each draw from the stream.
+
+| Call | Mode and indexes in DRAW_VBO |
+| :--- | :--- |
+| `glDrawArrays(GL_LINES)`, 4 draws | 1, no indexes |
+| `glDrawArrays(GL_LINE_STRIP)` with 4 vertices | 1, 6 indexes |
+| `glDrawArrays(GL_LINE_LOOP)` with 4 vertices | 1, 8 indexes |
+| `glDrawElements(GL_LINES)` with 2 indexes | 1, 2 indexes |
+| `glDrawElements(GL_LINE_STRIP)` with 3 indexes | 1, 4 indexes |
+| `glDrawArrays(GL_POINTS)` with 4 vertices | 0, no indexes |
+| `glDrawElements(GL_POINTS)` with 2 indexes | 0, 2 indexes |
+| `GL_LINES` and `GL_POINTS` with `glCullFace(GL_FRONT_AND_BACK)` | 1 and 0, no indexes. The cull face removes no line and no point. |
+| `glDrawArrays(GL_TRIANGLE_STRIP)` and `glDrawArrays(GL_TRIANGLE_FAN)` with 4 vertices | 4, 6 indexes each |
+
+The mask must have the bits 0 and 1. With a mask of triangles only, the guest program of Android 16 stopped in `libgallium_dri.so` at the first draw of a line. No recording in this folder shows that stop. The largest point size and the largest line width of the capability set are 1. So each point covers one pixel, and each line is one pixel wide. Direct3D 11 draws the pixels of `lines.txt` for its point list and its line list. Each vertex of these draws is at the center of a pixel. No recording proves the pixels of another position.
+
+The rasterizer state of polygons changes no line and no point. So the decoder ignores the cull face, the fill modes, the polygon stipple, and the polygon offset for these two modes. `TestDrawPolygonStateOfLinesAndPoints` draws with each of these states. Only the front stencil face applies to a line and a point, so the decoder also ignores the back face. `TestDrawStencilOfLinesAndPoints` verifies that rule.
+
+The decoder refuses the line stipple, the last pixel of a line, and a line width above 1. It also refuses a point size above 1 that comes from the rasterizer state. It ignores the size that a vertex shader writes to `gl_PointSize`, so each point covers one pixel. That agrees with the largest point size of the capability set, and no recording has a larger size. It draws points and lines without smoothing, also when the smooth bit is 1. `TestDrawLineAndPointRules` verifies these rules. No recording has one of these states, because the driver sets none of them for the scenes of this folder.
+
+The driver sends `gl_PointCoord` as an input of the fragment shader with the semantic PCOORD. It also sets a bit in the sprite coordinate word, which is word 3 with the handle as word 0. In `pointcoord.stream`, the two forms are `CREATE RS 0x6 0x210000c2 0x3f800000 0x0 0xffff 0x3f800000 0x0 0x0 0x0` and `CREATE RS 0xa 0x210000c2 0x3f800000 0x100 0xffff 0x3f800000 0x0 0x0 0x0`. `TestPointcoordRecorded` reads both words.
+
+### Streams recorded again for the lines scene
+
+The new mask changes one byte of each capability reply: byte 288 changes from 0x10 to 0x13. So each scene was recorded again with the new `caps_v2.bin`. Each earlier `.stream` file differs in that byte of its two capability replies only. Each earlier `.txt` file, each `_llvmpipe.txt` file, and `probe.stream` stayed equal, byte for byte.

@@ -179,8 +179,9 @@ for scene in copysub copyimg copyrgb copypb mipmap; do
 done
 
 # The vertex scenes: the vertex format of each GL type, a constant attribute, the attribute of
-# GL_UNSIGNED_SHORT with 2 components that is not normalized, and the instanced draws.
-for scene in vformats constattr ushort2 instanced; do
+# GL_UNSIGNED_SHORT with 2 components that is not normalized, the instanced draws, the draw modes from
+# GL_POINTS to GL_TRIANGLE_FAN, and gl_PointCoord.
+for scene in vformats constattr ushort2 instanced lines pointcoord; do
 	echo "== $scene llvmpipe"
 	llvmpipe "${scene}_llvmpipe" /tmp/triangle "$scene"
 	echo "== $scene"
