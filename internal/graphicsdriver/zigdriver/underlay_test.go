@@ -295,6 +295,26 @@ func TestDX12SyncPresentRefusedHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.check(t, "next present", "request 7", "submit", "a", "finish")
+
+	// So does a rejected present that failed only after it had consumed the request.
+	f.hook(t, s, "b")
+	f.submitSt = StatusErrOutOfMemory
+	f.onSubmit = func() { f.requested = false }
+	if err := f.present(); !rolledBack(err) {
+		t.Fatalf("rejected present = %v, want an error that reports the rollback", err)
+	}
+	f.submitSt, f.events = StatusOK, nil
+	if err := f.g.submitCurrent(FlushIntermediate); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "intermediate flush after a rejected present", "request 7", "submit")
+	if !f.requested {
+		t.Fatal("the frame's draws did not find the request")
+	}
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "present after a rejected one", "request 7", "submit", "b", "finish")
 }
 
 // A failed commit that the driver reports is the present's error, but not one of the frame.
