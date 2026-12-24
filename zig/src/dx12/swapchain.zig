@@ -255,6 +255,19 @@ pub const SwapChain = struct {
     is_dcomp: bool = false,
     is_opaque: bool = true,
 
+    /// The DirectComposition swapchain is not in the visual tree yet. A new swapchain has no
+    /// contents, so binding it at once would show the window without its screen until the first
+    /// Present reached the compositor. `commitComposition` binds it after that instead.
+    attach_pending: bool = false,
+    /// While `attach_pending`: the swapchain's first frame was presented.
+    attach_ready: bool = false,
+    /// The swapchain that the visual still shows while `attach_pending`, which `swapchain`
+    /// replaces; null if the visual shows nothing yet.
+    previous: ?*dxgi.IDXGISwapChain3 = null,
+    /// The back buffers were resized since the last commit. The commit waits for the Present, so
+    /// that it does not show what the host changed in the tree earlier than the frame.
+    commit_pending: bool = false,
+
     rtv_heap: *d3d12.ID3D12DescriptorHeap,
     rtv_start: d3d12.D3D12_CPU_DESCRIPTOR_HANDLE,
     rtv_stride: u32,
@@ -275,8 +288,7 @@ pub const SwapChain = struct {
         device: *d3d12.ID3D12Device,
         factory4: *dxgi.IDXGIFactory4,
         cmd_queue: *d3d12.ID3D12CommandQueue,
-        dcomp_tree: ?*DCompTree,
-        dcomp_lock: *sync.Mutex,
+        use_dcomp: bool,
         hwnd: win32.HWND,
         width: u32,
         height: u32,
@@ -286,7 +298,6 @@ pub const SwapChain = struct {
         rtv_stride: u32,
         diag: *Diag,
     ) Error!SwapChain {
-        const use_dcomp = dcomp_tree != null;
         const buf_w = if (use_dcomp) alignSwapChainBufferSize(width) else width;
         const buf_h = if (use_dcomp) alignSwapChainBufferSize(height) else height;
         const sc_flags: u32 = if (allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0;
@@ -377,6 +388,7 @@ pub const SwapChain = struct {
             .swapchain = sc3,
             .is_dcomp = use_dcomp,
             .is_opaque = if (use_dcomp) is_opaque else true,
+            .attach_pending = use_dcomp,
             .rtv_heap = rtv_heap,
             .rtv_start = rtv_start,
             .rtv_stride = rtv_stride,
@@ -388,13 +400,6 @@ pub const SwapChain = struct {
         errdefer self.releaseBackBuffers();
         try self.createBackBufferRtvs(device, diag);
 
-        if (dcomp_tree) |tree| {
-            dcomp_lock.lock();
-            const bind_res = tree.bindSwapChain(sc3, null, diag);
-            dcomp_lock.unlock();
-            try bind_res;
-        }
-
         self.back_buffer_index = sc3.getCurrentBackBufferIndex();
         self.buffers_valid = true;
         return self;
@@ -404,6 +409,7 @@ pub const SwapChain = struct {
         self.releaseBackBuffers();
         _ = self.rtv_heap.release();
         _ = self.swapchain.release();
+        com.safeRelease(&self.previous);
     }
 
     /// Reports whether this DComp swapchain needs to be recreated to match `target_opaque`.
@@ -413,14 +419,13 @@ pub const SwapChain = struct {
 
     /// Recreates the DirectComposition DXGI swapchain with a new alpha mode (`DXGI_ALPHA_MODE_IGNORE`
     /// vs `DXGI_ALPHA_MODE_PREMULTIPLIED`) while keeping the existing `DCompTree` and all underlay
-    /// child visuals intact. Caller MUST ensure GPU is completely idle beforehand.
+    /// child visuals intact. The visual keeps showing the current swapchain until the new one's
+    /// first Present (see `commitComposition`). Caller MUST ensure GPU is completely idle beforehand.
     pub fn recreateForOpaque(
         self: *SwapChain,
         device: *d3d12.ID3D12Device,
         factory4: *dxgi.IDXGIFactory4,
         cmd_queue: *d3d12.ID3D12CommandQueue,
-        dcomp_tree: *DCompTree,
-        dcomp_lock: *sync.Mutex,
         width: u32,
         height: u32,
         target_opaque: bool,
@@ -458,35 +463,61 @@ pub const SwapChain = struct {
         };
         _ = sc1.?.release();
         sc1 = null;
-        // `new_sc3` is owned locally until it is stored in `self.swapchain`; after that the
-        // SwapChain owns it (deinit releases it), so the errdefer must not release it again.
-        var new_sc3_owned_locally = true;
-        errdefer if (new_sc3_owned_locally) {
-            _ = new_sc3.release();
-        };
-
-        // Bind new swapchain to the existing swapchain visual and commit before releasing the old
-        // swapchain so transient creation/bind errors leave the previous swapchain intact.
-        dcomp_lock.lock();
-        const bind_res = dcomp_tree.bindSwapChain(new_sc3, self.swapchain, diag);
-        dcomp_lock.unlock();
-        try bind_res;
 
         self.releaseBackBuffers();
-        const old_sc3 = self.swapchain;
-        self.swapchain = new_sc3;
-        new_sc3_owned_locally = false;
-        _ = old_sc3.release();
+        self.replaceSwapChain(new_sc3, target_opaque);
         self.buffer_width = new_w;
         self.buffer_height = new_h;
-        self.is_opaque = target_opaque;
-        self.occluded = false;
 
         errdefer self.releaseBackBuffers();
         try self.createBackBufferRtvs(device, diag);
         self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
         self.buffers_valid = true;
         self.shrink_requested = false;
+    }
+
+    /// Makes `sc` the swapchain to draw to, taking ownership of it. The visual keeps showing the one
+    /// it replaces until `commitComposition`.
+    fn replaceSwapChain(self: *SwapChain, sc: *dxgi.IDXGISwapChain3, is_opaque: bool) void {
+        if (self.attach_pending) {
+            // The current swapchain was never shown. The visual still shows `previous`, if any.
+            _ = self.swapchain.release();
+        } else {
+            self.previous = self.swapchain;
+        }
+        self.swapchain = sc;
+        self.is_opaque = is_opaque;
+        self.attach_pending = true;
+        self.attach_ready = false;
+        self.commit_pending = false;
+        // Whether the replaced swapchain was visible says nothing about the new one, whose first
+        // Present must not be a mere test, as it is what makes the new one ready to bind.
+        self.occluded = false;
+    }
+
+    /// Commits the DirectComposition tree after a Present, if the swapchain needs it: to show a new
+    /// swapchain whose first frame was presented, or a resized one. For a new swapchain
+    /// (`attach_ready`), the caller MUST wait for the GPU to finish the frame first; otherwise the
+    /// compositor might show the visual before the frame is ready. After a failure, the next
+    /// Present tries again.
+    pub fn commitComposition(self: *SwapChain, tree: *DCompTree, lock: *sync.Mutex, diag: *Diag) Error!void {
+        if (self.attach_pending) {
+            if (!self.attach_ready) return;
+            self.attach_ready = false;
+            lock.lock();
+            const res = tree.bindSwapChain(self.swapchain, self.previous, diag);
+            lock.unlock();
+            try res;
+            self.attach_pending = false;
+            self.commit_pending = false;
+            com.safeRelease(&self.previous);
+        } else if (self.commit_pending) {
+            lock.lock();
+            const res = tree.commit(diag);
+            lock.unlock();
+            try res;
+            self.commit_pending = false;
+        }
     }
 
     /// Schedules an oversized DirectComposition swapchain to shrink back to the actual window
@@ -531,8 +562,6 @@ pub const SwapChain = struct {
     pub fn resize(
         self: *SwapChain,
         device: *d3d12.ID3D12Device,
-        dcomp_tree: ?*DCompTree,
-        dcomp_lock: *sync.Mutex,
         width: u32,
         height: u32,
         diag: *Diag,
@@ -563,12 +592,8 @@ pub const SwapChain = struct {
         self.buffer_width = new_w;
         self.buffer_height = new_h;
 
-        if (dcomp_tree) |tree| {
-            dcomp_lock.lock();
-            const com_res = tree.commit(diag);
-            dcomp_lock.unlock();
-            try com_res;
-        }
+        // The visual picks up the resized swapchain once it is presented.
+        self.commit_pending = self.is_dcomp;
 
         try self.createBackBufferRtvs(device, diag);
         self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
@@ -631,6 +656,7 @@ pub const SwapChain = struct {
 
     /// Presents the swapchain; returns true if visible (not occluded).
     pub fn present(self: *SwapChain, wait_for_vsync: bool, diag: *Diag) Error!bool {
+        self.attach_ready = false;
         if (!self.hasValidBackBuffer()) {
             diag.set("directx: IDXGISwapChain::Present called without valid back buffers");
             return error.SurfaceLost;
@@ -643,19 +669,22 @@ pub const SwapChain = struct {
             sync_interval = 1;
         }
 
+        const is_test = self.occluded;
         const hr = self.swapchain.present(sync_interval, flags);
         // Re-read the back buffer index after every Present, whatever it returned: a flip-model
         // swap chain may have rotated its buffers even when Present reports occlusion or failure,
         // and a stale index would make the next frame record into (and track the state of) the
         // wrong buffer. GetCurrentBackBufferIndex is a plain query valid on any live swap chain.
         self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
-        if (hr == win32.DXGI_STATUS_OCCLUDED) {
-            self.occluded = true;
-            return false;
-        }
         if (win32.failed(hr)) {
             diag.print("directx: IDXGISwapChain::Present failed (0x{x:0>8})", .{win32.hrHex(hr)});
             return win32.hrToError(hr);
+        }
+        // A test puts no frame into the swapchain.
+        self.attach_ready = self.attach_pending and !is_test;
+        if (hr == win32.DXGI_STATUS_OCCLUDED) {
+            self.occluded = true;
+            return false;
         }
         self.occluded = false;
         return true;
@@ -814,4 +843,207 @@ test "SwapChain DirectComposition shrink scheduling, alpha mode, and target dime
     const hwnd_sz = sc.targetResizeDimensions(800, 600);
     try std.testing.expectEqual(@as(u32, 800), hwnd_sz.w);
     try std.testing.expectEqual(@as(u32, 600), hwnd_sz.h);
+}
+
+/// Fake COM objects that record, in order, what decides the contents of the window. A swapchain is
+/// named by its index in `chains`.
+const FakeComposition = struct {
+    const max_events = 16;
+    var events: [max_events][]const u8 = undefined;
+    var event_count: usize = 0;
+    var chains: [4]dxgi.IDXGISwapChain3 = undefined;
+    var releases: [4]u32 = undefined;
+    var present_hr: win32.HRESULT = win32.S_OK;
+    var commit_hr: win32.HRESULT = win32.S_OK;
+
+    var chain_vtbl: dxgi.IDXGISwapChain3.Vtbl = undefined;
+    var visual_vtbl: dcomp.IDCompositionVisual.Vtbl = undefined;
+    var device_vtbl: dcomp.IDCompositionDevice.Vtbl = undefined;
+    var visual: dcomp.IDCompositionVisual = undefined;
+    var device: dcomp.IDCompositionDevice = undefined;
+    var target: dcomp.IDCompositionTarget = undefined;
+    var heap: d3d12.ID3D12DescriptorHeap = undefined;
+    var resource: d3d12.ID3D12Resource = undefined;
+
+    fn record(event: []const u8) void {
+        events[event_count] = event;
+        event_count += 1;
+    }
+
+    fn indexOf(sc: *anyopaque) usize {
+        for (&chains, 0..) |*c, i| {
+            if (@as(*anyopaque, @ptrCast(c)) == sc) return i;
+        }
+        unreachable;
+    }
+
+    fn release(sc: *dxgi.IDXGISwapChain3) callconv(.winapi) u32 {
+        releases[indexOf(sc)] += 1;
+        return 0;
+    }
+
+    fn present(sc: *dxgi.IDXGISwapChain3, _: win32.UINT, flags: win32.UINT) callconv(.winapi) win32.HRESULT {
+        const is_test = flags & dxgi.DXGI_PRESENT_TEST != 0;
+        record(if (is_test) ([_][]const u8{ "test 0", "test 1", "test 2", "test 3" })[indexOf(sc)] else ([_][]const u8{ "present 0", "present 1", "present 2", "present 3" })[indexOf(sc)]);
+        return present_hr;
+    }
+
+    fn currentIndex(_: *dxgi.IDXGISwapChain3) callconv(.winapi) win32.UINT {
+        return 0;
+    }
+
+    fn setContent(_: *dcomp.IDCompositionVisual, content: ?*anyopaque) callconv(.winapi) win32.HRESULT {
+        record(if (content) |c| ([_][]const u8{ "content 0", "content 1", "content 2", "content 3" })[indexOf(c)] else "content null");
+        return win32.S_OK;
+    }
+
+    fn commit(_: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
+        record("commit");
+        return commit_hr;
+    }
+
+    fn tree() DCompTree {
+        event_count = 0;
+        releases = @splat(0);
+        present_hr = win32.S_OK;
+        commit_hr = win32.S_OK;
+        chain_vtbl.Release = release;
+        chain_vtbl.Present = present;
+        chain_vtbl.GetCurrentBackBufferIndex = currentIndex;
+        visual_vtbl.SetContent = setContent;
+        device_vtbl.Commit = commit;
+        chains = @splat(.{ .vtbl = &chain_vtbl });
+        visual = .{ .vtbl = &visual_vtbl };
+        device = .{ .vtbl = &device_vtbl };
+        return .{ .device = &device, .target = &target, .root_visual = &visual, .swapchain_visual = &visual };
+    }
+
+    /// A swapchain as `SwapChain.create` returns it: with back buffers, and not in the tree.
+    fn swapChain() SwapChain {
+        return .{
+            .swapchain = &chains[0],
+            .is_dcomp = true,
+            .attach_pending = true,
+            .rtv_heap = &heap,
+            .rtv_start = .{ .ptr = 0 },
+            .rtv_stride = 32,
+            .back_buffers = @splat(&resource),
+            .buffer_count = 2,
+            .buffer_width = 1024,
+            .buffer_height = 1024,
+            .allow_tearing = false,
+            .buffers_valid = true,
+        };
+    }
+
+    /// What the backend does for a surface at the end of a frame, without the wait for the GPU.
+    fn frame(sc: *SwapChain, t: *DCompTree) Error!void {
+        var lock: sync.Mutex = .{};
+        var diag = Diag.none();
+        _ = sc.present(true, &diag) catch |err| {
+            try sc.commitComposition(t, &lock, &diag);
+            return err;
+        };
+        try sc.commitComposition(t, &lock, &diag);
+    }
+
+    fn expectEvents(want: []const []const u8) !void {
+        defer event_count = 0;
+        try std.testing.expectEqual(want.len, event_count);
+        for (want, events[0..event_count]) |w, got| try std.testing.expectEqualStrings(w, got);
+    }
+};
+
+test "SwapChain is bound to the visual only after its first Present" {
+    const f = FakeComposition;
+    var tree = f.tree();
+    var sc = f.swapChain();
+
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{ "present 0", "content 0", "commit" });
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{"present 0"});
+
+    // The visual keeps the replaced swapchain, which must stay alive, until the new one's Present.
+    sc.replaceSwapChain(&f.chains[1], false);
+    try std.testing.expect(!sc.is_opaque);
+    try f.expectEvents(&.{});
+    try std.testing.expectEqual(@as(u32, 0), f.releases[0]);
+
+    // A swapchain replaced before its first Present was never shown; the shown one outlives it.
+    sc.replaceSwapChain(&f.chains[2], true);
+    try std.testing.expectEqual([4]u32{ 0, 1, 0, 0 }, f.releases);
+
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{ "present 2", "content 2", "commit" });
+    try std.testing.expectEqual([4]u32{ 1, 1, 0, 0 }, f.releases);
+}
+
+test "SwapChain failed bind restores the shown swapchain and is retried" {
+    const f = FakeComposition;
+    var tree = f.tree();
+    var sc = f.swapChain();
+    try f.frame(&sc, &tree);
+    sc.replaceSwapChain(&f.chains[1], false);
+    f.event_count = 0;
+
+    f.commit_hr = win32.E_FAIL;
+    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    try f.expectEvents(&.{ "present 1", "content 1", "commit", "content 0" });
+    try std.testing.expectEqual(@as(u32, 0), f.releases[0]);
+
+    f.commit_hr = win32.S_OK;
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{ "present 1", "content 1", "commit" });
+    try std.testing.expectEqual(@as(u32, 1), f.releases[0]);
+}
+
+test "SwapChain is not bound without a presented frame" {
+    const f = FakeComposition;
+    var tree = f.tree();
+    var sc = f.swapChain();
+
+    // A failed Present, even after one whose frame was not bound, leaves nothing to show.
+    var diag = Diag.none();
+    _ = try sc.present(true, &diag);
+    f.present_hr = win32.E_FAIL;
+    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    try f.expectEvents(&.{ "present 0", "present 0" });
+
+    // While occluded, a Present is only a test. A replacement starts with a real one all the same.
+    f.present_hr = win32.DXGI_STATUS_OCCLUDED;
+    try f.frame(&sc, &tree);
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{ "present 0", "content 0", "commit", "test 0" });
+    sc.replaceSwapChain(&f.chains[1], false);
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{ "present 1", "content 1", "commit" });
+
+    // A failed bind while occluded must not be retried by a test.
+    f.present_hr = win32.DXGI_STATUS_OCCLUDED;
+    sc.replaceSwapChain(&f.chains[2], false);
+    f.commit_hr = win32.E_FAIL;
+    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    f.event_count = 0;
+    f.commit_hr = win32.S_OK;
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{"test 2"});
+}
+
+test "SwapChain resize is committed after the Present" {
+    const f = FakeComposition;
+    var tree = f.tree();
+    var sc = f.swapChain();
+    try f.frame(&sc, &tree);
+    f.event_count = 0;
+
+    sc.commit_pending = true; // as resize() leaves it
+    f.commit_hr = win32.E_FAIL;
+    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    try f.expectEvents(&.{ "present 0", "commit" });
+
+    f.commit_hr = win32.S_OK;
+    try f.frame(&sc, &tree);
+    try f.frame(&sc, &tree);
+    try f.expectEvents(&.{ "present 0", "commit", "present 0" });
 }

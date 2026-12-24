@@ -1003,8 +1003,8 @@ uint32_t   ggfx_surface_supports_underlay(GgfxDevice* dev, uint64_t surface_hand
 /* [any-thread] Updates target opacity for surface_handle. On Metal the change lands in the same
  * transaction as the next present. On DirectX 12 DirectComposition it applies from the next frame
  * drawn to the surface after the call (a frame already drawn but not yet presented keeps the old
- * mode): the swapchain is recreated and committed before that frame's present, not in the same
- * transaction, so the new swapchain may briefly show before its first frame.
+ * mode): the swapchain is recreated for that frame, and the window keeps showing the old one until
+ * the new one's first frame is presented and finished by the GPU.
  * No-op if lost, stale, or unsupported. An optional export. */
 void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uint32_t opaque_flag);
 

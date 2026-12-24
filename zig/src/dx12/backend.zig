@@ -985,6 +985,26 @@ pub const Backend = struct {
                     }
                 }
 
+                // Show the new and the resized DirectComposition swapchains, now that their frames
+                // are presented. A new one needs its frame finished by the GPU first. Like a failed
+                // Present, a failed commit is not a batch error: the visual keeps showing the
+                // swapchain it had, and the surface's next Present tries again.
+                if (device_lost_err == null) {
+                    for (self.present_snapshot.items) |surf| {
+                        if (surf.swapchain == null or !surf.swapchain.?.attach_ready) continue;
+                        self.waitForQueueIdle(diag) catch {
+                            device_lost_err = error.DeviceLost;
+                        };
+                        break;
+                    }
+                }
+                if (device_lost_err == null) {
+                    for (self.present_snapshot.items) |surf| {
+                        if (surf.dcomp == null or surf.swapchain == null) continue;
+                        surf.swapchain.?.commitComposition(&surf.dcomp.?, &self.surfaces_lock, diag) catch {};
+                    }
+                }
+
                 if (presented > 0) {
                     self.occluded.store(all_occluded, .release);
                 } else {
@@ -1262,13 +1282,11 @@ pub const Backend = struct {
 
         const desired_opaque = surf.target_opaque.load(.acquire);
         if (surf.swapchain == null) {
-            const dcomp_ptr: ?*swapchain_mod.DCompTree = if (surf.dcomp != null) &surf.dcomp.? else null;
             const sc = try swapchain_mod.SwapChain.create(
                 self.device,
                 self.factory4,
                 self.cmd_queue,
-                dcomp_ptr,
-                &self.surfaces_lock,
+                surf.dcomp != null,
                 surf.hwnd,
                 w,
                 h,
@@ -2645,8 +2663,6 @@ pub const Backend = struct {
             self.device,
             self.factory4,
             self.cmd_queue,
-            &surf.dcomp.?,
-            &self.surfaces_lock,
             w,
             h,
             target_opaque,
@@ -2673,8 +2689,7 @@ pub const Backend = struct {
         // present_snapshot with invalid buffers on a subsequent frame.
         surf.drawn = false;
 
-        const dcomp_ptr: ?*swapchain_mod.DCompTree = if (surf.dcomp != null) &surf.dcomp.? else null;
-        surf.swapchain.?.resize(self.device, dcomp_ptr, &self.surfaces_lock, w, h, diag) catch |err| {
+        surf.swapchain.?.resize(self.device, w, h, diag) catch |err| {
             return self.checkDeviceRemovedOr(err, "ResizeBuffers", diag);
         };
     }
