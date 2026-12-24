@@ -162,6 +162,17 @@ jobs:
             echo "lavapipe Vulkan ICD not available; skipping Linux Zig Vulkan test"
           fi
 
+      # These import DMA-BUFs the test makes with udmabuf, and signal their fences through sw_sync.
+      # Both need root, and lavapipe offers the import only to who may open /dev/udmabuf. A test
+      # that cannot run fails here, where the steps above skip it.
+      - name: go test (Linux DMA-BUF)
+        if: runner.os == 'Linux'
+        run: |
+          go test -c -o "$RUNNER_TEMP/zigdriver.test" ./internal/graphicsdriver/zigdriver
+          sudo env GGFX_DRIVER=zig GGFX_DRIVER_STRICT=1 GGFX_DMABUF_STRICT=1 \
+            GGFX_DRIVER_LIB="$PWD/zig/zig-out/lib/libggfx_driver.so" \
+            "$RUNNER_TEMP/zigdriver.test" -test.v -test.run 'DMABuf'
+
       # A build with -tags ggfxzig embeds the driver library and loads it with no path given.
       # The Go drivers above are not used here: the tag makes the Zig driver the default.
       - name: Build the prebuilt Zig driver
