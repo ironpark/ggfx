@@ -278,6 +278,7 @@ func (a *atlas) ensureImages(now int64, count int, limit int) {
 		if img != nil {
 			cur := img.Bounds().Size()
 			switch {
+			case isLost(img):
 			case cur.X > limit || cur.Y > limit:
 				// Exceeds the device image size limit.
 			case cur.X < s.X || cur.Y < s.Y:

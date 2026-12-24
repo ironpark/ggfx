@@ -26,12 +26,15 @@ import (
 	"github.com/ironpark/ggfx/internal/recent"
 )
 
-var (
-	whiteImage    = ggfx.NewImage(3, 3)
-	whiteSubImage = whiteImage.SubImage(image.Rect(1, 1, 2, 2)).(*ggfx.Image)
-)
+// theWhiteSubImage is what whiteSubImage returns, until it is lost.
+var theWhiteSubImage atomic.Pointer[ggfx.Image]
 
 func init() {
+	theWhiteSubImage.Store(newWhiteSubImage())
+}
+
+func newWhiteSubImage() *ggfx.Image {
+	whiteImage := ggfx.NewImage(3, 3)
 	b := whiteImage.Bounds()
 	pix := make([]byte, 4*b.Dx()*b.Dy())
 	for i := range pix {
@@ -39,6 +42,24 @@ func init() {
 	}
 	// This is hacky, but WritePixels is better than Fill in term of automatic texture packing.
 	whiteImage.WritePixels(pix)
+	return whiteImage.SubImage(image.Rect(1, 1, 2, 2)).(*ggfx.Image)
+}
+
+// whiteSubImage returns the white image that the shapes are drawn from.
+func whiteSubImage() *ggfx.Image {
+	img := theWhiteSubImage.Load()
+	if !isLost(img) {
+		return img
+	}
+	// The lost one is left to the garbage collector, as another goroutine might be drawing from it.
+	theWhiteSubImage.CompareAndSwap(img, newWhiteSubImage())
+	return theWhiteSubImage.Load()
+}
+
+// isLost reports whether the GPU's resources of img are gone, as they are if a frame that made or
+// drew them failed. The images that vector keeps are replaced then, as no app can do it.
+func isLost(img *ggfx.Image) bool {
+	return imageHooks.Render(img).IsInvalidated()
 }
 
 var (
@@ -153,7 +174,7 @@ func StrokeLine(dst *ggfx.Image, x0, y0, x1, y1 float32, strokeWidth float32, cl
 		return
 	}
 	op.ColorScale.ScaleWithColor(clr)
-	dst.DrawImage(whiteSubImage, op)
+	dst.DrawImage(whiteSubImage(), op)
 }
 
 // FillRect fills a rectangle with the specified width and color.
@@ -190,7 +211,7 @@ func FillRect(dst *ggfx.Image, x, y, width, height float32, clr color.Color, ant
 	op.GeoM.Scale(float64(width), float64(height))
 	op.GeoM.Translate(float64(x), float64(y))
 	op.ColorScale.ScaleWithColor(clr)
-	dst.DrawImage(whiteSubImage, op)
+	dst.DrawImage(whiteSubImage(), op)
 }
 
 // StrokeRect strokes a rectangle with the specified width and color.
@@ -258,7 +279,7 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		op.GeoM.Scale(float64(outerW), float64(strokeWidth))
 		op.GeoM.Translate(float64(left), float64(top))
 		op.ColorScale.ScaleWithColor(clr)
-		dst.DrawImage(whiteSubImage, op)
+		dst.DrawImage(whiteSubImage(), op)
 	}
 	{
 		// Render the left side.
@@ -266,7 +287,7 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		op.GeoM.Scale(float64(strokeWidth), float64(height-strokeWidth))
 		op.GeoM.Translate(float64(left), float64(y+half))
 		op.ColorScale.ScaleWithColor(clr)
-		dst.DrawImage(whiteSubImage, op)
+		dst.DrawImage(whiteSubImage(), op)
 	}
 	{
 		// Render the right side.
@@ -274,7 +295,7 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		op.GeoM.Scale(float64(strokeWidth), float64(height-strokeWidth))
 		op.GeoM.Translate(float64(x+width-half), float64(y+half))
 		op.ColorScale.ScaleWithColor(clr)
-		dst.DrawImage(whiteSubImage, op)
+		dst.DrawImage(whiteSubImage(), op)
 	}
 	{
 		// Render the bottom side.
@@ -282,7 +303,7 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 		op.GeoM.Scale(float64(outerW), float64(strokeWidth))
 		op.GeoM.Translate(float64(left), float64(y+height-half))
 		op.ColorScale.ScaleWithColor(clr)
-		dst.DrawImage(whiteSubImage, op)
+		dst.DrawImage(whiteSubImage(), op)
 	}
 }
 
@@ -342,7 +363,7 @@ func FillCircle(dst *ggfx.Image, cx, cy, r float32, clr color.Color, antialias b
 		}
 		op := &ggfx.DrawTrianglesOptions{}
 		op.ColorScaleMode = ggfx.ColorScaleModePremultipliedAlpha
-		dst.DrawTriangles(vs, is, whiteSubImage, op)
+		dst.DrawTriangles(vs, is, whiteSubImage(), op)
 		return vs, is
 	})
 }
@@ -431,7 +452,7 @@ func StrokeCircle(dst *ggfx.Image, cx, cy, r float32, strokeWidth float32, clr c
 		}
 		op := &ggfx.DrawTrianglesOptions{}
 		op.ColorScaleMode = ggfx.ColorScaleModePremultipliedAlpha
-		dst.DrawTriangles(vs, is, whiteSubImage, op)
+		dst.DrawTriangles(vs, is, whiteSubImage(), op)
 		return vs, is
 	})
 }

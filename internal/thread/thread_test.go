@@ -113,27 +113,34 @@ func TestCallAfterLoopAndStop(t *testing.T) {
 }
 
 func TestLoopAndStopUnblocksCall(t *testing.T) {
-	th := thread.NewOSThread()
+	for range 100 {
+		th := thread.NewOSThread()
 
-	// No loop is running, so this Call blocks until the thread stops.
-	var callErr error
-	returned := make(chan struct{})
-	go func() {
-		defer close(returned)
-		callErr = th.Call(func() {})
-	}()
+		// No loop is running, so this Call blocks until the thread stops, or until the loop below takes
+		// it, which it may, although its context is canceled already.
+		var ran bool
+		var callErr error
+		returned := make(chan struct{})
+		go func() {
+			defer close(returned)
+			callErr = th.Call(func() { ran = true })
+		}()
 
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	_ = th.LoopAndStop(ctx)
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_ = th.LoopAndStop(ctx)
 
-	select {
-	case <-returned:
-	case <-time.After(5 * time.Second):
-		t.Fatal("LoopAndStop must unblock a blocking Call")
-	}
-	if !errors.Is(callErr, thread.ErrThreadStopped) {
-		t.Errorf("unblocked Call err = %v, want ErrThreadStopped", callErr)
+		select {
+		case <-returned:
+		case <-time.After(5 * time.Second):
+			t.Fatal("LoopAndStop must unblock a blocking Call")
+		}
+		if ran && callErr != nil {
+			t.Fatalf("Call err = %v after running its function, want nil", callErr)
+		}
+		if !ran && !errors.Is(callErr, thread.ErrThreadStopped) {
+			t.Fatalf("unblocked Call err = %v, want ErrThreadStopped", callErr)
+		}
 	}
 }
 

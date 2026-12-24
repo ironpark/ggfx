@@ -629,7 +629,7 @@ type tileStencil struct {
 // the projection of the draws to it, so a larger one could round a path's edges differently.
 func (t *tileStencil) acquire(now int64, size image.Point) *ggfx.Image {
 	t.lastUsed = now
-	if t.img != nil && t.img.Bounds().Size() == size {
+	if t.img != nil && t.img.Bounds().Size() == size && !isLost(t.img) {
 		return t.img
 	}
 	t.dispose()

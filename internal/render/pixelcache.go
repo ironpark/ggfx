@@ -386,9 +386,10 @@ func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
 	}
 
 	// The white image is never modified after the initialization, so it has no writes pending.
-	srcs := [graphics.ShaderSrcImageCount]*atlas.Image{whiteImage.img}
+	white := whiteImage.Load()
+	srcs := [graphics.ShaderSrcImageCount]*atlas.Image{white.img}
 	dr := image.Rect(0, 0, c.width, c.height)
-	sr := image.Rect(0, 0, whiteImage.width, whiteImage.height)
+	sr := image.Rect(0, 0, white.width, white.height)
 	blend := graphicsdriver.BlendCopy
 	img.DrawTriangles(srcs, vs, is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil)
 
