@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
@@ -305,7 +306,8 @@ func TestPollExternalReleasesInsideAFrame(t *testing.T) {
 	if err := Flush(false); err != nil {
 		t.Fatal(err)
 	}
-	// The loop's flush took the disposal along, so the poll only collects.
+	// The loop's flush, once it has run, took the disposal along, so the poll only collects.
+	graphicscommand.Sync()
 	ends = d.ends.Load()
 	if _, err := PollExternalReleases(); err != nil {
 		t.Fatal(err)
