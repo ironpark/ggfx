@@ -36,10 +36,11 @@ import (
 //	    └── content          the swap chain
 //
 // The tree is made with the surface, before its first screen image, so that a host can attach
-// underlay visuals as soon as the surface exists. The swap chain fills content once it is created,
-// and again whenever it is created anew for a different alpha mode (see swapChain.resize).
+// underlay visuals as soon as the surface exists. The swap chain fills content once its first frame
+// is presented, and again whenever it is created anew for a different alpha mode (see
+// swapChain.commitComposition).
 //
-// The rendering thread sets content and commits after a resize, while the host adds, moves, and
+// The rendering thread sets content and commits after a present, while the host adds, moves, and
 // removes underlays and commits from its own thread, so mu guards every call into the tree.
 type dcompTree struct {
 	mu        sync.Mutex
@@ -130,8 +131,10 @@ func (t *dcompTree) release() {
 	}
 }
 
-// setSwapChain shows swapChain in the content visual and commits.
-func (t *dcompTree) setSwapChain(swapChain *_IDXGISwapChain) error {
+// setSwapChain shows swapChain in the content visual, instead of previous, and commits. previous is
+// nil if the visual shows nothing yet. If the commit fails, the visual keeps previous, so that a
+// later commit, such as the host's, does not show swapChain, which the caller might release.
+func (t *dcompTree) setSwapChain(swapChain, previous *_IDXGISwapChain) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.device == nil {
@@ -140,7 +143,10 @@ func (t *dcompTree) setSwapChain(swapChain *_IDXGISwapChain) error {
 	if err := t.content.SetContent(unsafe.Pointer(swapChain)); err != nil {
 		return err
 	}
-	return t.device.Commit()
+	if err := t.device.Commit(); err != nil {
+		return errors.Join(err, t.content.SetContent(unsafe.Pointer(previous)))
+	}
+	return nil
 }
 
 func (t *dcompTree) commit() error {

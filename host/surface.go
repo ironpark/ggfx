@@ -208,11 +208,12 @@ func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() 
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole
 // for native underlay views behind s; true restores opaque compositing). On Metal
-// the change lands in the same transaction as the next present. On DirectX 12
+// the change lands in the same transaction as the next present. On DirectX with
 // DirectComposition it applies from the next frame drawn to s after the call, so a
 // frame already drawn but not yet presented keeps the old mode; the swapchain is
-// recreated and committed just before that frame's present, not in the same
-// transaction, so the window may briefly show the new swapchain before its first frame.
+// recreated for that frame. The Go driver keeps showing the old swapchain until the
+// new one's first frame is ready. The Zig DirectX 12 driver commits the new swapchain
+// just before that frame's present, so the window may briefly show it empty.
 func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 
 // SyncNextPresent registers a one-shot hook fn to run on the main thread inside

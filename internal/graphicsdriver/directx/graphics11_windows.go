@@ -509,7 +509,7 @@ func (g *graphics11) End(mode graphicsdriver.FlushMode) error {
 	err := g.graphicsInfra.present(swapChains, func(i int) error {
 		surfaces[i].drawn = false
 		return nil
-	})
+	}, g.waitForGPUIdle)
 	// A flip-model present unbinds the back buffer from the pipeline.
 	g.state = drawState11{}
 	clear(swapChains)

@@ -950,7 +950,7 @@ func (g *graphics12) initSwapChainDesktop(s *surface12, width, height int) (ferr
 // resizeSwapChainDesktop resizes the surface's swap chain in the middle of a frame, before the frame
 // renders the screen. This must be called between Begin and End, while the command list is open.
 //
-// A failure of ResizeBuffers, of getting the new buffers or of the DirectComposition commit is
+// A failure of ResizeBuffers, of creating a new swap chain or of getting the new buffers is
 // Recoverable: the command list is reopened all the same, so the rest of the frame, including the
 // PRESENT barriers End records for the other surfaces, records into an open list, and only s is left
 // without render targets, so it is neither drawn nor presented until a later draw resizes it again.
@@ -1205,7 +1205,7 @@ func (g *graphics12) presentDesktop(surfaces []*surface12) error {
 		}
 		s.backBufferIndex = idx
 		return nil
-	})
+	}, g.waitForCommandQueue)
 	clear(swapChains)
 	g.tmpSwapChains = swapChains[:0]
 	return err

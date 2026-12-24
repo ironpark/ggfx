@@ -330,6 +330,24 @@ type swapChain struct {
 	// visual tree instead of being bound directly to the window (#3477). The surface owns the tree.
 	tree *dcompTree
 
+	// attachPending reports whether the composition swap chain is not in tree's visual yet. A new
+	// swap chain has no contents, so attaching it at once would show the window without its screen
+	// until the first present reached the compositor. It is attached after that instead (see
+	// commitComposition).
+	attachPending bool
+
+	// attachReady reports, while attachPending, that the swap chain's first frame was presented.
+	attachReady bool
+
+	// previous is the swap chain that tree's visual still shows while attachPending, which swapChain
+	// replaces. It is nil if the visual shows nothing yet.
+	previous *_IDXGISwapChain
+
+	// commitPending reports whether the back buffers were resized since the last commit of tree. The
+	// commit waits for the present, so that it does not show what the host changed in the tree
+	// earlier than the frame.
+	commitPending bool
+
 	// transparent reports whether a composition swap chain was created with premultiplied alpha
 	// rather than with its alpha ignored. It follows tree.transparent at the next reallocation.
 	transparent bool
@@ -454,7 +472,17 @@ func (s *swapChain) release() {
 		s.swapChain.Release()
 		s.swapChain = nil
 	}
+	s.releasePrevious()
+	s.attachPending = false
+	s.commitPending = false
 	s.tree = nil
+}
+
+func (s *swapChain) releasePrevious() {
+	if s.previous != nil {
+		s.previous.Release()
+		s.previous = nil
+	}
 }
 
 // windowHasNoRedirectionBitmap reports whether the window was created without a redirection surface
@@ -529,25 +557,41 @@ func (g *graphicsInfra) supportsComposition(device unsafe.Pointer) bool {
 	return true
 }
 
-// initComposition creates a composition swap chain in the alpha mode tree asks for and shows it in
-// tree. On success, it stores the swap chain and the tree in s.
+// initComposition creates a composition swap chain in the alpha mode tree asks for. On success, it
+// stores the swap chain and the tree in s. tree shows the swap chain from its first present.
 func (s *swapChain) initComposition(width, height int, tree *dcompTree) error {
 	transparent := tree.transparent.Load()
 	swapChain, err := s.infra.createCompositionSwapChain(width, height, s.device, transparent)
 	if err != nil {
 		return err
 	}
-	if err := tree.setSwapChain(swapChain); err != nil {
-		swapChain.Release()
-		return err
-	}
 
-	s.swapChain = swapChain
 	s.tree = tree
-	s.transparent = transparent
 	s.bufferCount = frameCount
+	s.setCompositionSwapChain(swapChain, transparent)
 
 	return nil
+}
+
+// setCompositionSwapChain makes swapChain the composition swap chain to draw to. tree's visual keeps
+// showing the one it replaces, if any, until commitComposition.
+func (s *swapChain) setCompositionSwapChain(swapChain *_IDXGISwapChain, transparent bool) {
+	if s.swapChain != nil {
+		if s.attachPending {
+			// The current swap chain was never shown. The visual still shows s.previous, if any.
+			s.swapChain.Release()
+		} else {
+			s.previous = s.swapChain
+		}
+	}
+	s.swapChain = swapChain
+	s.querySwapChain4()
+	s.transparent = transparent
+	s.attachPending = true
+	s.commitPending = false
+	// Whether the replaced swap chain was visible says nothing about the new one, whose first
+	// present must not be a mere test, as it is what makes the new one ready to attach.
+	s.occluded = false
 }
 
 // alphaModeChangeRequested reports whether the host asked, with SetOpaque, for the other alpha mode
@@ -589,8 +633,9 @@ func (s *swapChain) canReuseBuffers(width, height int) bool {
 }
 
 // resize reallocates the back buffers. A composition swap chain whose alpha mode the host changed
-// is created anew in that mode instead, in the same visual. The caller must release all the
-// references to the current back buffers and make sure that the GPU no longer uses them.
+// is created anew in that mode instead; the visual keeps showing the current one until the new one's
+// first present. The caller must release all the references to the current back buffers and make sure
+// that the GPU no longer uses them.
 func (s *swapChain) resize(width, height int) error {
 	if s.swapChain == nil {
 		return fmt.Errorf("directx: swap chain must be initialized at resize, but is not")
@@ -611,18 +656,7 @@ func (s *swapChain) resize(width, height int) error {
 		if err != nil {
 			return err
 		}
-		if err := s.tree.setSwapChain(sc); err != nil {
-			sc.Release()
-			return err
-		}
-		if s.swapChain4 != nil {
-			s.swapChain4.Release()
-			s.swapChain4 = nil
-		}
-		s.swapChain.Release()
-		s.swapChain = sc
-		s.querySwapChain4()
-		s.transparent = transparent
+		s.setCompositionSwapChain(sc, transparent)
 		s.bufferWidth = bufferWidth
 		s.bufferHeight = bufferHeight
 		return nil
@@ -638,13 +672,36 @@ func (s *swapChain) resize(width, height int) error {
 	s.bufferWidth = bufferWidth
 	s.bufferHeight = bufferHeight
 
-	// Let the DirectComposition visual pick up the resized swap chain.
-	// Callers clear shrinkRequested only after resize (including Commit) and
-	// back-buffer / RTV recreation have all succeeded.
-	if s.tree != nil {
+	// Let the DirectComposition visual pick up the resized swap chain, once it is presented.
+	// Callers clear shrinkRequested only after resize and back-buffer / RTV recreation have all
+	// succeeded.
+	s.commitPending = s.tree != nil
+	return nil
+}
+
+// commitComposition commits the DirectComposition tree after a present, if the swap chain needs it:
+// to show a new swap chain whose first frame was presented, or a resized one. For a new swap chain,
+// the caller must wait for the GPU to finish the frame first; otherwise the compositor might show
+// the visual before the frame is ready. After a failure, the next present tries again.
+func (s *swapChain) commitComposition() error {
+	if s.attachPending {
+		if !s.attachReady {
+			return nil
+		}
+		s.attachReady = false
+		if err := s.tree.setSwapChain(s.swapChain, s.previous); err != nil {
+			return err
+		}
+		s.attachPending = false
+		s.commitPending = false
+		s.releasePrevious()
+		return nil
+	}
+	if s.commitPending {
 		if err := s.tree.commit(); err != nil {
 			return err
 		}
+		s.commitPending = false
 	}
 	return nil
 }
@@ -693,17 +750,23 @@ func (s *swapChain) getBuffer(buffer uint32, riid *windows.GUID) (unsafe.Pointer
 // succeeds so per-surface state (such as drawn and backBufferIndex) stays synchronized even if a
 // later swap chain fails. Errors across swap chains are combined with errors.Join.
 //
+// The DirectComposition trees that show a new or a resized swap chain are committed after all the
+// presents. waitForGPU waits for the GPU to be idle; it is called at most once, and only if one of the
+// swap chains is new.
+//
 // Only the first visible swap chain is presented with the sync interval 1, and the rest with 0. Each
 // present with the sync interval 1 blocks until a vertical blank, so presenting every window that way
 // would wait for one vertical blank per window and divide the frame rate by the number of windows.
 // A flip model swap chain presented with the sync interval 0 still does not tear without
 // DXGI_PRESENT_ALLOW_TEARING: the compositor shows its latest frame at the next vertical blank.
-func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int) error) error {
+func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int) error, waitForGPU func() error) error {
 	occluded := true
 	var waited bool
+	var attach bool
 	var errs []error
 	for i, s := range swapChains {
 		wasOccluded := s.occluded
+		s.attachReady = false
 		visible, err := s.present(!waited)
 		if err != nil {
 			errs = append(errs, err)
@@ -720,8 +783,23 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 		// An occluded swap chain is only tested and does not wait, so the next one takes the wait.
 		if !wasOccluded {
 			waited = true
+			if s.attachPending {
+				s.attachReady = true
+				attach = true
+			}
 		}
 	}
 	g.occluded.Store(occluded)
+
+	if attach {
+		if err := waitForGPU(); err != nil {
+			return errors.Join(append(errs, err)...)
+		}
+	}
+	for _, s := range swapChains {
+		if err := s.commitComposition(); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
 }
