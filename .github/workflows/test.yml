@@ -139,7 +139,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           lib_path="$(cygpath -w "$PWD/zig/zig-out/bin/ggfx_driver.dll")"
-          env GGFX_DRIVER=zig GGFX_DIRECTX=warp GGFX_DRIVER_STRICT=1 GGFX_DRIVER_LIB="$lib_path" \
+          env GGFX_DRIVER=zig GGFX_DIRECTX=warp GGFX_DRIVER_STRICT=1 GGFX_DX12_STRICT=1 GGFX_DRIVER_LIB="$lib_path" \
             go test -shuffle=on -v ./internal/graphicsdriver/zigdriver
 
       # Mesa's surfaceless EGL gives internal/rendertest an OpenGL context with no window, in
@@ -197,7 +197,7 @@ jobs:
       - name: go test (Windows embedded Zig driver)
         if: runner.os == 'Windows'
         run: |
-          env GGFX_DIRECTX=warp GGFX_DRIVER_STRICT=1 \
+          env GGFX_DIRECTX=warp GGFX_DRIVER_STRICT=1 GGFX_DX12_STRICT=1 \
             go test -tags ggfxzig -shuffle=on -v ./internal/graphicsdriver/zigdriver
 
       - name: go test (Linux embedded Zig driver)

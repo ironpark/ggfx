@@ -1026,8 +1026,8 @@ void       ggfx_surface_request_main_thread_present(GgfxDevice* dev, uint64_t su
  * frame of the next present can wait for the caller's changes. Returns 1 if it can: the frame has not
  * been drawn to yet, or the window does not show the swapchain that it is in. Otherwise returns 0 and
  * requests nothing. Even after 1, the frame and the changes can, if rarely, show one refresh apart: if
- * no other swapchain can be created, or while the compositor makes no frames, such as while the display
- * is off. Returns 0 if lost, stale, or on other backends. An optional export. */
+ * no other swapchain can be created, or while the compositor makes no frames or only a few per second,
+ * such as while the display is off or a remote session is disconnected. Returns 0 if lost, stale, or on other backends. An optional export. */
 uint32_t   ggfx_surface_try_sync_present(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [any-thread] Returns the borrowed IDCompositionDevice* backing surface_handle on Windows DX12
@@ -1071,7 +1071,8 @@ GgfxStatus ggfx_surface_dcomp_commit(GgfxDevice* dev, uint64_t surface_handle, c
  * changes made to its underlay visuals since the submit. Must be called before the next submit. The
  * caller must hold no lock that its main thread needs while it changes the visuals there. After a failed
  * commit, the next present tries again. It is returned from a surface's third one in a row on, or at once
- * if the device is lost. An optional export. */
+ * if the device is lost. The submission's GGFX_RESULT_OCCLUDED does not know of the frames presented
+ * here; ggfx_device_is_occluded does afterwards. An optional export. */
 GgfxStatus ggfx_finish_sync_present(GgfxDevice* dev, char* err, size_t cap);
 
 /* [any-thread] Queries the Vulkan physical device's DRM render node and supported DMA-BUF

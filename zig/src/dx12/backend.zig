@@ -259,6 +259,8 @@ pub const Backend = struct {
 
     // Cross-thread atomics
     occluded: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Whether no swapchain that `endBatch` presented is visible, for `finishSyncPresent` to go on from.
+    sync_occluded: bool = false,
 
     // Debug stats
     live_pipelines: u64 = 0,
@@ -1012,6 +1014,7 @@ pub const Backend = struct {
                 // the error (GGFX_ERR_SURFACE_LOST or the ResizeBuffers failure) if recovery fails.
                 var presented: u32 = 0;
                 var all_occluded = true;
+                self.sync_occluded = true;
                 var waited = false;
                 var device_lost_err: ?Error = null;
                 var scratch_diag = Diag.none();
@@ -1040,6 +1043,7 @@ pub const Backend = struct {
                         if (sc.present(wait_for_vsync, target_diag)) |visible| {
                             if (visible) {
                                 all_occluded = false;
+                                self.sync_occluded = false;
                             }
                             if (!was_occluded and wait_for_vsync) {
                                 waited = true;
@@ -2265,6 +2269,9 @@ pub const Backend = struct {
     pub fn finishSyncPresent(self: *Backend, diag: *Diag) Error!void {
         var first_err: ?Error = null;
         var scratch_diag = Diag.none();
+        // endBatch could only guess whether the frames that are presented here are visible.
+        var presented = false;
+        defer if (presented) self.occluded.store(self.sync_occluded, .release);
         defer self.sync_snapshot.clearRetainingCapacity();
         for (self.sync_snapshot.items) |surf| {
             const target_diag = if (first_err == null) diag else &scratch_diag;
@@ -2274,14 +2281,17 @@ pub const Backend = struct {
             const tree = &surf.dcomp.?;
             const res: Error!void = if (surf.swapchain) |*sc| blk: {
                 if (present_now) {
-                    _ = sc.present(false, target_diag) catch |err| {
+                    presented = true;
+                    if (sc.present(false, target_diag)) |visible| {
+                        if (visible) self.sync_occluded = false;
+                    } else |err| {
                         if (err == error.DeviceLost or win32.failed(self.device.getDeviceRemovedReason())) {
                             self.markDeviceLost();
                             return self.checkDeviceRemovedOr(error.DeviceLost, "Present", diag);
                         }
                         // As in endBatch, only the surface's next draw reports it.
                         sc.invalidateBackBuffers();
-                    };
+                    }
                     if (sc.attach_ready) try self.waitForQueueIdle(diag);
                 }
                 break :blk sc.commitWithHooks(tree, present_now and !sc.attach_pending, &self.surfaces_lock, target_diag);
@@ -3187,6 +3197,10 @@ const SyncPresentTest = struct {
     var fail_present = false;
     var fail_content = false;
     var commit_error: win32.HRESULT = win32.E_FAIL;
+    var now: i64 = 1;
+    var occlude = false;
+    /// Presents to this swapchain are visible in spite of `occlude`.
+    var visible_chain: ?*dxgi.IDXGISwapChain3 = null;
     var presenting = false;
     var recorded_present: ?*dxgi.IDXGISwapChain3 = null;
     var present_interval: win32.UINT = 0;
@@ -3223,6 +3237,7 @@ const SyncPresentTest = struct {
     surf: *Surface,
     handle: u64,
     hwnd: win32.HWND,
+    other_hwnd: ?win32.HWND = null,
     user32: dynlib.DynLib,
 
     /// A copy of an object's virtual table to replace entries in. The object's class has methods past
@@ -3259,11 +3274,15 @@ const SyncPresentTest = struct {
     }
 
     fn getFrameStatistics(_: *dcomp.IDCompositionDevice, stats: *dcomp.DCOMPOSITION_FRAME_STATISTICS) callconv(.winapi) win32.HRESULT {
+        // The compositor's time advances with each look at it.
+        now += 1;
         if (frame_pending and !stalled) {
             frame_pending = false;
-            frame_time += 1;
+            frame_time = now;
         }
         stats.lastFrameTime = frame_time;
+        stats.currentTime = now;
+        stats.timeFrequency = std.time.us_per_s;
         return stats_hr;
     }
 
@@ -3281,8 +3300,9 @@ const SyncPresentTest = struct {
         presenting = true;
         defer presenting = false;
         const hr = real_chain_vtbl.Present(sc, interval, flags);
-        // As it is while a remote session is disconnected. The tests are not about that.
-        return if (hr == win32.DXGI_STATUS_OCCLUDED) win32.S_OK else hr;
+        // As it is while a remote session is disconnected. The tests tell by themselves.
+        if (hr != win32.DXGI_STATUS_OCCLUDED and hr != win32.S_OK) return hr;
+        return if (occlude and sc != visible_chain) win32.DXGI_STATUS_OCCLUDED else win32.S_OK;
     }
 
     fn signal(queue: *d3d12.ID3D12CommandQueue, fence: *d3d12.ID3D12Fence, value: u64) callconv(.winapi) win32.HRESULT {
@@ -3326,12 +3346,7 @@ const SyncPresentTest = struct {
         if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
         var user32 = dynlib.DynLib.open("user32.dll") catch |err| return unavailable("user32.dll", @errorName(err));
         errdefer user32.close();
-        const CreateWindowExA = *const fn (u32, [*:0]const u8, ?[*:0]const u8, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) ?win32.HWND;
-        const create_window = user32.lookup(CreateWindowExA, "CreateWindowExA") orelse
-            return unavailable("user32.dll", "no CreateWindowExA");
-        // WS_EX_NOREDIRECTIONBITMAP, WS_EX_NOACTIVATE and WS_EX_TOOLWINDOW; WS_POPUP. It is not shown.
-        const hwnd = create_window(0x00200000 | 0x08000000 | 0x80, "STATIC", null, 0x80000000, 0, 0, 320, 240, null, null, null, null) orelse
-            return unavailable("a window", "CreateWindowExA failed");
+        const hwnd = createWindow(&user32) orelse return unavailable("a window", "CreateWindowExA failed");
         errdefer destroyWindow(&user32, hwnd);
 
         var diag_buf: [256]u8 = undefined;
@@ -3379,6 +3394,9 @@ const SyncPresentTest = struct {
         backend.timeline_fence.vtbl = fence_vtbl.get();
         gpu_busy = false;
         frame_time = 1;
+        now = 1;
+        occlude = false;
+        visible_chain = null;
         frame_pending = false;
         stalled = false;
         stats_hr = win32.S_OK;
@@ -3392,6 +3410,13 @@ const SyncPresentTest = struct {
         try_in_signal = null;
         tried = null;
         return .{ .backend = backend, .surf = surf, .handle = handle, .hwnd = hwnd, .user32 = user32 };
+    }
+
+    fn createWindow(user32: *dynlib.DynLib) ?win32.HWND {
+        const CreateWindowExA = *const fn (u32, [*:0]const u8, ?[*:0]const u8, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) ?win32.HWND;
+        const create_window = user32.lookup(CreateWindowExA, "CreateWindowExA") orelse return null;
+        // WS_EX_NOREDIRECTIONBITMAP, WS_EX_NOACTIVATE and WS_EX_TOOLWINDOW; WS_POPUP. It is not shown.
+        return create_window(0x00200000 | 0x08000000 | 0x80, "STATIC", null, 0x80000000, 0, 0, 320, 240, null, null, null, null);
     }
 
     fn destroyWindow(user32: *dynlib.DynLib, hwnd: win32.HWND) void {
@@ -3412,6 +3437,7 @@ const SyncPresentTest = struct {
         self.backend.timeline_fence.vtbl = real_fence_vtbl;
         self.backend.deinit();
         destroyWindow(&self.user32, self.hwnd);
+        if (self.other_hwnd) |hwnd| destroyWindow(&self.user32, hwnd);
         self.user32.close();
     }
 
@@ -3760,6 +3786,58 @@ test "a hook is refused once its frame has started in the shown swapchain" {
     try t.finish();
 
     try std.testing.expect(!t.backend.surfaceTrySyncPresent(t.handle + 1000));
+}
+
+test "frames with hooks tell whether the window is occluded" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    const S = SyncPresentTest;
+    try t.showFrame();
+
+    for ([_]bool{ true, true, false, false, true, false }) |occluded| {
+        S.occlude = occluded;
+        // In another swapchain, and in the shown one, which is only presented after the hook.
+        for ([_]bool{ true, false }) |detached| {
+            if (detached) t.request();
+            try t.draw();
+            t.request();
+            try std.testing.expect(try t.end());
+            try t.finish();
+            try std.testing.expectEqual(occluded, t.backend.isOccluded());
+        }
+    }
+
+    // endBatch cannot know yet that a frame which is presented after the hook is not visible any more.
+    S.occlude = true;
+    try t.draw();
+    t.request();
+    try std.testing.expect(try t.end());
+    try t.finish();
+    try std.testing.expect(t.backend.isOccluded());
+
+    // One visible window is enough, presented before the hooks or after them.
+    t.other_hwnd = S.createWindow(&t.user32) orelse return S.unavailable("a window", "CreateWindowExA failed");
+    var desc = std.mem.zeroes(abi.SurfaceDesc);
+    desc.kind = @backingInt(abi.SurfaceKind.hwnd);
+    desc.flags = abi.surface_transparent;
+    desc.handle1 = @intFromPtr(t.other_hwnd.?);
+    var caps: abi.SurfaceCaps = undefined;
+    var diag = Diag.none();
+    const other = try t.backend.createSurface(&desc, &caps, &diag);
+    try t.backend.newScreenImage(2, other, 320, 240, &diag);
+    const other_surf = t.backend.surfaces.getOpt(other).?.*;
+    for ([_]bool{ true, false }) |other_visible| {
+        try t.draw();
+        t.request();
+        try t.backend.maybeShrinkScreenSwapChain(other, 320, 240, &diag);
+        other_surf.drawn = true;
+        const chain = other_surf.swapchain.?.swapchain;
+        chain.vtbl = S.chain_vtbl.get();
+        S.visible_chain = if (other_visible) chain else t.surf.swapchain.?.swapchain;
+        try std.testing.expect(try t.end());
+        try t.finish();
+        try std.testing.expect(!t.backend.isOccluded());
+    }
 }
 
 test "each frame waits for the commit of the one before" {

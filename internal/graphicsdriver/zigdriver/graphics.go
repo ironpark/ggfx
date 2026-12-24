@@ -910,6 +910,8 @@ func (g *Graphics) finishSyncPresent(hooks []surfaceHooks) error {
 	}
 	g.errBuf[0] = 0
 	st := g.lib.finishSyncPresent(g.dev, &g.errBuf[0], uintptr(len(g.errBuf)))
+	// The submission's result is from before the frames that waited for the hooks were presented.
+	g.occluded.Store(g.lib.isOccluded(g.dev) != 0)
 	return statusToError("finish_sync_present", st, g.errBuf[:])
 }
 

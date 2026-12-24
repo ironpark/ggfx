@@ -2,6 +2,7 @@ package zigdriver
 
 import (
 	"image"
+	"os"
 	"runtime"
 	"testing"
 	"time"
@@ -16,6 +17,15 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver/drivertest"
 	"github.com/ironpark/ggfx/internal/shader"
 )
+
+// skipDX12 skips the test as something is missing here, or fails it with GGFX_DX12_STRICT=1, as on CI.
+func skipDX12(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("GGFX_DX12_STRICT") == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
 
 // newTestCompositionWindow returns a window that shows nothing but its DirectComposition tree.
 func newTestCompositionWindow(t *testing.T) windows.HWND {
@@ -36,7 +46,7 @@ func newTestCompositionWindow(t *testing.T) windows.HWND {
 		wsExNoRedirectionBitmap|wsExNoActivate|wsExToolWindow, uintptr(unsafe.Pointer(class)), 0, wsPopup,
 		0, 0, 320, 240, 0, 0, 0, 0)
 	if h == 0 {
-		t.Skipf("no window can be created: %v", err)
+		skipDX12(t, "no window can be created: %v", err)
 	}
 	t.Cleanup(func() { _, _, _ = user32.NewProc("DestroyWindow").Call(h) })
 	return windows.HWND(h)
@@ -57,7 +67,7 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 		}
 	}()
 	if g.caps.Backend != BackendDX12 {
-		t.Skip("not the DirectX 12 driver")
+		skipDX12(t, "not the DirectX 12 driver")
 	}
 	surface, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{
 		Kind: graphicsdriver.SurfaceKindHWND,
@@ -68,7 +78,7 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 	}
 	s := surface.(*Surface)
 	if !s.SupportsUnderlay() {
-		t.Skip("DirectComposition is not available")
+		skipDX12(t, "DirectComposition is not available")
 	}
 	if s.SyncNextPresent(func() {}) {
 		t.Fatal("SyncNextPresent without a main thread = true, want false")

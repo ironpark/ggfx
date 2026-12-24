@@ -78,6 +78,7 @@ type fakeDX12 struct {
 	onSubmit  func() // runs once, during a submission
 	refuse    bool   // the frame has started in the shown swapchain
 	commitErr string // the message of a failed commit without hooks
+	occluded  bool   // what the driver tells once the present is finished
 }
 
 func newFakeDX12(t *testing.T) *fakeDX12 {
@@ -124,6 +125,12 @@ func newFakeDX12(t *testing.T) *fakeDX12 {
 		f.events = append(f.events, "finish")
 		*errBuf = 0
 		return uintptr(uint32(f.finishSt))
+	})
+	lib.fnIsOccluded = purego.NewCallback(func(dev uintptr) uintptr {
+		if f.occluded && slices.Contains(f.events, "finish") {
+			return 1
+		}
+		return 0
 	})
 	lib.fnSurfaceSupportsUnderlay = purego.NewCallback(func(dev, surface uintptr) uintptr { return 1 })
 	lib.fnSurfaceRequestMainThreadPresent = purego.NewCallback(func(dev, surface uintptr) uintptr {
@@ -315,6 +322,22 @@ func TestDX12SyncPresentRefusedHooks(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.check(t, "present after a rejected one", "request 7", "submit", "b", "finish")
+}
+
+// Whether the window is visible is only known once the frames that waited for the hooks are presented.
+func TestDX12SyncPresentOccluded(t *testing.T) {
+	f := newFakeDX12(t)
+	s := &Surface{g: f.g, id: 7}
+	for _, occluded := range []bool{true, false, true} {
+		f.occluded = occluded
+		f.hook(t, s, "a")
+		if err := f.present(); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.g.IsOccluded(); got != occluded {
+			t.Errorf("IsOccluded = %t, want %t", got, occluded)
+		}
+	}
 }
 
 // A failed commit that the driver reports is the present's error, but not one of the frame.
