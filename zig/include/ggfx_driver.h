@@ -664,7 +664,8 @@ typedef struct GgfxDMABufDesc {
     uint32_t        width;
     uint32_t        height;
     uint32_t        fourcc;
-    int32_t         sync_file_fd; /* -1 if none */
+    int32_t         sync_file_fd; /* -1 if none: the DMA-BUF's implicit fences are then waited for,
+                                   * where the kernel can export them (Linux 6.0) */
     uint32_t        plane_count;  /* 1..GGFX_DMABUF_MAX_PLANES */
     GgfxDMABufPlane planes[4];
 } GgfxDMABufDesc;
