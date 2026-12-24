@@ -50,6 +50,10 @@ pub const DCompTree = struct {
     awaiting: bool = false,
     committed_ns: u64 = 0,
     committed_after: i64 = 0,
+    /// Set once `waitForCommit` gave up, until the compositor makes a frame after its last one, at
+    /// `stalled_after`, or 0 if unknown. Only the render thread uses these.
+    stalled: bool = false,
+    stalled_after: i64 = 0,
 
     /// How long after a commit `waitForCommit` gives up. It is longer than a frame of any usual
     /// display. Tests change it.
@@ -253,30 +257,52 @@ pub const DCompTree = struct {
         return if (win32.failed(self.device.getFrameStatistics(&stats))) 0 else stats.lastFrameTime;
     }
 
-    /// Waits until the compositor has processed the last commit that showed a frame, but no longer
-    /// than `commit_wait_limit_ns` after it. The compositor might make no frames, such as while the
-    /// display is off.
+    /// Waits until the compositor has processed the last commit that showed a frame, and returns
+    /// whether it has. It gives up `commit_wait_limit_ns` after the commit, as the compositor might
+    /// make no frames, such as while the display is off. It then does not wait again until the
+    /// compositor has made one, for the frames not to take that long each.
     ///
     /// `waitForCommitCompletion` has no time limit, and as long as it waits, it blocks the calls of
     /// all threads into the device, so that waiting on another thread would not help. It is therefore
     /// only called once the compositor has made a frame since the commit. Then it mostly returns at
-    /// once, and otherwise after the next frame.
+    /// once, and otherwise after the next frame. What is left is that it never returns if the
+    /// compositor stalls between that frame and the next one, and the last commit was too late for
+    /// the former.
     ///
     /// Only the render thread may call it, without `surfaces_lock`. A failure shows as the next
     /// commit's.
-    pub fn waitForCommit(self: *DCompTree) void {
-        if (!self.awaiting) return;
+    pub fn waitForCommit(self: *DCompTree) bool {
+        if (self.compositorStalled()) return false;
+        if (!self.awaiting) return true;
         self.awaiting = false;
+        if (time.monotonicNs() -| self.committed_ns >= commit_wait_limit_ns) {
+            // A frame since then has the commit. Do not wait for it: the host might have committed
+            // since, and the compositor stalled.
+            const last = self.lastFrameTime();
+            if (last != 0 and self.committed_after != 0 and last != self.committed_after) return true;
+        }
         var short_sleep = win32.ShortSleep.init();
         defer short_sleep.deinit();
         while (time.monotonicNs() -| self.committed_ns < commit_wait_limit_ns) : (short_sleep.sleep()) {
             const last = self.lastFrameTime();
             if (self.committed_after == 0) self.committed_after = last;
             if (last != 0 and last != self.committed_after) {
-                _ = self.device.waitForCommitCompletion();
-                return;
+                return !win32.failed(self.device.waitForCommitCompletion());
             }
         }
+        self.stalled = true;
+        self.stalled_after = self.committed_after;
+        return false;
+    }
+
+    /// Whether the compositor has made no frame since `waitForCommit` gave up. A compositor that does
+    /// not tell counts as stalled. Only the render thread may call it.
+    pub fn compositorStalled(self: *DCompTree) bool {
+        if (!self.stalled) return false;
+        const last = self.lastFrameTime();
+        if (self.stalled_after == 0) self.stalled_after = last;
+        self.stalled = last == 0 or last == self.stalled_after;
+        return self.stalled;
     }
 };
 

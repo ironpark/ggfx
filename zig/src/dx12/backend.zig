@@ -99,7 +99,7 @@ const Surface = struct {
     sync_requested: std.atomic.Value(bool) = .init(false),
     /// The present in progress ends with `finishSyncPresent`, after the host ran its hooks.
     sync_present: bool = false,
-    /// The frame of a `sync_present` surface is in the swapchain that the visual shows, as it was
+    /// The frame of a `sync_present` surface is in a swapchain that the visual might show, as it was
     /// drawn before the hook was requested. `finishSyncPresent` presents it.
     present_after_hooks: bool = false,
     window_state: std.atomic.Value(u32) = .init(0),
@@ -107,9 +107,13 @@ const Surface = struct {
 
     /// Whether the next frame must be drawn to a swapchain that the visual does not show, as a hook
     /// waits for the frame, but the current one is shown.
-    fn detachRequested(self: *const Surface) bool {
+    ///
+    /// While the compositor is stalled, the frames go to the shown swapchain. The compositor might not
+    /// have let go of the spare one, and it would keep any new one until it goes on.
+    fn detachRequested(self: *Surface) bool {
         const sc = if (self.swapchain) |*sc| sc else return false;
-        return !self.drawn and self.dcomp != null and !sc.attach_pending and self.sync_requested.load(.acquire);
+        const tree = if (self.dcomp) |*tree| tree else return false;
+        return !self.drawn and !sc.attach_pending and self.sync_requested.load(.acquire) and !tree.compositorStalled();
     }
 
     fn deinit(self: *Surface, gpa: Allocator) void {
@@ -998,10 +1002,11 @@ pub const Backend = struct {
                             // Wait for the compositor to process the last commit, which comes once
                             // per vertical blank, instead of for the vertical blank. By then, it has
                             // also let go of the swapchain that the commit replaced, which this frame
-                            // might be in. If the compositor makes no frames, the wait ends after a
-                            // time limit and the frame goes on all the same.
-                            surf.dcomp.?.waitForCommit();
-                            if (!sc.attach_pending) {
+                            // might be in. If the compositor makes no frames, the wait gives up, and
+                            // that swapchain might still be shown. As for a frame in the shown one,
+                            // finishSyncPresent then presents right before it commits.
+                            const processed = surf.dcomp.?.waitForCommit();
+                            if (!sc.attach_pending or !processed) {
                                 surf.present_after_hooks = true;
                                 if (!was_occluded) all_occluded = false;
                                 presented += 1;
@@ -2241,8 +2246,9 @@ pub const Backend = struct {
                         // As in endBatch, only the surface's next draw reports it.
                         sc.invalidateBackBuffers();
                     };
+                    if (sc.attach_ready) try self.waitForQueueIdle(diag);
                 }
-                break :blk sc.commitWithHooks(tree, present_now, &self.surfaces_lock, target_diag);
+                break :blk sc.commitWithHooks(tree, present_now and !sc.attach_pending, &self.surfaces_lock, target_diag);
             } else blk: {
                 self.surfaces_lock.lock();
                 defer self.surfaces_lock.unlock();
@@ -3555,9 +3561,9 @@ test "each frame waits for the commit of the one before" {
         try expectEvents(&.{ "wait", "signal", "signal", "present", "commit" });
     }
     // but only once, and not for commits without a frame, after which the compositor might make none.
-    t.surf.dcomp.?.waitForCommit();
+    try std.testing.expect(t.surf.dcomp.?.waitForCommit());
     try expectEvents(&.{"wait"});
-    t.surf.dcomp.?.waitForCommit();
+    try std.testing.expect(t.surf.dcomp.?.waitForCommit());
     t.request();
     try std.testing.expect(try t.end());
     try t.finish();
@@ -3577,41 +3583,87 @@ test "frames with hooks go on while the compositor makes no frames" {
         const expectEvents = SyncPresentTest.expectEvents;
         const limit = 50 * std.time.ns_per_ms;
         try t.showFrame();
+        const sc = &t.surf.swapchain.?;
+        const shown = sc.swapchain;
         SyncPresentTest.frame_pending = true;
         SyncPresentTest.stalled = true;
         SyncPresentTest.stats_hr = stats_hr;
         SyncPresentTest.setLimit(limit);
+        const start = time.monotonicNs();
+        var diag = Diag.none();
+        try t.surf.dcomp.?.commitFrame(&diag);
+        SyncPresentTest.event_count = 0;
 
-        for (0..3) |i| {
+        // The wait gives up only once the frame is in another swapchain, which the visual might still
+        // show.
+        t.request();
+        try t.draw();
+        const other = sc.swapchain;
+        try std.testing.expect(other != shown);
+        try std.testing.expect(try t.end());
+        try std.testing.expect(time.monotonicNs() - start >= limit);
+        try expectEvents(&.{ "signal", "signal" });
+        try t.hostCommit();
+        try t.finish();
+        try expectEvents(&.{ "present", "signal", "content", "commit" });
+
+        // The next ones do not wait at all, and leave the spare swapchain alone.
+        SyncPresentTest.setLimit(std.time.ns_per_hour);
+        for (0..3) |_| {
             t.request();
             try t.draw();
-            const start = time.monotonicNs();
+            try std.testing.expect(sc.swapchain == other and sc.spare == shown);
             try std.testing.expect(try t.end());
-            // Nothing else paces the frames. The first one's commit is that of the setup.
-            if (i > 0) try std.testing.expect(time.monotonicNs() - start >= limit / 2);
-            try t.hostCommit();
             try t.finish();
-            try expectEvents(&.{ "present", "signal", "signal", "content", "commit" });
+            try expectEvents(&.{ "signal", "signal", "present", "commit" });
         }
         try t.hostCommit();
         try expectEvents(&.{"commit"});
-        if (stats_hr != win32.S_OK) {
-            // The first frame that the compositor tells might be from before the commit.
-            SyncPresentTest.stats_hr = win32.S_OK;
-            t.surf.dcomp.?.waitForCommit();
-            try expectEvents(&.{});
-            continue;
+
+        // The first frame that the compositor tells might be from before the stall, and one that it
+        // does not tell ends no stall.
+        for ([_]win32.HRESULT{ if (stats_hr == win32.S_OK) win32.E_FAIL else win32.S_OK, win32.S_OK }) |hr| {
+            SyncPresentTest.stats_hr = hr;
+            t.request();
+            try t.draw();
+            try std.testing.expect(try t.end());
+            try t.finish();
+            try expectEvents(&.{ "signal", "signal", "present", "commit" });
         }
 
-        // The frames wait for the compositor again once it goes on.
+        // The frames wait for the compositor again once it goes on, and until it stalls again.
         SyncPresentTest.stalled = false;
-        SyncPresentTest.setLimit(std.time.ns_per_hour);
+        for (0..2) |_| {
+            t.request();
+            try t.draw();
+            try std.testing.expect(try t.end());
+            try expectEvents(&.{ "wait", "present", "signal", "signal" });
+            try t.finish();
+            try expectEvents(&.{ "content", "commit" });
+        }
+        SyncPresentTest.stalled = true;
+        SyncPresentTest.setLimit(limit);
         t.request();
         try t.draw();
         try std.testing.expect(try t.end());
-        try expectEvents(&.{ "wait", "present", "signal", "signal" });
         try t.finish();
+        try expectEvents(&.{ "signal", "signal", "present", "signal", "content", "commit" });
     }
+}
+
+test "a commit waits for a frame after the first one that the compositor tells" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    try t.showFrame();
+    var diag = Diag.none();
+    SyncPresentTest.stats_hr = win32.E_FAIL;
+    try t.surf.dcomp.?.commitFrame(&diag);
+    SyncPresentTest.event_count = 0;
+    SyncPresentTest.stats_hr = win32.S_OK;
+    SyncPresentTest.stalled = true;
+    SyncPresentTest.setLimit(50 * std.time.ns_per_ms);
+    try std.testing.expect(!t.surf.dcomp.?.waitForCommit());
+    try SyncPresentTest.expectEvents(&.{});
 }
 
 test "a commit long ago needs no wait" {
