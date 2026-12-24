@@ -3392,3 +3392,68 @@ test "cross-language golden batch_quads_v3.bin decodes byte-exact and replays on
     try std.testing.expectEqual(@as(u64, 2), st.draws);
     try fix.destroyExpectClean();
 }
+
+test "Pass 1 rejects writing pixels and drawing into an external image, but not drawing from it" {
+    const gpa = std.testing.allocator;
+    var fix = try NullDeviceFixture.create();
+    errdefer fix.cleanupOnErr();
+    try std.testing.expectEqual(abi.Status.ok, fix.createShader2D(7));
+
+    const external_id = 1;
+    const plain_id = 2;
+    var bb = BatchBuilder.init(gpa);
+    defer bb.deinit();
+    try bb.appendNewImage(external_id, 16, 16, 16, 16, .rgba8);
+    try bb.appendNewImage(plain_id, 16, 16, 16, 16, .rgba8);
+    var b = bb.asBatch(1);
+    try std.testing.expectEqual(abi.Status.ok, fix.submit(&b, .end_frame));
+    const impl = fix.dev.?.impl;
+    (try impl.images.get(external_id)).is_external = true;
+
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
+    const indices = [_]u32{ 0, 1, 2 };
+    const quads: [1]abi.QuadInstance = @splat(std.mem.zeroes(abi.QuadInstance));
+    const pixels: [16]u8 = @splat(0xff);
+    const rect = abi.Rect{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 };
+
+    const Op = enum { write_pixels, draw_triangles, draw_quads };
+    var sequence: u64 = 2;
+    for ([_]Op{ .write_pixels, .draw_triangles, .draw_quads }) |op| {
+        for ([_]u32{ external_id, plain_id }) |dst_id| {
+            bb.reset();
+            const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+            const src_id: u32 = if (dst_id == plain_id) external_id else plain_id;
+            const draw = defaultDrawCmd(dst_id, 7, .{ src_id, 0, 0, 0 }, ioff);
+            switch (op) {
+                .write_pixels => {
+                    const poff = try bb.appendPayload(&pixels);
+                    try bb.appendWritePixels(dst_id, 0, &.{
+                        .{ .rect = rect, .payload_offset = poff, .payload_len = pixels.len },
+                    });
+                },
+                .draw_triangles => {
+                    try bb.appendSetVertices(&verts, &indices);
+                    try bb.appendDrawTriangles(draw, &.{.{ .rect = rect, .index_count = 3, .reserved = 0 }});
+                },
+                .draw_quads => {
+                    try bb.appendSetQuads(&quads);
+                    try bb.appendDrawQuads(draw, &.{.{ .rect = rect, .index_count = 1, .reserved = 0 }});
+                },
+            }
+            b = bb.asBatch(sequence);
+            sequence += 1;
+
+            const before = impl.begin_batch_calls;
+            const st = fix.submit(&b, .end_frame);
+            if (dst_id == plain_id) {
+                try std.testing.expectEqual(abi.Status.ok, st);
+                continue;
+            }
+            try std.testing.expectEqual(abi.Status.err_invalid_argument, st);
+            try std.testing.expectEqual(before, impl.begin_batch_calls);
+            try std.testing.expect(std.mem.indexOf(u8, fix.errSlice(), "read-only external image") != null);
+        }
+    }
+    try fix.destroyExpectClean();
+}
