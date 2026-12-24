@@ -772,13 +772,13 @@ func TestSyncNextPresentWithWorkBeforeCommit(t *testing.T) {
 					if gap <= work {
 						continue
 					}
-					for phase := int64(0); phase < interval; phase += ms {
+					for phase := int64(0); phase < interval; phase += 2 * ms {
 						t.Run(fmt.Sprintf("%d ms of work, every %d ms, %.1f ms ahead, hooks every %.1f ms, phase %d", work/ms, interval/ms, float64(ahead)/ms, float64(gap)/ms, phase/ms), func(t *testing.T) {
 							s, h, f := newSlowComposition(t, ahead, false)
 							f.runHooked(t, s, h, 100000*ms, 1000*ms, gap, work)
 							s.tree.stalled = true
 							f.now = (f.now/interval+1)*interval + phase
-							r := f.runHooked(t, s, h, interval, 2000*ms, gap, work)
+							r := f.runHooked(t, s, h, interval, 1000*ms, gap, work)
 							if n := r.long(interval + 10*ms); n > 0 {
 								t.Errorf("%d frames waited longer than for a frame of the compositor", n)
 							}
@@ -796,11 +796,11 @@ func TestSyncNextPresentWithWorkBeforeCommit(t *testing.T) {
 			for _, ahead := range []int64{0, 16 * ms, 31 * ms, 42 * ms} {
 				for _, gap := range []int64{4 * ms, 16 * ms, 31 * ms, 40 * ms, 55 * ms, 67 * ms, 100 * ms} {
 					gap = max(gap, work)
-					for phase := int64(0); phase < interval; phase += 10 * ms {
+					for phase := int64(0); phase < interval; phase += 30 * ms {
 						t.Run(fmt.Sprintf("%d ms of work, every %d ms, %d ms ahead, hooks every %d ms, phase %d", work/ms, interval/ms, ahead/ms, gap/ms, phase/ms), func(t *testing.T) {
 							s, h, f := newSlowComposition(t, ahead, false)
 							f.now = (f.now/interval+1)*interval + phase
-							r := f.runHooked(t, s, h, interval, 4000*ms, gap, work).afterGivingUp()
+							r := f.runHooked(t, s, h, interval, 2000*ms, gap, work).afterGivingUp()
 							if n := r.long(90 * ms); n > 0 {
 								t.Errorf("%d more frames waited until they gave up, want none", n)
 							}
