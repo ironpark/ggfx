@@ -1023,6 +1023,7 @@ func (g *graphics12) beginSurfaceDraw(s *surface12) error {
 	if s.drawn {
 		return nil
 	}
+	s.swapChain.beginFrame()
 	if s.swapChain.reallocRequested() || !s.hasRenderTargets() {
 		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {
 			return err
@@ -1034,6 +1035,7 @@ func (g *graphics12) beginSurfaceDraw(s *surface12) error {
 			return err
 		}
 	}
+	s.swapChain.frameBegun()
 	s.drawn = true
 	return nil
 }

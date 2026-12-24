@@ -339,7 +339,8 @@ type swapChain struct {
 	// commitComposition).
 	attachPending bool
 
-	// attachReady reports, while attachPending, that the swap chain's first frame was presented.
+	// attachReady reports, while attachPending, that the swap chain's first frame was presented. It stays
+	// set if showing it failed, for the next present to try again.
 	attachReady bool
 
 	// presentAfterHooks reports, during a present with a hook, that the visual might show the swap chain
@@ -492,6 +493,10 @@ func (s *swapChain) release() {
 	s.releaseSpare()
 	s.attachPending = false
 	s.commitPending = false
+	if s.tree != nil {
+		s.infra.hooks.forget(s)
+		s.tree.swapChain = nil
+	}
 	s.tree = nil
 }
 
@@ -614,7 +619,10 @@ func (s *swapChain) setCompositionSwapChain(swapChain *_IDXGISwapChain, transpar
 	s.transparent = transparent
 	s.reusePrevious = false
 	s.attachPending = true
+	s.attachReady = false
 	s.commitPending = false
+	s.infra.hooks.forget(s)
+	s.tree.swapChain = s
 	// Whether the replaced swap chain was visible says nothing about the new one, whose first
 	// present must not be a mere test, as it is what makes the new one ready to attach.
 	s.occluded = false
@@ -647,6 +655,12 @@ func (s *swapChain) detach() error {
 	s.reusePrevious = true
 	return nil
 }
+
+// beginFrame starts a frame on the swap chain's screen, before its first draw chooses the swap chain to
+// draw to. frameBegun ends the choice. See syncHooks.
+func (s *swapChain) beginFrame() { s.infra.hooks.beginFrame(s.tree) }
+
+func (s *swapChain) frameBegun() { s.infra.hooks.frameBegun(s.tree, !s.attachPending) }
 
 // alphaModeChangeRequested reports whether the host asked, with SetOpaque, for the other alpha mode
 // than the composition swap chain has, so that it must be created anew.
@@ -706,6 +720,8 @@ func (s *swapChain) resize(width, height int) error {
 	// Neither the spare swap chain nor the shown one fits the new buffers.
 	s.releaseSpare()
 	s.reusePrevious = false
+	// The buffers have no frame until the next present, so no other surface's present may commit them.
+	s.infra.hooks.forget(s)
 
 	if s.alphaModeChangeRequested() || s.detachRequested() {
 		// The alpha mode of a swap chain is fixed at its creation.
@@ -740,16 +756,20 @@ func (s *swapChain) resize(width, height int) error {
 // commitComposition commits the DirectComposition tree after a present, if the swap chain needs it:
 // to show a new swap chain whose first frame was presented, or a resized one. For a new swap chain,
 // the caller must wait for the GPU to finish the frame first; otherwise the compositor might show
-// the visual before the frame is ready. After a failure, the next present tries again.
+// the visual before the frame is ready. After a failure, the next present tries again, and the error is
+// returned only if it is not for the first time (see dcompTree.commitResult).
 func (s *swapChain) commitComposition() error {
+	s.infra.hooks.forget(s)
 	if s.attachPending {
 		if !s.attachReady {
 			return nil
 		}
 		s.attachReady = false
 		if err := s.tree.setSwapChain(s.swapChain, s.previous); err != nil {
-			return err
+			s.attachReady = true
+			return s.commitFailed(err)
 		}
+		_ = s.tree.commitResult(nil)
 		s.attachPending = false
 		s.commitPending = false
 		if s.reusePrevious {
@@ -761,11 +781,20 @@ func (s *swapChain) commitComposition() error {
 	}
 	if s.commitPending {
 		if err := s.tree.commit(); err != nil {
-			return err
+			return s.commitFailed(err)
 		}
+		_ = s.tree.commitResult(nil)
 		s.commitPending = false
 	}
 	return nil
+}
+
+// commitFailed makes the next present try again the commit that failed with err, and returns the error to
+// report.
+func (s *swapChain) commitFailed(err error) error {
+	s.infra.hooks.forget(s)
+	s.infra.hooks.retry = append(s.infra.hooks.retry, s)
+	return s.tree.commitResult(err)
 }
 
 func (s *swapChain) currentBackBufferIndex() (int, error) {
@@ -844,6 +873,8 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 		visible, err := s.present(waitForVsync)
 		if err != nil {
 			errs = append(errs, err)
+			// The next present shows what is drawn already.
+			g.hooks.frameBegun(s.tree, !s.attachPending)
 			return
 		}
 		if onPresented != nil {
@@ -868,10 +899,7 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 		hooked := g.hooks.presentingFor(s.tree)
 		s.presentAfterHooks = false
 		if hooked {
-			processed, err := s.tree.waitForCommit()
-			if err != nil {
-				errs = append(errs, err)
-			}
+			processed := s.tree.waitForCommit()
 			s.presentAfterHooks = !s.attachPending || !processed
 		}
 		if !s.presentAfterHooks {
@@ -910,11 +938,16 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 				if !s.attachPending {
 					commit = s.tree.commitFrame
 				}
-				if err := commit(); err != nil {
-					s.commitPending = true
-					errs = append(errs, err)
+				err := commit()
+				s.commitPending = err != nil
+				if err != nil {
+					err = s.commitFailed(err)
 				} else {
-					s.commitPending = false
+					g.hooks.forget(s)
+					_ = s.tree.commitResult(nil)
+				}
+				if err != nil {
+					errs = append(errs, err)
 				}
 				continue
 			}

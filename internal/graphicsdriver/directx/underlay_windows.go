@@ -68,6 +68,14 @@ type dcompTree struct {
 	stalled      bool
 	stalledAfter int64
 
+	// swapChain is the swap chain that presents to the content visual, once there is one. Only the
+	// rendering thread uses it.
+	swapChain *swapChain
+
+	// commitFailures counts the driver's commits that failed since the last one that succeeded. Only
+	// the rendering thread uses it.
+	commitFailures int
+
 	// transparent is the alpha mode the host asked for with SetOpaque: false (the default) presents
 	// the swap chain opaque, ignoring its alpha, and true premultiplied, so the underlays show where
 	// the screen is transparent. The swap chain picks it up at the next draw to its screen.
@@ -209,6 +217,28 @@ func (t *dcompTree) commit() error {
 	return t.device.Commit()
 }
 
+// maxSilentCommitFailures is the number of successive failed commits that the presents do not report. The
+// window keeps showing what it did, and the next present tries again.
+const maxSilentCommitFailures = 2
+
+// commitResult counts err, the result of one of the driver's commits, and returns the error that the
+// present must report. A lost device is reported at once, as trying again does not help.
+func (t *dcompTree) commitResult(err error) error {
+	if err == nil {
+		t.commitFailures = 0
+		return nil
+	}
+	var lost interface{ IsDeviceLost() bool }
+	if errors.As(err, &lost) && lost.IsDeviceLost() {
+		return err
+	}
+	if t.commitFailures < maxSilentCommitFailures {
+		t.commitFailures++
+		return nil
+	}
+	return err
+}
+
 // beginBatch holds back the host's commits until the driver's next setSwapChain or commit.
 func (t *dcompTree) beginBatch() {
 	t.mu.Lock()
@@ -231,26 +261,24 @@ var commitWaitLimit = 100 * time.Millisecond
 // otherwise after the next frame. What is left is that it never returns if the compositor stalls
 // between that frame and the next one, and the last commit was too late for the former.
 //
-// It does not hold mu meanwhile. Only the rendering thread, which also releases the tree, may call it.
-func (t *dcompTree) waitForCommit() (bool, error) {
+// It does not hold mu meanwhile. Only the rendering thread, which also releases the tree, may call it. If
+// the wait fails, so does the next commit, which reports it.
+func (t *dcompTree) waitForCommit() bool {
 	t.mu.Lock()
 	d := t.device
 	t.mu.Unlock()
-	if d == nil {
-		return false, nil
-	}
-	if t.compositorStalled() {
-		return false, nil
+	if d == nil || t.compositorStalled() {
+		return false
 	}
 	if !t.awaiting {
-		return true, nil
+		return true
 	}
 	t.awaiting = false
 	if time.Since(t.committed) >= commitWaitLimit {
 		// A frame since then has the commit. Do not wait for it: the host might have committed
 		// since, and the compositor stalled.
 		if last := t.lastFrameTime(d); last != 0 && t.committedAfter != 0 && last != t.committedAfter {
-			return true, nil
+			return true
 		}
 	}
 	for time.Since(t.committed) < commitWaitLimit {
@@ -259,15 +287,12 @@ func (t *dcompTree) waitForCommit() (bool, error) {
 			t.committedAfter = last
 		}
 		if last != 0 && last != t.committedAfter {
-			if err := d.WaitForCommitCompletion(); err != nil {
-				return false, err
-			}
-			return true, nil
+			return d.WaitForCommitCompletion() == nil
 		}
 		time.Sleep(time.Millisecond)
 	}
 	t.stalled, t.stalledAfter = true, t.committedAfter
-	return false, nil
+	return false
 }
 
 // compositorStalled reports whether the compositor has made no frame since waitForCommit gave up. A
@@ -298,6 +323,15 @@ type syncHooks struct {
 	// presenting are the hooks that the present in progress has not run yet. A hook registered
 	// while it runs them is for the next present. Only the rendering thread uses it.
 	presenting []syncHook
+
+	// late holds the trees whose next present shows a frame that the visual might show before a hook
+	// registered now has run: its first draw went to the shown swap chain.
+	late map[*dcompTree]struct{}
+
+	// retry are the swap chains whose last commit failed, for the next present to try again even if it
+	// does not present them. retrying are those that the present in progress has not tried yet. Only
+	// the rendering thread uses them.
+	retry, retrying []*swapChain
 }
 
 type syncHook struct {
@@ -317,6 +351,9 @@ func (h *syncHooks) add(tree *dcompTree, fn func()) bool {
 	if h.runOnMainThread == nil {
 		return false
 	}
+	if _, late := h.late[tree]; late {
+		return false
+	}
 	h.queued = append(h.queued, syncHook{tree: tree, fn: fn})
 	return true
 }
@@ -328,11 +365,53 @@ func (h *syncHooks) queuedFor(tree *dcompTree) bool {
 	return slices.ContainsFunc(h.queued, func(s syncHook) bool { return s.tree == tree })
 }
 
+// beginFrame starts a frame on tree's screen. If it has no hook yet, it is drawn to the shown swap chain,
+// so that no hook is accepted for it any more. Checking for hooks and refusing further ones is one step:
+// a hook registered meanwhile either has the frame drawn to another swap chain or is refused.
+func (h *syncHooks) beginFrame(tree *dcompTree) {
+	if tree == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.setLateLocked(tree, !slices.ContainsFunc(h.queued, func(s syncHook) bool { return s.tree == tree }))
+}
+
+// frameBegun tells whether the frame that beginFrame started is in the swap chain that tree's visual
+// shows. Otherwise further hooks are accepted, as the frame shows only with the commit after them.
+func (h *syncHooks) frameBegun(tree *dcompTree, shown bool) {
+	if tree == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.setLateLocked(tree, shown)
+}
+
+func (h *syncHooks) setLateLocked(tree *dcompTree, late bool) {
+	if !late {
+		delete(h.late, tree)
+		return
+	}
+	if h.late == nil {
+		h.late = map[*dcompTree]struct{}{}
+	}
+	h.late[tree] = struct{}{}
+}
+
 // drop discards the hooks for tree, whose surface is disposed.
 func (h *syncHooks) drop(tree *dcompTree) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.queued = slices.DeleteFunc(h.queued, func(s syncHook) bool { return s.tree == tree })
+	delete(h.late, tree)
+}
+
+// forget makes the presents not try s's failed commit again, as it is tried now or s changes.
+func (h *syncHooks) forget(s *swapChain) {
+	is := func(r *swapChain) bool { return r == s }
+	h.retry = slices.DeleteFunc(h.retry, is)
+	h.retrying = slices.DeleteFunc(h.retrying, is)
 }
 
 func (h *syncHooks) beginPresent() {
@@ -341,6 +420,10 @@ func (h *syncHooks) beginPresent() {
 	h.presenting = append(h.presenting, h.queued...)
 	clear(h.queued)
 	h.queued = h.queued[:0]
+	clear(h.late)
+	h.retrying = append(h.retrying, h.retry...)
+	clear(h.retry)
+	h.retry = h.retry[:0]
 }
 
 func (h *syncHooks) presentingFor(tree *dcompTree) bool {
@@ -375,13 +458,26 @@ func (h *syncHooks) run(tree *dcompTree) {
 }
 
 // endPresent runs the hooks that the present has not run, those of the surfaces that were not drawn
-// or whose frame failed before its present, and commits what they changed.
+// or whose frame failed before its present, and commits what they changed. It also tries the failed
+// commits of the earlier presents again that the present has not.
 func (h *syncHooks) endPresent() error {
 	var errs []error
 	for len(h.presenting) > 0 {
 		tree := h.presenting[0].tree
 		h.run(tree)
-		if err := tree.commit(); err != nil {
+		var err error
+		if s := tree.swapChain; s != nil && (!s.attachPending || s.attachReady) {
+			s.commitPending = true
+			err = s.commitComposition()
+		} else {
+			err = tree.commitResult(tree.commit())
+		}
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for len(h.retrying) > 0 {
+		if err := h.retrying[0].commitComposition(); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -422,7 +518,8 @@ func (h *compositionHost) SetOpaque(opaque bool) {
 	}
 }
 
-// SyncNextPresent implements graphicsdriver.UnderlaySurface. Presenting and committing the
+// SyncNextPresent implements graphicsdriver.UnderlaySurface. It refuses the hook if the next present
+// shows a frame that has started in the shown swap chain already (see syncHooks.late). Presenting and committing the
 // DirectComposition tree are separate transactions, so a frame with a hook is drawn to a swap chain
 // that no visual shows. The commit that shows it also shows what the hook changed in the tree (see
 // graphicsInfra.present).

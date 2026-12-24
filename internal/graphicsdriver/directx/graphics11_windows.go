@@ -467,6 +467,7 @@ func (g *graphics11) beginSurfaceDraw(s *surface11) error {
 	if s.drawn {
 		return nil
 	}
+	s.swapChain.beginFrame()
 	if s.swapChain.reallocRequested() || s.screenImage.texture == nil {
 		w, h := s.screenImage.width, s.screenImage.height
 		// Release every reference to the back buffer, including the render target binding,
@@ -495,6 +496,7 @@ func (g *graphics11) beginSurfaceDraw(s *surface11) error {
 		}
 		s.screenImage.texture = (*_ID3D11Texture2D)(t)
 	}
+	s.swapChain.frameBegun()
 	s.drawn = true
 	return nil
 }
