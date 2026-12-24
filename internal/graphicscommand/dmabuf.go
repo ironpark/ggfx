@@ -48,6 +48,26 @@ func PollExternalReleases(graphicsDriver graphicsdriver.Graphics) error {
 	return err
 }
 
+// SubmitWouldWait reports whether graphicsDriver, once the render thread has run what was queued for
+// it, would wait for the GPU to run a batch.
+func SubmitWouldWait(graphicsDriver graphicsdriver.Graphics) bool {
+	poller, ok := graphicsDriver.(graphicsdriver.ExternalReleasePoller)
+	if !ok {
+		return false
+	}
+	var wait bool
+	// A stopped render thread waits for nothing: the flush reports it.
+	_ = runOnRenderThread(func() {
+		wait = poller.SubmitWouldWait()
+	}, true)
+	return wait
+}
+
+// HasPendingDisposals reports whether a failed flush left disposals to the next one.
+func HasPendingDisposals() bool {
+	return theCommandQueueManager.hasPendingDisposals()
+}
+
 // IsTerminalError reports whether err means that the driver will run no command anymore.
 func IsTerminalError(err error) bool {
 	return isTerminalError(err)

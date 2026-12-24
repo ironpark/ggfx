@@ -78,6 +78,10 @@ type ExternalReleasePoller interface {
 	// schedules their release callbacks, without waiting for the GPU or for the callbacks. It is
 	// called on the render thread, possibly between two batches of a frame.
 	PollExternalReleases() error
+
+	// SubmitWouldWait reports whether running a batch now would first wait for the GPU to finish an
+	// earlier frame. It is called on the render thread.
+	SubmitWouldWait() bool
 }
 
 // IsSupportedDMABufFourCC reports whether fourcc is supported for external DMA-BUF import.

@@ -22,6 +22,7 @@ import (
 	"math"
 	"slices"
 	"testing"
+	"time"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -419,6 +420,125 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	g.waitExternalReleases()
 	if !slices.Equal(released, []string{"img1", "img2"}) {
 		t.Fatalf("after Close: released = %v, want [img1 img2]", released)
+	}
+}
+
+// The driver keeps the disposals of a batch that failed for the next one. A poll submits them, as
+// there may be no next batch until the image is released, but not while that would wait for the GPU.
+func TestPollExternalReleasesSubmitsRequeuedDisposals(t *testing.T) {
+	var token uint64
+	var ready []uint64
+	var submits int
+	status, wait := StatusOK, uintptr(0)
+	g := &Graphics{
+		lib: &library{
+			fnImageImportDMABuf: purego.NewCallback(func(dev, imageID uintptr, desc *DMABufDesc, releaseToken uintptr, errBuf *byte, errCap uintptr) uintptr {
+				token = uint64(releaseToken)
+				return uintptr(StatusOK)
+			}),
+			fnImageRetirePoll: purego.NewCallback(func(dev uintptr, outTokens *uint64, tokenCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
+				*outCount = uint32(copy(unsafe.Slice(outTokens, tokenCap), ready))
+				ready = nil
+				return uintptr(StatusOK)
+			}),
+			fnSubmit: purego.NewCallback(func(dev, batchPtr, flushMode, outResPtr, errBuf, errCap uintptr) uintptr {
+				submits++
+				if status == StatusOK {
+					ready = append(ready, token)
+				}
+				return uintptr(status)
+			}),
+			fnSubmitWouldWait: purego.NewCallback(func(dev uintptr) uintptr { return wait }),
+			fnDeviceDestroy:   purego.NewCallback(func(dev, errBuf, errCap uintptr) uintptr { return uintptr(StatusOK) }),
+		},
+		dev:  0xCC,
+		caps: DriverCaps{Backend: BackendVulkan, MaxImageSize: 4096},
+	}
+	g.ring.init(2)
+	defer func() { _ = g.Close() }()
+
+	released := 0
+	img, err := g.NewExternalDMABufImage(graphicsdriver.DMABufDesc{
+		Width: 16, Height: 16, FourCC: graphicsdriver.DRMFormatARGB8888,
+		Planes: []graphicsdriver.DMABufPlane{{FD: 11, Stride: 64}},
+	}, func() { released++ })
+	if err != nil {
+		t.Fatal(err)
+	}
+	poll := func(wantErr error, wantSubmits, wantReleased int) {
+		t.Helper()
+		if err := g.PollExternalReleases(); !errors.Is(err, wantErr) {
+			t.Fatalf("PollExternalReleases = %v, want %v", err, wantErr)
+		}
+		g.waitExternalReleases()
+		if submits != wantSubmits || released != wantReleased {
+			t.Fatalf("%d submits and %d releases, want %d and %d", submits, released, wantSubmits, wantReleased)
+		}
+	}
+	poll(nil, 0, 0)
+
+	img.Dispose()
+	status = StatusErrOutOfMemory
+	if err := g.End(graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrOutOfMemory) {
+		t.Fatalf("End = %v, want ErrOutOfMemory", err)
+	}
+	poll(ErrOutOfMemory, 2, 0)
+
+	status, wait = StatusOK, 1
+	poll(nil, 2, 0)
+	wait = 0
+	poll(nil, 3, 1)
+	poll(nil, 3, 1)
+}
+
+// SubmitWouldWait is true while the GPU works on the frame whose slot the next batch takes, and
+// false once it is done, on the backends that tell.
+func TestSubmitWouldWaitRealDriver(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() { _ = g.Close() }()
+	if g.SubmitWouldWait() {
+		t.Fatal("SubmitWouldWait = true before any batch")
+	}
+
+	const size = 4096
+	img, err := g.NewImage(size, size, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer img.Dispose()
+	pix := make([]byte, 4*size*size)
+	frame := func(writes int) {
+		t.Helper()
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		for range writes {
+			if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, size, size)}}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The GPU may finish the first frame while the second, empty one is made: try several times.
+	waited := false
+	for range 10 {
+		frame(4)
+		frame(0)
+		waited = waited || g.SubmitWouldWait()
+		for deadline := time.Now().Add(10 * time.Second); g.SubmitWouldWait(); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("SubmitWouldWait stays true for an idle GPU")
+			}
+		}
+		if waited {
+			break
+		}
+	}
+	if want := g.Caps().Backend == BackendVulkan; waited != want {
+		t.Errorf("SubmitWouldWait was true with the GPU busy: %v, want %v on backend %v", waited, want, g.Caps().Backend)
 	}
 }
 

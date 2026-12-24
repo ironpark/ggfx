@@ -40,8 +40,10 @@ type importerDriver struct {
 	ends      atomic.Int64
 	pollErr   error
 
-	// endErr is what the next End returns, once.
-	endErr atomic.Pointer[error]
+	// beginErr and endErr are what the next Begin and End return, once.
+	beginErr  atomic.Pointer[error]
+	endErr    atomic.Pointer[error]
+	wouldWait atomic.Bool
 }
 
 type importedImage struct {
@@ -55,6 +57,17 @@ func (i *importedImage) Dispose() {
 	defer i.d.mu.Unlock()
 	i.d.disposed = append(i.d.disposed, i.onRelease)
 	i.d.disposals.Add(1)
+}
+
+func (d *importerDriver) Begin() error {
+	if err := d.beginErr.Swap(nil); err != nil {
+		return *err
+	}
+	return d.Graphics.Begin()
+}
+
+func (d *importerDriver) SubmitWouldWait() bool {
+	return d.wouldWait.Load()
 }
 
 func (d *importerDriver) End(mode graphicsdriver.FlushMode) error {
@@ -336,6 +349,81 @@ func TestReleaserRecordsEveryFlushError(t *testing.T) {
 }
 
 func nopRelease() {}
+
+// The flush of a frame may fail after it returned, and leave its disposals to the next flush, which
+// an app that waits for a buffer back does not make.
+func TestExternalImageIsReleasedAfterAFailedAsyncFlush(t *testing.T) {
+	d := useImporterDriver(t, false)
+	t.Cleanup(func() { theErr.Store(nil) })
+
+	var released atomic.Int64
+	img := mustImport(t, func() { released.Add(1) })
+	if err := BeginFrame(); err != nil {
+		t.Fatal(err)
+	}
+	img.Deallocate()
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+	beginErr := errors.New("injected Begin failure")
+	d.beginErr.Store(&beginErr)
+	if err := Flush(false); err != nil {
+		t.Fatalf("Flush = %v, want nil from an asynchronous flush", err)
+	}
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+	if err := loadError(); !errors.Is(err, beginErr) {
+		t.Errorf("the recorded error is %v, want the flush's", err)
+	}
+}
+
+func TestDiscardDeferredKeepsExternalDeallocations(t *testing.T) {
+	useImporterDriver(t, false)
+
+	var released atomic.Int64
+	mustImport(t, func() { released.Add(1) }).Deallocate()
+	DiscardDeferred()
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+	waitFor(t, "the releaser to stop", func() bool { return !releaserRunning() })
+}
+
+func TestPollExternalReleasesDoesNotWaitForTheGPU(t *testing.T) {
+	d := useImporterDriver(t, true)
+	d.wouldWait.Store(true)
+
+	mustImport(t, nopRelease).Deallocate()
+	ends := d.ends.Load()
+	if pending, err := PollExternalReleases(); pending != 1 || err != nil {
+		t.Errorf("PollExternalReleases = %d, %v, want 1, nil", pending, err)
+	}
+	if got := d.ends.Load(); got != ends {
+		t.Errorf("a poll ended %d batches that would have waited for the GPU", got-ends)
+	}
+
+	d.wouldWait.Store(false)
+	waitFor(t, "the release", func() bool {
+		pending, err := PollExternalReleases()
+		return pending == 0 && err == nil
+	})
+}
+
+// A releaser that polls seldom, for an image held for long, attends to a new deallocation at once.
+func TestReleaserWakesUpForADeallocation(t *testing.T) {
+	idleAfter, idleDelay := releaserIdleAfter, releaserIdleDelay
+	releaserIdleAfter, releaserIdleDelay = 3*releaserMaxDelay, time.Hour
+	t.Cleanup(func() { releaserIdleAfter, releaserIdleDelay = idleAfter, idleDelay })
+
+	d := useImporterDriver(t, false)
+	d.setGPU(true, nil)
+	var released atomic.Int64
+	onRelease := func() { released.Add(1) }
+	mustImport(t, onRelease).Deallocate()
+	time.Sleep(3 * releaserIdleAfter)
+
+	d.setGPU(false, nil)
+	mustImport(t, onRelease).Deallocate()
+	waitFor(t, "every onRelease", func() bool { return released.Load() == 2 })
+	waitFor(t, "the releaser to stop", func() bool { return !releaserRunning() })
+}
 
 type deviceLostError struct{}
 

@@ -949,6 +949,13 @@ pub export fn ggfx_image_retire_poll(
     return .ok;
 }
 
+pub export fn ggfx_submit_would_wait(dev_opt: ?*Device) callconv(.c) u32 {
+    const dev = dev_opt orelse return 0;
+    if (!@hasDecl(backend.Impl, "submitWouldWait")) return 0;
+    if (dev.impl.isDeviceLost()) return 0;
+    return @intFromBool(dev.impl.submitWouldWait());
+}
+
 pub export fn ggfx_memory_stats(
     dev_opt: ?*Device,
     out_opt: ?*abi.MemoryStats,
@@ -1236,6 +1243,8 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_retire_poll(dev, null, 4, &retired_count, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.ok, ggfx_image_retire_poll(dev, null, 0, &retired_count, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(u32, 0), retired_count);
+    try std.testing.expectEqual(@as(u32, 0), ggfx_submit_would_wait(null));
+    try std.testing.expectEqual(@as(u32, 0), ggfx_submit_would_wait(dev));
 
     // Lost device rejects every export with err_device_lost, before checking the other
     // arguments and without writing to its outputs.
