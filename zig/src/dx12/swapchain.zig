@@ -55,6 +55,13 @@ pub const DCompTree = struct {
     stalled: bool = false,
     stalled_after: i64 = 0,
 
+    /// The driver's commits that failed since the last one that succeeded. Only the render thread uses
+    /// it.
+    commit_failures: u32 = 0,
+
+    /// How many failed commits in a row `commitResult` keeps to itself.
+    const max_silent_commit_failures = 2;
+
     /// How long after a commit `waitForCommit` gives up. It is longer than a frame of any usual
     /// display. Tests change it.
     pub var commit_wait_limit_ns: u64 = 100 * std.time.ns_per_ms;
@@ -240,6 +247,20 @@ pub const DCompTree = struct {
         }
     }
 
+    /// Counts the result of one of the driver's commits, and returns the error to report. The first
+    /// failures in a row are not: the window keeps showing what it did, and the next present tries
+    /// again. A lost device is, as trying again does not help.
+    pub fn commitResult(self: *DCompTree, res: Error!void) Error!void {
+        res catch |err| {
+            if (err != error.DeviceLost and self.commit_failures < max_silent_commit_failures) {
+                self.commit_failures += 1;
+                return;
+            }
+            return err;
+        };
+        self.commit_failures = 0;
+    }
+
     /// `commit` for the next `waitForCommit` to wait for. The caller has presented a frame that shows
     /// with it: after a commit that changes nothing on the screen, the compositor might not make a
     /// frame to wait for.
@@ -351,7 +372,8 @@ pub const SwapChain = struct {
     /// contents, so binding it at once would show the window without its screen until the first
     /// Present reached the compositor. `commitComposition` binds it after that instead.
     attach_pending: bool = false,
-    /// While `attach_pending`: the swapchain's first frame was presented.
+    /// While `attach_pending`: the swapchain's first frame was presented. It stays set if showing it
+    /// failed, for the next present to try again.
     attach_ready: bool = false,
     /// The swapchain that the visual still shows while `attach_pending`, which `swapchain`
     /// replaces; null if the visual shows nothing yet.
@@ -365,6 +387,8 @@ pub const SwapChain = struct {
     /// The back buffers were resized since the last commit. The commit waits for the Present, so
     /// that it does not show what the host changed in the tree earlier than the frame.
     commit_pending: bool = false,
+    /// The last commit failed. The next present tries again, even if it does not present this swapchain.
+    retry_commit: bool = false,
 
     rtv_heap: *d3d12.ID3D12DescriptorHeap,
     rtv_start: d3d12.D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -634,15 +658,20 @@ pub const SwapChain = struct {
     /// swapchain whose first frame was presented, or a resized one. For a new swapchain
     /// (`attach_ready`), the caller MUST wait for the GPU to finish the frame first; otherwise the
     /// compositor might show the visual before the frame is ready. After a failure, the next
-    /// Present tries again.
+    /// present tries again, and the error is returned only if `DCompTree.commitResult` does.
     pub fn commitComposition(self: *SwapChain, tree: *DCompTree, lock: *sync.Mutex, diag: *Diag) Error!void {
+        self.retry_commit = false;
         if (self.attach_pending) {
             if (!self.attach_ready) return;
             self.attach_ready = false;
             lock.lock();
             const res = tree.bindSwapChain(self.swapchain, self.previous, diag);
             lock.unlock();
-            try res;
+            res catch |err| {
+                self.attach_ready = true;
+                return self.commitFailed(tree, err);
+            };
+            tree.commit_failures = 0;
             self.attach_pending = false;
             self.commit_pending = false;
             if (self.reuse_previous) {
@@ -655,9 +684,15 @@ pub const SwapChain = struct {
             lock.lock();
             const res = tree.commit(diag);
             lock.unlock();
-            try res;
+            res catch |err| return self.commitFailed(tree, err);
+            tree.commit_failures = 0;
             self.commit_pending = false;
         }
+    }
+
+    fn commitFailed(self: *SwapChain, tree: *DCompTree, err: Error) Error!void {
+        self.retry_commit = true;
+        return tree.commitResult(err);
     }
 
     /// Commits what the host's hooks changed in the tree, together with the swapchain's frame if that is
@@ -666,9 +701,12 @@ pub const SwapChain = struct {
     pub fn commitWithHooks(self: *SwapChain, tree: *DCompTree, presented: bool, lock: *sync.Mutex, diag: *Diag) Error!void {
         if (self.attach_pending and self.attach_ready) return self.commitComposition(tree, lock, diag);
         self.commit_pending = true;
+        self.retry_commit = false;
         lock.lock();
-        defer lock.unlock();
-        try if (presented) tree.commitFrame(diag) else tree.commit(diag);
+        const res = if (presented) tree.commitFrame(diag) else tree.commit(diag);
+        lock.unlock();
+        res catch |err| return self.commitFailed(tree, err);
+        tree.commit_failures = 0;
         self.commit_pending = false;
     }
 
@@ -723,6 +761,8 @@ pub const SwapChain = struct {
         // Neither the spare swapchain nor the shown one fits the new buffers.
         self.releaseSpare();
         self.reuse_previous = false;
+        // The buffers have no frame until the next Present, so no other surface's may commit them.
+        self.retry_commit = false;
 
         const target = self.targetResizeDimensions(width, height);
         const new_w = target.w;
@@ -1148,7 +1188,7 @@ test "SwapChain failed bind restores the shown swapchain and is retried" {
     f.event_count = 0;
 
     f.commit_hr = win32.E_FAIL;
-    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    try f.frame(&sc, &tree); // Only the third failure in a row is reported.
     try f.expectEvents(&.{ "present 1", "content 1", "commit", "content 0" });
     try std.testing.expectEqual(@as(u32, 0), f.releases[0]);
 
@@ -1183,11 +1223,49 @@ test "SwapChain is not bound without a presented frame" {
     f.present_hr = win32.DXGI_STATUS_OCCLUDED;
     sc.replaceSwapChain(&f.chains[2], false);
     f.commit_hr = win32.E_FAIL;
-    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    try f.frame(&sc, &tree);
     f.event_count = 0;
     f.commit_hr = win32.S_OK;
     try f.frame(&sc, &tree);
     try f.expectEvents(&.{"test 2"});
+}
+
+test "failed commits are reported from the third in a row on, and a lost device at once" {
+    const f = FakeComposition;
+    var tree = f.tree();
+    var sc = f.swapChain();
+    var lock: sync.Mutex = .{};
+    var diag = Diag.none();
+
+    // The kinds of commits share the count: of a new swapchain, with hooks, and after a resize.
+    f.commit_hr = win32.E_FAIL;
+    try f.frame(&sc, &tree);
+    try std.testing.expect(sc.retry_commit and sc.attach_ready);
+    try sc.commitWithHooks(&tree, false, &lock, &diag);
+    try std.testing.expect(std.meta.isError(sc.commitComposition(&tree, &lock, &diag)));
+    try std.testing.expect(std.meta.isError(sc.commitWithHooks(&tree, false, &lock, &diag)));
+    f.commit_hr = win32.S_OK;
+    try sc.commitComposition(&tree, &lock, &diag);
+    try std.testing.expect(!sc.retry_commit and !sc.attach_pending);
+
+    // Success starts the count again, whichever commit it is.
+    for ([_]bool{ false, true, false }) |hooked| {
+        f.event_count = 0;
+        f.commit_hr = win32.E_FAIL;
+        try sc.commitWithHooks(&tree, true, &lock, &diag);
+        try std.testing.expect(sc.retry_commit and sc.commit_pending);
+        try sc.commitComposition(&tree, &lock, &diag);
+        try std.testing.expect(sc.retry_commit and sc.commit_pending);
+        try std.testing.expect(std.meta.isError(sc.commitComposition(&tree, &lock, &diag)));
+        f.commit_hr = win32.S_OK;
+        if (hooked) try sc.commitWithHooks(&tree, false, &lock, &diag) else try sc.commitComposition(&tree, &lock, &diag);
+        try std.testing.expect(!sc.retry_commit and !sc.commit_pending);
+    }
+
+    f.commit_hr = win32.E_FAIL;
+    try sc.commitWithHooks(&tree, false, &lock, &diag);
+    f.commit_hr = win32.DXGI_ERROR_DEVICE_REMOVED;
+    try std.testing.expectError(error.DeviceLost, sc.commitWithHooks(&tree, false, &lock, &diag));
 }
 
 test "SwapChain resize is committed after the Present" {
@@ -1199,7 +1277,7 @@ test "SwapChain resize is committed after the Present" {
 
     sc.commit_pending = true; // as resize() leaves it
     f.commit_hr = win32.E_FAIL;
-    try std.testing.expect(std.meta.isError(f.frame(&sc, &tree)));
+    try f.frame(&sc, &tree);
     try f.expectEvents(&.{ "present 0", "commit" });
 
     f.commit_hr = win32.S_OK;

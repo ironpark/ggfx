@@ -102,6 +102,9 @@ const Surface = struct {
     /// The frame of a `sync_present` surface is in a swapchain that the visual might show, as it was
     /// drawn before the hook was requested. `finishSyncPresent` presents it.
     present_after_hooks: bool = false,
+    /// The next present shows a frame that the visual might show before a hook requested now has run:
+    /// its first draw went to the shown swapchain. Guarded by `surfaces_lock`.
+    late: bool = false,
     window_state: std.atomic.Value(u32) = .init(0),
     shrink_check_pending: std.atomic.Value(bool) = .init(false),
 
@@ -233,6 +236,8 @@ pub const Backend = struct {
     present_snapshot: std.ArrayList(*Surface) = .empty,
     /// The `sync_present` surfaces, drawn or not, that `finishSyncPresent` is still to commit.
     sync_snapshot: std.ArrayList(*Surface) = .empty,
+    /// The surfaces that the present in progress does not present, but whose last commit failed.
+    retry_snapshot: std.ArrayList(*Surface) = .empty,
 
     // Active vertex/index buffer views for current batch
     active_vbv: d3d12.D3D12_VERTEX_BUFFER_VIEW = .{},
@@ -597,6 +602,7 @@ pub const Backend = struct {
         self.surfaces_lock.deinit();
         self.present_snapshot.deinit(gpa);
         self.sync_snapshot.deinit(gpa);
+        self.retry_snapshot.deinit(gpa);
 
         // Release shared upload arena, retired shared chunks, upload rings, readback buffer, dummy CBV, pipelines, descriptors.
         self.img_state_undo.deinit(gpa);
@@ -716,6 +722,13 @@ pub const Backend = struct {
             self.surfaces_lock.unlock();
             self.surf_state_undo.clearRetainingCapacity();
         }
+        // The frames that only this batch started have not started any more.
+        self.surfaces_lock.lock();
+        var surf_it = self.surfaces.iterator();
+        while (surf_it.next()) |entry| {
+            if (!entry.value.*.drawn) entry.value.*.late = false;
+        }
+        self.surfaces_lock.unlock();
         self.resetCmdListState();
         return self.isDeviceLost();
     }
@@ -904,19 +917,29 @@ pub const Backend = struct {
                 self.present_snapshot.clearRetainingCapacity();
                 self.sync_snapshot.ensureTotalCapacity(self.gpa, surface_count) catch return error.OutOfMemory;
                 self.sync_snapshot.clearRetainingCapacity();
+                self.retry_snapshot.ensureTotalCapacity(self.gpa, surface_count) catch return error.OutOfMemory;
+                self.retry_snapshot.clearRetainingCapacity();
 
                 var needs_present_barrier = false;
                 self.surfaces_lock.lock();
                 var snap_it = self.surfaces.iterator();
                 while (snap_it.next()) |entry| {
                     const surf = entry.value.*;
+                    // Hooks requested from now on are for the next present.
+                    surf.late = false;
                     // A surface created since the count has no hook of this frame; it keeps its
                     // request for the next one.
                     if (surf.dcomp != null and self.sync_snapshot.items.len < self.sync_snapshot.capacity) {
                         if (surf.sync_requested.swap(false, .acq_rel)) surf.sync_present = true;
                         if (surf.sync_present) self.sync_snapshot.appendAssumeCapacity(surf);
                     }
-                    if (!surf.drawn) continue;
+                    if (!surf.drawn) {
+                        const retry = if (surf.swapchain) |*sc| sc.retry_commit else false;
+                        if (retry and self.retry_snapshot.items.len < self.retry_snapshot.capacity) {
+                            self.retry_snapshot.appendAssumeCapacity(surf);
+                        }
+                        continue;
+                    }
                     self.present_snapshot.appendAssumeCapacity(surf);
                     if (surf.swapchain) |*sc| {
                         if (sc.hasValidBackBuffer() and sc.currentState() != d3d12.D3D12_RESOURCE_STATE_PRESENT) {
@@ -1035,7 +1058,8 @@ pub const Backend = struct {
                 // Show the new and the resized DirectComposition swapchains, now that their frames
                 // are presented. A new one needs its frame finished by the GPU first. Like a failed
                 // Present, a failed commit is not a batch error: the visual keeps showing the
-                // swapchain it had, and the surface's next Present tries again.
+                // swapchain it had, and the next present tries again, even if it is another surface's.
+                // The host gets to know of it with result_composition_failed.
                 if (device_lost_err == null) {
                     for (self.present_snapshot.items) |surf| {
                         if (surf.swapchain == null) continue;
@@ -1047,9 +1071,21 @@ pub const Backend = struct {
                     }
                 }
                 if (device_lost_err == null) {
-                    for (self.present_snapshot.items) |surf| {
-                        if (surf.dcomp == null or surf.swapchain == null or surf.sync_present) continue;
-                        surf.swapchain.?.commitComposition(&surf.dcomp.?, &self.surfaces_lock, diag) catch {};
+                    for ([_][]const *Surface{ self.present_snapshot.items, self.retry_snapshot.items }) |surfs| {
+                        for (surfs) |surf| {
+                            if (surf.dcomp == null or surf.swapchain == null or surf.sync_present) continue;
+                            var commit_diag_buf: [256]u8 = undefined;
+                            var commit_diag = Diag.init(&commit_diag_buf, commit_diag_buf.len);
+                            surf.swapchain.?.commitComposition(&surf.dcomp.?, &self.surfaces_lock, &commit_diag) catch |err| {
+                                if (err == error.DeviceLost or win32.failed(self.device.getDeviceRemovedReason())) {
+                                    if (device_lost_err == null) diag.set(commit_diag.slice());
+                                    device_lost_err = error.DeviceLost;
+                                } else if (res.flags & abi.result_composition_failed == 0) {
+                                    res.flags |= abi.result_composition_failed;
+                                    diag.set(commit_diag.slice());
+                                }
+                            };
+                        }
                     }
                 }
 
@@ -2224,8 +2260,8 @@ pub const Backend = struct {
 
     /// Ends a present for which `endBatch` returned `result_needs_main_thread_present`: shows the
     /// frames of the surfaces with hooks, in one commit with what the hooks changed. Called on the
-    /// render thread. Returns the first commit's failure, as the host was told that its commits in
-    /// the hooks succeeded; the surface's next present tries again.
+    /// render thread. After a failed commit, the next present tries again, without the hooks. Returns
+    /// the first failure that `DCompTree.commitResult` does not keep to itself.
     pub fn finishSyncPresent(self: *Backend, diag: *Diag) Error!void {
         var first_err: ?Error = null;
         var scratch_diag = Diag.none();
@@ -2252,7 +2288,7 @@ pub const Backend = struct {
             } else blk: {
                 self.surfaces_lock.lock();
                 defer self.surfaces_lock.unlock();
-                break :blk tree.commit(target_diag);
+                break :blk tree.commitResult(tree.commit(target_diag));
             };
             res catch |err| {
                 if (first_err == null) first_err = err;
@@ -2348,6 +2384,18 @@ pub const Backend = struct {
         const surf = slot.*;
         if (surf.dcomp == null) return;
         surf.sync_requested.store(true, .release);
+    }
+
+    /// `surfaceRequestMainThreadPresent` if the next present's frame can still wait for the hook: it
+    /// has not started, or it is in a swapchain that the visual does not show. Returns whether it can.
+    pub fn surfaceTrySyncPresent(self: *Backend, handle: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const slot = self.surfaces.getOpt(handle) orelse return false;
+        const surf = slot.*;
+        if (surf.dcomp == null or surf.late) return false;
+        surf.sync_requested.store(true, .release);
+        return true;
     }
 
     pub fn surfaceDCompDevice(self: *Backend, handle: u64) ?*anyopaque {
@@ -2717,6 +2765,9 @@ pub const Backend = struct {
             self.surfaces_lock.unlock();
             return;
         };
+        // Without a hook yet, the frame is drawn to the shown swapchain, so that no hook can be requested
+        // for it any more. Checking for one and refusing further ones is one step.
+        if (!surf.drawn) surf.late = !surf.sync_requested.load(.acquire);
         const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
         const desired_opaque = surf.target_opaque.load(.acquire);
         var need_resize = false;
@@ -2752,6 +2803,13 @@ pub const Backend = struct {
             };
             // The render target descriptors have the same handles as those of the replaced buffers.
             self.bound_rtv = 0;
+        }
+
+        if (!surf.drawn) {
+            // In a swapchain that the visual does not show, the frame can wait for further hooks.
+            self.surfaces_lock.lock();
+            defer self.surfaces_lock.unlock();
+            surf.late = if (surf.swapchain) |*sc| !sc.attach_pending else false;
         }
     }
 
@@ -3128,6 +3186,7 @@ const SyncPresentTest = struct {
     var fail_commit = false;
     var fail_present = false;
     var fail_content = false;
+    var commit_error: win32.HRESULT = win32.E_FAIL;
     var presenting = false;
     var recorded_present: ?*dxgi.IDXGISwapChain3 = null;
     var present_interval: win32.UINT = 0;
@@ -3143,6 +3202,10 @@ const SyncPresentTest = struct {
     var gpu_busy = false;
     var gpu_completed: u64 = 0;
     var gpu_wait_target: u64 = 0;
+
+    /// The next signal of the queue requests a hook, as another thread may, and puts the result in `tried`.
+    var try_in_signal: ?*SyncPresentTest = null;
+    var tried: ?bool = null;
 
     var real_device_vtbl: *const dcomp.IDCompositionDevice.Vtbl = undefined;
     var device_vtbl: VtblCopy(dcomp.IDCompositionDevice.Vtbl) = .{};
@@ -3186,7 +3249,7 @@ const SyncPresentTest = struct {
     fn commit(dev: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
         record("commit");
         frame_pending = true;
-        return if (fail_commit) win32.E_FAIL else real_device_vtbl.Commit(dev);
+        return if (fail_commit) commit_error else real_device_vtbl.Commit(dev);
     }
 
     fn wait(_: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
@@ -3217,12 +3280,18 @@ const SyncPresentTest = struct {
         if (fail_present) return win32.E_FAIL;
         presenting = true;
         defer presenting = false;
-        return real_chain_vtbl.Present(sc, interval, flags);
+        const hr = real_chain_vtbl.Present(sc, interval, flags);
+        // As it is while a remote session is disconnected. The tests are not about that.
+        return if (hr == win32.DXGI_STATUS_OCCLUDED) win32.S_OK else hr;
     }
 
     fn signal(queue: *d3d12.ID3D12CommandQueue, fence: *d3d12.ID3D12Fence, value: u64) callconv(.winapi) win32.HRESULT {
         // DXGI signals the queue as well.
         if (!presenting) record("signal");
+        if (try_in_signal) |t| {
+            try_in_signal = null;
+            tried = t.trySync();
+        }
         return real_queue_vtbl.Signal(queue, fence, value);
     }
 
@@ -3307,6 +3376,9 @@ const SyncPresentTest = struct {
         fail_commit = false;
         fail_present = false;
         fail_content = false;
+        commit_error = win32.E_FAIL;
+        try_in_signal = null;
+        tried = null;
         return .{ .backend = backend, .surf = surf, .handle = handle, .hwnd = hwnd, .user32 = user32 };
     }
 
@@ -3346,12 +3418,21 @@ const SyncPresentTest = struct {
         self.backend.surfaceRequestMainThreadPresent(self.handle);
     }
 
+    /// Requests a hook as `ggfx_surface_try_sync_present` does.
+    fn trySync(self: *SyncPresentTest) bool {
+        return self.backend.surfaceTrySyncPresent(self.handle);
+    }
+
     /// Ends the frame, and reports whether the host is to run hooks and call `finishSyncPresent`.
     fn end(self: *SyncPresentTest) !bool {
         var diag = Diag.none();
-        var res: abi.SubmitResult = undefined;
-        try self.backend.endBatch(.present, &res, &diag);
-        return res.flags & abi.result_needs_main_thread_present != 0;
+        return try self.endFlags(&diag) & abi.result_needs_main_thread_present != 0;
+    }
+
+    fn endFlags(self: *SyncPresentTest, diag: *Diag) !u32 {
+        var res = std.mem.zeroes(abi.SubmitResult);
+        try self.backend.endBatch(.present, &res, diag);
+        return res.flags;
     }
 
     /// Commits as a host's hook does.
@@ -3513,7 +3594,7 @@ test "a hook's changes are committed without a frame, and after a failed one" {
     try std.testing.expect(!sc.attach_pending);
 }
 
-test "a failed commit after a hook is reported and tried again" {
+test "a failed commit after a hook is tried again" {
     var t = try SyncPresentTest.init();
     defer t.deinit();
     const expectEvents = SyncPresentTest.expectEvents;
@@ -3526,7 +3607,7 @@ test "a failed commit after a hook is reported and tried again" {
         t.request();
         try std.testing.expect(try t.end());
         SyncPresentTest.fail_commit = true;
-        try std.testing.expect(std.meta.isError(t.finish()));
+        try t.finish(); // Only the third failure in a row is reported.
         SyncPresentTest.fail_commit = false;
         try std.testing.expectEqual(detached, sc.attach_pending);
         try std.testing.expect(!t.backend.isDeviceLost());
@@ -3544,6 +3625,129 @@ test "a failed commit after a hook is reported and tried again" {
         }
         try std.testing.expect(!sc.attach_pending and !sc.commit_pending);
     }
+}
+
+test "the host learns of the third failed commit in a row, with hooks or without" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    const S = SyncPresentTest;
+    const attach = [_][]const u8{ "content", "commit", "content" };
+    try t.showFrame();
+
+    const Step = struct { hook: bool = false, draw: bool = false, fail: bool = true, told: bool = false, want: []const []const u8 };
+    for ([_]Step{
+        // A frame in another swapchain, with a hook. Then only another surface is presented, if any.
+        .{ .hook = true, .draw = true, .want = &([_][]const u8{ "wait", "present", "signal", "signal" } ++ attach) },
+        .{ .want = &attach },
+        .{ .told = true, .want = &attach },
+        .{ .hook = true, .told = true, .want = &attach },
+        .{ .draw = true, .told = true, .want = &([_][]const u8{ "present", "signal" } ++ attach ++ [_][]const u8{"signal"}) },
+        .{ .fail = false, .want = &.{ "content", "commit" } },
+        .{ .fail = false, .want = &.{} },
+        // Without a frame, and in the shown swapchain.
+        .{ .hook = true, .want = &.{"commit"} },
+        .{ .want = &.{"commit"} },
+        .{ .draw = true, .told = true, .want = &.{ "present", "commit", "signal" } },
+        .{ .hook = true, .fail = false, .want = &.{"commit"} },
+        .{ .fail = false, .want = &.{} },
+    }, 0..) |step, i| {
+        errdefer std.debug.print("step {d}\n", .{i});
+        if (step.hook) t.request();
+        if (step.draw) try t.draw();
+        S.fail_commit = step.fail;
+        var buf: [128]u8 = undefined;
+        var diag = Diag.init(&buf, buf.len);
+        const flags = try t.endFlags(&diag);
+        try std.testing.expectEqual(step.hook, flags & abi.result_needs_main_thread_present != 0);
+        if (step.hook) {
+            try std.testing.expectEqual(step.told, std.meta.isError(t.backend.finishSyncPresent(&diag)));
+        }
+        try std.testing.expectEqual(step.told and !step.hook, flags & abi.result_composition_failed != 0);
+        if (step.told) try std.testing.expect(std.mem.indexOf(u8, diag.slice(), "Commit") != null);
+        if (!step.hook and !step.told) try std.testing.expectEqualStrings("", diag.slice());
+        try S.expectEvents(step.want);
+    }
+
+    // A resize leaves nothing to show until the next frame.
+    t.request();
+    S.fail_commit = true;
+    try std.testing.expect(try t.end());
+    try t.finish();
+    var diag = Diag.none();
+    try t.backend.newScreenImage(2, t.handle, 1100, 240, &diag);
+    S.event_count = 0;
+    try std.testing.expect(!try t.end());
+    try S.expectEvents(&.{"signal"});
+
+    // A lost device is an error at once.
+    S.commit_error = win32.DXGI_ERROR_DEVICE_REMOVED;
+    try t.draw();
+    try std.testing.expectError(error.DeviceLost, t.end());
+    try std.testing.expect(t.backend.isDeviceLost());
+}
+
+test "a hook is refused once its frame has started in the shown swapchain" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    const S = SyncPresentTest;
+    const sc = &t.surf.swapchain.?;
+    var diag = Diag.none();
+    try t.showFrame();
+
+    // A refused request leaves the frame, and the next one, as without a hook.
+    try t.draw();
+    try std.testing.expect(!t.trySync());
+    try t.draw();
+    try std.testing.expect(!t.trySync());
+    try std.testing.expect(!try t.end());
+    try std.testing.expect(!try t.end());
+
+    // The frame of an accepted one can wait for more.
+    try std.testing.expect(t.trySync());
+    try t.draw();
+    try std.testing.expect(sc.attach_pending and t.trySync());
+    try std.testing.expect(try t.end());
+    // From here on, they are for the next present.
+    try std.testing.expect(t.trySync());
+    try t.finish();
+    try std.testing.expect(try t.end());
+    try t.finish();
+
+    // So can a frame that is in a new swapchain for another reason.
+    t.backend.surfaceSetOpaque(t.handle, true);
+    try t.draw();
+    try std.testing.expect(sc.attach_pending and t.trySync());
+    try std.testing.expect(try t.end());
+    try t.finish();
+
+    // An accepted hook whose frame cannot go to another swapchain is the last one.
+    try std.testing.expect(t.trySync());
+    t.surf.dcomp.?.stalled = true;
+    S.stalled = true;
+    try t.draw();
+    try std.testing.expect(!sc.attach_pending and !t.trySync());
+    try std.testing.expect(try t.end());
+    try t.finish();
+    S.stalled = false;
+    t.surf.dcomp.?.stalled = false;
+
+    // The first draw refuses hooks before it has chosen the swapchain, here while it waits for the GPU.
+    sc.shrink_requested = true;
+    S.try_in_signal = &t;
+    try t.draw();
+    try std.testing.expectEqual(@as(?bool, false), S.tried);
+    try std.testing.expect(!try t.end());
+
+    // The draws of a rejected batch have not started the frame.
+    _ = try t.backend.readySlot(&diag);
+    try t.backend.maybeShrinkScreenSwapChain(t.handle, 320, 240, &diag);
+    try std.testing.expect(!t.trySync());
+    _ = t.backend.abortBatch();
+    try std.testing.expect(t.trySync());
+    try std.testing.expect(try t.end());
+    try t.finish();
+
+    try std.testing.expect(!t.backend.surfaceTrySyncPresent(t.handle + 1000));
 }
 
 test "each frame waits for the commit of the one before" {
@@ -3691,7 +3895,7 @@ test "a failed SetContent after a hook lets the host commit again" {
     try t.draw();
     try std.testing.expect(try t.end());
     SyncPresentTest.fail_content = true;
-    try std.testing.expect(std.meta.isError(t.finish()));
+    try t.finish();
     SyncPresentTest.fail_content = false;
     SyncPresentTest.event_count = 0;
     try t.hostCommit();

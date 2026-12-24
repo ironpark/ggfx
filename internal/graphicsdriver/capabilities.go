@@ -214,7 +214,9 @@ type LoopedSurface interface {
 //
 // SupportsUnderlay reports only the opacity part. SyncNextPresent reports per call whether
 // the hook was accepted: Metal and DirectComposition surfaces accept it if there is a main-thread
-// runner (and, for the Zig DirectX 12 driver, if the library has ggfx_finish_sync_present).
+// runner (and, for the Zig DirectX 12 driver, if the library has ggfx_finish_sync_present and
+// ggfx_surface_try_sync_present). DirectComposition surfaces refuse it, and never run it, once the
+// next present's frame has started in the shown swap chain, as it could then show without fn's changes.
 type UnderlaySurface interface {
 	SupportsUnderlay() bool
 	SetOpaque(opaque bool)

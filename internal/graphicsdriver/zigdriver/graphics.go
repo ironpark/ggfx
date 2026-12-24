@@ -673,8 +673,12 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	cur := g.ring.cur()
 	use := g.stageBatch(cur)
 	var hooks []surfaceHooks
-	if flushMode == FlushPresent && g.caps.Backend == BackendDX12 {
-		hooks = g.takeSyncHooksForPresent()
+	if g.caps.Backend == BackendDX12 {
+		if flushMode == FlushPresent {
+			hooks = g.takeSyncHooksForPresent()
+		} else {
+			g.requestSyncHooks()
+		}
 	}
 
 	g.errBuf[0] = 0
@@ -706,6 +710,12 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 		return submitError(st, g.errBuf[:])
 	}
 
+	// The frame was submitted, so this is no rollback.
+	var compositionErr error
+	if g.submitRes.Flags&ResultFlagCompositionFailed != 0 {
+		compositionErr = statusToError("composition", StatusErrInternal, g.errBuf[:])
+	}
+
 	g.shrinkSharedArena()
 	// A failure is a lost device, which the next submission reports.
 	_ = g.pollRetiredExternalImages()
@@ -719,7 +729,10 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	g.occluded.Store(g.submitRes.Flags&ResultFlagOccluded != 0)
 
 	if g.caps.Backend == BackendDX12 {
-		return g.finishSyncPresent(hooks)
+		if err := g.finishSyncPresent(hooks); err != nil {
+			return errors.Join(err, compositionErr)
+		}
+		return compositionErr
 	}
 
 	if g.submitRes.Flags&ResultFlagNeedsMainThreadPresent != 0 {
@@ -760,13 +773,41 @@ func (g *Graphics) hasMainThreadRunner() bool {
 	return ok
 }
 
+// tryAppendSyncPresentHook registers fn for the next DirectX 12 present of the surface, unless the driver
+// says that its frame cannot wait for fn any more. Both are done in one step, for no submission to come
+// between them.
+func (g *Graphics) tryAppendSyncPresentHook(surfaceID uint64, fn func()) bool {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	if !g.lib.surfaceTrySyncPresent(g.dev, surfaceID) {
+		return false
+	}
+	g.appendSyncPresentHookLocked(surfaceID, fn)
+	return true
+}
+
+// requestSyncHooks requests the presents of the registered hooks again, before a submission that might
+// start their frame. The present before might have consumed the request of a hook registered while it was
+// submitted.
+func (g *Graphics) requestSyncHooks() {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	for id := range g.syncHooks {
+		g.lib.surfaceRequestMainThreadPresent(g.dev, id)
+	}
+}
+
 func (g *Graphics) appendSyncPresentHook(surfaceID uint64, fn func()) {
 	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	g.appendSyncPresentHookLocked(surfaceID, fn)
+}
+
+func (g *Graphics) appendSyncPresentHookLocked(surfaceID uint64, fn func()) {
 	if g.syncHooks == nil {
 		g.syncHooks = make(map[uint64][]func())
 	}
 	g.syncHooks[surfaceID] = append(g.syncHooks[surfaceID], fn)
-	g.syncHooksMu.Unlock()
 }
 
 func (g *Graphics) deleteSyncPresentHook(surfaceID uint64) {

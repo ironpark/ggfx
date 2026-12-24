@@ -631,6 +631,9 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 	if s.g.closed.Load() || s.g.dev == 0 || finish == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
 		return false
 	}
+	if s.g.caps.Backend == BackendDX12 {
+		return s.g.tryAppendSyncPresentHook(s.id, fn)
+	}
 	s.g.appendSyncPresentHook(s.id, fn)
 	s.g.lib.surfaceRequestMainThreadPresent(s.g.dev, s.id)
 	return true

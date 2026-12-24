@@ -126,13 +126,14 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 		noHook = iota
 		hookBefore
 		hookAfter
+		hookTooLate // like hookAfter, but the frame is in the shown swapchain
 	)
 	frame := func(name string, w, hook int, drawn bool) {
 		t.Helper()
 		ran := 0
 		register := func() {
 			t.Helper()
-			if !s.SyncNextPresent(func() {
+			if s.SyncNextPresent(func() {
 				if finished != 0 {
 					t.Errorf("%s: the hook ran after the driver finished the present", name)
 				}
@@ -143,8 +144,8 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 				if err := s.CommitDComp(); err != nil {
 					t.Errorf("%s: CommitDComp: %v", name, err)
 				}
-			}) {
-				t.Fatalf("%s: SyncNextPresent = false, want true", name)
+			}) == (hook == hookTooLate) {
+				t.Fatalf("%s: SyncNextPresent = %t, want %t", name, hook == hookTooLate, hook != hookTooLate)
 			}
 		}
 		finished = 0
@@ -184,14 +185,14 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if hook == hookAfter {
+		if hook == hookAfter || hook == hookTooLate {
 			register()
 		}
 		if err := g.End(graphicsdriver.FlushModePresent); err != nil {
 			t.Fatalf("%s: End: %v", name, err)
 		}
 		want := 0
-		if hook != noHook {
+		if hook == hookBefore || hook == hookAfter {
 			want = 1
 		}
 		if ran != want || finished != want {
@@ -204,11 +205,11 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 		frame("plain", 320, noHook, true)
 		frame("hook", 320, hookBefore, true)
 		frame("hook again", 320, hookBefore, true)
-		frame("late hook", 320, hookAfter, true)
+		frame("late hook", 320, hookTooLate, true)
 	}
 	frame("hook without a draw", 320, hookBefore, false)
 	frame("hook while growing", 1200, hookBefore, true)
-	frame("late hook while growing", 2200, hookAfter, true)
+	frame("late hook while growing", 2200, hookTooLate, true)
 	if err := g.Trim(); err != nil {
 		t.Fatal(err)
 	}
@@ -216,6 +217,8 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 	s.SetOpaque(false)
 	frame("hook with SetOpaque", 2200, hookBefore, true)
 	frame("hook after SetOpaque", 2200, hookBefore, true)
+	s.SetOpaque(true)
+	frame("late hook with SetOpaque", 2200, hookAfter, true)
 
 	// A disposed surface drops its hooks.
 	if !s.SyncNextPresent(func() { t.Error("the hook of a disposed surface ran") }) {

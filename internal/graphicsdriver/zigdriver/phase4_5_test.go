@@ -121,7 +121,8 @@ func TestSurfaceUnderlayAndDCompWiring(t *testing.T) {
 	}
 
 	// Verify DX12 SupportsUnderlay does not require a main-thread runner, whereas Metal does,
-	// and SyncNextPresent needs a runner and ggfx_finish_sync_present on DX12.
+	// and SyncNextPresent needs a runner, ggfx_finish_sync_present and ggfx_surface_try_sync_present
+	// on DX12.
 	fnSupportsUnderlay := purego.NewCallback(func(dev, surface uintptr) uintptr {
 		if dev == 0xAA && surface == 7 {
 			return 1
@@ -180,16 +181,24 @@ func TestSurfaceUnderlayAndDCompWiring(t *testing.T) {
 	if !sDX.SupportsUnderlay() {
 		t.Fatal("DX12 SupportsUnderlay without mainThreadRunner = false, want true")
 	}
-	libWithFinish := *lib
+	libWithTry := *lib
+	libWithTry.fnSurfaceTrySyncPresent = purego.NewCallback(func(dev, surface uintptr) uintptr { return 1 })
+	libWithFinish := libWithTry
 	libWithFinish.fnFinishSyncPresent = 0x1
 	gDX.lib = &libWithFinish
 	if sDX.SyncNextPresent(func() {}) {
 		t.Fatal("DX12 SyncNextPresent without mainThreadRunner = true, want false")
 	}
 	gDX.runOnMainThread = func(f func()) { f() }
-	gDX.lib = lib
+	gDX.lib = &libWithTry
 	if sDX.SyncNextPresent(func() {}) {
 		t.Fatal("DX12 SyncNextPresent without ggfx_finish_sync_present = true, want false")
+	}
+	libWithoutTry := libWithFinish
+	libWithoutTry.fnSurfaceTrySyncPresent = 0
+	gDX.lib = &libWithoutTry
+	if sDX.SyncNextPresent(func() {}) || len(gDX.takeAllSyncHooksOrdered()) != 0 {
+		t.Fatal("DX12 SyncNextPresent without ggfx_surface_try_sync_present accepted the hook")
 	}
 	gDX.lib = &libWithFinish
 	if (&Surface{g: gDX, id: 8}).SyncNextPresent(func() {}) {

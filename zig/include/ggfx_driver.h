@@ -296,6 +296,11 @@ enum {
 /* GgfxSubmitResult.flags */
 #define GGFX_RESULT_OCCLUDED                  (1u << 0)
 #define GGFX_RESULT_NEEDS_MAIN_THREAD_PRESENT (1u << 1)
+/* On DirectX 12, a surface's DirectComposition commit failed for the third time in a row or more. The
+ * batch was submitted all the same, ggfx_submit returns GGFX_OK, and err holds the failure's message.
+ * The window keeps showing what it did, and the next present tries again. The first two failures in a
+ * row are not told. A library without this flag does not tell any. */
+#define GGFX_RESULT_COMPOSITION_FAILED        (1u << 2)
 
 /* GgfxShaderDesc.flags */
 #define GGFX_SHADER_FRAGMENT_READS_INTERNAL (1u << 0)
@@ -1017,6 +1022,14 @@ void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uin
  * An optional export. */
 void       ggfx_surface_request_main_thread_present(GgfxDevice* dev, uint64_t surface_handle);
 
+/* [any-thread] ggfx_surface_request_main_thread_present on a DirectComposition surface, but only if the
+ * frame of the next present can wait for the caller's changes. Returns 1 if it can: the frame has not
+ * been drawn to yet, or the window does not show the swapchain that it is in. Otherwise returns 0 and
+ * requests nothing. Even after 1, the frame and the changes can, if rarely, show one refresh apart: if
+ * no other swapchain can be created, or while the compositor makes no frames, such as while the display
+ * is off. Returns 0 if lost, stale, or on other backends. An optional export. */
+uint32_t   ggfx_surface_try_sync_present(GgfxDevice* dev, uint64_t surface_handle);
+
 /* [any-thread] Returns the borrowed IDCompositionDevice* backing surface_handle on Windows DX12
  * DirectComposition surfaces, or NULL otherwise. It is not AddRef'd and is released when the
  * surface is disposed. An optional export. */
@@ -1056,8 +1069,9 @@ GgfxStatus ggfx_surface_dcomp_commit(GgfxDevice* dev, uint64_t surface_handle, c
  * GGFX_RESULT_NEEDS_MAIN_THREAD_PRESENT on DirectX 12. Each surface with a request
  * (ggfx_surface_request_main_thread_present), drawn or not, shows its frame in one commit with the
  * changes made to its underlay visuals since the submit. Must be called before the next submit. The
- * caller must hold no lock that its main thread needs while it changes the visuals there. Returns the
- * first failure to commit; the surface's next present tries again. An optional export. */
+ * caller must hold no lock that its main thread needs while it changes the visuals there. After a failed
+ * commit, the next present tries again. It is returned from a surface's third one in a row on, or at once
+ * if the device is lost. An optional export. */
 GgfxStatus ggfx_finish_sync_present(GgfxDevice* dev, char* err, size_t cap);
 
 /* [any-thread] Queries the Vulkan physical device's DRM render node and supported DMA-BUF

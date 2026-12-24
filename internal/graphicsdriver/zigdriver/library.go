@@ -162,6 +162,9 @@ type library struct {
 	fnImageRetirePoll   uintptr
 	fnSubmitWouldWait   uintptr
 	fnFinishSyncPresent uintptr
+
+	// fnSurfaceTrySyncPresent is 0 in a library that cannot tell whether a frame has started.
+	fnSurfaceTrySyncPresent uintptr
 }
 
 type libSymbol struct {
@@ -351,6 +354,10 @@ func (l *library) surfaceRequestMainThreadPresent(dev uintptr, surface uint64) {
 		return
 	}
 	call2(l.fnSurfaceRequestMainThreadPresent, dev, uintptr(surface))
+}
+
+func (l *library) surfaceTrySyncPresent(dev uintptr, surface uint64) bool {
+	return l.fnSurfaceTrySyncPresent != 0 && uint32(call2(l.fnSurfaceTrySyncPresent, dev, uintptr(surface))) != 0
 }
 
 func (l *library) finishSyncPresent(dev uintptr, errBuf *byte, errCap uintptr) int32 {
@@ -927,6 +934,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_submit_would_wait"); err == nil {
 		lib.fnSubmitWouldWait = addr
+	}
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_surface_try_sync_present"); err == nil {
+		lib.fnSurfaceTrySyncPresent = addr
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_finish_sync_present"); err == nil {
 		lib.fnFinishSyncPresent = addr

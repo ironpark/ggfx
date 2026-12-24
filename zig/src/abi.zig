@@ -159,6 +159,7 @@ pub const arena_flag_coherent: u32 = 1 << 1;
 // SubmitResult.flags
 pub const result_occluded: u32 = 1 << 0;
 pub const result_needs_main_thread_present: u32 = 1 << 1;
+pub const result_composition_failed: u32 = 1 << 2;
 
 // ShaderDesc.flags
 pub const shader_fragment_reads_internal: u32 = 1 << 0;

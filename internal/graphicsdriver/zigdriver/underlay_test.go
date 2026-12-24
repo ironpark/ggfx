@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"image"
 	"slices"
+	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/ebitengine/purego"
 
@@ -74,6 +76,8 @@ type fakeDX12 struct {
 	submitSt  int32
 	finishSt  int32
 	onSubmit  func() // runs once, during a submission
+	refuse    bool   // the frame has started in the shown swapchain
+	commitErr string // the message of a failed commit without hooks
 }
 
 func newFakeDX12(t *testing.T) *fakeDX12 {
@@ -91,7 +95,7 @@ func newFakeDX12(t *testing.T) *fakeDX12 {
 	lib := *realLib
 	g.lib = &lib
 	g.caps.Backend = BackendDX12
-	lib.fnSubmit = purego.NewCallback(func(dev, batch, mode uintptr, res *SubmitResult, errBuf, errCap uintptr) uintptr {
+	lib.fnSubmit = purego.NewCallback(func(dev, batch, mode uintptr, res *SubmitResult, errBuf *byte, errCap uintptr) uintptr {
 		f.events = append(f.events, "submit")
 		if fn := f.onSubmit; fn != nil {
 			f.onSubmit = nil
@@ -102,10 +106,23 @@ func newFakeDX12(t *testing.T) *fakeDX12 {
 			f.requested = false
 			res.Flags = ResultFlagNeedsMainThreadPresent
 		}
+		if f.commitErr != "" {
+			res.Flags |= ResultFlagCompositionFailed
+			copy(unsafe.Slice(errBuf, errCap), f.commitErr+"\x00")
+		}
 		return uintptr(uint32(f.submitSt))
 	})
-	lib.fnFinishSyncPresent = purego.NewCallback(func(dev, errBuf, errCap uintptr) uintptr {
+	lib.fnSurfaceTrySyncPresent = purego.NewCallback(func(dev, surface uintptr) uintptr {
+		f.events = append(f.events, fmt.Sprint("try ", surface))
+		if f.refuse {
+			return 0
+		}
+		f.requested = true
+		return 1
+	})
+	lib.fnFinishSyncPresent = purego.NewCallback(func(dev uintptr, errBuf *byte, errCap uintptr) uintptr {
 		f.events = append(f.events, "finish")
+		*errBuf = 0
 		return uintptr(uint32(f.finishSt))
 	})
 	lib.fnSurfaceSupportsUnderlay = purego.NewCallback(func(dev, surface uintptr) uintptr { return 1 })
@@ -179,7 +196,7 @@ func TestDX12SyncPresentOrder(t *testing.T) {
 		t.Fatal("SyncNextPresent = false, want true")
 	}
 	f.hook(t, s7, "7b")
-	f.check(t, "SyncNextPresent", "request 9", "request 7", "request 7")
+	f.check(t, "SyncNextPresent", "try 9", "try 7", "try 7")
 
 	f.requested = false // as if the present before consumed the requests while they were made
 	if err := f.present(); err != nil {
@@ -189,7 +206,7 @@ func TestDX12SyncPresentOrder(t *testing.T) {
 		t.Fatalf("events = %q", f.events)
 	}
 	slices.Sort(f.events[:2]) // the order of the requests does not matter
-	f.check(t, "present", "request 7", "request 9", "submit", "bounds", "host commit", "request 7", "7b", "9", "finish")
+	f.check(t, "present", "request 7", "request 9", "submit", "bounds", "host commit", "try 7", "7b", "9", "finish")
 
 	// A hook registered in a hook waits for the next present, and each runs once.
 	if err := f.present(); err != nil {
@@ -213,7 +230,7 @@ func TestDX12SyncPresentFailures(t *testing.T) {
 	if err := f.present(); !rolledBack(err) {
 		t.Fatalf("rejected present = %v, want an error that reports the rollback", err)
 	}
-	f.check(t, "rejected present", "request 7", "submit", "request 7")
+	f.check(t, "rejected present", "request 7", "submit", "try 7")
 	f.submitSt = StatusOK
 
 	// The frame was submitted, so its error must not report a rollback.
@@ -246,5 +263,65 @@ func TestDX12SyncPresentFailures(t *testing.T) {
 	}
 	if errors.Is(f.present(), ErrClosed) {
 		t.Fatal("present after the loss: closed")
+	}
+}
+
+// A hook that the driver refuses is dropped, and the driver is told of the others again before each
+// submission that might start their frame, as the present before might have consumed the request.
+func TestDX12SyncPresentRefusedHooks(t *testing.T) {
+	f := newFakeDX12(t)
+	s := &Surface{g: f.g, id: 7}
+	f.refuse = true
+	if s.SyncNextPresent(func() { t.Error("a refused hook ran") }) {
+		t.Fatal("SyncNextPresent for a started frame = true, want false")
+	}
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "present after a refused hook", "submit")
+
+	f.refuse = false
+	f.onSubmit = func() { f.hook(t, s, "a") } // its present consumes the request
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "present that a hook came too late for", "submit", "try 7", "finish")
+	f.requested, f.events = false, nil
+	if err := f.g.submitCurrent(FlushIntermediate); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "intermediate flush", "request 7", "submit")
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "next present", "request 7", "submit", "a", "finish")
+}
+
+// A failed commit that the driver reports is the present's error, but not one of the frame.
+func TestDX12ReportsFailedCompositionCommit(t *testing.T) {
+	f := newFakeDX12(t)
+	s := &Surface{g: f.g, id: 7}
+	const message = "commit failed (0x80004005)"
+	f.commitErr = message
+	for _, hooked := range []bool{false, true} {
+		want := []string{"submit"}
+		if hooked {
+			f.hook(t, s, "a")
+			want = []string{"request 7", "submit", "a", "finish"}
+		}
+		err := f.present()
+		if err == nil || !strings.Contains(err.Error(), message) || rolledBack(err) || deviceLost(err) {
+			t.Fatalf("hooked %t: present = %v, want an error with %q without rollback or device loss", hooked, err, message)
+		}
+		f.check(t, "present with a failed commit", want...)
+	}
+	f.finishSt = StatusErrDeviceLost
+	f.hook(t, s, "b")
+	if err := f.present(); !deviceLost(err) || !strings.Contains(err.Error(), message) {
+		t.Fatalf("present = %v, want both the device loss and %q", err, message)
+	}
+	f.finishSt, f.commitErr = StatusOK, ""
+	if err := f.present(); err != nil {
+		t.Fatal(err)
 	}
 }

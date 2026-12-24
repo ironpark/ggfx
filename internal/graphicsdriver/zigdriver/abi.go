@@ -147,6 +147,7 @@ const (
 const (
 	ResultFlagOccluded               uint32 = 1 << 0
 	ResultFlagNeedsMainThreadPresent uint32 = 1 << 1
+	ResultFlagCompositionFailed      uint32 = 1 << 2
 )
 
 // ShaderDesc.Flags bits.
