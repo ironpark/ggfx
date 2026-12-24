@@ -75,6 +75,15 @@ func (i *_IDCompositionDevice) Commit() error {
 	return nil
 }
 
+// WaitForCommitCompletion waits until the compositor has processed the last commit.
+func (i *_IDCompositionDevice) WaitForCommitCompletion() error {
+	r, _, _ := syscall.Syscall(i.vtbl.WaitForCommitCompletion, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionDevice::WaitForCommitCompletion failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
 func (i *_IDCompositionDevice) CreateTargetForHwnd(hwnd windows.HWND, topmost bool) (*_IDCompositionTarget, error) {
 	var t uintptr
 	if topmost {

@@ -17,12 +17,14 @@ package directx
 import (
 	"errors"
 	"fmt"
+	"image"
 	"os"
 	"runtime"
 	"slices"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -37,6 +39,9 @@ const fakeE_NOINTERFACE = 0x80004002
 // on, in the order of their creation.
 type fakeComposition struct {
 	events []string
+
+	// syncIntervals are the sync intervals of the presents since the test last reset them.
+	syncIntervals []uintptr
 
 	chains   []*_IDXGISwapChain
 	releases map[uintptr]int
@@ -103,12 +108,17 @@ func initFakeCompositionVtbls() {
 			e = "test " + f().name(this)
 		}
 		f().events = append(f().events, e)
+		f().syncIntervals = append(f().syncIntervals, syncInterval)
 		return f().presentHR
 	})
 
 	fakeDCompDeviceVtbl.Commit = syscall.NewCallback(func(this uintptr) uintptr {
 		f().events = append(f().events, "commit")
 		return f().commitHR
+	})
+	fakeDCompDeviceVtbl.WaitForCommitCompletion = syscall.NewCallback(func(this uintptr) uintptr {
+		f().events = append(f().events, "wait commit")
+		return 0
 	})
 	fakeDCompContentVtbl.SetContent = syscall.NewCallback(func(this, content uintptr) uintptr {
 		f().events = append(f().events, "content "+f().name(content))
@@ -139,8 +149,65 @@ func newFakeCompositionSwapChain(t *testing.T) (*swapChain, *fakeComposition) {
 	return s, f
 }
 
+// present ends a frame as the drivers do.
 func (f *fakeComposition) present(s *swapChain) error {
-	return s.infra.present([]*swapChain{s}, nil, f.wait)
+	return f.presentAll(s.infra, s)
+}
+
+func (f *fakeComposition) presentAll(g *graphicsInfra, swapChains ...*swapChain) error {
+	g.hooks.beginPresent()
+	err := g.present(swapChains, nil, f.wait)
+	return errors.Join(err, g.hooks.endPresent())
+}
+
+// drawAndPresent draws and presents a frame as the drivers do.
+func (f *fakeComposition) drawAndPresent(t *testing.T, s *swapChain) error {
+	t.Helper()
+	if s.detachRequested() {
+		if err := s.detach(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f.present(s)
+}
+
+// newFakeHookedSwapChain returns a swap chain that the window shows already, with a spare one, and the
+// host's side of it. The hooks run on another goroutine, like those on a main thread, so that a lock
+// held around them would block forever.
+func newFakeHookedSwapChain(t *testing.T) (*swapChain, *compositionHost, *fakeComposition) {
+	t.Helper()
+	s, f := newFakeCompositionSwapChain(t)
+	s.infra.hooks.setRunner(func(fn func()) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			panic("a hook of SyncNextPresent is blocked")
+		}
+	})
+	if err := f.present(s); err != nil {
+		t.Fatal(err)
+	}
+	s.spare = f.newSwapChain()
+	f.take()
+	return s, &compositionHost{tree: s.tree, hooks: &s.infra.hooks}, f
+}
+
+// hook returns a hook that moves an underlay as a host does: it commits by itself.
+func (f *fakeComposition) hook(t *testing.T, h *compositionHost, name string) func() {
+	return func() {
+		f.events = append(f.events, name)
+		if !h.SupportsUnderlay() {
+			t.Error("SupportsUnderlay is false in the hook")
+		}
+		if err := h.CommitDComp(); err != nil {
+			t.Errorf("CommitDComp in the hook: %v", err)
+		}
+	}
 }
 
 func checkEvents(t *testing.T, what string, got []string, want ...string) {
@@ -323,6 +390,192 @@ func TestCompositionCommitsResizeAfterPresent(t *testing.T) {
 	checkEvents(t, "presents", f.take(), "present sc0", "commit", "present sc0")
 }
 
+// A frame with a hook must show together with what the hook changed: the frame goes to a swap chain
+// that is not shown, and one commit after the hook shows both. The host's commit in the hook must not
+// show the change alone.
+func TestSyncNextPresentShowsFrameAndHookInOneCommit(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	// The two swap chains take turns. A frame without a hook stays in the shown one.
+	for i, want := range [][]string{
+		{"wait commit", "present sc1", "wait", "hook a", "hook b", "content sc1", "commit"},
+		{"wait commit", "present sc0", "wait", "hook a", "hook b", "content sc0", "commit"},
+		{"present sc0"},
+		{"wait commit", "present sc1", "wait", "hook a", "hook b", "content sc1", "commit"},
+	} {
+		f.syncIntervals = nil
+		if i != 2 {
+			for _, name := range []string{"hook a", "hook b"} {
+				if !h.SyncNextPresent(f.hook(t, h, name)) {
+					t.Fatal("SyncNextPresent = false, want true")
+				}
+			}
+		}
+		if err := f.drawAndPresent(t, s); err != nil {
+			t.Fatal(err)
+		}
+		checkEvents(t, fmt.Sprintf("frame %d", i), f.take(), want...)
+		// The wait for the commit takes the place of the one for the vertical blank.
+		wantInterval := uintptr(0)
+		if i == 2 {
+			wantInterval = 1
+		}
+		if !slices.Equal(f.syncIntervals, []uintptr{wantInterval}) {
+			t.Errorf("frame %d: sync intervals %v, want [%d]", i, f.syncIntervals, wantInterval)
+		}
+	}
+	if len(f.releases) != 0 {
+		t.Errorf("swap chains were released: %v", f.releases)
+	}
+
+	// The host commits by itself again after the present.
+	if err := h.CommitDComp(); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "the host's commit", f.take(), "commit")
+}
+
+// The frame might have been drawn to the shown swap chain before its hook was registered. The present
+// must then come after the hook, right before the commit.
+func TestSyncNextPresentAfterTheFirstDraw(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := f.present(s); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "present", f.take(), "wait commit", "wait", "hook", "present sc0", "commit")
+}
+
+// The hook must run, and what it changed must be committed, even if there is no frame to show.
+func TestSyncNextPresentRunsHookWithoutFrame(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	f.presentHR = fakeE_FAIL
+	if err := f.drawAndPresent(t, s); err == nil {
+		t.Error("present succeeded, want the injected Present failure")
+	}
+	checkEvents(t, "failed present", f.take(), "wait commit", "present sc1", "wait", "hook", "commit")
+	f.presentHR = 0
+
+	// The next frame shows the swap chain.
+	if err := f.drawAndPresent(t, s); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "present after a failed one", f.take(), "present sc1", "wait", "content sc1", "commit")
+
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	f.waitErr = errors.New("injected wait failure")
+	if err := f.drawAndPresent(t, s); !errors.Is(err, f.waitErr) {
+		t.Errorf("present returned %v, want the injected wait failure", err)
+	}
+	checkEvents(t, "failed wait", f.take(), "wait commit", "present sc0", "wait", "hook", "commit")
+	f.waitErr = nil
+
+	// The surface is not drawn.
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := f.presentAll(s.infra); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "no draw", f.take(), "hook", "commit")
+}
+
+// The host was told that its commit in the hook succeeded, so the present must report a failure of
+// the one that stands for it, and the next one must try again.
+func TestSyncNextPresentReportsFailedCommit(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	for _, tc := range []struct {
+		what         string
+		frame        func() error
+		failed, next []string
+	}{
+		{"detached", func() error { return f.drawAndPresent(t, s) },
+			[]string{"wait commit", "present sc1", "wait", "hook", "content sc1", "commit", "content sc0"},
+			[]string{"present sc1", "wait", "content sc1", "commit"}},
+		{"shown", func() error { return f.present(s) },
+			[]string{"wait commit", "wait", "hook", "present sc1", "commit"},
+			[]string{"present sc1", "commit"}},
+	} {
+		h.SyncNextPresent(f.hook(t, h, "hook"))
+		f.commitHR = fakeE_FAIL
+		if err := tc.frame(); err == nil {
+			t.Errorf("%s: present succeeded, want the injected Commit failure", tc.what)
+		}
+		checkEvents(t, tc.what+": failed commit", f.take(), tc.failed...)
+		f.commitHR = 0
+		if err := f.present(s); err != nil {
+			t.Fatal(err)
+		}
+		checkEvents(t, tc.what+": next frame", f.take(), tc.next...)
+	}
+}
+
+func TestSyncNextPresentAcceptsAndDropsHooks(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	if h.SyncNextPresent(nil) {
+		t.Error("SyncNextPresent(nil) = true, want false")
+	}
+	if (&compositionHost{hooks: h.hooks}).SyncNextPresent(func() {}) {
+		t.Error("SyncNextPresent without a DirectComposition tree = true, want false")
+	}
+
+	// A hook registered in a hook is for the next present.
+	h.SyncNextPresent(func() { h.SyncNextPresent(f.hook(t, h, "nested")) })
+	if err := f.drawAndPresent(t, s); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "present", f.take(), "wait commit", "present sc1", "wait", "content sc1", "commit")
+	if err := f.drawAndPresent(t, s); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "next present", f.take(), "wait commit", "present sc0", "wait", "nested", "content sc0", "commit")
+
+	// The hooks of a disposed surface are dropped, and only its.
+	other := &compositionHost{tree: &dcompTree{device: h.tree.device, content: h.tree.content}, hooks: h.hooks}
+	other.SyncNextPresent(f.hook(t, other, "other"))
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	h.hooks.drop(h.tree)
+	if err := f.presentAll(s.infra); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "present after a disposal", f.take(), "other", "commit")
+
+	// Without a main thread there is nowhere to run a hook.
+	h.hooks.setRunner(nil)
+	if h.SyncNextPresent(func() {}) {
+		t.Error("SyncNextPresent without a main-thread runner = true, want false")
+	}
+}
+
+// A swap chain kept from before a reallocation has the wrong size or alpha mode for the next frame.
+func TestSyncNextPresentDropsUnfitSpareSwapChain(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	sc0, sc1 := f.chains[0], f.chains[1]
+	if err := s.resize(2000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	if s.spare != nil || f.releases[uintptr(unsafe.Pointer(sc1))] != 1 {
+		t.Error("the spare swap chain was kept over a resize")
+	}
+
+	// Neither is the shown one kept, if the detached one is resized before its present.
+	s.spare = f.newSwapChain()
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := s.detach(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.resize(3000, 1000); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	if err := f.present(s); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "present", f.take(), "wait commit", "present sc2", "wait", "hook", "content sc2", "commit")
+	if s.spare != nil || f.releases[uintptr(unsafe.Pointer(sc0))] != 1 {
+		t.Error("the replaced swap chain was kept for frames of another size")
+	}
+}
+
 // graphics12 must wait for the command queue between the present and the commit.
 func TestGraphics12WaitsForNewSwapChainBeforeAttaching(t *testing.T) {
 	g, _ := newFakeGraphics12(t)
@@ -417,6 +670,13 @@ func TestSetOpaqueReplacesSwapChainWithRealDevice(t *testing.T) {
 				}
 			}()
 
+			chain := func() *swapChain {
+				if s, ok := surface.(*surface11); ok {
+					return s.swapChain
+				}
+				return surface.(*surface12).swapChain
+			}
+
 			// frame presents a width x height frame. replaced reports whether the swap chain must be
 			// a new one in the frame.
 			frame := func(width, height int, newScreen, replaced bool) {
@@ -441,6 +701,27 @@ func TestSetOpaqueReplacesSwapChainWithRealDevice(t *testing.T) {
 				}
 				if err != nil {
 					t.Fatal(err)
+				}
+				// The frame must be drawn to the swap chain that is presented.
+				var target, buffer unsafe.Pointer
+				switch s := surface.(type) {
+				case *surface11:
+					target = unsafe.Pointer(s.screenImage.texture)
+					buffer, err = sc.getBuffer(0, &_IID_ID3D11Texture2D)
+				case *surface12:
+					target = unsafe.Pointer(s.renderTargets[s.backBufferIndex])
+					var i int
+					if i, err = sc.currentBackBufferIndex(); err != nil {
+						t.Fatal(err)
+					}
+					buffer, err = sc.getBuffer(uint32(i), &_IID_ID3D12Resource)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				(*_ID3D12Resource)(buffer).Release() // Any kind of buffer is an IUnknown.
+				if target != buffer {
+					t.Error("the screen is not the current back buffer of the swap chain")
 				}
 				if sc.attachPending != replaced {
 					t.Errorf("before the present: attachPending = %t, want %t", sc.attachPending, replaced)
@@ -478,6 +759,87 @@ func TestSetOpaqueReplacesSwapChainWithRealDevice(t *testing.T) {
 			}
 			u.SetOpaque(false)
 			frame(320, 240, false, true)
+
+			// Hooks run once each, on the frame drawn after they are registered. The frame is in
+			// another swap chain, whatever else changes with it.
+			if u.SyncNextPresent(func() {}) {
+				t.Error("SyncNextPresent without a main-thread runner = true, want false")
+			}
+			g.(graphicsdriver.MainThreadRunner).SetMainThreadRunner(func(f func()) { f() })
+			d := surface.(graphicsdriver.DCompSurface)
+			visual, err := d.CreateUnderlayVisual()
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ran, registered int
+			hook := func() {
+				t.Helper()
+				registered++
+				if !u.SyncNextPresent(func() {
+					ran++
+					r := image.Rect(ran, ran, ran+100, ran+100)
+					if err := d.SetUnderlayVisualBounds(visual, r, r, true); err != nil {
+						t.Error(err)
+					}
+					if err := d.CommitDComp(); err != nil {
+						t.Error(err)
+					}
+				}) {
+					t.Fatal("SyncNextPresent = false, want true")
+				}
+			}
+			// bufferRefs returns the number of references to a buffer of the current swap chain.
+			bufferRefs := func() uint32 {
+				t.Helper()
+				iid := &_IID_ID3D11Texture2D
+				if version == "12" {
+					iid = &_IID_ID3D12Resource
+				}
+				b, err := chain().getBuffer(0, iid)
+				if err != nil {
+					t.Fatal(err)
+				}
+				// Both kinds of buffers are IUnknown.
+				return (*_ID3D12Resource)(b).Release()
+			}
+			refs := map[*_IDXGISwapChain]uint32{}
+			for i := range 20 {
+				hook()
+				switch i {
+				case 5:
+					u.SetOpaque(true)
+				case 10:
+					if chain().spare == nil {
+						t.Error("no spare swap chain after frames with a hook")
+					}
+					if err := g.(interface{ Trim() error }).Trim(); err != nil {
+						t.Fatal(err)
+					}
+					if chain().spare != nil {
+						t.Error("Trim kept the spare swap chain")
+					}
+				}
+				frame(320+i/15*3000, 240, i == 15, true)
+				if ran != registered {
+					t.Fatalf("frame %d: %d hooks ran, want %d", i, ran, registered)
+				}
+				if i%4 == 0 {
+					frame(320, 240, false, false)
+				}
+				// The last frames alternate between the same two swap chains.
+				if i < 16 {
+					continue
+				}
+				if n, ok := refs[chain().swapChain]; ok && bufferRefs() != n {
+					t.Errorf("frame %d: %d references to the back buffer, want %d as before", i, bufferRefs(), n)
+				}
+				refs[chain().swapChain] = bufferRefs()
+			}
+			if len(refs) != 2 {
+				t.Errorf("the last frames used %d swap chains, want 2", len(refs))
+			}
+			// ResizeBuffers needs all the references to the buffers released.
+			frame(6000, 1200, true, false)
 		})
 	}
 }

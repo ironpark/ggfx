@@ -29,7 +29,8 @@ import (
 // and any backend implementation (Go or native/Zig).
 
 // MainThreadRunner is an optional capability for drivers that need to dispatch
-// UI/layer mutations onto the OS main thread synchronously (e.g. Metal during live resize).
+// UI/layer mutations onto the OS main thread synchronously (e.g. Metal during live resize, and
+// the hooks of UnderlaySurface.SyncNextPresent).
 type MainThreadRunner interface {
 	SetMainThreadRunner(func(func()))
 }
@@ -212,8 +213,8 @@ type LoopedSurface interface {
 // synchronize a one-shot main-thread hook into the surface's next presentation transaction.
 //
 // SupportsUnderlay reports only the opacity part. SyncNextPresent reports per call whether
-// the hook was accepted: Metal accepts it, DirectComposition never does (its underlay visuals
-// are driven through DCompSurface instead).
+// the hook was accepted: Metal and the Go DirectX drivers' DirectComposition surfaces accept it
+// if there is a main-thread runner, the Zig DirectX 12 driver never does.
 type UnderlaySurface interface {
 	SupportsUnderlay() bool
 	SetOpaque(opaque bool)
@@ -222,7 +223,8 @@ type UnderlaySurface interface {
 
 // DCompSurface is an optional capability for a Windows DirectComposition surface that exposes
 // its IDCompositionDevice and manages underlay IDCompositionVisual nodes inserted below the
-// swapchain visual in the surface's root visual tree.
+// swapchain visual in the surface's root visual tree. In a hook of
+// UnderlaySurface.SyncNextPresent, CommitDComp leaves the commit to the driver.
 type DCompSurface interface {
 	DCompDevice() uintptr
 	CreateUnderlayVisual() (uintptr, error)

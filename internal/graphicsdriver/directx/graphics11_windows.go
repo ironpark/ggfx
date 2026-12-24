@@ -15,6 +15,7 @@
 package directx
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"runtime"
@@ -109,7 +110,10 @@ type graphics11 struct {
 	closed bool
 }
 
-var _ graphicsdriver.Graphics = (*graphics11)(nil)
+var (
+	_ graphicsdriver.Graphics         = (*graphics11)(nil)
+	_ graphicsdriver.MainThreadRunner = (*graphics11)(nil)
+)
 
 // drawState11 is the pipeline state the last draw bound, so that a draw sets only what changed, as
 // the Metal driver's rceState does. The device context holds a reference to each bound object, so a
@@ -332,6 +336,9 @@ func (g *graphics11) Trim() error {
 	g.state = drawState11{}
 
 	for _, s := range g.surfaces {
+		if s.swapChain != nil {
+			s.swapChain.releaseSpare()
+		}
 		if s.swapChain != nil && s.screenImage != nil {
 			s.swapChain.requestShrinkIfOversized(s.screenImage.width, s.screenImage.height)
 		}
@@ -476,6 +483,17 @@ func (g *graphics11) beginSurfaceDraw(s *surface11) error {
 		}
 		s.screenImage.texture = (*_ID3D11Texture2D)(t)
 		s.swapChain.shrinkRequested = false
+	} else if s.swapChain.detachRequested() && s.swapChain.detach() == nil {
+		// If no other swap chain can be created, the frame is drawn to the shown one all the same,
+		// and its present comes as close to the hook as possible.
+		s.screenImage.disposeBuffers()
+		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+		g.state = drawState11{}
+		t, err := s.swapChain.getBuffer(0, &_IID_ID3D11Texture2D)
+		if err != nil {
+			return err
+		}
+		s.screenImage.texture = (*_ID3D11Texture2D)(t)
 	}
 	s.drawn = true
 	return nil
@@ -490,10 +508,23 @@ func (g *graphics11) IsOccluded() bool {
 	return g.graphicsInfra.occluded.Load()
 }
 
-func (g *graphics11) End(mode graphicsdriver.FlushMode) error {
+// SetMainThreadRunner implements graphicsdriver.MainThreadRunner. f runs the hooks of
+// SyncNextPresent.
+func (g *graphics11) SetMainThreadRunner(f func(func())) {
+	g.graphicsInfra.hooks.setRunner(f)
+}
+
+func (g *graphics11) End(mode graphicsdriver.FlushMode) (ferr error) {
 	if mode != graphicsdriver.FlushModePresent {
 		return nil
 	}
+
+	g.graphicsInfra.hooks.beginPresent()
+	defer func() {
+		if err := g.graphicsInfra.hooks.endPresent(); err != nil {
+			ferr = errors.Join(ferr, err)
+		}
+	}()
 
 	// Present every surface drawn since the previous present. A surface that was not drawn keeps
 	// showing its previous frame.
@@ -535,7 +566,7 @@ func (g *graphics11) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphics
 		return nil, err
 	}
 	return &surface11{
-		compositionHost: compositionHost{tree: tree},
+		compositionHost: compositionHost{tree: tree, hooks: &g.graphicsInfra.hooks},
 		graphics:        g,
 		window:          w,
 	}, nil
@@ -569,9 +600,7 @@ func (s *surface11) Dispose() {
 		s.swapChain = nil
 		g.deviceContext.Flush()
 	}
-	if s.tree != nil {
-		s.tree.release()
-	}
+	s.releaseTree()
 	s.drawn = false
 }
 

@@ -222,6 +222,9 @@ type graphicsInfra struct {
 	// occluded is updated on the rendering thread and read on the goroutine running the game loop.
 	occluded atomic.Bool
 
+	// hooks are the hooks registered with the surfaces' SyncNextPresent.
+	hooks syncHooks
+
 	cleanup runtime.Cleanup
 }
 
@@ -342,6 +345,15 @@ type swapChain struct {
 	// previous is the swap chain that tree's visual still shows while attachPending, which swapChain
 	// replaces. It is nil if the visual shows nothing yet.
 	previous *_IDXGISwapChain
+
+	// reusePrevious reports whether previous has the size and the alpha mode of swapChain, so that it
+	// becomes spare once it is replaced.
+	reusePrevious bool
+
+	// spare is a swap chain like swapChain that no visual shows, for the next frame with a hook of
+	// SyncNextPresent (see detach). It is nil until the second such frame, and after Trim or a
+	// reallocation. The GPU does not use its buffers.
+	spare *_IDXGISwapChain
 
 	// commitPending reports whether the back buffers were resized since the last commit of tree. The
 	// commit waits for the present, so that it does not show what the host changed in the tree
@@ -473,6 +485,7 @@ func (s *swapChain) release() {
 		s.swapChain = nil
 	}
 	s.releasePrevious()
+	s.releaseSpare()
 	s.attachPending = false
 	s.commitPending = false
 	s.tree = nil
@@ -482,6 +495,14 @@ func (s *swapChain) releasePrevious() {
 	if s.previous != nil {
 		s.previous.Release()
 		s.previous = nil
+	}
+}
+
+// releaseSpare releases the swap chain kept for the next frame with a hook.
+func (s *swapChain) releaseSpare() {
+	if s.spare != nil {
+		s.spare.Release()
+		s.spare = nil
 	}
 }
 
@@ -587,11 +608,37 @@ func (s *swapChain) setCompositionSwapChain(swapChain *_IDXGISwapChain, transpar
 	s.swapChain = swapChain
 	s.querySwapChain4()
 	s.transparent = transparent
+	s.reusePrevious = false
 	s.attachPending = true
 	s.commitPending = false
 	// Whether the replaced swap chain was visible says nothing about the new one, whose first
 	// present must not be a mere test, as it is what makes the new one ready to attach.
 	s.occluded = false
+}
+
+// detachRequested reports whether the next frame must be drawn to a swap chain that tree's visual does
+// not show, as a hook of SyncNextPresent waits for the frame, but the current swap chain is shown.
+func (s *swapChain) detachRequested() bool {
+	return s.tree != nil && !s.attachPending && s.infra.hooks.queuedFor(s.tree)
+}
+
+// detach makes a swap chain like the current one, but which tree's visual does not show, the one to
+// draw to. The visual keeps showing the current one until the frame's present. The caller must
+// release all the references to the current back buffers and get the new ones; the GPU might still
+// use the current ones.
+func (s *swapChain) detach() error {
+	sc := s.spare
+	s.spare = nil
+	if sc == nil {
+		var err error
+		sc, err = s.infra.createCompositionSwapChain(s.bufferWidth, s.bufferHeight, s.device, s.transparent)
+		if err != nil {
+			return err
+		}
+	}
+	s.setCompositionSwapChain(sc, s.transparent)
+	s.reusePrevious = true
+	return nil
 }
 
 // alphaModeChangeRequested reports whether the host asked, with SetOpaque, for the other alpha mode
@@ -633,7 +680,7 @@ func (s *swapChain) canReuseBuffers(width, height int) bool {
 }
 
 // resize reallocates the back buffers. A composition swap chain whose alpha mode the host changed
-// is created anew in that mode instead; the visual keeps showing the current one until the new one's
+// is created anew in that mode instead, and so is one that must be detached (see detachRequested); the visual keeps showing the current one until the new one's
 // first present. The caller must release all the references to the current back buffers and make sure
 // that the GPU no longer uses them.
 func (s *swapChain) resize(width, height int) error {
@@ -649,7 +696,11 @@ func (s *swapChain) resize(width, height int) error {
 		bufferHeight = alignSwapChainBufferSize(max(height, s.bufferHeight))
 	}
 
-	if s.alphaModeChangeRequested() {
+	// Neither the spare swap chain nor the shown one fits the new buffers.
+	s.releaseSpare()
+	s.reusePrevious = false
+
+	if s.alphaModeChangeRequested() || s.detachRequested() {
 		// The alpha mode of a swap chain is fixed at its creation.
 		transparent := s.tree.transparent.Load()
 		sc, err := s.infra.createCompositionSwapChain(bufferWidth, bufferHeight, s.device, transparent)
@@ -694,6 +745,10 @@ func (s *swapChain) commitComposition() error {
 		}
 		s.attachPending = false
 		s.commitPending = false
+		if s.reusePrevious {
+			s.spare, s.previous = s.previous, nil
+			s.reusePrevious = false
+		}
 		s.releasePrevious()
 		return nil
 	}
@@ -759,18 +814,27 @@ func (s *swapChain) getBuffer(buffer uint32, riid *windows.GUID) (unsafe.Pointer
 // would wait for one vertical blank per window and divide the frame rate by the number of windows.
 // A flip model swap chain presented with the sync interval 0 still does not tear without
 // DXGI_PRESENT_ALLOW_TEARING: the compositor shows its latest frame at the next vertical blank.
+//
+// A swap chain with a hook of SyncNextPresent is presented with the sync interval 0, and waits for the
+// compositor to process the last commit instead, which comes once per vertical blank too. By then, the
+// compositor has also let go of the swap chain that the commit replaced, which this frame might
+// present again. The frame is normally in a detached swap chain, so nothing shows until the commit
+// after the hook. If the hook came only after the frame's first draw, the swap chain is the shown one.
+// Its present and its commit are then done back to back, after the hook, which can still fall on
+// different vertical blanks, if rarely.
 func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int) error, waitForGPU func() error) error {
 	occluded := true
 	var waited bool
-	var attach bool
+	var needsGPU bool
 	var errs []error
-	for i, s := range swapChains {
+
+	present := func(i int, waitForVsync bool) {
+		s := swapChains[i]
 		wasOccluded := s.occluded
-		s.attachReady = false
-		visible, err := s.present(!waited)
+		visible, err := s.present(waitForVsync)
 		if err != nil {
 			errs = append(errs, err)
-			continue
+			return
 		}
 		if onPresented != nil {
 			if err := onPresented(i); err != nil {
@@ -782,24 +846,60 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 		}
 		// An occluded swap chain is only tested and does not wait, so the next one takes the wait.
 		if !wasOccluded {
-			waited = true
-			if s.attachPending {
-				s.attachReady = true
-				attach = true
+			if waitForVsync {
+				waited = true
+			}
+			s.attachReady = s.attachPending
+		}
+	}
+
+	for i, s := range swapChains {
+		s.attachReady = false
+		hooked := g.hooks.presentingFor(s.tree)
+		if hooked {
+			if err := s.tree.waitForCommit(); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if !hooked || s.attachPending {
+			present(i, !hooked && !waited)
+		}
+		if hooked || s.attachReady {
+			needsGPU = true
+		}
+	}
+
+	if needsGPU {
+		if err := waitForGPU(); err != nil {
+			errs = append(errs, err)
+			// The frames might be unfinished, so show none of the new swap chains.
+			for _, s := range swapChains {
+				s.attachReady = false
 			}
 		}
 	}
-	g.occluded.Store(occluded)
 
-	if attach {
-		if err := waitForGPU(); err != nil {
-			return errors.Join(append(errs, err)...)
+	for i, s := range swapChains {
+		if g.hooks.presentingFor(s.tree) {
+			g.hooks.run(s.tree)
+			if !s.attachPending {
+				present(i, false)
+			}
+			if !s.attachPending || !s.attachReady {
+				// Commit what the hooks changed, even if there is no frame to show with it.
+				if err := s.tree.commit(); err != nil {
+					s.commitPending = true
+					errs = append(errs, err)
+				} else {
+					s.commitPending = false
+				}
+				continue
+			}
 		}
-	}
-	for _, s := range swapChains {
 		if err := s.commitComposition(); err != nil {
 			errs = append(errs, err)
 		}
 	}
+	g.occluded.Store(occluded)
 	return errors.Join(errs...)
 }

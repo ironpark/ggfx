@@ -199,11 +199,8 @@ func (s *Surface) SupportsLoops() bool { return s.surface.SupportsLoops() }
 func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(loops) }
 
 // SupportsUnderlay reports whether s supports dynamic backing opacity (SetOpaque)
-// for hole-punch native child views. It does not promise SyncNextPresent: on
-// Metal, SyncNextPresent aligns a sibling view with the next present; on Windows
-// DirectComposition it always returns false, and underlay content is positioned
-// with CreateUnderlayVisual, SetUnderlayVisualBounds and CommitDComp instead.
-// Callers must check SyncNextPresent's result.
+// for hole-punch native child views. It does not promise SyncNextPresent, which the
+// Zig DirectX 12 driver does not support: callers must check SyncNextPresent's result.
 func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() }
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole
@@ -218,8 +215,19 @@ func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 // SyncNextPresent registers a one-shot hook fn to run on the main thread inside
 // s's next presentation transaction (e.g. aligning a sibling WKWebView frame with
 // the newly presented hole). Returns false, without running fn, when s does not
-// support synchronized underlay presentation; that includes every Windows
-// DirectComposition surface, even when SupportsUnderlay reports true.
+// support synchronized underlay presentation, or [Options.MainThread] is nil on
+// Windows.
+//
+// On Windows DirectComposition, what fn changes with SetUnderlayVisualBounds shows
+// together with the frame. The driver commits both at once after fn, so CommitDComp
+// does nothing in fn and returns nil; if the driver's commit fails, the frame's flush
+// returns the error. fn should be registered before the frame first draws to s. If it
+// comes later, the frame and the change can still, if rarely, show one refresh apart.
+// Only the visual's position and clip are in step: a WebView2 whose size changes draws
+// its content anew in another process, which can take longer.
+//
+// If s is not drawn in the frame, or its present fails, fn runs all the same, at the end
+// of the next present of any surface. It is dropped if s is disposed first.
 func (s *Surface) SyncNextPresent(fn func()) bool { return s.surface.SyncNextPresent(fn) }
 
 // DCompDevice returns the Windows DirectComposition IDCompositionDevice pointer backing s,
@@ -264,7 +272,8 @@ func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
 // CommitDComp commits pending DirectComposition mutations on s's IDCompositionDevice.
 // Returns errors.ErrUnsupported on non-DComp drivers. The driver also commits that device
 // when it creates, resizes or recreates s's swapchain, which publishes uncommitted changes
-// early, so changes that must appear together should be made back to back and committed at once.
+// early, so changes that must appear together should be made back to back and committed at once,
+// or in a hook of SyncNextPresent, where the driver commits them with the frame.
 func (s *Surface) CommitDComp() error {
 	if s == nil {
 		return errors.ErrUnsupported

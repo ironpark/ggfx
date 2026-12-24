@@ -50,6 +50,10 @@ type dcompTree struct {
 	content   *_IDCompositionVisual
 	underlays []*_IDCompositionVisual
 
+	// batch is set while a present runs the hooks of SyncNextPresent. The host's commits do nothing
+	// meanwhile, as the driver commits what the hooks changed together with the frame.
+	batch bool
+
 	// transparent is the alpha mode the host asked for with SetOpaque: false (the default) presents
 	// the swap chain opaque, ignoring its alpha, and true premultiplied, so the underlays show where
 	// the screen is transparent. The swap chain picks it up at the next draw to its screen.
@@ -137,6 +141,7 @@ func (t *dcompTree) release() {
 func (t *dcompTree) setSwapChain(swapChain, previous *_IDXGISwapChain) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.batch = false
 	if t.device == nil {
 		return errors.New("directx: the DirectComposition tree is released")
 	}
@@ -149,13 +154,139 @@ func (t *dcompTree) setSwapChain(swapChain, previous *_IDXGISwapChain) error {
 	return nil
 }
 
+// commit commits the tree for the driver, including what a batch changed, which it ends.
 func (t *dcompTree) commit() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	t.batch = false
 	if t.device == nil {
 		return errors.New("directx: the DirectComposition tree is released")
 	}
 	return t.device.Commit()
+}
+
+// beginBatch holds back the host's commits until the driver's next setSwapChain or commit.
+func (t *dcompTree) beginBatch() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.batch = true
+}
+
+// waitForCommit waits until the compositor has processed the last commit. It does not hold mu
+// meanwhile, for the host not to wait along. Only the rendering thread, which also releases the
+// tree, may call it.
+func (t *dcompTree) waitForCommit() error {
+	t.mu.Lock()
+	d := t.device
+	t.mu.Unlock()
+	if d == nil {
+		return nil
+	}
+	return d.WaitForCommitCompletion()
+}
+
+// syncHooks holds the hooks registered with SyncNextPresent until the present that runs them.
+type syncHooks struct {
+	mu sync.Mutex
+
+	// runOnMainThread runs a function on the main thread and returns after it ran. It is nil if the
+	// host has no such function, and then no hook is accepted.
+	runOnMainThread func(func())
+
+	// queued are the hooks in the order of their registration.
+	queued []syncHook
+
+	// presenting are the hooks that the present in progress has not run yet. A hook registered
+	// while it runs them is for the next present. Only the rendering thread uses it.
+	presenting []syncHook
+}
+
+type syncHook struct {
+	tree *dcompTree
+	fn   func()
+}
+
+func (h *syncHooks) setRunner(run func(func())) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.runOnMainThread = run
+}
+
+func (h *syncHooks) add(tree *dcompTree, fn func()) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.runOnMainThread == nil {
+		return false
+	}
+	h.queued = append(h.queued, syncHook{tree: tree, fn: fn})
+	return true
+}
+
+// queuedFor reports whether the next present runs a hook for tree.
+func (h *syncHooks) queuedFor(tree *dcompTree) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.ContainsFunc(h.queued, func(s syncHook) bool { return s.tree == tree })
+}
+
+// drop discards the hooks for tree, whose surface is disposed.
+func (h *syncHooks) drop(tree *dcompTree) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.queued = slices.DeleteFunc(h.queued, func(s syncHook) bool { return s.tree == tree })
+}
+
+func (h *syncHooks) beginPresent() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.presenting = append(h.presenting, h.queued...)
+	clear(h.queued)
+	h.queued = h.queued[:0]
+}
+
+func (h *syncHooks) presentingFor(tree *dcompTree) bool {
+	return tree != nil && slices.ContainsFunc(h.presenting, func(s syncHook) bool { return s.tree == tree })
+}
+
+// run runs the hooks of the present in progress for tree on the main thread, and leaves tree's batch
+// open: the caller must call tree's setSwapChain or commit. The hooks call into the tree, so neither
+// its lock nor h's is held meanwhile.
+func (h *syncHooks) run(tree *dcompTree) {
+	var fns []func()
+	h.presenting = slices.DeleteFunc(h.presenting, func(s syncHook) bool {
+		if s.tree != tree {
+			return false
+		}
+		fns = append(fns, s.fn)
+		return true
+	})
+	h.mu.Lock()
+	runOnMainThread := h.runOnMainThread
+	h.mu.Unlock()
+
+	tree.beginBatch()
+	if runOnMainThread == nil {
+		return
+	}
+	runOnMainThread(func() {
+		for _, fn := range fns {
+			fn()
+		}
+	})
+}
+
+// endPresent runs the hooks that the present has not run, those of the surfaces that were not drawn
+// or whose frame failed before its present, and commits what they changed.
+func (h *syncHooks) endPresent() error {
+	var errs []error
+	for len(h.presenting) > 0 {
+		tree := h.presenting[0].tree
+		h.run(tree)
+		if err := tree.commit(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (t *dcompTree) findUnderlay(visual uintptr) int {
@@ -168,7 +299,8 @@ func (t *dcompTree) findUnderlay(visual uintptr) int {
 // (graphicsdriver.UnderlaySurface and graphicsdriver.DCompSurface). On a surface bound directly to
 // its window, tree is nil and the capabilities report unsupported.
 type compositionHost struct {
-	tree *dcompTree
+	tree  *dcompTree
+	hooks *syncHooks
 }
 
 var errNoDComp = errors.New("directx: the surface is not presented through DirectComposition")
@@ -192,9 +324,23 @@ func (h *compositionHost) SetOpaque(opaque bool) {
 }
 
 // SyncNextPresent implements graphicsdriver.UnderlaySurface. Presenting and committing the
-// DirectComposition tree are separate transactions, so it is never supported.
+// DirectComposition tree are separate transactions, so a frame with a hook is drawn to a swap chain
+// that no visual shows. The commit that shows it also shows what the hook changed in the tree (see
+// graphicsInfra.present).
 func (h *compositionHost) SyncNextPresent(fn func()) bool {
-	return false
+	if fn == nil || !h.SupportsUnderlay() {
+		return false
+	}
+	return h.hooks.add(h.tree, fn)
+}
+
+// releaseTree releases the tree and drops its hooks.
+func (h *compositionHost) releaseTree() {
+	if h.tree == nil {
+		return
+	}
+	h.hooks.drop(h.tree)
+	h.tree.release()
 }
 
 // DCompDevice implements graphicsdriver.DCompSurface.
@@ -278,12 +424,22 @@ func (h *compositionHost) RemoveUnderlayVisual(visual uintptr) {
 	v.Release()
 }
 
-// CommitDComp implements graphicsdriver.DCompSurface.
+// CommitDComp implements graphicsdriver.DCompSurface. In a hook of SyncNextPresent, it leaves the
+// commit to the driver, which reports a failure as the present's.
 func (h *compositionHost) CommitDComp() error {
 	if h.tree == nil {
 		return errNoDComp
 	}
-	return h.tree.commit()
+	t := h.tree
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.device == nil {
+		return errors.New("directx: the DirectComposition tree is released")
+	}
+	if t.batch {
+		return nil
+	}
+	return t.device.Commit()
 }
 
 // underlayLocalClip returns the clip rectangle, in the underlay visual's own coordinates, that shows

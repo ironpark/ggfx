@@ -94,7 +94,8 @@ type Options struct {
 	SingleThread bool
 
 	// MainThread runs a function on the OS main thread and returns when it has run. Metal sets
-	// its layer's properties through it while a window is resized by the user. Nil runs the
+	// its layer's properties through it while a window is resized by the user, and
+	// [Surface.SyncNextPresent] runs its hooks through it. Nil runs the
 	// function on the calling goroutine, which is right when the loop runs on the main thread.
 	//
 	// With a synchronous MainThread callback on macOS, pixel reads ([ggfx.Image.At],

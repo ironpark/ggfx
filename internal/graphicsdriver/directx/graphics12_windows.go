@@ -235,7 +235,10 @@ type graphics12 struct {
 	closed bool
 }
 
-var _ graphicsdriver.Graphics = (*graphics12)(nil)
+var (
+	_ graphicsdriver.Graphics         = (*graphics12)(nil)
+	_ graphicsdriver.MainThreadRunner = (*graphics12)(nil)
+)
 
 func newGraphics12(useWARP bool, useDebugLayer bool, useDRED bool, featureLevel _D3D_FEATURE_LEVEL) (*graphics12, error) {
 	g := &graphics12{}
@@ -533,6 +536,9 @@ func (g *graphics12) Trim() error {
 	g.prevBeginFrameIndex = -1
 
 	for _, s := range g.surfaces {
+		if s.swapChain != nil {
+			s.swapChain.releaseSpare()
+		}
 		if s.swapChain != nil && s.screenImage != nil {
 			s.swapChain.requestShrinkIfOversized(s.screenImage.width, s.screenImage.height)
 		}
@@ -812,7 +818,7 @@ func (g *graphics12) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphics
 		return nil, err
 	}
 	return &surface12{
-		compositionHost: compositionHost{tree: tree},
+		compositionHost: compositionHost{tree: tree, hooks: &g.graphicsInfra.hooks},
 		graphics:        g,
 		window:          w,
 	}, nil
@@ -831,11 +837,12 @@ func (s *surface12) Dispose() {
 	g := s.graphics
 	g.surfaces = slices.DeleteFunc(g.surfaces, func(t *surface12) bool { return t == s })
 	s.drawn = false
+	if s.tree != nil {
+		s.hooks.drop(s.tree)
+	}
 
 	if s.swapChain == nil && s.rtvDescriptorHeap == nil && s.renderTargets == [frameCount]*_ID3D12Resource{} {
-		if s.tree != nil {
-			s.tree.release()
-		}
+		s.releaseTree()
 		return
 	}
 
@@ -861,9 +868,7 @@ func (s *surface12) Dispose() {
 		s.swapChain.release()
 		s.swapChain = nil
 	}
-	if s.tree != nil {
-		s.tree.release()
-	}
+	s.releaseTree()
 }
 
 func (g *graphics12) updateSwapChain(s *surface12, width, height int) error {
@@ -1022,8 +1027,32 @@ func (g *graphics12) beginSurfaceDraw(s *surface12) error {
 		if err := g.resizeSwapChainDesktop(s, s.screenImage.width, s.screenImage.height); err != nil {
 			return err
 		}
+	} else if s.swapChain.detachRequested() && s.swapChain.detach() == nil {
+		// If no other swap chain can be created, the frame is drawn to the shown one all the same,
+		// and its present comes as close to the hook as possible.
+		if err := g.useDetachedSwapChain(s); err != nil {
+			return err
+		}
 	}
 	s.drawn = true
+	return nil
+}
+
+// useDetachedSwapChain makes the buffers of the swap chain that detach has just set the render targets
+// of s. The replaced swap chain keeps its own buffers alive for the frames in flight that use them.
+func (g *graphics12) useDetachedSwapChain(s *surface12) error {
+	s.releaseRenderTargets()
+	if err := g.createRenderTargetViewsDesktop(s); err != nil {
+		return err
+	}
+	idx, err := s.swapChain.currentBackBufferIndex()
+	if err != nil {
+		s.releaseRenderTargets()
+		return err
+	}
+	s.backBufferIndex = idx
+	// The buffers of a new swap chain, and those of one that was presented, are in the PRESENT state.
+	s.states = [frameCount]_D3D12_RESOURCE_STATES{}
 	return nil
 }
 
@@ -1097,8 +1126,23 @@ func (g *graphics12) IsOccluded() bool {
 	return g.graphicsInfra.occluded.Load()
 }
 
-func (g *graphics12) End(mode graphicsdriver.FlushMode) error {
+// SetMainThreadRunner implements graphicsdriver.MainThreadRunner. f runs the hooks of
+// SyncNextPresent.
+func (g *graphics12) SetMainThreadRunner(f func(func())) {
+	g.graphicsInfra.hooks.setRunner(f)
+}
+
+func (g *graphics12) End(mode graphicsdriver.FlushMode) (ferr error) {
 	// The swap chain might still be nil when Begin-End is invoked not by a frame (e.g., Image.At).
+
+	if mode == graphicsdriver.FlushModePresent {
+		g.graphicsInfra.hooks.beginPresent()
+		defer func() {
+			if err := g.graphicsInfra.hooks.endPresent(); err != nil {
+				ferr = errors.Join(ferr, err)
+			}
+		}()
+	}
 
 	if g.lost != nil {
 		return g.lost
