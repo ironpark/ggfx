@@ -21,6 +21,7 @@ import (
 	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -53,6 +54,14 @@ type dcompTree struct {
 	// batch is set while a present runs the hooks of SyncNextPresent. The host's commits do nothing
 	// meanwhile, as the driver commits what the hooks changed together with the frame.
 	batch bool
+
+	// awaiting reports whether waitForCommit has not waited yet for the last commit that showed a
+	// frame, made at committed. The compositor's last frame was at committedAfter before it, or that
+	// is 0 if unknown. stats is what the compositor last told. Only the rendering thread uses them.
+	awaiting       bool
+	committed      time.Time
+	committedAfter int64
+	stats          _DCOMPOSITION_FRAME_STATISTICS
 
 	// transparent is the alpha mode the host asked for with SetOpaque: false (the default) presents
 	// the swap chain opaque, ignoring its alpha, and true premultiplied, so the underlays show where
@@ -148,10 +157,40 @@ func (t *dcompTree) setSwapChain(swapChain, previous *_IDXGISwapChain) error {
 	if err := t.content.SetContent(unsafe.Pointer(swapChain)); err != nil {
 		return err
 	}
-	if err := t.device.Commit(); err != nil {
+	if err := t.commitFrameLocked(); err != nil {
 		return errors.Join(err, t.content.SetContent(unsafe.Pointer(previous)))
 	}
 	return nil
+}
+
+// commitFrame is commit for the next waitForCommit to wait for. The caller has presented a frame to
+// the shown swap chain: after a commit that changes nothing on the screen, the compositor might not
+// make a frame to wait for.
+func (t *dcompTree) commitFrame() error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.batch = false
+	if t.device == nil {
+		return errors.New("directx: the DirectComposition tree is released")
+	}
+	return t.commitFrameLocked()
+}
+
+func (t *dcompTree) commitFrameLocked() error {
+	after := t.lastFrameTime(t.device)
+	if err := t.device.Commit(); err != nil {
+		return err
+	}
+	t.awaiting, t.committed, t.committedAfter = true, time.Now(), after
+	return nil
+}
+
+// lastFrameTime returns the time of the compositor's last frame, or 0 if it does not tell.
+func (t *dcompTree) lastFrameTime(d *_IDCompositionDevice) int64 {
+	if err := d.GetFrameStatistics(&t.stats); err != nil {
+		return 0
+	}
+	return t.stats.lastFrameTime
 }
 
 // commit commits the tree for the driver, including what a batch changed, which it ends.
@@ -172,17 +211,39 @@ func (t *dcompTree) beginBatch() {
 	t.batch = true
 }
 
-// waitForCommit waits until the compositor has processed the last commit. It does not hold mu
-// meanwhile, for the host not to wait along. Only the rendering thread, which also releases the
-// tree, may call it.
+// commitWaitLimit is how long after a commit waitForCommit gives up. It is longer than a frame of any
+// usual display. Tests change it.
+var commitWaitLimit = 100 * time.Millisecond
+
+// waitForCommit waits until the compositor has processed the last commit that showed a frame, but no
+// longer than commitWaitLimit after it. The compositor might make no frames, such as while the
+// display is off.
+//
+// WaitForCommitCompletion has no time limit, and as long as it waits, it blocks the calls of all
+// threads into the device, so that waiting on another thread would not help. It is therefore only
+// called once the compositor has made a frame since the commit. Then it mostly returns at once, and
+// otherwise after the next frame.
+//
+// It does not hold mu meanwhile. Only the rendering thread, which also releases the tree, may call it.
 func (t *dcompTree) waitForCommit() error {
 	t.mu.Lock()
 	d := t.device
 	t.mu.Unlock()
-	if d == nil {
+	if d == nil || !t.awaiting {
 		return nil
 	}
-	return d.WaitForCommitCompletion()
+	t.awaiting = false
+	for time.Since(t.committed) < commitWaitLimit {
+		last := t.lastFrameTime(d)
+		if t.committedAfter == 0 {
+			t.committedAfter = last
+		}
+		if last != 0 && last != t.committedAfter {
+			return d.WaitForCommitCompletion()
+		}
+		time.Sleep(time.Millisecond)
+	}
+	return nil
 }
 
 // syncHooks holds the hooks registered with SyncNextPresent until the present that runs them.

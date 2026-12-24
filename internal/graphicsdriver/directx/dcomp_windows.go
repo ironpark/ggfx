@@ -48,6 +48,16 @@ func _DCompositionCreateDevice(dxgiDevice unsafe.Pointer) (*_IDCompositionDevice
 	return device, nil
 }
 
+type _DCOMPOSITION_FRAME_STATISTICS struct {
+	_                      structs.HostLayout
+	lastFrameTime          int64
+	compositionRateNum     uint32
+	compositionRateDen     uint32
+	currentTime            int64
+	timeFrequency          int64
+	nextEstimatedFrameTime int64
+}
+
 type _IDCompositionDevice struct {
 	_    structs.HostLayout
 	vtbl *_IDCompositionDevice_Vtbl
@@ -80,6 +90,17 @@ func (i *_IDCompositionDevice) WaitForCommitCompletion() error {
 	r, _, _ := syscall.Syscall(i.vtbl.WaitForCommitCompletion, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	if uint32(r) != uint32(windows.S_OK) {
 		return fmt.Errorf("directx: IDCompositionDevice::WaitForCommitCompletion failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// GetFrameStatistics gets the times of the compositor's frames. Unlike the other methods, it does not
+// block while another thread is in WaitForCommitCompletion.
+func (i *_IDCompositionDevice) GetFrameStatistics(stats *_DCOMPOSITION_FRAME_STATISTICS) error {
+	r, _, _ := syscall.Syscall(i.vtbl.GetFrameStatistics, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(stats)), 0)
+	runtime.KeepAlive(stats)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionDevice::GetFrameStatistics failed: %w", handleError(windows.Handle(uint32(r))))
 	}
 	return nil
 }

@@ -52,6 +52,14 @@ type fakeComposition struct {
 	presentHR uintptr
 	// waitErr is returned by wait.
 	waitErr error
+
+	// frameTime is the time of the compositor's last frame. It makes one after each commit, for which
+	// framePending is set, unless it is stalled.
+	frameTime    int64
+	framePending bool
+	stalled      bool
+	// statsHR is returned by IDCompositionDevice::GetFrameStatistics.
+	statsHR uintptr
 }
 
 var (
@@ -114,10 +122,23 @@ func initFakeCompositionVtbls() {
 
 	fakeDCompDeviceVtbl.Commit = syscall.NewCallback(func(this uintptr) uintptr {
 		f().events = append(f().events, "commit")
+		f().framePending = true
 		return f().commitHR
+	})
+	fakeDCompDeviceVtbl.GetFrameStatistics = syscall.NewCallback(func(this uintptr, stats *_DCOMPOSITION_FRAME_STATISTICS) uintptr {
+		if f().framePending && !f().stalled {
+			f().framePending = false
+			f().frameTime++
+		}
+		stats.lastFrameTime = f().frameTime
+		return f().statsHR
 	})
 	fakeDCompDeviceVtbl.WaitForCommitCompletion = syscall.NewCallback(func(this uintptr) uintptr {
 		f().events = append(f().events, "wait commit")
+		if f().framePending {
+			// Like the real one with a compositor that makes no frames.
+			select {}
+		}
 		return 0
 	})
 	fakeDCompContentVtbl.SetContent = syscall.NewCallback(func(this, content uintptr) uintptr {
@@ -133,9 +154,11 @@ func newFakeCompositionSwapChain(t *testing.T) (*swapChain, *fakeComposition) {
 	t.Helper()
 	fakeCompositionOnce.Do(initFakeCompositionVtbls)
 
-	f := &fakeComposition{releases: map[uintptr]int{}}
+	f := &fakeComposition{releases: map[uintptr]int{}, frameTime: 1}
 	theFakeComposition = f
-	t.Cleanup(func() { theFakeComposition = nil })
+	limit := commitWaitLimit
+	commitWaitLimit = time.Hour // for a slow machine not to change what the tests see
+	t.Cleanup(func() { theFakeComposition, commitWaitLimit = nil, limit })
 
 	s := &swapChain{
 		infra: &graphicsInfra{},
@@ -445,6 +468,133 @@ func TestSyncNextPresentAfterTheFirstDraw(t *testing.T) {
 	checkEvents(t, "present", f.take(), "wait commit", "wait", "hook", "present sc0", "commit")
 }
 
+// Each frame waits for the commit of the one before, wherever that was drawn, but only once, and not for
+// commits without a frame, after which the compositor might make none.
+func TestSyncNextPresentPacesFrames(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	late := func() {
+		t.Helper()
+		h.SyncNextPresent(f.hook(t, h, "hook"))
+		if err := f.present(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	late()
+	checkEvents(t, "first late hook", f.take(), "wait commit", "wait", "hook", "present sc0", "commit")
+	late()
+	checkEvents(t, "second late hook", f.take(), "wait commit", "wait", "hook", "present sc0", "commit")
+
+	// The host commits by itself again.
+	if err := h.CommitDComp(); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "the host's commit", f.take(), "commit")
+
+	s.tree.lastFrameTime(s.tree.device) // the compositor processes that
+	if err := s.tree.waitForCommit(); err != nil {
+		t.Fatal(err)
+	}
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := f.presentAll(s.infra); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.CommitDComp(); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	late()
+	checkEvents(t, "after commits without a frame", f.take(), "wait", "hook", "present sc0", "commit")
+}
+
+// While the display is off, the compositor might not process a commit, and WaitForCommitCompletion
+// might not return. The frames must go on, with their hooks, and the host's calls too.
+func TestSyncNextPresentWithStalledCompositor(t *testing.T) {
+	for _, statsHR := range []uintptr{0, 0x80004005} {
+		s, h, f := newFakeHookedSwapChain(t)
+		commitWaitLimit = 50 * time.Millisecond
+		f.stalled = true
+		f.framePending = true
+		f.statsHR = statsHR
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for i := range 3 {
+				h.SyncNextPresent(f.hook(t, h, "hook"))
+				start := time.Now()
+				if err := f.drawAndPresent(t, s); err != nil {
+					t.Error(err)
+				}
+				// The first frame's commit is that of the setup.
+				if d := time.Since(start); i > 0 && d < commitWaitLimit/2 {
+					t.Errorf("frame %d took %v, want about %v, as nothing else paces it", i, d, commitWaitLimit)
+				}
+				sc := []string{"sc1", "sc0", "sc1"}[i]
+				checkEvents(t, fmt.Sprintf("stalled frame %d", i), f.take(), "present "+sc, "wait", "hook", "content "+sc, "commit")
+			}
+			if err := h.CommitDComp(); err != nil {
+				t.Error(err)
+			}
+			f.take()
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the present waits for the stalled compositor")
+		}
+
+		// The frames wait for the compositor again once it goes on. If it did not tell its last frame
+		// at the commit, the wait needs another one after the first it tells.
+		if statsHR != 0 {
+			continue
+		}
+		commitWaitLimit = time.Hour
+		f.stalled = false
+		h.SyncNextPresent(f.hook(t, h, "hook"))
+		if err := f.drawAndPresent(t, s); err != nil {
+			t.Fatal(err)
+		}
+		checkEvents(t, "after the stall", f.take(), "wait commit", "present sc0", "wait", "hook", "content sc0", "commit")
+	}
+}
+
+// If the compositor tells its last frame only after the commit, that one might be from before it.
+func TestSyncNextPresentWaitsForFrameAfterUnknownOne(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	commitWaitLimit = 50 * time.Millisecond
+	f.statsHR = 0x80004005
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := f.present(s); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	f.statsHR = 0
+	f.stalled = true
+	if err := s.tree.waitForCommit(); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "waitForCommit", f.take())
+}
+
+// A commit long ago needs no wait, which could be for a later one of the host, made as the compositor
+// stalled.
+func TestSyncNextPresentDoesNotWaitForOldCommit(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	s.tree.lastFrameTime(s.tree.device) // the compositor processes the first frame
+	commitWaitLimit = time.Millisecond
+	time.Sleep(2 * time.Millisecond)
+	f.stalled = true
+	if err := h.CommitDComp(); err != nil {
+		t.Fatal(err)
+	}
+	f.take()
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := f.drawAndPresent(t, s); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "present", f.take(), "present sc1", "wait", "hook", "content sc1", "commit")
+}
+
 // The hook must run, and what it changed must be committed, even if there is no frame to show.
 func TestSyncNextPresentRunsHookWithoutFrame(t *testing.T) {
 	s, h, f := newFakeHookedSwapChain(t)
@@ -574,6 +724,48 @@ func TestSyncNextPresentDropsUnfitSpareSwapChain(t *testing.T) {
 	if s.spare != nil || f.releases[uintptr(unsafe.Pointer(sc0))] != 1 {
 		t.Error("the replaced swap chain was kept for frames of another size")
 	}
+}
+
+// graphics11 must wait for the GPU between the present and the commit. GGFX_DIRECTX=warp runs it without
+// a GPU.
+func TestGraphics11WaitsForNewSwapChainBeforeAttaching(t *testing.T) {
+	t.Setenv("GGFX_DIRECTX", os.Getenv("GGFX_DIRECTX")+",version=11")
+	gr, err := NewGraphics()
+	if err != nil {
+		t.Skipf("no Direct3D 11 device: %v", err)
+	}
+	g := gr.(*graphics11)
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if err := g.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	sc, f := newFakeCompositionSwapChain(t)
+	f.take()
+
+	// Record the end of the query that waitForGPUIdle waits for. The context's class has methods past
+	// those of the interface, which its library calls through the same table.
+	realVtbl := g.deviceContext.vtbl
+	slots := *(*[160]uintptr)(unsafe.Pointer(realVtbl))
+	vtbl := (*_ID3D11DeviceContext_Vtbl)(unsafe.Pointer(&slots))
+	vtbl.End = syscall.NewCallback(func(this, async uintptr) uintptr {
+		f.events = append(f.events, "query")
+		r, _, _ := syscall.SyscallN(realVtbl.End, this, async)
+		return r
+	})
+	g.deviceContext.vtbl = vtbl
+	defer func() { g.deviceContext.vtbl = realVtbl }()
+
+	surfaces := g.surfaces
+	g.surfaces = append(slices.Clone(surfaces), &surface11{swapChain: sc, drawn: true})
+	defer func() { g.surfaces = surfaces }()
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+	checkEvents(t, "End", f.take(), "present sc0", "query", "content sc0", "commit")
 }
 
 // graphics12 must wait for the command queue between the present and the commit.
