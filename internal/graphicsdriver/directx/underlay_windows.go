@@ -259,18 +259,20 @@ func (t *dcompTree) beginBatch() {
 
 // commitWaitLimit is how long after a commit waitForCommit gives up. It is longer than a frame of any
 // usual display. Tests change it.
-var commitWaitLimit = 100 * time.Millisecond
+var commitWaitLimit = promptCommit
 
 const (
-	// promptCommit is how long the compositor may take for a commit not to count as stalled any more.
-	// It is longer than a frame of any usual display, and at most half of what a wait gives up after.
-	promptCommit = 50 * time.Millisecond
+	// promptCommit is how long after a commit the time of the next frame may be for the compositor not to
+	// count as stalled any more. It is what a wait gives up after, as the question is whether one would.
+	// The compositor tells the time at which the display is to show the frame, which it makes up to a
+	// frame of the display earlier, so it took no longer than that. For the same reason, this must be
+	// longer than two frames of any usual display.
+	promptCommit = 100 * time.Millisecond
 
 	// processedCommit is how long after a commit a frame's time must be for the frame to surely have it.
-	// The compositor tells the time at which the display is to show the frame, which it makes up to a
-	// frame of the display earlier. This is less than promptCommit, so that a commit with a frame after
-	// it is one or the other.
-	processedCommit = 40 * time.Millisecond
+	// It is longer than a frame of any usual display, as the frame is made up to that much before its
+	// time. It is less than promptCommit, so that a commit with a frame after it is one or the other.
+	processedCommit = 50 * time.Millisecond
 )
 
 // dcompNow and dcompSleep are the clock of waitForCommit. Tests change them.
@@ -336,9 +338,11 @@ func (t *dcompTree) waitForCommit() bool {
 // the next wait give up again. What does is a frame soon after the first commit that the compositor had
 // not processed yet. As this compares the compositor's own times, it does not matter how often it is
 // called. A frame's time can be later than a commit made after it, so the frames that the compositor
-// told of at the commit do not count. If the frames with hooks are far apart, and the compositor also makes frames for other
-// windows, the last frame can be long after that commit even so. As it surely has the last commit
-// then, the next frame does not need to wait, and is not treated as stalled.
+// told of at the commit do not count.
+//
+// If the frames with hooks are far apart, and the compositor also makes frames for other windows, the
+// last frame can be long after that commit even so. As it surely has the last commit then, the next
+// frame does not need to wait, and is not treated as stalled.
 func (t *dcompTree) compositorStalled() bool {
 	if !t.stalled || t.device == nil {
 		return false
