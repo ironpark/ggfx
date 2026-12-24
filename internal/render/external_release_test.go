@@ -41,6 +41,9 @@ type importerDriver struct {
 	ends      atomic.Int64
 	pollErr   error
 
+	// The next Begin waits for beginGate to be closed, if it is set.
+	beginGate atomic.Pointer[chan struct{}]
+
 	// beginErr and endErr are what the next Begin and End return, once.
 	beginErr  atomic.Pointer[error]
 	endErr    atomic.Pointer[error]
@@ -61,6 +64,9 @@ func (i *importedImage) Dispose() {
 }
 
 func (d *importerDriver) Begin() error {
+	if gate := d.beginGate.Swap(nil); gate != nil {
+		<-*gate
+	}
 	if err := d.beginErr.Swap(nil); err != nil {
 		return *err
 	}
@@ -357,6 +363,8 @@ func nopRelease() {}
 func TestExternalImageIsReleasedAfterAFailedAsyncFlush(t *testing.T) {
 	d := useImporterDriver(t, false)
 	t.Cleanup(func() { theErr.Store(nil) })
+	// The releaser must not flush before the frame's flush has failed.
+	d.wouldWait.Store(true)
 
 	var released atomic.Int64
 	img := mustImport(t, func() { released.Add(1) })
@@ -369,13 +377,18 @@ func TestExternalImageIsReleasedAfterAFailedAsyncFlush(t *testing.T) {
 	}
 	beginErr := errors.New("injected Begin failure")
 	d.beginErr.Store(&beginErr)
-	if err := Flush(false); err != nil {
+	// An asynchronous flush that fails before Flush returns would have its error returned.
+	gate := make(chan struct{})
+	d.beginGate.Store(&gate)
+	err := Flush(false)
+	close(gate)
+	d.wouldWait.Store(false)
+	if err != nil {
 		t.Fatalf("Flush = %v, want nil from an asynchronous flush", err)
 	}
 	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
-	if err := loadError(); !errors.Is(err, beginErr) {
-		t.Errorf("the recorded error is %v, want the flush's", err)
-	}
+	// The releaser records the error only after it has polled.
+	waitFor(t, "the flush's error to be recorded", func() bool { return errors.Is(loadError(), beginErr) })
 }
 
 func TestDiscardDeferredKeepsExternalDeallocations(t *testing.T) {
@@ -424,7 +437,32 @@ func TestReleaserWakesUpForADeallocation(t *testing.T) {
 	d.setGPU(false, nil)
 	mustImport(t, onRelease).Deallocate()
 	waitFor(t, "every onRelease", func() bool { return released.Load() == 2 })
-	waitFor(t, "the releaser to stop", func() bool { return !releaserRunning() })
+	stopIdleReleaser(t)
+}
+
+// stopIdleReleaser waits for the releaser to stop in a test with a long releaserIdleDelay. The poll
+// that ran the last onRelease may still have counted the image, so that the releaser sleeps again.
+func stopIdleReleaser(t *testing.T) {
+	t.Helper()
+	waitFor(t, "the releaser to stop", func() bool {
+		if releaserRunning() {
+			theExternalReleaser.notify()
+		}
+		return !releaserRunning()
+	})
+}
+
+func TestReleaserFlushesBeforeItIdles(t *testing.T) {
+	idleAfter, idleDelay := releaserIdleAfter, releaserIdleDelay
+	// Every poll is as late as one of a goroutine that did not get to run for releaserIdleAfter.
+	releaserIdleAfter, releaserIdleDelay = 0, time.Hour
+	t.Cleanup(func() { releaserIdleAfter, releaserIdleDelay = idleAfter, idleDelay })
+
+	useImporterDriver(t, false)
+	var released atomic.Int64
+	mustImport(t, func() { released.Add(1) }).Deallocate()
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+	stopIdleReleaser(t)
 }
 
 type deviceLostError struct{}
