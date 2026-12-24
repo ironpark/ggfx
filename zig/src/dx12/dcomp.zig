@@ -161,6 +161,14 @@ pub const IDCompositionTarget = extern struct {
     }
 };
 
+pub const DCOMPOSITION_FRAME_STATISTICS = extern struct {
+    lastFrameTime: i64 = 0,
+    currentCompositionRate: [2]u32 = .{ 0, 0 },
+    currentTime: i64 = 0,
+    timeFrequency: i64 = 0,
+    nextEstimatedFrameTime: i64 = 0,
+};
+
 pub const IDCompositionDevice = extern struct {
     vtbl: *const Vtbl,
 
@@ -172,12 +180,19 @@ pub const IDCompositionDevice = extern struct {
         // [3..7] IDCompositionDevice (dcomp.h order)
         Commit: *const fn (*IDCompositionDevice) callconv(.winapi) HRESULT,
         WaitForCommitCompletion: *const fn (*IDCompositionDevice) callconv(.winapi) HRESULT,
-        GetFrameStatistics: PlaceholderFn,
+        GetFrameStatistics: *const fn (*IDCompositionDevice, *DCOMPOSITION_FRAME_STATISTICS) callconv(.winapi) HRESULT,
         CreateTargetForHwnd: *const fn (*IDCompositionDevice, HWND, BOOL, *?*IDCompositionTarget) callconv(.winapi) HRESULT,
         CreateVisual: *const fn (*IDCompositionDevice, *?*IDCompositionVisual) callconv(.winapi) HRESULT,
     };
 
-    /// Waits until the compositor has processed the last commit.
+    /// Gets the times of the compositor's frames. Unlike the other methods, it does not block while
+    /// another thread is in `waitForCommitCompletion`.
+    pub inline fn getFrameStatistics(self: *IDCompositionDevice, stats: *DCOMPOSITION_FRAME_STATISTICS) HRESULT {
+        return self.vtbl.GetFrameStatistics(self, stats);
+    }
+
+    /// Waits until the compositor has processed the last commit, without a time limit. Meanwhile, it
+    /// blocks the calls of all other threads into the device.
     pub inline fn waitForCommitCompletion(self: *IDCompositionDevice) HRESULT {
         return self.vtbl.WaitForCommitCompletion(self);
     }

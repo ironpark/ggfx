@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const dynlib = @import("../dynlib.zig");
+const time = @import("../time.zig");
 const errors = @import("../errors.zig");
 
 const is_windows = builtin.os.tag == .windows;
@@ -103,7 +104,53 @@ const kernel32 = if (is_windows) struct {
     ) callconv(.winapi) DWORD;
 
     extern "kernel32" fn CloseHandle(hObject: HANDLE) callconv(.winapi) BOOL;
+
+    extern "kernel32" fn CreateWaitableTimerExW(
+        lpTimerAttributes: ?*anyopaque,
+        lpTimerName: ?[*:0]const u16,
+        dwFlags: DWORD,
+        dwDesiredAccess: DWORD,
+    ) callconv(.winapi) ?HANDLE;
+
+    extern "kernel32" fn SetWaitableTimer(
+        hTimer: HANDLE,
+        lpDueTime: *const i64,
+        lPeriod: i32,
+        pfnCompletionRoutine: ?*anyopaque,
+        lpArgToCompletionRoutine: ?*anyopaque,
+        fResume: BOOL,
+    ) callconv(.winapi) BOOL;
 } else struct {};
+
+/// Sleeps for a millisecond. `Sleep` can take up to 16 ms for that, unless the process has raised the
+/// resolution of the system's timer.
+pub const ShortSleep = struct {
+    timer: ?HANDLE,
+
+    /// Without a timer (before Windows 10 1803), `sleep` is no better than `Sleep`.
+    pub fn init() ShortSleep {
+        if (!is_windows) return .{ .timer = null };
+        const create_waitable_timer_high_resolution: DWORD = 0x2;
+        const timer_modify_state: DWORD = 0x2;
+        return .{ .timer = kernel32.CreateWaitableTimerExW(null, null, create_waitable_timer_high_resolution, timer_modify_state | SYNCHRONIZE) };
+    }
+
+    pub fn deinit(self: *ShortSleep) void {
+        if (!is_windows) return;
+        if (self.timer) |t| _ = kernel32.CloseHandle(t);
+        self.timer = null;
+    }
+
+    pub fn sleep(self: *const ShortSleep) void {
+        if (is_windows) {
+            if (self.timer) |t| {
+                const due: i64 = -10_000; // in 100 ns, relative
+                if (kernel32.SetWaitableTimer(t, &due, 0, null, null, 0) != 0 and waitForSingleObject(t, INFINITE)) return;
+            }
+        }
+        time.sleepNs(std.time.ns_per_ms);
+    }
+};
 
 pub fn createEvent() ?HANDLE {
     if (!is_windows) return null;

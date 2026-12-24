@@ -17,6 +17,7 @@ const d3dcompiler = @import("d3dcompiler.zig");
 const descriptors = @import("descriptors.zig");
 const upload = @import("upload.zig");
 const swapchain_mod = @import("swapchain.zig");
+const time = @import("../time.zig");
 const pipeline = @import("pipeline.zig");
 
 const Allocator = std.mem.Allocator;
@@ -997,8 +998,9 @@ pub const Backend = struct {
                             // Wait for the compositor to process the last commit, which comes once
                             // per vertical blank, instead of for the vertical blank. By then, it has
                             // also let go of the swapchain that the commit replaced, which this frame
-                            // might be in. A failure shows as the next commit's.
-                            _ = surf.dcomp.?.device.waitForCommitCompletion();
+                            // might be in. If the compositor makes no frames, the wait ends after a
+                            // time limit and the frame goes on all the same.
+                            surf.dcomp.?.waitForCommit();
                             if (!sc.attach_pending) {
                                 surf.present_after_hooks = true;
                                 if (!was_occluded) all_occluded = false;
@@ -2240,7 +2242,7 @@ pub const Backend = struct {
                         sc.invalidateBackBuffers();
                     };
                 }
-                break :blk sc.commitWithHooks(tree, &self.surfaces_lock, target_diag);
+                break :blk sc.commitWithHooks(tree, present_now, &self.surfaces_lock, target_diag);
             } else blk: {
                 self.surfaces_lock.lock();
                 defer self.surfaces_lock.unlock();
@@ -3123,6 +3125,13 @@ const SyncPresentTest = struct {
     var presenting = false;
     var recorded_present: ?*dxgi.IDXGISwapChain3 = null;
     var present_interval: win32.UINT = 0;
+    /// The time of the compositor's last frame. It makes one after each commit, for which
+    /// `frame_pending` is set, unless it is stalled.
+    var frame_time: i64 = 0;
+    var frame_pending = false;
+    var stalled = false;
+    var stats_hr: win32.HRESULT = win32.S_OK;
+    var saved_limit: u64 = 0;
     /// While set, the GPU seems to have finished nothing past `gpu_completed` until the backend waits
     /// for it.
     var gpu_busy = false;
@@ -3170,12 +3179,23 @@ const SyncPresentTest = struct {
 
     fn commit(dev: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
         record("commit");
+        frame_pending = true;
         return if (fail_commit) win32.E_FAIL else real_device_vtbl.Commit(dev);
     }
 
-    fn wait(dev: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
-        record("wait");
-        return real_device_vtbl.WaitForCommitCompletion(dev);
+    fn wait(_: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
+        // The real one would never return if the compositor made no frames.
+        record(if (frame_pending) "endless wait" else "wait");
+        return win32.S_OK;
+    }
+
+    fn getFrameStatistics(_: *dcomp.IDCompositionDevice, stats: *dcomp.DCOMPOSITION_FRAME_STATISTICS) callconv(.winapi) win32.HRESULT {
+        if (frame_pending and !stalled) {
+            frame_pending = false;
+            frame_time += 1;
+        }
+        stats.lastFrameTime = frame_time;
+        return stats_hr;
     }
 
     fn setContent(visual: *dcomp.IDCompositionVisual, content: ?*anyopaque) callconv(.winapi) win32.HRESULT {
@@ -3252,6 +3272,7 @@ const SyncPresentTest = struct {
         device_vtbl.copy(real_device_vtbl);
         device_vtbl.get().Commit = commit;
         device_vtbl.get().WaitForCommitCompletion = wait;
+        device_vtbl.get().GetFrameStatistics = getFrameStatistics;
         tree.device.vtbl = device_vtbl.get();
         real_visual_vtbl = tree.swapchain_visual.vtbl;
         visual_vtbl.copy(real_visual_vtbl);
@@ -3270,6 +3291,12 @@ const SyncPresentTest = struct {
         fence_vtbl.get().SetEventOnCompletion = setEventOnCompletion;
         backend.timeline_fence.vtbl = fence_vtbl.get();
         gpu_busy = false;
+        frame_time = 1;
+        frame_pending = false;
+        stalled = false;
+        stats_hr = win32.S_OK;
+        saved_limit = swapchain_mod.DCompTree.commit_wait_limit_ns;
+        setLimit(std.time.ns_per_hour); // for a slow machine not to change what the tests see
         event_count = 0;
         fail_commit = false;
         fail_present = false;
@@ -3282,7 +3309,12 @@ const SyncPresentTest = struct {
         if (user32.lookup(DestroyWindow, "DestroyWindow")) |f| _ = f(hwnd);
     }
 
+    fn setLimit(ns: u64) void {
+        swapchain_mod.DCompTree.commit_wait_limit_ns = ns;
+    }
+
     fn deinit(self: *SyncPresentTest) void {
+        setLimit(saved_limit);
         event_count = 0;
         self.surf.dcomp.?.device.vtbl = real_device_vtbl;
         self.surf.dcomp.?.swapchain_visual.vtbl = real_visual_vtbl;
@@ -3506,6 +3538,95 @@ test "a failed commit after a hook is reported and tried again" {
         }
         try std.testing.expect(!sc.attach_pending and !sc.commit_pending);
     }
+}
+
+test "each frame waits for the commit of the one before" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    const expectEvents = SyncPresentTest.expectEvents;
+    try t.showFrame();
+
+    // Wherever the frame is drawn,
+    for (0..2) |_| {
+        try t.draw();
+        t.request();
+        try std.testing.expect(try t.end());
+        try t.finish();
+        try expectEvents(&.{ "wait", "signal", "signal", "present", "commit" });
+    }
+    // but only once, and not for commits without a frame, after which the compositor might make none.
+    t.surf.dcomp.?.waitForCommit();
+    try expectEvents(&.{"wait"});
+    t.surf.dcomp.?.waitForCommit();
+    t.request();
+    try std.testing.expect(try t.end());
+    try t.finish();
+    try t.hostCommit();
+    SyncPresentTest.event_count = 0;
+    try t.draw();
+    t.request();
+    try std.testing.expect(try t.end());
+    try expectEvents(&.{ "signal", "signal" });
+    try t.finish();
+}
+
+test "frames with hooks go on while the compositor makes no frames" {
+    for ([_]win32.HRESULT{ win32.S_OK, win32.E_FAIL }) |stats_hr| {
+        var t = try SyncPresentTest.init();
+        defer t.deinit();
+        const expectEvents = SyncPresentTest.expectEvents;
+        const limit = 50 * std.time.ns_per_ms;
+        try t.showFrame();
+        SyncPresentTest.frame_pending = true;
+        SyncPresentTest.stalled = true;
+        SyncPresentTest.stats_hr = stats_hr;
+        SyncPresentTest.setLimit(limit);
+
+        for (0..3) |i| {
+            t.request();
+            try t.draw();
+            const start = time.monotonicNs();
+            try std.testing.expect(try t.end());
+            // Nothing else paces the frames. The first one's commit is that of the setup.
+            if (i > 0) try std.testing.expect(time.monotonicNs() - start >= limit / 2);
+            try t.hostCommit();
+            try t.finish();
+            try expectEvents(&.{ "present", "signal", "signal", "content", "commit" });
+        }
+        try t.hostCommit();
+        try expectEvents(&.{"commit"});
+        if (stats_hr != win32.S_OK) {
+            // The first frame that the compositor tells might be from before the commit.
+            SyncPresentTest.stats_hr = win32.S_OK;
+            t.surf.dcomp.?.waitForCommit();
+            try expectEvents(&.{});
+            continue;
+        }
+
+        // The frames wait for the compositor again once it goes on.
+        SyncPresentTest.stalled = false;
+        SyncPresentTest.setLimit(std.time.ns_per_hour);
+        t.request();
+        try t.draw();
+        try std.testing.expect(try t.end());
+        try expectEvents(&.{ "wait", "present", "signal", "signal" });
+        try t.finish();
+    }
+}
+
+test "a commit long ago needs no wait" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    try t.showFrame();
+    _ = t.surf.dcomp.?.lastFrameTime(); // the compositor processes the first frame
+    SyncPresentTest.setLimit(0);
+    SyncPresentTest.stalled = true;
+    try t.hostCommit();
+    t.request();
+    try t.draw();
+    try std.testing.expect(try t.end());
+    try SyncPresentTest.expectEvents(&.{ "present", "signal", "signal" });
+    try t.finish();
 }
 
 test "a failed SetContent after a hook lets the host commit again" {

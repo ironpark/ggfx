@@ -1,4 +1,5 @@
 const std = @import("std");
+const time = @import("../time.zig");
 const errors = @import("../errors.zig");
 const sync = @import("../sync.zig");
 const win32 = @import("win32.zig");
@@ -43,6 +44,16 @@ pub const DCompTree = struct {
     /// hooks run. The host's commits do nothing meanwhile, as the driver commits what the hooks
     /// changed together with the frame.
     hold_host_commits: bool = false,
+    /// `waitForCommit` has not waited yet for the last commit that showed a frame, made at
+    /// `committed_ns`. The compositor's last frame before it was at `committed_after`, or that is 0 if
+    /// unknown. Only the render thread uses these.
+    awaiting: bool = false,
+    committed_ns: u64 = 0,
+    committed_after: i64 = 0,
+
+    /// How long after a commit `waitForCommit` gives up. It is longer than a frame of any usual
+    /// display. Tests change it.
+    pub var commit_wait_limit_ns: u64 = 100 * std.time.ns_per_ms;
 
     pub fn init(dcomp_lib: *const dcomp.DCompLib, hwnd: win32.HWND, diag: *Diag) Error!DCompTree {
         var dc_dev: ?*dcomp.IDCompositionDevice = null;
@@ -126,7 +137,7 @@ pub const DCompTree = struct {
             diag.print("directx: IDCompositionVisual::SetContent failed (0x{x:0>8})", .{win32.hrHex(cnt_hr)});
             return win32.hrToError(cnt_hr);
         }
-        self.commit(diag) catch |err| {
+        self.commitFrame(diag) catch |err| {
             _ = self.swapchain_visual.setContent(if (previous) |p| @ptrCast(p) else null);
             return err;
         };
@@ -222,6 +233,49 @@ pub const DCompTree = struct {
         if (win32.failed(com_hr)) {
             diag.print("directx: IDCompositionDevice::Commit failed (0x{x:0>8})", .{win32.hrHex(com_hr)});
             return win32.hrToError(com_hr);
+        }
+    }
+
+    /// `commit` for the next `waitForCommit` to wait for. The caller has presented a frame that shows
+    /// with it: after a commit that changes nothing on the screen, the compositor might not make a
+    /// frame to wait for.
+    pub fn commitFrame(self: *DCompTree, diag: *Diag) Error!void {
+        const after = self.lastFrameTime();
+        try self.commit(diag);
+        self.awaiting = true;
+        self.committed_ns = time.monotonicNs();
+        self.committed_after = after;
+    }
+
+    /// The time of the compositor's last frame, or 0 if it does not tell.
+    pub fn lastFrameTime(self: *DCompTree) i64 {
+        var stats: dcomp.DCOMPOSITION_FRAME_STATISTICS = .{};
+        return if (win32.failed(self.device.getFrameStatistics(&stats))) 0 else stats.lastFrameTime;
+    }
+
+    /// Waits until the compositor has processed the last commit that showed a frame, but no longer
+    /// than `commit_wait_limit_ns` after it. The compositor might make no frames, such as while the
+    /// display is off.
+    ///
+    /// `waitForCommitCompletion` has no time limit, and as long as it waits, it blocks the calls of
+    /// all threads into the device, so that waiting on another thread would not help. It is therefore
+    /// only called once the compositor has made a frame since the commit. Then it mostly returns at
+    /// once, and otherwise after the next frame.
+    ///
+    /// Only the render thread may call it, without `surfaces_lock`. A failure shows as the next
+    /// commit's.
+    pub fn waitForCommit(self: *DCompTree) void {
+        if (!self.awaiting) return;
+        self.awaiting = false;
+        var short_sleep = win32.ShortSleep.init();
+        defer short_sleep.deinit();
+        while (time.monotonicNs() -| self.committed_ns < commit_wait_limit_ns) : (short_sleep.sleep()) {
+            const last = self.lastFrameTime();
+            if (self.committed_after == 0) self.committed_after = last;
+            if (last != 0 and last != self.committed_after) {
+                _ = self.device.waitForCommitCompletion();
+                return;
+            }
         }
     }
 };
@@ -581,13 +635,14 @@ pub const SwapChain = struct {
     }
 
     /// Commits what the host's hooks changed in the tree, together with the swapchain's frame if that is
-    /// ready to show, as `commitComposition` does.
-    pub fn commitWithHooks(self: *SwapChain, tree: *DCompTree, lock: *sync.Mutex, diag: *Diag) Error!void {
+    /// ready to show, as `commitComposition` does. `presented` tells whether the caller has just
+    /// presented a frame to the swapchain that the visual shows.
+    pub fn commitWithHooks(self: *SwapChain, tree: *DCompTree, presented: bool, lock: *sync.Mutex, diag: *Diag) Error!void {
         if (self.attach_pending and self.attach_ready) return self.commitComposition(tree, lock, diag);
         self.commit_pending = true;
         lock.lock();
         defer lock.unlock();
-        try tree.commit(diag);
+        try if (presented) tree.commitFrame(diag) else tree.commit(diag);
         self.commit_pending = false;
     }
 
@@ -976,6 +1031,10 @@ const FakeComposition = struct {
         return commit_hr;
     }
 
+    fn getFrameStatistics(_: *dcomp.IDCompositionDevice, _: *dcomp.DCOMPOSITION_FRAME_STATISTICS) callconv(.winapi) win32.HRESULT {
+        return win32.E_FAIL;
+    }
+
     fn tree() DCompTree {
         event_count = 0;
         releases = @splat(0);
@@ -986,6 +1045,7 @@ const FakeComposition = struct {
         chain_vtbl.GetCurrentBackBufferIndex = currentIndex;
         visual_vtbl.SetContent = setContent;
         device_vtbl.Commit = commit;
+        device_vtbl.GetFrameStatistics = getFrameStatistics;
         chains = @splat(.{ .vtbl = &chain_vtbl });
         visual = .{ .vtbl = &visual_vtbl };
         device = .{ .vtbl = &device_vtbl };
