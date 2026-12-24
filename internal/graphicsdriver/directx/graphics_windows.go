@@ -818,7 +818,8 @@ func (s *swapChain) getBuffer(buffer uint32, riid *windows.GUID) (unsafe.Pointer
 // A swap chain with a hook of SyncNextPresent is presented with the sync interval 0, and waits for the
 // compositor to process the last commit instead, which comes once per vertical blank too. By then, the
 // compositor has also let go of the swap chain that the commit replaced, which this frame might
-// present again. The frame is normally in a detached swap chain, so nothing shows until the commit
+// present again. If the compositor makes no frames, such as while the display is off, the wait ends
+// after a time limit and the frame goes on all the same (see dcompTree.waitForCommit). The frame is normally in a detached swap chain, so nothing shows until the commit
 // after the hook. If the hook came only after the frame's first draw, the swap chain is the shown one.
 // Its present and its commit are then done back to back, after the hook, which can still fall on
 // different vertical blanks, if rarely.
@@ -887,7 +888,11 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 			}
 			if !s.attachPending || !s.attachReady {
 				// Commit what the hooks changed, even if there is no frame to show with it.
-				if err := s.tree.commit(); err != nil {
+				commit := s.tree.commit
+				if !s.attachPending {
+					commit = s.tree.commitFrame
+				}
+				if err := commit(); err != nil {
 					s.commitPending = true
 					errs = append(errs, err)
 				} else {
