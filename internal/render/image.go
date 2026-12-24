@@ -210,6 +210,12 @@ func (i *Image) IsInvalidated() bool {
 	return i.img.IsInvalidated()
 }
 
+// InvalidateOnLostDraw makes i, an unmanaged image, invalidated once a DrawTriangles to it from now on
+// does not take effect, such as in a frame that fails.
+func (i *Image) InvalidateOnLostDraw() {
+	i.img.InvalidateOnLostDraw()
+}
+
 // CanBeSource reports whether i can be a rendering source: every image can but a screen whose
 // graphics driver cannot read it, or a disposed screen image.
 func (i *Image) CanBeSource() bool {

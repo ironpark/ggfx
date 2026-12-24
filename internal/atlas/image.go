@@ -423,6 +423,10 @@ type imageImpl struct {
 	// backendFormat).
 	format graphicsdriver.PixelFormat
 
+	// invalidateOnLostDraw reports whether a draw that is lost invalidates the image (see
+	// InvalidateOnLostDraw).
+	invalidateOnLostDraw bool
+
 	// surface is the presentation target of a screen image, and nil otherwise.
 	surface graphicsdriver.Surface
 
@@ -695,6 +699,10 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 		}
 	}
 
+	if i.invalidateOnLostDraw {
+		i.backend.backendImage.DrawTrianglesOrInvalidate(imgs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader.ensureShader(), uniforms)
+		return
+	}
 	i.backend.backendImage.DrawTriangles(imgs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader.ensureShader(), uniforms)
 }
 
@@ -1177,6 +1185,19 @@ func (i *Image) IsInvalidated() bool {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 	return i.backend != nil && i.backend.backendImage != nil && i.backend.backendImage.IsInvalidated()
+}
+
+// InvalidateOnLostDraw makes i invalidated once a DrawTriangles to it from now on does not take
+// effect, such as in a batch that fails. It is for an image that is drawn once and kept: otherwise it
+// would look valid without the draw. i must be unmanaged, as an image on a page would invalidate
+// the others there.
+func (i *Image) InvalidateOnLostDraw() {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	if i.imageType != ImageTypeUnmanaged {
+		panic("atlas: InvalidateOnLostDraw is for an unmanaged image")
+	}
+	i.invalidateOnLostDraw = true
 }
 
 const (
