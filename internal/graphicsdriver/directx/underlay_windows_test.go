@@ -58,6 +58,12 @@ type fakeComposition struct {
 	frameTime    int64
 	framePending bool
 	stalled      bool
+	// now is the compositor's time in microseconds. It advances with each look at it.
+	now int64
+	// interval, if not 0, has the compositor make its frames only at multiples of it, and all of them if
+	// steady is set. now only advances with the tests' clock then (see useClock).
+	interval, committedAt int64
+	steady                bool
 	// statsHR is returned by IDCompositionDevice::GetFrameStatistics.
 	statsHR uintptr
 }
@@ -69,6 +75,36 @@ var (
 	fakeDCompDeviceVtbl  _IDCompositionDevice_Vtbl
 	fakeDCompContentVtbl _IDCompositionVisual_Vtbl
 )
+
+// compose makes the compositor's frames up to now.
+func (f *fakeComposition) compose() {
+	if f.interval == 0 {
+		f.now++
+		if f.framePending && !f.stalled {
+			f.framePending = false
+			f.frameTime = f.now
+		}
+		return
+	}
+	last := f.now / f.interval * f.interval
+	if first := (f.committedAt/f.interval + 1) * f.interval; f.framePending && f.now >= first {
+		f.framePending = false
+		f.frameTime = max(f.frameTime, first)
+	}
+	if f.steady {
+		f.frameTime = max(f.frameTime, last)
+	}
+}
+
+// useClock makes the waits take the compositor's time instead of real time.
+func (f *fakeComposition) useClock(t *testing.T) {
+	now, sleep := dcompNow, dcompSleep
+	t.Cleanup(func() { dcompNow, dcompSleep = now, sleep })
+	start := time.Now()
+	dcompNow = func() time.Time { return start.Add(time.Duration(f.now) * time.Microsecond) }
+	dcompSleep = func(d time.Duration) { f.now += d.Microseconds() }
+	commitWaitLimit = 100 * time.Millisecond
+}
 
 func (f *fakeComposition) name(chain uintptr) string {
 	if chain == 0 {
@@ -123,18 +159,22 @@ func initFakeCompositionVtbls() {
 	fakeDCompDeviceVtbl.Commit = syscall.NewCallback(func(this uintptr) uintptr {
 		f().events = append(f().events, "commit")
 		f().framePending = true
+		f().committedAt = f().now
 		return f().commitHR
 	})
 	fakeDCompDeviceVtbl.GetFrameStatistics = syscall.NewCallback(func(this uintptr, stats *_DCOMPOSITION_FRAME_STATISTICS) uintptr {
-		if f().framePending && !f().stalled {
-			f().framePending = false
-			f().frameTime++
-		}
+		f().compose()
 		stats.lastFrameTime = f().frameTime
+		stats.currentTime = f().now
+		stats.timeFrequency = 1e6
 		return f().statsHR
 	})
 	fakeDCompDeviceVtbl.WaitForCommitCompletion = syscall.NewCallback(func(this uintptr) uintptr {
 		f().events = append(f().events, "wait commit")
+		if f().interval != 0 && f().framePending {
+			f().now = (f().committedAt/f().interval + 1) * f().interval
+			f().compose()
+		}
 		if f().framePending {
 			// Like the real one with a compositor that makes no frames.
 			select {}
@@ -154,7 +194,7 @@ func newFakeCompositionSwapChain(t *testing.T) (*swapChain, *fakeComposition) {
 	t.Helper()
 	fakeCompositionOnce.Do(initFakeCompositionVtbls)
 
-	f := &fakeComposition{releases: map[uintptr]int{}, frameTime: 1}
+	f := &fakeComposition{releases: map[uintptr]int{}, frameTime: 1, now: 1}
 	theFakeComposition = f
 	limit := commitWaitLimit
 	commitWaitLimit = time.Hour // for a slow machine not to change what the tests see
@@ -579,6 +619,89 @@ func TestSyncNextPresentWithStalledCompositor(t *testing.T) {
 	}
 }
 
+// While the compositor makes only a few frames per second, as in a disconnected remote session, the
+// frames must not wait for each. Once it is prompt again, they must go to the other swap chain again,
+// however far apart they are, and whether or not other windows have the compositor make frames.
+func TestSyncNextPresentWithSlowCompositor(t *testing.T) {
+	const ms = 1000
+	for _, tc := range []struct {
+		name         string
+		slow, prompt int64 // the compositor's intervals
+		gap          int64 // the time between the frames' starts
+		steady       bool
+	}{
+		{"back to back", 200 * ms, 16 * ms, 4 * ms, false},
+		{"back to back, steady", 200 * ms, 16 * ms, 4 * ms, true},
+		{"back to back, 260 ms", 260 * ms, 31 * ms, 4 * ms, true},
+		{"60 Hz", 200 * ms, 16 * ms, 17 * ms, false},
+		{"60 Hz, steady", 200 * ms, 16 * ms, 17 * ms, true},
+		{"25 Hz, steady", 200 * ms, 31 * ms, 40 * ms, true},
+		{"18 Hz, steady", 200 * ms, 31 * ms, 55 * ms, true},
+		{"15 Hz", 200 * ms, 16 * ms, 67 * ms, false},
+		{"15 Hz, steady", 200 * ms, 16 * ms, 67 * ms, true},
+		{"15 Hz, steady 32 Hz display", 200 * ms, 31 * ms, 67 * ms, true},
+		{"10 Hz", 200 * ms, 16 * ms, 100 * ms, false},
+		{"10 Hz, steady", 200 * ms, 16 * ms, 100 * ms, true},
+		{"2 Hz, steady", 10000 * ms, 16 * ms, 500 * ms, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, h, f := newFakeHookedSwapChain(t)
+			f.useClock(t)
+			f.steady = tc.steady
+			f.now, f.frameTime, f.committedAt = 10001*ms, 10000*ms, 10000*ms
+			// run presents frames for a time, and returns how many waited long, and which of the frames
+			// went to the shown swap chain, and how many to the other one.
+			run := func(interval, long int64) (waits int, shown []int, other int) {
+				t.Helper()
+				f.interval = interval
+				for i, end := 0, f.now+long; f.now < end; i++ {
+					start := f.now
+					h.SyncNextPresent(func() {})
+					f.draw(t, s)
+					if !s.attachPending {
+						shown = append(shown, i)
+					} else {
+						other++
+					}
+					if err := f.present(s); err != nil {
+						t.Fatal(err)
+					}
+					if events := f.take(); s.tree.stalled && slices.Contains(events, "wait commit") {
+						t.Errorf("frame %d waited for a commit that is processed", i)
+					}
+					if f.now-start > 40*ms {
+						waits++
+					}
+					f.now = max(f.now, start+tc.gap)
+				}
+				return waits, shown, other
+			}
+			waits, _, other := run(tc.slow, 6000*ms)
+			if waits > 1 {
+				t.Errorf("%d frames waited for the slow compositor, want 1 at most", waits)
+			}
+			if tc.gap < 20*ms && other > 2 {
+				t.Errorf("%d frames went to the other swap chain, which the slow compositor might still show", other)
+			}
+			// Have it stalled in any case.
+			run(100000*ms, 1000*ms)
+			s.tree.stalled = true
+			waits, shown, _ := run(tc.prompt, 3000*ms)
+			if waits > 0 {
+				t.Errorf("%d frames waited long for the prompt compositor, want none", waits)
+			}
+			// The first frames cannot know yet, up to one that is after the compositor's second frame.
+			last := int(2*tc.prompt/tc.gap) + 2
+			if len(shown) > 0 && shown[len(shown)-1] > last {
+				t.Errorf("frames %v went to the shown swap chain, want none after %d", shown, last)
+			}
+			if s.tree.stalled && tc.gap <= 50*ms {
+				t.Error("still stalled with a prompt compositor")
+			}
+		})
+	}
+}
+
 // If the compositor tells its last frame only after the commit, that one might be from before it.
 func TestSyncNextPresentWaitsForFrameAfterUnknownOne(t *testing.T) {
 	s, _, f := newFakeHookedSwapChain(t)
@@ -979,6 +1102,15 @@ func TestGraphics12WaitsForNewSwapChainBeforeAttaching(t *testing.T) {
 	checkEvents(t, "End", f.take(), "present sc0", "content sc0", "commit")
 }
 
+// skipDX12 skips the test as something is missing here, or fails it with GGFX_DX12_STRICT=1, as on CI.
+func skipDX12(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if os.Getenv("GGFX_DX12_STRICT") == "1" {
+		t.Fatalf(format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // newTestCompositionWindow returns a window that shows nothing but its DirectComposition tree.
 func newTestCompositionWindow(t *testing.T) windows.HWND {
 	t.Helper()
@@ -997,7 +1129,7 @@ func newTestCompositionWindow(t *testing.T) windows.HWND {
 		_WS_EX_NOREDIRECTIONBITMAP|wsExNoActivate|wsExToolWindow, uintptr(unsafe.Pointer(class)), 0, wsPopup,
 		0, 0, 320, 240, 0, 0, 0, 0)
 	if h == 0 {
-		t.Skipf("no window can be created: %v", err)
+		skipDX12(t, "no window can be created: %v", err)
 	}
 	t.Cleanup(func() { _, _, _ = user32.NewProc("DestroyWindow").Call(h) })
 	return windows.HWND(h)
@@ -1021,7 +1153,7 @@ func TestSetOpaqueReplacesSwapChainWithRealDevice(t *testing.T) {
 			t.Setenv("GGFX_DIRECTX", os.Getenv("GGFX_DIRECTX")+",version="+version)
 			g, err := NewGraphics()
 			if err != nil {
-				t.Skipf("no Direct3D %s device: %v", version, err)
+				skipDX12(t, "no Direct3D %s device: %v", version, err)
 			}
 			defer func() {
 				if err := g.(interface{ Close() error }).Close(); err != nil {
@@ -1032,7 +1164,7 @@ func TestSetOpaqueReplacesSwapChainWithRealDevice(t *testing.T) {
 				t.Fatal(err)
 			}
 			if !g.(interface{ SupportsDirectComposition() bool }).SupportsDirectComposition() {
-				t.Skip("DirectComposition is not available")
+				skipDX12(t, "DirectComposition is not available")
 			}
 
 			surface, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{

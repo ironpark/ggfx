@@ -128,12 +128,12 @@ jobs:
       - name: go test (Windows DirectX 11)
         if: runner.os == 'Windows'
         run: |
-          env GGFX_DIRECTX=warp go test -shuffle=on -v ./...
+          env GGFX_DIRECTX=warp GGFX_DX12_STRICT=1 go test -shuffle=on -v ./...
 
       - name: go test (Windows DirectX 12)
         if: runner.os == 'Windows'
         run: |
-          env GGFX_DIRECTX=warp,version=12 go test -shuffle=on -v ./...
+          env GGFX_DIRECTX=warp,version=12 GGFX_DX12_STRICT=1 go test -shuffle=on -v ./...
 
       - name: go test (Windows Zig DirectX 12)
         if: runner.os == 'Windows'

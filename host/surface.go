@@ -226,7 +226,8 @@ func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 // and can wait for this one, too. Even after true, the frame and the change can, if
 // rarely, show one refresh apart: if no other swapchain can be created for the frame, if
 // the frame's drawing is left from a failed present, or while the compositor makes no
-// frames, such as while the display is off.
+// frames or only a few per second, such as while the display is off or a remote session is
+// disconnected.
 //
 // If the driver's commit fails, with a hook or without, the window keeps showing what it
 // did, and the next present tries again, without running fn again. The flush returns the

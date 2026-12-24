@@ -63,10 +63,13 @@ type dcompTree struct {
 	committedAfter int64
 	stats          _DCOMPOSITION_FRAME_STATISTICS
 
-	// stalled is set once waitForCommit gave up, until the compositor makes a frame after its last one,
-	// at stalledAfter, or 0 if unknown. Only the rendering thread uses them.
+	// stalled is set once waitForCommit gave up, until the compositor processes a commit promptly (see
+	// compositorStalled). committedAt is when the last commit that showed a frame was made, and
+	// pendingSince the first one after the compositor's last frame then, in the compositor's time, or 0
+	// if unknown. Only the rendering thread uses them.
 	stalled      bool
-	stalledAfter int64
+	committedAt  int64
+	pendingSince int64
 
 	// swapChain is the swap chain that presents to the content visual, once there is one. Only the
 	// rendering thread uses it.
@@ -190,11 +193,18 @@ func (t *dcompTree) commitFrame() error {
 }
 
 func (t *dcompTree) commitFrameLocked() error {
-	after := t.lastFrameTime(t.device)
+	after, at := t.lastFrameTime(t.device), int64(0)
+	if after != 0 {
+		at = t.stats.currentTime
+	}
 	if err := t.device.Commit(); err != nil {
 		return err
 	}
-	t.awaiting, t.committed, t.committedAfter = true, time.Now(), after
+	t.awaiting, t.committed, t.committedAfter = true, dcompNow(), after
+	t.committedAt = at
+	if at == 0 || t.pendingSince == 0 || after > t.pendingSince {
+		t.pendingSince = at
+	}
 	return nil
 }
 
@@ -250,10 +260,26 @@ func (t *dcompTree) beginBatch() {
 // usual display. Tests change it.
 var commitWaitLimit = 100 * time.Millisecond
 
+const (
+	// promptCommit is how long the compositor may take for a commit not to count as stalled any more.
+	// It is longer than a frame of any usual display, and at most half of what a wait gives up after.
+	promptCommit = 50 * time.Millisecond
+
+	// processedCommit is how long after a commit a frame must have been made to surely have it.
+	processedCommit = 20 * time.Millisecond
+)
+
+// dcompNow and dcompSleep are the clock of waitForCommit. Tests change them.
+var (
+	dcompNow   = time.Now
+	dcompSleep = time.Sleep
+)
+
 // waitForCommit waits until the compositor has processed the last commit that showed a frame, and
 // reports whether it has. It gives up commitWaitLimit after the commit, as the compositor might make no
-// frames, such as while the display is off. It then does not wait again until the compositor has made
-// one, for the frames not to take that long each.
+// frames, such as while the display is off, or only a few per second, as while a remote session is
+// disconnected. It then does not wait again until the compositor is prompt, for the frames not to take
+// that long each.
 //
 // WaitForCommitCompletion has no time limit, and as long as it waits, it blocks the calls of all
 // threads into the device, so that waiting on another thread would not help. It is therefore only
@@ -274,14 +300,17 @@ func (t *dcompTree) waitForCommit() bool {
 		return true
 	}
 	t.awaiting = false
-	if time.Since(t.committed) >= commitWaitLimit {
+	if t.stalled {
+		return true // compositorStalled has seen that it is processed.
+	}
+	if dcompNow().Sub(t.committed) >= commitWaitLimit {
 		// A frame since then has the commit. Do not wait for it: the host might have committed
 		// since, and the compositor stalled.
 		if last := t.lastFrameTime(d); last != 0 && t.committedAfter != 0 && last != t.committedAfter {
 			return true
 		}
 	}
-	for time.Since(t.committed) < commitWaitLimit {
+	for dcompNow().Sub(t.committed) < commitWaitLimit {
 		last := t.lastFrameTime(d)
 		if t.committedAfter == 0 {
 			t.committedAfter = last
@@ -289,24 +318,36 @@ func (t *dcompTree) waitForCommit() bool {
 		if last != 0 && last != t.committedAfter {
 			return d.WaitForCommitCompletion() == nil
 		}
-		time.Sleep(time.Millisecond)
+		dcompSleep(time.Millisecond)
 	}
-	t.stalled, t.stalledAfter = true, t.committedAfter
+	t.stalled = true
 	return false
 }
 
-// compositorStalled reports whether the compositor has made no frame since waitForCommit gave up. A
-// compositor that does not tell counts as stalled. Only the rendering thread may call it.
+// compositorStalled reports whether waitForCommit gave up, and the frames must still do without waiting
+// for the compositor. A compositor that does not tell counts as stalled. Only the rendering thread may
+// call it.
+//
+// A single frame does not end the stall: a slow compositor makes one now and then, and each would have
+// the next wait give up again. What does is a frame soon after the first commit that the compositor had
+// not processed yet. As this compares the compositor's own times, it does not matter how often it is
+// called. If the frames with hooks are far apart, and the compositor also makes frames for other
+// windows, the last frame can be long after that commit even so. As it surely has the last commit
+// then, the next frame does not need to wait, and is not treated as stalled.
 func (t *dcompTree) compositorStalled() bool {
 	if !t.stalled || t.device == nil {
 		return false
 	}
 	last := t.lastFrameTime(t.device)
-	if t.stalledAfter == 0 {
-		t.stalledAfter = last
+	if last == 0 || t.committedAt == 0 {
+		return true
 	}
-	t.stalled = last == 0 || last == t.stalledAfter
-	return t.stalled
+	ticks := func(d time.Duration) int64 { return int64(d) * t.stats.timeFrequency / int64(time.Second) }
+	if last > t.pendingSince && last-t.pendingSince <= ticks(promptCommit) {
+		t.stalled = false
+		return false
+	}
+	return last-t.committedAt < ticks(processedCommit)
 }
 
 // syncHooks holds the hooks registered with SyncNextPresent until the present that runs them.
@@ -519,10 +560,10 @@ func (h *compositionHost) SetOpaque(opaque bool) {
 }
 
 // SyncNextPresent implements graphicsdriver.UnderlaySurface. It refuses the hook if the next present
-// shows a frame that has started in the shown swap chain already (see syncHooks.late). Presenting and committing the
-// DirectComposition tree are separate transactions, so a frame with a hook is drawn to a swap chain
-// that no visual shows. The commit that shows it also shows what the hook changed in the tree (see
-// graphicsInfra.present).
+// shows a frame that has started in the shown swap chain already (see syncHooks.late). Presenting and
+// committing the DirectComposition tree are separate transactions, so a frame with a hook is drawn to a
+// swap chain that no visual shows. The commit that shows it also shows what the hook changed in the tree
+// (see graphicsInfra.present).
 func (h *compositionHost) SyncNextPresent(fn func()) bool {
 	if fn == nil || !h.SupportsUnderlay() {
 		return false
