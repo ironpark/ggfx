@@ -77,11 +77,14 @@ jobs:
         run: |
           cd zig && zig build -Doptimize=Debug
 
-      # The Direct3D 12 tests of the Zig driver need Windows; they use WARP.
+      # The Direct3D 12 tests of the Zig driver need Windows; they use WARP. GGFX_DX12_STRICT fails
+      # them if they cannot have a device or a window, instead of skipping them.
       - name: zig build test (Windows)
         if: runner.os == 'Windows'
+        env:
+          GGFX_DX12_STRICT: "1"
         run: |
-          cd zig && zig build test
+          cd zig && zig build test --summary all
 
       # The tests run in a frame of the renderer with no window (internal/testing.MainInFrame).
       # Metal and DirectX draw without a surface; OpenGL needs a context, which the harness makes

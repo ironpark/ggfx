@@ -3313,25 +3313,37 @@ const SyncPresentTest = struct {
         return real_fence_vtbl.SetEventOnCompletion(fence, value, event);
     }
 
+    /// Skips the test as something is missing here, or fails it with GGFX_DX12_STRICT=1, as on CI.
+    fn unavailable(what: []const u8, reason: []const u8) anyerror {
+        const strict = std.testing.environ.getAlloc(std.testing.allocator, "GGFX_DX12_STRICT") catch return error.SkipZigTest;
+        defer std.testing.allocator.free(strict);
+        if (!std.mem.eql(u8, strict, "1")) return error.SkipZigTest;
+        std.debug.print("{s} is not available: {s}\n", .{ what, reason });
+        return error.Direct3D12TestUnavailable;
+    }
+
     fn init() !SyncPresentTest {
         if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
-        var user32 = dynlib.DynLib.open("user32.dll") catch return error.SkipZigTest;
+        var user32 = dynlib.DynLib.open("user32.dll") catch |err| return unavailable("user32.dll", @errorName(err));
         errdefer user32.close();
         const CreateWindowExA = *const fn (u32, [*:0]const u8, ?[*:0]const u8, u32, i32, i32, i32, i32, ?*anyopaque, ?*anyopaque, ?*anyopaque, ?*anyopaque) callconv(.winapi) ?win32.HWND;
-        const create_window = user32.lookup(CreateWindowExA, "CreateWindowExA") orelse return error.SkipZigTest;
+        const create_window = user32.lookup(CreateWindowExA, "CreateWindowExA") orelse
+            return unavailable("user32.dll", "no CreateWindowExA");
         // WS_EX_NOREDIRECTIONBITMAP, WS_EX_NOACTIVATE and WS_EX_TOOLWINDOW; WS_POPUP. It is not shown.
         const hwnd = create_window(0x00200000 | 0x08000000 | 0x80, "STATIC", null, 0x80000000, 0, 0, 320, 240, null, null, null, null) orelse
-            return error.SkipZigTest;
+            return unavailable("a window", "CreateWindowExA failed");
         errdefer destroyWindow(&user32, hwnd);
 
-        var diag = Diag.none();
+        var diag_buf: [256]u8 = undefined;
+        var diag = Diag.init(&diag_buf, diag_buf.len);
         var opts = std.mem.zeroes(abi.DeviceOptions);
         opts.flags = abi.device_warp;
         opts.frames_in_flight = 2;
         var caps: abi.DriverCaps = undefined;
-        const backend = Backend.init(std.testing.allocator, &opts, &caps, &diag) catch return error.SkipZigTest;
+        const backend = Backend.init(std.testing.allocator, &opts, &caps, &diag) catch
+            return unavailable("a WARP device", diag.slice());
         errdefer backend.deinit();
-        if (!backend.supports_dcomp) return error.SkipZigTest;
+        if (!backend.supports_dcomp) return unavailable("DirectComposition", "the device does not support it");
 
         var desc = std.mem.zeroes(abi.SurfaceDesc);
         desc.kind = @backingInt(abi.SurfaceKind.hwnd);

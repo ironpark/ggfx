@@ -130,7 +130,11 @@ pub fn build(b: *std.Build) void {
         .root_module = native_mod,
         .use_llvm = true,
     });
-    test_step.dependOn(&b.addRunArtifact(native_tests).step);
+    const run_native_tests = b.addRunArtifact(native_tests);
+    // Whether these tests can run, and whether they may be skipped (GGFX_DX12_STRICT), depends on more than
+    // the files, so a cached result says nothing.
+    run_native_tests.has_side_effects = true;
+    test_step.dependOn(&run_native_tests.step);
 
     // Vulkan pure algorithm, OOM, reference-grid, and mock WSI failure-injection tests.
     // Runs on every host (macOS/Linux/Windows) without requiring libvulkan.
