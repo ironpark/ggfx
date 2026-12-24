@@ -67,16 +67,20 @@ pub const DCompTree = struct {
     /// How many failed commits in a row `commitResult` keeps to itself.
     const max_silent_commit_failures = 2;
 
-    /// How long after a commit the time of the next frame may be for the compositor not to count as
-    /// stalled any more. It is what a wait gives up after, as the question is whether one would. The
-    /// compositor tells the time at which the display is to show the frame, which it makes up to a frame
-    /// of the display earlier, so it took no longer than that. For the same reason, this must be longer
-    /// than two frames of any usual display.
-    const prompt_commit_ms = 100;
+    /// How far apart two of the compositor's frames may be, with a commit to process between them, for it
+    /// not to count as stalled any more. It is what a wait gives up after, as the question is whether one
+    /// would. It is longer than two frames of any usual display.
+    const prompt_interval_ms = 100;
 
-    /// How long after a commit a frame's time must be for the frame to surely have it. It is longer than
-    /// a frame of any usual display, as the frame is made up to that much before its time. It is less
-    /// than `prompt_commit_ms`, so that a commit with a frame after it is one or the other.
+    /// How long after a commit the time of the next frame may be for the same, however long ago the frame
+    /// before is, as the compositor makes none if there is nothing to do. It is at most half of
+    /// `prompt_interval_ms`: a slow compositor might just happen to make its frame then.
+    const prompt_commit_ms = 50;
+
+    /// How long after a commit a frame's time must be for the frame to surely have it. The compositor
+    /// tells the time at which the display is to show the frame, which it makes up to a frame of the
+    /// display earlier, so this is longer than one of any usual display. It is not more than
+    /// `prompt_commit_ms`, so that a commit with a frame after it is one or the other.
     const processed_commit_ms = 50;
 
     /// The clock of `waitForCommit` in tests, if they set it.
@@ -90,7 +94,7 @@ pub const DCompTree = struct {
 
     /// How long after a commit `waitForCommit` gives up. It is longer than a frame of any usual
     /// display. Tests change it.
-    pub var commit_wait_limit_ns: u64 = prompt_commit_ms * std.time.ns_per_ms;
+    pub var commit_wait_limit_ns: u64 = prompt_interval_ms * std.time.ns_per_ms;
 
     pub fn init(dcomp_lib: *const dcomp.DCompLib, hwnd: win32.HWND, diag: *Diag) Error!DCompTree {
         var dc_dev: ?*dcomp.IDCompositionDevice = null;
@@ -298,6 +302,9 @@ pub const DCompTree = struct {
         self.committed_ns = nowNs();
         self.committed_after = stats.lastFrameTime;
         self.committed_at = at;
+        // compositorStalled might never see this frame: with an app that draws at the pace of the display,
+        // the compositor may make each of its frames between the wait and the commit.
+        if (self.stalled and self.promptFrame(stats)) self.stalled = false;
         if (at == 0 or self.pending_since == 0 or stats.lastFrameTime > self.pending_after) {
             self.pending_since = at;
             self.pending_after = stats.lastFrameTime;
@@ -363,10 +370,9 @@ pub const DCompTree = struct {
     /// A compositor that does not tell counts as stalled. Only the render thread may call it.
     ///
     /// A single frame does not end the stall: a slow compositor makes one now and then, and each would
-    /// have the next wait give up again. What does is a frame soon after the first commit that the
-    /// compositor had not processed yet. As this compares the compositor's own times, it does not matter
-    /// how often it is called. A frame's time can be later than a commit made after it, so the frames that
-    /// the compositor told of at the commit do not count.
+    /// have the next wait give up again. What does is a prompt one (see `promptFrame`). As that compares
+    /// the compositor's own times, it does not matter how often this is called. A frame's time can be later
+    /// than a commit made after it, so the frames that the compositor told of at the commit do not count.
     ///
     /// If the frames with hooks are far apart, and the compositor also makes frames for other windows, the
     /// last frame can be long after that commit even so. As it surely has the last commit then, the next
@@ -376,12 +382,22 @@ pub const DCompTree = struct {
         const stats = self.frameStatistics();
         const last = stats.lastFrameTime;
         if (last == 0 or self.committed_at == 0) return true;
-        const ms = @divTrunc(stats.timeFrequency, 1000);
-        if (last > self.pending_after and last - self.pending_since <= prompt_commit_ms * ms) {
+        if (self.promptFrame(stats)) {
             self.stalled = false;
             return false;
         }
+        const ms = @divTrunc(stats.timeFrequency, 1000);
         return last <= self.committed_after or last - self.committed_at < processed_commit_ms * ms;
+    }
+
+    /// Whether the compositor's last frame was soon after the frame before the first commit that it had not
+    /// processed yet, or soon after that commit. The former tells how far apart its frames are, and is
+    /// what counts for an app that keeps drawing.
+    fn promptFrame(self: *const DCompTree, stats: dcomp.DCOMPOSITION_FRAME_STATISTICS) bool {
+        const last = stats.lastFrameTime;
+        if (self.pending_since == 0 or last <= self.pending_after) return false;
+        const ms = @divTrunc(stats.timeFrequency, 1000);
+        return last - self.pending_after <= prompt_interval_ms * ms or last - self.pending_since <= prompt_commit_ms * ms;
     }
 };
 
@@ -1413,16 +1429,19 @@ const SlowComposition = struct {
     }
 
     const Result = struct {
-        /// The frames that waited longer than `Limits.long`, and than 90 ms.
+        /// How many frames waited longer than `run` was told, and than 90 ms.
         long: usize = 0,
         gave_up: usize = 0,
         /// The last frame that was treated as stalled.
         last_stalled: usize = 0,
+        /// `long` and `gave_up` up to the first frame that gave up.
+        first_long: usize = 0,
+        first_gave_up: usize = 0,
     };
 
     /// Does what the backend does for the frames with hooks, whose starts are `gap` apart: it looks for a
-    /// stall when it draws, waits when it presents, and commits.
-    fn run(self: *SlowComposition, interval: i64, total: i64, gap: i64, long: i64) !Result {
+    /// stall when it draws, waits when it presents, and commits after `work` of the hooks.
+    fn run(self: *SlowComposition, interval: i64, total: i64, gap: i64, work: i64, long: i64) !Result {
         const t = &self.tree;
         var r: Result = .{};
         var diag = Diag.none();
@@ -1430,6 +1449,7 @@ const SlowComposition = struct {
         f.due = @min(f.due, f.firstFrame());
         const end = f.now + total;
         var i: usize = 0;
+        var given_up = false;
         while (f.now < end) : (i += 1) {
             const start = f.now;
             f.event_count = 0;
@@ -1441,9 +1461,16 @@ const SlowComposition = struct {
             }
             _ = t.waitForCommit();
             if (t.stalled) try f.expectEvents(&.{});
+            const waited = f.now - start;
+            if (waited > long) r.long += 1;
+            if (waited > 90 * ms) r.gave_up += 1;
+            if (t.stalled and !given_up) {
+                given_up = true;
+                r.first_long = r.long;
+                r.first_gave_up = r.gave_up;
+            }
+            f.now += work;
             try t.commitFrame(&diag);
-            if (f.now - start > long) r.long += 1;
-            if (f.now - start > 90 * ms) r.gave_up += 1;
             f.now = @max(f.now, start + gap);
         }
         return r;
@@ -1463,7 +1490,7 @@ test "a slow compositor is waited for once" {
                     defer s.deinit();
                     // A compositor that is nearly prompt may have the frames wait for what is left until
                     // its next frame.
-                    const r = try s.run(interval, 6000 * ms, gap, @max(200 * ms - interval, 0) + 5 * ms);
+                    const r = try s.run(interval, 6000 * ms, gap, 0, @max(200 * ms - interval, 0) + 5 * ms);
                     try std.testing.expect(r.gave_up <= 1);
                     try std.testing.expect(r.long <= 1);
                 }
@@ -1484,14 +1511,61 @@ test "a compositor that is prompt again is waited for" {
                     errdefer std.debug.print("every {d} us, {d} us ahead, hooks every {d} us, steady {}\n", .{ interval, ahead, gap, steady });
                     var s = SlowComposition.init(ahead, steady);
                     defer s.deinit();
-                    _ = try s.run(100000 * ms, 1000 * ms, gap, 0);
+                    _ = try s.run(100000 * ms, 1000 * ms, gap, 0, 0);
                     s.tree.stalled = true;
-                    const r = try s.run(interval, 3000 * ms, gap, interval + 10 * ms);
+                    const r = try s.run(interval, 3000 * ms, gap, 0, interval + 10 * ms);
                     try std.testing.expectEqual(@as(usize, 0), r.long);
                     // The first frames cannot know yet, up to one that is after the compositor's second
                     // frame.
                     try std.testing.expect(r.last_stalled <= @as(usize, @intCast(@divTrunc(2 * interval, gap))) + 2);
                     if (gap <= 16 * ms) try std.testing.expect(!s.tree.stalled);
+                }
+            }
+        }
+    }
+}
+
+// If a frame's hooks take long, the compositor may make its frame between the wait and the commit. An app
+// that draws at the pace of the display has it there each time, and only the commit sees it then.
+test "work between the wait and the commit does not hide the compositor's frames" {
+    const f = FakeComposition;
+    const ms = SlowComposition.ms;
+    for ([_]i64{ 2 * ms, 8 * ms, 12 * ms }) |work| {
+        for ([_]i64{ 16 * ms, 31 * ms }) |interval| {
+            for ([_]i64{ 0, @divTrunc(interval, 2), interval }) |ahead| {
+                for ([_]i64{ interval, @divTrunc(interval, 2) }) |gap| {
+                    if (gap <= work) continue;
+                    var phase: i64 = 0;
+                    while (phase < interval) : (phase += ms) {
+                        errdefer std.debug.print("{d} us of work, every {d} us, {d} us ahead, hooks every {d} us, phase {d}\n", .{ work, interval, ahead, gap, phase });
+                        var s = SlowComposition.init(ahead, false);
+                        defer s.deinit();
+                        _ = try s.run(100000 * ms, 1000 * ms, gap, work, 0);
+                        s.tree.stalled = true;
+                        f.now = (@divTrunc(f.now, interval) + 1) * interval + phase;
+                        const r = try s.run(interval, 2000 * ms, gap, work, interval + 10 * ms);
+                        try std.testing.expectEqual(@as(usize, 0), r.long);
+                        try std.testing.expect(r.last_stalled <= @as(usize, @intCast(@divTrunc(2 * interval, gap))) + 2);
+                    }
+                }
+            }
+        }
+        // It must not end the stall of a slow compositor either.
+        for ([_]i64{ 120 * ms, 150 * ms, 200 * ms, 260 * ms }) |interval| {
+            for ([_]i64{ 0, 16 * ms, 31 * ms, 42 * ms }) |ahead| {
+                for ([_]i64{ 4 * ms, 16 * ms, 31 * ms, 40 * ms, 55 * ms, 67 * ms, 100 * ms }) |hooks| {
+                    const gap = @max(hooks, work);
+                    var phase: i64 = 0;
+                    while (phase < interval) : (phase += 10 * ms) {
+                        errdefer std.debug.print("{d} us of work, every {d} us, {d} us ahead, hooks every {d} us, phase {d}\n", .{ work, interval, ahead, gap, phase });
+                        var s = SlowComposition.init(ahead, false);
+                        defer s.deinit();
+                        f.now = (@divTrunc(f.now, interval) + 1) * interval + phase;
+                        const r = try s.run(interval, 4000 * ms, gap, work, @max(200 * ms - interval, 0) + 5 * ms);
+                        if (!s.tree.stalled and r.first_long == 0) continue; // It never gave up.
+                        try std.testing.expectEqual(r.first_gave_up, r.gave_up);
+                        try std.testing.expectEqual(r.first_long, r.long);
+                    }
                 }
             }
         }
