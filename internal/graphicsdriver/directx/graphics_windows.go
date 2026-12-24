@@ -342,6 +342,10 @@ type swapChain struct {
 	// attachReady reports, while attachPending, that the swap chain's first frame was presented.
 	attachReady bool
 
+	// presentAfterHooks reports, during a present with a hook, that the visual might show the swap chain
+	// already, so that it is presented after the hook, right before the commit.
+	presentAfterHooks bool
+
 	// previous is the swap chain that tree's visual still shows while attachPending, which swapChain
 	// replaces. It is nil if the visual shows nothing yet.
 	previous *_IDXGISwapChain
@@ -618,8 +622,11 @@ func (s *swapChain) setCompositionSwapChain(swapChain *_IDXGISwapChain, transpar
 
 // detachRequested reports whether the next frame must be drawn to a swap chain that tree's visual does
 // not show, as a hook of SyncNextPresent waits for the frame, but the current swap chain is shown.
+//
+// While the compositor is stalled, the frames go to the shown swap chain. The compositor might not have
+// let go of the spare one, and it would keep any new one until it goes on.
 func (s *swapChain) detachRequested() bool {
-	return s.tree != nil && !s.attachPending && s.infra.hooks.queuedFor(s.tree)
+	return s.tree != nil && !s.attachPending && s.infra.hooks.queuedFor(s.tree) && !s.tree.compositorStalled()
 }
 
 // detach makes a swap chain like the current one, but which tree's visual does not show, the one to
@@ -680,9 +687,9 @@ func (s *swapChain) canReuseBuffers(width, height int) bool {
 }
 
 // resize reallocates the back buffers. A composition swap chain whose alpha mode the host changed
-// is created anew in that mode instead, and so is one that must be detached (see detachRequested); the visual keeps showing the current one until the new one's
-// first present. The caller must release all the references to the current back buffers and make sure
-// that the GPU no longer uses them.
+// is created anew in that mode instead, and so is one that must be detached (see detachRequested); the
+// visual keeps showing the current one until the new one's first present. The caller must release all the
+// references to the current back buffers and make sure that the GPU no longer uses them.
 func (s *swapChain) resize(width, height int) error {
 	if s.swapChain == nil {
 		return fmt.Errorf("directx: swap chain must be initialized at resize, but is not")
@@ -806,8 +813,8 @@ func (s *swapChain) getBuffer(buffer uint32, riid *windows.GUID) (unsafe.Pointer
 // later swap chain fails. Errors across swap chains are combined with errors.Join.
 //
 // The DirectComposition trees that show a new or a resized swap chain are committed after all the
-// presents. waitForGPU waits for the GPU to be idle; it is called at most once, and only if one of the
-// swap chains is new.
+// presents. waitForGPU waits for the GPU to be idle; it is only called if one of the swap chains is new or
+// has a hook.
 //
 // Only the first visible swap chain is presented with the sync interval 1, and the rest with 0. Each
 // present with the sync interval 1 blocks until a vertical blank, so presenting every window that way
@@ -818,11 +825,13 @@ func (s *swapChain) getBuffer(buffer uint32, riid *windows.GUID) (unsafe.Pointer
 // A swap chain with a hook of SyncNextPresent is presented with the sync interval 0, and waits for the
 // compositor to process the last commit instead, which comes once per vertical blank too. By then, the
 // compositor has also let go of the swap chain that the commit replaced, which this frame might
-// present again. If the compositor makes no frames, such as while the display is off, the wait ends
-// after a time limit and the frame goes on all the same (see dcompTree.waitForCommit). The frame is normally in a detached swap chain, so nothing shows until the commit
-// after the hook. If the hook came only after the frame's first draw, the swap chain is the shown one.
-// Its present and its commit are then done back to back, after the hook, which can still fall on
-// different vertical blanks, if rarely.
+// present again. The frame is normally in a detached swap chain, so nothing shows until the commit after
+// the hook.
+//
+// The compositor might show the swap chain already, though: if the hook came only after the frame's first
+// draw, or if the compositor makes no frames, such as while the display is off, and the wait gave up (see
+// dcompTree.waitForCommit). The present and the commit are then done back to back, after the hook. They
+// can still fall on different vertical blanks, if rarely.
 func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int) error, waitForGPU func() error) error {
 	occluded := true
 	var waited bool
@@ -857,12 +866,15 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 	for i, s := range swapChains {
 		s.attachReady = false
 		hooked := g.hooks.presentingFor(s.tree)
+		s.presentAfterHooks = false
 		if hooked {
-			if err := s.tree.waitForCommit(); err != nil {
+			processed, err := s.tree.waitForCommit()
+			if err != nil {
 				errs = append(errs, err)
 			}
+			s.presentAfterHooks = !s.attachPending || !processed
 		}
-		if !hooked || s.attachPending {
+		if !s.presentAfterHooks {
 			present(i, !hooked && !waited)
 		}
 		if hooked || s.attachReady {
@@ -883,8 +895,14 @@ func (g *graphicsInfra) present(swapChains []*swapChain, onPresented func(i int)
 	for i, s := range swapChains {
 		if g.hooks.presentingFor(s.tree) {
 			g.hooks.run(s.tree)
-			if !s.attachPending {
+			if s.presentAfterHooks {
 				present(i, false)
+				if s.attachReady {
+					if err := waitForGPU(); err != nil {
+						errs = append(errs, err)
+						s.attachReady = false
+					}
+				}
 			}
 			if !s.attachPending || !s.attachReady {
 				// Commit what the hooks changed, even if there is no frame to show with it.

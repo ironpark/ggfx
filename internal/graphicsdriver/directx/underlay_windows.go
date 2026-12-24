@@ -63,6 +63,11 @@ type dcompTree struct {
 	committedAfter int64
 	stats          _DCOMPOSITION_FRAME_STATISTICS
 
+	// stalled is set once waitForCommit gave up, until the compositor makes a frame after its last one,
+	// at stalledAfter, or 0 if unknown. Only the rendering thread uses them.
+	stalled      bool
+	stalledAfter int64
+
 	// transparent is the alpha mode the host asked for with SetOpaque: false (the default) presents
 	// the swap chain opaque, ignoring its alpha, and true premultiplied, so the underlays show where
 	// the screen is transparent. The swap chain picks it up at the next draw to its screen.
@@ -215,35 +220,68 @@ func (t *dcompTree) beginBatch() {
 // usual display. Tests change it.
 var commitWaitLimit = 100 * time.Millisecond
 
-// waitForCommit waits until the compositor has processed the last commit that showed a frame, but no
-// longer than commitWaitLimit after it. The compositor might make no frames, such as while the
-// display is off.
+// waitForCommit waits until the compositor has processed the last commit that showed a frame, and
+// reports whether it has. It gives up commitWaitLimit after the commit, as the compositor might make no
+// frames, such as while the display is off. It then does not wait again until the compositor has made
+// one, for the frames not to take that long each.
 //
 // WaitForCommitCompletion has no time limit, and as long as it waits, it blocks the calls of all
 // threads into the device, so that waiting on another thread would not help. It is therefore only
 // called once the compositor has made a frame since the commit. Then it mostly returns at once, and
-// otherwise after the next frame.
+// otherwise after the next frame. What is left is that it never returns if the compositor stalls
+// between that frame and the next one, and the last commit was too late for the former.
 //
 // It does not hold mu meanwhile. Only the rendering thread, which also releases the tree, may call it.
-func (t *dcompTree) waitForCommit() error {
+func (t *dcompTree) waitForCommit() (bool, error) {
 	t.mu.Lock()
 	d := t.device
 	t.mu.Unlock()
-	if d == nil || !t.awaiting {
-		return nil
+	if d == nil {
+		return false, nil
+	}
+	if t.compositorStalled() {
+		return false, nil
+	}
+	if !t.awaiting {
+		return true, nil
 	}
 	t.awaiting = false
+	if time.Since(t.committed) >= commitWaitLimit {
+		// A frame since then has the commit. Do not wait for it: the host might have committed
+		// since, and the compositor stalled.
+		if last := t.lastFrameTime(d); last != 0 && t.committedAfter != 0 && last != t.committedAfter {
+			return true, nil
+		}
+	}
 	for time.Since(t.committed) < commitWaitLimit {
 		last := t.lastFrameTime(d)
 		if t.committedAfter == 0 {
 			t.committedAfter = last
 		}
 		if last != 0 && last != t.committedAfter {
-			return d.WaitForCommitCompletion()
+			if err := d.WaitForCommitCompletion(); err != nil {
+				return false, err
+			}
+			return true, nil
 		}
 		time.Sleep(time.Millisecond)
 	}
-	return nil
+	t.stalled, t.stalledAfter = true, t.committedAfter
+	return false, nil
+}
+
+// compositorStalled reports whether the compositor has made no frame since waitForCommit gave up. A
+// compositor that does not tell counts as stalled. Only the rendering thread may call it.
+func (t *dcompTree) compositorStalled() bool {
+	if !t.stalled || t.device == nil {
+		return false
+	}
+	last := t.lastFrameTime(t.device)
+	if t.stalledAfter == 0 {
+		t.stalledAfter = last
+	}
+	t.stalled = last == 0 || last == t.stalledAfter
+	return t.stalled
 }
 
 // syncHooks holds the hooks registered with SyncNextPresent until the present that runs them.
