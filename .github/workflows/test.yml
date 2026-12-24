@@ -77,6 +77,12 @@ jobs:
         run: |
           cd zig && zig build -Doptimize=Debug
 
+      # The Direct3D 12 tests of the Zig driver need Windows; they use WARP.
+      - name: zig build test (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          cd zig && zig build test
+
       # The tests run in a frame of the renderer with no window (internal/testing.MainInFrame).
       # Metal and DirectX draw without a surface; OpenGL needs a context, which the harness makes
       # with CGL on macOS and Mesa's surfaceless EGL on Linux. Linux leaves out the packages that

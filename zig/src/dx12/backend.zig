@@ -3123,6 +3123,11 @@ const SyncPresentTest = struct {
     var presenting = false;
     var recorded_present: ?*dxgi.IDXGISwapChain3 = null;
     var present_interval: win32.UINT = 0;
+    /// While set, the GPU seems to have finished nothing past `gpu_completed` until the backend waits
+    /// for it.
+    var gpu_busy = false;
+    var gpu_completed: u64 = 0;
+    var gpu_wait_target: u64 = 0;
 
     var real_device_vtbl: *const dcomp.IDCompositionDevice.Vtbl = undefined;
     var device_vtbl: VtblCopy(dcomp.IDCompositionDevice.Vtbl) = .{};
@@ -3132,6 +3137,9 @@ const SyncPresentTest = struct {
     var chain_vtbl: VtblCopy(dxgi.IDXGISwapChain3.Vtbl) = .{};
     var real_queue_vtbl: *const d3d12.ID3D12CommandQueue.Vtbl = undefined;
     var queue_vtbl: VtblCopy(d3d12.ID3D12CommandQueue.Vtbl) = .{};
+
+    var real_fence_vtbl: *const d3d12.ID3D12Fence.Vtbl = undefined;
+    var fence_vtbl: VtblCopy(d3d12.ID3D12Fence.Vtbl) = .{};
 
     backend: *Backend,
     surf: *Surface,
@@ -3192,6 +3200,24 @@ const SyncPresentTest = struct {
         return real_queue_vtbl.Signal(queue, fence, value);
     }
 
+    fn getCompletedValue(fence: *d3d12.ID3D12Fence) callconv(.winapi) win32.UINT64 {
+        const completed = real_fence_vtbl.GetCompletedValue(fence);
+        if (!gpu_busy) return completed;
+        if (gpu_wait_target > gpu_completed and completed >= gpu_wait_target) {
+            gpu_completed = gpu_wait_target;
+            record("gpu done");
+        }
+        return @min(completed, gpu_completed);
+    }
+
+    fn setEventOnCompletion(fence: *d3d12.ID3D12Fence, value: win32.UINT64, event: win32.HANDLE) callconv(.winapi) win32.HRESULT {
+        if (gpu_busy) {
+            record("gpu wait");
+            gpu_wait_target = value;
+        }
+        return real_fence_vtbl.SetEventOnCompletion(fence, value, event);
+    }
+
     fn init() !SyncPresentTest {
         if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
         var user32 = dynlib.DynLib.open("user32.dll") catch return error.SkipZigTest;
@@ -3238,6 +3264,12 @@ const SyncPresentTest = struct {
         queue_vtbl.copy(real_queue_vtbl);
         queue_vtbl.get().Signal = signal;
         backend.cmd_queue.vtbl = queue_vtbl.get();
+        real_fence_vtbl = backend.timeline_fence.vtbl;
+        fence_vtbl.copy(real_fence_vtbl);
+        fence_vtbl.get().GetCompletedValue = getCompletedValue;
+        fence_vtbl.get().SetEventOnCompletion = setEventOnCompletion;
+        backend.timeline_fence.vtbl = fence_vtbl.get();
+        gpu_busy = false;
         event_count = 0;
         fail_commit = false;
         fail_present = false;
@@ -3255,6 +3287,7 @@ const SyncPresentTest = struct {
         self.surf.dcomp.?.device.vtbl = real_device_vtbl;
         self.surf.dcomp.?.swapchain_visual.vtbl = real_visual_vtbl;
         self.backend.cmd_queue.vtbl = real_queue_vtbl;
+        self.backend.timeline_fence.vtbl = real_fence_vtbl;
         self.backend.deinit();
         destroyWindow(&self.user32, self.hwnd);
         self.user32.close();
@@ -3311,6 +3344,31 @@ const SyncPresentTest = struct {
         try std.testing.expectEqual(want.len, event_count);
     }
 };
+
+test "a new swapchain is shown only once the GPU has finished its frame" {
+    var t = try SyncPresentTest.init();
+    defer t.deinit();
+    try t.showFrame();
+
+    // Without a hook, as after SetOpaque, and with one.
+    for ([_]bool{ false, true }) |hook| {
+        if (hook) t.request() else t.backend.surfaceSetOpaque(t.handle, true);
+        try t.draw();
+        try std.testing.expect(t.surf.swapchain.?.attach_pending);
+        SyncPresentTest.gpu_completed = SyncPresentTest.real_fence_vtbl.GetCompletedValue(t.backend.timeline_fence);
+        SyncPresentTest.gpu_wait_target = 0;
+        SyncPresentTest.gpu_busy = true;
+        defer SyncPresentTest.gpu_busy = false;
+        try std.testing.expectEqual(hook, try t.end());
+        if (hook) {
+            try SyncPresentTest.expectEvents(&.{ "wait", "present", "signal", "gpu wait", "gpu done", "signal" });
+            try t.finish();
+            try SyncPresentTest.expectEvents(&.{ "content", "commit" });
+        } else {
+            try SyncPresentTest.expectEvents(&.{ "present", "signal", "gpu wait", "gpu done", "content", "commit", "signal" });
+        }
+    }
+}
 
 test "a frame with a hook shows in one commit with what the hook changed" {
     var t = try SyncPresentTest.init();
