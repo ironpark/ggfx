@@ -578,7 +578,8 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 		return
 	}
 
-	srcs := [graphics.ShaderSrcImageCount]*Image{whiteImage}
+	white := whiteImage.Load()
+	srcs := [graphics.ShaderSrcImageCount]*Image{white}
 
 	if len(i.tmpVerticesForFill) < 4*graphics.VertexFloatCount {
 		i.tmpVerticesForFill = make([]float32, 4*graphics.VertexFloatCount)
@@ -586,7 +587,7 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	// i.tmpVerticesForFill can be reused as this is sent to drawTriangles immediately.
 	graphics.QuadVerticesFromSrcAndMatrix(
 		i.tmpVerticesForFill,
-		1, 1, float32(whiteImage.width-1), float32(whiteImage.height-1),
+		1, 1, float32(white.width-1), float32(white.height-1),
 		float32(i.width), 0, 0, float32(i.height), 0, 0,
 		r, g, b, a)
 	is := graphics.QuadIndices()
@@ -596,7 +597,7 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	if a == 1 && i.lastBlend == graphicsdriver.BlendSourceOver {
 		blend = graphicsdriver.BlendSourceOver
 	}
-	sr := image.Rect(0, 0, whiteImage.width, whiteImage.height)
+	sr := image.Rect(0, 0, white.width, white.height)
 	// i.lastBlend is updated in drawTriangles.
 	i.drawTriangles(srcs, i.tmpVerticesForFill, is, blend, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil, true)
 }

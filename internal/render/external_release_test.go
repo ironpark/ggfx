@@ -15,6 +15,7 @@
 package render
 
 import (
+	"bytes"
 	"errors"
 	"image"
 	"runtime"
@@ -23,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
@@ -371,6 +373,8 @@ func TestExternalImageIsReleasedAfterAFailedAsyncFlush(t *testing.T) {
 	if err := BeginFrame(); err != nil {
 		t.Fatal(err)
 	}
+	// A new atlas page would make the flush synchronous, which would wait for beginGate forever.
+	commitAtlasMaintenance(t, d)
 	img.Deallocate()
 	if err := EndFrame(); err != nil {
 		t.Fatal(err)
@@ -479,5 +483,45 @@ func TestReleaserStopsAtALostDevice(t *testing.T) {
 	waitFor(t, "the releaser to stop", func() bool { return !releaserRunning() })
 	if n := released.Load(); n != 0 {
 		t.Fatalf("onRelease was called %d times", n)
+	}
+}
+
+// TestFillAfterWhiteImageIsLost loses the white image in a frame that fails, as a compaction of its
+// atlas page in that frame does.
+func TestFillAfterWhiteImageIsLost(t *testing.T) {
+	d := useImporterDriver(t, false)
+	t.Cleanup(func() { theErr.Store(nil) })
+
+	if err := BeginFrame(); err != nil {
+		t.Fatal(err)
+	}
+	// An unmanaged image has a texture of its own, which this frame creates.
+	whiteImage.Store(newWhiteImage(atlas.ImageTypeUnmanaged))
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+	beginErr := errors.New("injected Begin failure")
+	d.beginErr.Store(&beginErr)
+	if err := errors.Join(Flush(false), DrainDisposals()); !errors.Is(err, beginErr) {
+		t.Fatalf("the failed frame's error is %v, want %v", err, beginErr)
+	}
+	theErr.Store(nil)
+	if !whiteImage.Load().IsInvalidated() {
+		t.Fatal("the white image is not lost")
+	}
+
+	if err := BeginFrame(); err != nil {
+		t.Fatal(err)
+	}
+	img := NewImage(4, 4, atlas.ImageTypeRegular)
+	defer img.Deallocate()
+	img.Fill(1, 1, 1, 1, image.Rect(0, 0, 4, 4))
+	got := make([]byte, 4)
+	img.ReadPixels(got, image.Rect(1, 1, 2, 2))
+	if want := []byte{0xff, 0xff, 0xff, 0xff}; !bytes.Equal(got, want) {
+		t.Errorf("a filled pixel is %v, want %v", got, want)
+	}
+	if err := loadError(); err != nil {
+		t.Errorf("the fill failed: %v", err)
 	}
 }
