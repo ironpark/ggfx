@@ -47,7 +47,9 @@ import (
 // is one no fill of this frame or the last used, or, when the pages are at their size bound, the
 // least recently used one but the pages of the current flush; with none, a path stays on theAtlas. The pages
 // survive a loss of the GPU's resources like any image: internal/atlas saves and restores the
-// pixels of all of them.
+// pixels of all of them. A frame that fails can lose a page, or the draw of a buffer on it, which the
+// page is lost with (see render.Image.InvalidateOnLostDraw). It is removed then, and its paths are drawn
+// again.
 //
 // The cache is protected by theFillPathM.
 var theStencilCache stencilCache
@@ -179,6 +181,7 @@ func stencilBuffer(region image.Rectangle, antialias bool, k int) image.Rectangl
 func (c *stencilCache) place(now int64, paths []*Path, rbs []image.Rectangle, antialias []bool, slots []stencilSlot) {
 	c.flush++
 	c.pinnedBytes = 0
+	c.removeLost()
 	c.expire(now)
 	limit := maxStencilImageSize()
 	maxRegionSize := min(stencilMaxRegionSize, limit)
@@ -402,6 +405,7 @@ func (c *stencilCache) newPage(s image.Point) *stencilPage {
 		img:  ggfx.NewImageWithOptions(image.Rectangle{Max: size}, &ggfx.NewImageOptions{Unmanaged: true}),
 		size: size,
 	}
+	imageHooks.Render(pg.img).InvalidateOnLostDraw()
 	c.pages = append(c.pages, pg)
 	c.bytes.Add(bytes)
 	return pg
@@ -468,6 +472,15 @@ func (c *stencilCache) remove(pg *stencilPage) {
 	c.bytes.Add(-pageBytes(pg.size))
 	i := slices.Index(c.pages, pg)
 	c.pages = slices.Delete(c.pages, i, i+1)
+}
+
+// removeLost removes the pages that are lost.
+func (c *stencilCache) removeLost() {
+	for i := len(c.pages) - 1; i >= 0; i-- {
+		if pg := c.pages[i]; isLost(pg.img) {
+			c.remove(pg)
+		}
+	}
 }
 
 // expire removes the pages no fill used in the last 2*recent.Window frames, so the cache gives its

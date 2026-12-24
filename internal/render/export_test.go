@@ -15,7 +15,9 @@
 package render
 
 import (
+	"errors"
 	"image"
+	"testing"
 )
 
 const (
@@ -36,4 +38,47 @@ func (i *Image) CachedPixelsSizeForTesting() int {
 func (i *Image) ReadPixelsForTesting(pixels []byte, region image.Rectangle) (bool, error) {
 	err := i.readPixels(pixels, region)
 	return err == nil, err
+}
+
+// LoseFrameForTesting ends the open frame with a flush that fails before any of its commands runs,
+// and begins the next one.
+func LoseFrameForTesting(t testing.TB) {
+	t.Helper()
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+
+	beginErr := errors.New("injected Begin failure")
+	lifecycleM.Lock()
+	realDriver := driver
+	d := &importerDriver{Graphics: realDriver}
+	d.beginErr.Store(&beginErr)
+	driver = d
+	lifecycleM.Unlock()
+
+	err := errors.Join(Flush(false), DrainDisposals())
+
+	lifecycleM.Lock()
+	driver = realDriver
+	lifecycleM.Unlock()
+	theErr.Store(nil)
+	if err := BeginFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(err, beginErr) {
+		t.Fatalf("the lost frame's error is %v, want %v", err, beginErr)
+	}
+}
+
+// NextFrameForTesting ends the open frame and begins the next one.
+func NextFrameForTesting(t testing.TB) {
+	t.Helper()
+	err := errors.Join(EndFrame(), Flush(false))
+	if beginErr := BeginFrame(); beginErr != nil {
+		// It returns the error of a read in the last frame, and only once.
+		err = errors.Join(err, beginErr, BeginFrame())
+	}
+	if err != nil {
+		t.Error(err)
+	}
 }

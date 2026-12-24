@@ -18,6 +18,7 @@
 package render
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"image"
@@ -62,8 +63,8 @@ var (
 
 	theErr atomic.Pointer[error]
 
-	// whiteImage is the source a fill draws from.
-	whiteImage *Image
+	// whiteImage is the source a fill draws from. BeginFrame replaces it once it is lost.
+	whiteImage atomic.Pointer[Image]
 )
 
 const (
@@ -76,13 +77,24 @@ const (
 func init() {
 	library.Store(int32(GraphicsLibraryUnknown))
 
-	whiteImage = NewImage(3, 3, atlas.ImageTypeRegular)
-	pix := make([]byte, 4*whiteImage.width*whiteImage.height)
-	for i := range pix {
-		pix[i] = 0xff
-	}
+	whiteImage.Store(newWhiteImage(atlas.ImageTypeRegular))
+}
+
+func newWhiteImage(imageType atlas.ImageType) *Image {
+	img := NewImage(3, 3, imageType)
 	// As a white image is used at Fill, use WritePixels instead.
-	whiteImage.WritePixels(pix, image.Rect(0, 0, whiteImage.width, whiteImage.height))
+	img.WritePixels(bytes.Repeat([]byte{0xff}, 4*img.width*img.height), image.Rect(0, 0, img.width, img.height))
+	return img
+}
+
+// restoreWhiteImage replaces the white image if it is lost, as any image on an atlas page is whose
+// texture was created in a batch that failed. An app can replace its own images, but not this one,
+// without which no fill draws anything. The lost one is left to the garbage collector, as another
+// goroutine might be drawing from it.
+func restoreWhiteImage() {
+	if whiteImage.Load().IsInvalidated() {
+		whiteImage.Store(newWhiteImage(atlas.ImageTypeRegular))
+	}
 }
 
 // Options are what Init is given.
@@ -448,6 +460,7 @@ func BeginFrame() error {
 		inFrame.Store(false)
 		return errors.Join(err, endErr)
 	}
+	restoreWhiteImage()
 	return nil
 }
 
