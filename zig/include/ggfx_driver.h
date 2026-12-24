@@ -659,6 +659,9 @@ typedef struct GgfxDMABufPlane {
     uint64_t modifier;
 } GgfxDMABufPlane;
 
+/* The fence of sync_file_fd must signal. The first submission that reads the image waits for it at
+ * ALL_COMMANDS on the only graphics queue, so a fence that never signals stalls every later
+ * submission too. */
 typedef struct GgfxDMABufDesc {
     uint32_t        struct_size;
     uint32_t        width;

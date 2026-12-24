@@ -39,6 +39,10 @@ type DMABufPlane struct {
 //
 // The caller retains ownership of all file descriptors in Planes and SyncFileFD and
 // may close them once [NewExternalDMABufImage] returns.
+//
+// The fence of SyncFileFD must signal. The graphics queue waits for it with the first frame that
+// draws the image, and every frame after that one waits behind it, whatever it draws: a fence
+// that never signals, such as that of a producer that hung, stops all rendering.
 type DMABufDesc struct {
 	Width  int
 	Height int

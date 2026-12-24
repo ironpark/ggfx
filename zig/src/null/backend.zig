@@ -21,6 +21,8 @@ const Image = struct {
     format: abi.PixelFormat,
     with_depth: bool,
     is_screen: bool,
+    /// This backend imports nothing: a test sets it to have the replayer see an external image.
+    is_external: bool = false,
     surface_handle: u64,
     pixels: []u8,
     depth_pixels: []f32,
@@ -154,6 +156,7 @@ pub const Backend = struct {
             .internal_height = img.internal_height,
             .format = img.format,
             .is_screen = img.is_screen,
+            .is_external = img.is_external,
             .surface_handle = img.surface_handle,
         };
     }
