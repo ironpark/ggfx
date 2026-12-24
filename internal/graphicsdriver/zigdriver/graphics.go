@@ -446,10 +446,12 @@ func (g *Graphics) Trim() error {
 	}
 	g.errBuf[0] = 0
 	st := g.lib.deviceTrim(g.dev, &g.errBuf[0], uintptr(len(g.errBuf)))
+	err := statusToError("device_trim", st, g.errBuf[:])
 	if st == StatusOK {
-		g.pollRetiredExternalImages()
+		// A failure is a lost device, which the next submission reports.
+		_ = g.pollRetiredExternalImages()
 	}
-	return statusToError("device_trim", st, g.errBuf[:])
+	return err
 }
 
 // SupportsDirectComposition implements graphicsdriver.DirectCompositionReporter.
@@ -696,7 +698,8 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	}
 
 	g.shrinkSharedArena()
-	g.pollRetiredExternalImages()
+	// A failure is a lost device, which the next submission reports.
+	_ = g.pollRetiredExternalImages()
 
 	// Re-acquire the shared upload arena at frame boundaries if initial
 	// acquisition failed transiently or Trim() reclaimed the previous mapping.

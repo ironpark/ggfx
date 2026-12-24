@@ -406,6 +406,9 @@ type imageImpl struct {
 	backend                   *backend
 	backendCreatedInThisFrame bool
 
+	// release follows the release of an external image. It is nil for any other.
+	release *externalRelease
+
 	node *packing.Node
 
 	// pageIndex is the image's index in its page's images, while it is on a page.
@@ -813,6 +816,7 @@ func DiscardDeferred() {
 	clear(deferred)
 	deferred = nil
 	deferredM.Unlock()
+	forgetDeferredExternalDisposals()
 }
 
 func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, pixels []byte, region image.Rectangle) (ok bool, err error) {
@@ -874,13 +878,23 @@ func (i *Image) Deallocate() {
 	i.cleanup.Stop()
 
 	if !inFrame {
-		appendDeferred(func() {
-			i.deallocateImpl()
-		})
+		i.deferDeallocation()
 		return
 	}
 
 	i.deallocateImpl()
+	i.release.request(false)
+}
+
+// deferDeallocation deallocates i when the deferred functions run.
+func (i *imageImpl) deferDeallocation() {
+	// The request comes first, as a cleanup can run while another goroutine runs the deferred
+	// functions.
+	i.release.request(true)
+	appendDeferred(func() {
+		i.deallocateImpl()
+		i.release.undefer()
+	})
 }
 
 func (i *imageImpl) deallocateImpl() {
@@ -1175,9 +1189,7 @@ func (i *Image) canBePutOnAtlas() bool {
 func (i *imageImpl) cleanup() {
 	// A function from finalizer must not be blocked, but disposing operation can be blocked.
 	// Defer this operation until it becomes safe. (#913)
-	appendDeferred(func() {
-		i.deallocateImpl()
-	})
+	i.deferDeallocation()
 }
 
 func (i *Image) allocate(forbiddenBackends []*backend, asSource bool) {
@@ -1361,6 +1373,7 @@ func FlushCommands(graphicsDriver graphicsdriver.Graphics, present bool) error {
 	if err := graphicscommand.FlushCommands(graphicsDriver, mode); err != nil {
 		return err
 	}
+	externalDisposalsFlushed()
 
 	return nil
 }
@@ -1410,6 +1423,11 @@ func DrainDisposals(graphicsDriver graphicsdriver.Graphics) error {
 	if graphicsDriver == nil {
 		return nil
 	}
+	return drainDisposals(graphicsDriver)
+}
+
+// drainDisposals is DrainDisposals with backendsM held.
+func drainDisposals(graphicsDriver graphicsdriver.Graphics) error {
 	if inited.Load() {
 		flushDeferred()
 		for _, b := range theBackends {
@@ -1418,7 +1436,11 @@ func DrainDisposals(graphicsDriver graphicsdriver.Graphics) error {
 	}
 	err := graphicscommand.FlushCommands(graphicsDriver, graphicsdriver.FlushModeIntermediate)
 	graphicscommand.Sync()
-	return errors.Join(err, graphicscommand.DrainAsyncErr())
+	if err = errors.Join(err, graphicscommand.DrainAsyncErr()); err != nil {
+		return err
+	}
+	externalDisposalsFlushed()
+	return nil
 }
 
 // DrainForTrim flushes any deferred work and queued commands synchronously before Trim advances

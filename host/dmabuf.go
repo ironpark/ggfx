@@ -31,6 +31,23 @@ type VulkanDRMInfo struct {
 	Modifiers   map[uint32][]uint64
 }
 
+// PollReleases collects the external images ([ggfx.NewExternalDMABufImage]) that were deallocated
+// and that the GPU has finished using, and schedules their onRelease callbacks. It waits neither
+// for the GPU nor for the callbacks. pending is how many external images were deallocated whose
+// onRelease has not been called yet: while it is not 0, there is a reason to poll again.
+//
+// The renderer collects the releases by itself, so only an application that sets
+// [Options.SingleThread] has to call PollReleases, on the renderer's thread, when it waits for a
+// buffer back without rendering or trimming. Others can call it from any goroutine to have a
+// buffer back sooner.
+//
+// Outside a frame, PollReleases first runs the graphics commands queued so far if a deallocation
+// is among them. An error of theirs is returned and also recorded for the next [BeginFrame]. Inside
+// a frame it only collects, as the flush that follows the frame runs its commands.
+func PollReleases() (pending int, err error) {
+	return render.PollExternalReleases()
+}
+
 // QueryVulkanDRMInfo reports the Linux Vulkan device's DRM render node and
 // supported DMA-BUF formats and modifiers. Only modifiers the device can import
 // and sample are listed; import needs VK_EXT_image_drm_format_modifier and

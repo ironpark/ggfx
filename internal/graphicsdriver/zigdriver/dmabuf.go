@@ -24,7 +24,10 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
-var _ graphicsdriver.DMABufImporter = (*Graphics)(nil)
+var (
+	_ graphicsdriver.DMABufImporter        = (*Graphics)(nil)
+	_ graphicsdriver.ExternalReleasePoller = (*Graphics)(nil)
+)
 
 const drmMajor = 226
 
@@ -154,27 +157,41 @@ func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRele
 	}, nil
 }
 
+// PollExternalReleases implements graphicsdriver.ExternalReleasePoller.
+// Must be called on the render thread.
+func (g *Graphics) PollExternalReleases() error {
+	if g.closed.Load() {
+		return ErrClosed
+	}
+	return g.pollRetiredExternalImages()
+}
+
 // pollRetiredExternalImages drains retired external image release tokens from the
 // native driver and hands their registered Go callbacks to the release dispatcher.
 // Must be called on the render thread.
-func (g *Graphics) pollRetiredExternalImages() {
+func (g *Graphics) pollRetiredExternalImages() error {
 	if g.lib == nil || g.lib.fnImageRetirePoll == 0 || g.dev == 0 {
-		return
+		return nil
 	}
 	g.extReleaseMu.Lock()
 	pending := len(g.extReleases)
 	g.extReleaseMu.Unlock()
 	if pending == 0 {
-		return
+		return nil
 	}
 
 	var tokens [64]uint64
 	var callbacks []func()
+	var err error
 	for {
 		var count uint32
 		g.errBuf[0] = 0
 		st := g.lib.imageRetirePoll(g.dev, &tokens[0], uint32(len(tokens)), &count, &g.errBuf[0], uintptr(len(g.errBuf)))
-		if st != StatusOK || count == 0 {
+		if st != StatusOK {
+			err = statusToError("image_retire_poll", st, g.errBuf[:])
+			break
+		}
+		if count == 0 {
 			break
 		}
 		if int(count) > len(tokens) {
@@ -194,6 +211,7 @@ func (g *Graphics) pollRetiredExternalImages() {
 	}
 
 	g.dispatchExternalReleases(callbacks)
+	return err
 }
 
 // drainExternalReleases dispatches any remaining external image release callbacks
