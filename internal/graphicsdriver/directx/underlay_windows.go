@@ -203,6 +203,11 @@ func (t *dcompTree) commitFrameLocked() error {
 	}
 	t.awaiting, t.committed, t.committedAfter = true, dcompNow(), after
 	t.committedAt = at
+	if t.stalled && t.promptFrame(after) {
+		// compositorStalled might never see this frame: with an app that draws at the pace of the
+		// display, the compositor may make each of its frames between the wait and the commit.
+		t.stalled = false
+	}
 	if at == 0 || t.pendingSince == 0 || after > t.pendingAfter {
 		t.pendingSince, t.pendingAfter = at, after
 	}
@@ -259,19 +264,23 @@ func (t *dcompTree) beginBatch() {
 
 // commitWaitLimit is how long after a commit waitForCommit gives up. It is longer than a frame of any
 // usual display. Tests change it.
-var commitWaitLimit = promptCommit
+var commitWaitLimit = promptInterval
 
 const (
-	// promptCommit is how long after a commit the time of the next frame may be for the compositor not to
-	// count as stalled any more. It is what a wait gives up after, as the question is whether one would.
-	// The compositor tells the time at which the display is to show the frame, which it makes up to a
-	// frame of the display earlier, so it took no longer than that. For the same reason, this must be
-	// longer than two frames of any usual display.
-	promptCommit = 100 * time.Millisecond
+	// promptInterval is how far apart two of the compositor's frames may be, with a commit to process
+	// between them, for it not to count as stalled any more. It is what a wait gives up after, as the
+	// question is whether one would. It is longer than two frames of any usual display.
+	promptInterval = 100 * time.Millisecond
+
+	// promptCommit is how long after a commit the time of the next frame may be for the same, however
+	// long ago the frame before is, as the compositor makes none if there is nothing to do. It is at
+	// most half of promptInterval: a slow compositor might just happen to make its frame then.
+	promptCommit = 50 * time.Millisecond
 
 	// processedCommit is how long after a commit a frame's time must be for the frame to surely have it.
-	// It is longer than a frame of any usual display, as the frame is made up to that much before its
-	// time. It is less than promptCommit, so that a commit with a frame after it is one or the other.
+	// The compositor tells the time at which the display is to show the frame, which it makes up to a
+	// frame of the display earlier, so this is longer than one of any usual display. It is not more than
+	// promptCommit, so that a commit with a frame after it is one or the other.
 	processedCommit = 50 * time.Millisecond
 )
 
@@ -335,10 +344,9 @@ func (t *dcompTree) waitForCommit() bool {
 // call it.
 //
 // A single frame does not end the stall: a slow compositor makes one now and then, and each would have
-// the next wait give up again. What does is a frame soon after the first commit that the compositor had
-// not processed yet. As this compares the compositor's own times, it does not matter how often it is
-// called. A frame's time can be later than a commit made after it, so the frames that the compositor
-// told of at the commit do not count.
+// the next wait give up again. What does is a prompt one (see promptFrame). As that compares the
+// compositor's own times, it does not matter how often this is called. A frame's time can be later than
+// a commit made after it, so the frames that the compositor told of at the commit do not count.
 //
 // If the frames with hooks are far apart, and the compositor also makes frames for other windows, the
 // last frame can be long after that commit even so. As it surely has the last commit then, the next
@@ -351,12 +359,26 @@ func (t *dcompTree) compositorStalled() bool {
 	if last == 0 || t.committedAt == 0 {
 		return true
 	}
-	ticks := func(d time.Duration) int64 { return int64(d) * t.stats.timeFrequency / int64(time.Second) }
-	if last > t.pendingAfter && last-t.pendingSince <= ticks(promptCommit) {
+	if t.promptFrame(last) {
 		t.stalled = false
 		return false
 	}
-	return last <= t.committedAfter || last-t.committedAt < ticks(processedCommit)
+	return last <= t.committedAfter || last-t.committedAt < t.ticks(processedCommit)
+}
+
+// promptFrame reports whether the compositor's last frame, at last, was soon after the frame before the
+// first commit that it had not processed yet, or soon after that commit. The former tells how far apart
+// its frames are, and is what counts for an app that keeps drawing.
+func (t *dcompTree) promptFrame(last int64) bool {
+	if t.pendingSince == 0 || last <= t.pendingAfter {
+		return false
+	}
+	return last-t.pendingAfter <= t.ticks(promptInterval) || last-t.pendingSince <= t.ticks(promptCommit)
+}
+
+// ticks returns d in the unit of the compositor's times. t.stats must be filled.
+func (t *dcompTree) ticks(d time.Duration) int64 {
+	return int64(d) * t.stats.timeFrequency / int64(time.Second)
 }
 
 // syncHooks holds the hooks registered with SyncNextPresent until the present that runs them.
