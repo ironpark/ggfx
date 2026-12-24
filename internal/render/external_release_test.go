@@ -39,6 +39,9 @@ type importerDriver struct {
 	disposals atomic.Int64
 	ends      atomic.Int64
 	pollErr   error
+
+	// endErr is what the next End returns, once.
+	endErr atomic.Pointer[error]
 }
 
 type importedImage struct {
@@ -56,6 +59,9 @@ func (i *importedImage) Dispose() {
 
 func (d *importerDriver) End(mode graphicsdriver.FlushMode) error {
 	d.ends.Add(1)
+	if err := d.endErr.Swap(nil); err != nil {
+		return errors.Join(*err, d.Graphics.End(mode))
+	}
 	return d.Graphics.End(mode)
 }
 
@@ -312,6 +318,24 @@ func TestReleaserOutlivesAPollError(t *testing.T) {
 	d.setGPU(false, nil)
 	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
 }
+
+// The flush of the releaser can return the error of what the app drew before, which the app has to
+// hear of, whatever error the releaser ran into before.
+func TestReleaserRecordsEveryFlushError(t *testing.T) {
+	d := useImporterDriver(t, false)
+	d.setGPU(false, errors.New("injected poll failure"))
+	mustImport(t, nopRelease).Deallocate()
+	waitFor(t, "the disposal to reach the driver", func() bool { return d.disposals.Load() == 1 })
+	time.Sleep(2 * releaserMaxDelay)
+
+	endErr := errors.New("injected End failure")
+	d.endErr.Store(&endErr)
+	mustImport(t, nopRelease).Deallocate()
+	t.Cleanup(func() { theErr.Store(nil) })
+	waitFor(t, "the flush's error to be recorded", func() bool { return errors.Is(loadError(), endErr) })
+}
+
+func nopRelease() {}
 
 type deviceLostError struct{}
 

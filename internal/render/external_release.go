@@ -27,13 +27,12 @@ import (
 // It waits neither for the GPU nor for the onRelease callbacks. pending is how many external
 // images were deallocated whose onRelease has not been called yet.
 func PollExternalReleases() (pending int, err error) {
-	return pollExternalReleases(true, true)
+	return pollExternalReleases(true)
 }
 
-// pollExternalReleases is PollExternalReleases that flushes only with drain. With record, the
-// flush's error is recorded for the next BeginFrame, as it can be that of any command queued
-// before.
-func pollExternalReleases(drain, record bool) (pending int, err error) {
+// pollExternalReleases is PollExternalReleases that flushes only with drain. The flush's error is
+// recorded for the next BeginFrame, as it can be that of any command queued before.
+func pollExternalReleases(drain bool) (pending int, err error) {
 	lifecycleM.RLock()
 	defer lifecycleM.RUnlock()
 
@@ -42,9 +41,7 @@ func pollExternalReleases(drain, record bool) (pending int, err error) {
 	}
 	drainErr, err := atlas.PollExternalReleases(driver, drain)
 	if drainErr != nil {
-		if record {
-			setError(drainErr)
-		}
+		setError(drainErr)
 		err = drainErr
 	}
 	return atlas.PendingExternalReleases(), err
@@ -104,11 +101,10 @@ func (r *externalReleaser) next(seen uint64, done bool) (uint64, bool) {
 
 func (r *externalReleaser) run() {
 	var (
-		seen     uint64
-		since    time.Time
-		delay    time.Duration
-		done     bool
-		recorded bool
+		seen  uint64
+		since time.Time
+		delay time.Duration
+		done  bool
 	)
 	for {
 		n, ok := r.next(seen, done)
@@ -121,9 +117,8 @@ func (r *externalReleaser) run() {
 		time.Sleep(delay)
 
 		elapsed := time.Since(since)
-		pending, err := pollExternalReleases(elapsed >= releaserDrainAfter, !recorded)
-		// One error is enough to tell of, and a lost device will release nothing until it closes.
-		recorded = recorded || err != nil
+		pending, err := pollExternalReleases(elapsed >= releaserDrainAfter)
+		// A lost device will release nothing until it closes.
 		done = pending == 0 || graphicscommand.IsTerminalError(err)
 
 		if delay = min(2*delay, releaserMaxDelay); elapsed >= releaserIdleAfter {
