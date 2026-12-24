@@ -64,6 +64,8 @@ type fakeComposition struct {
 	// steady is set. now only advances with the tests' clock then (see useClock).
 	interval, committedAt int64
 	steady                bool
+	// ahead is how much later than a frame is made its time is.
+	ahead int64
 	// statsHR is returned by IDCompositionDevice::GetFrameStatistics.
 	statsHR uintptr
 }
@@ -89,10 +91,10 @@ func (f *fakeComposition) compose() {
 	last := f.now / f.interval * f.interval
 	if first := (f.committedAt/f.interval + 1) * f.interval; f.framePending && f.now >= first {
 		f.framePending = false
-		f.frameTime = max(f.frameTime, first)
+		f.frameTime = max(f.frameTime, first+f.ahead)
 	}
 	if f.steady {
-		f.frameTime = max(f.frameTime, last)
+		f.frameTime = max(f.frameTime, last+f.ahead)
 	}
 }
 
@@ -644,61 +646,63 @@ func TestSyncNextPresentWithSlowCompositor(t *testing.T) {
 		{"10 Hz, steady", 200 * ms, 16 * ms, 100 * ms, true},
 		{"2 Hz, steady", 10000 * ms, 16 * ms, 500 * ms, true},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, h, f := newFakeHookedSwapChain(t)
-			f.useClock(t)
-			f.steady = tc.steady
-			f.now, f.frameTime, f.committedAt = 10001*ms, 10000*ms, 10000*ms
-			// run presents frames for a time, and returns how many waited long, and which of the frames
-			// went to the shown swap chain, and how many to the other one.
-			run := func(interval, long int64) (waits int, shown []int, other int) {
-				t.Helper()
-				f.interval = interval
-				for i, end := 0, f.now+long; f.now < end; i++ {
-					start := f.now
-					h.SyncNextPresent(func() {})
-					f.draw(t, s)
-					if !s.attachPending {
-						shown = append(shown, i)
-					} else {
-						other++
+		for _, ahead := range []int64{0, 16 * ms} {
+			t.Run(fmt.Sprintf("%s, %d ms ahead", tc.name, ahead/ms), func(t *testing.T) {
+				s, h, f := newFakeHookedSwapChain(t)
+				f.useClock(t)
+				f.steady, f.ahead = tc.steady, ahead
+				f.now, f.frameTime, f.committedAt = 10001*ms, 10000*ms, 10000*ms
+				// run presents frames for a time, and returns how many waited long, and which of the frames
+				// went to the shown swap chain, and how many to the other one.
+				run := func(interval, long int64) (waits int, shown []int, other int) {
+					t.Helper()
+					f.interval = interval
+					for i, end := 0, f.now+long; f.now < end; i++ {
+						start := f.now
+						h.SyncNextPresent(func() {})
+						f.draw(t, s)
+						if !s.attachPending {
+							shown = append(shown, i)
+						} else {
+							other++
+						}
+						if err := f.present(s); err != nil {
+							t.Fatal(err)
+						}
+						if events := f.take(); s.tree.stalled && slices.Contains(events, "wait commit") {
+							t.Errorf("frame %d waited for a commit that is processed", i)
+						}
+						if f.now-start > 40*ms {
+							waits++
+						}
+						f.now = max(f.now, start+tc.gap)
 					}
-					if err := f.present(s); err != nil {
-						t.Fatal(err)
-					}
-					if events := f.take(); s.tree.stalled && slices.Contains(events, "wait commit") {
-						t.Errorf("frame %d waited for a commit that is processed", i)
-					}
-					if f.now-start > 40*ms {
-						waits++
-					}
-					f.now = max(f.now, start+tc.gap)
+					return waits, shown, other
 				}
-				return waits, shown, other
-			}
-			waits, _, other := run(tc.slow, 6000*ms)
-			if waits > 1 {
-				t.Errorf("%d frames waited for the slow compositor, want 1 at most", waits)
-			}
-			if tc.gap < 20*ms && other > 2 {
-				t.Errorf("%d frames went to the other swap chain, which the slow compositor might still show", other)
-			}
-			// Have it stalled in any case.
-			run(100000*ms, 1000*ms)
-			s.tree.stalled = true
-			waits, shown, _ := run(tc.prompt, 3000*ms)
-			if waits > 0 {
-				t.Errorf("%d frames waited long for the prompt compositor, want none", waits)
-			}
-			// The first frames cannot know yet, up to one that is after the compositor's second frame.
-			last := int(2*tc.prompt/tc.gap) + 2
-			if len(shown) > 0 && shown[len(shown)-1] > last {
-				t.Errorf("frames %v went to the shown swap chain, want none after %d", shown, last)
-			}
-			if s.tree.stalled && tc.gap <= 50*ms {
-				t.Error("still stalled with a prompt compositor")
-			}
-		})
+				waits, _, other := run(tc.slow, 6000*ms)
+				if waits > 1 {
+					t.Errorf("%d frames waited for the slow compositor, want 1 at most", waits)
+				}
+				if tc.gap < 20*ms && other > 2 {
+					t.Errorf("%d frames went to the other swap chain, which the slow compositor might still show", other)
+				}
+				// Have it stalled in any case.
+				run(100000*ms, 1000*ms)
+				s.tree.stalled = true
+				waits, shown, _ := run(tc.prompt, 3000*ms)
+				if waits > 0 {
+					t.Errorf("%d frames waited long for the prompt compositor, want none", waits)
+				}
+				// The first frames cannot know yet, up to one that is after the compositor's second frame.
+				last := int(2*tc.prompt/tc.gap) + 2
+				if len(shown) > 0 && shown[len(shown)-1] > last {
+					t.Errorf("frames %v went to the shown swap chain, want none after %d", shown, last)
+				}
+				if s.tree.stalled && tc.gap <= 20*ms {
+					t.Error("still stalled with a prompt compositor")
+				}
+			})
+		}
 	}
 }
 

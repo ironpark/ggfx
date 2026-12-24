@@ -65,11 +65,12 @@ type dcompTree struct {
 
 	// stalled is set once waitForCommit gave up, until the compositor processes a commit promptly (see
 	// compositorStalled). committedAt is when the last commit that showed a frame was made, and
-	// pendingSince the first one after the compositor's last frame then, in the compositor's time, or 0
-	// if unknown. Only the rendering thread uses them.
+	// pendingSince the first one after the compositor's last frame then, which was at pendingAfter, in
+	// the compositor's time, or 0 if unknown. Only the rendering thread uses them.
 	stalled      bool
 	committedAt  int64
 	pendingSince int64
+	pendingAfter int64
 
 	// swapChain is the swap chain that presents to the content visual, once there is one. Only the
 	// rendering thread uses it.
@@ -202,8 +203,8 @@ func (t *dcompTree) commitFrameLocked() error {
 	}
 	t.awaiting, t.committed, t.committedAfter = true, dcompNow(), after
 	t.committedAt = at
-	if at == 0 || t.pendingSince == 0 || after > t.pendingSince {
-		t.pendingSince = at
+	if at == 0 || t.pendingSince == 0 || after > t.pendingAfter {
+		t.pendingSince, t.pendingAfter = at, after
 	}
 	return nil
 }
@@ -265,8 +266,11 @@ const (
 	// It is longer than a frame of any usual display, and at most half of what a wait gives up after.
 	promptCommit = 50 * time.Millisecond
 
-	// processedCommit is how long after a commit a frame must have been made to surely have it.
-	processedCommit = 20 * time.Millisecond
+	// processedCommit is how long after a commit a frame's time must be for the frame to surely have it.
+	// The compositor tells the time at which the display is to show the frame, which it makes up to a
+	// frame of the display earlier. This is less than promptCommit, so that a commit with a frame after
+	// it is one or the other.
+	processedCommit = 40 * time.Millisecond
 )
 
 // dcompNow and dcompSleep are the clock of waitForCommit. Tests change them.
@@ -331,7 +335,8 @@ func (t *dcompTree) waitForCommit() bool {
 // A single frame does not end the stall: a slow compositor makes one now and then, and each would have
 // the next wait give up again. What does is a frame soon after the first commit that the compositor had
 // not processed yet. As this compares the compositor's own times, it does not matter how often it is
-// called. If the frames with hooks are far apart, and the compositor also makes frames for other
+// called. A frame's time can be later than a commit made after it, so the frames that the compositor
+// told of at the commit do not count. If the frames with hooks are far apart, and the compositor also makes frames for other
 // windows, the last frame can be long after that commit even so. As it surely has the last commit
 // then, the next frame does not need to wait, and is not treated as stalled.
 func (t *dcompTree) compositorStalled() bool {
@@ -343,11 +348,11 @@ func (t *dcompTree) compositorStalled() bool {
 		return true
 	}
 	ticks := func(d time.Duration) int64 { return int64(d) * t.stats.timeFrequency / int64(time.Second) }
-	if last > t.pendingSince && last-t.pendingSince <= ticks(promptCommit) {
+	if last > t.pendingAfter && last-t.pendingSince <= ticks(promptCommit) {
 		t.stalled = false
 		return false
 	}
-	return last-t.committedAt < ticks(processedCommit)
+	return last <= t.committedAfter || last-t.committedAt < ticks(processedCommit)
 }
 
 // syncHooks holds the hooks registered with SyncNextPresent until the present that runs them.
