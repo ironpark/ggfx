@@ -55,9 +55,12 @@ const (
 
 	// The releaser leaves the disposals to the loop's own flush for releaserDrainAfter.
 	releaserDrainAfter = 8 * time.Millisecond
+)
 
-	// After releaserIdleAfter without another deallocation, something holds the images for long,
-	// such as a sync_file that does not signal, and the releaser polls every releaserIdleDelay.
+// After releaserIdleAfter without another deallocation, something holds the images for long, such
+// as a sync_file that does not signal, and the releaser polls every releaserIdleDelay. They are
+// variables for the tests.
+var (
 	releaserIdleAfter = time.Second
 	releaserIdleDelay = 100 * time.Millisecond
 )
@@ -69,11 +72,12 @@ type externalReleaser struct {
 	mu      sync.Mutex
 	running bool
 
-	// deallocations counts the calls of notify.
+	// deallocations counts the calls of notify, and wake has a value after one.
 	deallocations uint64
+	wake          chan struct{}
 }
 
-var theExternalReleaser externalReleaser
+var theExternalReleaser = externalReleaser{wake: make(chan struct{}, 1)}
 
 // notify tells of a deallocated external image. It does not block.
 func (r *externalReleaser) notify() {
@@ -81,6 +85,10 @@ func (r *externalReleaser) notify() {
 	defer r.mu.Unlock()
 	r.deallocations++
 	if r.running {
+		select {
+		case r.wake <- struct{}{}:
+		default:
+		}
 		return
 	}
 	r.running = true
@@ -101,28 +109,52 @@ func (r *externalReleaser) next(seen uint64, done bool) (uint64, bool) {
 
 func (r *externalReleaser) run() {
 	var (
-		seen  uint64
-		since time.Time
-		delay time.Duration
-		done  bool
+		seen uint64
+		done bool
+
+		last   time.Time // when the last deallocation was seen
+		pollAt time.Time
+		delay  time.Duration
+
+		// drainAt is from when the polls flush. Another deallocation puts it off only once a poll
+		// has flushed, so that a stream of them does not put it off forever.
+		drainAt time.Time
+		drained = true
 	)
 	for {
 		n, ok := r.next(seen, done)
 		if !ok {
 			return
 		}
-		if n != seen {
-			seen, since, delay = n, time.Now(), releaserMinDelay
-		}
-		time.Sleep(delay)
+		done = false
 
-		elapsed := time.Since(since)
-		pending, err := pollExternalReleases(elapsed >= releaserDrainAfter)
+		now := time.Now()
+		if n != seen {
+			if at := now.Add(releaserMinDelay); seen == 0 || at.Before(pollAt) {
+				pollAt = at
+			}
+			if drained {
+				drained, drainAt = false, now.Add(releaserDrainAfter)
+			}
+			seen, last, delay = n, now, releaserMinDelay
+		}
+		if wait := pollAt.Sub(now); wait > 0 {
+			select {
+			case <-time.After(wait):
+			case <-r.wake:
+				continue
+			}
+		}
+
+		drain := !time.Now().Before(drainAt)
+		pending, err := pollExternalReleases(drain)
+		drained = drained || drain
 		// A lost device will release nothing until it closes.
 		done = pending == 0 || graphicscommand.IsTerminalError(err)
 
-		if delay = min(2*delay, releaserMaxDelay); elapsed >= releaserIdleAfter {
+		if delay = min(2*delay, releaserMaxDelay); time.Since(last) >= releaserIdleAfter {
 			delay = releaserIdleDelay
 		}
+		pollAt = time.Now().Add(delay)
 	}
 }

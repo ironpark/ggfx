@@ -53,6 +53,23 @@ func appendDeferred(f func()) {
 	deferred = append(deferred, f)
 }
 
+// appendDeferredRelease defers f, which deallocates an external image, as appendDeferred does.
+// DiscardDeferred keeps it: whoever made the image waits for its release.
+func appendDeferredRelease(f func()) {
+	deferredM.Lock()
+	defer deferredM.Unlock()
+	if deferredTerminated {
+		return
+	}
+	deferredReleases = append(deferredReleases, f)
+}
+
+func hasDeferredReleases() bool {
+	deferredM.Lock()
+	defer deferredM.Unlock()
+	return len(deferredReleases) > 0
+}
+
 // TerminateDeferred switches the deferred queue into auto-discard mode and drops any currently
 // queued closures. After renderer termination, late Deallocate calls or GC cleanups discard their
 // deferred work immediately instead of accumulating closures indefinitely.
@@ -61,16 +78,21 @@ func TerminateDeferred() {
 	deferredTerminated = true
 	clear(deferred)
 	deferred = nil
+	clear(deferredReleases)
+	deferredReleases = nil
 	deferredM.Unlock()
 }
 
 func flushDeferred() {
 	deferredM.Lock()
-	fs := deferred
-	deferred = nil
+	fs, releases := deferred, deferredReleases
+	deferred, deferredReleases = nil, nil
 	deferredM.Unlock()
 
 	for _, f := range fs {
+		f()
+	}
+	for _, f := range releases {
 		f()
 	}
 }
@@ -357,6 +379,7 @@ var (
 	imagesUsedAsDestination = imageSmallSet{id: 1}
 
 	deferred           []func()
+	deferredReleases   []func()
 	deferredTerminated bool
 
 	// deferredM is a mutex for the slice operations. This must not be used for other usages.
@@ -809,14 +832,14 @@ func (i *Image) writePixels(graphicsDriver graphicsdriver.Graphics, pix []byte, 
 }
 
 // DiscardDeferred drops the calls deferred until the next BeginFrame without running them: what
-// they would have drawn, written or released is lost. It is for a process that begins no frame,
-// as a benchmark or a test with no renderer is, which would otherwise keep every draw it made.
+// they would have drawn, written or released is lost, but for the deallocations of external images.
+// It is for a process that begins no frame, as a benchmark or a test with no renderer is, which
+// would otherwise keep every draw it made.
 func DiscardDeferred() {
 	deferredM.Lock()
 	clear(deferred)
 	deferred = nil
 	deferredM.Unlock()
-	forgetDeferredExternalDisposals()
 }
 
 func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, pixels []byte, region image.Rectangle) (ok bool, err error) {
@@ -883,18 +906,23 @@ func (i *Image) Deallocate() {
 	}
 
 	i.deallocateImpl()
-	i.release.request(false)
+	i.release.queued()
+	i.release.request()
 }
 
 // deferDeallocation deallocates i when the deferred functions run.
 func (i *imageImpl) deferDeallocation() {
-	// The request comes first, as a cleanup can run while another goroutine runs the deferred
-	// functions.
-	i.release.request(true)
-	appendDeferred(func() {
+	if i.release == nil {
+		appendDeferred(i.deallocateImpl)
+		return
+	}
+	// The request comes last, for whoever it tells to find the function. By then another goroutine
+	// may have run it, and the driver may have released the image.
+	appendDeferredRelease(func() {
 		i.deallocateImpl()
-		i.release.undefer()
+		i.release.queued()
 	})
+	i.release.request()
 }
 
 func (i *imageImpl) deallocateImpl() {

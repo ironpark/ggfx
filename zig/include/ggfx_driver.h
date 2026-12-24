@@ -1062,6 +1062,10 @@ GgfxStatus ggfx_image_import_dmabuf(GgfxDevice* dev, uint32_t image_id,
 GgfxStatus ggfx_image_retire_poll(GgfxDevice* dev, uint64_t* out_tokens, uint32_t token_cap,
                                   uint32_t* out_count, char* err, size_t cap);
 
+/* [render-serialized] Returns 1 if ggfx_submit would now wait for the GPU to finish an earlier
+ * frame before it runs a batch, and 0 otherwise. It does not wait itself. An optional export. */
+uint32_t ggfx_submit_would_wait(GgfxDevice* dev);
+
 /* [render-serialized] Acquires or grows the shared upload arena (called during init before render
  * thread startup or on the render thread during frame encoding). */
 GgfxStatus ggfx_acquire_upload_arena(GgfxDevice* dev, uint64_t min_bytes, GgfxUploadArena* out_arena, char* err, size_t cap);

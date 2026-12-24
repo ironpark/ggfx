@@ -163,7 +163,23 @@ func (g *Graphics) PollExternalReleases() error {
 	if g.closed.Load() {
 		return ErrClosed
 	}
+	// The disposals of a failed batch wait in the slot for the next one, which an app that waits
+	// for a buffer back may never submit.
+	if len(g.pendingDisposeImages) > 0 && g.ring.cur().cmdCount > 0 && !g.SubmitWouldWait() {
+		if err := g.submitCurrent(FlushIntermediate); err != nil {
+			return err
+		}
+	}
 	return g.pollRetiredExternalImages()
+}
+
+// SubmitWouldWait implements graphicsdriver.ExternalReleasePoller.
+// Must be called on the render thread.
+func (g *Graphics) SubmitWouldWait() bool {
+	if g.closed.Load() || g.lib == nil || g.dev == 0 {
+		return false
+	}
+	return g.lib.submitWouldWait(g.dev)
 }
 
 // pollRetiredExternalImages drains retired external image release tokens from the

@@ -43,7 +43,8 @@ type VulkanDRMInfo struct {
 //
 // Outside a frame, PollReleases first runs the graphics commands queued so far if a deallocation
 // is among them. An error of theirs is returned and also recorded for the next [BeginFrame]. Inside
-// a frame it only collects, as the flush that follows the frame runs its commands.
+// a frame it only collects, as the flush that follows the frame runs its commands. It also only
+// collects while running the commands would wait for the GPU to finish an earlier frame.
 func PollReleases() (pending int, err error) {
 	return render.PollExternalReleases()
 }

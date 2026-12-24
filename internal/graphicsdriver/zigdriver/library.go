@@ -160,6 +160,7 @@ type library struct {
 	fnVulkanDRMInfo     uintptr
 	fnImageImportDMABuf uintptr
 	fnImageRetirePoll   uintptr
+	fnSubmitWouldWait   uintptr
 }
 
 type libSymbol struct {
@@ -478,6 +479,10 @@ func (l *library) imageRetirePoll(dev uintptr, outTokens *uint64, tokenCap uint3
 	runtime.KeepAlive(outCount)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
+}
+
+func (l *library) submitWouldWait(dev uintptr) bool {
+	return l.fnSubmitWouldWait != 0 && uint32(call1(l.fnSubmitWouldWait, dev)) != 0
 }
 
 func (l *library) isOccluded(dev uintptr) uint32 {
@@ -909,6 +914,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	if errDMABufImport == nil && errDMABufRetire == nil {
 		lib.fnImageImportDMABuf = dmabufImport
 		lib.fnImageRetirePoll = dmabufRetire
+	}
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_submit_would_wait"); err == nil {
+		lib.fnSubmitWouldWait = addr
 	}
 	return lib, nil
 }

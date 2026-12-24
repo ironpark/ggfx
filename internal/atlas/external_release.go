@@ -42,16 +42,14 @@ var (
 	// been called.
 	pendingExternalReleases int
 
-	// deferredExternalDisposals is how many of them are deallocated by a deferred function that has
-	// not run, and queuedExternalDisposal reports whether the command queue may hold the disposal
-	// of one: either way, the driver does not know of the deallocation until the next flush.
-	deferredExternalDisposals int
-	queuedExternalDisposal    bool
+	// queuedExternalDisposal reports whether the command queue may hold the disposal of an external
+	// image, which the driver does not know of until the next flush.
+	queuedExternalDisposal bool
 )
 
-// request records that the image is deallocated, by a deferred function if deferred is set. r can
-// be nil, which is what an image without an onRelease has.
-func (r *externalRelease) request(deferred bool) {
+// request records that the image is deallocated, or is to be by a deferred function. r can be nil,
+// which is what an image without an onRelease has.
+func (r *externalRelease) request() {
 	if r == nil {
 		return
 	}
@@ -62,11 +60,6 @@ func (r *externalRelease) request(deferred bool) {
 		if !r.released {
 			pendingExternalReleases++
 		}
-		if deferred {
-			deferredExternalDisposals++
-		} else {
-			queuedExternalDisposal = true
-		}
 	}
 	externalReleasesM.Unlock()
 
@@ -75,16 +68,13 @@ func (r *externalRelease) request(deferred bool) {
 	}
 }
 
-// undefer records that the deferred function that deallocates the image ran, and so queued its
-// disposal.
-func (r *externalRelease) undefer() {
+// queued records that the disposal of the image was queued.
+func (r *externalRelease) queued() {
 	if r == nil {
 		return
 	}
 	externalReleasesM.Lock()
 	defer externalReleasesM.Unlock()
-	// DiscardDeferred may have reset the count while the function was being run.
-	deferredExternalDisposals = max(deferredExternalDisposals-1, 0)
 	queuedExternalDisposal = true
 }
 
@@ -110,10 +100,13 @@ func PendingExternalReleases() int {
 	return pendingExternalReleases
 }
 
+// hasUnflushedExternalDisposals reports whether a flush may tell the driver of the disposal of an
+// external image. An asynchronous flush that failed leaves its disposals to the next one.
 func hasUnflushedExternalDisposals() bool {
 	externalReleasesM.Lock()
-	defer externalReleasesM.Unlock()
-	return deferredExternalDisposals > 0 || queuedExternalDisposal
+	queued := queuedExternalDisposal
+	externalReleasesM.Unlock()
+	return queued || hasDeferredReleases() || graphicscommand.HasPendingDisposals()
 }
 
 // externalDisposalsFlushed records that the command queue was flushed. backendsM must be held since
@@ -124,16 +117,10 @@ func externalDisposalsFlushed() {
 	queuedExternalDisposal = false
 }
 
-// forgetDeferredExternalDisposals records that the deferred functions were dropped.
-func forgetDeferredExternalDisposals() {
-	externalReleasesM.Lock()
-	defer externalReleasesM.Unlock()
-	deferredExternalDisposals = 0
-}
-
 // PollExternalReleases has the driver release the external images whose GPU use has ended, without
 // waiting for the GPU. With drain, it first flushes the disposals the driver does not know of yet,
-// unless a frame is open: its end flushes them.
+// unless a frame is open, whose end flushes them, or the flush would wait for the GPU, which leaves
+// them to a later poll.
 //
 // drainErr is the error of that flush, which can be of any command queued before it, and pollErr
 // the driver's.
@@ -148,9 +135,16 @@ func PollExternalReleases(graphicsDriver graphicsdriver.Graphics, drain bool) (d
 }
 
 func drainExternalDisposals(graphicsDriver graphicsdriver.Graphics) error {
+	// The render thread may be waiting for the GPU in a flush queued before: ask without holding
+	// backendsM first, not to hold up the drawing for as long.
+	if !hasUnflushedExternalDisposals() || graphicscommand.SubmitWouldWait(graphicsDriver) {
+		return nil
+	}
+
 	backendsM.Lock()
 	defer backendsM.Unlock()
-	if inFrame || !hasUnflushedExternalDisposals() {
+	// A frame may have been flushed meanwhile.
+	if inFrame || !hasUnflushedExternalDisposals() || graphicscommand.SubmitWouldWait(graphicsDriver) {
 		return nil
 	}
 	return drainDisposals(graphicsDriver)

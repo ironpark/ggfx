@@ -290,7 +290,8 @@ func (f Frame) End() error {
 // of its vertices, so a process that begins no frame keeps every one it makes: a benchmark that
 // paints a million times with no renderer holds a million draws. Such a process calls
 // DiscardDeferred now and then. What was deferred is lost, the contents of the images it drew to
-// with it, so a process that will begin a frame does not call it.
+// with it, so a process that will begin a frame does not call it. The deallocation of an external
+// image ([ggfx.NewExternalDMABufImage]) alone is kept, as the image's producer waits for it.
 func DiscardDeferred() {
 	render.DiscardDeferred()
 }

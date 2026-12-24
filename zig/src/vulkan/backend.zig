@@ -653,6 +653,16 @@ pub const Backend = struct {
         return &self.slot_store[idx];
     }
 
+    /// Reports whether `readySlot` would wait for the GPU. An error of a fence is left for the wait
+    /// to report.
+    pub fn submitWouldWait(self: *const Backend) bool {
+        if (self.slot_ready[self.frame_index]) return false;
+        for (self.slot_store[self.frame_index].cmd_entries.items) |entry| {
+            if (entry.submitted and self.dev.disp.vkGetFenceStatus(self.dev.handle, entry.fence) == .not_ready) return true;
+        }
+        return false;
+    }
+
     fn waitAndResetSlot(self: *Backend, idx: u32, diag: *Diag) Error!void {
         self.slot_store[idx].waitAndReset(&self.dev, &self.mem, diag) catch |err| {
             self.markDeviceLost();
