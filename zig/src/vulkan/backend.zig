@@ -20,6 +20,7 @@ const pipeline_mod = @import("pipeline.zig");
 const swapchain_mod = @import("swapchain.zig");
 const upload_mod = @import("upload.zig");
 const copy_batcher_mod = @import("copy_batcher.zig");
+const dmabuf_sync = @import("dmabuf_sync.zig");
 const Allocator = std.mem.Allocator;
 const Diag = errors.Diag;
 const Error = errors.Error;
@@ -3566,26 +3567,35 @@ pub const Backend = struct {
         );
         errdefer self.dev.disp.vkDestroyImageView(self.dev.handle, sample_view, null);
 
-        // 5. Optional sync_file import via VK_KHR_external_semaphore_fd (temporary payload).
+        // 5. Optional sync_file import via VK_KHR_external_semaphore_fd (temporary payload): the
+        // caller's, or else that of the DMA-BUF's implicit fences, which Vulkan does not wait for.
+        // All planes are in one DMA-BUF. Where the implicit fences cannot be had, the producer
+        // must have finished writing, as documented.
         var acquire_sem: vk.Semaphore = .null_handle;
         errdefer if (acquire_sem != .null_handle) self.dev.disp.vkDestroySemaphore(self.dev.handle, acquire_sem, null);
 
-        if (desc.sync_file_fd >= 0) {
+        const wait_fd: ?i32 = if (desc.sync_file_fd >= 0)
+            try dupFdCloexec(desc.sync_file_fd)
+        else if (self.dev.has_external_semaphore_fd)
+            try dmabuf_sync.exportWriteFence(desc.planes[0].fd)
+        else
+            null;
+        if (wait_fd) |sync_fd| {
+            // Vulkan takes ownership of `sync_fd` ONLY if `vkImportSemaphoreFdKHR` succeeds.
+            var sync_fd_owned = false;
+            errdefer if (!sync_fd_owned) closeFd(sync_fd);
+
             const sem_ci = vk.SemaphoreCreateInfo{};
             try loader_mod.check(
                 self.dev.disp.vkCreateSemaphore(self.dev.handle, &sem_ci, null, &acquire_sem),
                 diag,
                 "vkCreateSemaphore(sync_file)",
             );
-            const dup_sync_fd = try dupFdCloexec(desc.sync_file_fd);
-            var sync_fd_owned = false;
-            errdefer if (!sync_fd_owned) closeFd(dup_sync_fd);
-
             const import_sem_info = vk.ImportSemaphoreFdInfoKHR{
                 .semaphore = acquire_sem,
                 .flags = vk.SemaphoreImport.temporary_bit,
                 .handleType = vk.ExternalSemaphoreHandleType.sync_fd_bit,
-                .fd = dup_sync_fd,
+                .fd = sync_fd,
             };
             try loader_mod.check(
                 self.dev.disp.vkImportSemaphoreFdKHR.?(self.dev.handle, &import_sem_info),

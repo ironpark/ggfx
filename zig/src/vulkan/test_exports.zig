@@ -9,3 +9,4 @@ pub const pipeline = @import("pipeline.zig");
 pub const swapchain = @import("swapchain.zig");
 pub const upload = @import("upload.zig");
 pub const copy_batcher = @import("copy_batcher.zig");
+pub const dmabuf_sync = @import("dmabuf_sync.zig");

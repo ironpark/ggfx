@@ -48,11 +48,11 @@ type DMABufDesc struct {
 	Height int
 	FourCC uint32
 	// SyncFileFD is a sync_file the GPU waits on before it first reads the buffer.
-	// Zero or a negative value means none, so a zero DMABufDesc waits on nothing
-	// (a sync_file at descriptor 0 cannot be passed). Vulkan does not wait for a
-	// DMA-BUF's implicit fences, so without a sync_file the producer must have
-	// finished writing before the import; a producer with only implicit sync can
-	// export one with DMA_BUF_IOCTL_EXPORT_SYNC_FILE.
+	// Zero or a negative value means none, so a zero DMABufDesc has none
+	// (a sync_file at descriptor 0 cannot be passed). Without one, the GPU waits on
+	// the DMA-BUF's implicit fences instead: those of the writes pending at the
+	// import. That needs Linux 6.0 and a driver that imports sync_files; elsewhere
+	// the producer must have finished writing before the import.
 	SyncFileFD int
 	Planes     []DMABufPlane
 }

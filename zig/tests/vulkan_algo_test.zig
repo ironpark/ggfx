@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const ggfx = @import("ggfx");
 const vulkan = @import("vulkan");
 
@@ -21,6 +22,7 @@ const pipeline_mod = vulkan.pipeline;
 const swapchain_mod = vulkan.swapchain;
 const upload_mod = vulkan.upload;
 const copy_batcher_mod = vulkan.copy_batcher;
+const dmabuf_sync = vulkan.dmabuf_sync;
 
 // =============================================================================
 // 1. BlockFreeList & MemoryAllocator OOM / Invariant / Reclamation Tests
@@ -3061,4 +3063,22 @@ test "validateDMABufDesc enforces strict descriptor invariants" {
     bad = multi;
     bad.planes[1].modifier = 0;
     try std.testing.expectError(error.InvalidArgument, device_mod.validateDMABufDesc(&bad, 4096, &diag));
+}
+
+test "exportWriteFence encodes the kernel's ioctl and returns null where it cannot export" {
+    // linux/dma-buf.h: struct dma_buf_export_sync_file is { __u32 flags; __s32 fd; }.
+    try std.testing.expectEqual(@as(usize, 8), @sizeOf(dmabuf_sync.ExportSyncFile));
+    try std.testing.expectEqual(@as(usize, 4), @offsetOf(dmabuf_sync.ExportSyncFile, "fd"));
+    try std.testing.expectEqual(@as(u32, 0xC0086202), dmabuf_sync.ioctl_export_sync_file);
+
+    // Neither a descriptor that is not open nor one that is no DMA-BUF fails an import.
+    try std.testing.expectEqual(@as(?i32, null), try dmabuf_sync.exportWriteFence(-1));
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const rc = linux.memfd_create("ggfx-not-a-dmabuf", 0);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(rc));
+        const fd: i32 = @intCast(rc);
+        defer _ = linux.close(fd);
+        try std.testing.expectEqual(@as(?i32, null), try dmabuf_sync.exportWriteFence(fd));
+    }
 }
