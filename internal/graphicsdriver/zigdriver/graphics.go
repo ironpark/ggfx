@@ -672,6 +672,10 @@ func (g *Graphics) retireBatch(cur *slot, use batchUse, st int32) {
 func (g *Graphics) submitCurrent(flushMode uint32) error {
 	cur := g.ring.cur()
 	use := g.stageBatch(cur)
+	var hooks []surfaceHooks
+	if flushMode == FlushPresent && g.caps.Backend == BackendDX12 {
+		hooks = g.takeSyncHooksForPresent()
+	}
 
 	g.errBuf[0] = 0
 	st := g.lib.submit(g.dev, &g.batch, flushMode, &g.submitRes, &g.errBuf[0], uintptr(len(g.errBuf)))
@@ -689,7 +693,12 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	}
 
 	if st != StatusOK {
-		g.clearSyncPresentHooks()
+		if g.caps.Backend == BackendDX12 && st != StatusErrDeviceLost {
+			// The hooks wait for the next present.
+			g.putBackSyncHooks(hooks)
+		} else {
+			g.clearSyncPresentHooks()
+		}
 		g.verticesLost, g.quadsLost = true, true
 		if st != StatusErrDeviceLost && !g.closed.Load() {
 			g.requeuePendingDisposals()
@@ -708,6 +717,10 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 	}
 
 	g.occluded.Store(g.submitRes.Flags&ResultFlagOccluded != 0)
+
+	if g.caps.Backend == BackendDX12 {
+		return g.finishSyncPresent(hooks)
+	}
 
 	if g.submitRes.Flags&ResultFlagNeedsMainThreadPresent != 0 {
 		g.mainThreadMu.Lock()
@@ -793,6 +806,70 @@ func (g *Graphics) takeAllSyncHooksOrdered() []func() {
 		delete(g.syncHooks, id)
 	}
 	return out
+}
+
+// surfaceHooks are the SyncNextPresent hooks of one surface, in the order they were registered.
+type surfaceHooks struct {
+	surfaceID uint64
+	fns       []func()
+}
+
+// takeSyncHooksForPresent removes and returns the hooks to run with the present about to be
+// submitted, and requests that the driver leave the commits of their surfaces to
+// finishSyncPresent. SyncNextPresent already did, for the frame's draws, but the present before
+// might have consumed the request of a hook registered while it was submitted.
+func (g *Graphics) takeSyncHooksForPresent() []surfaceHooks {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	if len(g.syncHooks) == 0 {
+		return nil
+	}
+	hooks := make([]surfaceHooks, 0, len(g.syncHooks))
+	for id, fns := range g.syncHooks {
+		hooks = append(hooks, surfaceHooks{id, fns})
+		g.lib.surfaceRequestMainThreadPresent(g.dev, id)
+	}
+	clear(g.syncHooks)
+	slices.SortFunc(hooks, func(a, b surfaceHooks) int { return cmp.Compare(a.surfaceID, b.surfaceID) })
+	return hooks
+}
+
+// putBackSyncHooks makes hooks run with the next present, before those registered since.
+func (g *Graphics) putBackSyncHooks(hooks []surfaceHooks) {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	for _, h := range hooks {
+		g.syncHooks[h.surfaceID] = append(h.fns, g.syncHooks[h.surfaceID]...)
+	}
+}
+
+// finishSyncPresent ends a DirectX 12 submission: it runs hooks on the main thread, and then has the
+// driver show the frames that waited for them, in one commit with what they changed.
+//
+// No lock is held while the hooks run, as they call SetUnderlayVisualBounds and CommitDComp, and as
+// the main thread might be waiting for one. If the main thread no longer runs anything, the frames
+// are shown all the same.
+func (g *Graphics) finishSyncPresent(hooks []surfaceHooks) error {
+	if len(hooks) > 0 {
+		g.mainThreadMu.Lock()
+		runner := g.runOnMainThread
+		g.mainThreadMu.Unlock()
+		if runner != nil {
+			runner(func() {
+				for _, h := range hooks {
+					for _, fn := range h.fns {
+						fn()
+					}
+				}
+			})
+		}
+	}
+	if g.submitRes.Flags&ResultFlagNeedsMainThreadPresent == 0 {
+		return nil
+	}
+	g.errBuf[0] = 0
+	st := g.lib.finishSyncPresent(g.dev, &g.errBuf[0], uintptr(len(g.errBuf)))
+	return statusToError("finish_sync_present", st, g.errBuf[:])
 }
 
 func (g *Graphics) flushRemainingSyncHooks(runner func(func())) {

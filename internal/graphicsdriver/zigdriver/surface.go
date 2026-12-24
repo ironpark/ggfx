@@ -583,8 +583,8 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 // SupportsUnderlay implements graphicsdriver.UnderlaySurface.
 // On Metal, requires a main-thread runner and per-surface atomic transaction support so
 // hooks never run off the main thread or cross surface boundaries. On DX12 DirectComposition,
-// underlay compositing does not defer Present to the main thread and is queried directly;
-// there SupportsUnderlay may be true while SyncNextPresent always reports false.
+// underlay compositing needs neither and is queried directly; there SupportsUnderlay may be true
+// while SyncNextPresent reports false.
 func (s *Surface) SupportsUnderlay() bool {
 	if s.disposed.Load() {
 		return false
@@ -621,14 +621,14 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 	if fn == nil || s.disposed.Load() || !s.g.hasMainThreadRunner() {
 		return false
 	}
-	// DX12 Present and DirectComposition Commit are separate transactions; only Metal
-	// supports synchronized main-thread presentation transactions.
+	// How the driver ends a present with hooks; a library might lack it.
+	finish := s.g.lib.fnPresentNextOnMainThread
 	if s.g.caps.Backend == BackendDX12 {
-		return false
+		finish = s.g.lib.fnFinishSyncPresent
 	}
 	s.g.devMu.RLock()
 	defer s.g.devMu.RUnlock()
-	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnPresentNextOnMainThread == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
+	if s.g.closed.Load() || s.g.dev == 0 || finish == 0 || s.g.lib.surfaceSupportsUnderlay(s.g.dev, s.id) == 0 {
 		return false
 	}
 	s.g.appendSyncPresentHook(s.id, fn)

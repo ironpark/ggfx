@@ -995,9 +995,9 @@ GgfxStatus ggfx_surface_set_motion_layers(GgfxDevice* dev, uint64_t surface_hand
 
 /* [any-thread] Whether surface_handle supports dynamic layer opacity (ggfx_surface_set_opaque) for
  * hole-punch native child underlays: 1 on Metal and on DirectX 12 DirectComposition surfaces, 0
- * otherwise. Synchronized main-thread presentation is a separate matter: only Metal supports
- * ggfx_surface_request_main_thread_present; on DirectComposition, underlay visuals are positioned with
- * the ggfx_surface_dcomp_* exports instead. An optional export. */
+ * otherwise. Both also support ggfx_surface_request_main_thread_present, but on DirectComposition
+ * underlay visuals are positioned with the ggfx_surface_dcomp_* exports, and a library older than
+ * ggfx_finish_sync_present ignores the request there. An optional export. */
 uint32_t   ggfx_surface_supports_underlay(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [any-thread] Updates target opacity for surface_handle. On Metal the change lands in the same
@@ -1008,8 +1008,13 @@ uint32_t   ggfx_surface_supports_underlay(GgfxDevice* dev, uint64_t surface_hand
  * No-op if lost, stale, or unsupported. An optional export. */
 void       ggfx_surface_set_opaque(GgfxDevice* dev, uint64_t surface_handle, uint32_t opaque_flag);
 
-/* [any-thread] Requests that the next present of surface_handle defer to ggfx_present_on_main_thread
- * (one-shot, consumed on endBatch). No-op if lost, stale, or unsupported. An optional export. */
+/* [any-thread] Requests that the next present of surface_handle leave its last step to the caller, who
+ * can so change native views or visuals together with the frame (one-shot, consumed when a batch is
+ * submitted with GGFX_FLUSH_PRESENT, which then sets GGFX_RESULT_NEEDS_MAIN_THREAD_PRESENT). On Metal
+ * that step is ggfx_present_on_main_thread, on DirectComposition ggfx_finish_sync_present. On
+ * DirectComposition, the request should come before the frame's first draw to the surface; the frame
+ * and the changes can else, if rarely, show one refresh apart. No-op if lost, stale, or unsupported.
+ * An optional export. */
 void       ggfx_surface_request_main_thread_present(GgfxDevice* dev, uint64_t surface_handle);
 
 /* [any-thread] Returns the borrowed IDCompositionDevice* backing surface_handle on Windows DX12
@@ -1041,8 +1046,19 @@ void       ggfx_surface_dcomp_remove_underlay_visual(GgfxDevice* dev, uint64_t s
  * against the driver's own swapchain updates. The driver also commits the same device when it
  * creates, resizes or recreates the swapchain, which publishes any visual changes the caller has
  * made but not committed yet; callers that need several changes to appear together must make them
- * back to back and commit without drawing in between. An optional export. */
+ * back to back and commit without drawing in between, or between a submit that returned
+ * GGFX_RESULT_NEEDS_MAIN_THREAD_PRESENT and ggfx_finish_sync_present. There this does nothing and
+ * returns GGFX_OK for a surface with a request, as ggfx_finish_sync_present commits.
+ * An optional export. */
 GgfxStatus ggfx_surface_dcomp_commit(GgfxDevice* dev, uint64_t surface_handle, char* err, size_t cap);
+
+/* [render-serialized] Ends the present of a submit that returned
+ * GGFX_RESULT_NEEDS_MAIN_THREAD_PRESENT on DirectX 12. Each surface with a request
+ * (ggfx_surface_request_main_thread_present), drawn or not, shows its frame in one commit with the
+ * changes made to its underlay visuals since the submit. Must be called before the next submit. The
+ * caller must hold no lock that its main thread needs while it changes the visuals there. Returns the
+ * first failure to commit; the surface's next present tries again. An optional export. */
+GgfxStatus ggfx_finish_sync_present(GgfxDevice* dev, char* err, size_t cap);
 
 /* [any-thread] Queries the Vulkan physical device's DRM render node and supported DMA-BUF
  * (fourcc, modifier) pairs. Writes up to mod_cap entries into out_mods (if non-NULL) and always

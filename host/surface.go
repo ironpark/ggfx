@@ -199,8 +199,8 @@ func (s *Surface) SupportsLoops() bool { return s.surface.SupportsLoops() }
 func (s *Surface) SetLoops(loops []NativeLoop) bool { return s.surface.SetLoops(loops) }
 
 // SupportsUnderlay reports whether s supports dynamic backing opacity (SetOpaque)
-// for hole-punch native child views. It does not promise SyncNextPresent, which the
-// Zig DirectX 12 driver does not support: callers must check SyncNextPresent's result.
+// for hole-punch native child views. It does not promise SyncNextPresent: callers must
+// check that one's result.
 func (s *Surface) SupportsUnderlay() bool { return s.surface.SupportsUnderlay() }
 
 // SetOpaque updates s's target backing opacity (false punches a transparent hole

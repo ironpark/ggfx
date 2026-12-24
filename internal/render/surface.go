@@ -262,7 +262,7 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 
 // SupportsUnderlay reports whether the surface supports dynamic opacity for hole-punch native
 // child views. Synchronized presentation hooks are a separate question: SyncNextPresent may
-// still report false (it always does on the Zig DirectX 12 driver).
+// still report false.
 func (s *Surface) SupportsUnderlay() bool {
 	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
 		return u.SupportsUnderlay()

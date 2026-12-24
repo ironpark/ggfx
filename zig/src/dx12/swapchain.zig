@@ -39,6 +39,10 @@ pub const DCompTree = struct {
     root_visual: *dcomp.IDCompositionVisual,
     swapchain_visual: *dcomp.IDCompositionVisual,
     underlay_visuals: std.ArrayList(*dcomp.IDCompositionVisual) = .empty,
+    /// Set between a batch with a `sync_present` surface and `finishSyncPresent`, while the host's
+    /// hooks run. The host's commits do nothing meanwhile, as the driver commits what the hooks
+    /// changed together with the frame.
+    hold_host_commits: bool = false,
 
     pub fn init(dcomp_lib: *const dcomp.DCompLib, hwnd: win32.HWND, diag: *Diag) Error!DCompTree {
         var dc_dev: ?*dcomp.IDCompositionDevice = null;
@@ -116,6 +120,7 @@ pub const DCompTree = struct {
     /// it, so a later successful commit (resize, CommitDComp) cannot put `sc` on screen after the
     /// caller has released it and kept presenting `previous`.
     pub fn bindSwapChain(self: *DCompTree, sc: *dxgi.IDXGISwapChain3, previous: ?*dxgi.IDXGISwapChain3, diag: *Diag) Error!void {
+        self.hold_host_commits = false;
         const cnt_hr = self.swapchain_visual.setContent(@ptrCast(sc));
         if (win32.failed(cnt_hr)) {
             diag.print("directx: IDCompositionVisual::SetContent failed (0x{x:0>8})", .{win32.hrHex(cnt_hr)});
@@ -205,7 +210,14 @@ pub const DCompTree = struct {
         }
     }
 
+    /// Commits for the host, unless its commits are held back.
+    pub fn commitForHost(self: *DCompTree, diag: *Diag) Error!void {
+        if (self.hold_host_commits) return;
+        try self.commit(diag);
+    }
+
     pub fn commit(self: *DCompTree, diag: *Diag) Error!void {
+        self.hold_host_commits = false;
         const com_hr = self.device.commit();
         if (win32.failed(com_hr)) {
             diag.print("directx: IDCompositionDevice::Commit failed (0x{x:0>8})", .{win32.hrHex(com_hr)});
@@ -264,6 +276,12 @@ pub const SwapChain = struct {
     /// The swapchain that the visual still shows while `attach_pending`, which `swapchain`
     /// replaces; null if the visual shows nothing yet.
     previous: ?*dxgi.IDXGISwapChain3 = null,
+    /// `previous` has the size and the alpha mode of `swapchain`, so it becomes `spare` once replaced.
+    reuse_previous: bool = false,
+    /// A swapchain like `swapchain` that no visual shows, for the next frame with a hook (see
+    /// `detach`). Null until the second such frame, and after `trim()` or a reallocation. The GPU
+    /// does not use its buffers.
+    spare: ?*dxgi.IDXGISwapChain3 = null,
     /// The back buffers were resized since the last commit. The commit waits for the Present, so
     /// that it does not show what the host changed in the tree earlier than the frame.
     commit_pending: bool = false,
@@ -410,6 +428,11 @@ pub const SwapChain = struct {
         _ = self.rtv_heap.release();
         _ = self.swapchain.release();
         com.safeRelease(&self.previous);
+        self.releaseSpare();
+    }
+
+    pub fn releaseSpare(self: *SwapChain) void {
+        com.safeRelease(&self.spare);
     }
 
     /// Reports whether this DComp swapchain needs to be recreated to match `target_opaque`.
@@ -432,13 +455,57 @@ pub const SwapChain = struct {
         diag: *Diag,
     ) Error!void {
         const target = self.targetResizeDimensions(width, height);
-        const new_w = target.w;
-        const new_h = target.h;
-        const sc_flags: u32 = if (self.allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0;
+        const new_sc3 = try self.createComposition(factory4, cmd_queue, target.w, target.h, target_opaque, diag);
 
+        self.releaseBackBuffers();
+        self.releaseSpare();
+        self.replaceSwapChain(new_sc3, target_opaque);
+        self.buffer_width = target.w;
+        self.buffer_height = target.h;
+        try self.useBackBuffers(device, diag);
+        self.shrink_requested = false;
+    }
+
+    /// Makes a swapchain like the current one, but which the visual does not show, the one to draw
+    /// to. The visual keeps showing the current one until `commitComposition`. The GPU may still use
+    /// the current back buffers, which their swapchain keeps alive. If no other swapchain can be
+    /// created, the current one stays in use, with valid buffers.
+    pub fn detach(
+        self: *SwapChain,
+        device: *d3d12.ID3D12Device,
+        factory4: *dxgi.IDXGIFactory4,
+        cmd_queue: *d3d12.ID3D12CommandQueue,
+        diag: *Diag,
+    ) Error!void {
+        const sc3 = self.spare orelse
+            try self.createComposition(factory4, cmd_queue, self.buffer_width, self.buffer_height, self.is_opaque, diag);
+        self.spare = null;
+        self.releaseBackBuffers();
+        self.replaceSwapChain(sc3, self.is_opaque);
+        self.reuse_previous = true;
+        try self.useBackBuffers(device, diag);
+    }
+
+    /// Gets the back buffers of a swapchain that `replaceSwapChain` has just set.
+    fn useBackBuffers(self: *SwapChain, device: *d3d12.ID3D12Device, diag: *Diag) Error!void {
+        errdefer self.releaseBackBuffers();
+        try self.createBackBufferRtvs(device, diag);
+        self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
+        self.buffers_valid = true;
+    }
+
+    fn createComposition(
+        self: *const SwapChain,
+        factory4: *dxgi.IDXGIFactory4,
+        cmd_queue: *d3d12.ID3D12CommandQueue,
+        width: u32,
+        height: u32,
+        is_opaque: bool,
+        diag: *Diag,
+    ) Error!*dxgi.IDXGISwapChain3 {
         const desc1 = dxgi.DXGI_SWAP_CHAIN_DESC1{
-            .Width = new_w,
-            .Height = new_h,
+            .Width = width,
+            .Height = height,
             .Format = dxgi.DXGI_FORMAT_B8G8R8A8_UNORM,
             .Stereo = 0,
             .SampleDesc = .{ .Count = 1, .Quality = 0 },
@@ -446,34 +513,21 @@ pub const SwapChain = struct {
             .BufferCount = self.buffer_count,
             .Scaling = dxgi.DXGI_SCALING_STRETCH,
             .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-            .AlphaMode = alphaModeForOpaque(target_opaque),
-            .Flags = sc_flags,
+            .AlphaMode = alphaModeForOpaque(is_opaque),
+            .Flags = if (self.allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0,
         };
         var sc1: ?*dxgi.IDXGISwapChain1 = null;
         const hr = factory4.createSwapChainForComposition(@ptrCast(cmd_queue), &desc1, null, &sc1);
         if (win32.failed(hr) or sc1 == null) {
-            diag.print("directx: CreateSwapChainForComposition(alpha_mode) failed (0x{x:0>8})", .{win32.hrHex(hr)});
+            diag.print("directx: CreateSwapChainForComposition(replacement) failed (0x{x:0>8})", .{win32.hrHex(hr)});
             return win32.hrToError(hr);
         }
-        errdefer com.safeRelease(&sc1);
+        defer com.safeRelease(&sc1);
 
-        const new_sc3 = com.queryInterface(dxgi.IDXGISwapChain3, sc1.?, &dxgi.IID_IDXGISwapChain3) orelse {
+        return com.queryInterface(dxgi.IDXGISwapChain3, sc1.?, &dxgi.IID_IDXGISwapChain3) orelse {
             diag.set("directx: IDXGISwapChain3 is not available");
             return error.Unsupported;
         };
-        _ = sc1.?.release();
-        sc1 = null;
-
-        self.releaseBackBuffers();
-        self.replaceSwapChain(new_sc3, target_opaque);
-        self.buffer_width = new_w;
-        self.buffer_height = new_h;
-
-        errdefer self.releaseBackBuffers();
-        try self.createBackBufferRtvs(device, diag);
-        self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
-        self.buffers_valid = true;
-        self.shrink_requested = false;
     }
 
     /// Makes `sc` the swapchain to draw to, taking ownership of it. The visual keeps showing the one
@@ -487,6 +541,7 @@ pub const SwapChain = struct {
         }
         self.swapchain = sc;
         self.is_opaque = is_opaque;
+        self.reuse_previous = false;
         self.attach_pending = true;
         self.attach_ready = false;
         self.commit_pending = false;
@@ -510,6 +565,11 @@ pub const SwapChain = struct {
             try res;
             self.attach_pending = false;
             self.commit_pending = false;
+            if (self.reuse_previous) {
+                self.reuse_previous = false;
+                self.spare = self.previous;
+                self.previous = null;
+            }
             com.safeRelease(&self.previous);
         } else if (self.commit_pending) {
             lock.lock();
@@ -518,6 +578,17 @@ pub const SwapChain = struct {
             try res;
             self.commit_pending = false;
         }
+    }
+
+    /// Commits what the host's hooks changed in the tree, together with the swapchain's frame if that is
+    /// ready to show, as `commitComposition` does.
+    pub fn commitWithHooks(self: *SwapChain, tree: *DCompTree, lock: *sync.Mutex, diag: *Diag) Error!void {
+        if (self.attach_pending and self.attach_ready) return self.commitComposition(tree, lock, diag);
+        self.commit_pending = true;
+        lock.lock();
+        defer lock.unlock();
+        try tree.commit(diag);
+        self.commit_pending = false;
     }
 
     /// Schedules an oversized DirectComposition swapchain to shrink back to the actual window
@@ -568,6 +639,9 @@ pub const SwapChain = struct {
     ) Error!void {
         self.releaseBackBuffers();
         errdefer self.releaseBackBuffers();
+        // Neither the spare swapchain nor the shown one fits the new buffers.
+        self.releaseSpare();
+        self.reuse_previous = false;
 
         const target = self.targetResizeDimensions(width, height);
         const new_w = target.w;

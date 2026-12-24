@@ -177,6 +177,11 @@ pub const IDCompositionDevice = extern struct {
         CreateVisual: *const fn (*IDCompositionDevice, *?*IDCompositionVisual) callconv(.winapi) HRESULT,
     };
 
+    /// Waits until the compositor has processed the last commit.
+    pub inline fn waitForCommitCompletion(self: *IDCompositionDevice) HRESULT {
+        return self.vtbl.WaitForCommitCompletion(self);
+    }
+
     pub inline fn release(self: *IDCompositionDevice) u32 {
         return self.vtbl.Release(self);
     }

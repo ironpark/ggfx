@@ -213,8 +213,8 @@ type LoopedSurface interface {
 // synchronize a one-shot main-thread hook into the surface's next presentation transaction.
 //
 // SupportsUnderlay reports only the opacity part. SyncNextPresent reports per call whether
-// the hook was accepted: Metal and the Go DirectX drivers' DirectComposition surfaces accept it
-// if there is a main-thread runner, the Zig DirectX 12 driver never does.
+// the hook was accepted: Metal and DirectComposition surfaces accept it if there is a main-thread
+// runner (and, for the Zig DirectX 12 driver, if the library has ggfx_finish_sync_present).
 type UnderlaySurface interface {
 	SupportsUnderlay() bool
 	SetOpaque(opaque bool)

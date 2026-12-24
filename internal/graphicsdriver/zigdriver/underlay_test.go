@@ -1,8 +1,16 @@
 package zigdriver
 
 import (
+	"errors"
+	"fmt"
+	"image"
 	"slices"
 	"testing"
+	"time"
+
+	"github.com/ebitengine/purego"
+
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
 func TestSyncPresentHooksPerSurfaceFIFO(t *testing.T) {
@@ -54,5 +62,189 @@ func TestSyncPresentHooksPerSurfaceFIFO(t *testing.T) {
 	g.clearSyncPresentHooks()
 	if rem := g.takeAllSyncHooksOrdered(); len(rem) != 0 {
 		t.Fatalf("after clear len = %d, want 0", len(rem))
+	}
+}
+
+// fakeDX12 is a Graphics whose library is replaced by one that behaves as the DirectX 12 driver does
+// for presents with hooks, and records the calls.
+type fakeDX12 struct {
+	g         *Graphics
+	events    []string
+	requested bool
+	submitSt  int32
+	finishSt  int32
+	onSubmit  func() // runs once, during a submission
+}
+
+func newFakeDX12(t *testing.T) *fakeDX12 {
+	t.Helper()
+	g := newTestGraphics(t, Options{Slots: 2})
+	realLib, realCaps := g.lib, g.caps
+	t.Cleanup(func() {
+		g.lib, g.caps = realLib, realCaps
+		if err := g.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+
+	f := &fakeDX12{g: g}
+	lib := *realLib
+	g.lib = &lib
+	g.caps.Backend = BackendDX12
+	lib.fnSubmit = purego.NewCallback(func(dev, batch, mode uintptr, res *SubmitResult, errBuf, errCap uintptr) uintptr {
+		f.events = append(f.events, "submit")
+		if fn := f.onSubmit; fn != nil {
+			f.onSubmit = nil
+			fn()
+		}
+		*res = SubmitResult{}
+		if f.submitSt == StatusOK && uint32(mode) == FlushPresent && f.requested {
+			f.requested = false
+			res.Flags = ResultFlagNeedsMainThreadPresent
+		}
+		return uintptr(uint32(f.submitSt))
+	})
+	lib.fnFinishSyncPresent = purego.NewCallback(func(dev, errBuf, errCap uintptr) uintptr {
+		f.events = append(f.events, "finish")
+		return uintptr(uint32(f.finishSt))
+	})
+	lib.fnSurfaceSupportsUnderlay = purego.NewCallback(func(dev, surface uintptr) uintptr { return 1 })
+	lib.fnSurfaceRequestMainThreadPresent = purego.NewCallback(func(dev, surface uintptr) uintptr {
+		f.events = append(f.events, fmt.Sprint("request ", surface))
+		f.requested = true
+		return 0
+	})
+	lib.fnSurfaceDCompSetUnderlayVisualBounds = purego.NewCallback(func(dev, surface, visual, bounds, clip, visible, errBuf, errCap uintptr) uintptr {
+		f.events = append(f.events, "bounds")
+		return uintptr(StatusOK)
+	})
+	lib.fnSurfaceDCompCommit = purego.NewCallback(func(dev, surface, errBuf, errCap uintptr) uintptr {
+		f.events = append(f.events, "host commit")
+		return uintptr(StatusOK)
+	})
+
+	// As with a real window system, the hooks run on another thread than the render thread.
+	g.runOnMainThread = func(fn func()) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			panic("deadlock: the hooks do not return")
+		}
+	}
+	return f
+}
+
+func (f *fakeDX12) hook(t *testing.T, s *Surface, name string) {
+	t.Helper()
+	if !s.SyncNextPresent(func() { f.events = append(f.events, name) }) {
+		t.Fatalf("SyncNextPresent(%s) = false, want true", name)
+	}
+}
+
+func (f *fakeDX12) present() error {
+	f.events = nil
+	if err := f.g.Begin(); err != nil {
+		return err
+	}
+	return f.g.End(graphicsdriver.FlushModePresent)
+}
+
+func (f *fakeDX12) check(t *testing.T, what string, want ...string) {
+	t.Helper()
+	if !slices.Equal(f.events, want) {
+		t.Fatalf("%s: events = %q, want %q", what, f.events, want)
+	}
+}
+
+// The hooks run between the submission and what shows the frame, and may use the surface.
+func TestDX12SyncPresentOrder(t *testing.T) {
+	f := newFakeDX12(t)
+	s7, s9 := &Surface{g: f.g, id: 7}, &Surface{g: f.g, id: 9}
+
+	f.hook(t, s9, "9")
+	if !s7.SyncNextPresent(func() {
+		if err := s7.SetUnderlayVisualBounds(1, image.Rect(0, 0, 4, 4), image.Rectangle{}, true); err != nil {
+			t.Error(err)
+		}
+		if err := s7.CommitDComp(); err != nil {
+			t.Error(err)
+		}
+		f.hook(t, s7, "next")
+	}) {
+		t.Fatal("SyncNextPresent = false, want true")
+	}
+	f.hook(t, s7, "7b")
+	f.check(t, "SyncNextPresent", "request 9", "request 7", "request 7")
+
+	f.requested = false // as if the present before consumed the requests while they were made
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.events) < 2 {
+		t.Fatalf("events = %q", f.events)
+	}
+	slices.Sort(f.events[:2]) // the order of the requests does not matter
+	f.check(t, "present", "request 7", "request 9", "submit", "bounds", "host commit", "request 7", "7b", "9", "finish")
+
+	// A hook registered in a hook waits for the next present, and each runs once.
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "second present", "request 7", "submit", "next", "finish")
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "third present", "submit")
+}
+
+func TestDX12SyncPresentFailures(t *testing.T) {
+	f := newFakeDX12(t)
+	s := &Surface{g: f.g, id: 7}
+
+	// The hooks of a rejected submission wait for the next one, before those registered since.
+	f.hook(t, s, "a")
+	f.submitSt = StatusErrOutOfMemory
+	f.onSubmit = func() { f.hook(t, s, "b") }
+	if err := f.present(); !rolledBack(err) {
+		t.Fatalf("rejected present = %v, want an error that reports the rollback", err)
+	}
+	f.check(t, "rejected present", "request 7", "submit", "request 7")
+	f.submitSt = StatusOK
+
+	// The frame was submitted, so its error must not report a rollback.
+	f.finishSt = StatusErrInternal
+	if err := f.present(); err == nil || rolledBack(err) || deviceLost(err) {
+		t.Fatalf("present with a failed commit = %v, want an error without rollback or device loss", err)
+	}
+	f.check(t, "present after the rejected one", "request 7", "submit", "a", "b", "finish")
+	f.finishSt = StatusOK
+
+	// The frames show even if there is no main thread left to run the hooks.
+	f.hook(t, s, "c")
+	runner := f.g.runOnMainThread
+	f.g.runOnMainThread = nil
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "present without a main thread", "request 7", "submit", "finish")
+	f.g.runOnMainThread = runner
+
+	// A lost device shows nothing any more.
+	f.hook(t, s, "d")
+	f.submitSt = StatusErrDeviceLost
+	if err := f.present(); !deviceLost(err) {
+		t.Fatalf("present on a lost device = %v, want a device loss", err)
+	}
+	f.submitSt = StatusOK
+	if hooks := f.g.takeAllSyncHooksOrdered(); len(hooks) != 0 {
+		t.Fatalf("%d hooks left after the device was lost, want 0", len(hooks))
+	}
+	if errors.Is(f.present(), ErrClosed) {
+		t.Fatal("present after the loss: closed")
 	}
 }

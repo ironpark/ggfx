@@ -161,6 +161,7 @@ type library struct {
 	fnImageImportDMABuf uintptr
 	fnImageRetirePoll   uintptr
 	fnSubmitWouldWait   uintptr
+	fnFinishSyncPresent uintptr
 }
 
 type libSymbol struct {
@@ -350,6 +351,15 @@ func (l *library) surfaceRequestMainThreadPresent(dev uintptr, surface uint64) {
 		return
 	}
 	call2(l.fnSurfaceRequestMainThreadPresent, dev, uintptr(surface))
+}
+
+func (l *library) finishSyncPresent(dev uintptr, errBuf *byte, errCap uintptr) int32 {
+	if l.fnFinishSyncPresent == 0 {
+		return StatusErrUnsupported
+	}
+	r := call3(l.fnFinishSyncPresent, dev, uintptr(unsafe.Pointer(errBuf)), errCap)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
 }
 
 func (l *library) surfaceDCompDevice(dev uintptr, surface uint64) uintptr {
@@ -917,6 +927,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_submit_would_wait"); err == nil {
 		lib.fnSubmitWouldWait = addr
+	}
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_finish_sync_present"); err == nil {
+		lib.fnFinishSyncPresent = addr
 	}
 	return lib, nil
 }

@@ -452,6 +452,31 @@ pub export fn ggfx_present_on_main_thread_no_flush(
     return .ok;
 }
 
+pub export fn ggfx_finish_sync_present(
+    dev_opt: ?*Device,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
+    if (!@hasDecl(backend.Impl, "finishSyncPresent")) {
+        diag.set("synchronized DirectComposition presents are not supported by this backend");
+        return .err_unsupported;
+    }
+    dev.impl.finishSyncPresent(&diag) catch |err| {
+        if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    return .ok;
+}
+
 pub export fn ggfx_present_next_on_main_thread(
     dev_opt: ?*Device,
     flush_flag: u32,
@@ -1208,6 +1233,7 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_create_underlay_visual(null, 1, &visual, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(null, 1, visual, &underlay_rect, &underlay_rect, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_commit(null, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_finish_sync_present(null, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_info(null, &drm_info, null, 0, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf(null, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_retire_poll(null, null, 0, &retired_count, &err_buf, err_buf.len));
@@ -1236,6 +1262,7 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
     ggfx_surface_dcomp_remove_underlay_visual(dev, 1, @ptrFromInt(0x10));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_finish_sync_present(dev, &err_buf, err_buf.len));
 
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_info(dev, &drm_info, null, 4, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_vulkan_drm_info(dev, &drm_info, null, 0, &err_buf, err_buf.len));
@@ -1259,6 +1286,7 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(@as(u32, 7), retired_count);
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_finish_sync_present(dev, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_vulkan_drm_info(dev, &drm_info, null, 0, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_dmabuf(dev, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_retire_poll(dev, null, 0, &retired_count, &err_buf, err_buf.len));
