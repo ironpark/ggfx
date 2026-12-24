@@ -491,8 +491,8 @@ func TestSyncNextPresentPacesFrames(t *testing.T) {
 	checkEvents(t, "the host's commit", f.take(), "commit")
 
 	s.tree.lastFrameTime(s.tree.device) // the compositor processes that
-	if err := s.tree.waitForCommit(); err != nil {
-		t.Fatal(err)
+	if processed, err := s.tree.waitForCommit(); !processed || err != nil {
+		t.Fatalf("waitForCommit = %t, %v, want true", processed, err)
 	}
 	h.SyncNextPresent(f.hook(t, h, "hook"))
 	if err := f.presentAll(s.infra); err != nil {
@@ -515,65 +515,93 @@ func TestSyncNextPresentWithStalledCompositor(t *testing.T) {
 		f.stalled = true
 		f.framePending = true
 		f.statsHR = statsHR
+		frame := func(name string, want ...string) {
+			t.Helper()
+			h.SyncNextPresent(f.hook(t, h, "hook"))
+			if err := f.drawAndPresent(t, s); err != nil {
+				t.Error(err)
+			}
+			checkEvents(t, name, f.take(), want...)
+		}
 
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			for i := range 3 {
-				h.SyncNextPresent(f.hook(t, h, "hook"))
-				start := time.Now()
-				if err := f.drawAndPresent(t, s); err != nil {
-					t.Error(err)
-				}
-				// The first frame's commit is that of the setup.
-				if d := time.Since(start); i > 0 && d < commitWaitLimit/2 {
-					t.Errorf("frame %d took %v, want about %v, as nothing else paces it", i, d, commitWaitLimit)
-				}
-				sc := []string{"sc1", "sc0", "sc1"}[i]
-				checkEvents(t, fmt.Sprintf("stalled frame %d", i), f.take(), "present "+sc, "wait", "hook", "content "+sc, "commit")
+			// The wait gives up only once the frame is in the spare swap chain, which the visual might
+			// still show.
+			start := time.Now()
+			if err := s.tree.commitFrame(); err != nil {
+				t.Error(err)
+			}
+			f.take()
+			frame("frame that gives up", "wait", "hook", "present sc1", "wait", "content sc1", "commit")
+			if d := time.Since(start); d < commitWaitLimit {
+				t.Errorf("the wait gave up after %v, want %v", d, commitWaitLimit)
+			}
+			// The next ones do not wait at all, and leave the spare swap chain alone.
+			commitWaitLimit = time.Hour
+			for range 3 {
+				frame("stalled frame", "wait", "hook", "present sc1", "commit")
 			}
 			if err := h.CommitDComp(); err != nil {
 				t.Error(err)
 			}
-			f.take()
+			checkEvents(t, "the host's commit", f.take(), "commit")
+
+			// The first frame the compositor tells might be from before the stall, and one that it does
+			// not tell ends no stall.
+			for _, hr := range []uintptr{0x80004005 - statsHR, 0} {
+				f.statsHR = hr
+				frame("still stalled frame", "wait", "hook", "present sc1", "commit")
+			}
+
+			// The frames wait for the compositor again once it goes on, and until it stalls again.
+			f.stalled = false
+			frame("first frame after the stall", "wait commit", "present sc0", "wait", "hook", "content sc0", "commit")
+			frame("second frame after the stall", "wait commit", "present sc1", "wait", "hook", "content sc1", "commit")
+			f.stalled = true
+			commitWaitLimit = 50 * time.Millisecond
+			frame("second stall", "wait", "hook", "present sc0", "wait", "content sc0", "commit")
 		}()
 		select {
 		case <-done:
 		case <-time.After(10 * time.Second):
 			t.Fatal("the present waits for the stalled compositor")
 		}
-
-		// The frames wait for the compositor again once it goes on. If it did not tell its last frame
-		// at the commit, the wait needs another one after the first it tells.
-		if statsHR != 0 {
-			continue
-		}
-		commitWaitLimit = time.Hour
-		f.stalled = false
-		h.SyncNextPresent(f.hook(t, h, "hook"))
-		if err := f.drawAndPresent(t, s); err != nil {
-			t.Fatal(err)
-		}
-		checkEvents(t, "after the stall", f.take(), "wait commit", "present sc0", "wait", "hook", "content sc0", "commit")
 	}
 }
 
 // If the compositor tells its last frame only after the commit, that one might be from before it.
 func TestSyncNextPresentWaitsForFrameAfterUnknownOne(t *testing.T) {
-	s, h, f := newFakeHookedSwapChain(t)
+	s, _, f := newFakeHookedSwapChain(t)
 	commitWaitLimit = 50 * time.Millisecond
 	f.statsHR = 0x80004005
-	h.SyncNextPresent(f.hook(t, h, "hook"))
-	if err := f.present(s); err != nil {
+	if err := s.tree.commitFrame(); err != nil {
 		t.Fatal(err)
 	}
 	f.take()
 	f.statsHR = 0
 	f.stalled = true
-	if err := s.tree.waitForCommit(); err != nil {
-		t.Fatal(err)
+	if processed, err := s.tree.waitForCommit(); processed || err != nil {
+		t.Errorf("waitForCommit = %t, %v, want false", processed, err)
 	}
 	checkEvents(t, "waitForCommit", f.take())
+}
+
+// A frame that the GPU might not have finished must not be shown, even if it is presented after the hook.
+func TestSyncNextPresentWithStalledCompositorAndFailingGPUWait(t *testing.T) {
+	s, h, f := newFakeHookedSwapChain(t)
+	commitWaitLimit = time.Millisecond
+	f.stalled = true
+	f.waitErr = errors.New("fake wait failure")
+	h.SyncNextPresent(f.hook(t, h, "hook"))
+	if err := f.drawAndPresent(t, s); !errors.Is(err, f.waitErr) {
+		t.Errorf("present = %v, want the wait's failure", err)
+	}
+	checkEvents(t, "present", f.take(), "wait", "hook", "present sc1", "wait", "commit")
+	if !s.attachPending {
+		t.Error("attachPending = false, want true")
+	}
 }
 
 // A commit long ago needs no wait, which could be for a later one of the host, made as the compositor
