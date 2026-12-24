@@ -152,7 +152,8 @@ func (r *externalReleaser) run() {
 		// A lost device will release nothing until it closes.
 		done = pending == 0 || graphicscommand.IsTerminalError(err)
 
-		if delay = min(2*delay, releaserMaxDelay); time.Since(last) >= releaserIdleAfter {
+		// A goroutine that got to run late may not have flushed the last deallocation yet.
+		if delay = min(2*delay, releaserMaxDelay); drained && time.Since(last) >= releaserIdleAfter {
 			delay = releaserIdleDelay
 		}
 		pollAt = time.Now().Add(delay)

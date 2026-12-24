@@ -216,13 +216,24 @@ func (s *Surface) SetOpaque(opaque bool) { s.surface.SetOpaque(opaque) }
 // s's next presentation transaction (e.g. aligning a sibling WKWebView frame with
 // the newly presented hole). Returns false, without running fn, when s does not
 // support synchronized underlay presentation, or [Options.MainThread] is nil on
-// Windows.
+// Windows. The caller must then make the change by itself.
 //
 // On Windows DirectComposition, what fn changes with SetUnderlayVisualBounds shows
 // together with the frame. The driver commits both at once after fn, so CommitDComp
-// does nothing in fn and returns nil; if the driver's commit fails, the frame's flush
-// returns the error. fn should be registered before the frame first draws to s. If it
-// comes later, the frame and the change can still, if rarely, show one refresh apart.
+// does nothing in fn and returns nil. fn must be registered before the driver starts the
+// frame's drawing to s, which a flush in the middle of the frame can do: later on,
+// SyncNextPresent returns false and fn never runs, unless the frame has an earlier hook
+// and can wait for this one, too. Even after true, the frame and the change can, if
+// rarely, show one refresh apart: if no other swapchain can be created for the frame, if
+// the frame's drawing is left from a failed present, or while the compositor makes no
+// frames, such as while the display is off.
+//
+// If the driver's commit fails, with a hook or without, the window keeps showing what it
+// did, and the next present tries again, without running fn again. The flush returns the
+// error from the third failure in a row of the same surface on, or at once if the device
+// is lost. An app that draws only on demand might so keep showing the old frame until it
+// draws again.
+//
 // Only the visual's position and clip are in step: a WebView2 whose size changes draws
 // its content anew in another process, which can take longer.
 //
