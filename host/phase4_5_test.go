@@ -32,6 +32,7 @@ var (
 	_ func(*host.Surface) error                                                  = (*host.Surface).CommitDComp
 
 	_ func() host.VulkanDRMInfo                          = host.QueryVulkanDRMInfo
+	_ func() (int, error)                                = host.PollReleases
 	_ func(ggfx.DMABufDesc, func()) (*ggfx.Image, error) = ggfx.NewExternalDMABufImage
 )
 

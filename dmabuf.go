@@ -68,12 +68,13 @@ type DMABufDesc struct {
 // commands—NewExternalDMABufImage among them—must run on the renderer's thread, so the
 // callback must hand such work over to it instead.
 //
-// onRelease is not called the moment the GPU is done with the buffer: retirements are
-// collected when the renderer next submits a frame or trims, so an application that only
-// renders when a new buffer arrives should not wait for the release of the buffer it last
-// showed before rendering the next one. Callbacks still pending when the driver closes are
-// always delivered, after its GPU device is destroyed (or abandoned, if it could not be
-// confirmed idle), possibly after Close has returned.
+// onRelease is not called the moment the GPU is done with the buffer, but some milliseconds
+// later, whether or not anything is rendered meanwhile. With SingleThread, though, releases are
+// collected only when the renderer submits a frame or trims, or by
+// [github.com/ironpark/ggfx/host.PollReleases]: an application that renders only when a new
+// buffer arrives must call it, or its producer can wait forever for a buffer back. Callbacks
+// still pending when the driver closes are always delivered, after its GPU device is destroyed
+// (or abandoned, if it could not be confirmed idle), possibly after Close has returned.
 func NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (*Image, error) {
 	if render.Terminated() {
 		return nil, errors.New("ggfx: NewExternalDMABufImage cannot be called after Terminate")

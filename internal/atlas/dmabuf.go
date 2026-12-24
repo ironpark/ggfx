@@ -23,14 +23,26 @@ import (
 
 // NewExternalDMABufImage imports a Linux DMA-BUF into an isolated, unmanaged,
 // non-atlased atlas Image. onRelease (optional) is invoked after Deallocate
-// once the GPU finishes using the imported image.
-func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.DMABufDesc, onRelease func()) (*Image, error) {
+// once the GPU finishes using the imported image. onDeallocate (optional) is called when the image
+// is deallocated or collected, if onRelease is non-nil: someone must poll for the release from
+// then on (see PollExternalReleases). It must not block, nor call this package.
+func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.DMABufDesc, onRelease, onDeallocate func()) (*Image, error) {
 	if !inited.Load() {
 		backendsM.Lock()
 		err := initialize(graphicsDriver)
 		backendsM.Unlock()
 		if err != nil {
 			return nil, err
+		}
+	}
+
+	var release *externalRelease
+	if onRelease != nil {
+		release = &externalRelease{onDeallocate: onDeallocate}
+		f := onRelease
+		onRelease = func() {
+			release.release()
+			f()
 		}
 	}
 
@@ -52,6 +64,7 @@ func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphic
 			imageType: ImageTypeUnmanaged,
 			format:    graphicsdriver.PixelFormatRGBA8,
 			backend:   b,
+			release:   release,
 		},
 	}
 

@@ -1,0 +1,355 @@
+// Copyright 2026 The ggfx Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package render
+
+import (
+	"errors"
+	"image"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
+)
+
+// importerDriver wraps a driver with imports of external images that hold no GPU resource. The
+// test plays the GPU: a disposed image is released by the first poll after finishGPU.
+type importerDriver struct {
+	graphicsdriver.Graphics
+
+	mu       sync.Mutex
+	busy     bool
+	disposed []func()
+	retired  chan func()
+
+	disposals atomic.Int64
+	ends      atomic.Int64
+	pollErr   error
+
+	// endErr is what the next End returns, once.
+	endErr atomic.Pointer[error]
+}
+
+type importedImage struct {
+	graphicsdriver.Image
+	d         *importerDriver
+	onRelease func()
+}
+
+func (i *importedImage) Dispose() {
+	i.d.mu.Lock()
+	defer i.d.mu.Unlock()
+	i.d.disposed = append(i.d.disposed, i.onRelease)
+	i.d.disposals.Add(1)
+}
+
+func (d *importerDriver) End(mode graphicsdriver.FlushMode) error {
+	d.ends.Add(1)
+	if err := d.endErr.Swap(nil); err != nil {
+		return errors.Join(*err, d.Graphics.End(mode))
+	}
+	return d.Graphics.End(mode)
+}
+
+func (d *importerDriver) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
+	return graphicsdriver.VulkanDRMInfo{}
+}
+
+func (d *importerDriver) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
+	return &importedImage{d: d, onRelease: onRelease}, nil
+}
+
+func (d *importerDriver) PollExternalReleases() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.pollErr != nil {
+		return d.pollErr
+	}
+	if d.busy {
+		return nil
+	}
+	// As the Zig driver does, the callbacks run one by one off the render thread.
+	for _, f := range d.disposed {
+		d.retired <- f
+	}
+	d.disposed = nil
+	return nil
+}
+
+func (d *importerDriver) setGPU(busy bool, pollErr error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.busy = busy
+	d.pollErr = pollErr
+}
+
+// useImporterDriver puts an importerDriver in place of the driver, outside a frame, until the test
+// ends.
+func useImporterDriver(t *testing.T, singleThread bool) *importerDriver {
+	t.Helper()
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Flush(false); err != nil {
+		t.Fatal(err)
+	}
+
+	lifecycleM.Lock()
+	realDriver, realSingleThread := driver, options.SingleThread
+	d := &importerDriver{Graphics: realDriver, retired: make(chan func(), 1024)}
+	driver, options.SingleThread = d, singleThread
+	lifecycleM.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for f := range d.retired {
+			f()
+		}
+	}()
+
+	t.Cleanup(func() {
+		d.setGPU(false, nil)
+		waitFor(t, "every image to be released", func() bool {
+			pending, err := PollExternalReleases()
+			if err != nil {
+				t.Errorf("PollExternalReleases: %v", err)
+			}
+			return pending == 0 && !releaserRunning()
+		})
+		lifecycleM.Lock()
+		driver, options.SingleThread = realDriver, realSingleThread
+		lifecycleM.Unlock()
+		close(d.retired)
+		<-done
+		if !inFrame.Load() {
+			if err := BeginFrame(); err != nil {
+				t.Errorf("BeginFrame: %v", err)
+			}
+		}
+	})
+	return d
+}
+
+func releaserRunning() bool {
+	theExternalReleaser.mu.Lock()
+	defer theExternalReleaser.mu.Unlock()
+	return theExternalReleaser.running
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+	}
+}
+
+func mustImport(t *testing.T, onRelease func()) *Image {
+	t.Helper()
+	img, err := NewExternalDMABufImage(graphicsdriver.DMABufDesc{Width: 4, Height: 4}, onRelease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return img
+}
+
+// An app that draws only when it is given a buffer renders nothing between the deallocation of the
+// one and the arrival of the next, which the producer may hold back until the first is released.
+func TestExternalImageIsReleasedWithoutAFrame(t *testing.T) {
+	d := useImporterDriver(t, false)
+	d.setGPU(true, nil)
+
+	var released atomic.Int64
+	img := mustImport(t, func() { released.Add(1) })
+	if releaserRunning() {
+		t.Error("the releaser runs for an image that is not deallocated")
+	}
+	img.Deallocate()
+
+	waitFor(t, "the disposal to reach the driver", func() bool { return d.disposals.Load() == 1 })
+	if n := released.Load(); n != 0 {
+		t.Fatalf("onRelease was called %d times while the GPU used the image", n)
+	}
+
+	d.setGPU(false, nil)
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+	waitFor(t, "the releaser to stop", func() bool { return !releaserRunning() })
+}
+
+func TestExternalImageIsReleasedWhenCollected(t *testing.T) {
+	useImporterDriver(t, false)
+
+	var released atomic.Int64
+	func() { mustImport(t, func() { released.Add(1) }) }()
+	waitFor(t, "onRelease", func() bool {
+		runtime.GC()
+		return released.Load() == 1
+	})
+}
+
+// onRelease may import the next buffer, and deallocate another.
+func TestOnReleaseMayImport(t *testing.T) {
+	useImporterDriver(t, false)
+
+	const n = 5
+	var released atomic.Int64
+	var onRelease func()
+	onRelease = func() {
+		if released.Add(1) < n {
+			mustImport(t, onRelease).Deallocate()
+		}
+	}
+	mustImport(t, onRelease).Deallocate()
+	waitFor(t, "every onRelease", func() bool { return released.Load() == n })
+}
+
+func TestPollExternalReleasesSingleThread(t *testing.T) {
+	d := useImporterDriver(t, true)
+	d.setGPU(true, nil)
+
+	if pending, err := PollExternalReleases(); pending != 0 || err != nil {
+		t.Fatalf("PollExternalReleases with no image = %d, %v, want 0, nil", pending, err)
+	}
+
+	var released atomic.Int64
+	img := mustImport(t, func() { released.Add(1) })
+	img.Deallocate()
+	img.Deallocate()
+	if releaserRunning() {
+		t.Fatal("the releaser runs though the render thread is the caller's")
+	}
+	if n := d.disposals.Load(); n != 0 {
+		t.Fatalf("%d disposals reached the driver before the poll", n)
+	}
+
+	pending, err := PollExternalReleases()
+	if pending != 1 || err != nil {
+		t.Fatalf("PollExternalReleases while the GPU uses the image = %d, %v, want 1, nil", pending, err)
+	}
+	if n := d.disposals.Load(); n != 1 {
+		t.Fatalf("%d disposals reached the driver, want 1", n)
+	}
+
+	// The driver knows of the disposal: polling again submits nothing.
+	ends := d.ends.Load()
+	if _, err := PollExternalReleases(); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.ends.Load(); got != ends {
+		t.Errorf("a poll with nothing to flush ended %d batches", got-ends)
+	}
+
+	d.setGPU(false, nil)
+	if _, err := PollExternalReleases(); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+	if pending, err := PollExternalReleases(); pending != 0 || err != nil {
+		t.Fatalf("PollExternalReleases after onRelease = %d, %v, want 0, nil", pending, err)
+	}
+}
+
+// Inside a frame, a poll neither panics nor cuts the frame's commands in two.
+func TestPollExternalReleasesInsideAFrame(t *testing.T) {
+	d := useImporterDriver(t, true)
+
+	var released atomic.Int64
+	img := mustImport(t, func() { released.Add(1) })
+	if err := BeginFrame(); err != nil {
+		t.Fatal(err)
+	}
+	dst := NewImage(4, 4, 0)
+	dst.Fill(1, 1, 1, 1, image.Rect(0, 0, 4, 4))
+	img.Deallocate()
+
+	ends := d.ends.Load()
+	if pending, err := PollExternalReleases(); pending != 1 || err != nil {
+		t.Fatalf("PollExternalReleases inside a frame = %d, %v, want 1, nil", pending, err)
+	}
+	if got := d.ends.Load(); got != ends {
+		t.Errorf("a poll inside a frame ended %d batches", got-ends)
+	}
+
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Flush(false); err != nil {
+		t.Fatal(err)
+	}
+	// The loop's flush took the disposal along, so the poll only collects.
+	ends = d.ends.Load()
+	if _, err := PollExternalReleases(); err != nil {
+		t.Fatal(err)
+	}
+	if got := d.ends.Load(); got != ends {
+		t.Errorf("a poll after the frame's flush ended %d batches", got-ends)
+	}
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+}
+
+func TestReleaserOutlivesAPollError(t *testing.T) {
+	d := useImporterDriver(t, false)
+	d.setGPU(false, errors.New("injected poll failure"))
+
+	var released atomic.Int64
+	mustImport(t, func() { released.Add(1) }).Deallocate()
+	waitFor(t, "the disposal to reach the driver", func() bool { return d.disposals.Load() == 1 })
+	time.Sleep(2 * releaserMaxDelay)
+	if !releaserRunning() {
+		t.Fatal("the releaser stopped at a recoverable error")
+	}
+
+	d.setGPU(false, nil)
+	waitFor(t, "onRelease", func() bool { return released.Load() == 1 })
+}
+
+// The flush of the releaser can return the error of what the app drew before, which the app has to
+// hear of, whatever error the releaser ran into before.
+func TestReleaserRecordsEveryFlushError(t *testing.T) {
+	d := useImporterDriver(t, false)
+	d.setGPU(false, errors.New("injected poll failure"))
+	mustImport(t, nopRelease).Deallocate()
+	waitFor(t, "the disposal to reach the driver", func() bool { return d.disposals.Load() == 1 })
+	time.Sleep(2 * releaserMaxDelay)
+
+	endErr := errors.New("injected End failure")
+	d.endErr.Store(&endErr)
+	mustImport(t, nopRelease).Deallocate()
+	t.Cleanup(func() { theErr.Store(nil) })
+	waitFor(t, "the flush's error to be recorded", func() bool { return errors.Is(loadError(), endErr) })
+}
+
+func nopRelease() {}
+
+type deviceLostError struct{}
+
+func (deviceLostError) Error() string      { return "injected device loss" }
+func (deviceLostError) IsDeviceLost() bool { return true }
+
+func TestReleaserStopsAtALostDevice(t *testing.T) {
+	d := useImporterDriver(t, false)
+	d.setGPU(false, deviceLostError{})
+
+	var released atomic.Int64
+	mustImport(t, func() { released.Add(1) }).Deallocate()
+	waitFor(t, "the releaser to stop", func() bool { return !releaserRunning() })
+	if n := released.Load(); n != 0 {
+		t.Fatalf("onRelease was called %d times", n)
+	}
+}

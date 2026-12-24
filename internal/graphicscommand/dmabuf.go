@@ -31,6 +31,28 @@ func QueryVulkanDRMInfo(graphicsDriver graphicsdriver.Graphics) graphicsdriver.V
 	return importer.QueryVulkanDRMInfo()
 }
 
+// PollExternalReleases has graphicsDriver, on the render thread, collect the external images whose
+// GPU use has ended and schedule their release callbacks. It does nothing for a driver that imports
+// no external image.
+func PollExternalReleases(graphicsDriver graphicsdriver.Graphics) error {
+	poller, ok := graphicsDriver.(graphicsdriver.ExternalReleasePoller)
+	if !ok {
+		return nil
+	}
+	var err error
+	if threadErr := runOnRenderThread(func() {
+		err = poller.PollExternalReleases()
+	}, true); threadErr != nil {
+		return threadErr
+	}
+	return err
+}
+
+// IsTerminalError reports whether err means that the driver will run no command anymore.
+func IsTerminalError(err error) bool {
+	return isTerminalError(err)
+}
+
 // NewExternalDMABufImage synchronously imports a Linux DMA-BUF image on the
 // render thread and returns a live, non-screen, RGBA8 Image proxy.
 func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.DMABufDesc, onRelease func()) (*Image, error) {

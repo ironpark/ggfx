@@ -71,6 +71,15 @@ type DMABufImporter interface {
 	NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (Image, error)
 }
 
+// ExternalReleasePoller is implemented by graphics drivers that import external images. A driver
+// also collects the releases whenever it submits work; the poll is for when nothing is submitted.
+type ExternalReleasePoller interface {
+	// PollExternalReleases collects the disposed external images the GPU has finished using and
+	// schedules their release callbacks, without waiting for the GPU or for the callbacks. It is
+	// called on the render thread, possibly between two batches of a frame.
+	PollExternalReleases() error
+}
+
 // IsSupportedDMABufFourCC reports whether fourcc is supported for external DMA-BUF import.
 func IsSupportedDMABufFourCC(fourcc uint32) bool {
 	switch fourcc {

@@ -45,7 +45,12 @@ func NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (*
 	if !deviceReady.Load() || driver == nil {
 		return nil, errors.New("render: graphics device is not ready")
 	}
-	atlasImg, err := atlas.NewExternalDMABufImage(driver, desc, onRelease)
+	// The releaser's goroutine cannot run graphics commands where the render thread is the caller's.
+	var onDeallocate func()
+	if !options.SingleThread {
+		onDeallocate = theExternalReleaser.notify
+	}
+	atlasImg, err := atlas.NewExternalDMABufImage(driver, desc, onRelease, onDeallocate)
 	if err != nil {
 		return nil, err
 	}
