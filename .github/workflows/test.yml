@@ -273,9 +273,18 @@ jobs:
           env GOOS=windows GOARCH=arm64 go build -v ./...
 
       # Runners have no GPU. The Direct3D 11 tests ask for WARP themselves, and they fail without it.
+      # GGFX_DIRECTX=warp skips the one test that needs a GPU.
       - name: go test
         run: |
           cd virgl
+          env GGFX_DIRECTX=warp go test -shuffle=on -v ./...
+
+      # The recorder of testdata runs in a Linux guest, so it is a module of its own without a dependency.
+      - name: go vet and go test (recorder)
+        if: runner.os == 'Linux'
+        run: |
+          cd virgl/testdata/record
+          go vet ./...
           go test -shuffle=on -v ./...
 
   zig-test-and-cross:
