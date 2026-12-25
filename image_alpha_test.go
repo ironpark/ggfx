@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"image"
 	"image/color"
+	"runtime"
 	"testing"
 
 	"github.com/ironpark/ggfx"
@@ -478,9 +479,22 @@ func TestAlphaSubImage(t *testing.T) {
 }
 
 // TestAlphaImagesShareAtlasPage puts managed alpha images on the atlas: where the driver has
-// alpha textures, they share a page of their own.
+// alpha textures, they are on pages of their own. The images need not all be on one page, as they
+// first fill the room that is left on the pages there are.
 func TestAlphaImagesShareAtlasPage(t *testing.T) {
 	const n = 8
+	alphaPages := func(d *ggfx.DebugInfo) (pages, images int) {
+		for _, p := range d.AtlasPages {
+			if p.Format == ggfx.PixelFormatAlpha {
+				pages++
+				images += p.Images
+			}
+		}
+		return pages, images
+	}
+	var before ggfx.DebugInfo
+	ggfx.ReadDebugInfo(&before)
+
 	var imgs []*ggfx.Image
 	for i := range n {
 		img := newAlpha(10+i, 12)
@@ -503,21 +517,31 @@ func TestAlphaImagesShareAtlasPage(t *testing.T) {
 
 	var d ggfx.DebugInfo
 	ggfx.ReadDebugInfo(&d)
-	maxImages := 0
+	runtime.KeepAlive(imgs)
 	for _, p := range d.AtlasPages {
-		if p.Format == ggfx.PixelFormatAlpha {
-			maxImages = max(maxImages, p.Images)
-			if want := int64(p.Width) * int64(p.Height); p.Bytes < want || p.Bytes >= 4*want {
-				t.Errorf("an alpha page of %dx%d takes %d bytes", p.Width, p.Height, p.Bytes)
-			}
+		if p.Format != ggfx.PixelFormatAlpha {
+			continue
+		}
+		if want := int64(p.Width) * int64(p.Height); p.Bytes < want || p.Bytes >= 4*want {
+			t.Errorf("an alpha page of %dx%d takes %d bytes", p.Width, p.Height, p.Bytes)
 		}
 	}
-	if a8Native() {
-		if maxImages < n {
-			t.Errorf("the most images on an alpha page: got %d, want at least %d", maxImages, n)
+	pages, images := alphaPages(&d)
+	if !a8Native() {
+		if pages != 0 {
+			t.Errorf("an alpha page exists on a driver without alpha textures")
 		}
-	} else if maxImages != 0 {
-		t.Errorf("an alpha page exists on a driver without alpha textures")
+		return
+	}
+	if images < n {
+		t.Errorf("the alpha pages have %d images, want at least %d", images, n)
+	}
+	if pagesBefore, _ := alphaPages(&before); pages > pagesBefore+1 {
+		t.Errorf("there are %d alpha pages after making %d images, and were %d: want one more at most", pages, n, pagesBefore)
+	}
+	// dst might be one.
+	if d.Isolated.Images > before.Isolated.Images+1 {
+		t.Errorf("there are %d images off the pages after making %d alpha images, and were %d: want one more at most", d.Isolated.Images, n, before.Isolated.Images)
 	}
 }
 
