@@ -214,6 +214,70 @@ jobs:
               -ldflags "-X github.com/ironpark/ggfx/internal/graphicsdriver/zigdriver.LibraryPath=$PWD/zig/zig-out/lib/libggfx_driver.dylib" \
               ./internal/rendertest
 
+  # virgl is a module of its own, so the ./... of the other jobs skips it. gofmt in the Lint job reads it.
+  virgl:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    name: Test virgl on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Git
+        run: |
+          # See actions/checkout#135
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: virgl/go.mod
+          cache-dependency-path: virgl/go.sum
+
+      # The import path of virgl starts with the path of ggfx, so Go lets virgl import ggfx/internal once
+      # its go.mod requires ggfx.
+      - name: Verify virgl does not depend on ggfx
+        if: runner.os == 'Linux'
+        run: |
+          cd virgl
+          mods="$(go list -m all)"
+          if grep -E '^github\.com/ironpark/ggfx( |$)' <<<"$mods"; then
+            echo "error: the module virgl must not depend on the module ggfx"
+            exit 1
+          fi
+
+      # The Direct3D bindings pass COM pointers through uintptr to syscalls, which unsafeptr flags.
+      - name: go vet
+        if: runner.os == 'Linux'
+        run: |
+          cd virgl
+          env GOOS=linux GOARCH=amd64 go vet ./...
+          env GOOS=darwin GOARCH=arm64 go vet ./...
+          env GOOS=windows GOARCH=amd64 go vet -unsafeptr=false ./...
+
+      - name: go build
+        if: runner.os == 'Linux'
+        run: |
+          cd virgl
+          env GOOS=darwin GOARCH=arm64 go build -v ./...
+          env GOOS=linux GOARCH=amd64 go build -v ./...
+          env GOOS=windows GOARCH=386 go build -v ./...
+          env GOOS=windows GOARCH=amd64 go build -v ./...
+          env GOOS=windows GOARCH=arm64 go build -v ./...
+
+      # Runners have no GPU. The Direct3D 11 tests ask for WARP themselves, and they fail without it.
+      - name: go test
+        run: |
+          cd virgl
+          go test -shuffle=on -v ./...
+
   zig-test-and-cross:
     name: Zig test & cross-compile
     runs-on: ubuntu-latest
