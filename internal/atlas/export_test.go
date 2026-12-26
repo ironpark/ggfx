@@ -90,6 +90,18 @@ func (i *Image) AllocateOnNewSourcePageForTesting() {
 	i.allocate(forbidden, true)
 }
 
+// AllocateOnFirstSourcePageForTesting allocates i on a brand-new source page, and makes it the
+// first page an allocation looks for room on: the images allocated next go there as long as they
+// fit, whatever pages earlier tests left.
+func (i *Image) AllocateOnFirstSourcePageForTesting() {
+	i.AllocateOnNewSourcePageForTesting()
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	idx := slices.Index(theBackends, i.backend)
+	copy(theBackends[1:idx+1], theBackends[:idx])
+	theBackends[0] = i.backend
+}
+
 // AllocateOnBackendOfForTesting allocates i as a source forbidding every live backend except
 // other's, so i extends other's page when it does not fit the current size.
 func (i *Image) AllocateOnBackendOfForTesting(other *Image) {
@@ -199,6 +211,17 @@ func (i *Image) SharesBackendForTesting(j *Image) bool {
 func CompactPagesForTesting(now int64) {
 	backendsM.Lock()
 	defer backendsM.Unlock()
+	compactPages(now)
+}
+
+// CompactPageForTesting runs the page compaction as the frame now would begin, as if i's page were
+// the only one, so the pages earlier tests left neither take its images nor give it theirs.
+func (i *Image) CompactPageForTesting(now int64) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	all := theBackends
+	defer func() { theBackends = all }()
+	theBackends = []*backend{i.backend}
 	compactPages(now)
 }
 

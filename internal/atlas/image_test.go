@@ -65,7 +65,8 @@ func TestEnsureIsolatedFromSourceBackend(t *testing.T) {
 	// with non-upper-left location.
 	img1 := atlas.NewImage(bigSize, 100, atlas.ImageTypeRegular)
 	defer img1.Deallocate()
-	// Ensure img1's region is allocated.
+	// Ensure img1's region is allocated. The images below, img5 included, must be on its page.
+	img1.AllocateOnFirstSourcePageForTesting()
 	img1.WritePixels(render.GraphicsDriver(), make([]byte, 4*bigSize*100), image.Rect(0, 0, bigSize, 100))
 
 	img2 := atlas.NewImage(100, bigSize, atlas.ImageTypeRegular)
@@ -82,7 +83,7 @@ func TestEnsureIsolatedFromSourceBackend(t *testing.T) {
 	defer img4.Deallocate()
 
 	img5 := atlas.NewImage(size/2, size/2, atlas.ImageTypeRegular)
-	defer img3.Deallocate()
+	defer img5.Deallocate()
 
 	pix := make([]byte, size*size*4)
 	for j := range size {
@@ -620,8 +621,8 @@ func TestSmallMaxImageSize(t *testing.T) {
 
 	// Compaction must also clamp its minimum size cleanly without panicking or growing past max.
 	now := recent.Now()
-	atlas.CompactPagesForTesting(now)
-	atlas.CompactPagesForTesting(now + recent.Window)
+	img.CompactPageForTesting(now)
+	img.CompactPageForTesting(now + recent.Window)
 	if bw, bh := img.BackendSizeForTesting(); bw > 128 || bh > 128 {
 		t.Errorf("backend size after compact = (%d, %d), want <= (128, 128)", bw, bh)
 	}

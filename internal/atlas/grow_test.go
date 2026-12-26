@@ -40,6 +40,12 @@ func TestGrowSmallSourcePage(t *testing.T) {
 			for k := range imgs {
 				img := atlas.NewImageWithFormat(w, h, atlas.ImageTypeRegular, format)
 				defer img.Deallocate()
+				// Use a page of the test's own: the pages earlier tests left might have room.
+				if k == 0 {
+					img.AllocateOnNewSourcePageForTesting()
+				} else {
+					img.AllocateOnBackendOfForTesting(imgs[0])
+				}
 				pix := make([]byte, bpp*w*h)
 				for y := range h {
 					for x := range w {

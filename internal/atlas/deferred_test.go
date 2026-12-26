@@ -17,7 +17,9 @@ package atlas
 import (
 	"image"
 	"runtime"
+	"runtime/debug"
 	"testing"
+	"time"
 	"weak"
 
 	"github.com/ironpark/ggfx/internal/graphics"
@@ -29,6 +31,18 @@ import (
 // and restores it when t finishes, appending any stray closures queued during t.
 func isolateDeferredForTest(t *testing.T) {
 	t.Helper()
+
+	// Collecting an image an earlier test left appends a deferred function, at any time. Let those
+	// that are due do so now, and collect no more until the test ends.
+	gcPercent := debug.SetGCPercent(-1)
+	t.Cleanup(func() { debug.SetGCPercent(gcPercent) })
+	collected := make(chan struct{})
+	runtime.AddCleanup(new([]byte), func(ch chan struct{}) { close(ch) }, collected)
+	runtime.GC()
+	<-collected
+	// The cleanups can run in any order, so wait a little for the others.
+	time.Sleep(time.Millisecond)
+
 	deferredM.Lock()
 	savedActive, savedSpare := deferredActive, deferredSpare
 	savedTerminated := deferredTerminated
