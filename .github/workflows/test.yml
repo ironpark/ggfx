@@ -278,6 +278,13 @@ jobs:
           cd virgl
           go test -shuffle=on -v ./...
 
+      # An int has 32 bits here, so this run finds a limit that overflows.
+      - name: go test (windows/386)
+        if: runner.os == 'Windows'
+        run: |
+          cd virgl
+          env GOARCH=386 go test -shuffle=on -v ./...
+
   zig-test-and-cross:
     name: Zig test & cross-compile
     runs-on: ubuntu-latest

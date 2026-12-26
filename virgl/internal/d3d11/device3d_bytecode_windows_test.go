@@ -225,7 +225,6 @@ func stageOf(t *testing.T, d *Device3D, src string, want []byte) {
 // compile gives small bytecode, so the byte bound has no effect.
 func TestDevice3DBytecodeEntryBound(t *testing.T) {
 	d := newTestDevice3D(t)
-	defer d.Close()
 	d.compile = func(src, _, _ string) ([]byte, error) { return fakeStage(src, 64), nil }
 	log := recordCompiles(d)
 	text := func(i int) string { return fmt.Sprintf("stage %d", i) }
@@ -254,7 +253,6 @@ func TestDevice3DBytecodeEntryBound(t *testing.T) {
 // bound is not kept, and it removes no other entry.
 func TestDevice3DBytecodeByteBound(t *testing.T) {
 	d := newTestDevice3D(t)
-	defer d.Close()
 	// Three parts fit in the bound, and four parts do not.
 	const part = maxBytecodeBytes / 3
 	sizes := map[string]int{"a": part, "b": part, "c": part, "d": part, "huge": maxBytecodeBytes + 1}
@@ -280,6 +278,55 @@ func TestDevice3DBytecodeByteBound(t *testing.T) {
 	requireCompiles(t, log, "huge", "main", "ps_5_0", 2)
 	use("b")
 	requireCompiles(t, log, "b", "main", "ps_5_0", 2)
+}
+
+// TestDevice3DBytecodeReusedBuffer compiles each stage into one buffer, as a caller of a compiler process
+// can do. The second stage overwrites the bytes of the first one. The pipeline still draws, and the
+// cache still holds the bytecode of each stage.
+func TestDevice3DBytecodeReusedBuffer(t *testing.T) {
+	var buf []byte
+	d := openResourceDevice(t, Device3DOptions{WARP: true, Compile: func(src, entry, target string) ([]byte, error) {
+		code, err := CompileStage(src, entry, target)
+		if err != nil {
+			return nil, err
+		}
+		clear(buf)
+		buf = append(buf[:0], code...)
+		return buf, nil
+	}})
+	log := recordCompiles(d)
+	desc := drawPipelineDesc(drawPixelHLSL)
+
+	drawTriangleWith(t, d, "the first pipeline", mustPipeline(t, d, desc), triangleWant(false))
+	drawTriangleWith(t, d, "the pipeline of the cache", mustPipeline(t, d, desc), triangleWant(false))
+	if n := log.total(); n != 2 {
+		t.Errorf("two pipelines of one shader pair compiled %d stages, want 2", n)
+	}
+}
+
+// TestDevice3DBytecodeCopies verifies that the device keeps a copy of each bytecode. A change of the
+// buffer of the compiler does not reach the bytecode that the device returned or cached, also when the
+// bytecode is too long for the cache.
+func TestDevice3DBytecodeCopies(t *testing.T) {
+	d := newTestDevice3D(t)
+	for name, size := range map[string]int{"cached": 64, "too long for the cache": maxBytecodeBytes + 1} {
+		t.Run(name, func(t *testing.T) {
+			var buf []byte
+			d.compile = func(src, _, _ string) ([]byte, error) {
+				buf = fakeStage(src, size)
+				return buf, nil
+			}
+			got, err := d.stageBytecode(name, "main", "ps_5_0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(buf)
+			if want := fakeStage(name, size); !bytes.Equal(got, want) {
+				t.Error("the returned bytecode changed with the buffer of the compiler")
+			}
+			stageOf(t, d, name, fakeStage(name, size))
+		})
+	}
 }
 
 // TestDevice3DBytecodeOwnership verifies that each device keeps its own bytecode, and that Close of a

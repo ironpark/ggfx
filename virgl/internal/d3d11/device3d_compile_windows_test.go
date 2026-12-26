@@ -21,6 +21,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
@@ -228,7 +229,6 @@ func failStage(t *testing.T, d *Device3D, src string) error {
 // empties the record.
 func TestDevice3DFailureRecordEntryBound(t *testing.T) {
 	d := newTestDevice3D(t)
-	defer d.Close()
 	d.compile = func(src, _, _ string) ([]byte, error) { return nil, fmt.Errorf("fake compiler: %s fails", src) }
 	log := recordCompiles(d)
 	text := func(i int) string { return fmt.Sprintf("stage %d", i) }
@@ -260,7 +260,6 @@ func TestDevice3DFailureRecordEntryBound(t *testing.T) {
 // longer error text. The first error keeps the whole text, and a later error has the start of it.
 func TestDevice3DFailureRecordTextBound(t *testing.T) {
 	d := newTestDevice3D(t)
-	defer d.Close()
 	long := strings.Repeat("0123456789abcdef", maxFailedCompileBytes/16+64)
 	d.compile = func(string, string, string) ([]byte, error) { return nil, errors.New(long) }
 	log := recordCompiles(d)
@@ -273,6 +272,12 @@ func TestDevice3DFailureRecordTextBound(t *testing.T) {
 		t.Errorf("the recorded error has %d bytes, want the first %d bytes of the text", len(got), maxFailedCompileBytes)
 	}
 	requireCompiles(t, log, "long", "main", "ps_5_0", 1)
+
+	// The start of a string shares its memory, so a record of it would keep the whole text alive.
+	text := d.failures.order.Front().Value.(*failedCompile).text
+	if unsafe.StringData(text) == unsafe.StringData(long) {
+		t.Error("the record shares the memory of the compiler text, want a copy of its start")
+	}
 }
 
 // TestDevice3DFailureRecordUnavailable verifies that the device does not record an error that wraps
@@ -288,11 +293,15 @@ func TestDevice3DFailureRecordUnavailable(t *testing.T) {
 	}
 	d := openResourceDevice(t, Device3DOptions{WARP: true, Compile: optionCompiles(&calls, compile)})
 
-	err := failPipeline(t, d, "the pipeline while the compiler is down", drawPipelineDesc(drawPixelHLSL))
-	if !strings.Contains(err.Error(), "start the test compiler") {
-		t.Errorf("the pipeline while the compiler is down: error %q, want the error of the option", err)
+	for _, what := range []string{"the first pipeline while the compiler is down", "the second pipeline while the compiler is down"} {
+		err := failPipeline(t, d, what, drawPipelineDesc(drawPixelHLSL))
+		if !strings.Contains(err.Error(), "start the test compiler") {
+			t.Errorf("%s: error %q, want the error of the option", what, err)
+		}
+		if !errors.Is(err, gpu3d.ErrCompilerUnavailable) {
+			t.Errorf("%s: error %q does not wrap gpu3d.ErrCompilerUnavailable", what, err)
+		}
 	}
-	failPipeline(t, d, "the second pipeline while the compiler is down", drawPipelineDesc(drawPixelHLSL))
 	down = false
 	p := mustPipeline(t, d, drawPipelineDesc(drawPixelHLSL))
 	drawTriangleWith(t, d, "the pipeline after the compiler is back", p, triangleWant(false))
@@ -300,6 +309,37 @@ func TestDevice3DFailureRecordUnavailable(t *testing.T) {
 	vertex := compileCall{src: drawVertexHLSL, entry: "main", target: "vs_5_0"}
 	if n := len(slices.DeleteFunc(slices.Clone(calls), func(c compileCall) bool { return c != vertex })); n != 3 {
 		t.Errorf("the vertex text compiled %d times, want 3: the device recorded a failure of the compiler", n)
+	}
+}
+
+// TestDevice3DPipelineErrorKind verifies that a caller can tell a failure of the compiler from a text that
+// is not valid. Each stage gives an error that wraps gpu3d.ErrCompilerUnavailable only for a failure of
+// the compiler. Its text obeys the limit, and the error does not hold the longer text of the compiler.
+func TestDevice3DPipelineErrorKind(t *testing.T) {
+	long := strings.Repeat("x", 2*maxErrorBytes)
+	for _, stage := range []string{"vs_5_0", "ps_5_0"} {
+		for _, down := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s down %v", stage, down), func(t *testing.T) {
+				d := openResourceDevice(t, Device3DOptions{WARP: true, Compile: func(src, entry, target string) ([]byte, error) {
+					switch {
+					case target != stage:
+						return CompileStage(src, entry, target)
+					case down:
+						return nil, fmt.Errorf("%s: %w", long, gpu3d.ErrCompilerUnavailable)
+					}
+					return nil, errors.New(long)
+				}})
+				err := failPipeline(t, d, "the pipeline", drawPipelineDesc(drawPixelHLSL))
+				if got := errors.Is(err, gpu3d.ErrCompilerUnavailable); got != down {
+					t.Errorf("errors.Is(err, gpu3d.ErrCompilerUnavailable) = %v, want %v", got, down)
+				}
+				for e := err; e != nil; e = errors.Unwrap(e) {
+					if n := len(e.Error()); n > maxErrorBytes {
+						t.Errorf("an error of the chain has %d bytes, the limit is %d", n, maxErrorBytes)
+					}
+				}
+			})
+		}
 	}
 }
 
@@ -382,7 +422,7 @@ func TestWithPlainCompile(t *testing.T) {
 }
 
 // TestCompileStageErrors verifies the error text of a text that is not valid HLSL. The text names the
-// fault, and it does not name an internal compiler error.
+// fault, and it does not name an internal compiler error. An empty text gives an error too.
 func TestCompileStageErrors(t *testing.T) {
 	_, err := CompileStage("float4 main() : SV_Target { return notDeclared; }", "main", "ps_5_0")
 	if err == nil {
@@ -390,5 +430,13 @@ func TestCompileStageErrors(t *testing.T) {
 	}
 	if text := err.Error(); !strings.Contains(text, "notDeclared") || strings.Contains(text, internalCompilerError) {
 		t.Errorf("CompileStage: error %q, want the unknown name and no internal compiler error", text)
+	}
+
+	code, err := CompileStage("", "main", "ps_5_0")
+	if err == nil {
+		t.Fatalf("CompileStage of an empty text gave %d bytes, want an error", len(code))
+	}
+	if text := err.Error(); !strings.Contains(text, "empty") {
+		t.Errorf("CompileStage of an empty text: error %q, want the reason", text)
 	}
 }

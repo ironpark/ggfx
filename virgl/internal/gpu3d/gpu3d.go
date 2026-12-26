@@ -790,8 +790,8 @@ func (c DrawCall) Validate() error {
 	if err := validateRange("DrawCall.Instances", c.Instances, 0, maxInstances); err != nil {
 		return err
 	}
-	// Count and Instances are in their ranges here, so the product fits in an int.
-	if n := c.Count * max(c.Instances, 1); n > maxDrawCount {
+	// The product can reach 2^40, which an int of 32 bits does not hold.
+	if n := int64(c.Count) * int64(max(c.Instances, 1)); n > maxDrawCount {
 		return fmt.Errorf("gpu3d: DrawCall.Count %d times DrawCall.Instances %d is %d, above %d", c.Count, c.Instances, n, maxDrawCount)
 	}
 	return validateRange("DrawCall.BaseVertex", c.BaseVertex, -maxBaseVertex, maxBaseVertex)
