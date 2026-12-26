@@ -41,7 +41,7 @@ type recordedShader struct {
 // readShader returns one shader text of testdata/shaders.
 func readShader(t *testing.T, name string) string {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join("..", "testdata", "shaders", name))
+	data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "shaders", name))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,10 +136,10 @@ func fbits(f float32) uint32 {
 
 func TestParseRecorded(t *testing.T) {
 	streams := []string{
-		"../testdata/clear.stream",
-		"../testdata/triangle.stream",
-		"../testdata/limited/clear.stream",
-		"../testdata/limited/triangle.stream",
+		"../../testdata/clear.stream",
+		"../../testdata/triangle.stream",
+		"../../testdata/limited/clear.stream",
+		"../../testdata/limited/triangle.stream",
 	}
 	stages := make(map[string]uint32)
 	for _, path := range streams {
@@ -183,8 +183,8 @@ func TestParseTextureRecorded(t *testing.T) {
 		textures int // TEX and TXB instructions in all shaders that parse
 		refused  int // shaders with TXL
 	}{
-		{"../testdata/limited/texture.stream", 4, 2, 0},
-		{"../testdata/limited/probe.stream", 12, 6, 1},
+		{"../../testdata/limited/texture.stream", 4, 2, 0},
+		{"../../testdata/limited/probe.stream", 12, 6, 1},
 	}
 	for _, tc := range tests {
 		recs := recordedShaders(t, tc.path)
@@ -1203,7 +1203,7 @@ func sameShader(a, b *Shader) bool {
 
 func FuzzParse(f *testing.F) {
 	for _, name := range shaderFiles {
-		data, err := os.ReadFile(filepath.Join("..", "testdata", "shaders", name))
+		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "shaders", name))
 		if err != nil {
 			f.Fatal(err)
 		}
