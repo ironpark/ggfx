@@ -50,6 +50,8 @@
 //     larger cube map with GL_INVALID_VALUE.
 //   - These parts of a shader: gl_FrontFacing, gl_PointCoord, the qualifier invariant, texture2DProj,
 //     texture2DLod, and a local array with an index that is not constant.
+//   - A shader with more than 512 instructions of TGSI, or with branches and loops nested deeper than 32. The
+//     number 512 bounds the time of the HLSL compiler for a shader without loops. Loops can take much longer.
 //   - Some varyings with one value for all vertices, for example a copy of a uniform. Mesa sends them with
 //     flat interpolation.
 //   - A vertex shader with 4096 uniform vectors, the number that Mesa reports. The decoder accepts 4095,

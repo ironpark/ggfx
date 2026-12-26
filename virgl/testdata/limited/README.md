@@ -745,12 +745,13 @@ No recording holds the opcodes of the next table. The TGSI page gives their resu
 | SEQ, SNE, SGT, SLE | 1.0 or 0.0 |
 | TRUNC, CEIL, ROUND | Integer toward zero, next integer above, and nearest integer. ROUND of a half gives the even integer |
 | SQRT, LG2, SIN, COS | Function of src.x, in each component |
+| CONT | Starts the next iteration of the inner loop. `TestShaderLoops` runs it |
 
 The shader lines of UIF, ELSE, ENDIF, and TXB come from the program of branch row 0. The lines of BGNLOOP, BRK, ENDLOOP, and IMIN come from the program of loop row 0. No recording holds SLT, SGE, or an indirect index with an offset. Mesa writes FSLT and FSGE for the compares of OpenGL ES 2.0 on `Caps("ggfx")`. No recording and no shader captured from an Android 16 guest holds IF or CONT.
 
 ### Blocks
 
-UIF, ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP make blocks. UIF reads the 32 bits of src0.x as an integer, as the TGSI page gives it. So 1, which is a subnormal float, takes the branch, and the sign bit, which is -0.0, takes the branch too. Mesa writes a label after UIF, ELSE, BGNLOOP, and ENDLOOP, such as `:5`. The label is the number of an instruction. The parser reads it as a number from 0 to 4095 and does not use it, because the blocks give the structure.
+UIF, ELSE, ENDIF, BGNLOOP, BRK, CONT, and ENDLOOP make blocks. UIF reads the 32 bits of src0.x as an integer, as the TGSI page gives it. So 1, which is a subnormal float, takes the branch, and the sign bit, which is -0.0, takes the branch too. Mesa writes a label after UIF, ELSE, BGNLOOP, and ENDLOOP, such as `:5`. The label is the number of an instruction. The parser reads it as a number from 0 to 4095 and does not use it, because the blocks give the structure.
 
 | Opcode | WGSL text |
 | :--- | :--- |
@@ -759,8 +760,9 @@ UIF, ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP make blocks. UIF reads the 32 bits o
 | ENDIF, ENDLOOP | `}` |
 | BGNLOOP | `loop { if (lc >= 65536u) { break; } lc += 1u;` |
 | BRK | `break;` |
+| CONT | `continue;` |
 
-Each shader invocation has a budget of 65536 loop iterations. All loops of the invocation share one counter, `lc`. The shader declares it with the value 0, and no BGNLOOP sets it again. Each iteration of any loop starts with `if (lc >= 65536u) { break; }` and then adds 1 to `lc`. When the budget is spent, each open loop ends at the start of its next iteration, as BRK ends it. So one invocation runs at most 65536 loop iterations in all, and a guest loop without a BRK cannot stop the GPU for longer.
+Each shader invocation has a budget of 65536 loop iterations. All loops of the invocation share one counter, `lc`. The shader declares it with the value 0, and no BGNLOOP sets it again. Each iteration of any loop starts with `if (lc >= 65536u) { break; }` and then adds 1 to `lc`. When the budget is spent, each open loop ends at the start of its next iteration, as BRK ends it. A CONT goes to that start too, so it cannot leave the budget. So one invocation runs at most 65536 loop iterations in all, and a guest loop without a BRK cannot stop the GPU for longer.
 
 GL defines no result for a loop that does not end, so this rule is the oracle of the loop tests that spend the budget. `TestShaderLoops` draws these programs in both stages:
 
@@ -770,6 +772,8 @@ GL defines no result for a loop that does not end, so this rule is the oracle of
 | An outer loop with a BRK after 2 iterations, and an inner loop without BRK | The inner loop runs 65535 iterations, and the outer loop runs 1 |
 | A loop without BRK, and then a loop with a BRK after 3 iterations | 65536 iterations of the first loop and 0 of the second |
 | Three nested loops without BRK, each with a count in each iteration | 65536 iterations of the three loops together |
+| A loop with a CONT and without BRK | 65536 iterations |
+| An inner loop with only a CONT, in an outer loop without BRK | The rest of the outer loop runs 1 time |
 
 With a counter that BGNLOOP sets to 0, the inner loop of the second program runs 65536 iterations, and the three nested loops run 65538.
 
@@ -778,11 +782,11 @@ The parser and the writer refuse a structure that does not nest:
 * ELSE or ENDIF without an open UIF, ENDLOOP without an open BGNLOOP
 * A block end that does not close the inner block, such as ENDIF for an open BGNLOOP
 * A second ELSE for one UIF
-* BRK outside a loop
+* BRK or CONT outside a loop
 * END with an open block
 * A nesting depth of UIF and BGNLOOP blocks above 32
 
-The limit bounds the size of the WGSL text and the work of the compilers. `TestParseFlowDepth` accepts 32 nested blocks in both stages and refuses 33.
+The limit bounds the size of the WGSL text. It does not bound the time of the HLSL compiler, which about doubles for each nested loop. `TestParseFlowDepth` accepts 32 nested blocks in both stages and refuses 33.
 
 ### Samples inside a loop
 
@@ -818,7 +822,6 @@ The parser refuses these opcodes with a reason. The CREATE_OBJECT of the shader 
 | Opcode | Reason |
 | :--- | :--- |
 | IF | `opcode IF is a branch on a float value, which the translation does not support` |
-| CONT | `opcode CONT is a jump to the next iteration, which the translation does not support` |
 | An opcode outside the table of the parser, such as BREV | `unknown opcode "BREV"` |
 
 The parser also refuses these forms:

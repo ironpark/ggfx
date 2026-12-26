@@ -152,6 +152,46 @@ func TestFlowText(t *testing.T) {
 	requireLine(t, text, "  var lc = 0u;")
 }
 
+// TestFlowContinue verifies the text of CONT. It is a continue of the inner loop. The loop counts an
+// iteration at its start, before the CONT, so a CONT cannot leave the budget.
+func TestFlowContinue(t *testing.T) {
+	fs := parseText(t, strings.Join([]string{
+		"FRAG",
+		"DCL IN[0], GENERIC[0], PERSPECTIVE",
+		"DCL OUT[0], COLOR",
+		"DCL TEMP[0]",
+		"0: BGNLOOP :0",
+		"1:   UIF IN[0].xxxx :3",
+		"2:     CONT",
+		"3:   ENDIF",
+		"4:   BRK",
+		"5: ENDLOOP :0",
+		"6: MOV OUT[0], TEMP[0]",
+		"7: END",
+	}, "\n"))
+	if in := fs.Code[2]; in.Op != "CONT" || len(in.Src) != 0 || in.Dst != (Dst{}) || in.Sat {
+		t.Errorf("instruction 2 is %#v, want CONT without operands", in)
+	}
+	text, err := fragmentPipeline(partnerVertex(t), fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireWGSL(t, text)
+	want := strings.Join([]string{
+		"  loop {",
+		"    if (lc >= 65536u) { break; }",
+		"    lc += 1u;",
+		"    if ((bitcast<vec4<u32>>(in0.xxxx)).x != 0u) {",
+		"      continue;",
+		"    }",
+		"    break;",
+		"  }",
+	}, "\n")
+	if !strings.Contains(text, want) {
+		t.Errorf("text does not hold the loop\n%s\nwant\n%s", text, want)
+	}
+}
+
 // TestFlowLoopBudget verifies that all loops of a shader share one iteration counter. The shader
 // declares the counter with the value 0, and no BGNLOOP sets it again. So one invocation runs at most
 // maxLoopIterations iterations of all its loops together. A shader without a loop declares no counter.
@@ -365,6 +405,7 @@ func TestFlowWriterRefusals(t *testing.T) {
 		{"ELSE without UIF", false, []Inst{{Op: "ELSE"}, {Op: "END"}}, "ELSE has no open UIF"},
 		{"ENDLOOP without BGNLOOP", false, []Inst{{Op: "ENDLOOP"}, {Op: "END"}}, "ENDLOOP has no open BGNLOOP"},
 		{"BRK outside a loop", false, []Inst{uif, {Op: "BRK"}, {Op: "ENDIF"}, {Op: "END"}}, "BRK is outside a loop"},
+		{"CONT outside a loop", false, []Inst{uif, {Op: "CONT"}, {Op: "ENDIF"}, {Op: "END"}}, "CONT is outside a loop"},
 		{"open UIF", false, []Inst{uif, {Op: "END"}}, "END leaves the UIF of instruction 0 open"},
 		{"open UIF without END", false, []Inst{uif}, "the UIF of instruction 0 is not closed"},
 		{"too deep", false, append(deep, Inst{Op: "END"}), "nesting depth 33 is above 32"},

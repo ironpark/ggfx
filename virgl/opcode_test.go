@@ -58,9 +58,9 @@ func nestedLoops(n int) []string {
 	return lines
 }
 
-// TestShaderRefusals creates shaders that the decoder refuses. They hold a branch on a float value, a
-// jump to the next iteration, blocks that do not nest, or blocks nested too deep. Others hold a
-// derivative in a vertex shader or inside a loop, or an opcode that the decoder does not know. Each
+// TestShaderRefusals creates shaders that the decoder refuses. They hold a branch on a float value,
+// blocks that do not nest, or blocks nested too deep. Others hold a BRK or a CONT outside a loop, or an
+// opcode that the decoder does not know. Others hold a derivative in a vertex shader or inside a loop. Each
 // CREATE_OBJECT fails with the reason. After each failure, the context creates and binds a valid
 // shader and draws with it.
 func TestShaderRefusals(t *testing.T) {
@@ -72,11 +72,11 @@ func TestShaderRefusals(t *testing.T) {
 	}{
 		{"IF", proto.StageFragment, refusedFS("IF IN[0].xxxx :2", "MOV TEMP[0], IN[0]", "ENDIF"),
 			"opcode IF is a branch on a float value"},
-		{"CONT", proto.StageFragment, refusedFS("BGNLOOP :2", "CONT", "ENDLOOP :0"), "opcode CONT is a jump to the next iteration"},
 		{"ELSE without UIF", proto.StageFragment, refusedFS("ELSE :1"), "ELSE has no open UIF"},
 		{"ENDLOOP closes a branch", proto.StageFragment, refusedFS("UIF IN[0].xxxx :1", "ENDLOOP :0"),
 			"ENDLOOP does not match the UIF of instruction 0"},
 		{"BRK outside a loop", proto.StageVertex, refusedVS("BRK"), "BRK is outside a loop"},
+		{"CONT outside a loop", proto.StageFragment, refusedFS("CONT"), "CONT is outside a loop"},
 		{"open branch", proto.StageFragment, refusedFS("UIF IN[0].xxxx :1"), "END leaves the UIF of instruction 0 open"},
 		{"33 nested loops", proto.StageFragment, refusedFS(nestedLoops(33)...), "nesting depth 33 is above 32"},
 		{"DDX in a vertex shader", proto.StageVertex, refusedVS("DDX OUT[1], IN[1]"), "DDX is only for a fragment shader"},

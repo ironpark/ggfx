@@ -84,6 +84,8 @@ The decoder refuses or changes the states below. Each limit comes from the code.
 - The decoder refuses an indexed draw when an index plus the index bias is below 0 (`virgl/index.go`).
 - A vertex shader has at most 4095 uniform vectors, because the decoder adds one vector of its own. The capability set gives this number, but Mesa reports 4096 (`virgl/tgsi/wgsl.go`).
 - A draw needs a color surface. A framebuffer that has only a depth or stencil surface accepts a clear and refuses a draw (`virgl/draw.go`).
+- A shader has at most 512 instructions of TGSI. The number bounds the time of the HLSL compiler for a shader without loops. On a Ryzen 7 3700X, about 500 `MAD` instructions took 1.3 seconds of processor time, and about 1000 took 3.2 seconds. The largest of 168 shaders captured from an Android 16 guest has 138 instructions. The number does not bound the time for a shader with loops. A shader with 12 nested loops in 43 instructions took 28 seconds, and one loop with 160 `CONT` took 35 seconds. So a program that serves a guest needs a time limit and a memory limit for the compiler (`virgl/tgsi/parse.go`).
+- Branches and loops nest at most 32 deep (`virgl/tgsi/flow.go`).
 - A `CONSTANT` input is refused. Direct3D 11 and Mesa pick different vertices for it. Mesa sends such an input, for example, for a varying that the vertex shader copies from a uniform (`virgl/tgsi/link.go`).
 - The semantic `FACE` is refused, so `gl_FrontFacing` does not work (`virgl/tgsi/link.go`).
 - A shader with the word `invariant` is refused (`virgl/tgsi/parse.go`).

@@ -29,13 +29,19 @@ import (
 const (
 	maxText  = 1 << 20 // bytes of the whole text
 	maxLine  = 1024    // bytes of one line, without its line end
-	maxInsts = 512     // instructions, END included
 	maxDecls = 256     // DCL lines
 	maxImms  = 256     // IMM lines
 	maxProps = 64      // PROPERTY lines
 	maxIndex = 4095    // largest register index
 	maxShown = 80      // bytes of a line that an error text shows
 )
+
+// maxInsts is the largest number of instructions of one shader, END included. It bounds the time of the HLSL
+// compiler for a shader without loops. About 500 MAD instructions took 1.3 seconds of processor time, and
+// about 1000 took 3.2 seconds. The largest of 168 shaders captured from an Android 16 guest has 138
+// instructions. The limit does not bound the time for a shader with loops: 12 nested loops in 43
+// instructions took 28 seconds.
+const maxInsts = 512
 
 // fullMask writes all four components. identity reads all four components in order.
 const fullMask = 0xf
@@ -122,7 +128,7 @@ type Dst struct {
 }
 
 // Inst is one instruction. END has no operands. KILL_IF and UIF have one source and no destination,
-// so their Dst is zero. ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP have no operands. A texture
+// so their Dst is zero. ELSE, ENDIF, BGNLOOP, BRK, CONT, and ENDLOOP have no operands. A texture
 // instruction, TEX or TXB, has one source, the coordinates. It also names the sampler unit, the index
 // of its SAMP register, and the target.
 type Inst struct {
@@ -150,7 +156,7 @@ var opSources = map[string]int{
 	"UMUL": 2, "UMAD": 3, "UDIV": 2, "UMOD": 2, "IDIV": 2, "MOD": 2,
 	"IMAX": 2, "UMAX": 2, "UMIN": 2, "ISHR": 2, "USLT": 2, "USGE": 2, "USEQ": 2, "USNE": 2,
 	"UARL": 1, "KILL_IF": 1,
-	"UIF": 1, "ELSE": 0, "ENDIF": 0, "BGNLOOP": 0, "BRK": 0, "ENDLOOP": 0,
+	"UIF": 1, "ELSE": 0, "ENDIF": 0, "BGNLOOP": 0, "BRK": 0, "CONT": 0, "ENDLOOP": 0,
 	"DDX": 1, "DDY": 1,
 	"END": 0,
 }
@@ -434,11 +440,21 @@ func parseDeclHead(s string) (Decl, error) {
 	return Decl{File: file, First: first, Last: last}, nil
 }
 
-// parseDeclParts reads the semantic, interpolation, LOCAL, and ARRAY parts of a DCL line.
+// parseDeclParts reads the semantic, interpolation, CENTROID, LOCAL, and ARRAY parts of a DCL line. It keeps
+// no trace of CENTROID. The decoder refuses a resource with more than one sample, and with one sample the
+// centroid is the center of the pixel.
 func parseDeclParts(d *Decl, parts []string) error {
-	local, array := false, false
+	centroid, local, array := false, false, false
 	for _, part := range parts {
 		switch {
+		case part == "CENTROID":
+			if d.File != FileIn {
+				return errors.New("CENTROID is only for an input")
+			}
+			if centroid {
+				return errors.New("duplicate CENTROID")
+			}
+			centroid = true
 		case part == "LOCAL":
 			if local {
 				return errors.New("duplicate LOCAL")

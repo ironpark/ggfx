@@ -96,7 +96,7 @@ var spentBudget = slicesConcat(slicesConcat(
 	[]string{"MOV TEMP[0], CONST[0].wwww", "MOV TEMP[2], CONST[0].wwww", "BGNLOOP"}, breakAt("2", "w")),
 	[]string{"BGNLOOP", "UADD TEMP[0], TEMP[0], CONST[0].yyyy", "ENDLOOP", "UADD TEMP[2], TEMP[2], CONST[0].yyyy", "ENDLOOP"})
 
-// loopCases hold programs with BGNLOOP, BRK, and ENDLOOP. TEMP[0].x counts the iterations. All loops
+// loopCases hold programs with BGNLOOP, BRK, CONT, and ENDLOOP. TEMP[0].x counts the iterations. All loops
 // of one invocation share a budget of 65536 iterations. When the budget is spent, each open loop ends
 // at the start of its next iteration, as BRK ends it. GL defines no result for a loop that does not
 // end. So this rule is the oracle of the cases that spend the budget.
@@ -118,6 +118,19 @@ var loopCases = []bitsCase{
 		want: 65536},
 	{name: "BRK ends the inner loop", body: slicesConcat(slicesConcat([]string{"MOV TEMP[0], CONST[0].wwww", "BGNLOOP"},
 		breakAt("0", "z")), []string{"BGNLOOP", "BRK", "ENDLOOP", "UADD TEMP[0], TEMP[0], CONST[0].yyyy", "ENDLOOP"}), want: 3},
+	// TEMP[2].x counts the iterations. CONT leaves out the second UADD of TEMP[0] in the first two of three
+	// iterations, so TEMP[0].x is 1 + 1 + 2.
+	{name: "CONT after 2 of 3", body: slicesConcat(slicesConcat(
+		[]string{"MOV TEMP[0], CONST[0].wwww", "MOV TEMP[2], CONST[0].wwww", "BGNLOOP"}, breakAt("2", "z")),
+		[]string{"UADD TEMP[2], TEMP[2], CONST[0].yyyy", "UADD TEMP[0], TEMP[0], CONST[0].yyyy",
+			"ISGE TEMP[1], CONST[1].wwww, TEMP[2].xxxx", "UIF TEMP[1].xxxx", "CONT", "ENDIF",
+			"UADD TEMP[0], TEMP[0], CONST[0].yyyy", "ENDLOOP"}), want: 4},
+	{name: "CONT without BRK", body: []string{"MOV TEMP[0], CONST[0].wwww", "BGNLOOP",
+		"UADD TEMP[0], TEMP[0], CONST[0].yyyy", "CONT", "ENDLOOP"}, want: 65536},
+	// CONT belongs to the inner loop, which it runs until the budget is spent. So the UADD after the inner
+	// loop runs one time, and the outer loop then ends.
+	{name: "CONT of the inner loop", body: []string{"MOV TEMP[0], CONST[0].wwww", "BGNLOOP",
+		"BGNLOOP", "CONT", "ENDLOOP", "UADD TEMP[0], TEMP[0], CONST[0].yyyy", "ENDLOOP"}, want: 1},
 }
 
 // threeLoops holds three nested loops without BRK. Each loop adds 1 to TEMP[0].x in each of its
