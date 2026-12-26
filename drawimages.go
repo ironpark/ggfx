@@ -91,8 +91,8 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	ga, gb, gc, gd := geoM.a_1+1, geoM.b, geoM.c, geoM.d_1+1
 	ox, oy := i.adjustPosition(0, 0)
 	offsetX, offsetY := float64(ox), float64(oy)
-	s.quadSources = s.quadSources[:0]
-	s.quadRegions = s.quadRegions[:0]
+	srcs := s.ensureQuadSources(len(draws))
+	regs := s.ensureQuadRegions(len(draws))
 
 	if b == 0 && c == 0 {
 		// Axis-aligned fast path: emit compact 48-byte QuadInstance records (no index buffer)
@@ -125,11 +125,11 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 				}
 			}
 			qs[k] = q
-			s.quadSources = append(s.quadSources, img.image)
-			s.quadRegions = append(s.quadRegions, sr)
+			srcs[k] = img.image
+			regs[k] = sr
 		}
 		shader := builtinShader(filter, builtinshader.AddressUnsafe)
-		i.image.DrawQuadInstances(s.quadSources, qs, options.Blend.internalBlend(), i.adjustedBounds(), s.quadRegions, shader.shader)
+		i.image.DrawQuadInstances(srcs, qs, options.Blend.internalBlend(), i.adjustedBounds(), regs, shader.shader)
 		return
 	}
 
@@ -159,10 +159,10 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			}
 			return
 		}
-		s.quadSources = append(s.quadSources, img.image)
-		s.quadRegions = append(s.quadRegions, sr)
+		srcs[k] = img.image
+		regs[k] = sr
 	}
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
-	i.image.DrawQuads(s.quadSources, vs, options.Blend.internalBlend(), i.adjustedBounds(), s.quadRegions, shader.shader)
+	i.image.DrawQuads(srcs, vs, options.Blend.internalBlend(), i.adjustedBounds(), regs, shader.shader)
 }

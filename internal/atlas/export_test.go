@@ -141,7 +141,10 @@ var FloorPowerOf2 = floorPowerOf2
 func DeferredFuncCountForTesting() int {
 	deferredM.Lock()
 	defer deferredM.Unlock()
-	return len(deferred)
+	if deferredActive == nil {
+		return 0
+	}
+	return len(deferredActive.ops)
 }
 
 func BackendCountForTesting() int {

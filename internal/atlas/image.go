@@ -44,59 +44,6 @@ var (
 	a8Supported = false
 )
 
-func appendDeferred(f func()) {
-	deferredM.Lock()
-	defer deferredM.Unlock()
-	if deferredTerminated {
-		return
-	}
-	deferred = append(deferred, f)
-}
-
-// appendDeferredRelease defers f, which deallocates an external image, as appendDeferred does.
-// DiscardDeferred keeps it: whoever made the image waits for its release.
-func appendDeferredRelease(f func()) {
-	deferredM.Lock()
-	defer deferredM.Unlock()
-	if deferredTerminated {
-		return
-	}
-	deferredReleases = append(deferredReleases, f)
-}
-
-func hasDeferredReleases() bool {
-	deferredM.Lock()
-	defer deferredM.Unlock()
-	return len(deferredReleases) > 0
-}
-
-// TerminateDeferred switches the deferred queue into auto-discard mode and drops any currently
-// queued closures. After renderer termination, late Deallocate calls or GC cleanups discard their
-// deferred work immediately instead of accumulating closures indefinitely.
-func TerminateDeferred() {
-	deferredM.Lock()
-	deferredTerminated = true
-	clear(deferred)
-	deferred = nil
-	clear(deferredReleases)
-	deferredReleases = nil
-	deferredM.Unlock()
-}
-
-func flushDeferred() {
-	deferredM.Lock()
-	fs, releases := deferred, deferredReleases
-	deferred, deferredReleases = nil, nil
-	deferredM.Unlock()
-
-	for _, f := range fs {
-		f()
-	}
-	for _, f := range releases {
-		f()
-	}
-}
-
 // baseCountToPutOnSourceBackend represents the base time duration when the image can be put onto an atlas.
 // Actual time duration is increased in an exponential way for each usage as a rendering target.
 const baseCountToPutOnSourceBackend = 10
@@ -377,13 +324,6 @@ var (
 	imagesToPutOnSourceBackend = imageSmallSet{id: 0}
 
 	imagesUsedAsDestination = imageSmallSet{id: 1}
-
-	deferred           []func()
-	deferredReleases   []func()
-	deferredTerminated bool
-
-	// deferredM is a mutex for the slice operations. This must not be used for other usages.
-	deferredM sync.Mutex
 )
 
 // ImageType represents the type of an image.
@@ -622,16 +562,7 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	defer backendsM.Unlock()
 
 	if !inFrame {
-		vs := make([]float32, len(vertices))
-		copy(vs, vertices)
-		is := make([]uint32, len(indices))
-		copy(is, indices)
-		us := make([]uint32, len(uniforms))
-		copy(us, uniforms)
-
-		appendDeferred(func() {
-			i.drawTriangles(srcs, vs, is, blend, renderState, dstRegion, srcRegions, shader, us)
-		})
+		deferDrawTriangles(i, srcs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 		return
 	}
 
@@ -717,9 +648,7 @@ func (i *Image) ClearDepth(depth float32, region image.Rectangle) {
 	}
 
 	if !inFrame {
-		appendDeferred(func() {
-			i.clearDepth(depth, region)
-		})
+		deferClearDepth(i, depth, region)
 		return
 	}
 
@@ -757,12 +686,7 @@ func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pix []byte, 
 	defer backendsM.Unlock()
 
 	if !inFrame {
-		copied := make([]byte, len(pix))
-		copy(copied, pix)
-
-		appendDeferred(func() {
-			i.writePixels(graphicsDriver, copied, region)
-		})
+		deferWritePixels(i, graphicsDriver, pix, region)
 		return
 	}
 
@@ -837,17 +761,6 @@ func (i *Image) writePixels(graphicsDriver graphicsdriver.Graphics, pix []byte, 
 		}
 	})
 	i.backend.backendImage.WritePixels(graphicsDriver, pixb, r)
-}
-
-// DiscardDeferred drops the calls deferred until the next BeginFrame without running them: what
-// they would have drawn, written or released is lost, but for the deallocations of external images.
-// It is for a process that begins no frame, as a benchmark or a test with no renderer is, which
-// would otherwise keep every draw it made.
-func DiscardDeferred() {
-	deferredM.Lock()
-	clear(deferred)
-	deferred = nil
-	deferredM.Unlock()
 }
 
 func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, pixels []byte, region image.Rectangle) (ok bool, err error) {
@@ -1362,6 +1275,7 @@ func endFrameLocked() {
 		b.sourceInThisFrame = false
 	}
 	shrinkQuadIndices()
+	shrinkDeferred()
 }
 
 func EndFrame(graphicsDriver graphicsdriver.Graphics) error {
@@ -1528,11 +1442,13 @@ func Trim(graphicsDriver graphicsdriver.Graphics, now int64) error {
 		return nil
 	}
 	if graphicsDriver == nil || !inited.Load() {
+		trimDeferred()
 		err := graphicscommand.Trim(nil)
 		graphics.AdvanceBytesPoolFrame()
 		return err
 	}
 	flushDeferred()
+	trimDeferred()
 	for _, b := range theBackends {
 		b.sourceInThisFrame = false
 	}
