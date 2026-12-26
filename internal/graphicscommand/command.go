@@ -71,12 +71,15 @@ func (p *drawTrianglesCommandPool) get() *drawTrianglesCommand {
 // A merged command can gather thousands of clip regions in one frame; were
 // its slice kept, every pooled command would come to hold the largest
 // frame's, and the pool would grow for as long as the app ran.
-const pooledDstRegions = 64
+const (
+	pooledDstRegions   = 64
+	pooledDrawCommands = 8192
+)
 
 // put keeps v for reuse, holding nothing of the frame it drew: not its
 // images, which could then not be released, nor a large slice of regions.
 func (p *drawTrianglesCommandPool) put(v *drawTrianglesCommand) {
-	if len(p.pool) >= 1024 {
+	if len(p.pool) >= pooledDrawCommands {
 		return
 	}
 	regions := v.dstRegions[:0]
@@ -282,7 +285,7 @@ func (p *drawQuadsCommandPool) get() *drawQuadsCommand {
 }
 
 func (p *drawQuadsCommandPool) put(v *drawQuadsCommand) {
-	if len(p.pool) >= 1024 {
+	if len(p.pool) >= pooledDrawCommands {
 		return
 	}
 	regions := v.dstRegions[:0]

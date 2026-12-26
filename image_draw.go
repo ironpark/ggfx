@@ -795,6 +795,16 @@ func (s *drawScratch) ensureQuadInstances(n int) []graphics.QuadInstance {
 	return s.quadInstances
 }
 
+func (s *drawScratch) ensureQuadSources(n int) []*render.Image {
+	s.quadSources = resizeScratch(s.quadSources, n)
+	return s.quadSources
+}
+
+func (s *drawScratch) ensureQuadRegions(n int) []image.Rectangle {
+	s.quadRegions = resizeScratch(s.quadRegions, n)
+	return s.quadRegions
+}
+
 // zeroUniformBlock is a read-only zero buffer used when a shader with user uniforms is drawn with
 // nil Uniforms. Downstream atlas/commandQueue code always copies the passed slice without mutating it.
 var zeroUniformBlock [256]uint32

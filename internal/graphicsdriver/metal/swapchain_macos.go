@@ -112,7 +112,9 @@ func (c *swapChain) setMotionLocked(layers []graphicsdriver.MotionLayer, commit 
 	if c.released {
 		return false, false
 	}
-	c.motion.setPending(layers, hostNow, now)
+	if !c.motion.setPending(layers, hostNow, now) {
+		return false, false
+	}
 	// A chain whose frame is not on the layer yet, or no more, has nothing to show layers over.
 	if commit == graphicsdriver.MotionNow && !c.dropped && c.onScreen && c.front >= 0 && c.layer != 0 {
 		objc.ID(class_CATransaction).Send(sel_begin)
@@ -122,6 +124,17 @@ func (c *swapChain) setMotionLocked(layers []graphicsdriver.MotionLayer, commit 
 		applied = true
 	}
 	return true, applied
+}
+
+// hasMotionSprite reports whether c currently holds a resident sprite or flip book for
+// (id, version) in its pending layers or GPU caches.
+func (c *swapChain) hasMotionSprite(id, version uint64) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.released {
+		return false
+	}
+	return c.motion.hasSprite(id, version)
 }
 
 // alive reports whether c is not released yet.

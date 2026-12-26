@@ -83,6 +83,9 @@ func TestValidMotionLayers(t *testing.T) {
 		{"a rect", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionRect, Color: color.NRGBA{A: 0xff}}}}, true},
 		{"a sprite", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, Sprite: sprite}}}, true},
 		{"a sprite with no pixels", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite}}}, false},
+		{"a sprite with no pixels and only ID", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 3}}}, false},
+		{"a sprite with no pixels and only version", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteVersion: 1}}}, false},
+		{"a resident sprite ref", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 3, SpriteVersion: 1}}}, true},
 		{"an image, for the driver to refuse", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionImage}}}, true},
 		{"a kind unknown", []layer{{Content: graphicsdriver.MotionContent{Kind: 9}}}, false},
 
@@ -119,6 +122,20 @@ func TestValidMotionLayers(t *testing.T) {
 
 		{"frames", flip(4, nil), true},
 		{"no frames", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames}}}, false},
+		{"no frames with only ID", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: 3}}}, false},
+		{"no frames with only version", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteVersion: 1}}}, false},
+		{"a resident flipbook ref", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: 3, SpriteVersion: 1}}}, true},
+		{"a resident flipbook ref with frame track", []layer{{
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: 3, SpriteVersion: 1},
+			Tracks:  []track{{Property: graphicsdriver.MotionFrame, Values: []float32{0, 12}, Duration: time.Second, Repeat: math.Inf(1)}},
+		}}, true},
+		{"a resident flipbook ref with bezier frame track", []layer{{
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: 3, SpriteVersion: 1},
+			Tracks: []track{{
+				Property: graphicsdriver.MotionFrame, Values: []float32{0, 12}, Duration: time.Second,
+				Eases: []ease{{Kind: graphicsdriver.MotionBezier, X1: 0.4, X2: 0.6, Y2: 1}},
+			}},
+		}}, false},
 		{"a frame that is not there", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{sprite, nil}}}}, false},
 		{"frames of two sizes", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{sprite, image.NewRGBA(image.Rect(0, 0, 2, 3))}}}}, false},
 		{"frames of the same size elsewhere", []layer{{Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, Frames: []*image.RGBA{sprite, image.NewRGBA(image.Rect(5, 5, 7, 7))}}}}, true},
@@ -536,5 +553,24 @@ func TestMotionFrameKeys(t *testing.T) {
 	}
 	if _, _, ok := graphicsdriver.MotionFrameKeys(&track{}, 4); ok {
 		t.Error("a track of no values: ok")
+	}
+
+	// AppendMotionFrameKeys allocates nothing once its scratch buffers have capacity.
+	tr := track{Values: []float32{0, 24}, Duration: time.Second, Repeat: math.Inf(1)}
+	var vals, times []float32
+	var ats []float64
+	vals, times, ats, _, _, ok := graphicsdriver.AppendMotionFrameKeys(vals, times, ats, &tr, 24)
+	if !ok {
+		t.Fatal("AppendMotionFrameKeys failed")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		var v, tm []float32
+		vals, times, ats, v, tm, ok = graphicsdriver.AppendMotionFrameKeys(vals[:0], times[:0], ats[:0], &tr, 24)
+		if !ok || len(v) != 25 || len(tm) != 25 {
+			t.Fatalf("unexpected AppendMotionFrameKeys result: ok=%v len(v)=%d len(tm)=%d", ok, len(v), len(tm))
+		}
+	})
+	if allocs != 0 {
+		t.Errorf("AppendMotionFrameKeys steady-state allocs = %v, want 0", allocs)
 	}
 }

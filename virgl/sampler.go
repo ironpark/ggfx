@@ -20,8 +20,8 @@ import (
 	"strings"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
-	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
 // Field values of the sampler objects. Each position and value comes from a recording. The README of

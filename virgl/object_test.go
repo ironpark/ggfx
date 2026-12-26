@@ -23,8 +23,8 @@ import (
 	"testing"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
-	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
 // objectRecordings lists the recordings that the object tests replay.

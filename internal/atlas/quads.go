@@ -67,12 +67,10 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 	defer backendsM.Unlock()
 
 	if !inFrame {
-		vs := slices.Clone(vertices)
-		ss := slices.Clone(srcs)
-		rs := slices.Clone(srcRegions)
-		appendDeferred(func() {
-			i.drawQuads(ss, vs, blend, dstRegion, rs, shader)
-		})
+		if len(srcs) == 0 {
+			return
+		}
+		deferDrawQuads(i, srcs, vertices, blend, dstRegion, srcRegions, shader)
 		return
 	}
 
@@ -155,12 +153,10 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 	defer backendsM.Unlock()
 
 	if !inFrame {
-		qs := slices.Clone(quads)
-		ss := slices.Clone(srcs)
-		rs := slices.Clone(srcRegions)
-		appendDeferred(func() {
-			i.drawQuadInstances(ss, qs, blend, dstRegion, rs, shader)
-		})
+		if len(srcs) == 0 {
+			return
+		}
+		deferDrawQuadInstances(i, srcs, quads, blend, dstRegion, srcRegions, shader)
 		return
 	}
 
@@ -173,9 +169,10 @@ func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 	defer backendsM.Unlock()
 
 	if !inFrame {
-		appendDeferred(func() {
-			i.drawQuad(src, quad, blend, dstRegion, srcRegion, shader)
-		})
+		if src == nil {
+			return
+		}
+		deferDrawQuad(i, src, quad, blend, dstRegion, srcRegion, shader)
 		return
 	}
 

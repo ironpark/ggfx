@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
-	"github.com/ironpark/ggfx/virgl/tgsi"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 )
 
 // corpusVariable names the file of the shader corpus, for example the shaders of a guest with many programs.

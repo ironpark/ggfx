@@ -82,18 +82,18 @@ The decoder refuses or changes the states below. Each limit comes from the code.
 - A vertex attribute has 1 to 4 floats, 4 normalized unsigned bytes, or 2 unsigned shorts that are not normalized. The decoder refuses each other format. Mesa converts `GL_FIXED` to floats (`virgl/vertex.go`).
 - The stride of a vertex buffer, its offset, and the offset of each attribute are multiples of 4. The decoder refuses each other value, because Direct3D 11 leaves such a read undefined (`virgl/internal/gpu3d/gpu3d.go`).
 - The decoder refuses an indexed draw when an index plus the index bias is below 0 (`virgl/index.go`).
-- A vertex shader has at most 4095 uniform vectors, because the decoder adds one vector of its own. The capability set gives this number, but Mesa reports 4096 (`virgl/tgsi/wgsl.go`).
+- A vertex shader has at most 4095 uniform vectors, because the decoder adds one vector of its own. The capability set gives this number, but Mesa reports 4096 (`virgl/internal/tgsi/wgsl.go`).
 - A draw needs a color surface. A framebuffer that has only a depth or stencil surface accepts a clear and refuses a draw (`virgl/draw.go`).
-- A shader has at most 512 instructions of TGSI. The number bounds the time of the HLSL compiler for a shader without loops. On a Ryzen 7 3700X, about 500 `MAD` instructions took 1.3 seconds of processor time, and about 1000 took 3.2 seconds. The largest of 168 shaders captured from an Android 16 guest has 138 instructions. The number does not bound the time for a shader with loops. A shader with 12 nested loops in 43 instructions took 28 seconds, and one loop with 160 `CONT` took 35 seconds. So a program that serves a guest needs a time limit and a memory limit for the compiler (`virgl/tgsi/parse.go`).
-- Branches and loops nest at most 32 deep (`virgl/tgsi/flow.go`).
-- A `CONSTANT` input is refused. Direct3D 11 and Mesa pick different vertices for it. Mesa sends such an input, for example, for a varying that the vertex shader copies from a uniform (`virgl/tgsi/link.go`).
-- The semantic `FACE` is refused, so `gl_FrontFacing` does not work (`virgl/tgsi/link.go`).
-- A shader with the word `invariant` is refused (`virgl/tgsi/parse.go`).
-- An index that is not constant works for an array of uniforms. It does not work for a local array of a shader (`virgl/tgsi/parse.go`).
+- A shader has at most 512 instructions of TGSI. The number bounds the time of the HLSL compiler for a shader without loops. On a Ryzen 7 3700X, about 500 `MAD` instructions took 1.3 seconds of processor time, and about 1000 took 3.2 seconds. The largest of 168 shaders captured from an Android 16 guest has 138 instructions. The number does not bound the time for a shader with loops. A shader with 12 nested loops in 43 instructions took 28 seconds, and one loop with 160 `CONT` took 35 seconds. So a program that serves a guest needs a time limit and a memory limit for the compiler (`virgl/internal/tgsi/parse.go`).
+- Branches and loops nest at most 32 deep (`virgl/internal/tgsi/flow.go`).
+- A `CONSTANT` input is refused. Direct3D 11 and Mesa pick different vertices for it. Mesa sends such an input, for example, for a varying that the vertex shader copies from a uniform (`virgl/internal/tgsi/link.go`).
+- The semantic `FACE` is refused, so `gl_FrontFacing` does not work (`virgl/internal/tgsi/link.go`).
+- A shader with the word `invariant` is refused (`virgl/internal/tgsi/parse.go`).
+- An index that is not constant works for an array of uniforms. It does not work for a local array of a shader (`virgl/internal/tgsi/parse.go`).
 - Flat shading of a `COLOR` input is refused (`virgl/draw.go`).
 - The viewport depth range comes from the scale and the translate of z. A reversed range or a range outside 0 to 1 is refused. The depth change applies only when the rasterizer state lacks `CLIP_HALFZ` (`virgl/draw.go`).
 - A depth or stencil state that Direct3D 11 cannot run is refused. An example is a depth surface of another size. For triangles, other examples are two stencil faces with different references or masks, and a polygon offset with the depth test (`virgl/depth.go`).
-- A shader samples a texture only with `TEX` and `TXB` on a 2D target. The translation refuses other texture opcodes and targets, so `texture2DProj` and `texture2DLod` do not work (`virgl/tgsi/parse.go`, `virgl/tgsi/wgsl_texture.go`).
+- A shader samples a texture only with `TEX` and `TXB` on a 2D target. The translation refuses other texture opcodes and targets, so `texture2DProj` and `texture2DLod` do not work (`virgl/internal/tgsi/parse.go`, `virgl/internal/tgsi/wgsl_texture.go`).
 - Pixels on a triangle edge can differ from Mesa, because the decoder rasterizes with Direct3D 11. The gate samples interior pixels only.
 - The decoder also refuses the alpha test, clip planes, logic ops, a sample mask with a lowest bit of 0, and 1-byte indexes (`virgl/draw.go`). Mesa converts `GL_UNSIGNED_BYTE` indexes to 2-byte indexes, so they work.
 - For triangles, the decoder refuses the polygon stipple and fill modes other than fill (`virgl/draw.go`).

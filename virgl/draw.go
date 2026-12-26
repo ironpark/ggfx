@@ -22,8 +22,8 @@ import (
 	"math"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
-	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
 // Limits and word counts of the draw state. Each limit is an inclusive bound.

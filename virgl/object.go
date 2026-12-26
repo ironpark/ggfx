@@ -21,8 +21,8 @@ import (
 	"image"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
-	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
 // Limits of the object tables of one decoder. Each value is an inclusive bound.

@@ -18,8 +18,8 @@ import (
 	"fmt"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
-	"github.com/ironpark/ggfx/virgl/tgsi"
 )
 
 // maxDrawInstances is the largest instance count of one draw. It is also the largest divisor that a

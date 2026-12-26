@@ -25,13 +25,20 @@ import (
 	"github.com/ironpark/ggfx/internal/render"
 )
 
-// compactTestImages makes n images of w x h on one source page, each with pixels of its own.
-func compactTestImages(t *testing.T, format graphicsdriver.PixelFormat, n, w, h int) []*atlas.Image {
+// compactTestImages makes n images of w x h on one source page, each with pixels of its own. The
+// page is the one of the image page, or a new one if page is nil, and never one an earlier test left.
+func compactTestImages(t *testing.T, page *atlas.Image, format graphicsdriver.PixelFormat, n, w, h int) []*atlas.Image {
 	t.Helper()
 	bpp := format.BytesPerPixel()
 	imgs := make([]*atlas.Image, n)
 	for k := range imgs {
 		img := atlas.NewImageWithFormat(w, h, atlas.ImageTypeRegular, format)
+		if page == nil {
+			img.AllocateOnNewSourcePageForTesting()
+			page = img
+		} else {
+			img.AllocateOnBackendOfForTesting(page)
+		}
 		pix := make([]byte, bpp*w*h)
 		for i := range pix {
 			pix[i] = compactTestPixel(k, i)
@@ -39,8 +46,8 @@ func compactTestImages(t *testing.T, format graphicsdriver.PixelFormat, n, w, h 
 		img.WritePixels(render.GraphicsDriver(), pix, image.Rect(0, 0, w, h))
 		imgs[k] = img
 	}
-	for _, img := range imgs[1:] {
-		if !img.SharesBackendForTesting(imgs[0]) {
+	for _, img := range imgs {
+		if !img.SharesBackendForTesting(page) {
 			t.Fatalf("the images are not on one page")
 		}
 	}
@@ -75,6 +82,13 @@ func compactTestFrames() int64 {
 	return compactTestClock
 }
 
+// compactPageAfterWindow is compactAfterWindow for img's page alone.
+func compactPageAfterWindow(img *atlas.Image) {
+	start := compactTestFrames()
+	img.CompactPageForTesting(start)
+	img.CompactPageForTesting(start + recent.Window)
+}
+
 // compactAfterWindow runs the compaction check as a page that stays as it is would see it over a
 // whole window of frames.
 func compactAfterWindow() {
@@ -92,7 +106,7 @@ func TestCompactPage(t *testing.T) {
 	for _, format := range []graphicsdriver.PixelFormat{graphicsdriver.PixelFormatRGBA8, graphicsdriver.PixelFormatA8} {
 		t.Run(format.String(), func(t *testing.T) {
 			const n, w, h = 600, 30, 20
-			imgs := compactTestImages(t, format, n, w, h)
+			imgs := compactTestImages(t, nil, format, n, w, h)
 			oldW, oldH := imgs[0].BackendSizeForTesting()
 
 			// Keep one image in 20.
@@ -114,7 +128,7 @@ func TestCompactPage(t *testing.T) {
 				t.Fatalf("used area: tracked %d, the nodes cover %d", tracked, nodes)
 			}
 
-			compactAfterWindow()
+			compactPageAfterWindow(first)
 
 			newW, newH := first.BackendSizeForTesting()
 			if newW*newH*2 > oldW*oldH {
@@ -140,7 +154,7 @@ func TestCompactPage(t *testing.T) {
 
 			imgs[kept[2]].Deallocate()
 			kept = append(kept[:2], kept[3:]...)
-			more := compactTestImages(t, format, 3, w, h)
+			more := compactTestImages(t, first, format, 3, w, h)
 			for k, img := range more {
 				defer img.Deallocate()
 				checkCompactTestImage(t, img, format, k, w, h)
@@ -160,7 +174,7 @@ func TestCompactPageNotEarly(t *testing.T) {
 
 	const n, w, h = 600, 30, 20
 	format := graphicsdriver.PixelFormatRGBA8
-	imgs := compactTestImages(t, format, n, w, h)
+	imgs := compactTestImages(t, nil, format, n, w, h)
 	defer func() {
 		for _, img := range imgs {
 			if img != nil {
@@ -174,9 +188,6 @@ func TestCompactPageNotEarly(t *testing.T) {
 		return u
 	}
 
-	// The images may have gone on a page an earlier test left larger than they need: let it be
-	// compacted first, so the page is one they use well.
-	compactAfterWindow()
 	oldW, oldH := imgs[1].BackendSizeForTesting()
 	area := int64(oldW) * int64(oldH)
 	if used()*4 < area {
@@ -197,7 +208,7 @@ func TestCompactPageNotEarly(t *testing.T) {
 	if used()*4 < area {
 		t.Fatalf("page %dx%d: used %d after %d images went, want a quarter or more", oldW, oldH, used(), freed)
 	}
-	compactAfterWindow()
+	compactPageAfterWindow(imgs[1])
 	if gotW, gotH := imgs[1].BackendSizeForTesting(); gotW != oldW || gotH != oldH {
 		t.Errorf("page used %d of %dx%d after a window: %dx%d, want %dx%d", used(), oldW, oldH, gotW, gotH, oldW, oldH)
 	}
@@ -213,12 +224,12 @@ func TestCompactPageNotEarly(t *testing.T) {
 		t.Fatalf("page %dx%d: used %d after most images went, want less than a quarter", oldW, oldH, used())
 	}
 	start := compactTestFrames()
-	atlas.CompactPagesForTesting(start)
-	atlas.CompactPagesForTesting(start + recent.Window - 1)
+	imgs[1].CompactPageForTesting(start)
+	imgs[1].CompactPageForTesting(start + recent.Window - 1)
 	if gotW, gotH := imgs[1].BackendSizeForTesting(); gotW != oldW || gotH != oldH {
 		t.Errorf("page mostly empty for less than a window: %dx%d, want %dx%d", gotW, gotH, oldW, oldH)
 	}
-	atlas.CompactPagesForTesting(start + recent.Window)
+	imgs[1].CompactPageForTesting(start + recent.Window)
 	if gotW, gotH := imgs[1].BackendSizeForTesting(); gotW*gotH*2 > oldW*oldH {
 		t.Errorf("page mostly empty for a window: %dx%d, want it compacted", gotW, gotH)
 	}
@@ -235,8 +246,8 @@ func TestCompactPageNotEarly(t *testing.T) {
 			imgs[k] = nil
 		}
 	}
-	compactAfterWindow()
-	compactAfterWindow()
+	compactPageAfterWindow(imgs[1])
+	compactPageAfterWindow(imgs[1])
 	if gotW, gotH := imgs[1].BackendSizeForTesting(); gotW*gotH < 256*256 {
 		t.Errorf("page: %dx%d, want at least the minimum 256x256", gotW, gotH)
 	}

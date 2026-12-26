@@ -39,6 +39,8 @@
  *    - ggfx_surface_motion_caps     (optional export)
  *    - ggfx_surface_set_motion_layers (optional export; applied at the surface's
  *                                    next present, or at once)
+ *    - ggfx_surface_has_motion_sprite (optional export)
+ *    - ggfx_surface_motion_frames_count (optional export)
  *
  * 3. Render-serialized ([render-serialized] — externally serialized, never
  *    concurrent with another [render-serialized] call):
@@ -542,8 +544,9 @@ typedef struct GgfxNativeLoop {
 #define GGFX_MOTION_CAPS_TRACKS     (1u << 0) /* none, rect and sprite layers with any tracks */
 #define GGFX_MOTION_CAPS_IMAGES     (1u << 1) /* GGFX_MOTION_CONTENT_IMAGE */
 #define GGFX_MOTION_CAPS_COMMIT_NOW (1u << 2) /* GGFX_MOTION_COMMIT_NOW */
-#define GGFX_MOTION_CAPS_FRAMES     (1u << 3) /* GGFX_MOTION_CONTENT_FRAMES and GGFX_MOTION_FRAME */
-#define GGFX_MOTION_CAPS_CLIP_FADE  (1u << 4) /* GgfxMotionLayer.clip_fade */
+#define GGFX_MOTION_CAPS_FRAMES           (1u << 3) /* GGFX_MOTION_CONTENT_FRAMES and GGFX_MOTION_FRAME */
+#define GGFX_MOTION_CAPS_CLIP_FADE        (1u << 4) /* GgfxMotionLayer.clip_fade */
+#define GGFX_MOTION_CAPS_RESIDENT_SPRITES (1u << 5) /* resident keyed sprite/flipbook refs + residency query */
 
 /* ggfx_surface_set_motion_layers flags: the layers show before the call returns, with no frame
  * and no GPU work. A surface that shows nothing yet shows them with its next present. */
@@ -997,6 +1000,16 @@ uint32_t   ggfx_surface_motion_caps(GgfxDevice* dev, uint64_t surface_handle);
  * GGFX_ERR_UNSUPPORTED when the surface shows no layers such as these, GGFX_ERR_INVALID_ARGUMENT
  * when they are not well formed; nothing changes on any error. An optional export. */
 GgfxStatus ggfx_surface_set_motion_layers(GgfxDevice* dev, uint64_t surface_handle, const GgfxMotionLayer* layers, uint32_t count, uint32_t layer_size, uint32_t track_size, uint32_t flags);
+
+/* [any-thread] Whether surface_handle currently holds a GPU-resident sprite or flip book for
+ * (sprite_id, sprite_version) (both non-zero) in its pending layers or GPU caches: 1 if resident,
+ * 0 otherwise (or if lost, stale, or unsupported). An optional export. */
+uint32_t   ggfx_surface_has_motion_sprite(GgfxDevice* dev, uint64_t surface_handle, uint64_t sprite_id, uint64_t sprite_version);
+
+/* [any-thread] Frame count (> 0) of a GPU-resident flip book matching (sprite_id, sprite_version,
+ * color_rgba) on surface_handle, or 0 if none is resident. color_rgba packs R in bits 0..7, G in
+ * 8..15, B in 16..23, A in 24..31 (0 means untinted). An optional export. */
+uint32_t   ggfx_surface_motion_frames_count(GgfxDevice* dev, uint64_t surface_handle, uint64_t sprite_id, uint64_t sprite_version, uint32_t color_rgba);
 
 /* [any-thread] Whether surface_handle supports dynamic layer opacity (ggfx_surface_set_opaque) for
  * hole-punch native child underlays: 1 on Metal and on DirectX 12 DirectComposition surfaces, 0

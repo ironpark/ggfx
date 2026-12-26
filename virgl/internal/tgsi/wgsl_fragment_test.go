@@ -211,10 +211,10 @@ func TestFragmentRecorded(t *testing.T) {
 		stream string
 		want   string
 	}{
-		{"triangle", "../testdata/limited/triangle.stream", wantTriangleFS},
-		{"triangle first recording", "../testdata/triangle.stream", wantTriangleFS},
-		{"clear", "../testdata/limited/clear.stream", ""},
-		{"clear first recording", "../testdata/clear.stream", ""},
+		{"triangle", "../../testdata/limited/triangle.stream", wantTriangleFS},
+		{"triangle first recording", "../../testdata/triangle.stream", wantTriangleFS},
+		{"clear", "../../testdata/limited/clear.stream", ""},
+		{"clear first recording", "../../testdata/clear.stream", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -488,7 +488,7 @@ func fuzzFragment(t *testing.T, fs *Shader, n int) {
 // The fuzz byte sets the number of immediates of the partner shader, from 0 to 80.
 func FuzzWGSL(f *testing.F) {
 	for _, name := range shaderFiles {
-		data, err := os.ReadFile(filepath.Join("..", "testdata", "shaders", name))
+		data, err := os.ReadFile(filepath.Join("..", "..", "testdata", "shaders", name))
 		if err != nil {
 			f.Fatal(err)
 		}

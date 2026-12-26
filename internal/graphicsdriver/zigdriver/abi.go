@@ -436,11 +436,12 @@ type MotionFramePixels struct {
 
 // What ggfx_surface_motion_caps reports, mirroring GGFX_MOTION_CAPS_*.
 const (
-	MotionCapsTracks    uint32 = 1 << 0
-	MotionCapsImages    uint32 = 1 << 1
-	MotionCapsCommitNow uint32 = 1 << 2
-	MotionCapsFrames    uint32 = 1 << 3
-	MotionCapsClipFade  uint32 = 1 << 4
+	MotionCapsTracks          uint32 = 1 << 0
+	MotionCapsImages          uint32 = 1 << 1
+	MotionCapsCommitNow       uint32 = 1 << 2
+	MotionCapsFrames          uint32 = 1 << 3
+	MotionCapsClipFade        uint32 = 1 << 4
+	MotionCapsResidentSprites uint32 = 1 << 5
 )
 
 // MotionCommitNow is GGFX_MOTION_COMMIT_NOW, a flag of ggfx_surface_set_motion_layers.

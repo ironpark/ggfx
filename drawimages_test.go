@@ -528,6 +528,77 @@ func BenchmarkDrawImagesGlyphs(b *testing.B) {
 	})
 }
 
+func BenchmarkFillDeferredSteady(b *testing.B) {
+	const batchSize = 256
+	dst := ggfx.NewImage(64, 64)
+	defer dst.Deallocate()
+	var clr color.Color = color.RGBA{R: 0x30, G: 0x60, B: 0x90, A: 0xff}
+
+	if err := render.EndFrame(); err != nil {
+		b.Fatalf("EndFrame: %v", err)
+	}
+	b.Cleanup(func() {
+		render.DiscardDeferred()
+		if err := render.BeginFrame(); err != nil {
+			b.Errorf("BeginFrame cleanup: %v", err)
+		}
+	})
+
+	for range batchSize {
+		dst.Fill(clr)
+	}
+	render.DiscardDeferred()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		dst.Fill(clr)
+		if i%batchSize == batchSize-1 {
+			b.StopTimer()
+			render.DiscardDeferred()
+			b.StartTimer()
+		}
+	}
+}
+
+func BenchmarkDrawImagesDeferredSteady(b *testing.B) {
+	const batchSize = 64
+	imgs := glyphs(80)
+	dst := ggfx.NewImage(800, 200)
+	defer dst.Deallocate()
+	draws := make([]ggfx.ImageDraw, len(imgs))
+	for k, img := range imgs {
+		draws[k] = ggfx.ImageDraw{Image: img, X: float64(k * 9)}
+	}
+	op := &ggfx.DrawImageOptions{}
+
+	if err := render.EndFrame(); err != nil {
+		b.Fatalf("EndFrame: %v", err)
+	}
+	b.Cleanup(func() {
+		render.DiscardDeferred()
+		if err := render.BeginFrame(); err != nil {
+			b.Errorf("BeginFrame cleanup: %v", err)
+		}
+	})
+
+	for range batchSize {
+		dst.DrawImages(draws, op)
+	}
+	render.DiscardDeferred()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; b.Loop(); i++ {
+		dst.DrawImages(draws, op)
+		if i%batchSize == batchSize-1 {
+			b.StopTimer()
+			render.DiscardDeferred()
+			b.StartTimer()
+		}
+	}
+}
+
 // TestInstancedQuadsParityWithTriangles verifies pixel-exact parity between the index-free
 // instanced quad fast path (DrawImage & DrawImages, both <= 85 inline and > 85 buffered batches,
 // RGBA8 + A8 glyph sources, ColorScale tinting, negative flips, and interleaved DrawTriangles)

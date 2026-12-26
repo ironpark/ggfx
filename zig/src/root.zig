@@ -689,6 +689,37 @@ pub export fn ggfx_surface_set_motion_layers(
     return .ok;
 }
 
+pub export fn ggfx_surface_has_motion_sprite(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+    sprite_id: u64,
+    sprite_version: u64,
+) callconv(.c) u32 {
+    const dev = dev_opt orelse return 0;
+    if (dev.isLost() or sprite_id == 0 or sprite_version == 0) return 0;
+    if (!@hasDecl(backend.Impl, "surfaceHasMotionSprite")) return 0;
+    return @intFromBool(dev.impl.surfaceHasMotionSprite(surface_handle, sprite_id, sprite_version));
+}
+
+pub export fn ggfx_surface_motion_frames_count(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+    sprite_id: u64,
+    sprite_version: u64,
+    color_rgba: u32,
+) callconv(.c) u32 {
+    const dev = dev_opt orelse return 0;
+    if (dev.isLost() or sprite_id == 0 or sprite_version == 0) return 0;
+    if (!@hasDecl(backend.Impl, "surfaceMotionFramesCount")) return 0;
+    const color = [4]u8{
+        @truncate(color_rgba),
+        @truncate(color_rgba >> 8),
+        @truncate(color_rgba >> 16),
+        @truncate(color_rgba >> 24),
+    };
+    return dev.impl.surfaceMotionFramesCount(surface_handle, sprite_id, sprite_version, color);
+}
+
 pub export fn ggfx_surface_supports_underlay(
     dev_opt: ?*Device,
     surface_handle: u64,

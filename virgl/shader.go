@@ -26,7 +26,7 @@ import (
 	"github.com/gogpu/naga/valid"
 	"github.com/gogpu/naga/wgsl"
 
-	"github.com/ironpark/ggfx/virgl/tgsi"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 )
 
 // maxHLSLBytes is the largest HLSL text of one stage. It equals the limit of gpu3d.

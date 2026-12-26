@@ -1292,3 +1292,127 @@ func TestSurfaceMotionFrames(t *testing.T) {
 		}
 	})
 }
+
+// TestSurfaceMotionResidentSprites checks GPU-resident keyed sprites and flip books on both
+// Go Metal and Zig Metal: uploading once, releasing CPU pixels, surviving brief cover/clear
+// transitions via bounded LRU caches, rendering accurately via CARenderer, rejecting missing
+// or mismatched-tint resident references atomically, and dropping residency when hidden.
+func TestSurfaceMotionResidentSprites(t *testing.T) {
+	shots := motionTest(t)
+	if !viewSurface.MotionCaps().ResidentSprites {
+		t.Fatalf("a Metal surface of driver %q does not advertise ResidentSprites", gpuDriverUsed())
+	}
+
+	const (
+		spriteID   = uint64(9001)
+		flipbookID = uint64(9002)
+	)
+	if viewSurface.HasMotionSprite(spriteID, 1) || viewSurface.HasMotionSprite(flipbookID, 1) {
+		t.Fatal("fresh sprite/flipbook IDs reported resident before upload")
+	}
+
+	paintSolid := func(w, h int, c color.RGBA) *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, w, h))
+		for y := range h {
+			for x := range w {
+				img.SetRGBA(x, y, c)
+			}
+		}
+		return img
+	}
+	var (
+		cRed   = color.RGBA{R: 0xff, A: 0xff}
+		cGreen = color.RGBA{G: 0xff, A: 0xff}
+		cBlue  = color.RGBA{B: 0xff, A: 0xff}
+	)
+
+	spriteBox := image.Rect(10, 50, 30, 60)
+	bookBox := image.Rect(50, 50, 70, 60)
+	begin, hostBegin := time.Now(), coreAnimation.currentMediaTime()
+
+	spriteRef := host.MotionLayer{
+		ID: 1, Frame: image.Rect(20, 100, 60, 120), Scale: motionScale,
+		Content: host.MotionContent{Kind: host.MotionSprite, SpriteID: spriteID, SpriteVersion: 1},
+	}
+	bookRef := host.MotionLayer{
+		ID: 2, Frame: image.Rect(100, 100, 140, 120), Scale: motionScale,
+		Content: host.MotionContent{Kind: host.MotionFrames, SpriteID: flipbookID, SpriteVersion: 1},
+		Tracks: []host.MotionTrack{{
+			Property: host.MotionFrame, Values: []float32{0, 2},
+			Duration: 4 * time.Second, Repeat: math.Inf(1), Begin: begin,
+		}},
+	}
+
+	// Missing resident refs are refused before upload.
+	if viewSurface.SetMotionLayers([]host.MotionLayer{spriteRef}, host.MotionNow) {
+		t.Fatal("missing resident sprite ref accepted")
+	}
+	if viewSurface.SetMotionLayers([]host.MotionLayer{bookRef}, host.MotionNow) {
+		t.Fatal("missing resident flipbook ref accepted")
+	}
+
+	// Upload with CPU pixels, then immediately clear caller pixel buffers.
+	spriteUpload := spriteRef
+	spriteUpload.Content.Sprite = paintSolid(8, 4, cRed)
+	bookUpload := bookRef
+	bookUpload.Content.Frames = []*image.RGBA{paintSolid(8, 4, cGreen), paintSolid(8, 4, cBlue)}
+	setNow(t, spriteUpload, bookUpload)
+	if !viewSurface.HasMotionSprite(spriteID, 1) || !viewSurface.HasMotionSprite(flipbookID, 1) {
+		t.Fatal("HasMotionSprite = false immediately after upload")
+	}
+
+	// Simulate brief offscreen/cover transition: clear layers, verify residency persists.
+	setNow(t)
+	if !viewSurface.HasMotionSprite(spriteID, 1) || !viewSurface.HasMotionSprite(flipbookID, 1) {
+		t.Fatal("HasMotionSprite = false after SetMotionLayers(nil) while cached on GPU")
+	}
+
+	// Re-show with nil CPU pixels (resident refs only) and verify visual rendering.
+	setNow(t, spriteRef, bookRef)
+	img0 := shots.at(hostBegin + 1)
+	if got := boxOf(img0, reddish); !boxNear(got, spriteBox) {
+		t.Errorf("resident sprite at 1s: red shows at %v, want %v", got, spriteBox)
+	}
+	if got := boxOf(img0, greenish); !boxNear(got, bookBox) {
+		t.Errorf("resident flipbook frame 0 at 1s: green shows at %v, want %v", got, bookBox)
+	}
+	img1 := shots.at(hostBegin + 3)
+	if got := boxOf(img1, reddish); !boxNear(got, spriteBox) {
+		t.Errorf("resident sprite at 3s: red shows at %v, want %v", got, spriteBox)
+	}
+	if got := boxOf(img1, bluish); !boxNear(got, bookBox) {
+		t.Errorf("resident flipbook frame 1 at 3s: blue shows at %v, want %v", got, bookBox)
+	}
+
+	// Refused resident ref (unknown version or mismatched tint) must not disturb rendered layers.
+	badVer := spriteRef
+	badVer.Content.SpriteVersion = 99
+	if viewSurface.SetMotionLayers([]host.MotionLayer{badVer}, host.MotionNow) {
+		t.Error("unknown resident sprite version accepted")
+	}
+	badTint := bookRef
+	badTint.Content.Color = color.NRGBA{R: 0xff, A: 0x80}
+	if viewSurface.SetMotionLayers([]host.MotionLayer{badTint}, host.MotionNow) {
+		t.Error("mismatched tint resident flipbook accepted")
+	}
+	imgStill := shots.at(hostBegin + 3)
+	if got := boxOf(imgStill, reddish); !boxNear(got, spriteBox) {
+		t.Errorf("after refused calls, resident sprite lost: red at %v, want %v", got, spriteBox)
+	}
+	if got := boxOf(imgStill, bluish); !boxNear(got, bookBox) {
+		t.Errorf("after refused calls, resident flipbook lost: blue at %v, want %v", got, bookBox)
+	}
+
+	// Clear layers and hide window -> drop tears down GPU caches; residency becomes false.
+	setNow(t)
+	viewSurface.SetWindowState(host.WindowState{Hidden: true})
+	if viewSurface.HasMotionSprite(spriteID, 1) || viewSurface.HasMotionSprite(flipbookID, 1) {
+		t.Fatal("HasMotionSprite = true after hidden drop cleared caches")
+	}
+	if viewSurface.SetMotionLayers([]host.MotionLayer{spriteRef}, host.MotionNow) {
+		t.Error("dropped sprite accepted as resident ref")
+	}
+	if viewSurface.SetMotionLayers([]host.MotionLayer{bookRef}, host.MotionNow) {
+		t.Error("dropped flipbook accepted as resident ref")
+	}
+}

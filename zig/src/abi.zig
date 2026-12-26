@@ -494,6 +494,9 @@ pub const motion_caps_commit_now: u32 = 1 << 2;
 /// `motion_content_frames` and tracks of `motion_frame`.
 pub const motion_caps_frames: u32 = 1 << 3;
 pub const motion_caps_clip_fade: u32 = 1 << 4;
+/// Resident keyed sprites and flip books (`sprite == null` with non-zero `sprite_id` and
+/// `sprite_version`), plus `ggfx_surface_has_motion_sprite` and `ggfx_surface_motion_frames_count`.
+pub const motion_caps_resident_sprites: u32 = 1 << 5;
 
 /// `ggfx_surface_set_motion_layers` flags: the layers show before the call returns, with no
 /// frame and no GPU work, rather than with the surface's next present. A surface that shows
@@ -588,8 +591,10 @@ pub const MotionLayer = extern struct {
     /// `sprite_height` rows of `sprite_width` premultiplied RGBA pixels, `sprite_stride` bytes
     /// apart. Read only during the call. For `motion_content_frames` it points at
     /// `sprite_stride` `MotionFrame`s instead, each of `sprite_width` by `sprite_height`
-    /// pixels, and may be null for frames that a layer of the last layers set shows under the
-    /// same name, size, number and color.
+    /// pixels. May be null (with `sprite_width == 0` and `sprite_height == 0`) when both
+    /// `sprite_id` and `sprite_version` are non-zero to reference a sprite or flip book already
+    /// resident on the surface (for `motion_content_frames`, a non-zero `sprite_stride` then
+    /// verifies the expected frame count).
     sprite: ?[*]const u8,
     sprite_width: u32,
     sprite_height: u32,

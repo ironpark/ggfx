@@ -19,15 +19,58 @@ package zigdriver
 import (
 	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"runtime"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
+
+type frameTrackFixup struct {
+	trackIdx int
+	valOff   int
+	timeOff  int
+	hasTimes bool
+}
+
+// motionScratch holds reusable buffers for Surface.SetMotionLayers so steady-state calls avoid
+// heap allocations. Pointer-bearing slices are cleared immediately after each call.
+type motionScratch struct {
+	ids         map[uint64]struct{}
+	layers      []MotionLayer
+	extended    []motionLayerWithFade
+	tracks      []MotionTrack
+	eases       []MotionEase
+	frames      []MotionFramePixels
+	frameVals   []float32
+	frameTimes  []float32
+	frameAts    []float64
+	frameFixups []frameTrackFixup
+}
+
+func (sc *motionScratch) reset() {
+	if sc.ids != nil {
+		clear(sc.ids)
+	}
+	clear(sc.layers)
+	sc.layers = sc.layers[:0]
+	clear(sc.extended)
+	sc.extended = sc.extended[:0]
+	clear(sc.tracks)
+	sc.tracks = sc.tracks[:0]
+	sc.eases = sc.eases[:0]
+	clear(sc.frames)
+	sc.frames = sc.frames[:0]
+	sc.frameVals = sc.frameVals[:0]
+	sc.frameTimes = sc.frameTimes[:0]
+	sc.frameAts = sc.frameAts[:0]
+	sc.frameFixups = sc.frameFixups[:0]
+}
 
 // Surface implements graphicsdriver.Surface and optional surface capabilities
 // (KeptSurface, KeptResetter, DamagedSurface, WindowStateSurface, ReadableSurface, LoopedSurface,
@@ -44,6 +87,10 @@ type Surface struct {
 	damageDirty bool
 	damageFull  bool
 	damageRects []image.Rectangle
+
+	// Protected by motionMu. Reused across SetMotionLayers calls.
+	motionMu      sync.Mutex
+	motionScratch motionScratch
 }
 
 var (
@@ -55,6 +102,8 @@ var (
 	_ graphicsdriver.UnderlaySurface    = (*Surface)(nil)
 	_ graphicsdriver.DCompSurface       = (*Surface)(nil)
 	_ graphicsdriver.ReadableSurface    = (*Surface)(nil)
+	_ graphicsdriver.LoopedSurface      = (*Surface)(nil)
+	_ graphicsdriver.MotionSurface      = (*Surface)(nil)
 )
 
 func toABISurfaceDesc(backend uint32, desc graphicsdriver.SurfaceDescriptor) (SurfaceDesc, error) {
@@ -334,19 +383,22 @@ func nativeSprite(sp *image.RGBA) (pix unsafe.Pointer, w, h uint32, ok bool) {
 	return unsafe.Pointer(&sp.Pix[first]), uint32(b.Dx()), uint32(b.Dy()), true
 }
 
-// nativeFrames returns frames as the native driver takes them, and the size of one. It reports
-// false when a frame has not the pixels its bounds say.
-func nativeFrames(frames []*image.RGBA) (native []MotionFramePixels, w, h uint32, ok bool) {
-	native = make([]MotionFramePixels, len(frames))
-	for i, f := range frames {
-		pix, fw, fh, ok := nativeSprite(f)
-		if !ok {
-			return nil, 0, 0, false
-		}
-		native[i] = MotionFramePixels{Pixels: pix, Stride: uint32(f.Stride)}
-		w, h = fw, fh
+func packMotionColorRGBA(c color.NRGBA) uint32 {
+	return uint32(c.R) | uint32(c.G)<<8 | uint32(c.B)<<16 | uint32(c.A)<<24
+}
+
+func motionTint(c color.NRGBA) color.NRGBA {
+	if c == (color.NRGBA{}) {
+		return color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
 	}
-	return native, w, h, true
+	return c
+}
+
+func finite32(a, b, c, d float32) bool {
+	return !(math.IsNaN(float64(a)) || math.IsInf(float64(a), 0) ||
+		math.IsNaN(float64(b)) || math.IsInf(float64(b), 0) ||
+		math.IsNaN(float64(c)) || math.IsInf(float64(c), 0) ||
+		math.IsNaN(float64(d)) || math.IsInf(float64(d), 0))
 }
 
 // MotionCaps implements graphicsdriver.MotionSurface: what of motion layers the native driver
@@ -362,12 +414,28 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 	}
 	caps := s.g.lib.surfaceMotionCaps(s.g.dev, s.id)
 	return graphicsdriver.MotionCaps{
-		Tracks:    caps&MotionCapsTracks != 0,
-		Images:    caps&MotionCapsImages != 0,
-		CommitNow: caps&MotionCapsCommitNow != 0,
-		Frames:    caps&MotionCapsFrames != 0,
-		ClipFade:  caps&MotionCapsClipFade != 0,
+		Tracks:          caps&MotionCapsTracks != 0,
+		Images:          caps&MotionCapsImages != 0,
+		CommitNow:       caps&MotionCapsCommitNow != 0,
+		Frames:          caps&MotionCapsFrames != 0,
+		ClipFade:        caps&MotionCapsClipFade != 0,
+		ResidentSprites: caps&MotionCapsResidentSprites != 0 && s.g.lib.fnSurfaceHasMotionSprite != 0 && s.g.lib.fnSurfaceMotionFramesCount != 0,
 	}
+}
+
+// HasMotionSprite implements graphicsdriver.MotionSurface: whether the native driver currently
+// holds a GPU-resident sprite or flip book for (id, version) in this surface's pending layers or
+// GPU caches. Safe to call from any goroutine.
+func (s *Surface) HasMotionSprite(id, version uint64) bool {
+	if id == 0 || version == 0 || s.disposed.Load() {
+		return false
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceHasMotionSprite == 0 {
+		return false
+	}
+	return s.g.lib.surfaceHasMotionSprite(s.g.dev, s.id, id, version) != 0
 }
 
 // SetMotionLayers implements graphicsdriver.MotionSurface. The native driver copies what it keeps
@@ -375,7 +443,7 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 // MotionNow, at once. It reports false, and changes nothing, when the surface cannot show layers
 // such as these. Safe to call from any goroutine.
 func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit) bool {
-	if s.disposed.Load() || !graphicsdriver.ValidMotionLayers(layers) {
+	if s.disposed.Load() {
 		return false
 	}
 	var flags uint32
@@ -386,58 +454,194 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 	default:
 		return false
 	}
+
+	if len(layers) == 0 {
+		s.g.devMu.RLock()
+		defer s.g.devMu.RUnlock()
+		if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetMotionLayers == 0 {
+			return false
+		}
+		return setNativeMotionLayers(s.g.lib, s.g.dev, s.id, []MotionLayer(nil), flags) == StatusOK
+	}
+
+	s.motionMu.Lock()
+	defer s.motionMu.Unlock()
+	if s.disposed.Load() {
+		return false
+	}
+	sc := &s.motionScratch
+	defer sc.reset()
+
+	// Pass 1: validate layers and tracks (matching graphicsdriver.ValidMotionLayers), compute
+	// required native capabilities, and total up flat scratch capacities without invoking
+	// MotionFrameKeys twice.
+	useMap := len(layers) > 16
+	if useMap {
+		if sc.ids == nil {
+			sc.ids = make(map[uint64]struct{}, len(layers))
+		} else {
+			clear(sc.ids)
+		}
+	}
+	var (
+		required    uint32
+		totalTracks int
+		totalEases  int
+		totalFrames int
+	)
+	for i := range layers {
+		l := &layers[i]
+		if l.Parent != 0 {
+			if useMap {
+				if _, ok := sc.ids[l.Parent]; !ok {
+					return false
+				}
+			} else {
+				found := false
+				for k := range i {
+					if layers[k].ID == l.Parent {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false
+				}
+			}
+		}
+		if l.ID != 0 {
+			if useMap {
+				if _, dup := sc.ids[l.ID]; dup {
+					return false
+				}
+				sc.ids[l.ID] = struct{}{}
+			} else {
+				for k := range i {
+					if layers[k].ID == l.ID {
+						return false
+					}
+				}
+			}
+		}
+		fade := l.ClipFade
+		if !finite32(fade.Top, fade.Bottom, fade.Left, fade.Right) || min(fade.Top, fade.Bottom, fade.Left, fade.Right) < 0 {
+			return false
+		}
+		if fade != (graphicsdriver.MotionInsets{}) {
+			required |= MotionCapsClipFade
+		}
+		if !finite32(l.AnchorX, l.AnchorY, l.ClipRadius, l.Content.CornerRadius) || math.IsNaN(l.Scale) || math.IsInf(l.Scale, 0) {
+			return false
+		}
+		switch l.Content.Kind {
+		case graphicsdriver.MotionNone, graphicsdriver.MotionRect:
+		case graphicsdriver.MotionSprite:
+			if l.Content.Sprite == nil {
+				if l.Content.SpriteID == 0 || l.Content.SpriteVersion == 0 {
+					return false
+				}
+				required |= MotionCapsResidentSprites
+			}
+		case graphicsdriver.MotionFrames:
+			required |= MotionCapsFrames
+			if len(l.Content.Frames) == 0 {
+				if l.Content.SpriteID == 0 || l.Content.SpriteVersion == 0 {
+					return false
+				}
+				required |= MotionCapsResidentSprites
+			} else {
+				if !graphicsdriver.ValidMotionFrames(l.Content.Frames) {
+					return false
+				}
+				totalFrames += len(l.Content.Frames)
+			}
+		default:
+			// MotionImage (no native driver shows it yet) or unknown content kind.
+			return false
+		}
+		var seen [graphicsdriver.MotionPropertyCount]bool
+		for j := range l.Tracks {
+			t := &l.Tracks[j]
+			if int(t.Property) >= graphicsdriver.MotionPropertyCount || seen[t.Property] {
+				return false
+			}
+			seen[t.Property] = true
+			if !graphicsdriver.ValidMotionTrack(t) {
+				return false
+			}
+			if t.Property == graphicsdriver.MotionFrame {
+				if l.Content.Kind != graphicsdriver.MotionFrames {
+					return false
+				}
+				for _, e := range t.Eases {
+					if e.Kind == graphicsdriver.MotionBezier {
+						return false
+					}
+				}
+			} else if len(t.Values) > 1 && t.Eases != nil {
+				totalEases += len(t.Eases)
+			}
+		}
+		if seen[graphicsdriver.MotionScale] && (seen[graphicsdriver.MotionScaleX] || seen[graphicsdriver.MotionScaleY]) {
+			return false
+		}
+		totalTracks += len(l.Tracks)
+	}
+
 	s.g.devMu.RLock()
 	defer s.g.devMu.RUnlock()
 	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetMotionLayers == 0 {
 		return false
 	}
-
-	// The native layers point into the caller's slices and into these, all kept alive until
-	// the call returns.
-	var required uint32
-	tracks := 0
-	for i := range layers {
-		if layers[i].ClipFade != (graphicsdriver.MotionInsets{}) {
-			required |= MotionCapsClipFade
-		}
-		if layers[i].Content.Kind == graphicsdriver.MotionFrames {
-			required |= MotionCapsFrames
-		}
-		tracks += len(layers[i].Tracks)
+	if required&MotionCapsResidentSprites != 0 && (s.g.lib.fnSurfaceHasMotionSprite == 0 || s.g.lib.fnSurfaceMotionFramesCount == 0) {
+		return false
 	}
 	var caps uint32
-	if len(layers) > 0 && s.g.lib.fnSurfaceMotionCaps != 0 {
+	if s.g.lib.fnSurfaceMotionCaps != 0 {
 		caps = s.g.lib.surfaceMotionCaps(s.g.dev, s.id)
 	}
 	if caps&required != required {
 		return false
 	}
-	var (
-		extended     []motionLayerWithFade
-		native       []MotionLayer
-		nativeTracks = make([]MotionTrack, 0, tracks)
-		eases        [][]MotionEase
-		// frames are the frames of the flip books, and frameKeys the values and times of
-		// their tracks as a pass shows them.
-		frames    [][]MotionFramePixels
-		frameKeys [][]float32
-	)
-	if caps&MotionCapsClipFade != 0 {
-		extended = make([]motionLayerWithFade, len(layers))
-	} else if len(layers) > 0 {
-		native = make([]MotionLayer, len(layers))
+
+	// Pre-size flat scratch buffers so no backing array reallocates while pointers into it are
+	// taken. MotionFrame key buffers may grow and are bound in a fixup pass afterwards.
+	useExtended := caps&MotionCapsClipFade != 0
+	if useExtended {
+		if cap(sc.extended) < len(layers) {
+			sc.extended = make([]motionLayerWithFade, len(layers))
+		} else {
+			sc.extended = sc.extended[:len(layers)]
+		}
+	} else {
+		if cap(sc.layers) < len(layers) {
+			sc.layers = make([]MotionLayer, len(layers))
+		} else {
+			sc.layers = sc.layers[:len(layers)]
+		}
 	}
-	// A track's Begin is sent as its distance from now, which the driver reads on its own clock.
+	if cap(sc.tracks) < totalTracks {
+		sc.tracks = make([]MotionTrack, 0, totalTracks)
+	}
+	if cap(sc.eases) < totalEases {
+		sc.eases = make([]MotionEase, 0, totalEases)
+	}
+	if cap(sc.frames) < totalFrames {
+		sc.frames = make([]MotionFramePixels, 0, totalFrames)
+	}
+
+	// Pass 2: encode layers and tracks into scratch buffers, invoking AppendMotionFrameKeys once
+	// per MotionFrame track.
 	now := time.Now()
 	for i := range layers {
 		l := &layers[i]
 		var n *MotionLayer
-		if extended != nil {
+		if useExtended {
 			f := l.ClipFade
-			extended[i].ClipFade = [4]float32{f.Top, f.Bottom, f.Left, f.Right}
-			n = &extended[i].MotionLayer
+			sc.extended[i].ClipFade = [4]float32{f.Top, f.Bottom, f.Left, f.Right}
+			n = &sc.extended[i].MotionLayer
 		} else {
-			n = &native[i]
+			n = &sc.layers[i]
 		}
 		*n = MotionLayer{
 			ID:           l.ID,
@@ -451,50 +655,133 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 			CornerRadius: l.Content.CornerRadius,
 			Color:        [4]uint8{l.Content.Color.R, l.Content.Color.G, l.Content.Color.B, l.Content.Color.A},
 		}
+		frameCount := 0
 		switch l.Content.Kind {
 		case graphicsdriver.MotionNone:
 			n.Content = MotionContentNone
 		case graphicsdriver.MotionRect:
 			n.Content = MotionContentRect
 		case graphicsdriver.MotionSprite:
-			// A sprite with no pixels shows nothing.
-			if pix, w, h, ok := nativeSprite(l.Content.Sprite); ok {
+			if l.Content.Sprite == nil {
+				n.Content = MotionContentSprite
+				n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
+			} else if pix, w, h, ok := nativeSprite(l.Content.Sprite); ok {
 				n.Content = MotionContentSprite
 				n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
 				n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = pix, w, h, uint32(l.Content.Sprite.Stride)
 			}
 		case graphicsdriver.MotionFrames:
-			// Frames without their pixels show nothing, as a sprite without its does.
-			if fs, w, h, ok := nativeFrames(l.Content.Frames); ok {
-				frames = append(frames, fs)
+			if len(l.Content.Frames) == 0 {
 				n.Content = MotionContentFrames
 				n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
-				n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = unsafe.Pointer(&fs[0]), w, h, uint32(len(fs))
+			} else {
+				frameCount = len(l.Content.Frames)
+				fStart := len(sc.frames)
+				var fw, fh uint32
+				allOK := true
+				for _, f := range l.Content.Frames {
+					pix, w, h, ok := nativeSprite(f)
+					if !ok {
+						allOK = false
+						break
+					}
+					sc.frames = append(sc.frames, MotionFramePixels{Pixels: pix, Stride: uint32(f.Stride)})
+					fw, fh = w, h
+				}
+				if allOK {
+					n.Content = MotionContentFrames
+					n.SpriteID, n.SpriteVersion = l.Content.SpriteID, l.Content.SpriteVersion
+					n.Sprite, n.SpriteWidth, n.SpriteHeight, n.SpriteStride = unsafe.Pointer(&sc.frames[fStart]), fw, fh, uint32(frameCount)
+				} else {
+					clear(sc.frames[fStart:])
+					sc.frames = sc.frames[:fStart]
+				}
 			}
-		default:
-			// An image, which no native driver shows yet.
-			return false
 		}
 		if len(l.Tracks) == 0 {
 			continue
 		}
-		first := len(nativeTracks)
+		first := len(sc.tracks)
 		for j := range l.Tracks {
 			t := &l.Tracks[j]
 			if t.Property == graphicsdriver.MotionFrame {
-				if n.Content != MotionContentFrames {
-					continue
+				if frameCount == 0 {
+					// Resident flip book: look in earlier layers of this call first, then query
+					// the native surface for the resident book's frame count.
+					tint := motionTint(l.Content.Color)
+					for k := range i {
+						prev := &layers[k]
+						if prev.Content.Kind == graphicsdriver.MotionFrames &&
+							len(prev.Content.Frames) > 0 &&
+							prev.Content.SpriteID == l.Content.SpriteID &&
+							prev.Content.SpriteVersion == l.Content.SpriteVersion &&
+							motionTint(prev.Content.Color) == tint {
+							var pn *MotionLayer
+							if useExtended {
+								pn = &sc.extended[k].MotionLayer
+							} else {
+								pn = &sc.layers[k]
+							}
+							if pn.Content == MotionContentFrames && pn.SpriteStride > 0 {
+								frameCount = int(pn.SpriteStride)
+								break
+							}
+						}
+					}
+					if frameCount == 0 {
+						fc := s.g.lib.surfaceMotionFramesCount(s.g.dev, s.id, l.Content.SpriteID, l.Content.SpriteVersion, packMotionColorRGBA(l.Content.Color))
+						if fc == 0 {
+							return false
+						}
+						frameCount = int(fc)
+					}
+					n.SpriteStride = uint32(frameCount)
 				}
-				// The driver takes the frames a pass shows and when, not the values they are
-				// the whole parts of.
-				values, times, ok := graphicsdriver.MotionFrameKeys(t, len(l.Content.Frames))
+				vStart := len(sc.frameVals)
+				tStart := len(sc.frameTimes)
+				var values, times []float32
+				var ok bool
+				sc.frameVals, sc.frameTimes, sc.frameAts, values, times, ok = graphicsdriver.AppendMotionFrameKeys(
+					sc.frameVals, sc.frameTimes, sc.frameAts, t, frameCount,
+				)
 				if !ok {
 					return false
 				}
-				frameKeys = append(frameKeys, values, times)
-				shown := *t
-				shown.Values, shown.Times, shown.Eases = values, times, nil
-				t = &shown
+				if n.Content != MotionContentFrames {
+					// Explicit frames lacking pixels show nothing and drop their MotionFrame track,
+					// after still validating key count above.
+					sc.frameVals = sc.frameVals[:vStart]
+					sc.frameTimes = sc.frameTimes[:tStart]
+					continue
+				}
+				nt := MotionTrack{
+					Count:    uint32(len(values)),
+					Property: uint8(t.Property),
+				}
+				if len(values) > 1 {
+					if t.Alternate {
+						nt.Flags |= MotionTrackAlternate
+					}
+					if t.Hold {
+						nt.Flags |= MotionTrackHold
+					}
+					if t.KeepsPhase() {
+						nt.Flags |= MotionTrackKeepPhase
+					}
+					nt.DurationNs = uint64(t.Duration)
+					nt.Repeat = t.Repeat
+					if !t.Begin.IsZero() {
+						nt.BeginNs = int64(t.Begin.Sub(now))
+					}
+				}
+				sc.frameFixups = append(sc.frameFixups, frameTrackFixup{
+					trackIdx: len(sc.tracks),
+					valOff:   vStart,
+					timeOff:  tStart,
+					hasTimes: times != nil,
+				})
+				sc.tracks = append(sc.tracks, nt)
+				continue
 			}
 			nt := MotionTrack{
 				Values:   unsafe.Pointer(&t.Values[0]),
@@ -506,12 +793,11 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 					nt.Times = unsafe.Pointer(&t.Times[0])
 				}
 				if t.Eases != nil {
-					es := make([]MotionEase, len(t.Eases))
-					for k, e := range t.Eases {
-						es[k] = MotionEase{Kind: uint32(e.Kind), X1: e.X1, Y1: e.Y1, X2: e.X2, Y2: e.Y2}
+					eStart := len(sc.eases)
+					for _, e := range t.Eases {
+						sc.eases = append(sc.eases, MotionEase{Kind: uint32(e.Kind), X1: e.X1, Y1: e.Y1, X2: e.X2, Y2: e.Y2})
 					}
-					eases = append(eases, es)
-					nt.Eases = unsafe.Pointer(&es[0])
+					nt.Eases = unsafe.Pointer(&sc.eases[eStart])
 				}
 				if t.Alternate {
 					nt.Flags |= MotionTrackAlternate
@@ -528,24 +814,36 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 					nt.BeginNs = int64(t.Begin.Sub(now))
 				}
 			}
-			nativeTracks = append(nativeTracks, nt)
+			sc.tracks = append(sc.tracks, nt)
 		}
-		if len(nativeTracks) > first {
-			n.TrackCount = uint32(len(nativeTracks) - first)
-			n.Tracks = unsafe.Pointer(&nativeTracks[first])
+		if len(sc.tracks) > first {
+			n.TrackCount = uint32(len(sc.tracks) - first)
+			n.Tracks = unsafe.Pointer(&sc.tracks[first])
 		}
 	}
+
+	// Pass 3: bind MotionFrame track value/time pointers after all appends to sc.frameVals /
+	// sc.frameTimes have finished so pointers can never dangle across reallocations.
+	for _, fx := range sc.frameFixups {
+		tr := &sc.tracks[fx.trackIdx]
+		tr.Values = unsafe.Pointer(&sc.frameVals[fx.valOff])
+		if fx.hasTimes {
+			tr.Times = unsafe.Pointer(&sc.frameTimes[fx.timeOff])
+		}
+	}
+
 	var st int32
-	if extended != nil {
-		st = setNativeMotionLayers(s.g.lib, s.g.dev, s.id, extended, flags)
+	if useExtended {
+		st = setNativeMotionLayers(s.g.lib, s.g.dev, s.id, sc.extended, flags)
 	} else {
-		st = setNativeMotionLayers(s.g.lib, s.g.dev, s.id, native, flags)
+		st = setNativeMotionLayers(s.g.lib, s.g.dev, s.id, sc.layers, flags)
 	}
 	runtime.KeepAlive(layers)
-	runtime.KeepAlive(nativeTracks)
-	runtime.KeepAlive(eases)
-	runtime.KeepAlive(frames)
-	runtime.KeepAlive(frameKeys)
+	runtime.KeepAlive(sc.tracks)
+	runtime.KeepAlive(sc.eases)
+	runtime.KeepAlive(sc.frames)
+	runtime.KeepAlive(sc.frameVals)
+	runtime.KeepAlive(sc.frameTimes)
 	return st == StatusOK
 }
 
@@ -759,6 +1057,10 @@ func (s *Surface) Dispose() {
 	s.damageDirty = false
 	s.damageRects = nil
 	s.g.surfacesMu.Unlock()
+
+	s.motionMu.Lock()
+	s.motionScratch = motionScratch{}
+	s.motionMu.Unlock()
 
 	if !s.g.closed.Load() {
 		s.g.queueDisposeSurface(s.id)

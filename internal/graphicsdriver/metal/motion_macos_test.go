@@ -44,7 +44,9 @@ func (m *motionManager) setLayers(t *testing.T, layers []graphicsdriver.MotionLa
 	if !graphicsdriver.ValidMotionLayers(layers) {
 		t.Fatal("the layers are not valid")
 	}
-	m.setPending(layers, caCurrentMediaTime(), time.Now())
+	if !m.setPending(layers, caCurrentMediaTime(), time.Now()) {
+		t.Fatal("setPending returned false")
+	}
 }
 
 // applyTo applies m's pending layers to host, a layer of 400x300 points and 800x600 pixels, in a
@@ -306,6 +308,7 @@ func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
 				s.SupportsLoops()
 				s.SetLoops(loops)
 				s.MotionCaps()
+				s.HasMotionSprite(9, 1)
 				s.SetMotionLayers(layers, graphicsdriver.MotionNow)
 			}
 		})
@@ -327,6 +330,9 @@ func TestSurfaceSetLoopsConcurrentWithDispose(t *testing.T) {
 	}
 	if s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
 		t.Error("SetMotionLayers after Dispose = true")
+	}
+	if s.HasMotionSprite(9, 1) {
+		t.Error("HasMotionSprite after Dispose = true")
 	}
 }
 
@@ -835,7 +841,7 @@ func TestSurfaceRefusesMotionLayersItCannotShow(t *testing.T) {
 	s.view.chain = c
 	defer c.release()
 
-	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true}); got != want {
+	if got, want := s.MotionCaps(), (graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true, ResidentSprites: true}); got != want {
 		t.Errorf("MotionCaps = %+v, want %+v", got, want)
 	}
 	good := loopLayers(testLoops(), time.Now())
@@ -1191,10 +1197,21 @@ func TestMotionFramesOnALayer(t *testing.T) {
 	if m.spritesCopied != copied+1 {
 		t.Errorf("a sprite named as a flip book: %d copies more, want 1", m.spritesCopied-copied)
 	}
-	// And a flip book named as a sprite is not the sprite.
+	// The previously cached flip book is reused from bookCache when it returns.
 	set(layer)
-	if m.spritesCopied != copied+2 {
-		t.Errorf("a flip book named as a sprite: %d copies more, want 2", m.spritesCopied-copied)
+	if m.spritesCopied != copied+1 {
+		t.Errorf("a cached flip book returning: %d copies more, want 1", m.spritesCopied-copied)
+	}
+	// And a flip book named as a sprite that was never uploaded as a book is not the sprite.
+	sameOnly := same
+	sameOnly.Content.SpriteVersion = 99
+	set(sameOnly)
+	copied = m.spritesCopied
+	bookNamedAsSprite := layer
+	bookNamedAsSprite.Content.SpriteVersion = 99
+	set(bookNamedAsSprite)
+	if m.spritesCopied != copied+1 {
+		t.Errorf("a flip book named as a sprite: %d copies more, want 1", m.spritesCopied-copied)
 	}
 
 	// A sprite on the layer that showed a flip book shows whole.
@@ -1303,8 +1320,8 @@ func TestMotionFramesOnALayer(t *testing.T) {
 	}
 	set(layer)
 
-	// Each pending layer holds its book once, and a list that is replaced gives its books up:
-	// before any layer shows it, a book is held by the layers pending alone.
+	// Each pending layer holds its book once, and a keyed book is also retained once by
+	// bookCache until dropped, evicted, or cleared. Unkeyed books are never cached.
 	{
 		retainCount, err := purego.Dlsym(purego.RTLD_DEFAULT, "CFGetRetainCount")
 		if err != nil {
@@ -1320,22 +1337,50 @@ func TestMotionFramesOnALayer(t *testing.T) {
 		second.ID = 2
 		fresh.setLayers(t, []graphicsdriver.MotionLayer{layer, second})
 		book := fresh.pending[0].book
-		if got := held(book); got != 2 || fresh.pending[1].book != book {
-			t.Errorf("a book of two pending layers is held %d times, want 2", got)
+		if got := held(book); got != 3 || fresh.pending[1].book != book {
+			t.Errorf("a keyed book of two pending layers + bookCache is held %d times, want 3", got)
 		}
 		for range 3 {
 			fresh.setLayers(t, []graphicsdriver.MotionLayer{layer})
 		}
-		if got := held(book); got != 1 || fresh.pending[0].book != book {
-			t.Errorf("a book of one pending layer, set three times, is held %d times, want 1", got)
+		if got := held(book); got != 2 || fresh.pending[0].book != book {
+			t.Errorf("a keyed book of one pending layer + bookCache, set three times, is held %d times, want 2", got)
 		}
-		// The list goes while another reference keeps the book to look at.
+		// Leaving pending keeps the keyed book in bookCache until dropped or cleared.
 		purego.SyscallN(ioSurface.cfRetain, book)
 		fresh.setLayers(t, nil)
+		if got := held(book); got != 2 {
+			t.Errorf("a keyed book in bookCache after setLayers(nil) is held %d times besides here, want 1", got-1)
+		}
+		if !fresh.hasSprite(layer.Content.SpriteID, layer.Content.SpriteVersion) {
+			t.Error("hasSprite = false while keyed book is in bookCache")
+		}
+		fresh.dropLayersLocked()
 		if got := held(book); got != 1 {
-			t.Errorf("a book of no pending layer is held %d times besides here, want 0", got-1)
+			t.Errorf("after dropLayersLocked its keyed book is held %d times besides here, want 0", got-1)
+		}
+		if fresh.hasSprite(layer.Content.SpriteID, layer.Content.SpriteVersion) {
+			t.Error("hasSprite = true after dropLayersLocked released bookCache")
 		}
 		purego.SyscallN(ioSurface.cfRelease, book)
+
+		// Unkeyed books are not cached and are released as soon as pending drops them.
+		unkeyed1 := layer
+		unkeyed1.Content.SpriteID, unkeyed1.Content.SpriteVersion = 0, 0
+		unkeyed2 := unkeyed1
+		unkeyed2.ID = 2
+		fresh.setLayers(t, []graphicsdriver.MotionLayer{unkeyed1, unkeyed2})
+		ubook := fresh.pending[0].book
+		if got := held(ubook); got != 2 || fresh.pending[1].book != ubook {
+			t.Errorf("an unkeyed book of two pending layers is held %d times, want 2", got)
+		}
+		purego.SyscallN(ioSurface.cfRetain, ubook)
+		fresh.setLayers(t, nil)
+		if got := held(ubook); got != 1 {
+			t.Errorf("an unkeyed book of no pending layer is held %d times besides here, want 0", got-1)
+		}
+		purego.SyscallN(ioSurface.cfRelease, ubook)
+
 		// So does a manager that is cleared.
 		fresh.setLayers(t, []graphicsdriver.MotionLayer{layer, second})
 		book = fresh.pending[0].book
@@ -1343,6 +1388,9 @@ func TestMotionFramesOnALayer(t *testing.T) {
 		fresh.clearLocked()
 		if got := held(book); got != 1 {
 			t.Errorf("after the manager is cleared its book is held %d times besides here, want 0", got-1)
+		}
+		if len(fresh.resident) != 0 {
+			t.Errorf("after clearLocked resident map has %d entries, want 0", len(fresh.resident))
 		}
 		purego.SyscallN(ioSurface.cfRelease, book)
 
@@ -1375,5 +1423,190 @@ func TestMotionFramesOnALayer(t *testing.T) {
 	}
 	if slot.contentLayer.Send(sel_animationForKey, nsMotionAnimKeys[graphicsdriver.MotionRotate]) == 0 {
 		t.Error("frames without their pixels lost the turn too")
+	}
+}
+
+// TestMotionResidentSpritesAndBookCache checks GPU-resident sprite and flip-book references
+// without CPU pixels, bounded LRU eviction of bookCache, HasMotionSprite consistency across
+// eviction/drop/dispose, and atomic refusal of missing or tint-mismatched references.
+func TestMotionResidentSpritesAndBookCache(t *testing.T) {
+	host := newTestHostLayer(t)
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
+	sprite := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for i := range sprite.Pix {
+		sprite.Pix[i] = 0xff
+	}
+	frames := make([]*image.RGBA, 4)
+	for i := range frames {
+		f := image.NewRGBA(image.Rect(0, 0, 4, 4))
+		for j := range f.Pix {
+			f.Pix[j] = byte(40 * (i + 1))
+		}
+		frames[i] = f
+	}
+
+	var m motionManager
+	defer m.clearLocked()
+
+	// Nothing resident initially.
+	if m.hasSprite(0, 0) || m.hasSprite(1, 0) || m.hasSprite(0, 1) || m.hasSprite(10, 1) {
+		t.Fatal("fresh manager reported resident sprite")
+	}
+
+	// Missing resident sprite and flipbook refs are refused without modifying pending.
+	spriteRef := graphicsdriver.MotionLayer{
+		ID: 1, Frame: image.Rect(0, 0, 16, 16), Scale: 2,
+		Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 10, SpriteVersion: 1},
+	}
+	bookRef := graphicsdriver.MotionLayer{
+		ID: 2, Frame: image.Rect(20, 0, 36, 16), Scale: 2,
+		Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: 20, SpriteVersion: 1},
+		Tracks:  []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionFrame, Values: []float32{0, 4}, Duration: time.Second, Repeat: math.Inf(1)}},
+	}
+	if m.setPending([]graphicsdriver.MotionLayer{spriteRef}, caCurrentMediaTime(), time.Now()) {
+		t.Fatal("missing resident sprite ref was accepted")
+	}
+	if m.setPending([]graphicsdriver.MotionLayer{bookRef}, caCurrentMediaTime(), time.Now()) {
+		t.Fatal("missing resident flipbook ref was accepted")
+	}
+
+	// Upload both sprite and flipbook with CPU pixels.
+	spriteUpload := spriteRef
+	spriteUpload.Content.Sprite = sprite
+	bookUpload := bookRef
+	bookUpload.Content.Frames = frames
+	m.setLayers(t, []graphicsdriver.MotionLayer{spriteUpload, bookUpload})
+	if !m.hasSprite(10, 1) || !m.hasSprite(20, 1) {
+		t.Fatal("uploaded sprite/book not reported resident before apply")
+	}
+	m.applyTo(host)
+	copied, built := m.spritesCopied, m.spritesBuilt
+
+	// Switch to resident refs (nil Sprite / nil Frames) while still active: drops CPU sprite
+	// copy from pending and reuses GPU IOSurfaces with zero copies or rebuilds.
+	m.setLayers(t, []graphicsdriver.MotionLayer{spriteRef, bookRef})
+	if m.pending[0].sprite != nil || m.pending[0].surface == 0 {
+		t.Errorf("resident sprite ref did not switch to GPU-only surface: sprite=%v surface=%#x", m.pending[0].sprite, m.pending[0].surface)
+	}
+	m.applyTo(host)
+	if m.spritesCopied != copied || m.spritesBuilt != built {
+		t.Errorf("resident refs rebuilt sprites: copied +%d built +%d", m.spritesCopied-copied, m.spritesBuilt-built)
+	}
+
+	// Simulate brief cover/offscreen transition: clear all layers. Both remain in GPU caches!
+	m.setLayers(t, nil)
+	m.applyTo(host)
+	if !m.hasSprite(10, 1) || !m.hasSprite(20, 1) {
+		t.Fatal("sprite/book lost residency while still in bounded LRU caches")
+	}
+
+	// Re-show using resident refs ONLY (no CPU pixels!).
+	m.setLayers(t, []graphicsdriver.MotionLayer{spriteRef, bookRef})
+	m.applyTo(host)
+	if len(m.slots) != 2 || m.spritesCopied != copied || m.spritesBuilt != built {
+		t.Fatalf("after cover/uncover: slots=%d copied=+%d built=+%d", len(m.slots), m.spritesCopied-copied, m.spritesBuilt-built)
+	}
+
+	// Tint mismatch on resident-only sprite/book must be refused atomically without losing layers.
+	badTintSprite := spriteRef
+	badTintSprite.Content.Color = color.NRGBA{R: 255, A: 255}
+	if m.setPending([]graphicsdriver.MotionLayer{badTintSprite}, caCurrentMediaTime(), time.Now()) {
+		t.Error("resident sprite ref with mismatched tint was accepted")
+	}
+	badTintBook := bookRef
+	badTintBook.Content.Color = color.NRGBA{G: 255, A: 255}
+	if m.setPending([]graphicsdriver.MotionLayer{badTintBook}, caCurrentMediaTime(), time.Now()) {
+		t.Error("resident book ref with mismatched tint was accepted")
+	}
+	if len(m.pending) != 2 {
+		t.Fatalf("failed resident ref calls mutated pending: len=%d, want 2", len(m.pending))
+	}
+
+	// Same-call upload + resident ref: layer 0 uploads (30, 1), layer 1 references (30, 1) with nil.
+	sameCall0 := bookUpload
+	sameCall0.ID = 10
+	sameCall0.Content.SpriteID = 30
+	sameCall1 := bookRef
+	sameCall1.ID = 11
+	sameCall1.Content.SpriteID = 30
+	m.setLayers(t, []graphicsdriver.MotionLayer{sameCall0, sameCall1})
+	if m.pending[0].book == 0 || m.pending[0].book != m.pending[1].book {
+		t.Fatal("same-call resident ref did not share book uploaded by earlier layer")
+	}
+
+	// Test bookCache LRU eviction by count: fill past maxCachedMotionBooks and verify LRU is evicted.
+	m.setLayers(t, nil)
+	m.dropLayersLocked()
+	if m.hasSprite(10, 1) || m.hasSprite(20, 1) || m.hasSprite(30, 1) {
+		t.Fatal("hasSprite = true after setLayers(nil) + dropLayersLocked()")
+	}
+	if len(m.resident) != 0 {
+		t.Fatalf("resident map not empty after drop: %d", len(m.resident))
+	}
+
+	for id := uint64(1); id <= maxCachedMotionBooks; id++ {
+		l := bookUpload
+		l.ID = id
+		l.Content.SpriteID = 1000 + id
+		l.Content.SpriteVersion = 1
+		m.setLayers(t, []graphicsdriver.MotionLayer{l})
+	}
+	// Touch 1001 so 1002 becomes LRU.
+	touch := bookRef
+	touch.ID = 1
+	touch.Content.SpriteID = 1001
+	touch.Content.SpriteVersion = 1
+	m.setLayers(t, []graphicsdriver.MotionLayer{touch})
+	// Insert one more (1000 + maxCachedMotionBooks + 1) to evict 1002.
+	extra := bookUpload
+	extra.ID = 999
+	extra.Content.SpriteID = 1000 + maxCachedMotionBooks + 1
+	extra.Content.SpriteVersion = 1
+	m.setLayers(t, []graphicsdriver.MotionLayer{extra})
+	// Clear pending so only bookCache holds entries.
+	m.setLayers(t, nil)
+	if !m.hasSprite(1001, 1) {
+		t.Error("recently used book 1001 was evicted")
+	}
+	if m.hasSprite(1002, 1) {
+		t.Error("LRU book 1002 still reported resident after eviction")
+	}
+	evictedRef := bookRef
+	evictedRef.Content.SpriteID = 1002
+	if m.setPending([]graphicsdriver.MotionLayer{evictedRef}, caCurrentMediaTime(), time.Now()) {
+		t.Error("evicted book 1002 accepted as resident ref")
+	}
+	if len(m.bookCache) != maxCachedMotionBooks {
+		t.Errorf("bookCache len = %d, want %d", len(m.bookCache), maxCachedMotionBooks)
+	}
+
+	// Test bookCache byte-budget eviction: 1-frame 2046x4094 flipbook produces a 2048x4096
+	// atlas = exact 32 MiB. Two fit in 64 MiB; a third must evict the first.
+	m.dropLayersLocked()
+	bigFrame := image.NewRGBA(image.Rect(0, 0, 2046, 4094))
+	for id := uint64(2001); id <= 2003; id++ {
+		big := graphicsdriver.MotionLayer{
+			ID: id, Frame: image.Rect(0, 0, 32, 32), Scale: 1,
+			Content: graphicsdriver.MotionContent{
+				Kind: graphicsdriver.MotionFrames, SpriteID: id, SpriteVersion: 1,
+				Frames: []*image.RGBA{bigFrame},
+			},
+		}
+		m.setLayers(t, []graphicsdriver.MotionLayer{big})
+	}
+	m.setLayers(t, nil)
+	if m.bookCacheBytes > maxCachedMotionBookBytes {
+		t.Errorf("bookCacheBytes = %d, exceeds budget %d", m.bookCacheBytes, maxCachedMotionBookBytes)
+	}
+	if len(m.bookCache) != 2 {
+		t.Errorf("bookCache len after byte-budget eviction = %d, want 2", len(m.bookCache))
+	}
+	if m.hasSprite(2001, 1) {
+		t.Error("oldest 32 MiB book 2001 still resident after byte-budget eviction")
+	}
+	if !m.hasSprite(2002, 1) || !m.hasSprite(2003, 1) {
+		t.Error("retained 32 MiB books 2002/2003 missing from cache")
 	}
 }

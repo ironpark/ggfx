@@ -429,6 +429,18 @@ func (s *Surface) SetMotionLayers(layers []MotionLayer, commit MotionCommit) boo
 	return s.surface.SetMotionLayers(layers, commit)
 }
 
+// HasMotionSprite reports whether s currently holds a GPU-resident sprite or flip book for
+// (id, version) (both non-zero), so callers may omit CPU pixels (Sprite == nil or
+// len(Frames) == 0) on subsequent SetMotionLayers calls. It reports false when id == 0,
+// version == 0, s does not support resident sprites, or s is disposed. It may be called from
+// any goroutine.
+func (s *Surface) HasMotionSprite(id, version uint64) bool {
+	if s == nil {
+		return false
+	}
+	return s.surface.HasMotionSprite(id, version)
+}
+
 // MotionLayerFromLoop returns the motion layer that shows and moves as lp does, to give with
 // other layers to SetMotionLayers. It reports false for a loop that shows nothing.
 func MotionLayerFromLoop(lp NativeLoop) (MotionLayer, bool) {

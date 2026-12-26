@@ -20,6 +20,12 @@ const Sel = objc.Sel;
 
 /// Most keyed sprites (`sprite_id != 0`) whose images a manager keeps for reuse.
 pub const max_cached_sprites: usize = 32;
+/// Maximum total bytes of cached keyed sprites in `sprite_cache`.
+pub const max_cached_sprite_bytes: u64 = 32 * 1024 * 1024;
+/// Most keyed flip books (`sprite_id != 0`) whose atlases a manager keeps for reuse.
+pub const max_cached_books: usize = 32;
+/// Maximum total bytes of cached keyed flip-book atlases in `book_cache`.
+pub const max_cached_book_bytes: u64 = 64 * 1024 * 1024;
 
 /// How far apart, in seconds, two starts of the same track may be for the one running to go on.
 const begin_tolerance: f64 = 0.004;
@@ -424,9 +430,23 @@ const ContentKey = struct {
     book: usize = 0,
 };
 
+const ResidentKey = struct {
+    id: u64,
+    version: u64,
+};
+
 const CachedSprite = struct {
     key: SpriteKey,
     surface: iosurface.IOSurfaceRef,
+    bytes: u64,
+    used: u64,
+};
+
+const CachedBook = struct {
+    key: SpriteKey,
+    grid: Grid,
+    surface: iosurface.IOSurfaceRef,
+    bytes: u64,
     used: u64,
 };
 
@@ -610,6 +630,13 @@ pub const Manager = struct {
     slot_serial: u64 = 0,
     /// Images of keyed sprites, kept until evicted least recently used first or cleared.
     sprite_cache: std.ArrayList(CachedSprite) = .empty,
+    sprite_cache_bytes: u64 = 0,
+    /// Atlases of keyed flip books, bounded by count and total byte budget, evicted LRU.
+    book_cache: std.ArrayList(CachedBook) = .empty,
+    book_cache_bytes: u64 = 0,
+    /// Refcounted O(1) index of keyed `(sprite_id, sprite_version)` (both non-zero) currently
+    /// held across `pending`, `sprite_cache`, and `book_cache`.
+    resident: std.AutoHashMapUnmanaged(ResidentKey, u32) = .empty,
     sprite_clock: u64 = 0,
 
     // What the manager did so far, for tests.
@@ -732,6 +759,70 @@ pub const Manager = struct {
         return self.record(gpa, layers, .layers);
     }
 
+    /// Whether `(sprite_id, sprite_version)` (both non-zero) is currently held in `pending`,
+    /// `sprite_cache`, or `book_cache`. O(1).
+    pub fn hasSprite(self: *const Manager, sprite_id: u64, sprite_version: u64) bool {
+        if (sprite_id == 0 or sprite_version == 0) return false;
+        return (self.resident.get(.{ .id = sprite_id, .version = sprite_version }) orelse 0) > 0;
+    }
+
+    /// Frame count (> 0) of a resident flip book matching `(sprite_id, sprite_version, color)` in
+    /// `pending` or `book_cache`, or 0 if none is resident.
+    pub fn framesCount(self: *const Manager, sprite_id: u64, sprite_version: u64, color: [4]u8) u32 {
+        if (!self.hasSprite(sprite_id, sprite_version)) return 0;
+        const tint = tintOf(color);
+        for (self.pending) |l| {
+            const s = l.sprite orelse continue;
+            if (s.grid.count != 0 and s.id == sprite_id and s.version == sprite_version and std.mem.eql(u8, &s.color, &tint)) {
+                return s.grid.count;
+            }
+        }
+        var best_used: u64 = 0;
+        var best_count: u32 = 0;
+        for (self.book_cache.items) |e| {
+            if (e.key.sprite_id == sprite_id and e.key.version == sprite_version and std.mem.eql(u8, &e.key.color, &tint)) {
+                if (best_count == 0 or e.used > best_used) {
+                    best_used = e.used;
+                    best_count = e.grid.count;
+                }
+            }
+        }
+        return best_count;
+    }
+
+    fn addResidentAssumeCapacity(self: *Manager, id: u64, version: u64) void {
+        if (id == 0 or version == 0) return;
+        const gop = self.resident.getOrPutAssumeCapacity(.{ .id = id, .version = version });
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+        } else {
+            gop.value_ptr.* = 1;
+        }
+    }
+
+    fn addResident(self: *Manager, gpa: Allocator, id: u64, version: u64) bool {
+        if (id == 0 or version == 0) return true;
+        const gop = self.resident.getOrPut(gpa, .{ .id = id, .version = version }) catch return false;
+        if (gop.found_existing) {
+            gop.value_ptr.* += 1;
+        } else {
+            gop.value_ptr.* = 1;
+        }
+        return true;
+    }
+
+    fn removeResident(self: *Manager, id: u64, version: u64) void {
+        if (id == 0 or version == 0) return;
+        const key: ResidentKey = .{ .id = id, .version = version };
+        if (self.resident.getPtr(key)) |cnt| {
+            if (cnt.* <= 1) {
+                _ = self.resident.remove(key);
+            } else {
+                cnt.* -= 1;
+            }
+        }
+    }
+
     fn record(self: *Manager, gpa: Allocator, layers: []const abi.MotionLayer, from: enum { layers, loops }) Error!void {
         const r = runtime.get() orelse return error.Unsupported;
         self.gpa = gpa;
@@ -775,7 +866,9 @@ pub const Manager = struct {
             switch (content) {
                 abi.motion_content_none, abi.motion_content_rect => {},
                 abi.motion_content_sprite => {
-                    if (src.sprite_width == 0 or src.sprite_height == 0) {
+                    if (src.sprite == null and src.sprite_width == 0 and src.sprite_height == 0 and src.sprite_id != 0 and src.sprite_version != 0) {
+                        sprite = try self.ownResidentSprite(gpa, next[0..made], src);
+                    } else if (src.sprite_width == 0 or src.sprite_height == 0) {
                         // A sprite with no pixels shows nothing.
                         content = abi.motion_content_none;
                     } else {
@@ -783,12 +876,17 @@ pub const Manager = struct {
                     }
                 },
                 abi.motion_content_frames => {
-                    if (src.sprite_stride == 0 or src.sprite_stride > abi.motion_max_frames) return error.InvalidArgument;
-                    if (src.sprite_width == 0 or src.sprite_height == 0) {
-                        // Frames with no pixels show nothing.
-                        content = abi.motion_content_none;
+                    if (src.sprite == null and src.sprite_width == 0 and src.sprite_height == 0 and src.sprite_id != 0 and src.sprite_version != 0) {
+                        if (src.sprite_stride > abi.motion_max_frames) return error.InvalidArgument;
+                        sprite = try self.ownResidentFrames(gpa, next[0..made], src);
                     } else {
-                        sprite = try self.ownFrames(gpa, next[0..made], src);
+                        if (src.sprite_stride == 0 or src.sprite_stride > abi.motion_max_frames) return error.InvalidArgument;
+                        if (src.sprite_width == 0 or src.sprite_height == 0) {
+                            // Frames with no pixels show nothing.
+                            content = abi.motion_content_none;
+                        } else {
+                            sprite = try self.ownFrames(gpa, next[0..made], src);
+                        }
                     }
                 },
                 abi.motion_content_image => return error.Unsupported,
@@ -848,10 +946,81 @@ pub const Manager = struct {
             next[i].tracks = tracks[0..kept];
         }
 
+        // Pre-reserve residency & book cache capacity before committing so commit is infallible.
+        self.resident.ensureUnusedCapacity(gpa, @intCast(next.len * 2)) catch return error.OutOfMemory;
+        self.book_cache.ensureUnusedCapacity(gpa, next.len) catch return error.OutOfMemory;
+
+        for (next) |l| {
+            const s = l.sprite orelse continue;
+            self.addResidentAssumeCapacity(s.id, s.version);
+            if (l.content == abi.motion_content_frames and s.id != 0 and s.surface != null) {
+                const key: SpriteKey = .{
+                    .sprite_id = s.id,
+                    .version = s.version,
+                    .width = s.grid.w,
+                    .height = s.grid.h,
+                    .color = s.color,
+                    .frames = s.grid.count,
+                };
+                self.cacheBookSurfaceAssumeCapacity(key, s.grid, s.surface);
+            } else if (l.content == abi.motion_content_sprite and s.id != 0 and s.surface != null) {
+                const key: SpriteKey = .{
+                    .sprite_id = s.id,
+                    .version = s.version,
+                    .width = s.width,
+                    .height = s.height,
+                    .color = s.color,
+                };
+                self.touchSpriteCache(key);
+            }
+        }
+
         self.releasePending(gpa);
         self.pending = next;
         self.pending_arena = arena;
         self.dirty = true;
+    }
+
+    /// Resolves a resident keyed `motion_content_sprite` (`sprite == null`, `width == 0`,
+    /// `height == 0`) from `sprite_cache` (dropping CPU copies once cached) or pending layers.
+    fn ownResidentSprite(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+        const tint = tintOf(src.color);
+        var best: ?*const CachedSprite = null;
+        for (self.sprite_cache.items) |*e| {
+            if (e.key.sprite_id == src.sprite_id and e.key.version == src.sprite_version and e.key.frames == 0 and std.mem.eql(u8, &e.key.color, &tint) and e.surface != null) {
+                if (best == null or e.used > best.?.used) best = e;
+            }
+        }
+        if (best) |e| {
+            const surf = cf.retain(e.surface) orelse return error.OutOfMemory;
+            const s = gpa.create(Sprite) catch {
+                cf.release(surf);
+                return error.OutOfMemory;
+            };
+            s.* = .{
+                .id = e.key.sprite_id,
+                .version = e.key.version,
+                .width = e.key.width,
+                .height = e.key.height,
+                .sum = 0,
+                .pix = &.{},
+                .refs = 1,
+                .surface = surf,
+                .color = e.key.color,
+            };
+            return s;
+        }
+        for ([_][]const Layer{ next, self.pending }) |list| {
+            for (list) |l| {
+                const s = l.sprite orelse continue;
+                if (s.grid.count != 0 or s.id != src.sprite_id or s.version != src.sprite_version) continue;
+                if (s.pix.len > 0 or (s.surface != null and std.mem.eql(u8, &s.color, &tint))) {
+                    s.refs += 1;
+                    return s;
+                }
+            }
+        }
+        return error.UnknownHandle;
     }
 
     /// Returns a referenced copy of `src`'s sprite, sharing the copy a layer in `next` or one
@@ -861,6 +1030,7 @@ pub const Manager = struct {
         const w = src.sprite_width;
         const h = src.sprite_height;
         const keyed = src.sprite_id != 0;
+        const tint = tintOf(src.color);
         const row: usize = @as(usize, w) * 4;
         const pixels: ?[*]const u8 = if (src.sprite_stride >= @as(u64, w) * 4) src.sprite else null;
         var sum: u64 = 0;
@@ -868,13 +1038,38 @@ pub const Manager = struct {
             sum = spriteSum(pixels orelse return error.InvalidArgument, row, h, src.sprite_stride);
             self.sprites_hashed += 1;
         }
+        if (keyed and pixels == null) {
+            for (self.sprite_cache.items) |*e| {
+                if (e.key.sprite_id == src.sprite_id and e.key.version == src.sprite_version and e.key.width == w and e.key.height == h and e.key.frames == 0 and std.mem.eql(u8, &e.key.color, &tint) and e.surface != null) {
+                    const surf = cf.retain(e.surface) orelse return error.OutOfMemory;
+                    const s = gpa.create(Sprite) catch {
+                        cf.release(surf);
+                        return error.OutOfMemory;
+                    };
+                    s.* = .{
+                        .id = e.key.sprite_id,
+                        .version = e.key.version,
+                        .width = e.key.width,
+                        .height = e.key.height,
+                        .sum = 0,
+                        .pix = &.{},
+                        .refs = 1,
+                        .surface = surf,
+                        .color = e.key.color,
+                    };
+                    return s;
+                }
+            }
+        }
         for ([_][]const Layer{ next, self.pending }) |list| {
             for (list) |l| {
                 const s = l.sprite orelse continue;
                 if (s.grid.count != 0 or s.id != src.sprite_id or s.width != w or s.height != h) continue;
                 if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
-                    s.refs += 1;
-                    return s;
+                    if (s.pix.len > 0 or (s.surface != null and std.mem.eql(u8, &s.color, &tint))) {
+                        s.refs += 1;
+                        return s;
+                    }
                 }
             }
         }
@@ -892,10 +1087,54 @@ pub const Manager = struct {
         return s;
     }
 
-    /// Returns the referenced flip book of `src`'s frames, sharing the one a layer in `next` or
-    /// one still pending already holds: of the same name for keyed frames, whose pixels are then
-    /// not read, or of the same pixels. A book is the one image of its frames in the layer's
-    /// color, as an IOSurface: what its layers show is all that is kept of it.
+    /// Resolves a resident keyed `motion_content_frames` (`sprite == null`, `width == 0`,
+    /// `height == 0`) from pending layers or `book_cache`.
+    fn ownResidentFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+        const tint = tintOf(src.color);
+        const want_count = src.sprite_stride;
+        for ([_][]const Layer{ next, self.pending }) |list| {
+            for (list) |l| {
+                const s = l.sprite orelse continue;
+                if (s.grid.count == 0 or s.id != src.sprite_id or s.version != src.sprite_version or !std.mem.eql(u8, &s.color, &tint)) continue;
+                if (want_count != 0 and s.grid.count != want_count) continue;
+                s.refs += 1;
+                return s;
+            }
+        }
+        var best: ?*const CachedBook = null;
+        for (self.book_cache.items) |*e| {
+            if (e.key.sprite_id == src.sprite_id and e.key.version == src.sprite_version and std.mem.eql(u8, &e.key.color, &tint) and e.surface != null) {
+                if (want_count != 0 and e.grid.count != want_count) continue;
+                if (best == null or e.used > best.?.used) best = e;
+            }
+        }
+        if (best) |e| {
+            const surf = cf.retain(e.surface) orelse return error.OutOfMemory;
+            const s = gpa.create(Sprite) catch {
+                cf.release(surf);
+                return error.OutOfMemory;
+            };
+            s.* = .{
+                .id = e.key.sprite_id,
+                .version = e.key.version,
+                .width = e.grid.width(),
+                .height = e.grid.height(),
+                .sum = 0,
+                .pix = &.{},
+                .refs = 1,
+                .grid = e.grid,
+                .surface = surf,
+                .color = e.key.color,
+            };
+            return s;
+        }
+        return error.UnknownHandle;
+    }
+
+    /// Returns the referenced flip book of `src`'s frames, sharing the one a layer in `next`,
+    /// `self.pending`, or `self.book_cache` already holds: of the same name for keyed frames,
+    /// whose pixels are then not read, or of the same pixels. A book is the one image of its
+    /// frames in the layer's color, as an IOSurface: what its layers show is all that is kept of it.
     fn ownFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
         const w = src.sprite_width;
         const h = src.sprite_height;
@@ -929,6 +1168,37 @@ pub const Manager = struct {
                     s.refs += 1;
                     return s;
                 }
+            }
+        }
+        if (keyed) {
+            const key: SpriteKey = .{
+                .sprite_id = src.sprite_id,
+                .version = src.sprite_version,
+                .width = grid.w,
+                .height = grid.h,
+                .color = tint,
+                .frames = grid.count,
+            };
+            for (self.book_cache.items) |*e| {
+                if (!std.meta.eql(e.key, key) or e.surface == null) continue;
+                const surf = cf.retain(e.surface) orelse return error.OutOfMemory;
+                const s = gpa.create(Sprite) catch {
+                    cf.release(surf);
+                    return error.OutOfMemory;
+                };
+                s.* = .{
+                    .id = src.sprite_id,
+                    .version = src.sprite_version,
+                    .width = grid.width(),
+                    .height = grid.height(),
+                    .sum = 0,
+                    .pix = &.{},
+                    .refs = 1,
+                    .grid = grid,
+                    .surface = surf,
+                    .color = tint,
+                };
+                return s;
             }
         }
         const from = frames orelse return error.InvalidArgument;
@@ -979,7 +1249,10 @@ pub const Manager = struct {
 
     fn releasePending(self: *Manager, gpa: Allocator) void {
         for (self.pending) |l| {
-            if (l.sprite) |s| s.unref(gpa);
+            if (l.sprite) |s| {
+                self.removeResident(s.id, s.version);
+                s.unref(gpa);
+            }
         }
         self.pending = &.{};
         if (self.pending_arena) |*arena| arena.deinit();
@@ -988,7 +1261,7 @@ pub const Manager = struct {
 
     /// Whether layers, cached images or a color space are held.
     pub fn hasLayers(self: *const Manager) bool {
-        return self.slots.items.len != 0 or self.root != null or self.sprite_cache.items.len != 0 or self.cg_space != null;
+        return self.slots.items.len != 0 or self.root != null or self.sprite_cache.items.len != 0 or self.book_cache.items.len != 0 or self.cg_space != null;
     }
 
     /// Forgets the pending layers and tears down every layer and cached sprite, for a swap
@@ -1002,6 +1275,12 @@ pub const Manager = struct {
         self.slots = .empty;
         self.sprite_cache.deinit(gpa);
         self.sprite_cache = .empty;
+        self.sprite_cache_bytes = 0;
+        self.book_cache.deinit(gpa);
+        self.book_cache = .empty;
+        self.book_cache_bytes = 0;
+        self.resident.deinit(gpa);
+        self.resident = .empty;
     }
 
     /// Tears down every layer and cached sprite, for a swap chain whose window is no longer
@@ -1028,12 +1307,86 @@ pub const Manager = struct {
             objc.release(self.root);
             self.root = null;
         }
-        for (self.sprite_cache.items) |e| cf.release(e.surface);
+        for (self.sprite_cache.items) |e| {
+            self.removeResident(e.key.sprite_id, e.key.version);
+            cf.release(e.surface);
+        }
         self.sprite_cache.clearRetainingCapacity();
+        self.sprite_cache_bytes = 0;
+        for (self.book_cache.items) |e| {
+            self.removeResident(e.key.sprite_id, e.key.version);
+            cf.release(e.surface);
+        }
+        self.book_cache.clearRetainingCapacity();
+        self.book_cache_bytes = 0;
         if (self.cg_space) |cs| {
             cf.releaseCGColorSpace(cs);
             self.cg_space = null;
         }
+    }
+
+    fn touchSpriteCache(self: *Manager, key: SpriteKey) void {
+        for (self.sprite_cache.items) |*e| {
+            if (!std.meta.eql(e.key, key)) continue;
+            self.sprite_clock += 1;
+            e.used = self.sprite_clock;
+            return;
+        }
+    }
+
+    fn cacheSpriteSurface(self: *Manager, gpa: Allocator, key: SpriteKey, surface: iosurface.IOSurfaceRef) void {
+        if (key.sprite_id == 0 or surface == null) return;
+        const cff = cf.ensureLoaded() orelse return;
+        for (self.sprite_cache.items) |*e| {
+            if (!std.meta.eql(e.key, key)) continue;
+            self.sprite_clock += 1;
+            e.used = self.sprite_clock;
+            return;
+        }
+        const bytes: u64 = @as(u64, key.width) * @as(u64, key.height) * 4;
+        if (bytes > max_cached_sprite_bytes) return;
+        while (self.sprite_cache.items.len >= max_cached_sprites or (self.sprite_cache.items.len > 0 and self.sprite_cache_bytes + bytes > max_cached_sprite_bytes)) {
+            self.evictLeastRecentlyUsed();
+        }
+        self.resident.ensureUnusedCapacity(gpa, 1) catch return;
+        self.sprite_clock += 1;
+        self.sprite_cache.append(gpa, .{ .key = key, .surface = surface, .bytes = bytes, .used = self.sprite_clock }) catch return;
+        _ = cff.cf_retain(surface);
+        self.sprite_cache_bytes += bytes;
+        self.addResidentAssumeCapacity(key.sprite_id, key.version);
+    }
+
+    fn cacheBookSurfaceAssumeCapacity(self: *Manager, key: SpriteKey, grid: Grid, surface: iosurface.IOSurfaceRef) void {
+        if (key.sprite_id == 0 or surface == null) return;
+        const cff = cf.ensureLoaded() orelse return;
+        for (self.book_cache.items) |*e| {
+            if (!std.meta.eql(e.key, key)) continue;
+            self.sprite_clock += 1;
+            e.used = self.sprite_clock;
+            if (e.surface != surface) {
+                _ = cff.cf_retain(surface);
+                cf.release(e.surface);
+                e.surface = surface;
+            }
+            return;
+        }
+        const bytes: u64 = @as(u64, grid.width()) * @as(u64, grid.height()) * 4;
+        if (bytes > max_cached_book_bytes) return;
+        while (self.book_cache.items.len >= max_cached_books or (self.book_cache.items.len > 0 and self.book_cache_bytes + bytes > max_cached_book_bytes)) {
+            self.evictLeastRecentlyUsedBook();
+        }
+        self.sprite_clock += 1;
+        _ = cff.cf_retain(surface);
+        self.book_cache.appendAssumeCapacity(.{ .key = key, .grid = grid, .surface = surface, .bytes = bytes, .used = self.sprite_clock });
+        self.book_cache_bytes += bytes;
+        self.addResidentAssumeCapacity(key.sprite_id, key.version);
+    }
+
+    fn cacheBookSurface(self: *Manager, gpa: Allocator, key: SpriteKey, grid: Grid, surface: iosurface.IOSurfaceRef) void {
+        if (key.sprite_id == 0 or surface == null) return;
+        self.resident.ensureUnusedCapacity(gpa, 1) catch return;
+        self.book_cache.ensureUnusedCapacity(gpa, 1) catch return;
+        self.cacheBookSurfaceAssumeCapacity(key, grid, surface);
     }
 
     /// Returns a +1 IOSurface of `sprite` multiplied by `key.color`, from the cache when the
@@ -1051,11 +1404,20 @@ pub const Manager = struct {
         const surface = tintedSurface(sprite.pix, sprite.width, sprite.height, key.color, color_space) orelse return null;
         self.sprites_built += 1;
         if (key.sprite_id != 0) {
-            if (self.sprite_cache.items.len >= max_cached_sprites) self.evictLeastRecentlyUsed();
-            self.sprite_clock += 1;
-            if (self.sprite_cache.append(gpa, .{ .key = key, .surface = surface, .used = self.sprite_clock })) |_| {
-                _ = cff.cf_retain(surface);
-            } else |_| {}
+            const bytes: u64 = @as(u64, key.width) * @as(u64, key.height) * 4;
+            if (bytes <= max_cached_sprite_bytes) {
+                while (self.sprite_cache.items.len >= max_cached_sprites or (self.sprite_cache.items.len > 0 and self.sprite_cache_bytes + bytes > max_cached_sprite_bytes)) {
+                    self.evictLeastRecentlyUsed();
+                }
+                if (self.resident.ensureUnusedCapacity(gpa, 1)) |_| {
+                    self.sprite_clock += 1;
+                    if (self.sprite_cache.append(gpa, .{ .key = key, .surface = surface, .bytes = bytes, .used = self.sprite_clock })) |_| {
+                        _ = cff.cf_retain(surface);
+                        self.sprite_cache_bytes += bytes;
+                        self.addResidentAssumeCapacity(key.sprite_id, key.version);
+                    } else |_| {}
+                } else |_| {}
+            }
         }
         return surface;
     }
@@ -1068,8 +1430,26 @@ pub const Manager = struct {
         for (self.sprite_cache.items, 0..) |e, i| {
             if (e.used < self.sprite_cache.items[oldest].used) oldest = i;
         }
-        cf.release(self.sprite_cache.items[oldest].surface);
+        const evicted = self.sprite_cache.items[oldest];
+        self.sprite_cache_bytes -= evicted.bytes;
+        self.removeResident(evicted.key.sprite_id, evicted.key.version);
+        cf.release(evicted.surface);
         _ = self.sprite_cache.swapRemove(oldest);
+    }
+
+    /// Releases the least recently used cached flip-book atlas. A layer showing it keeps its own
+    /// reference.
+    fn evictLeastRecentlyUsedBook(self: *Manager) void {
+        if (self.book_cache.items.len == 0) return;
+        var oldest: usize = 0;
+        for (self.book_cache.items, 0..) |e, i| {
+            if (e.used < self.book_cache.items[oldest].used) oldest = i;
+        }
+        const evicted = self.book_cache.items[oldest];
+        self.book_cache_bytes -= evicted.bytes;
+        self.removeResident(evicted.key.sprite_id, evicted.key.version);
+        cf.release(evicted.surface);
+        _ = self.book_cache.swapRemove(oldest);
     }
 
     fn findSlot(self: *Manager, id: u64) ?*Slot {
@@ -1283,14 +1663,23 @@ pub const Manager = struct {
                 const set_contents = objc.get().sels.setContents;
                 switch (l.content) {
                     abi.motion_content_frames => {
-                        const surface = l.sprite.?.surface;
+                        const sp = l.sprite.?;
+                        const surface = sp.surface;
                         iosurface.setColorSpace(surface, color_space);
+                        if (sp.id != 0) {
+                            self.cacheBookSurface(gpa, ck.sprite, sp.grid, surface);
+                        }
                         msg(void, s.content_layer, r.setBackgroundColor, .{@as(CGColorRef, null)});
                         msg(void, s.content_layer, r.setCornerRadius, .{@as(f64, 0)});
                         msg(void, s.content_layer, set_contents, .{@as(?*anyopaque, surface)});
                     },
                     abi.motion_content_sprite => {
-                        const surface = self.surfaceForSprite(gpa, ck.sprite, l.sprite.?, color_space);
+                        const sp = l.sprite.?;
+                        const surface = if (sp.surface != null) blk: {
+                            iosurface.setColorSpace(sp.surface, color_space);
+                            self.cacheSpriteSurface(gpa, ck.sprite, sp.surface);
+                            break :blk cf.retain(sp.surface);
+                        } else self.surfaceForSprite(gpa, ck.sprite, sp, color_space);
                         msg(void, s.content_layer, r.setBackgroundColor, .{@as(CGColorRef, null)});
                         msg(void, s.content_layer, r.setCornerRadius, .{@as(f64, 0)});
                         msg(void, s.content_layer, set_contents, .{@as(?*anyopaque, surface)});
@@ -2322,8 +2711,7 @@ test "a flip book's frames are kept in one image, and its layer shows the part a
     testApply(&m, host);
     try expectRect((Grid{}).rect(0), contentsRectOf(r, m.slots.items[0].content_layer));
     try std.testing.expect(msg(Id, m.slots.items[0].content_layer, r.animationForKey, .{r.anim_keys[abi.motion_frame]}) == null);
-    // A sprite named as a flip book, and as large as the book's one image, is not that image,
-    // nor is the book then the sprite.
+    // A sprite named as a flip book, and as large as the book's one image, is not that image.
     try m.setPending(gpa, &.{layer});
     var named_alike = sprite;
     var image_sized: [8 * 60]u8 = @splat(0x55);
@@ -2335,8 +2723,19 @@ test "a flip book's frames are kept in one image, and its layer shows the part a
     try m.setPending(gpa, &.{named_alike});
     try std.testing.expectEqual(copied_before + 1, m.sprites_copied);
     try std.testing.expect(m.pending[0].sprite.?.grid.count == 0);
+    // The previously cached flip book is reused from book_cache when it returns.
     try m.setPending(gpa, &.{layer});
-    try std.testing.expectEqual(copied_before + 2, m.sprites_copied);
+    try std.testing.expectEqual(copied_before + 1, m.sprites_copied);
+    try std.testing.expect(m.pending[0].sprite.?.grid.count == n);
+    // And a flip book named as a sprite that was never uploaded as a book is not the sprite.
+    var sprite_only = named_alike;
+    sprite_only.sprite_version = 99;
+    try m.setPending(gpa, &.{sprite_only});
+    const copied_sprite_only = m.sprites_copied;
+    var book_named_as_sprite = layer;
+    book_named_as_sprite.sprite_version = 99;
+    try m.setPending(gpa, &.{book_named_as_sprite});
+    try std.testing.expectEqual(copied_sprite_only + 1, m.sprites_copied);
     try std.testing.expect(m.pending[0].sprite.?.grid.count == n);
 
     // Frames of another size lie otherwise in their image: the same track is then another
@@ -2458,7 +2857,8 @@ test "a flip book's frames are kept in one image, and its layer shows the part a
         try std.testing.expectEqual(@as(u32, 2 * h), m.pending[0].sprite.?.grid.h);
     }
 
-    // A book is held by the pending layers that show it, and let go with the last of them.
+    // A keyed book is held by its pending Sprite plus once by book_cache until dropped or
+    // cleared; an unkeyed book is never cached and is released with its last pending layer.
     {
         var cf_lib = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation") catch return error.SkipZigTest;
         const retainCount = cf_lib.lookup(*const fn (?*const anyopaque) callconv(.c) isize, "CFGetRetainCount").?;
@@ -2471,14 +2871,33 @@ test "a flip book's frames are kept in one image, and its layer shows the part a
         try std.testing.expect(fresh.pending[1].sprite.? == held);
         try std.testing.expectEqual(@as(u32, 2), held.refs);
         const surface = held.surface;
-        try std.testing.expectEqual(@as(isize, 1), retainCount(surface));
+        // 1 held by `Sprite` + 1 held by `book_cache` = 2.
+        try std.testing.expectEqual(@as(isize, 2), retainCount(surface));
         // Another reference keeps the image to look at when the layers are gone.
         _ = cf.ensureLoaded().?.cf_retain(surface);
         defer cf.release(surface);
         try fresh.setPending(gpa, &.{layer});
-        try std.testing.expectEqual(@as(isize, 2), retainCount(surface));
+        try std.testing.expectEqual(@as(isize, 3), retainCount(surface));
         try fresh.setPending(gpa, &.{});
+        try std.testing.expectEqual(@as(isize, 2), retainCount(surface));
+        try std.testing.expect(fresh.hasSprite(layer.sprite_id, layer.sprite_version));
+        fresh.dropLayers();
         try std.testing.expectEqual(@as(isize, 1), retainCount(surface));
+        try std.testing.expect(!fresh.hasSprite(layer.sprite_id, layer.sprite_version));
+
+        // Unkeyed books are not cached in book_cache.
+        var unkeyed1 = layer;
+        unkeyed1.sprite_id = 0;
+        unkeyed1.sprite_version = 0;
+        var unkeyed2 = unkeyed1;
+        unkeyed2.id = 2;
+        try fresh.setPending(gpa, &.{ unkeyed1, unkeyed2 });
+        const usurf = fresh.pending[0].sprite.?.surface;
+        try std.testing.expectEqual(@as(isize, 1), retainCount(usurf));
+        _ = cf.ensureLoaded().?.cf_retain(usurf);
+        defer cf.release(usurf);
+        try fresh.setPending(gpa, &.{});
+        try std.testing.expectEqual(@as(isize, 1), retainCount(usurf));
     }
 
     // Frames of no size show nothing, and their track is not kept: the turn is.
@@ -2932,7 +3351,7 @@ test "a surface on the swap chain takes loops, one on a CAMetalLayer or disposed
             try std.testing.expectError(error.Unsupported, be.surfaceSetLoops(surface, &loops));
         }
         const layers = [_]abi.MotionLayer{testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 }, &.{})};
-        try std.testing.expectEqual(if (chained) abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames | abi.motion_caps_clip_fade else @as(u32, 0), be.surfaceMotionCaps(surface));
+        try std.testing.expectEqual(if (chained) abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames | abi.motion_caps_clip_fade | abi.motion_caps_resident_sprites else @as(u32, 0), be.surfaceMotionCaps(surface));
         if (chained) {
             try be.surfaceSetMotionLayers(surface, &layers, true);
             try be.surfaceSetMotionLayers(surface, &layers, false);
@@ -2943,11 +3362,161 @@ test "a surface on the swap chain takes loops, one on a CAMetalLayer or disposed
         try std.testing.expectError(error.Unsupported, be.surfaceSetLoops(surface + 1, &loops));
         try std.testing.expectEqual(@as(u32, 0), be.surfaceMotionCaps(surface + 1));
         try std.testing.expectError(error.Unsupported, be.surfaceSetMotionLayers(surface + 1, &layers, true));
+        try std.testing.expect(!be.surfaceHasMotionSprite(surface, 1, 1));
+        try std.testing.expectEqual(@as(u32, 0), be.surfaceMotionFramesCount(surface, 1, 1, .{ 0, 0, 0, 0 }));
 
         try be.disposeSurface(surface);
         try std.testing.expect(!be.surfaceSupportsLoops(surface));
         try std.testing.expectError(error.Unsupported, be.surfaceSetLoops(surface, &loops));
         try std.testing.expectEqual(@as(u32, 0), be.surfaceMotionCaps(surface));
         try std.testing.expectError(error.Unsupported, be.surfaceSetMotionLayers(surface, &layers, true));
+        try std.testing.expect(!be.surfaceHasMotionSprite(surface, 1, 1));
     }
+}
+
+test "resident sprites and flip books work without CPU pixels and track LRU eviction and drop" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    var m: Manager = .{};
+    defer m.clear();
+
+    try std.testing.expect(!m.hasSprite(0, 0));
+    try std.testing.expect(!m.hasSprite(10, 0));
+    try std.testing.expect(!m.hasSprite(0, 1));
+    try std.testing.expect(!m.hasSprite(10, 1));
+
+    var pix: [64]u8 = @splat(255);
+    var frame_pix: [4][16]u8 = undefined;
+    var frames: [4]abi.MotionFrame = undefined;
+    for (&frame_pix, &frames, 0..) |*fp, *fr, i| {
+        @memset(fp, @intCast(50 * (i + 1)));
+        fr.* = .{ .pixels = fp, .stride = 8, .reserved = 0 };
+    }
+
+    var sprite_ref = testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 8, .y1 = 8 }, &.{});
+    sprite_ref.content = abi.motion_content_sprite;
+    sprite_ref.color = .{ 0, 0, 0, 0 };
+    sprite_ref.sprite_id = 10;
+    sprite_ref.sprite_version = 1;
+
+    var book_ref = testLayer(2, 0, .{ .x0 = 10, .y0 = 0, .x1 = 18, .y1 = 8 }, &.{});
+    book_ref.content = abi.motion_content_frames;
+    book_ref.color = .{ 0, 0, 0, 0 };
+    book_ref.sprite_id = 20;
+    book_ref.sprite_version = 1;
+
+    // Missing resident refs fail cleanly.
+    try std.testing.expectError(error.UnknownHandle, m.setPending(gpa, &.{sprite_ref}));
+    try std.testing.expectError(error.UnknownHandle, m.setPending(gpa, &.{book_ref}));
+
+    // Upload both with pixels.
+    var sprite_upload = sprite_ref;
+    sprite_upload.sprite = &pix;
+    sprite_upload.sprite_width = 4;
+    sprite_upload.sprite_height = 4;
+    sprite_upload.sprite_stride = 16;
+
+    var book_upload = book_ref;
+    book_upload.sprite = @ptrCast(&frames);
+    book_upload.sprite_width = 2;
+    book_upload.sprite_height = 2;
+    book_upload.sprite_stride = 4;
+
+    try m.setPending(gpa, &.{ sprite_upload, book_upload });
+    try std.testing.expect(m.hasSprite(10, 1));
+    try std.testing.expect(m.hasSprite(20, 1));
+    try std.testing.expectEqual(@as(u32, 4), m.framesCount(20, 1, .{ 0, 0, 0, 0 }));
+    try std.testing.expectEqual(@as(u32, 4), m.framesCount(20, 1, .{ 255, 255, 255, 255 }));
+    try std.testing.expectEqual(@as(u32, 0), m.framesCount(20, 1, .{ 255, 0, 0, 255 }));
+    testApply(&m, host);
+    const copied = m.sprites_copied;
+    const built = m.sprites_built;
+
+    // Clear layers -> both stay resident in sprite_cache / book_cache.
+    try m.setPending(gpa, &.{});
+    testApply(&m, host);
+    try std.testing.expect(m.hasSprite(10, 1));
+    try std.testing.expect(m.hasSprite(20, 1));
+    try std.testing.expectEqual(@as(u32, 4), m.framesCount(20, 1, .{ 0, 0, 0, 0 }));
+
+    // Re-show using resident refs only (sprite == null, width == 0, height == 0).
+    var book_ref_checked = book_ref;
+    book_ref_checked.sprite_stride = 4;
+    try m.setPending(gpa, &.{ sprite_ref, book_ref_checked });
+    try std.testing.expectEqual(@as(usize, 0), m.pending[0].sprite.?.pix.len);
+    try std.testing.expect(m.pending[0].sprite.?.surface != null);
+    testApply(&m, host);
+    try std.testing.expectEqual(copied, m.sprites_copied);
+    try std.testing.expectEqual(built, m.sprites_built);
+
+    // Wrong expected frame count or mismatched tint is rejected atomically.
+    var bad_count = book_ref;
+    bad_count.sprite_stride = 5;
+    try std.testing.expectError(error.UnknownHandle, m.setPending(gpa, &.{bad_count}));
+    var bad_tint = sprite_ref;
+    bad_tint.color = .{ 255, 0, 0, 255 };
+    try std.testing.expectError(error.UnknownHandle, m.setPending(gpa, &.{bad_tint}));
+    try std.testing.expectEqual(@as(usize, 2), m.pending.len);
+
+    // Clear pending and dropLayers -> caches cleared, residency becomes false.
+    try m.setPending(gpa, &.{});
+    m.dropLayers();
+    try std.testing.expect(!m.hasSprite(10, 1));
+    try std.testing.expect(!m.hasSprite(20, 1));
+    try std.testing.expectEqual(@as(u32, 0), m.framesCount(20, 1, .{ 0, 0, 0, 0 }));
+    try std.testing.expectEqual(@as(u32, 0), m.resident.count());
+
+    // Book LRU eviction by count keeps residency strictly exact.
+    for (1..max_cached_books + 1) |id| {
+        var b = book_upload;
+        b.sprite_id = 1000 + id;
+        b.sprite_version = 1;
+        try m.setPending(gpa, &.{b});
+    }
+    var touch = book_ref;
+    touch.sprite_id = 1001;
+    touch.sprite_version = 1;
+    try m.setPending(gpa, &.{touch});
+    var extra = book_upload;
+    extra.sprite_id = 1000 + max_cached_books + 1;
+    extra.sprite_version = 1;
+    try m.setPending(gpa, &.{extra});
+    try m.setPending(gpa, &.{});
+    try std.testing.expectEqual(max_cached_books, m.book_cache.items.len);
+    try std.testing.expect(m.hasSprite(1001, 1));
+    try std.testing.expect(!m.hasSprite(1002, 1));
+    var evicted = book_ref;
+    evicted.sprite_id = 1002;
+    evicted.sprite_version = 1;
+    try std.testing.expectError(error.UnknownHandle, m.setPending(gpa, &.{evicted}));
+
+    // Book LRU byte-budget eviction: 1-frame 2046x4094 -> 2048x4096 atlas = 32 MiB exact.
+    // Two fit in 64 MiB; a third must evict the first and keep total bytes <= budget.
+    m.dropLayers();
+    const big_w: u32 = 2046;
+    const big_h: u32 = 4094;
+    const big_pix = try gpa.alloc(u8, @as(usize, big_w) * @as(usize, big_h) * 4);
+    defer gpa.free(big_pix);
+    @memset(big_pix, 0x20);
+    const big_frames = [_]abi.MotionFrame{.{ .pixels = big_pix.ptr, .stride = big_w * 4, .reserved = 0 }};
+    for (2001..2004) |id| {
+        var b = book_upload;
+        b.sprite_id = id;
+        b.sprite_version = 1;
+        b.sprite = @ptrCast(&big_frames);
+        b.sprite_width = big_w;
+        b.sprite_height = big_h;
+        b.sprite_stride = 1;
+        try m.setPending(gpa, &.{b});
+    }
+    try m.setPending(gpa, &.{});
+    try std.testing.expect(m.book_cache_bytes <= max_cached_book_bytes);
+    try std.testing.expectEqual(@as(usize, 2), m.book_cache.items.len);
+    try std.testing.expect(!m.hasSprite(2001, 1));
+    try std.testing.expect(m.hasSprite(2002, 1));
+    try std.testing.expect(m.hasSprite(2003, 1));
 }
