@@ -15,13 +15,12 @@
 package tgsi
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 )
 
 // maxDepth is the largest number of nested UIF and BGNLOOP blocks. It bounds the size of the WGSL
-// text and the work of the compilers.
+// text. It does not bound the time of the HLSL compiler, which about doubles for each nested loop.
 const maxDepth = 32
 
 // maxLoopIterations is the budget of loop iterations of one shader invocation. All loops of the
@@ -52,8 +51,8 @@ type blocks struct {
 
 // step applies instruction number i, with opcode op, to the open blocks. It refuses an ELSE or an
 // ENDIF without an open UIF, and an ENDLOOP without an open BGNLOOP. It refuses a block end that does
-// not close the inner block, a second ELSE, and a BRK outside a loop. It also refuses a DDX or a DDY
-// inside a loop, an END with an open block, and a nesting depth above maxDepth.
+// not close the inner block, a second ELSE, and a BRK or a CONT outside a loop. It also refuses a DDX
+// or a DDY inside a loop, an END with an open block, and a nesting depth above maxDepth.
 func (b *blocks) step(i int, op string) error {
 	switch op {
 	case "UIF", "BGNLOOP":
@@ -85,9 +84,9 @@ func (b *blocks) step(i int, op string) error {
 		if op == "ENDLOOP" {
 			b.loops--
 		}
-	case "BRK":
+	case "BRK", "CONT":
 		if b.loops == 0 {
-			return errors.New("BRK is outside a loop")
+			return fmt.Errorf("%s is outside a loop", op)
 		}
 	case "DDX", "DDY":
 		// A derivative reads the values of the other pixels of a 2 x 2 quad. The pixels of a quad can
@@ -175,7 +174,8 @@ func hasLoop(s *Shader) bool {
 
 // flowText writes the statement of a block opcode. UIF reads the 32 bits of x of its source cond,
 // as the TGSI page defines it. Each iteration of a loop ends the loop when the shared counter is at
-// maxLoopIterations, and then adds 1 to the counter. BGNLOOP does not set the counter.
+// maxLoopIterations, and then adds 1 to the counter. BGNLOOP does not set the counter. CONT goes to the
+// start of the loop, so each iteration that it begins counts too.
 func flowText(op, cond string) string {
 	switch op {
 	case "UIF":
@@ -187,6 +187,8 @@ func flowText(op, cond string) string {
 			loopCounter, maxLoopIterations, loopCounter)
 	case "BRK":
 		return "  break;\n"
+	case "CONT":
+		return "  continue;\n"
 	}
 	return "  }\n"
 }

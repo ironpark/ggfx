@@ -1,6 +1,6 @@
 # Recorded virgl streams
 
-This directory holds streams that Mesa sent to a virgl server. The tests of `proto` and `internal/tgsi` read them. A Debian guest recorded them. The `.stream` files are binary.
+This directory holds Mesa streams that the decoder tests replay. A Debian guest recorded them with the recorder in `record/`. The `.stream` files are binary. The `.txt` files hold the output of the triangle program.
 
 ## Files
 
@@ -8,10 +8,13 @@ This directory holds streams that Mesa sent to a virgl server. The tests of `pro
 | :--- | :--- |
 | `clear.stream` | Stream of a run that clears the framebuffer and draws no triangle. |
 | `triangle.stream` | Stream of a run that clears the framebuffer and draws one triangle. |
+| `triangle.txt` | Output of the triangle program over the recorder. |
+| `llvmpipe.txt` | Output of the same program with the llvmpipe driver and no recorder. |
 | `shaders/` | The shader texts of `clear.stream` and `triangle.stream`. |
-| `limited/clear.stream`, `limited/triangle.stream` | The same two runs with the smaller capability set of the decoder. |
-| `limited/texture.stream` | Stream of a run that draws a scene with textures. |
-| `limited/probe.stream` | Stream of a run that changes one field of a sampler or of a sampler view in each step. |
+| `limited/` | Streams that were recorded with the capability set of the decoder, except `probe.stream`. `limited/README.md` describes them. |
+| `record/` | The recorder with its tests, the guest script, the triangle program, and the run script. |
+
+The run script keeps `clear.txt` in its work directory, so `clear.txt` is not in this directory. It shows the clear color at all five points.
 
 ## Record format
 
@@ -35,6 +38,16 @@ A client record holds the 8-byte header (the length word, then the ID word) and 
 | gcc | 4:14.2.0-1 |
 
 The command and object names come from `virgl/ref/virgl_protocol.h`. That header is from Mesa 25.2.8, which is newer than the Mesa 25.0.7 of the guest.
+
+## Command
+
+```text
+RUNGV=<path to rungv> GVX_CACHE_DIR=<layer cache directory> bash virgl/testdata/record/run.sh <destination directory>
+```
+
+The script builds the recorder for linux/amd64. It runs `guest.sh` in `debian:trixie` under `rungv run -net nat`, and the guest records every scene. The script then copies the recordings and the text files of all scenes, except `clear.txt`, to one directory. It fails unless the guest prints `RECORD-OK` as its last line.
+
+Give an empty directory as the destination. Copy only `clear.stream`, `triangle.stream`, `triangle.txt`, and `llvmpipe.txt` from there to this directory. Without a destination, the script copies all files to `virgl/testdata`. The streams of `limited/`, except `probe.stream`, need the variable `CAPS`, so `limited/README.md` has their command.
 
 ## Commands in each stream
 
@@ -134,3 +147,11 @@ DCL TEMP[0..3]
   1: MOV OUT[0].w, IMM[0].xxxx
   2: END
 ```
+
+## Pixels
+
+`triangle.txt` and `llvmpipe.txt` name the renderer, and they hold the same five pixels. The pixel at (2, 2) is `51 102 153 255`, which is the clear color. `triangle.txt` names `virgl`, and `llvmpipe.txt` names `llvmpipe`.
+
+## Second run
+
+A second run of the script gave the same bytes for `clear.stream`, `triangle.stream`, `triangle.txt`, `llvmpipe.txt`, and `clear.txt`.

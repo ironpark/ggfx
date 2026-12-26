@@ -39,6 +39,7 @@ const (
 	maxVertexBuffers   = 16        // vertex buffers of one draw
 	maxVertexStride    = 2048      // bytes between two vertices
 	maxVertexOffset    = 256 << 20 // byte offset of a vertex buffer
+	vertexAlign        = 4         // alignment of each vertex element in its buffer, in bytes
 	maxConstBytes      = 65536     // shader constants, in bytes
 	maxScissorSide     = 8192      // largest scissor corner coordinate
 	minViewportOrigin  = -32768    // smallest viewport X and Y
@@ -214,7 +215,7 @@ type TextureBinding struct {
 type Attribute struct {
 	Slot   int    // shader input slot, 0 to 15
 	Buffer int    // vertex buffer index, 0 to 15
-	Offset int    // byte offset in the vertex, 0 to 2047
+	Offset int    // byte offset in the vertex, 0 to 2047 and a multiple of 4
 	Format Format // a vertex format
 	// Divisor is 0 for data of each vertex. A divisor d from 1 to 65536 reads one value for each d
 	// instances. The attributes of one buffer have one divisor.
@@ -299,11 +300,13 @@ type Viewport struct {
 	MinZ, MaxZ float32 // depth range, 0 to 1 with MinZ at most MaxZ
 }
 
-// VertexBuffer binds a buffer to one vertex buffer index.
+// VertexBuffer binds a buffer to one vertex buffer index. Direct3D 11 leaves the read of an element
+// undefined that is not aligned to the size of its format or to 4 bytes, whichever is less. Each vertex
+// format has at least 4 bytes, so the stride and the offset are multiples of 4.
 type VertexBuffer struct {
 	Buffer Buffer // source buffer, not nil
-	Stride int    // bytes between two vertices, 0 to 2048
-	Offset int    // byte offset of the first vertex, 0 to 256 MiB
+	Stride int    // bytes between two vertices, 0 to 2048 and a multiple of 4
+	Offset int    // byte offset of the first vertex, 0 to 256 MiB and a multiple of 4
 }
 
 // Topology is the kind of primitive that the vertices of a draw form. The zero value is TopologyTriangles.
@@ -321,14 +324,14 @@ type DrawCall struct {
 	Pipeline      Pipeline         // shaders and fixed state, not nil
 	VertexBuffers []VertexBuffer   // at most 16
 	IndexBuffer   Buffer           // nil for a draw without indexes
-	IndexSize     int              // 2 or 4 when IndexBuffer is set
+	IndexSize     int              // 2 or 4 when IndexBuffer is set; the largest index of the size ends a primitive
 	IndexOffset   int              // byte offset of the first index
 	VSConstants   []byte           // multiple of 16, at most 65536 bytes
 	FSConstants   []byte           // multiple of 16, at most 65536 bytes
 	Viewport      Viewport         // viewport of the draw
 	Scissor       image.Rectangle  // scissor in rows of the target
 	First, Count  int              // first vertex and vertex count
-	BaseVertex    int              // added to each index
+	BaseVertex    int              // added to each index; the caller keeps each sum at 0 or above
 	Instances     int              // instances, 0 to 65536; 0 draws one instance, as 1 does
 	Topology      Topology         // primitives that the vertices form
 	VSTextures    []TextureBinding // slot i binds texture i and sampler i of the vertex shader, at most 16
@@ -565,7 +568,7 @@ func (a Attribute) Validate() error {
 	if err := validateRange("Attribute.Buffer", a.Buffer, 0, maxAttributeBuffer); err != nil {
 		return err
 	}
-	if err := validateRange("Attribute.Offset", a.Offset, 0, maxAttributeOffset); err != nil {
+	if err := validateAligned("Attribute.Offset", a.Offset, maxAttributeOffset); err != nil {
 		return err
 	}
 	if !a.Format.Vertex() {
@@ -721,10 +724,22 @@ func (b VertexBuffer) Validate() error {
 	if b.Buffer == nil {
 		return errors.New("gpu3d: VertexBuffer.Buffer is nil")
 	}
-	if err := validateRange("VertexBuffer.Stride", b.Stride, 0, maxVertexStride); err != nil {
+	if err := validateAligned("VertexBuffer.Stride", b.Stride, maxVertexStride); err != nil {
 		return err
 	}
-	return validateRange("VertexBuffer.Offset", b.Offset, 0, maxVertexOffset)
+	return validateAligned("VertexBuffer.Offset", b.Offset, maxVertexOffset)
+}
+
+// validateAligned returns an error when v is outside 0 to largest, or when it is not a multiple of
+// vertexAlign.
+func validateAligned(field string, v, largest int) error {
+	if err := validateRange(field, v, 0, largest); err != nil {
+		return err
+	}
+	if v%vertexAlign != 0 {
+		return fmt.Errorf("gpu3d: %s %d is not a multiple of %d", field, v, vertexAlign)
+	}
+	return nil
 }
 
 // Validate reports whether c is a valid draw. It detects a nil
