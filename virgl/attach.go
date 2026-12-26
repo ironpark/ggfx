@@ -141,6 +141,14 @@ func (v *resourceView) gpuBuffer(handle uint32) (gpu3d.Buffer, error) {
 	return v.fam.table.gpuBuffer(handle)
 }
 
+// bufferData returns the bytes of a buffer resource of the view. The caller must not change them.
+func (v *resourceView) bufferData(handle uint32) ([]byte, error) {
+	if err := v.require(handle); err != nil {
+		return nil, err
+	}
+	return v.fam.table.bufferData(handle)
+}
+
 // colorTexture returns the GPU texture and the record of a color texture resource of the view.
 func (v *resourceView) colorTexture(handle uint32) (gpu3d.Texture, *resource, error) {
 	if err := v.require(handle); err != nil {

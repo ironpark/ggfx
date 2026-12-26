@@ -62,14 +62,6 @@ func sceneIndices() []byte {
 	return b
 }
 
-// putBytes writes data to the transfer x and fails the test on an error.
-func putBytes(t *testing.T, dec *Decoder, x vtest.Transfer, data []byte) {
-	t.Helper()
-	if err := dec.Put(x, data); err != nil {
-		t.Fatalf("put: %v", err)
-	}
-}
-
 // setupScene creates an 8 x 8 BGRA8 target, a vertex buffer, and an index buffer. It binds the
 // state of the scene: a clear to (0, 0, 1, 1), blending with SRC_ALPHA and INV_SRC_ALPHA, a
 // scissor of columns 1 to 6, a viewport of the lower half with a negative y scale, and a constant

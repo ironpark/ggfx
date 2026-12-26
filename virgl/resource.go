@@ -206,6 +206,18 @@ func (t *resourceTable) gpuBuffer(handle uint32) (gpu3d.Buffer, error) {
 	return buf, nil
 }
 
+// bufferData returns the bytes of a buffer resource. The caller must not change them.
+func (t *resourceTable) bufferData(handle uint32) ([]byte, error) {
+	r, err := t.lookup(handle)
+	if err != nil {
+		return nil, err
+	}
+	if r.kind != kindBuffer {
+		return nil, fmt.Errorf("virgl: resource %d: not a buffer", handle)
+	}
+	return r.data, nil
+}
+
 // colorTexture returns the GPU texture and the record of a color texture resource.
 func (t *resourceTable) colorTexture(handle uint32) (gpu3d.Texture, *resource, error) {
 	r, err := t.lookup(handle)

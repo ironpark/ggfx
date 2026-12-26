@@ -137,7 +137,7 @@ func submitDrawState(d *Decoder) error {
 func drawVariants(d *Decoder, first, n int) error {
 	for i := first; i < first+n; i++ {
 		handle := uint32(100 + i)
-		elems := vertexElementsCmd(handle, [4]uint32{uint32(i), 0, 0, proto.FormatR32G32Float},
+		elems := vertexElementsCmd(handle, [4]uint32{uint32(4 * i), 0, 0, proto.FormatR32G32Float},
 			[4]uint32{8, 0, 0, proto.FormatR32G32B32A32Float})
 		if err := d.Submit(flat(elems, bindObjCmd(proto.ObjectVertexElements, handle), plainDraw(3))); err != nil {
 			return err
@@ -189,11 +189,11 @@ func TestFamilyLimitPipelines(t *testing.T) {
 	}
 
 	// A decoder at its own limit flushes its own cache and goes on.
-	if err := drawVariants(decs[0], 900, 1); err != nil {
+	if err := drawVariants(decs[0], 300, 1); err != nil {
 		t.Fatalf("draw of a full decoder: %v", err)
 	}
 	// The flush gave room to the next decoder. Closed decoders give back what they cached.
-	if err := drawVariants(decs[4], 1000, 1); err != nil {
+	if err := drawVariants(decs[4], 400, 1); err != nil {
 		t.Fatalf("draw after the flush: %v", err)
 	}
 	decs[1].Close()

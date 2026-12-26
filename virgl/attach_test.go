@@ -33,6 +33,7 @@ func newAttachFamily(t *testing.T) (root, sib *Decoder, dev *drawDevice) {
 	mustCreateResource(t, root, texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64))
 	mustCreateResource(t, root, bufArgs(2, 96))
 	mustCreateResource(t, root, bufArgs(3, 12))
+	putBytes(t, root, bufBox(3, 0, 12), bytes.Repeat([]byte{1}, 12)) // indexes of 257
 	return root, sib, dev
 }
 

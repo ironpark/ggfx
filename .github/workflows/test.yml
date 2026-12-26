@@ -292,7 +292,7 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           cd virgl
-          env GOARCH=386 go test -shuffle=on -v ./...
+          env GOARCH=386 GGFX_DIRECTX=warp go test -shuffle=on -v ./...
 
   zig-test-and-cross:
     name: Zig test & cross-compile

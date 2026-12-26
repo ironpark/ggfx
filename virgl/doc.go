@@ -57,6 +57,9 @@
 //   - A draw into a depth or stencil surface without a color surface.
 //   - Most formats of vertex attributes. The decoder reads floats, 4 normalized unsigned bytes, and 2 unsigned
 //     shorts that are not normalized. Mesa converts GL_FIXED to floats.
+//   - A stride or an offset of vertex attributes that is not a multiple of 4. Direct3D 11 leaves such a read
+//     undefined.
+//   - An indexed draw where an index plus the index bias is below 0, which Direct3D 11 leaves undefined too.
 //   - The blend factors with the constant color or the constant alpha.
 //   - Two stencil faces with different references or masks.
 //   - A polygon offset together with the depth test.

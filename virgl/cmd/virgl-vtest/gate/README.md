@@ -80,6 +80,8 @@ The decoder refuses or changes the states below. Each limit comes from the code.
 - Cube maps and 3D textures are refused (`virgl/resource.go`). The capability set gives them the size 1, so Mesa answers a larger one with `GL_INVALID_VALUE` (`virgl/caps.go`).
 - A draw with a blend factor of the constant color or the constant alpha is refused (`virgl/internal/d3d11/device3d_draw_windows.go`).
 - A vertex attribute has 1 to 4 floats, 4 normalized unsigned bytes, or 2 unsigned shorts that are not normalized. The decoder refuses each other format. Mesa converts `GL_FIXED` to floats (`virgl/vertex.go`).
+- The stride of a vertex buffer, its offset, and the offset of each attribute are multiples of 4. The decoder refuses each other value, because Direct3D 11 leaves such a read undefined (`virgl/internal/gpu3d/gpu3d.go`).
+- The decoder refuses an indexed draw when an index plus the index bias is below 0 (`virgl/index.go`).
 - A vertex shader has at most 4095 uniform vectors, because the decoder adds one vector of its own. The capability set gives this number, but Mesa reports 4096 (`virgl/tgsi/wgsl.go`).
 - A draw needs a color surface. A framebuffer that has only a depth or stencil surface accepts a clear and refuses a draw (`virgl/draw.go`).
 - A `CONSTANT` input is refused. Direct3D 11 and Mesa pick different vertices for it. Mesa sends such an input, for example, for a varying that the vertex shader copies from a uniform (`virgl/tgsi/link.go`).

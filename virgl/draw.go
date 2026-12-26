@@ -300,6 +300,20 @@ func (d *Decoder) draw(p drawArgs) error {
 	if err != nil || !ok {
 		return err
 	}
+	if p.indexed {
+		idx, err := d.drawIndexes(p)
+		if err != nil {
+			return err
+		}
+		if idx != nil {
+			buf, err := d.wideIndexBuffer(idx)
+			if err != nil {
+				return err
+			}
+			defer buf.Close()
+			call.IndexBuffer, call.IndexSize, call.IndexOffset = buf, wideIndexSize, 0
+		}
+	}
 	if err := d.dev.Draw(call); err != nil {
 		return fmt.Errorf("virgl: draw: %w", err)
 	}
@@ -772,11 +786,14 @@ func (d *Decoder) closePipelines() {
 }
 
 // vertexBuffersOf returns the vertex buffers of a draw. The draw passes the buffers 0 to the highest
-// buffer that an element reads, and each of them needs a binding.
+// buffer that an element reads, and each of them needs a binding. A buffer between them that no element reads
+// has the stride 0 and the offset 0, so its values cannot refuse the draw.
 func (d *Decoder) vertexBuffersOf(sub *subContext, elems []vertexElement) ([]gpu3d.VertexBuffer, error) {
 	n := 0
+	var read uint32 // bit i is set when an element reads buffer i
 	for _, e := range elems {
 		n = max(n, int(e.buffer)+1)
+		read |= 1 << e.buffer
 	}
 	out := make([]gpu3d.VertexBuffer, n)
 	for i := range out {
@@ -788,7 +805,10 @@ func (d *Decoder) vertexBuffersOf(sub *subContext, elems []vertexElement) ([]gpu
 		if err != nil {
 			return nil, err
 		}
-		out[i] = gpu3d.VertexBuffer{Buffer: buf, Stride: int(b.stride), Offset: int(b.offset)}
+		out[i] = gpu3d.VertexBuffer{Buffer: buf}
+		if read&(1<<i) != 0 {
+			out[i].Stride, out[i].Offset = int(b.stride), int(b.offset)
+		}
 	}
 	return out, nil
 }

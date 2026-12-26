@@ -496,7 +496,8 @@ func TestAttributeValidate(t *testing.T) {
 		{name: "buffer largest", edit: func(a *Attribute) { a.Buffer = 15 }},
 		{name: "buffer above largest", edit: func(a *Attribute) { a.Buffer = 16 }, field: "Attribute.Buffer"},
 		{name: "buffer negative", edit: func(a *Attribute) { a.Buffer = -1 }, field: "Attribute.Buffer"},
-		{name: "offset largest", edit: func(a *Attribute) { a.Offset = 2047 }},
+		{name: "offset largest", edit: func(a *Attribute) { a.Offset = 2044 }},
+		{name: "offset not aligned", edit: func(a *Attribute) { a.Offset = 2 }, field: "Attribute.Offset"},
 		{name: "offset above largest", edit: func(a *Attribute) { a.Offset = 2048 }, field: "Attribute.Offset"},
 		{name: "offset negative", edit: func(a *Attribute) { a.Offset = -1 }, field: "Attribute.Offset"},
 		{name: "format r32f", edit: func(a *Attribute) { a.Format = FormatR32F }},
@@ -775,11 +776,13 @@ func TestVertexBufferValidate(t *testing.T) {
 		{name: "buffer nil", edit: func(v *VertexBuffer) { v.Buffer = nil }, field: "VertexBuffer.Buffer"},
 		{name: "stride smallest", edit: func(v *VertexBuffer) { v.Stride = 0 }},
 		{name: "stride largest", edit: func(v *VertexBuffer) { v.Stride = 2048 }},
-		{name: "stride above largest", edit: func(v *VertexBuffer) { v.Stride = 2049 }, field: "VertexBuffer.Stride"},
+		{name: "stride above largest", edit: func(v *VertexBuffer) { v.Stride = 2052 }, field: "VertexBuffer.Stride"},
+		{name: "stride not aligned", edit: func(v *VertexBuffer) { v.Stride = 9 }, field: "VertexBuffer.Stride"},
 		{name: "stride negative", edit: func(v *VertexBuffer) { v.Stride = -1 }, field: "VertexBuffer.Stride"},
 		{name: "offset smallest", edit: func(v *VertexBuffer) { v.Offset = 0 }},
 		{name: "offset largest", edit: func(v *VertexBuffer) { v.Offset = 268435456 }},
-		{name: "offset above largest", edit: func(v *VertexBuffer) { v.Offset = 268435457 }, field: "VertexBuffer.Offset"},
+		{name: "offset above largest", edit: func(v *VertexBuffer) { v.Offset = 268435460 }, field: "VertexBuffer.Offset"},
+		{name: "offset not aligned", edit: func(v *VertexBuffer) { v.Offset = 3 }, field: "VertexBuffer.Offset"},
 		{name: "offset negative", edit: func(v *VertexBuffer) { v.Offset = -1 }, field: "VertexBuffer.Offset"},
 	})
 }
@@ -794,7 +797,7 @@ func TestDrawCallValidate(t *testing.T) {
 		{name: "seventeen vertex buffers", edit: func(c *DrawCall) { c.VertexBuffers = manyVertexBuffers(17) }, field: "DrawCall.VertexBuffers"},
 		{name: "vertex buffer nil", edit: func(c *DrawCall) { c.VertexBuffers = []VertexBuffer{{Stride: 16}} }, field: "VertexBuffer.Buffer"},
 		{name: "vertex buffer stride above largest", edit: func(c *DrawCall) {
-			c.VertexBuffers = []VertexBuffer{{Buffer: fakeBuffer{}, Stride: 2049}}
+			c.VertexBuffers = []VertexBuffer{{Buffer: fakeBuffer{}, Stride: 2052}}
 		}, field: "VertexBuffer.Stride"},
 		{name: "index size 2", edit: withIndex(2, 0)},
 		{name: "index size 4", edit: withIndex(4, 0)},

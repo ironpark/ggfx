@@ -291,6 +291,14 @@ func indexedDraw(count uint32, bias int32) []uint32 {
 	return drawCmd(0, count, 4, 1, 1, uint32(bias), 0, 0, 0, 0, 0, 0)
 }
 
+// putBytes writes data to the transfer x and fails the test on an error.
+func putBytes(t *testing.T, dec *Decoder, x vtest.Transfer, data []byte) {
+	t.Helper()
+	if err := dec.Put(x, data); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+}
+
 // drawGroup is one SUBMIT_CMD of the fixture. The tests omit a group by its name.
 type drawGroup struct {
 	name  string
@@ -317,7 +325,8 @@ func drawGroups() []drawGroup {
 }
 
 // newDrawFixture returns a decoder on a draw device. It creates the texture 1 and the buffers 2
-// and 3, and it submits each state group of drawGroups except the group named skip.
+// and 3, and it submits each state group of drawGroups except the group named skip. The buffer 3 holds
+// the byte 1 in each place, so its indexes are 257 in 2 bytes and 16843009 in 4 bytes.
 func newDrawFixture(t *testing.T, skip string) (*Decoder, *drawDevice) {
 	t.Helper()
 	dev := newDrawDevice()
@@ -325,7 +334,8 @@ func newDrawFixture(t *testing.T, skip string) (*Decoder, *drawDevice) {
 	t.Cleanup(dec.Close)
 	mustCreateResource(t, dec, texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64))
 	mustCreateResource(t, dec, bufArgs(2, 96))
-	mustCreateResource(t, dec, bufArgs(3, 12))
+	mustCreateResource(t, dec, bufArgs(3, 32))
+	putBytes(t, dec, bufBox(3, 0, 32), bytes.Repeat([]byte{1}, 32))
 	for _, g := range drawGroups() {
 		if g.name != skip {
 			mustSubmit(t, dec, g.words)

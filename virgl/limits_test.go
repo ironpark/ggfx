@@ -46,7 +46,7 @@ func TestSharedVertexStride(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, stride := range []int{2048, 2049} {
+	for _, stride := range []int{2048, 2052} {
 		desc := gpu3d.VertexBuffer{Buffer: buf, Stride: stride}
 		dec, _ := newFakeDecoder(t)
 		err := dec.Submit(setVertexBuffersCmd([3]uint32{uint32(stride), 0, 2}))
