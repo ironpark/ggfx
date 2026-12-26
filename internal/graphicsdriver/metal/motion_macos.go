@@ -70,12 +70,28 @@ func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
 	return c.setMotion(layers, graphicsdriver.MotionWithFrame, now)
 }
 
+var _ graphicsdriver.MotionSurface = (*Surface)(nil)
+
 // MotionCaps implements graphicsdriver.MotionSurface. It may be called from any goroutine.
 func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 	if !s.SupportsLoops() || loadCALoops() != nil {
 		return graphicsdriver.MotionCaps{}
 	}
-	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true}
+	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true, ResidentSprites: true}
+}
+
+// HasMotionSprite implements graphicsdriver.MotionSurface. It reports whether s currently holds
+// a GPU-resident sprite or flip book for (id, version) in its pending layers or GPU caches.
+// It may be called from any goroutine.
+func (s *Surface) HasMotionSprite(id, version uint64) bool {
+	if id == 0 || version == 0 {
+		return false
+	}
+	c := s.view.chain
+	if c == nil {
+		return false
+	}
+	return c.hasMotionSprite(id, version)
 }
 
 // SetMotionLayers implements graphicsdriver.MotionSurface: the layers are Core Animation
@@ -362,6 +378,10 @@ type motionLayer struct {
 	spriteID         uint64
 	spriteVersion    uint64
 	sprite           *image.RGBA
+	spriteW, spriteH int
+	// surface is a retained IOSurfaceRef for a GPU-resident MotionSprite resolved from
+	// spriteCache without CPU pixels (sprite == nil).
+	surface uintptr
 	// spriteSum is the content hash of an unkeyed sprite's pixels.
 	spriteSum uint64
 	// book is a flip book: the one image of its frames, multiplied by the layer's color, as the
@@ -370,6 +390,20 @@ type motionLayer struct {
 	book   uintptr
 	grid   graphicsdriver.MotionFrameGrid
 	tracks []motionTrack
+}
+
+func (l *motionLayer) hasKeyedSprite() bool {
+	if l.spriteID == 0 || l.spriteVersion == 0 {
+		return false
+	}
+	switch l.kind {
+	case graphicsdriver.MotionSprite:
+		return l.sprite != nil || l.surface != 0
+	case graphicsdriver.MotionFrames:
+		return l.book != 0
+	default:
+		return false
+	}
 }
 
 // motionTint returns the color that a sprite or a flip book of color c is multiplied by: none is
@@ -381,12 +415,18 @@ func motionTint(c color.NRGBA) color.NRGBA {
 	return c
 }
 
-// releaseMotionBooks gives up the references that layers hold to their flip books.
-func releaseMotionBooks(layers []motionLayer) {
+// releaseMotionSurfaces gives up the IOSurface references that layers hold (flip books and
+// GPU-resident sprites).
+func releaseMotionSurfaces(layers []motionLayer) {
 	for i := range layers {
-		if l := &layers[i]; l.book != 0 {
+		l := &layers[i]
+		if l.book != 0 {
 			purego.SyscallN(ioSurface.cfRelease, l.book)
 			l.book = 0
+		}
+		if l.surface != 0 {
+			purego.SyscallN(ioSurface.cfRelease, l.surface)
+			l.surface = 0
 		}
 	}
 }
@@ -429,9 +469,23 @@ func cloneLoopSprite(src *image.RGBA) *image.RGBA {
 	return dst
 }
 
+// motionResidencyKey identifies a keyed sprite or flip book in O(1) residency queries.
+type motionResidencyKey struct {
+	id, version uint64
+}
+
 // motionSpriteEntry is a cached IOSurfaceRef and when it was last used, for LRU eviction.
 type motionSpriteEntry struct {
 	surface uintptr
+	bytes   uint64
+	used    uint64
+}
+
+// motionBookEntry is a cached flip-book atlas IOSurfaceRef, its grid, and LRU metadata.
+type motionBookEntry struct {
+	surface uintptr
+	grid    graphicsdriver.MotionFrameGrid
+	bytes   uint64
 	used    uint64
 }
 
@@ -502,26 +556,82 @@ type motionManager struct {
 	slots       []*motionSlot
 	// spriteCache holds the IOSurfaces of keyed sprites (SpriteID != 0), retained until evicted
 	// least recently used first or cleared; spriteClock orders their uses.
-	spriteCache map[motionSpriteKey]motionSpriteEntry
+	spriteCache      map[motionSpriteKey]motionSpriteEntry
+	spriteCacheBytes uint64
+	// bookCache holds the IOSurface atlases of keyed flip books (SpriteID != 0), bounded by
+	// count and byte budget and evicted least recently used first.
+	bookCache      map[motionSpriteKey]motionBookEntry
+	bookCacheBytes uint64
+	// resident counts live references to keyed (SpriteID, SpriteVersion) pairs (both non-zero)
+	// across pending, spriteCache, and bookCache for O(1) HasMotionSprite lookups.
+	resident    map[motionResidencyKey]uint32
 	spriteClock uint64
 
 	// What the manager did so far, for tests.
 	slotsMade, contentsSet, animationsSet, constantsSet, spritesCopied, spritesHashed, spritesBuilt int
 }
 
+func (m *motionManager) addResident(id, version uint64) {
+	if id == 0 || version == 0 {
+		return
+	}
+	if m.resident == nil {
+		m.resident = make(map[motionResidencyKey]uint32, 16)
+	}
+	m.resident[motionResidencyKey{id: id, version: version}]++
+}
+
+func (m *motionManager) removeResident(id, version uint64) {
+	if id == 0 || version == 0 {
+		return
+	}
+	k := motionResidencyKey{id: id, version: version}
+	if n := m.resident[k]; n <= 1 {
+		delete(m.resident, k)
+	} else {
+		m.resident[k] = n - 1
+	}
+}
+
+func (m *motionManager) hasSprite(id, version uint64) bool {
+	if id == 0 || version == 0 {
+		return false
+	}
+	return m.resident[motionResidencyKey{id: id, version: version}] > 0
+}
+
+func (m *motionManager) releasePendingLayers(layers []motionLayer) {
+	for i := range layers {
+		l := &layers[i]
+		if l.hasKeyedSprite() {
+			m.removeResident(l.spriteID, l.spriteVersion)
+		}
+		if l.book != 0 {
+			purego.SyscallN(ioSurface.cfRelease, l.book)
+			l.book = 0
+		}
+		if l.surface != 0 {
+			purego.SyscallN(ioSurface.cfRelease, l.surface)
+			l.surface = 0
+		}
+	}
+}
+
 // setPending records layers for the next applyLocked. hostNow and now are the same moment on the
 // host's clock and Go's. It copies each sprite's pixels, reusing the copy already pending for a
 // sprite of the same name or the same pixels, so the caller may reuse its images at once. A track
-// that a pending layer of the same ID already runs goes on from where it is.
-func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow float64, now time.Time) {
+// that a pending layer of the same ID already runs goes on from where it is. It reports false,
+// changing nothing, when a resident-sprite reference cannot be resolved or a frame track exceeds
+// MaxMotionKeys.
+func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow float64, now time.Time) bool {
 	if len(layers) == 0 {
 		if len(m.pending) > 0 || len(m.slots) > 0 {
-			releaseMotionBooks(m.pending)
+			m.releasePendingLayers(m.pending)
 			clear(m.pending)
 			m.pending = m.pending[:0]
 			m.dirty = true
 		}
-		return
+		return true
 	}
 	prev := m.pending
 	prevByID := make(map[uint64]*motionLayer, len(prev))
@@ -545,16 +655,26 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 		}
 		switch l.kind {
 		case graphicsdriver.MotionSprite:
-			if sp := src.Content.Sprite; !spriteHasPixels(sp) {
+			l.spriteID, l.spriteVersion = src.Content.SpriteID, src.Content.SpriteVersion
+			if src.Content.Sprite == nil {
+				if !m.ownResidentSprite(l, prev, next[:i]) {
+					releaseMotionSurfaces(next[:i+1])
+					return false
+				}
+			} else if !spriteHasPixels(src.Content.Sprite) {
 				// A sprite with no pixels, or fewer than its bounds say, shows nothing.
 				l.kind = graphicsdriver.MotionNone
 			} else {
-				l.spriteID, l.spriteVersion = src.Content.SpriteID, src.Content.SpriteVersion
-				m.ownSprite(l, sp, prev, next[:i])
+				m.ownSprite(l, src.Content.Sprite, prev, next[:i])
 			}
 		case graphicsdriver.MotionFrames:
 			l.spriteID, l.spriteVersion = src.Content.SpriteID, src.Content.SpriteVersion
-			if !m.ownFrames(l, src.Content.Frames, prev, next[:i]) {
+			if len(src.Content.Frames) == 0 {
+				if !m.ownResidentFrames(l, prev, next[:i]) {
+					releaseMotionSurfaces(next[:i+1])
+					return false
+				}
+			} else if !m.ownFrames(l, src.Content.Frames, prev, next[:i]) {
 				// As a sprite does, frames without their pixels show nothing.
 				l.kind = graphicsdriver.MotionNone
 			}
@@ -576,7 +696,8 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 				// The frames a pass shows, and when, are the track the layer runs.
 				values, times, ok := graphicsdriver.MotionFrameKeys(st, l.grid.Count)
 				if !ok {
-					continue
+					releaseMotionSurfaces(next[:i+1])
+					return false
 				}
 				frames := *st
 				frames.Values, frames.Times, frames.Eases = values, times, nil
@@ -595,29 +716,100 @@ func (m *motionManager) setPending(layers []graphicsdriver.MotionLayer, hostNow 
 			l.tracks = append(l.tracks, t)
 		}
 	}
+	// Commit atomically: register new residency & cache entries before releasing prev.
+	for i := range next {
+		l := &next[i]
+		if l.hasKeyedSprite() {
+			m.addResident(l.spriteID, l.spriteVersion)
+		}
+		if l.kind == graphicsdriver.MotionFrames && l.spriteID != 0 && l.book != 0 {
+			key := motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: l.grid.W, h: l.grid.H, col: motionTint(l.col), frames: l.grid.Count}
+			m.cacheBookSurfaceLocked(key, l.grid, l.book)
+		} else if l.kind == graphicsdriver.MotionSprite && l.spriteID != 0 && l.surface != 0 {
+			key := motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: l.spriteW, h: l.spriteH, col: motionTint(l.col)}
+			m.touchSpriteCacheLocked(key)
+		}
+	}
 	m.pending = next
 	m.dirty = true
 	// What next shows of them it holds itself.
-	releaseMotionBooks(prev)
+	m.releasePendingLayers(prev)
+	return true
+}
+
+// ownResidentSprite resolves a keyed MotionSprite with Sprite == nil against spriteCache (which
+// lets ggfx drop its own CPU copy too) or an already-pending layer.
+func (m *motionManager) ownResidentSprite(l *motionLayer, prev, next []motionLayer) bool {
+	if l.spriteID == 0 || l.spriteVersion == 0 {
+		return false
+	}
+	tint := motionTint(l.col)
+	var (
+		bestKey   motionSpriteKey
+		bestEntry motionSpriteEntry
+		found     bool
+	)
+	for k, e := range m.spriteCache {
+		if k.spriteID == l.spriteID && k.version == l.spriteVersion && k.frames == 0 && k.col == tint && e.surface != 0 {
+			if !found || e.used > bestEntry.used {
+				bestKey, bestEntry, found = k, e, true
+			}
+		}
+	}
+	if found {
+		purego.SyscallN(ioSurface.cfRetain, bestEntry.surface)
+		l.surface = bestEntry.surface
+		l.spriteW, l.spriteH = bestKey.w, bestKey.h
+		return true
+	}
+	for _, list := range [2][]motionLayer{next, prev} {
+		for i := range list {
+			o := &list[i]
+			if o.kind != graphicsdriver.MotionSprite || o.spriteID != l.spriteID || o.spriteVersion != l.spriteVersion {
+				continue
+			}
+			if o.sprite != nil {
+				l.sprite = o.sprite
+				l.spriteW, l.spriteH = o.spriteW, o.spriteH
+				return true
+			}
+			if o.surface != 0 && motionTint(o.col) == tint {
+				purego.SyscallN(ioSurface.cfRetain, o.surface)
+				l.surface = o.surface
+				l.spriteW, l.spriteH = o.spriteW, o.spriteH
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // ownSprite gives l a copy of sp that the manager owns: the one a layer of prev or of next
 // already holds for a sprite of the same name, or of the same pixels when it has no name.
 func (m *motionManager) ownSprite(l *motionLayer, sp *image.RGBA, prev, next []motionLayer) {
 	size := sp.Bounds().Size()
+	l.spriteW, l.spriteH = size.X, size.Y
 	if l.spriteID == 0 {
 		l.spriteSum = loopSpriteSum(sp)
 		m.spritesHashed++
 	}
+	tint := motionTint(l.col)
 	for _, list := range [2][]motionLayer{next, prev} {
 		for i := range list {
 			o := &list[i]
-			if o.kind != graphicsdriver.MotionSprite || o.sprite == nil || o.spriteID != l.spriteID || o.sprite.Bounds().Size() != size {
+			if o.kind != graphicsdriver.MotionSprite || o.spriteID != l.spriteID || o.spriteW != size.X || o.spriteH != size.Y {
 				continue
 			}
 			if (l.spriteID != 0 && o.spriteVersion == l.spriteVersion) || (l.spriteID == 0 && o.spriteSum == l.spriteSum) {
-				l.sprite = o.sprite
-				return
+				if o.sprite != nil {
+					l.sprite = o.sprite
+					return
+				}
+				if o.surface != 0 && motionTint(o.col) == tint {
+					purego.SyscallN(ioSurface.cfRetain, o.surface)
+					l.surface = o.surface
+					return
+				}
 			}
 		}
 	}
@@ -625,11 +817,50 @@ func (m *motionManager) ownSprite(l *motionLayer, sp *image.RGBA, prev, next []m
 	m.spritesCopied++
 }
 
-// ownFrames gives l the flip book of frames and its grid: the one a layer of prev or of next
-// already holds for frames of the same name, or of the same pixels when they have no name, in
-// the same color. A book is the one image of its frames as an IOSurface, which is all that is
-// kept of them: a layer shows it as it is. It reports false for frames that have not the pixels
-// their bounds say, and when no image can be made.
+// ownResidentFrames resolves a keyed MotionFrames with len(Frames) == 0 against pending layers
+// or bookCache.
+func (m *motionManager) ownResidentFrames(l *motionLayer, prev, next []motionLayer) bool {
+	if l.spriteID == 0 || l.spriteVersion == 0 {
+		return false
+	}
+	tint := motionTint(l.col)
+	for _, list := range [2][]motionLayer{next, prev} {
+		for i := range list {
+			o := &list[i]
+			if o.kind != graphicsdriver.MotionFrames || o.book == 0 || o.spriteID != l.spriteID || o.spriteVersion != l.spriteVersion || motionTint(o.col) != tint {
+				continue
+			}
+			purego.SyscallN(ioSurface.cfRetain, o.book)
+			l.book = o.book
+			l.grid = o.grid
+			return true
+		}
+	}
+	var (
+		best  motionBookEntry
+		found bool
+	)
+	for k, e := range m.bookCache {
+		if k.spriteID == l.spriteID && k.version == l.spriteVersion && k.frames > 0 && k.col == tint && e.surface != 0 {
+			if !found || e.used > best.used {
+				best, found = e, true
+			}
+		}
+	}
+	if found {
+		purego.SyscallN(ioSurface.cfRetain, best.surface)
+		l.book = best.surface
+		l.grid = best.grid
+		return true
+	}
+	return false
+}
+
+// ownFrames gives l the flip book of frames and its grid: the one a layer of prev, of next, or
+// bookCache already holds for frames of the same name, or of the same pixels when they have no
+// name, in the same color. A book is the one image of its frames as an IOSurface, which is all
+// that is kept of them: a layer shows it as it is. It reports false for frames that have not the
+// pixels their bounds say, and when no image can be made.
 func (m *motionManager) ownFrames(l *motionLayer, frames []*image.RGBA, prev, next []motionLayer) bool {
 	for _, f := range frames {
 		if !spriteHasPixels(f) {
@@ -667,6 +898,14 @@ func (m *motionManager) ownFrames(l *motionLayer, frames []*image.RGBA, prev, ne
 			}
 		}
 	}
+	if l.spriteID != 0 {
+		key := motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: grid.W, h: grid.H, col: tint, frames: grid.Count}
+		if e, ok := m.bookCache[key]; ok && e.surface != 0 {
+			purego.SyscallN(ioSurface.cfRetain, e.surface)
+			l.book = e.surface
+			return true
+		}
+	}
 	// The color space is the swap chain's when the book is shown.
 	l.book = newTintedSurface(graphicsdriver.PackMotionFrames(frames, grid), tint, 0)
 	if l.book == 0 {
@@ -680,11 +919,12 @@ func (m *motionManager) ownFrames(l *motionLayer, frames []*image.RGBA, prev, ne
 // clearLocked forgets the pending layers and tears down every layer and cached sprite, for a swap
 // chain released for good.
 func (m *motionManager) clearLocked() {
-	releaseMotionBooks(m.pending)
+	m.releasePendingLayers(m.pending)
 	clear(m.pending)
 	m.pending = m.pending[:0]
 	m.dirty = false
 	m.destroyLayersLocked()
+	clear(m.resident)
 }
 
 // dropLayersLocked tears down every layer and cached sprite, for a swap chain whose window is no
@@ -697,10 +937,10 @@ func (m *motionManager) dropLayersLocked() {
 }
 
 // destroyLayersLocked removes and releases the root layer, the slots' layers, the cached sprites
-// and the color space. Callers run it inside a CATransaction with actions disabled.
+// and books, and the color space. Callers run it inside a CATransaction with actions disabled.
 func (m *motionManager) destroyLayersLocked() {
 	m.lastPxW, m.lastPxH = 0, 0
-	if len(m.slots) == 0 && m.root == 0 && len(m.spriteCache) == 0 && m.cgSpace == 0 {
+	if len(m.slots) == 0 && m.root == 0 && len(m.spriteCache) == 0 && len(m.bookCache) == 0 && m.cgSpace == 0 {
 		return
 	}
 	// An autorelease pool is its thread's: the goroutine stays on this one until it is released.
@@ -722,8 +962,18 @@ func (m *motionManager) destroyLayersLocked() {
 		if e.surface != 0 {
 			purego.SyscallN(ioSurface.cfRelease, e.surface)
 		}
+		m.removeResident(k.spriteID, k.version)
 		delete(m.spriteCache, k)
 	}
+	m.spriteCacheBytes = 0
+	for k, e := range m.bookCache {
+		if e.surface != 0 {
+			purego.SyscallN(ioSurface.cfRelease, e.surface)
+		}
+		m.removeResident(k.spriteID, k.version)
+		delete(m.bookCache, k)
+	}
+	m.bookCacheBytes = 0
 	if m.cgSpace != 0 {
 		cgColorSpaceRelease(m.cgSpace)
 		m.cgSpace = 0
@@ -750,11 +1000,86 @@ func (m *motionManager) colorSpaceLocked(name uintptr) uintptr {
 	return sharedRGBSpace
 }
 
-const maxCachedLoopSprites = 32
+const (
+	maxCachedLoopSprites     = 32
+	maxCachedSpriteBytes     = 32 << 20
+	maxCachedMotionBooks     = 32
+	maxCachedMotionBookBytes = 64 << 20
+)
+
+func (m *motionManager) touchSpriteCacheLocked(key motionSpriteKey) {
+	if e, ok := m.spriteCache[key]; ok {
+		m.spriteClock++
+		e.used = m.spriteClock
+		m.spriteCache[key] = e
+	}
+}
+
+func (m *motionManager) cacheSpriteSurfaceLocked(key motionSpriteKey, surface uintptr) {
+	if key.spriteID == 0 || surface == 0 {
+		return
+	}
+	if m.spriteCache == nil {
+		m.spriteCache = make(map[motionSpriteKey]motionSpriteEntry, 8)
+	}
+	if e, ok := m.spriteCache[key]; ok {
+		m.spriteClock++
+		e.used = m.spriteClock
+		m.spriteCache[key] = e
+		return
+	}
+	bytes := uint64(key.w) * uint64(key.h) * 4
+	if bytes > maxCachedSpriteBytes {
+		return
+	}
+	for len(m.spriteCache) >= maxCachedLoopSprites || (len(m.spriteCache) > 0 && m.spriteCacheBytes+bytes > maxCachedSpriteBytes) {
+		m.evictLRUSpriteLocked()
+	}
+	purego.SyscallN(ioSurface.cfRetain, surface)
+	m.spriteClock++
+	m.spriteCache[key] = motionSpriteEntry{surface: surface, bytes: bytes, used: m.spriteClock}
+	m.spriteCacheBytes += bytes
+	m.addResident(key.spriteID, key.version)
+}
+
+func (m *motionManager) cacheBookSurfaceLocked(key motionSpriteKey, grid graphicsdriver.MotionFrameGrid, surface uintptr) {
+	if key.spriteID == 0 || surface == 0 {
+		return
+	}
+	if m.bookCache == nil {
+		m.bookCache = make(map[motionSpriteKey]motionBookEntry, 8)
+	}
+	if e, ok := m.bookCache[key]; ok {
+		m.spriteClock++
+		e.used = m.spriteClock
+		if e.surface != surface {
+			purego.SyscallN(ioSurface.cfRetain, surface)
+			if e.surface != 0 {
+				purego.SyscallN(ioSurface.cfRelease, e.surface)
+			}
+			e.surface = surface
+		}
+		m.bookCache[key] = e
+		return
+	}
+	aw, ah := grid.Size()
+	bytes := uint64(aw) * uint64(ah) * 4
+	if bytes > maxCachedMotionBookBytes {
+		return
+	}
+	for len(m.bookCache) >= maxCachedMotionBooks || (len(m.bookCache) > 0 && m.bookCacheBytes+bytes > maxCachedMotionBookBytes) {
+		m.evictLRUBookLocked()
+	}
+	purego.SyscallN(ioSurface.cfRetain, surface)
+	m.spriteClock++
+	m.bookCache[key] = motionBookEntry{surface: surface, grid: grid, bytes: bytes, used: m.spriteClock}
+	m.bookCacheBytes += bytes
+	m.addResident(key.spriteID, key.version)
+}
 
 // surfaceForSprite returns an IOSurface of src's pixels multiplied by key.col, from the cache when
-// the sprite has a name, or 0 when none can be made. The cache owns the surface of a named
-// sprite; the caller releases an unnamed one's.
+// the sprite has a name, or 0 when none can be made. The cache owns the surface of a cached named
+// sprite; the caller releases an uncached one's.
 func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, colorSpace uintptr) uintptr {
 	if m.spriteCache == nil {
 		m.spriteCache = make(map[motionSpriteKey]motionSpriteEntry, 8)
@@ -773,11 +1098,16 @@ func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, c
 	}
 	m.spritesBuilt++
 	if key.spriteID != 0 {
-		if len(m.spriteCache) >= maxCachedLoopSprites {
-			m.evictLRUSpriteLocked()
+		bytes := uint64(key.w) * uint64(key.h) * 4
+		if bytes <= maxCachedSpriteBytes {
+			for len(m.spriteCache) >= maxCachedLoopSprites || (len(m.spriteCache) > 0 && m.spriteCacheBytes+bytes > maxCachedSpriteBytes) {
+				m.evictLRUSpriteLocked()
+			}
+			m.spriteClock++
+			m.spriteCache[key] = motionSpriteEntry{surface: surface, bytes: bytes, used: m.spriteClock}
+			m.spriteCacheBytes += bytes
+			m.addResident(key.spriteID, key.version)
 		}
-		m.spriteClock++
-		m.spriteCache[key] = motionSpriteEntry{surface: surface, used: m.spriteClock}
 	}
 	return surface
 }
@@ -862,10 +1192,38 @@ func (m *motionManager) evictLRUSpriteLocked() {
 	if !found {
 		return
 	}
-	if surface := m.spriteCache[oldest].surface; surface != 0 {
-		purego.SyscallN(ioSurface.cfRelease, surface)
+	e := m.spriteCache[oldest]
+	if e.surface != 0 {
+		purego.SyscallN(ioSurface.cfRelease, e.surface)
 	}
+	m.spriteCacheBytes -= e.bytes
+	m.removeResident(oldest.spriteID, oldest.version)
 	delete(m.spriteCache, oldest)
+}
+
+// evictLRUBookLocked releases the least recently used cached flip-book atlas. A layer showing it
+// keeps its own reference.
+func (m *motionManager) evictLRUBookLocked() {
+	var (
+		oldest motionSpriteKey
+		found  bool
+		used   uint64
+	)
+	for k, e := range m.bookCache {
+		if !found || e.used < used {
+			oldest, used, found = k, e.used, true
+		}
+	}
+	if !found {
+		return
+	}
+	e := m.bookCache[oldest]
+	if e.surface != 0 {
+		purego.SyscallN(ioSurface.cfRelease, e.surface)
+	}
+	m.bookCacheBytes -= e.bytes
+	m.removeResident(oldest.spriteID, oldest.version)
+	delete(m.bookCache, oldest)
 }
 
 // applyLocked reconciles Core Animation sublayers onto hostLayer inside an
@@ -1054,8 +1412,7 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 			ck.col = l.col
 			ck.cornerRadius = float64(l.cornerRadius) * sx
 		case graphicsdriver.MotionSprite:
-			sb := l.sprite.Bounds()
-			ck.sprite = motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: sb.Dx(), h: sb.Dy(), col: motionTint(l.col)}
+			ck.sprite = motionSpriteKey{spriteID: l.spriteID, version: l.spriteVersion, w: l.spriteW, h: l.spriteH, col: motionTint(l.col)}
 			if l.spriteID == 0 {
 				ck.spriteSum = l.spriteSum
 			}
@@ -1073,16 +1430,32 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 				if colorSpace != 0 {
 					purego.SyscallN(ioSurface.setValue, l.book, ioSurface.kColorSpace, colorSpace)
 				}
+				if l.spriteID != 0 {
+					m.cacheBookSurfaceLocked(ck.sprite, l.grid, l.book)
+				}
 				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
 				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
 				slot.contentLayer.Send(sel_setContents, l.book)
 			case graphicsdriver.MotionSprite:
-				surface := m.surfaceForSprite(ck.sprite, l.sprite, colorSpace)
-				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
-				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
-				slot.contentLayer.Send(sel_setContents, surface)
-				if ck.sprite.spriteID == 0 && surface != 0 {
-					purego.SyscallN(ioSurface.cfRelease, surface)
+				if l.surface != 0 {
+					if colorSpace != 0 {
+						purego.SyscallN(ioSurface.setValue, l.surface, ioSurface.kColorSpace, colorSpace)
+					}
+					m.cacheSpriteSurfaceLocked(ck.sprite, l.surface)
+					slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+					slot.contentLayer.Send(sel_setCornerRadius, float64(0))
+					slot.contentLayer.Send(sel_setContents, l.surface)
+				} else {
+					surface := m.surfaceForSprite(ck.sprite, l.sprite, colorSpace)
+					slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+					slot.contentLayer.Send(sel_setCornerRadius, float64(0))
+					slot.contentLayer.Send(sel_setContents, surface)
+					if surface != 0 {
+						_, cached := m.spriteCache[ck.sprite]
+						if ck.sprite.spriteID == 0 || !cached {
+							purego.SyscallN(ioSurface.cfRelease, surface)
+						}
+					}
 				}
 			case graphicsdriver.MotionRect:
 				slot.contentLayer.Send(sel_setContents, uintptr(0))

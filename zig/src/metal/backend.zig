@@ -2318,7 +2318,7 @@ pub const Backend = struct {
         defer self.surfaces_lock.unlock();
         const p = self.surfaces.getOpt(handle) orelse return 0;
         if (p.*.swap_chain) |*sc| {
-            if (sc.supportsLoops()) return abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames | abi.motion_caps_clip_fade;
+            if (sc.supportsLoops()) return abi.motion_caps_tracks | abi.motion_caps_commit_now | abi.motion_caps_frames | abi.motion_caps_clip_fade | abi.motion_caps_resident_sprites;
         }
         return 0;
     }
@@ -2331,6 +2331,26 @@ pub const Backend = struct {
         const p = self.surfaces.getOpt(handle) orelse return error.Unsupported;
         if (p.*.swap_chain) |*sc| return sc.setMotionLayers(self.gpa, layers, now);
         return error.Unsupported;
+    }
+
+    /// Whether the surface currently holds a GPU-resident sprite or flip book for
+    /// `(sprite_id, sprite_version)`. Safe to call from any thread.
+    pub fn surfaceHasMotionSprite(self: *Backend, handle: u64, sprite_id: u64, sprite_version: u64) bool {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return false;
+        if (p.*.swap_chain) |*sc| return sc.hasMotionSprite(sprite_id, sprite_version);
+        return false;
+    }
+
+    /// Frame count (> 0) of a GPU-resident flip book matching `(sprite_id, sprite_version, color)`,
+    /// or 0 if none is resident. Safe to call from any thread.
+    pub fn surfaceMotionFramesCount(self: *Backend, handle: u64, sprite_id: u64, sprite_version: u64, color: [4]u8) u32 {
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const p = self.surfaces.getOpt(handle) orelse return 0;
+        if (p.*.swap_chain) |*sc| return sc.motionFramesCount(sprite_id, sprite_version, color);
+        return 0;
     }
 
     /// Whether the surface supports dynamic opacity and synchronized main-thread present for underlays.

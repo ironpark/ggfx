@@ -232,6 +232,18 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 	return false
 }
 
+// HasMotionSprite reports whether s currently holds a GPU-resident sprite or flip book for
+// (id, version). Reports false when s does not support resident sprites or is disposed.
+func (s *Surface) HasMotionSprite(id, version uint64) bool {
+	if s == nil {
+		return false
+	}
+	if m, ok := s.surface.(graphicsdriver.MotionSurface); ok {
+		return m.HasMotionSprite(id, version)
+	}
+	return false
+}
+
 // SetLoops sets the compositor-driven NativeLoops presented atomically with the
 // current frame, returning false when the driver does not support them.
 func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {

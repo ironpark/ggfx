@@ -67,6 +67,9 @@ func TestSurfaceMotionUnsupportedOnNullBackend(t *testing.T) {
 	if caps := s.MotionCaps(); caps != (graphicsdriver.MotionCaps{}) {
 		t.Errorf("MotionCaps() = %+v on the null backend", caps)
 	}
+	if s.HasMotionSprite(9, 1) {
+		t.Error("HasMotionSprite() = true on the null backend")
+	}
 	for _, commit := range []graphicsdriver.MotionCommit{graphicsdriver.MotionWithFrame, graphicsdriver.MotionNow} {
 		if s.SetMotionLayers(testMotionLayers(), commit) {
 			t.Errorf("SetMotionLayers(%v) = true on the null backend", commit)
@@ -122,6 +125,133 @@ func TestLibraryWithoutMotionLoads(t *testing.T) {
 	}
 	if s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionNow) {
 		t.Error("SetMotionLayers() = true with a library that has no motion layers")
+	}
+	if s.HasMotionSprite(9, 1) {
+		t.Error("HasMotionSprite() = true with a library that has no resident sprite symbols")
+	}
+}
+
+// TestSurfaceResidentMotionEncoding verifies encoding and gating of GPU-resident sprite and
+// flip-book references (Sprite == nil / len(Frames) == 0 with non-zero SpriteID & SpriteVersion),
+// HasMotionSprite forwarding, and scratch pointer clearing after SetMotionLayers returns.
+func TestSurfaceResidentMotionEncoding(t *testing.T) {
+	var (
+		setCalls   int
+		lastLayers []motionLayerWithFade
+		lastTracks [][]MotionTrack
+		lastValues [][][]float32
+		hasResp    = map[[2]uint64]bool{{10, 1}: true, {20, 2}: true}
+		framesResp = map[[3]uint64]uint32{{20, 2, 0}: 4, {20, 2, 0xffffffff}: 4}
+		nativeCaps = uintptr(MotionCapsTracks | MotionCapsCommitNow | MotionCapsFrames | MotionCapsClipFade | MotionCapsResidentSprites)
+		nativeStat = uintptr(StatusOK)
+	)
+	fnCaps := purego.NewCallback(func(dev, surface uintptr) uintptr { return nativeCaps })
+	fnHas := purego.NewCallback(func(dev, surface, id, ver uintptr) uintptr {
+		if hasResp[[2]uint64{uint64(id), uint64(ver)}] {
+			return 1
+		}
+		return 0
+	})
+	fnFrames := purego.NewCallback(func(dev, surface, id, ver, rgba uintptr) uintptr {
+		return uintptr(framesResp[[3]uint64{uint64(id), uint64(ver), uint64(rgba)}])
+	})
+	fnSet := purego.NewCallback(func(dev, surface uintptr, layers *motionLayerWithFade, count, layerSize, trackSize, flags uintptr) uintptr {
+		setCalls++
+		lastLayers = append(lastLayers[:0], unsafe.Slice(layers, count)...)
+		lastTracks = lastTracks[:0]
+		lastValues = lastValues[:0]
+		for i := range lastLayers {
+			l := &lastLayers[i].MotionLayer
+			var ts []MotionTrack
+			var vs [][]float32
+			if l.TrackCount > 0 {
+				ts = append(ts, unsafe.Slice((*MotionTrack)(l.Tracks), l.TrackCount)...)
+				for j := range ts {
+					vs = append(vs, append([]float32(nil), unsafe.Slice((*float32)(ts[j].Values), ts[j].Count)...))
+				}
+			}
+			lastTracks = append(lastTracks, ts)
+			lastValues = append(lastValues, vs)
+		}
+		return nativeStat
+	})
+	s := &Surface{
+		g: &Graphics{lib: &library{
+			fnSurfaceMotionCaps:        fnCaps,
+			fnSurfaceSetMotionLayers:   fnSet,
+			fnSurfaceHasMotionSprite:   fnHas,
+			fnSurfaceMotionFramesCount: fnFrames,
+		}, dev: 1},
+		id: 7,
+	}
+
+	wantCaps := graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, Frames: true, ClipFade: true, ResidentSprites: true}
+	if got := s.MotionCaps(); got != wantCaps {
+		t.Fatalf("MotionCaps() = %+v, want %+v", got, wantCaps)
+	}
+	if !s.HasMotionSprite(10, 1) || !s.HasMotionSprite(20, 2) || s.HasMotionSprite(10, 2) || s.HasMotionSprite(0, 1) || s.HasMotionSprite(10, 0) {
+		t.Fatal("HasMotionSprite returned unexpected residency")
+	}
+
+	layers := []graphicsdriver.MotionLayer{
+		{
+			ID: 1, Frame: image.Rect(0, 0, 16, 16), Scale: 2,
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: 10, SpriteVersion: 1},
+		},
+		{
+			ID: 2, Frame: image.Rect(20, 0, 36, 16), Scale: 2,
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: 20, SpriteVersion: 2},
+			Tracks:  []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionFrame, Values: []float32{0, 4}, Duration: time.Second, Repeat: math.Inf(1)}},
+		},
+	}
+	if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+		t.Fatal("SetMotionLayers with resident refs = false")
+	}
+	if setCalls != 1 || len(lastLayers) != 2 {
+		t.Fatalf("setCalls=%d layers=%d", setCalls, len(lastLayers))
+	}
+	sp := lastLayers[0].MotionLayer
+	if sp.Content != MotionContentSprite || sp.SpriteID != 10 || sp.SpriteVersion != 1 || sp.Sprite != nil || sp.SpriteWidth != 0 || sp.SpriteHeight != 0 {
+		t.Errorf("encoded resident sprite = %+v", sp)
+	}
+	bk := lastLayers[1].MotionLayer
+	if bk.Content != MotionContentFrames || bk.SpriteID != 20 || bk.SpriteVersion != 2 || bk.Sprite != nil || bk.SpriteWidth != 0 || bk.SpriteHeight != 0 || bk.SpriteStride != 4 {
+		t.Errorf("encoded resident flipbook = %+v", bk)
+	}
+	if len(lastValues[1]) != 1 || !equalFloats(lastValues[1][0], []float32{0, 1, 2, 3, 3}) {
+		t.Errorf("encoded resident flipbook frame values = %v", lastValues[1])
+	}
+
+	// Verify scratch slices hold zero retained pointers after SetMotionLayers returns.
+	sc := &s.motionScratch
+	for i := range cap(sc.extended) {
+		el := sc.extended[:cap(sc.extended)][i]
+		if el.Sprite != nil || el.Tracks != nil {
+			t.Fatalf("motionScratch.extended[%d] retained pointers after reset: %+v", i, el)
+		}
+	}
+	for i := range cap(sc.tracks) {
+		tr := sc.tracks[:cap(sc.tracks)][i]
+		if tr.Values != nil || tr.Times != nil || tr.Eases != nil {
+			t.Fatalf("motionScratch.tracks[%d] retained pointers after reset: %+v", i, tr)
+		}
+	}
+
+	// Resident flipbook with missing frame count fails before calling native set.
+	setCalls = 0
+	missing := layers[1]
+	missing.Content.SpriteVersion = 99
+	if s.SetMotionLayers([]graphicsdriver.MotionLayer{missing}, graphicsdriver.MotionNow) || setCalls != 0 {
+		t.Errorf("missing resident flipbook called native set (%d times)", setCalls)
+	}
+
+	// Driver without MotionCapsResidentSprites refuses resident refs before calling native set.
+	nativeCaps = uintptr(MotionCapsTracks | MotionCapsCommitNow | MotionCapsFrames | MotionCapsClipFade)
+	if s.MotionCaps().ResidentSprites {
+		t.Error("ResidentSprites = true when native bit unset")
+	}
+	if s.SetMotionLayers(layers, graphicsdriver.MotionNow) || setCalls != 0 {
+		t.Errorf("resident refs sent to driver without MotionCapsResidentSprites (%d calls)", setCalls)
 	}
 }
 
@@ -569,5 +699,139 @@ func TestSurfaceSetMotionFramesEncoding(t *testing.T) {
 	}
 	if !s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionNow) || len(calls) != 1 {
 		t.Errorf("layers without a flip book: %d calls, want 1", len(calls))
+	}
+}
+
+func newBenchMotionSurface() *Surface {
+	fnSet := purego.NewCallback(func(dev, surface, layers, count, layerSize, trackSize, flags uintptr) uintptr {
+		return uintptr(StatusOK)
+	})
+	fnCaps := purego.NewCallback(func(dev, surface uintptr) uintptr {
+		return uintptr(MotionCapsTracks | MotionCapsCommitNow | MotionCapsFrames | MotionCapsClipFade)
+	})
+	return &Surface{
+		g:  &Graphics{lib: &library{fnSurfaceMotionCaps: fnCaps, fnSurfaceSetMotionLayers: fnSet}, dev: 1},
+		id: 7,
+	}
+}
+
+func BenchmarkSetMotionLayersEmpty(b *testing.B) {
+	s := newBenchMotionSurface()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !s.SetMotionLayers(nil, graphicsdriver.MotionNow) {
+			b.Fatal("SetMotionLayers = false")
+		}
+	}
+}
+
+func BenchmarkSetMotionLayersSprites(b *testing.B) {
+	s := newBenchMotionSurface()
+	sprite := image.NewRGBA(image.Rect(0, 0, 32, 32))
+	ease := []graphicsdriver.MotionEase{
+		{Kind: graphicsdriver.MotionBezier, X1: 0.42, Y1: 0, X2: 0.58, Y2: 1},
+		{Kind: graphicsdriver.MotionStep},
+	}
+	begin := time.Now()
+	layers := make([]graphicsdriver.MotionLayer, 8)
+	for i := range layers {
+		layers[i] = graphicsdriver.MotionLayer{
+			ID:       uint64(i + 1),
+			Frame:    image.Rect(i*40, 0, i*40+32, 32),
+			Clip:     image.Rect(0, 0, 800, 600),
+			ClipFade: graphicsdriver.MotionInsets{Top: 12, Bottom: 12},
+			Scale:    2,
+			AnchorX:  16,
+			AnchorY:  16,
+			Content: graphicsdriver.MotionContent{
+				Kind:          graphicsdriver.MotionSprite,
+				SpriteID:      uint64(100 + i),
+				SpriteVersion: 1,
+				Sprite:        sprite,
+			},
+			Tracks: []graphicsdriver.MotionTrack{
+				{Property: graphicsdriver.MotionRotate, Values: []float32{0, 2 * math.Pi}, Duration: time.Second, Repeat: math.Inf(1), Begin: begin},
+				{Property: graphicsdriver.MotionOpacity, Values: []float32{1, 0.3, 1}, Times: []float32{0, 0.5, 1}, Eases: ease, Duration: time.Second, Repeat: math.Inf(1), Begin: begin},
+			},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+			b.Fatal("SetMotionLayers = false")
+		}
+	}
+}
+
+func BenchmarkSetMotionLayersFlipbook(b *testing.B) {
+	s := newBenchMotionSurface()
+	frames := make([]*image.RGBA, 24)
+	for i := range frames {
+		frames[i] = image.NewRGBA(image.Rect(0, 0, 16, 16))
+	}
+	begin := time.Now()
+	layers := make([]graphicsdriver.MotionLayer, 4)
+	for i := range layers {
+		layers[i] = graphicsdriver.MotionLayer{
+			ID:       uint64(i + 1),
+			Frame:    image.Rect(i*64, 0, i*64+64, 64),
+			Clip:     image.Rect(0, 0, 800, 600),
+			ClipFade: graphicsdriver.MotionInsets{Top: 8},
+			Scale:    2,
+			Content: graphicsdriver.MotionContent{
+				Kind:          graphicsdriver.MotionFrames,
+				SpriteID:      uint64(200 + i),
+				SpriteVersion: 1,
+				Frames:        frames,
+			},
+			Tracks: []graphicsdriver.MotionTrack{
+				{Property: graphicsdriver.MotionFrame, Values: []float32{0, 24}, Duration: time.Second, Repeat: math.Inf(1), Begin: begin},
+				{Property: graphicsdriver.MotionTranslateX, Values: []float32{0, 40}, Eases: []graphicsdriver.MotionEase{{Kind: graphicsdriver.MotionBezier, X1: 0.4, X2: 0.6, Y2: 1}}, Duration: time.Second, Repeat: math.Inf(1), Begin: begin},
+			},
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+			b.Fatal("SetMotionLayers = false")
+		}
+	}
+}
+
+func BenchmarkSetMotionLayersManyLayers(b *testing.B) {
+	s := newBenchMotionSurface()
+	sprite := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	frames := make([]*image.RGBA, 12)
+	for i := range frames {
+		frames[i] = image.NewRGBA(image.Rect(0, 0, 16, 16))
+	}
+	begin := time.Now()
+	layers := make([]graphicsdriver.MotionLayer, 32)
+	for i := range layers {
+		l := graphicsdriver.MotionLayer{
+			ID:    uint64(i + 1),
+			Frame: image.Rect(i*20, 0, i*20+16, 16),
+			Scale: 2,
+			Tracks: []graphicsdriver.MotionTrack{
+				{Property: graphicsdriver.MotionOpacity, Values: []float32{1, 0.5, 1}, Eases: []graphicsdriver.MotionEase{{Kind: graphicsdriver.MotionStep}, {Kind: graphicsdriver.MotionLinear}}, Duration: time.Second, Repeat: math.Inf(1), Begin: begin},
+			},
+		}
+		if i%4 == 0 {
+			l.Content = graphicsdriver.MotionContent{Kind: graphicsdriver.MotionFrames, SpriteID: uint64(300 + i), SpriteVersion: 1, Frames: frames}
+			l.Tracks = append(l.Tracks, graphicsdriver.MotionTrack{Property: graphicsdriver.MotionFrame, Values: []float32{0, 12}, Duration: time.Second, Repeat: math.Inf(1), Begin: begin})
+		} else {
+			l.Content = graphicsdriver.MotionContent{Kind: graphicsdriver.MotionSprite, SpriteID: uint64(300 + i), SpriteVersion: 1, Sprite: sprite}
+		}
+		layers[i] = l
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
+			b.Fatal("SetMotionLayers = false")
+		}
 	}
 }

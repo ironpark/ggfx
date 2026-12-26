@@ -32,7 +32,7 @@ import (
 	"github.com/ebitengine/purego"
 )
 
-const maxSyscallArgs = 6
+const maxSyscallArgs = 8
 
 // syscallArgsPool holds argument buffers for purego.SyscallN. purego.SyscallN
 // lets its variadic slice escape, so pooling the fixed-size array keeps every
@@ -46,59 +46,51 @@ func call0(fn uintptr) uintptr {
 
 //go:uintptrescapes
 func call1(fn, a1 uintptr) uintptr {
-	return callN(fn, 1, a1, 0, 0, 0, 0, 0)
+	return callN(fn, 1, a1, 0, 0, 0, 0, 0, 0, 0)
 }
 
 //go:uintptrescapes
 func call2(fn, a1, a2 uintptr) uintptr {
-	return callN(fn, 2, a1, a2, 0, 0, 0, 0)
+	return callN(fn, 2, a1, a2, 0, 0, 0, 0, 0, 0)
 }
 
 //go:uintptrescapes
 func call3(fn, a1, a2, a3 uintptr) uintptr {
-	return callN(fn, 3, a1, a2, a3, 0, 0, 0)
+	return callN(fn, 3, a1, a2, a3, 0, 0, 0, 0, 0)
+}
+
+//go:uintptrescapes
+func call4(fn, a1, a2, a3, a4 uintptr) uintptr {
+	return callN(fn, 4, a1, a2, a3, a4, 0, 0, 0, 0)
 }
 
 //go:uintptrescapes
 func call5(fn, a1, a2, a3, a4, a5 uintptr) uintptr {
-	return callN(fn, 5, a1, a2, a3, a4, a5, 0)
+	return callN(fn, 5, a1, a2, a3, a4, a5, 0, 0, 0)
 }
 
 //go:uintptrescapes
 func call6(fn, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
-	return callN(fn, 6, a1, a2, a3, a4, a5, a6)
+	return callN(fn, 6, a1, a2, a3, a4, a5, a6, 0, 0)
 }
 
-// call7 is for calls that are rare: its arguments are not pooled.
-//
 //go:uintptrescapes
 func call7(fn, a1, a2, a3, a4, a5, a6, a7 uintptr) uintptr {
-	r, _, _ := purego.SyscallN(fn, a1, a2, a3, a4, a5, a6, a7)
-	return r
+	return callN(fn, 7, a1, a2, a3, a4, a5, a6, a7, 0)
 }
 
-// call4 invokes a 4-argument C function.
-//
-//go:uintptrescapes
-func call4(fn, a1, a2, a3, a4 uintptr) uintptr {
-	return callN(fn, 4, a1, a2, a3, a4, 0, 0)
-}
-
-// call8 is for calls that are rare: its arguments are not pooled.
-//
 // No helper takes more than eight arguments, and no export may: purego passes stack arguments
 // in 8-byte slots, while darwin/arm64 packs arguments smaller than 8 bytes on the stack, so a
 // ninth argument narrower than a pointer would be read from the wrong place.
 //
 //go:uintptrescapes
 func call8(fn, a1, a2, a3, a4, a5, a6, a7, a8 uintptr) uintptr {
-	r, _, _ := purego.SyscallN(fn, a1, a2, a3, a4, a5, a6, a7, a8)
-	return r
+	return callN(fn, 8, a1, a2, a3, a4, a5, a6, a7, a8)
 }
 
-func callN(fn uintptr, n int, a1, a2, a3, a4, a5, a6 uintptr) uintptr {
+func callN(fn uintptr, n int, a1, a2, a3, a4, a5, a6, a7, a8 uintptr) uintptr {
 	buf := syscallArgsPool.Get().(*[maxSyscallArgs]uintptr)
-	buf[0], buf[1], buf[2], buf[3], buf[4], buf[5] = a1, a2, a3, a4, a5, a6
+	buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7] = a1, a2, a3, a4, a5, a6, a7, a8
 	r, _, _ := purego.SyscallN(fn, buf[:n]...)
 	syscallArgsPool.Put(buf)
 	return r
@@ -141,6 +133,10 @@ type library struct {
 	// ggfx_surface_set_motion_layers, which a driver built before they were added lacks: 0 then.
 	fnSurfaceMotionCaps      uintptr
 	fnSurfaceSetMotionLayers uintptr
+	// fnSurfaceHasMotionSprite and fnSurfaceMotionFramesCount are optional exports for
+	// resident keyed motion sprites and flip books.
+	fnSurfaceHasMotionSprite   uintptr
+	fnSurfaceMotionFramesCount uintptr
 
 	// Optional underlay & synchronized main-thread present exports.
 	fnSurfaceSupportsUnderlay         uintptr
@@ -544,6 +540,20 @@ func (l *library) surfaceMotionCaps(dev uintptr, surface uint64) uint32 {
 	return uint32(call2(l.fnSurfaceMotionCaps, dev, uintptr(surface)))
 }
 
+func (l *library) surfaceHasMotionSprite(dev uintptr, surface, spriteID, spriteVersion uint64) uint32 {
+	if l.fnSurfaceHasMotionSprite == 0 {
+		return 0
+	}
+	return uint32(call4(l.fnSurfaceHasMotionSprite, dev, uintptr(surface), uintptr(spriteID), uintptr(spriteVersion)))
+}
+
+func (l *library) surfaceMotionFramesCount(dev uintptr, surface, spriteID, spriteVersion uint64, colorRGBA uint32) uint32 {
+	if l.fnSurfaceMotionFramesCount == 0 {
+		return 0
+	}
+	return uint32(call5(l.fnSurfaceMotionFramesCount, dev, uintptr(surface), uintptr(spriteID), uintptr(spriteVersion), uintptr(colorRGBA)))
+}
+
 // setNativeMotionLayers calls ggfx_surface_set_motion_layers. The caller keeps alive what the
 // layers point at until it returns.
 func setNativeMotionLayers[T MotionLayer | motionLayerWithFade](l *library, dev uintptr, surface uint64, layers []T, flags uint32) int32 {
@@ -893,6 +903,12 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	if errCaps == nil && errSetLayers == nil {
 		lib.fnSurfaceMotionCaps = caps
 		lib.fnSurfaceSetMotionLayers = setLayers
+	}
+	hasSprite, errHasSprite := lookupLibrarySymbolFn(h, "ggfx_surface_has_motion_sprite")
+	framesCount, errFramesCount := lookupLibrarySymbolFn(h, "ggfx_surface_motion_frames_count")
+	if errHasSprite == nil && errFramesCount == nil {
+		lib.fnSurfaceHasMotionSprite = hasSprite
+		lib.fnSurfaceMotionFramesCount = framesCount
 	}
 	// Underlay support needs supports + set_opaque + request_main_thread_present.
 	supUnderlay, errSupU := lookupLibrarySymbolFn(h, "ggfx_surface_supports_underlay")

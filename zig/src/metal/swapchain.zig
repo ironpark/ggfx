@@ -127,6 +127,26 @@ pub const SwapChain = struct {
         if (shown) ca.Transaction.flush();
     }
 
+    /// Whether the chain currently holds a GPU-resident sprite or flip book for
+    /// `(sprite_id, sprite_version)` in its pending layers or GPU caches. Safe to call from any thread.
+    pub fn hasMotionSprite(self: *SwapChain, sprite_id: u64, sprite_version: u64) bool {
+        if (sprite_id == 0 or sprite_version == 0) return false;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.released) return false;
+        return self.motion.hasSprite(sprite_id, sprite_version);
+    }
+
+    /// Frame count (> 0) of a GPU-resident flip book matching `(sprite_id, sprite_version, color)`,
+    /// or 0 if none is resident. Safe to call from any thread.
+    pub fn motionFramesCount(self: *SwapChain, sprite_id: u64, sprite_version: u64, color: [4]u8) u32 {
+        if (sprite_id == 0 or sprite_version == 0) return 0;
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.released) return 0;
+        return self.motion.framesCount(sprite_id, sprite_version, color);
+    }
+
     fn newBuffer(self: *SwapChain, w: u32, h: u32) ?SwapBuffer {
         const surf = iosurface.createBGRA(w, h, self.color_space) orelse return null;
         const tex = self.device.newTextureWithIOSurface(.{

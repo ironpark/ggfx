@@ -149,6 +149,12 @@ type MotionContent struct {
 	// SpriteID and SpriteVersion name Sprite's pixels, or Frames': a driver keeps the image it
 	// made of them, and does not look at pixels it was given under the same name before. With
 	// SpriteID 0 they are named by the pixels, which are then hashed at every call.
+	//
+	// When MotionCaps.ResidentSprites is true and both SpriteID and SpriteVersion are non-zero,
+	// a caller may omit CPU pixels (Sprite == nil for MotionSprite, or len(Frames) == 0 for
+	// MotionFrames) to reference pixels already resident on the surface (see HasMotionSprite).
+	// SetMotionLayers returns false without changing existing layers if the surface does not
+	// hold matching resident GPU data.
 	SpriteID      uint64
 	SpriteVersion uint64
 	// Sprite is premultiplied RGBA. It is copied when it has to be: the caller may change it
@@ -156,9 +162,8 @@ type MotionContent struct {
 	Sprite *image.RGBA
 	// Frames are the pictures of MotionFrames: premultiplied RGBA images of one size, each of
 	// which fills Frame as a Sprite does. They are copied as Sprite is. A driver keeps them
-	// once, in the one image its layers show, side by side with a pixel around each, for as
-	// long as a layer of the last layers set shows them in that Color: frames that were left
-	// out of a list are read again when they come back. More than MaxMotionFrames, or frames
+	// once, in the one image its layers show, side by side with a pixel around each, in its
+	// pending layers and bounded per-surface LRU cache. More than MaxMotionFrames, or frames
 	// whose image would be more than MaxMotionFramesSide pixels wide or high (see
 	// MotionFramesGrid), are refused.
 	Frames []*image.RGBA
@@ -226,6 +231,10 @@ type MotionCaps struct {
 	Frames bool
 	// ClipFade reports support for MotionLayer.ClipFade.
 	ClipFade bool
+	// ResidentSprites reports support for referencing GPU-resident keyed sprites and flip books
+	// (SpriteID != 0 && SpriteVersion != 0) without CPU pixels (Sprite == nil or len(Frames) == 0),
+	// and querying residency with HasMotionSprite.
+	ResidentSprites bool
 }
 
 // MotionSurface is an optional capability for a surface that shows MotionLayers.
@@ -237,27 +246,56 @@ type MotionSurface interface {
 	// keeps. It reports false, and changes nothing, when the surface cannot show layers such
 	// as these. It may be called from any goroutine.
 	SetMotionLayers(layers []MotionLayer, commit MotionCommit) bool
+	// HasMotionSprite reports whether the surface currently holds a GPU-resident sprite or
+	// flip book for (id, version) (both non-zero) in its pending layers or GPU caches.
+	// It reports false when id == 0, version == 0, the surface does not support resident
+	// sprites, or the surface is disposed. It may be called from any goroutine.
+	HasMotionSprite(id, version uint64) bool
 }
 
 // MaxMotionKeys is the most values a MotionTrack has.
 const MaxMotionKeys = 1024
 
 // ValidMotionLayers reports whether layers are well formed (see MotionLayer and MotionTrack),
-// MotionImage content apart, which is for the driver to refuse.
+// MotionImage content and resident-sprite presence apart, which are for the driver to check.
 func ValidMotionLayers(layers []MotionLayer) bool {
-	ids := make(map[uint64]struct{}, len(layers))
+	var ids map[uint64]struct{}
+	if len(layers) > 16 {
+		ids = make(map[uint64]struct{}, len(layers))
+	}
 	for i := range layers {
 		l := &layers[i]
 		if l.Parent != 0 {
-			if _, ok := ids[l.Parent]; !ok {
-				return false
+			if ids != nil {
+				if _, ok := ids[l.Parent]; !ok {
+					return false
+				}
+			} else {
+				found := false
+				for k := range i {
+					if layers[k].ID == l.Parent {
+						found = true
+						break
+					}
+				}
+				if !found {
+					return false
+				}
 			}
 		}
 		if l.ID != 0 {
-			if _, dup := ids[l.ID]; dup {
-				return false
+			if ids != nil {
+				if _, dup := ids[l.ID]; dup {
+					return false
+				}
+				ids[l.ID] = struct{}{}
+			} else {
+				for k := range i {
+					if layers[k].ID == l.ID {
+						return false
+					}
+				}
 			}
-			ids[l.ID] = struct{}{}
 		}
 		fade := l.ClipFade
 		if !finite32(fade.Top, fade.Bottom, fade.Left, fade.Right) || min(fade.Top, fade.Bottom, fade.Left, fade.Right) < 0 {
@@ -269,11 +307,15 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 		switch l.Content.Kind {
 		case MotionNone, MotionRect, MotionImage:
 		case MotionSprite:
-			if l.Content.Sprite == nil {
+			if l.Content.Sprite == nil && (l.Content.SpriteID == 0 || l.Content.SpriteVersion == 0) {
 				return false
 			}
 		case MotionFrames:
-			if !validMotionFrames(l.Content.Frames) {
+			if len(l.Content.Frames) == 0 {
+				if l.Content.SpriteID == 0 || l.Content.SpriteVersion == 0 {
+					return false
+				}
+			} else if !ValidMotionFrames(l.Content.Frames) {
 				return false
 			}
 		default:
@@ -286,7 +328,7 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 				return false
 			}
 			seen[t.Property] = true
-			if !validMotionTrack(t) {
+			if !ValidMotionTrack(t) {
 				return false
 			}
 			if t.Property == MotionFrame {
@@ -298,8 +340,10 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 						return false
 					}
 				}
-				if _, _, ok := MotionFrameKeys(t, len(l.Content.Frames)); !ok {
-					return false
+				if len(l.Content.Frames) > 0 {
+					if _, _, ok := MotionFrameKeys(t, len(l.Content.Frames)); !ok {
+						return false
+					}
 				}
 			}
 		}
@@ -310,7 +354,8 @@ func ValidMotionLayers(layers []MotionLayer) bool {
 	return true
 }
 
-func validMotionTrack(t *MotionTrack) bool {
+// ValidMotionTrack reports whether t is a well-formed MotionTrack.
+func ValidMotionTrack(t *MotionTrack) bool {
 	n := len(t.Values)
 	if n == 0 || n > MaxMotionKeys || !finite32(t.Values...) {
 		return false
@@ -351,9 +396,9 @@ func validMotionTrack(t *MotionTrack) bool {
 	return true
 }
 
-// validMotionFrames reports whether frames are the pictures of a flip book: some, of one size,
+// ValidMotionFrames reports whether frames are the pictures of a flip book: some, of one size,
 // that fit in one image.
-func validMotionFrames(frames []*image.RGBA) bool {
+func ValidMotionFrames(frames []*image.RGBA) bool {
 	if len(frames) == 0 || len(frames) > MaxMotionFrames || frames[0] == nil {
 		return false
 	}
@@ -457,71 +502,86 @@ const motionFrameEnd = 1e-6
 // frame throughout has that one value and no times. It reports false for more than
 // MaxMotionKeys values.
 func MotionFrameKeys(t *MotionTrack, n int) (values, times []float32, ok bool) {
+	_, _, _, values, times, ok = AppendMotionFrameKeys(nil, nil, nil, t, n)
+	return values, times, ok
+}
+
+// AppendMotionFrameKeys is MotionFrameKeys appending onto caller-owned buffers dstValues and
+// dstTimes and reusing scratchAts for intermediate timestamps, so steady-state callers make zero
+// heap allocations. On failure dstValues and dstTimes are rolled back to their input lengths.
+func AppendMotionFrameKeys(dstValues, dstTimes []float32, scratchAts []float64, t *MotionTrack, n int) (
+	bufValues, bufTimes []float32,
+	bufAts []float64,
+	values, times []float32,
+	ok bool,
+) {
 	count := len(t.Values)
 	if count == 0 || n <= 0 {
-		return nil, nil, false
+		return dstValues, dstTimes, scratchAts[:0], nil, nil, false
 	}
+	vStart := len(dstValues)
+	tStart := len(dstTimes)
+	ats := scratchAts[:0]
 	last := float64(n - 1)
-	frame := func(v float64) float32 {
-		return float32(min(max(math.Floor(v), 0), last))
-	}
-	at := func(k int) float64 {
-		if t.Times != nil {
-			return float64(t.Times[k])
-		}
-		return float64(k) / float64(count-1)
-	}
-	var ats []float64
-	// show says that f shows from when on. What shows from a moment on is the last frame said
-	// for it, and a frame that shows already goes on.
-	show := func(when float64, f float32) {
+
+	appendShow := func(when float64, f float32) {
 		for len(ats) > 0 && ats[len(ats)-1] >= when {
-			values, ats = values[:len(values)-1], ats[:len(ats)-1]
+			dstValues = dstValues[:len(dstValues)-1]
+			ats = ats[:len(ats)-1]
 		}
-		if len(values) > 0 && values[len(values)-1] == f {
+		if len(dstValues) > vStart && dstValues[len(dstValues)-1] == f {
 			return
 		}
-		values, ats = append(values, f), append(ats, when)
+		dstValues = append(dstValues, f)
+		ats = append(ats, when)
 	}
-	show(0, frame(float64(t.Values[0])))
+
+	v0 := float32(min(max(math.Floor(float64(t.Values[0])), 0), last))
+	appendShow(0, v0)
 	for k := 0; k+1 < count; k++ {
 		a, b := float64(t.Values[k]), float64(t.Values[k+1])
-		t0, t1 := at(k), at(k+1)
+		var t0, t1 float64
+		if t.Times != nil {
+			t0, t1 = float64(t.Times[k]), float64(t.Times[k+1])
+		} else {
+			inv := 1.0 / float64(count-1)
+			t0, t1 = float64(k)*inv, float64(k+1)*inv
+		}
 		switch {
 		case a == b:
 		case t1 <= t0 || (t.Eases != nil && t.Eases[k].Kind == MotionStep):
-			show(t1, frame(b))
+			appendShow(t1, float32(min(max(math.Floor(b), 0), last)))
 		case b > a:
 			// The whole part changes where the value passes a whole number. Those below the
 			// first frame and above the last change nothing.
 			for m := max(math.Floor(a)+1, 1); m <= b && m <= last; m++ {
-				show(t0+(m-a)/(b-a)*(t1-t0), frame(m))
+				appendShow(t0+(m-a)/(b-a)*(t1-t0), float32(min(max(math.Floor(m), 0), last)))
 			}
 		default:
 			// Going down, frame m-1 shows from where the value is below m.
 			for m := min(math.Floor(a), last); m > b && m >= 1; m-- {
-				show(t0+(a-m)/(a-b)*(t1-t0), frame(m-1))
+				appendShow(t0+(a-m)/(a-b)*(t1-t0), float32(min(max(math.Floor(m-1), 0), last)))
 			}
 		}
-		if len(values) > MaxMotionKeys {
-			return nil, nil, false
+		if len(dstValues)-vStart > MaxMotionKeys {
+			return dstValues[:vStart], dstTimes[:tStart], ats[:0], nil, nil, false
 		}
 	}
-	if len(values) == 1 {
-		return values, nil, true
+	if len(dstValues)-vStart == 1 {
+		return dstValues, dstTimes, ats[:0], dstValues[vStart:], nil, true
 	}
 	if i := len(ats) - 1; ats[i] >= 1 {
 		ats[i] = max(ats[i-1], 1-motionFrameEnd)
 	}
-	values, ats = append(values, values[len(values)-1]), append(ats, 1)
-	if len(values) > MaxMotionKeys {
-		return nil, nil, false
+	dstValues = append(dstValues, dstValues[len(dstValues)-1])
+	ats = append(ats, 1)
+	if len(dstValues)-vStart > MaxMotionKeys {
+		return dstValues[:vStart], dstTimes[:tStart], ats[:0], nil, nil, false
 	}
-	times = make([]float32, len(ats))
-	for i, v := range ats {
-		times[i] = float32(v)
+	for _, v := range ats {
+		dstTimes = append(dstTimes, float32(v))
 	}
-	return values, times, true
+	return dstValues, dstTimes, ats[:0], dstValues[vStart:], dstTimes[tStart:], true
 }
 
 func finite32(vs ...float32) bool {
