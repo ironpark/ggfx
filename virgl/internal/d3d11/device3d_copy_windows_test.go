@@ -151,9 +151,7 @@ func TestDevice3DCopyTexture(t *testing.T) {
 // destination keeps its texels, and a valid copy after the refusals runs.
 func TestDevice3DCopyTextureErrors(t *testing.T) {
 	d := newTestDevice3D(t)
-	t.Cleanup(d.Close)
 	other := newTestDevice3D(t)
-	t.Cleanup(other.Close)
 
 	src := newCopyTexture(t, d, gpu3d.FormatRGBA8, copySource)
 	dst := newCopyTexture(t, d, gpu3d.FormatRGBA8, fillColor)
@@ -222,7 +220,6 @@ func TestDevice3DCopyTextureErrors(t *testing.T) {
 // shader resource, and no constant buffer bound in the pixel stage.
 func TestDevice3DCopyUnbinds(t *testing.T) {
 	d := newTestDevice3D(t)
-	t.Cleanup(d.Close)
 	runCopy(t, d, gpu3d.FormatBGRA8, gpu3d.FormatRGBA8, image.Rect(12, 16, 36, 36), image.Pt(8, 4), true)
 	if rtv := boundRenderTarget(d); rtv != nil {
 		t.Error("a render target stays bound after the copy")
@@ -239,7 +236,6 @@ func TestDevice3DCopyUnbinds(t *testing.T) {
 // for a copy in one format group. releaseCaches releases them, and the next flip compiles them again.
 func TestDevice3DCopyShaders(t *testing.T) {
 	d := newTestDevice3D(t)
-	t.Cleanup(d.Close)
 	box, at := image.Rect(12, 16, 36, 36), image.Pt(8, 4)
 
 	runCopy(t, d, gpu3d.FormatRGBA8, gpu3d.FormatRGBX8, box, at, false)

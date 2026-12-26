@@ -15,6 +15,7 @@
 package d3d11
 
 import (
+	"errors"
 	"fmt"
 	"runtime"
 	"structs"
@@ -88,6 +89,9 @@ func isD3DCompilerDLLAvailable() bool {
 func _D3DCompile(srcData []byte, sourceName string, pDefines []_D3D_SHADER_MACRO, pInclude unsafe.Pointer, entryPoint string, target string, flags1 uint32, flags2 uint32) (*_ID3DBlob, error) {
 	if !isD3DCompilerDLLAvailable() {
 		return nil, fmt.Errorf("d3d11: d3dcompiler_*.dll is missing in this environment")
+	}
+	if len(srcData) == 0 {
+		return nil, errors.New("d3d11: the shader text is empty")
 	}
 
 	// TODO: Define _ID3DInclude for pInclude, but is it possible in Go?
