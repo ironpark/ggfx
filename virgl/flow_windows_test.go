@@ -15,6 +15,8 @@
 package virgl
 
 import (
+	"fmt"
+	"math"
 	"testing"
 
 	"github.com/ironpark/ggfx/virgl/internal/d3d11"
@@ -165,6 +167,94 @@ func TestShaderLoops(t *testing.T) {
 		return
 	}
 	runBitsCases(t, withConsts([]bitsCase{threeLoops}, flowConsts))
+}
+
+// roundConsts are flowConsts with the step 0.25 in CONST[2].x.
+var roundConsts = [8][4]uint32{flowConsts[0], flowConsts[1], {f32(0.25)}}
+
+// roundBody returns a program with an outer loop of 2 iterations and an inner loop of 3 iterations.
+// Each inner iteration adds 0.25 to TEMP[4].x, which starts at 0. So TEMP[4].x is 0.25, 0.5, 0.75, 1, 1.25,
+// and 1.5. The program runs inner in each inner iteration, outer in each outer iteration, and after at the
+// end. These lines add to the sum TEMP[0].x. The start values are immediates, because the compiler must know
+// them to make its wrong assumption.
+func roundBody(inner, outer, after []string) []string {
+	body := []string{"MOV TEMP[0], IMM[3]", "MOV TEMP[4], IMM[3]", "MOV TEMP[2], IMM[3]", "BGNLOOP"}
+	body = append(append(body, breakAt("2", "w")...), "MOV TEMP[3], IMM[3]", "BGNLOOP")
+	body = append(append(body, breakAt("3", "z")...), "ADD TEMP[4], TEMP[4], CONST[2].xxxx")
+	body = append(append(body, inner...), "UADD TEMP[3], TEMP[3], CONST[0].yyyy", "ENDLOOP")
+	body = append(append(body, outer...), "UADD TEMP[2], TEMP[2], CONST[0].yyyy", "ENDLOOP")
+	return append(body, after...)
+}
+
+// TestShaderRoundInLoops rounds a value that nested loops change. The optimizer of the HLSL compiler takes
+// such a value for a whole number and removes the rounding, so the translation rounds on the bits.
+// The cases cover each opcode that rounds, and each place: the inner loop, the outer loop, and after both.
+func TestShaderRoundInLoops(t *testing.T) {
+	sum := func(insts ...string) []string { return append(insts, "ADD TEMP[0], TEMP[0], TEMP[5]") }
+	floor := sum("FLR TEMP[5], TEMP[4]")
+	cases := []bitsCase{
+		{name: "FLR", body: roundBody(floor, nil, nil), want: f32(0 + 0 + 0 + 1 + 1 + 1)},
+		{name: "FRC", body: roundBody(sum("FRC TEMP[5], TEMP[4]"), nil, nil), want: f32(0.25 + 0.5 + 0.75 + 0 + 0.25 + 0.5)},
+		{name: "TRUNC", body: roundBody(sum("TRUNC TEMP[5], TEMP[4]"), nil, nil), want: f32(0 + 0 + 0 + 1 + 1 + 1)},
+		{name: "CEIL", body: roundBody(sum("CEIL TEMP[5], TEMP[4]"), nil, nil), want: f32(1 + 1 + 1 + 1 + 2 + 2)},
+		{name: "ROUND", body: roundBody(sum("ROUND TEMP[5], TEMP[4]"), nil, nil), want: f32(0 + 0 + 1 + 1 + 1 + 2)},
+		{name: "F2I", body: roundBody(sum("F2I TEMP[5], TEMP[4]", "I2F TEMP[5], TEMP[5]"), nil, nil), want: f32(0 + 0 + 0 + 1 + 1 + 1)},
+		{name: "F2U", body: roundBody(sum("F2U TEMP[5], TEMP[4]", "U2F TEMP[5], TEMP[5]"), nil, nil), want: f32(0 + 0 + 0 + 1 + 1 + 1)},
+		{name: "FLR in the outer loop", body: roundBody(nil, floor, nil), want: f32(0 + 1)},
+		{name: "FLR after the loops", body: roundBody(nil, nil, floor), want: f32(1)},
+		// The inner loop has no BRK, so it spends the budget, and the outer loop runs one time. TEMP[4].x is
+		// 0.25 then, each F2I gives 0, and the sum stays 0. This case fails for a repair that only hides the operand
+		// from the optimizer, with an OR of a 0 that the compiler does not know.
+		{name: "F2I in a loop without BRK", body: []string{"MOV TEMP[0], IMM[3]", "MOV TEMP[4], IMM[3]", "F2I TEMP[5], TEMP[0]",
+			"BGNLOOP", "UCMP TEMP[3], TEMP[5], IMM[4].yyyy, IMM[4].xxxx", "ADD TEMP[4], TEMP[4], TEMP[3]",
+			"ADD TEMP[2], TEMP[0], TEMP[4]",
+			"BGNLOOP", "F2I TEMP[5], TEMP[2]", "I2F TEMP[3], TEMP[5]", "ADD TEMP[0], TEMP[0], TEMP[3]", "ENDLOOP",
+			"ENDLOOP"}, want: f32(0)},
+	}
+	for i := range cases {
+		cases[i].imms = []string{"UINT32 {0, 0, 0, 0}", "FLT32 {0.25, 1, 0, 0}"} // IMM[3] and IMM[4]
+	}
+	runBitsCases(t, withConsts(cases, roundConsts))
+}
+
+// roundValues are the operands of TestShaderRoundBits: both zeros, values around each half, the largest value
+// with a fraction, and a whole number above the range of an integer.
+var roundValues = [16]float32{
+	0, float32(math.Copysign(0, -1)), 0.25, -0.25, 0.5, -0.5, 0.49999997, 1,
+	1.5, -1.5, 2.5, -3.75, 3.9999998, 8388607.5, -8388607.5, 6442450944,
+}
+
+// roundBitsCase returns a program that runs op on roundValues in a loop. The result has all bits set when
+// each of the 16 results has the bits that want gives for its operand.
+func roundBitsCase(op string, want func(float64) uint32) bitsCase {
+	c := bitsCase{name: op, body: []string{"MOV TEMP[0], IMM[3]", "BGNLOOP"}, want: allBits,
+		imms: []string{"UINT32 {4294967295, 4294967295, 4294967295, 4294967295}"}}
+	for i := range 4 {
+		for j := range 4 {
+			v := roundValues[4*i+j]
+			c.consts[i][j], c.consts[4+i][j] = math.Float32bits(v), want(float64(v))
+		}
+		c.body = append(c.body, fmt.Sprintf("%s TEMP[1], CONST[%d]", op, i),
+			fmt.Sprintf("USEQ TEMP[1], TEMP[1], CONST[%d]", 4+i), "AND TEMP[0], TEMP[0], TEMP[1]")
+	}
+	c.body = append(c.body, "BRK", "ENDLOOP", "AND TEMP[0], TEMP[0].xyyy, TEMP[0].zwww", "AND TEMP[0], TEMP[0].xxxx, TEMP[0].yyyy")
+	return c
+}
+
+// TestShaderRoundBits compares all bits of each rounding opcode in a loop with the package math. ROUND rounds
+// a half to the even number. F2I gives the largest float below 2^31 for a larger value.
+func TestShaderRoundBits(t *testing.T) {
+	bits := func(f func(float64) float64) func(float64) uint32 {
+		return func(v float64) uint32 { return f32(float32(f(v))) }
+	}
+	runBitsCases(t, []bitsCase{
+		roundBitsCase("FLR", bits(math.Floor)),
+		roundBitsCase("FRC", bits(func(v float64) float64 { return v - math.Floor(v) })),
+		roundBitsCase("TRUNC", bits(math.Trunc)),
+		roundBitsCase("CEIL", bits(math.Ceil)),
+		roundBitsCase("ROUND", bits(math.RoundToEven)),
+		roundBitsCase("F2I", func(v float64) uint32 { return uint32(int32(min(v, 2147483520))) }),
+	})
 }
 
 // Sampler state words S0 with GL_REPEAT and without a mipmap filter.

@@ -796,6 +796,16 @@ Each view has one level, so level 0 differs from OpenGL only in the choice betwe
 
 The parser and the writer refuse a DDX or a DDY inside a loop, also inside a branch of a loop. A derivative reads the values of the other pixels of a 2 x 2 quad. The pixels of a quad can leave a loop after different iterations, so a neighbor can have no value to read. The reason is `DDX inside the BGNLOOP of instruction 0 is not supported: the pixels of a quad can leave a loop after different iterations`. A DDX or a DDY after the end of a loop is accepted. No recording and no shader captured from an Android 16 guest holds a derivative inside a loop.
 
+### Rounding in a shader with a loop
+
+The HLSL compiler (D3DCompile) can remove a rounding step in a shader with nested loops. Its optimizer takes some values that the loops change for whole numbers, such as the sum of 0 and many times 0.25. It then removes `floor`, `frac`, `trunc`, `ceil`, and `round`, and it replaces a conversion to a signed integer and back by the value itself. The compiler gives no error, and the pixels are wrong on WARP and on the hardware device. The Unity issue tracker describes the same defect in [this report](https://issuetracker.unity3d.com/issues/parameter-for-frac-in-surface-shaders-ignores-increments-inside-nested-loops).
+
+So a shader with a loop rounds with integer operations on the bits of the value, and the result does not depend on the optimizer. FLR, FRC, TRUNC, CEIL, ROUND, and F2I call the functions `floor_bits`, `fract_bits`, `trunc_bits`, `ceil_bits`, and `round_bits` (`virgl/tgsi/wgsl_round.go`). F2I calls `trunc_bits` before the conversion. F2U stays as it is, because no test program showed the defect for it. A shader without a loop uses the functions of WGSL, and its text does not hold these functions.
+
+`TestShaderRoundInLoops` rounds a value that grows by 0.25 in an inner loop. With the functions of WGSL, 16 of its 20 cases fail. `TestShaderRoundBits` compares all bits of the results for 16 operands with the package `math`. No shader captured from an Android 16 guest rounds a value in a shader with a loop.
+
+The functions cost time in the HLSL compiler. These are processor times on a Ryzen 7 3700X. A shader with 12 roundings of four components in 3 loops took 0.4 seconds in place of 0.2 seconds. A shader with 100 roundings in 10 loops took 8.1 seconds in place of 1.4 seconds.
+
 ### DDY
 
 DDX is `dpdx` and DDY is `dpdy` of WGSL. The TGSI page leaves open the direction of DDY. The derivative scene gives it. In the framebuffer object, the viewport scale y is 32, so `uv.y` grows by 1/64 for each row of the resource. CONST[1].x is 1, and green is 0.5 + 2 * DDY(p.x) = 143, so DDY(p.x) is 2/64. In the pbuffer, the viewport scale y is -32, so `uv.y` falls by 1/64 for each row. CONST[1].x is -1, and DDY(-p.x) gives the same green 143. So DDY is the derivative along the growing rows of the resource, for both signs. On Direct3D, `dpdy` is the derivative along the growing rows of the render target. `TestDerivStream` compares both reads with tolerance 0. With DDY written as `-dpdy`, green is 112 and blue is 159.

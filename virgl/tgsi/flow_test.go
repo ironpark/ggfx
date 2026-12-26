@@ -238,6 +238,60 @@ func TestFlowLoopBudget(t *testing.T) {
 	}
 }
 
+// TestFlowRound verifies that a shader with a loop rounds with the functions of roundText, also outside the
+// loop. A shader without a loop uses the functions of WGSL. The module holds roundText only when it needs it.
+func TestFlowRound(t *testing.T) {
+	ops := []struct{ op, plain, loop string }{
+		{"FLR", "  f = floor((bitcast<vec4<f32>>(t0.xyzw)));", "  f = floor_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"FRC", "  f = fract((bitcast<vec4<f32>>(t0.xyzw)));", "  f = fract_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"TRUNC", "  f = trunc((bitcast<vec4<f32>>(t0.xyzw)));", "  f = trunc_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"CEIL", "  f = ceil((bitcast<vec4<f32>>(t0.xyzw)));", "  f = ceil_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"ROUND", "  f = round((bitcast<vec4<f32>>(t0.xyzw)));", "  f = round_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"F2I", "  r = bitcast<vec4<u32>>(vec4<i32>((bitcast<vec4<f32>>(t0.xyzw))));",
+			"  r = bitcast<vec4<u32>>(vec4<i32>(trunc_bits(bitcast<vec4<f32>>(t0.xyzw))));"},
+		{"SQRT", "  f = vec4<f32>(sqrt((bitcast<vec4<f32>>(t0.xyzw)).x));", "  f = vec4<f32>(sqrt((bitcast<vec4<f32>>(t0.xyzw)).x));"},
+	}
+	for _, c := range ops {
+		for _, loop := range []bool{false, true} {
+			for _, vertex := range []bool{false, true} {
+				insts, want := []string{"MOV TEMP[0], IMM[0]", c.op + " TEMP[0], TEMP[0]"}, c.plain
+				if loop {
+					want = c.loop
+					insts = append([]string{"BGNLOOP :0", "BRK", "ENDLOOP :0"}, insts...)
+				}
+				text := roundProgram(t, vertex, insts)
+				requireWGSL(t, text)
+				requireLine(t, text, want)
+				if got, want := strings.Contains(text, roundText), loop && c.op != "SQRT"; got != want {
+					t.Errorf("%s, loop %t, vertex %t: the text holds roundText: %t, want %t", c.op, loop, vertex, got, want)
+				}
+			}
+		}
+	}
+}
+
+// roundProgram returns the WGSL text of a shader of the stage that runs insts and writes TEMP[0].
+func roundProgram(t *testing.T, vertex bool, insts []string) string {
+	t.Helper()
+	insts = append(insts, "MOV OUT[0], TEMP[0]")
+	lines := []string{"FRAG", "DCL OUT[0], COLOR"}
+	if vertex {
+		lines = []string{"VERT", "DCL OUT[0], POSITION"}
+	}
+	lines = append(append(lines, "DCL TEMP[0]", "IMM[0] FLT32 {0.25, 1, 2, 3}"), numbered(insts)...)
+	s := parseText(t, strings.Join(lines, "\n"))
+	text, err := "", error(nil)
+	if vertex {
+		text, err = VertexWGSL(s, Linkage{})
+	} else {
+		text, err = fragmentPipeline(partnerVertex(t), s)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
+}
+
 // flowTexture returns a fragment shader that runs the instruction inst inside a branch, or inside a
 // loop when loop is true.
 func flowTexture(inst string, loop bool) string {
