@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// The guest compiles this file with gcc. Without the next line, go vet refuses the folder when cgo is on.
+//go:build ignore
+
 /*
  * Draw one triangle on a 64 x 64 texture with EGL surfaceless and OpenGL ES 2.
  * Usage: triangle [clear|scene|texture|arith|integer|kill|branch|loop|deriv|configs|stencil|depth|dsclear|

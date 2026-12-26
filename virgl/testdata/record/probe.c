@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+// The guest compiles this file with gcc. Without the next line, go vet refuses the folder when cgo is on.
+//go:build ignore
+
 /*
  * Probe the words of sampler views, sampler states, and their bind commands.
  * The program draws one quad for each step. Each step changes one GL value from the base state.
