@@ -1,6 +1,6 @@
 # Recorded virgl streams
 
-This directory holds streams that Mesa sent to a virgl server. The tests of `proto` and `tgsi` read them. A Debian guest recorded them. The `.stream` files are binary.
+This directory holds streams that Mesa sent to a virgl server. The tests of `proto` and `internal/tgsi` read them. A Debian guest recorded them. The `.stream` files are binary.
 
 ## Files
 

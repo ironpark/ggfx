@@ -755,10 +755,10 @@ func TestVertexRecorded(t *testing.T) {
 		stream string
 		want   string
 	}{
-		{"triangle", "../testdata/limited/triangle.stream", wantTriangleVS},
-		{"triangle first recording", "../testdata/triangle.stream", wantTriangleVS},
-		{"clear", "../testdata/limited/clear.stream", ""},
-		{"clear first recording", "../testdata/clear.stream", ""},
+		{"triangle", "../../testdata/limited/triangle.stream", wantTriangleVS},
+		{"triangle first recording", "../../testdata/triangle.stream", wantTriangleVS},
+		{"clear", "../../testdata/limited/clear.stream", ""},
+		{"clear first recording", "../../testdata/clear.stream", ""},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -787,7 +787,7 @@ func TestVertexRecorded(t *testing.T) {
 
 // TestVertexDeterministic verifies that two calls give the same text.
 func TestVertexDeterministic(t *testing.T) {
-	vsText, fsText := recordedPair(t, "../testdata/limited/triangle.stream")
+	vsText, fsText := recordedPair(t, "../../testdata/limited/triangle.stream")
 	shaders := []*Shader{
 		parseText(t, vsText),
 		parseText(t, vertexWith("DCL OUT[1..3], GENERIC[4]", "DCL OUT[4], COLOR[0]", "DCL OUT[5], FOG", "DCL OUT[6], TEXCOORD[1]")),

@@ -22,8 +22,8 @@ import (
 
 // The paths of the recordings with texture shaders.
 const (
-	textureStream = "../testdata/limited/texture.stream"
-	probeStream   = "../testdata/limited/probe.stream"
+	textureStream = "../../testdata/limited/texture.stream"
+	probeStream   = "../../testdata/limited/probe.stream"
 )
 
 // swizzlePrefix starts the line that applies the swizzle of a view. The shaders of these tests have no
