@@ -849,6 +849,9 @@ func TestDrawCallValidate(t *testing.T) {
 		{name: "count times instances largest", edit: func(c *DrawCall) { c.Count = 256; c.Instances = 65536 }},
 		{name: "count times instances above largest", edit: func(c *DrawCall) { c.Count = 257; c.Instances = 65536 }, field: "DrawCall.Instances"},
 		{name: "largest count with two instances", edit: func(c *DrawCall) { c.Count = 16777216; c.Instances = 2 }, field: "DrawCall.Instances"},
+		// With an int of 32 bits, the first product is 0 and the second one is negative.
+		{name: "largest count with the most instances", edit: func(c *DrawCall) { c.Count = 1 << 24; c.Instances = 1 << 16 }, field: "DrawCall.Instances"},
+		{name: "largest count with 128 instances", edit: func(c *DrawCall) { c.Count = 1 << 24; c.Instances = 128 }, field: "DrawCall.Instances"},
 	})
 }
 

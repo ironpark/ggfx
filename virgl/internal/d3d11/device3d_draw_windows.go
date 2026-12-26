@@ -133,8 +133,8 @@ func (d *Device3D) releaseCaches() {
 // NewPipeline gets the bytecode of the shaders of desc and creates the input layout. A stage that the
 // device compiled before takes its bytecode from the bytecode cache, and a stage that failed before
 // takes its error from the failure record. Another stage compiles. The compiler text is part of the
-// error. The error text is valid UTF-8 and holds at most maxErrorBytes. The pipeline keeps no shader
-// source.
+// error. The error text is valid UTF-8 and holds at most maxErrorBytes. The error wraps
+// gpu3d.ErrCompilerUnavailable when the compiler failed, not the text. The pipeline keeps no shader source.
 func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) {
 	if err := desc.Validate(); err != nil {
 		return nil, err
@@ -160,11 +160,29 @@ func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) 
 	return p, nil
 }
 
+// limitedError is an error with a limited text. Its cause is gpu3d.ErrCompilerUnavailable for a failure of
+// the compiler, and nil for another error. It does not hold the error with the complete text.
+type limitedError struct {
+	text  string
+	cause error
+}
+
+// Error returns the limited text.
+func (e *limitedError) Error() string { return e.text }
+
+// Unwrap returns the cause, or nil.
+func (e *limitedError) Unwrap() error { return e.cause }
+
 // limitError returns an error whose text is valid UTF-8, has no control character except newline and
-// tab, and has at most maxErrorBytes. The cut keeps whole UTF-8 characters.
+// tab, and has at most maxErrorBytes. The cut keeps whole UTF-8 characters. The error wraps
+// gpu3d.ErrCompilerUnavailable when err does, and no other error.
 func limitError(err error) error {
 	msg := strings.Map(keepErrorRune, strings.ToValidUTF8(err.Error(), "�"))
-	return errors.New(truncateUTF8(msg, maxErrorBytes))
+	limited := &limitedError{text: truncateUTF8(msg, maxErrorBytes)}
+	if errors.Is(err, gpu3d.ErrCompilerUnavailable) {
+		limited.cause = gpu3d.ErrCompilerUnavailable
+	}
+	return limited
 }
 
 // keepErrorRune returns r, or -1 to drop it, when r is a control character other than newline and

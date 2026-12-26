@@ -62,7 +62,7 @@ type bytecodeEntry struct {
 
 // bytecodeCache keeps the bytecode of the stages that compiled on one device. It holds at most
 // maxBytecodeEntries entries and maxBytecodeBytes of bytecode. An add past a bound removes the least
-// recently used entries first. The cache owns a copy of each bytecode and keeps no Direct3D object, so
+// recently used entries first. The cache owns the bytes of each bytecode and keeps no Direct3D object, so
 // it needs no release. Only the goroutine of the device uses it.
 type bytecodeCache struct {
 	entries map[bytecodeKey]*list.Element // the element of each key in the list order
@@ -88,7 +88,7 @@ func (c *bytecodeCache) get(key bytecodeKey) ([]byte, bool) {
 
 // add keeps code as the bytecode of key, which the cache does not hold. It first removes the least
 // recently used entries until the new entry fits in both bounds. A code longer than maxBytecodeBytes is
-// not kept, and it removes no entry.
+// not kept, and it removes no entry. The caller does not change the bytes after the call.
 func (c *bytecodeCache) add(key bytecodeKey, code []byte) {
 	if len(code) > maxBytecodeBytes {
 		return
@@ -163,7 +163,8 @@ func (r *failureRecord) reset() {
 	r.order.Init()
 }
 
-// truncateUTF8 returns the start of s with at most n bytes. The cut keeps whole UTF-8 characters.
+// truncateUTF8 returns the start of s with at most n bytes. The cut keeps whole UTF-8 characters. The start
+// of a longer text is a copy, so it does not keep the memory of s alive.
 func truncateUTF8(s string, n int) string {
 	if len(s) <= n {
 		return s
@@ -171,7 +172,7 @@ func truncateUTF8(s string, n int) string {
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	return s[:n]
+	return strings.Clone(s[:n])
 }
 
 // stageBytecode returns the bytecode of the entry point of the HLSL text src of a pipeline for the
@@ -194,7 +195,8 @@ func (d *Device3D) builtinBytecode(src, entry, target string) ([]byte, error) {
 // gives its bytecode, and the compiler does not run. With a record, a key in the record gives a new
 // error with the recorded text. Each other key compiles, and the cache keeps the bytecode of a compile.
 // The record keeps the error of a failed compile. It does not keep an error that wraps
-// gpu3d.ErrCompilerUnavailable, because that error is a failure of the compiler, not of the text.
+// gpu3d.ErrCompilerUnavailable, because that error is a failure of the compiler, not of the text. The
+// bytecode is a copy, because the compiler can use its buffer again for the next stage.
 func (d *Device3D) bytecodeOf(src, entry, target string, record *failureRecord) ([]byte, error) {
 	key := bytecodeKey{target: target, entry: entry, text: sha256.Sum256([]byte(src))}
 	if code, ok := d.bytecode.get(key); ok {
@@ -215,6 +217,7 @@ func (d *Device3D) bytecodeOf(src, entry, target string, record *failureRecord) 
 		}
 		return nil, err
 	}
+	code = bytes.Clone(code)
 	d.bytecode.add(key, code)
 	return code, nil
 }

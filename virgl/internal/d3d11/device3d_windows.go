@@ -33,7 +33,7 @@ type Device3DOptions struct {
 	// the target profile. The device calls it for each stage of a pipeline and of a built-in draw that
 	// is not in its bytecode cache. Nil selects CompileStage, which runs D3DCompile in the calling
 	// process. An error that wraps gpu3d.ErrCompilerUnavailable marks a failure of the compiler, and the
-	// device does not record it.
+	// device does not record it. The device copies the bytecode, so Compile can use its buffer again.
 	Compile func(src, entry, target string) ([]byte, error)
 }
 

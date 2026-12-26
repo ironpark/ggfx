@@ -19,7 +19,8 @@ import (
 	"testing"
 )
 
-// newTestDevice3D returns a WARP device. Each Windows has WARP, so a host without it fails the test.
+// newTestDevice3D returns a WARP device and closes it at the end of the test. Each Windows has WARP, so a
+// host without it fails the test.
 func newTestDevice3D(t *testing.T) *Device3D {
 	t.Helper()
 
@@ -27,6 +28,7 @@ func newTestDevice3D(t *testing.T) *Device3D {
 	if err != nil {
 		t.Fatalf("WARP device: %v", err)
 	}
+	t.Cleanup(d.Close)
 	return d
 }
 
@@ -56,7 +58,6 @@ func releaseCounts(t *testing.T, dev *_ID3D11Device, closeDevice func()) (device
 
 func TestDevice3DWARP(t *testing.T) {
 	d := newTestDevice3D(t)
-	defer d.Close()
 
 	name := d.AdapterName()
 	if name == "" {
@@ -89,7 +90,6 @@ func TestDevice3DCloseTwice(t *testing.T) {
 
 func TestDevice3DTwo(t *testing.T) {
 	first := newTestDevice3D(t)
-	t.Cleanup(first.Close)
 	second, err := NewDevice3D(Device3DOptions{WARP: true})
 	if err != nil {
 		t.Fatalf("second device: %v", err)
