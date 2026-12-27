@@ -504,10 +504,18 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 			cocoa.MsgSend0(layer, sel_release)
 		}()
 		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+		valid := false
+		defer func() {
+			cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
+			if valid || len(hooks) > 0 {
+				// The rendering thread has no run loop to commit its implicit transaction.
+				ca.FlushTransaction()
+			}
+		}()
 		cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
 
 		c.mu.Lock()
-		valid := !c.released && !c.dropped && c.layer == layer && c.front == i && c.bufs[i].surface == surface
+		valid = !c.released && !c.dropped && c.layer == layer && c.front == i && c.bufs[i].surface == surface
 		if valid {
 			if !c.appliedOpaqueSet || c.appliedOpaque != c.opaqueFlag {
 				cocoa.MsgSend1(layer, sel_setOpaque, boolToUintptr(c.opaqueFlag))
@@ -525,12 +533,6 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 		// while still committing inside the exact same CATransaction.
 		for _, fn := range hooks {
 			fn()
-		}
-
-		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
-		if valid || len(hooks) > 0 {
-			// The rendering thread has no run loop to commit its implicit transaction.
-			ca.FlushTransaction()
 		}
 	}
 	if onMainThread != nil {

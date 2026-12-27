@@ -1163,6 +1163,207 @@ func TestB6AsyncEndFrameSetDamageRace(t *testing.T) {
 		}
 	})
 
+	t.Run("TwoFrameNoSetDamage_Major1", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			beginFirstN bool // true = Window1 (Frame N Begin before Frame N+1 Kept), false = Window2
+		}{
+			{name: "Window1_PostBegin", beginFirstN: true},
+			{name: "Window2_PreBegin", beginFirstN: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				g := newTestGraphics(t)
+				s := &Surface{graphics: g}
+				g.surfacesMu.Lock()
+				g.surfaces = append(g.surfaces, s)
+				g.surfacesMu.Unlock()
+				defer func() {
+					s.mu.Lock()
+					s.forgetLastLocked()
+					s.mu.Unlock()
+					g.surfacesMu.Lock()
+					g.surfaces = slices.DeleteFunc(g.surfaces, func(x *Surface) bool { return x == s })
+					g.surfacesMu.Unlock()
+				}()
+
+				if err := g.Begin(); err != nil {
+					t.Fatal(err)
+				}
+				texA := newTestSolidTexture(t, g, w, h, red)
+				defer texA.Release()
+				texB := newTestSolidTexture(t, g, w, h, zero)
+				defer texB.Release()
+				texC := newTestSolidTexture(t, g, w, h, zero)
+				defer texC.Release()
+				s.presented(texA)
+				if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+					t.Fatal(err)
+				}
+
+				// Frame N: Kept() + full-screen damage + async FlushModeEndFrame.
+				if !s.Kept() {
+					t.Fatal("Frame N Kept() = false, want true")
+				}
+				s.SetDamage(fullRect)
+
+				if tc.beginFirstN {
+					if err := g.Begin(); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// Frame N+1: Kept() WITHOUT SetDamage (must NOT inherit Frame N's stale fullRect).
+				if !s.Kept() {
+					t.Fatal("Frame N+1 Kept() = false, want true")
+				}
+
+				if !tc.beginFirstN {
+					if err := g.Begin(); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				if !s.startFrom(texB, false) {
+					t.Fatal("Frame N startFrom = false, want true")
+				}
+				if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+					t.Fatal(err)
+				}
+
+				// Frame N+1 executes and presents: MUST copy texA into texC (not skip via stale
+				// fullRect) and MUST NOT pollute lastDamage with Frame N's damage.
+				if err := g.Begin(); err != nil {
+					t.Fatal(err)
+				}
+				if !s.startFrom(texC, false) {
+					t.Fatal("Frame N+1 startFrom = false, want true")
+				}
+				if got := readPixel(t, g, texC, 10, 10); got != red {
+					t.Fatalf("%s: Frame N+1 texC(10,10) = %v, want %v (leaked stale fullRect skipped s.last copy)", tc.name, got, red)
+				}
+				s.presented(texC)
+				s.mu.Lock()
+				ld := slices.Clone(s.lastDamage)
+				s.mu.Unlock()
+				if ld != nil {
+					t.Fatalf("%s: Frame N+1 lastDamage = %v, want nil", tc.name, ld)
+				}
+				if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
+	})
+
+	t.Run("ThreeFrameOffscreenAsyncEndFrame_Major2", func(t *testing.T) {
+		g := newTestGraphics(t)
+		s := &Surface{graphics: g}
+		g.surfacesMu.Lock()
+		g.surfaces = append(g.surfaces, s)
+		g.surfacesMu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.forgetLastLocked()
+			s.mu.Unlock()
+			g.surfacesMu.Lock()
+			g.surfaces = slices.DeleteFunc(g.surfaces, func(x *Surface) bool { return x == s })
+			g.surfacesMu.Unlock()
+		}()
+
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		texA := newTestSolidTexture(t, g, w, h, red)
+		defer texA.Release()
+		texB := newTestSolidTexture(t, g, w, h, zero)
+		defer texB.Release()
+		texC := newTestSolidTexture(t, g, w, h, zero)
+		defer texC.Release()
+		s.presented(texA)
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+
+		// Producer queues:
+		//   Frame 1: offscreen-only async FlushModeEndFrame (does NOT call s.Kept()).
+		//   Frame 2: Kept() + smallRect + async FlushModeEndFrame.
+		//   Frame 3: Kept() + fullRect + FlushModePresent.
+		// All producer calls happen before Frame 1's Begin() executes on the render thread.
+		if !s.Kept() {
+			t.Fatal("Frame 2 Kept() = false, want true")
+		}
+		s.SetDamage(smallRect)
+		if !s.Kept() {
+			t.Fatal("Frame 3 Kept() = false, want true")
+		}
+		s.SetDamage(fullRect)
+
+		// Render thread executes Frame 1 (offscreen-only: never calls startFrom on s).
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		pkAfterF1 := s.pendingKeptCalls
+		dmgAfterF1 := slices.Clone(s.damage)
+		s.mu.Unlock()
+		if pkAfterF1 != 2 {
+			t.Fatalf("after offscreen Frame 1: pendingKeptCalls = %d, want 2 (offscreen frame stole kept count)", pkAfterF1)
+		}
+		if !slices.Equal(dmgAfterF1, fullRect) {
+			t.Fatalf("after offscreen Frame 1: damage = %v, want %v", dmgAfterF1, fullRect)
+		}
+
+		// Render thread executes Frame 2 (partial draw with mid-frame FlushModeIntermediate):
+		// pendingKeptCalls == 2 forces batchMultiKept == true so startFrom MUST copy texA into texB.
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if !s.startFrom(texB, false) {
+			t.Fatal("Frame 2 startFrom = false, want true")
+		}
+		if got := readPixel(t, g, texB, 10, 10); got != red {
+			t.Fatalf("Frame 2 texB(10,10) = %v, want %v (offscreen Frame 1 stole pendingKeptCalls and caused Frame 2 to skip copy)", got, red)
+		}
+		// Intermediate flush inside Frame 2 must preserve frameUsedKept until EndFrame.
+		if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		s.mu.Lock()
+		pkAfterF2 := s.pendingKeptCalls
+		dmgAfterF2 := slices.Clone(s.damage)
+		s.mu.Unlock()
+		if pkAfterF2 != 1 {
+			t.Fatalf("after Frame 2: pendingKeptCalls = %d, want 1", pkAfterF2)
+		}
+		if !slices.Equal(dmgAfterF2, fullRect) {
+			t.Fatalf("after Frame 2: damage = %v, want %v", dmgAfterF2, fullRect)
+		}
+
+		// Render thread executes Frame 3: pendingKeptCalls == 1 and fullRect intact -> skips copy.
+		if err := g.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		if !s.startFrom(texC, false) {
+			t.Fatal("Frame 3 startFrom = false, want true")
+		}
+		if got := readPixel(t, g, texC, 10, 10); got != zero {
+			t.Fatalf("Frame 3 texC(10,10) = %v, want untouched %v", got, zero)
+		}
+		s.presented(texC)
+		if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+			t.Fatal(err)
+		}
+	})
+
 	t.Run("ConcurrentSetDamageAndEndFrame", func(t *testing.T) {
 		g := newTestGraphics(t)
 		s := &Surface{graphics: g}
@@ -1222,4 +1423,41 @@ func TestB6AsyncEndFrameSetDamageRace(t *testing.T) {
 		close(stop)
 		wg.Wait()
 	})
+}
+
+func TestB4RunInCATransactionCommitsOnHookPanic(t *testing.T) {
+	// Verify defer-guarded CATransaction.commit keeps the thread-local transaction stack
+	// balanced when a SyncNextPresent user hook panics.
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		panicked := false
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					panicked = true
+				}
+			}()
+			runInCATransaction(func() bool {
+				panic("user hook panic")
+			})
+		}()
+		if !panicked {
+			t.Error("expected panic from runInCATransaction hook")
+		}
+
+		// Subsequent transaction on the same OS thread must succeed cleanly.
+		ran := false
+		runInCATransaction(func() bool {
+			ran = true
+			return true
+		})
+		if !ran {
+			t.Error("follow-up runInCATransaction did not execute")
+		}
+	}()
+	<-done
 }

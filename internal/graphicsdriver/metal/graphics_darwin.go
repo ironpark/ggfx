@@ -312,7 +312,7 @@ type Surface struct {
 	batchDamageGen   uint64
 	batchActive      bool
 	pendingKeptCalls int
-	batchHasKept     bool
+	frameUsedKept    bool
 	batchMultiKept   bool
 	lastDamage       []image.Rectangle
 
@@ -357,19 +357,17 @@ func (s *Surface) beginBatch() {
 	s.batchDamaged = s.damaged
 	s.batchDamageGen = s.damageGen
 	s.batchActive = true
-	s.batchHasKept = s.pendingKeptCalls > 0
 	s.batchMultiKept = s.pendingKeptCalls > 1
 	s.mu.Unlock()
 }
 
 // endIntermediateBatch ends the render-batch damage snapshot for FlushModeIntermediate without
-// retiring logical-frame damage or pendingKeptCalls.
+// retiring logical-frame damage, frameUsedKept, or pendingKeptCalls.
 func (s *Surface) endIntermediateBatch() {
 	s.mu.Lock()
 	s.batchDamage = s.batchDamage[:0]
 	s.batchDamaged = false
 	s.batchActive = false
-	s.batchHasKept = false
 	s.batchMultiKept = false
 	s.mu.Unlock()
 }
@@ -383,6 +381,10 @@ func (s *Surface) Kept() bool {
 	s.keep = s.last != (mtl.Texture{})
 	if s.keep {
 		s.pendingKeptCalls++
+		// Starting a new kept frame clears any unretired producer damage from an earlier async
+		// frame so a frame that never calls SetDamage cannot inherit a previous frame's damage.
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
 	}
 	return s.keep
 }
@@ -394,6 +396,7 @@ func (s *Surface) ResetKept() {
 	s.mu.Lock()
 	s.keep = false
 	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	s.mu.Unlock()
 }
 
@@ -424,6 +427,7 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 		s.pendingState = drawableFresh
 		return false
 	}
+	s.frameUsedKept = true
 	if s.last == (mtl.Texture{}) {
 		s.pendingState = drawableIncomplete
 		return false
@@ -477,12 +481,12 @@ func (s *Surface) presented(tex mtl.Texture) {
 	s.pendingState = drawableFresh
 	s.keep = false
 	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	clearBatch := func() {
 		s.damage, s.damaged = s.damage[:0], false
 		s.damageGen++
 		s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
 		s.batchActive = false
-		s.batchHasKept = false
 		s.batchMultiKept = false
 	}
 	if state == drawableIncomplete {
@@ -532,12 +536,12 @@ func (s *Surface) endFrameWithoutPresent(present bool) {
 	}
 	if present {
 		s.pendingKeptCalls = 0
-	} else if s.batchHasKept && s.pendingKeptCalls > 0 {
+	} else if s.frameUsedKept && s.pendingKeptCalls > 0 {
 		s.pendingKeptCalls--
 	}
+	s.frameUsedKept = false
 	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
 	s.batchActive = false
-	s.batchHasKept = false
 	s.batchMultiKept = false
 }
 
@@ -591,6 +595,7 @@ func (s *Surface) resetKeptAndDamage() {
 	s.forgetLastLocked()
 	s.keep = false
 	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	s.pendingState = drawableFresh
 	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
 	if !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
@@ -654,6 +659,7 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 		s.forgetLastLocked()
 		s.pendingState = drawableFresh
 		s.pendingKeptCalls = 0
+		s.frameUsedKept = false
 		s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
 		if !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
 			s.damage, s.damaged = s.damage[:0], false
@@ -797,12 +803,15 @@ func runInCATransaction(fn func() bool) {
 	defer pool.Release()
 
 	cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+	shouldFlush := false
+	defer func() {
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
+		if shouldFlush {
+			ca.FlushTransaction()
+		}
+	}()
 	cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
-	shouldFlush := fn()
-	cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
-	if shouldFlush {
-		ca.FlushTransaction()
-	}
+	shouldFlush = fn()
 }
 
 func (s *Surface) Dispose() {
@@ -819,12 +828,12 @@ func (s *Surface) Dispose() {
 	s.forgetLastLocked()
 	s.keep = false
 	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	s.pendingState = drawableFresh
 	s.damage, s.damaged = s.damage[:0], false
 	s.damageGen++
 	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
 	s.batchActive = false
-	s.batchHasKept = false
 	s.batchMultiKept = false
 	s.syncPresent = false
 	s.syncHooks = nil
@@ -1254,6 +1263,11 @@ func (g *Graphics) SetQuadInstances(quads []graphics.QuadInstance) error {
 	qbSize := uintptr(len(quads)) * graphics.QuadInstanceBytes
 	buf, offset := g.uploadSpace(qbSize, uploadAlignment)
 	if buf == (mtl.Buffer{}) {
+		g.qb = mtl.Buffer{}
+		g.qbOffset = 0
+		g.quadCount = 0
+		g.inlineQuadCount = 0
+		g.usingInlineQuads = false
 		return fmt.Errorf("metal: allocating quad instance buffer (%d bytes) failed", qbSize)
 	}
 	dstBuf := unsafe.Slice((*byte)(buf.Contents()), offset+qbSize)
@@ -1385,7 +1399,9 @@ func (g *Graphics) flushCommandBuffer(present bool, surfaces []*Surface) error {
 				})
 			})
 		} else {
-			s.applyMLOpaqueIfChanged()
+			if s.view.runOnMainThread == nil {
+				s.applyMLOpaqueIfChanged()
+			}
 			s.view.presentDrawableWithTransaction(cb, s.drawable)
 		}
 	}
