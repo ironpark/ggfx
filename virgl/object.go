@@ -751,7 +751,8 @@ func (c *subContext) destroyObject(obj uint8, args []uint32) error {
 	return nil
 }
 
-// unbind clears each bound slot, each shader stage, and each view and sampler slot that hold handle.
+// unbind clears each bound slot, each shader stage, each surface of the framebuffer, and each view and
+// sampler slot that hold handle. A later object with the same handle is not bound.
 func (c *subContext) unbind(handle uint32) {
 	for _, obj := range []uint8{proto.ObjectBlend, proto.ObjectRasterizer, proto.ObjectDSA, proto.ObjectVertexElements} {
 		if slot := c.bindSlot(obj); *slot == handle {
@@ -762,6 +763,12 @@ func (c *subContext) unbind(handle uint32) {
 		if h == handle {
 			c.shaders[i] = 0
 		}
+	}
+	if c.framebuffer.color == handle {
+		c.framebuffer.color = 0
+	}
+	if c.framebuffer.depth == handle {
+		c.framebuffer.depth = 0
 	}
 	for _, slots := range []*[2][maxSamplerSlots]uint32{&c.views, &c.samplers} {
 		for stage := range slots {

@@ -182,7 +182,11 @@ if ! "$TMP/comparepix$exe" "$(native "$root/testdata/limited/scene_llvmpipe.txt"
 	fail "scene.txt differs from virgl/testdata/limited/scene_llvmpipe.txt"
 fi
 
-if awk '/connection/ && !/closed/ { bad = 1 } END { exit !bad }' "$TMP/server.log"; then
+# A connection ends without an error only with the exact text of a normal close. An error can hold the word
+# closed too. A log that awk cannot read is a failure.
+if ! awk '{ sub(/\r$/, "") }
+	/connection/ && !/^virgl-vtest: connection [0-9]+: closed$/ { bad = 1 }
+	END { exit bad }' "$TMP/server.log"; then
 	fail "the server log holds a connection error"
 fi
 

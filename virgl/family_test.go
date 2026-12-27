@@ -147,7 +147,7 @@ func drawVariants(d *Decoder, first, n int) error {
 }
 
 // TestFamilyLimitPipelines verifies the family limit of cached pipelines. Four decoders cache 256
-// pipelines each, and the next decoder gets the family error.
+// pipelines each, and the pipeline of the next decoder empties one of these caches.
 func TestFamilyLimitPipelines(t *testing.T) {
 	dev := newDrawDevice()
 	root := newDecoder(dev)
@@ -204,6 +204,47 @@ func TestFamilyLimitPipelines(t *testing.T) {
 	}
 }
 
+// TestFamilyEvictsLargestCache fills the family with the caches 256, 256, 256, 255, and 1. The decoder with one
+// pipeline keeps it, because the family closes the largest cache.
+func TestFamilyEvictsLargestCache(t *testing.T) {
+	dev := newDrawDevice()
+	root := newDecoder(dev)
+	t.Cleanup(root.Close)
+	mustCreateResource(t, root, texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64))
+	mustCreateResource(t, root, bufArgs(2, 96))
+	decs := []*Decoder{root}
+	for len(decs) < 5 {
+		d := mustSibling(t, root)
+		mustAttach(t, d, 1, 2)
+		decs = append(decs, d)
+	}
+	for i, n := range []int{decoderPipes, decoderPipes, decoderPipes, decoderPipes - 1, 1} {
+		if err := submitDrawState(decs[i]); err != nil {
+			t.Fatalf("decoder %d: %v", i, err)
+		}
+		if err := drawVariants(decs[i], 0, n); err != nil {
+			t.Fatalf("decoder %d: %v", i, err)
+		}
+	}
+	small := decs[4]
+	if err := drawVariants(small, 1, 7); err != nil {
+		t.Fatalf("draws of the small decoder in a full family: %v", err)
+	}
+	if n := len(small.pipelines); n != 8 {
+		t.Fatalf("the small decoder caches %d pipelines, want 8", n)
+	}
+	total, emptied := 0, 0
+	for _, d := range decs {
+		total += len(d.pipelines)
+		if len(d.pipelines) == 0 {
+			emptied++
+		}
+	}
+	if emptied != 1 || root.fam.pipelines != total {
+		t.Fatalf("%d caches empty, and the family counts %d of %d pipelines; want 1 empty cache", emptied, root.fam.pipelines, total)
+	}
+}
+
 // TestFamilyDecoderLimit verifies the limit on the open decoders of a family. The default is 64, and the
 // option of the family changes it. A decoder that closes twice gives back one place.
 func TestFamilyDecoderLimit(t *testing.T) {
@@ -246,7 +287,7 @@ func TestFamilyDecoderLimit(t *testing.T) {
 // The announced text counts while the shader is incomplete. The shader and object counts follow it.
 func TestFamilyCountsFollowShader(t *testing.T) {
 	decs := newFamily(t, 2)
-	d, other := decs[0], decs[1]
+	d, other, fam := decs[0], decs[1], decs[0].fam
 	text := append([]byte(drawVS), 0)
 	const split = 16
 	first := cmdWords(proto.CmdCreateObject, proto.ObjectShader,
@@ -255,7 +296,7 @@ func TestFamilyCountsFollowShader(t *testing.T) {
 		shaderWords(1, proto.StageVertex, split|shaderContinue, packBytes(text[split:]))...)
 	want := func(when string, objects, shaders, announced int) {
 		t.Helper()
-		got := d.fam.counts
+		got := fam.counts
 		if got.objects != objects || got.shaders != shaders || got.text != announced {
 			t.Fatalf("%s: family counts %d objects, %d shaders, %d text bytes; want %d, %d, %d",
 				when, got.objects, got.shaders, got.text, objects, shaders, announced)

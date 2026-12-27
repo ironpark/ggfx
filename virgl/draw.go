@@ -178,6 +178,9 @@ func (d *Decoder) setConstantBuffer(args []uint32) error {
 	if index != 0 {
 		return fmt.Errorf("virgl: constant buffer index %d, want 0", index)
 	}
+	if stage > maxShaderStage {
+		return fmt.Errorf("virgl: constant buffer stage %d is not in 0 to %d", stage, maxShaderStage)
+	}
 	if stage > proto.StageFragment {
 		if len(data) != 0 {
 			return fmt.Errorf("virgl: stage %d takes no constants", stage)
@@ -728,27 +731,15 @@ func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 }
 
 // pipelineFor returns the cached pipeline of key, which names vs and fs. A new key creates a pipeline from
-// the translated shader pair. A full cache closes all of its pipelines before it stores the new one. When the family
-// is full, the decoder first closes its own pipelines, and it fails if the family is still full.
+// the translated shader pair. A full cache closes all of its pipelines before it stores the new one. A full
+// family closes the largest cache of its decoders. So a decoder with few pipelines keeps them, and one
+// context cannot lock the others out.
 func (d *Decoder) pipelineFor(key pipelineKey, vs, fs *tgsi.Shader) (pipelineEntry, error) {
 	if e, ok := d.pipelines[key]; ok {
 		return e, nil
 	}
 	if d.fam.pipelines >= maxFamilyPipelines {
-		d.closePipelines()
-	}
-	// The pipelines are a cache. A full family closes the largest caches of the
-	// other decoders, so that one context cannot lock the others out.
-	for d.fam.pipelines >= maxFamilyPipelines {
-		victim := d.fam.largestCache()
-		if victim == nil {
-			break
-		}
-		victim.closePipelines()
-	}
-	if d.fam.pipelines >= maxFamilyPipelines {
-		return pipelineEntry{}, fmt.Errorf("virgl: pipeline: the family holds %d pipelines, the limit is %d",
-			d.fam.pipelines, maxFamilyPipelines)
+		d.fam.largestCache(d).closePipelines()
 	}
 	pair, err := d.pairFor(key.pairKey, vs, fs)
 	if err != nil {
@@ -767,16 +758,16 @@ func (d *Decoder) pipelineFor(key pipelineKey, vs, fs *tgsi.Shader) (pipelineEnt
 	return e, nil
 }
 
-// largestCache returns the open decoder of the family with the most cached
-// pipelines, or nil when no decoder caches a pipeline.
-func (f *family) largestCache() *Decoder {
-	var victim *Decoder
-	for d := range f.decoders {
-		if len(d.pipelines) > 0 && (victim == nil || len(d.pipelines) > len(victim.pipelines)) {
-			victim = d
+// largestCache returns the open decoder of the family with the most cached pipelines. It returns d when no
+// other decoder has more pipelines than d.
+func (f *family) largestCache(d *Decoder) *Decoder {
+	largest := d
+	for other := range f.decoders {
+		if len(other.pipelines) > len(largest.pipelines) {
+			largest = other
 		}
 	}
-	return victim
+	return largest
 }
 
 // closePipelines closes every cached pipeline of the decoder, gives them back to the family, and empties the cache.

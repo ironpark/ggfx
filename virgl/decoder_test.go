@@ -608,6 +608,31 @@ func TestDecoderErrorUnwrap(t *testing.T) {
 	}
 }
 
+// TestDecoderFramebufferUnbind destroys the surfaces of the framebuffer. A later surface with the same
+// handle must not become a part of the framebuffer without SET_FRAMEBUFFER_STATE.
+func TestDecoderFramebufferUnbind(t *testing.T) {
+	dec, dev := newDrawFixture(t, "")
+	mustCreateResource(t, dec, depthTexArgs(4, 64, 64, proto.BindDepthStencil))
+	mustCreateResource(t, dec, texArgs(5, proto.FormatR8G8B8A8Unorm, 64, 64))
+	destroy := func(handle uint32) []uint32 {
+		return cmdWords(proto.CmdDestroyObject, proto.ObjectSurface, handle)
+	}
+	mustSubmit(t, dec, flat(surfaceCmd(9, 4, proto.FormatS8UintZ24Unorm), surfaceCmd(20, 5, proto.FormatR8G8B8A8Unorm),
+		framebufferCmd(9, 1), destroy(20)))
+	wantFramebuffer(t, dec, fbState{color: 1, depth: 9})
+
+	mustSubmit(t, dec, flat(destroy(9), surfaceCmd(9, 4, proto.FormatS8UintZ24Unorm)))
+	wantFramebuffer(t, dec, fbState{color: 1})
+
+	mustSubmit(t, dec, flat(destroy(1), surfaceCmd(1, 5, proto.FormatR8G8B8A8Unorm)))
+	wantFramebuffer(t, dec, fbState{})
+	wantCommandErr(t, dec.Submit(plainDraw(3)), 0, "DRAW_VBO", "no color surface is set")
+	wantCounts(t, dev, 0, 0)
+
+	mustSubmit(t, dec, flat(framebufferCmd(0, 1), plainDraw(3)))
+	wantCounts(t, dev, 1, 1)
+}
+
 func TestDecoderClose(t *testing.T) {
 	dec, dev := newFakeDecoder(t)
 	mustCreateResource(t, dec, texArgs(1, proto.FormatR8G8B8A8Unorm, 8, 8))

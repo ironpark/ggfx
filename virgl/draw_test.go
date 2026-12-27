@@ -596,6 +596,9 @@ func TestDrawConstantWords(t *testing.T) {
 		{"index 1", setConstantCmd(0, 1, 1), "constant buffer index 1, want 0"},
 		{"stage 2 with data", setConstantCmd(2, 0, 1), "stage 2 takes no constants"},
 		{"stage 2 without data", setConstantCmd(2, 0), ""},
+		{"stage 5 without data", setConstantCmd(5, 0), ""},
+		{"stage 6 without data", setConstantCmd(6, 0), "stage 6 is not in 0 to 5"},
+		{"stage 6 with data", setConstantCmd(6, 0, 1), "stage 6 is not in 0 to 5"},
 		{"too large", setConstantCmd(0, 0, make([]uint32, 16385)...), "constant data is 65540 bytes, the limit is 65536"},
 	}
 	for _, c := range cases {

@@ -109,3 +109,23 @@ func TestPipelineReleasesShader(t *testing.T) {
 	}
 	runtime.KeepAlive(dec)
 }
+
+// TestCloseReleasesState keeps a closed decoder. It must not keep its objects, its family, or its device.
+func TestCloseReleasesState(t *testing.T) {
+	root, _ := newFakeDecoder(t)
+	sib := mustSibling(t, root)
+	for _, c := range []struct {
+		name string
+		d    *Decoder
+	}{{"a sibling that closes first", sib}, {"the last decoder", root}} {
+		mustSubmit(t, c.d, setConstantCmd(proto.StageVertex, 0, make([]uint32, 64)...))
+		c.d.Close()
+		if c.d.dev != nil || c.d.res != nil || c.d.fam != nil || c.d.ctx != nil || c.d.pipelines != nil {
+			t.Errorf("%s: the closed decoder keeps its state", c.name)
+		}
+		if v1, v2 := c.d.Caps(); len(v1) == 0 || len(v2) == 0 {
+			t.Errorf("%s: no capability sets after Close", c.name)
+		}
+		c.d.Close()
+	}
+}

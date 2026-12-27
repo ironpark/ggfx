@@ -249,22 +249,27 @@ func (d *Decoder) DeviceLost() error {
 // Close closes the pipelines of the decoder, gives back its share of the family limits, and detaches
 // its resources. A resource that no other decoder has attached is removed. The last open decoder of a
 // family also closes the device that NewDeviceDecoder made. A second call does nothing.
+//
+// A closed decoder keeps only its capability sets, so a caller that holds it keeps no other memory alive.
 func (d *Decoder) Close() {
 	if d.closed {
 		return
 	}
 	d.closed = true
 	d.closePipelines()
-	delete(d.fam.decoders, d)
 	d.ctx.counts.release()
 	d.res.release()
-	if len(d.fam.views) > 0 {
+	f := d.fam
+	delete(f.decoders, d)
+	d.dev, d.res, d.fam, d.ctx = nil, nil, nil, nil
+	d.pipelines = nil
+	if len(f.views) > 0 {
 		return
 	}
-	d.fam.table.close()
-	if d.fam.closeDev != nil {
-		d.fam.closeDev()
-		d.fam.closeDev = nil
+	f.table.close()
+	if f.closeDev != nil {
+		f.closeDev()
+		f.closeDev = nil
 	}
 }
 
