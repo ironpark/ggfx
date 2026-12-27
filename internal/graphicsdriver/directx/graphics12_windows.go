@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"slices"
 	"unsafe"
 
@@ -211,7 +212,8 @@ type graphics12 struct {
 	indicesUse  recent.Peak
 	batchesUse  recent.Peak
 
-	graphicsInfra *graphicsInfra
+	graphicsInfra             *graphicsInfra
+	supportsDirectComposition bool
 
 	// surfaces are the surfaces that have render targets, in creation order.
 	surfaces []*surface12
@@ -372,6 +374,8 @@ func (g *graphics12) initializeDesktop(useWARP bool, useDebugLayer bool, useDRED
 		return err
 	}
 	i.Dispose()
+
+	g.supportsDirectComposition = g.graphicsInfra.supportsComposition(unsafe.Pointer(g.commandQueue))
 
 	return nil
 }
@@ -978,6 +982,7 @@ func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) (fe
 
 	// Only this surface's render targets are released. The other surfaces' swap chains are not
 	// affected by ResizeBuffers.
+	s.drawn = false
 	s.releaseRenderTargets()
 	defer func() {
 		if ferr != nil {
@@ -1125,6 +1130,9 @@ func (g *graphics12) Begin() error {
 // IsOccluded reports whether the screen is invisible: whether none of the windows presented at the
 // last present was visible.
 func (g *graphics12) IsOccluded() bool {
+	if g.graphicsInfra == nil {
+		return false
+	}
 	return g.graphicsInfra.occluded.Load()
 }
 
@@ -1181,6 +1189,7 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) (ferr error) {
 		if err := g.waitForCommandQueue(); err != nil {
 			return err
 		}
+		g.prevBeginFrameIndex = -1
 		g.releaseResources(g.frameIndex)
 		g.resetVerticesAndIndices(g.frameIndex, true)
 		g.pipelineStates.resetFrame(g.frameIndex, false)
@@ -1286,7 +1295,18 @@ func (g *graphics12) moveToNextFrame() error {
 	// buffer, as a swap chain's back buffer is not reused until frameCount presents later.
 	g.frameIndex = (g.frameIndex + 1) % frameCount
 
-	if g.fences[g.frameIndex].GetCompletedValue() < g.fenceValues[g.frameIndex] {
+	completed := g.fences[g.frameIndex].GetCompletedValue()
+	if completed == math.MaxUint64 {
+		var reason error
+		if g.device != nil {
+			reason = g.device.GetDeviceRemovedReason()
+		}
+		if reason == nil {
+			reason = _DXGI_ERROR_DEVICE_REMOVED
+		}
+		return g.loseDevice(reason)
+	}
+	if completed < g.fenceValues[g.frameIndex] {
 		if err := g.fences[g.frameIndex].SetEventOnCompletion(g.fenceValues[g.frameIndex], g.fenceWaitEvent); err != nil {
 			return g.loseDevice(err)
 		}
@@ -1383,6 +1403,7 @@ func (g *graphics12) finishGPUWork(reopen bool) error {
 	if reopen && wasOpen {
 		return g.reopenDrawCommandList(true)
 	}
+	g.prevBeginFrameIndex = -1
 	return nil
 }
 
@@ -1415,6 +1436,7 @@ func (g *graphics12) reopenDrawCommandList(resetAllocator bool) error {
 		return g.loseDevice(err)
 	}
 	g.drawCommandListOpen = true
+	g.prevBeginFrameIndex = g.frameIndex
 	g.drawListState = drawListState12{}
 	return nil
 }
@@ -1483,10 +1505,13 @@ func (g *graphics12) withDeviceRemovedReason(err error) error {
 // It must be called before the window is created, as it decides whether the window can be created
 // without a redirection surface.
 func (g *graphics12) SupportsDirectComposition() bool {
-	return g.graphicsInfra.supportsComposition(unsafe.Pointer(g.commandQueue))
+	return g.supportsDirectComposition
 }
 
 func (g *graphics12) SetVertices(vertices []float32, indices []uint32) (ferr error) {
+	if g.lost != nil {
+		return g.lost
+	}
 	if len(vertices) == 0 || len(indices) == 0 {
 		return nil
 	}
@@ -1611,6 +1636,9 @@ func (g *graphics12) NewDepthImage(width, height int, format graphicsdriver.Pixe
 }
 
 func (g *graphics12) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
+	if g.lost != nil {
+		return nil, g.lost
+	}
 	if !g.SupportsPixelFormat(format) {
 		return nil, fmt.Errorf("directx: unsupported pixel format %s", format)
 	}
@@ -1712,10 +1740,14 @@ func (g *graphics12) newImage(width, height int, format graphicsdriver.PixelForm
 }
 
 func (g *graphics12) newScreenImage(s *surface12, width, height int) (graphicsdriver.Image, error) {
+	if g.lost != nil {
+		return nil, g.lost
+	}
 	if s.screenImage != nil {
 		s.screenImage.Dispose()
 		s.screenImage = nil
 	}
+	s.drawn = false
 
 	// updateSwapChain resizes the swap chain to the new size immediately, so the screen image can be
 	// created with the new size and the frame renders and presents at that size (#3477).
@@ -1794,6 +1826,12 @@ func (g *graphics12) ClipSpaceDepthZeroToOne() bool {
 }
 
 func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	if g.lost != nil {
+		return g.lost
+	}
+	if !g.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if shaderImpl == nil {
 		return fmt.Errorf("directx: shader is nil")
 	}

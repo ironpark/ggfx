@@ -77,6 +77,12 @@ func (i *image12) disposeImpl() {
 }
 
 func (i *image12) ClearDepth(depth float32, region image.Rectangle) error {
+	if i.graphics.lost != nil {
+		return i.graphics.lost
+	}
+	if !i.graphics.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if i.dsvDescriptorHeap == nil {
 		return nil
 	}
@@ -119,6 +125,12 @@ func (i *image12) dsvFormat() _DXGI_FORMAT {
 }
 
 func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
+	if i.graphics.lost != nil {
+		return i.graphics.lost
+	}
+	if !i.graphics.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if i.screen {
 		return errors.New("directx: ReadPixels cannot be called on the screen")
 	}
@@ -215,6 +227,12 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 }
 
 func (i *image12) WritePixels(args []graphicsdriver.PixelsArgs) error {
+	if i.graphics.lost != nil {
+		return i.graphics.lost
+	}
+	if !i.graphics.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if i.screen {
 		return errors.New("directx: WritePixels cannot be called on the screen")
 	}
