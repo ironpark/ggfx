@@ -26,7 +26,11 @@ import (
 	"github.com/ironpark/ggfx/internal/recent"
 )
 
-const floatSizeInBytes = 4
+const (
+	floatSizeInBytes      = 4
+	minUniformBufferBytes = 64 << 10
+	maxUniformBufferBytes = 4 << 20
+)
 
 // enableVertexAttributes starts using the array buffer, laid out as
 // graphicsdriver.VertexAttributeSizes says: attribute i at location i, as the shaders'
@@ -61,24 +65,27 @@ type openGLState struct {
 	arrayBufferUse        recent.Peak
 	elementArrayBufferUse recent.Peak
 
-	// uniformBuffers hold the internal and the user's uniform blocks, bound at the binding points
-	// graphicsdriver.GLInternalUniformBlockBinding and graphicsdriver.GLUserUniformBlockBinding.
-	uniformBuffers            [2]buffer
-	uniformBufferSizesInBytes [2]int
-	// uniformVersions are the versions of the blocks the buffers hold, 0 when unknown.
+	// uniformBuffer is a streaming ring UBO holding both internal and user uniform blocks,
+	// bound at graphicsdriver.GLInternalUniformBlockBinding and
+	// graphicsdriver.GLUserUniformBlockBinding via BindBufferRange at aligned offsets.
+	uniformBuffer            buffer
+	uniformBufferSizeInBytes int
+	uniformBufferOffset      int
+	uniformBufferFrameBytes  int
+	uniformBufferFrameReset  bool
+	uniformBufferUse         recent.Peak
+	// uniformVersions are the versions of the blocks currently bound at the binding points,
+	// 0 when unknown or invalidated by a ring reset/wraparound.
 	uniformVersions [2]uint64
 
-	// boundUniformBuffers are the buffers bound at the uniform blocks' binding points, and
-	// boundUniformBuffer the one bound at the generic GL_UNIFORM_BUFFER target, which
+	// boundUniformBuffer is the buffer bound at the generic GL_UNIFORM_BUFFER target, which
 	// BufferSubData writes. Zero is unknown.
-	boundUniformBuffers [2]buffer
-	boundUniformBuffer  buffer
+	boundUniformBuffer buffer
 
 	// vertexShaders are the shared vertex shaders by texture count.
 	vertexShaders map[int]*vertexShader
 
-	lastProgram       program
-	lastActiveTexture int
+	lastProgram program
 }
 
 // reset resets or initializes the OpenGL state.
@@ -89,8 +96,6 @@ func (s *openGLState) reset(context *context) error {
 
 	s.lastProgram = 0
 	context.ctx.UseProgram(0)
-	s.lastActiveTexture = 0
-	context.ctx.ActiveTexture(gl.TEXTURE0)
 	s.resetLastUniforms()
 
 	// Delete cached shared vertex shaders before dropping the map. On live contexts
@@ -113,12 +118,8 @@ func (s *openGLState) reset(context *context) error {
 	if s.vertexArray != 0 {
 		context.ctx.DeleteVertexArray(s.vertexArray)
 	}
-	for i, b := range s.uniformBuffers {
-		if b != 0 {
-			context.ctx.DeleteBuffer(uint32(b))
-		}
-		s.uniformBuffers[i] = 0
-		s.uniformBufferSizesInBytes[i] = 0
+	if s.uniformBuffer != 0 {
+		context.ctx.DeleteBuffer(uint32(s.uniformBuffer))
 	}
 
 	s.arrayBuffer = 0
@@ -126,6 +127,11 @@ func (s *openGLState) reset(context *context) error {
 	s.elementArrayBuffer = 0
 	s.elementArrayBufferSizeInBytes = 0
 	s.vertexArray = 0
+	s.uniformBuffer = 0
+	s.uniformBufferSizeInBytes = 0
+	s.uniformBufferOffset = 0
+	s.uniformBufferFrameBytes = 0
+	s.uniformBufferFrameReset = false
 
 	return nil
 }
@@ -147,13 +153,15 @@ func (s *openGLState) trimBuffers(context *context) {
 	}
 	s.elementArrayBufferUse = recent.Peak{}
 
-	for i, b := range s.uniformBuffers {
-		if b != 0 {
-			context.ctx.DeleteBuffer(uint32(b))
-			s.uniformBuffers[i] = 0
-			s.uniformBufferSizesInBytes[i] = 0
-		}
+	if s.uniformBuffer != 0 {
+		context.ctx.DeleteBuffer(uint32(s.uniformBuffer))
+		s.uniformBuffer = 0
+		s.uniformBufferSizeInBytes = 0
 	}
+	s.uniformBufferOffset = 0
+	s.uniformBufferFrameBytes = 0
+	s.uniformBufferFrameReset = false
+	s.uniformBufferUse = recent.Peak{}
 	s.resetLastUniforms()
 }
 
@@ -232,64 +240,185 @@ func (s *openGLState) setVertices(context *context, vertices []float32, indices 
 
 func (s *openGLState) resetLastUniforms() {
 	s.uniformVersions = [2]uint64{}
-	s.boundUniformBuffers = [2]buffer{}
 	s.boundUniformBuffer = 0
 }
 
-// setUniforms uploads the uniform blocks: the internal block, then the user's block, both laid
-// out as the shader expects. A block whose version its buffer holds is not uploaded, nor bound
-// again: the binding points are context state, shared by every program.
+func (s *openGLState) endUniformFrame() {
+	if s.uniformBufferFrameBytes > 0 {
+		s.uniformBufferUse.ObserveNow(min(s.uniformBufferFrameBytes, maxUniformBufferBytes))
+		s.uniformBufferFrameBytes = 0
+	}
+	if s.uniformBuffer != 0 {
+		s.uniformBufferFrameReset = true
+	}
+}
+
+func alignUp(n, align int) int {
+	if align <= 1 {
+		return n
+	}
+	if align&(align-1) == 0 {
+		return (n + align - 1) &^ (align - 1)
+	}
+	return ((n + align - 1) / align) * align
+}
+
+// setUniforms uploads changed uniform blocks into a streaming ring UBO at aligned offsets and binds
+// each changed block with BindBufferRange. A block whose version matches what is currently bound
+// stays valid until the ring resets at a frame boundary or wraps around.
 func (s *openGLState) setUniforms(context *context, uniforms []uint32, versions graphicsdriver.UniformVersions) {
 	blocks := [2][]uint32{uniforms[:graphics.PreservedUniformDwordCount], uniforms[graphics.PreservedUniformDwordCount:]}
 	blockVersions := [2]uint64{versions.Internal, versions.User}
 	bindings := [2]uint32{graphicsdriver.GLInternalUniformBlockBinding, graphicsdriver.GLUserUniformBlockBinding}
+
+	var dirty [2]bool
+	anyDirty := false
 	for i, block := range blocks {
 		if len(block) == 0 {
 			continue
 		}
-		size := len(block) * int(unsafe.Sizeof(block[0]))
-		var created bool
-		if s.uniformBufferSizesInBytes[i] < size {
-			if s.uniformBuffers[i] != 0 {
-				context.ctx.DeleteBuffer(uint32(s.uniformBuffers[i]))
-			}
-			newSize := recent.NextPowerOf2(size)
-			// newUniformBuffer binds the buffer at the generic target. A deleted buffer's name can be
-			// reused, so its binding point is bound again.
-			s.uniformBuffers[i] = context.newUniformBuffer(newSize)
-			s.uniformBufferSizesInBytes[i] = newSize
-			s.uniformVersions[i] = 0
-			s.boundUniformBuffers[i] = 0
-			s.boundUniformBuffer = s.uniformBuffers[i]
-			created = true
+		if s.uniformBuffer == 0 || blockVersions[i] == 0 || s.uniformVersions[i] != blockVersions[i] {
+			dirty[i] = true
+			anyDirty = true
 		}
-		b := s.uniformBuffers[i]
-		if s.boundUniformBuffers[i] != b {
-			// BindBufferBase binds the generic target too.
-			context.ctx.BindBufferBase(gl.UNIFORM_BUFFER, bindings[i], uint32(b))
-			s.boundUniformBuffers[i] = b
-			s.boundUniformBuffer = b
-		}
-		if blockVersions[i] != 0 && s.uniformVersions[i] == blockVersions[i] {
+	}
+	if !anyDirty {
+		// This draw reads the previously bound range in the current frame; do not jump back to
+		// offset 0 on a subsequent dirty draw of the same frame.
+		s.uniformBufferFrameReset = false
+		return
+	}
+
+	align := context.uniformBufferOffsetAlignment
+	if align <= 0 {
+		align = 256
+	}
+
+	var allNeed, dirtyNeed int
+	for i, block := range blocks {
+		if len(block) == 0 {
 			continue
 		}
-		if s.boundUniformBuffer != b {
-			context.ctx.BindBuffer(gl.UNIFORM_BUFFER, uint32(b))
-			s.boundUniformBuffer = b
+		alignedSize := alignUp(len(block)*int(unsafe.Sizeof(block[0])), align)
+		allNeed += alignedSize
+		if dirty[i] {
+			dirtyNeed += alignedSize
 		}
-		if !created && orphanBuffers {
-			context.ctx.BufferInit(gl.UNIFORM_BUFFER, s.uniformBufferSizesInBytes[i], gl.DYNAMIC_DRAW)
+	}
+
+	switch {
+	case s.uniformBuffer == 0:
+		for i, block := range blocks {
+			dirty[i] = len(block) > 0
 		}
+		s.uniformBufferFrameReset = false
+		s.uniformBufferFrameBytes = allNeed
+		desired := s.uniformBufferUse.Capacity(0, min(allNeed, maxUniformBufferBytes), minUniformBufferBytes)
+		if desired < allNeed {
+			desired = recent.NextPowerOf2(allNeed)
+		}
+		s.uniformBuffer = context.newUniformBuffer(desired)
+		if s.uniformBuffer == 0 {
+			s.uniformBufferSizeInBytes = 0
+			return
+		}
+		s.uniformBufferSizeInBytes = desired
+		s.uniformBufferOffset = 0
+		s.boundUniformBuffer = s.uniformBuffer
+		s.uniformVersions = [2]uint64{}
+
+	case s.uniformBufferFrameReset:
+		// New frame: reset ring to offset 0, resize via recent.Peak if needed, or orphan once.
+		// Because the ring's prior offsets are invalidated, re-upload all non-empty blocks.
+		for i, block := range blocks {
+			dirty[i] = len(block) > 0
+		}
+		s.uniformBufferFrameReset = false
+		s.uniformBufferFrameBytes = allNeed
+		desired := s.uniformBufferUse.Capacity(s.uniformBufferSizeInBytes, min(allNeed, maxUniformBufferBytes), minUniformBufferBytes)
+		if desired < allNeed {
+			desired = recent.NextPowerOf2(allNeed)
+		}
+		if desired != s.uniformBufferSizeInBytes {
+			context.ctx.DeleteBuffer(uint32(s.uniformBuffer))
+			s.uniformBuffer = context.newUniformBuffer(desired)
+			if s.uniformBuffer == 0 {
+				s.uniformBufferSizeInBytes = 0
+				s.uniformBufferOffset = 0
+				s.boundUniformBuffer = 0
+				s.uniformVersions = [2]uint64{}
+				return
+			}
+			s.uniformBufferSizeInBytes = desired
+			s.boundUniformBuffer = s.uniformBuffer
+		} else if orphanBuffers {
+			if s.boundUniformBuffer != s.uniformBuffer {
+				context.ctx.BindBuffer(gl.UNIFORM_BUFFER, uint32(s.uniformBuffer))
+				s.boundUniformBuffer = s.uniformBuffer
+			}
+			context.ctx.BufferInit(gl.UNIFORM_BUFFER, s.uniformBufferSizeInBytes, gl.DYNAMIC_DRAW)
+		}
+		s.uniformBufferOffset = 0
+		s.uniformVersions = [2]uint64{}
+
+	case s.uniformBufferOffset+dirtyNeed > s.uniformBufferSizeInBytes:
+		// Ring overflow mid-frame: grow up to maxUniformBufferBytes or orphan and wrap to 0.
+		// Invalidate cached versions so every non-empty block is re-bound in the new ring pass
+		// (also satisfying NVIDIA drivers that require rebinding after orphaning).
+		for i, block := range blocks {
+			dirty[i] = len(block) > 0
+		}
+		s.uniformBufferFrameBytes += allNeed
+		obs := min(s.uniformBufferFrameBytes, maxUniformBufferBytes)
+		if obs < allNeed {
+			obs = allNeed
+		}
+		desired := s.uniformBufferUse.Capacity(s.uniformBufferSizeInBytes, obs, minUniformBufferBytes)
+		if desired < allNeed {
+			desired = recent.NextPowerOf2(allNeed)
+		}
+		if desired != s.uniformBufferSizeInBytes {
+			context.ctx.DeleteBuffer(uint32(s.uniformBuffer))
+			s.uniformBuffer = context.newUniformBuffer(desired)
+			if s.uniformBuffer == 0 {
+				s.uniformBufferSizeInBytes = 0
+				s.uniformBufferOffset = 0
+				s.boundUniformBuffer = 0
+				s.uniformVersions = [2]uint64{}
+				return
+			}
+			s.uniformBufferSizeInBytes = desired
+			s.boundUniformBuffer = s.uniformBuffer
+		} else if orphanBuffers {
+			if s.boundUniformBuffer != s.uniformBuffer {
+				context.ctx.BindBuffer(gl.UNIFORM_BUFFER, uint32(s.uniformBuffer))
+				s.boundUniformBuffer = s.uniformBuffer
+			}
+			context.ctx.BufferInit(gl.UNIFORM_BUFFER, s.uniformBufferSizeInBytes, gl.DYNAMIC_DRAW)
+		}
+		s.uniformBufferOffset = 0
+		s.uniformVersions = [2]uint64{}
+
+	default:
+		s.uniformBufferFrameBytes += dirtyNeed
+	}
+
+	if s.boundUniformBuffer != s.uniformBuffer {
+		context.ctx.BindBuffer(gl.UNIFORM_BUFFER, uint32(s.uniformBuffer))
+		s.boundUniformBuffer = s.uniformBuffer
+	}
+	for i, block := range blocks {
+		if !dirty[i] {
+			continue
+		}
+		size := len(block) * int(unsafe.Sizeof(block[0]))
+		offset := s.uniformBufferOffset
 		bs := unsafe.Slice((*byte)(unsafe.Pointer(&block[0])), size)
-		context.ctx.BufferSubData(gl.UNIFORM_BUFFER, 0, bs)
-		if !created && orphanBuffers {
-			// Re-bind the indexed UBO binding point after orphaning: some drivers (notably
-			// NVIDIA's Linux OpenGL driver) cache the backing address at BindBufferBase and
-			// can keep reading stale storage if glBufferData reallocates it without rebinding.
-			context.ctx.BindBufferBase(gl.UNIFORM_BUFFER, bindings[i], uint32(b))
-			s.boundUniformBuffers[i] = b
-			s.boundUniformBuffer = b
-		}
+		context.ctx.BufferSubData(gl.UNIFORM_BUFFER, offset, bs)
+		// BindBufferRange binds the generic GL_UNIFORM_BUFFER target too.
+		context.ctx.BindBufferRange(gl.UNIFORM_BUFFER, bindings[i], uint32(s.uniformBuffer), offset, size)
+		s.boundUniformBuffer = s.uniformBuffer
+		s.uniformBufferOffset = offset + alignUp(size, align)
 		s.uniformVersions[i] = blockVersions[i]
 	}
 }
@@ -347,13 +476,7 @@ loop:
 			index:         idx,
 		})
 		s.setSamplerUnit(&g.context, i, idx)
-		if g.state.lastActiveTexture != idx {
-			g.context.ctx.ActiveTexture(uint32(gl.TEXTURE0 + idx))
-			g.state.lastActiveTexture = idx
-			g.context.lastTexture = 0 // Make sure next bindTexture call actually does something.
-		}
-
-		g.context.bindTexture(t.native)
+		g.context.bindTextureAt(idx, t.native)
 
 		idx++
 	}

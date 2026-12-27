@@ -48,6 +48,10 @@ type Image struct {
 	hasDepth          bool
 	pendingDepthClear bool
 	clearDepthVal     float32
+
+	// lastDrawGen is the Graphics.finishGen of the most recent DrawTriangles referencing this image
+	// as destination or source (0 if never drawn or before any draw).
+	lastDrawGen uint64
 }
 
 // framebuffer is a wrapper of OpenGL's framebuffer.
@@ -116,14 +120,26 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.surface != nil {
 		return errors.New("opengl: ReadPixels cannot be called on the screen")
 	}
+	if len(args) == 0 {
+		return nil
+	}
+	bpp := i.format.BytesPerPixel()
+	hasReads := false
+	for _, arg := range args {
+		if got, want := len(arg.Pixels), bpp*arg.Region.Dx()*arg.Region.Dy(); got != want {
+			return fmt.Errorf("opengl: len(buf) must be %d but was %d at ReadPixels", want, got)
+		}
+		if !arg.Region.Empty() {
+			hasReads = true
+		}
+	}
+	if !hasReads {
+		return nil
+	}
 	if err := i.ensureFramebuffer(); err != nil {
 		return err
 	}
-	for _, arg := range args {
-		if err := i.graphics.context.framebufferPixels(arg.Pixels, i.framebuffer, arg.Region, i.format); err != nil {
-			return err
-		}
-	}
+	i.graphics.context.readFramebufferPixels(i.framebuffer, i.format, args)
 	return nil
 }
 
@@ -184,13 +200,14 @@ func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
 
 	// Some drivers process glTexSubImage2D without waiting for pending draw commands, even though
 	// commands in a single context must be processed in order (#211, #593, #3487).
-	// Wait for completion of the pending draw commands explicitly before updating the texture.
+	// Wait for completion of the pending draw commands explicitly before updating a texture that
+	// was referenced by a draw since the last glFinish.
 	// The opposite order, draw commands issued after glTexSubImage2D, does not need an explicit wait,
 	// as drivers process this ordering correctly.
-	if i.graphics.drawCalled {
+	if i.lastDrawGen != 0 && i.lastDrawGen == i.graphics.finishGen {
 		i.graphics.context.ctx.Finish()
+		i.graphics.finishGen++
 	}
-	i.graphics.drawCalled = false
 
 	ctx := i.graphics.context.ctx
 	i.graphics.context.bindTexture(i.texture)

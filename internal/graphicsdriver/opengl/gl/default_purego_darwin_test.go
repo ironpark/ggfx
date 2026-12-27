@@ -34,6 +34,7 @@ func newNoopPuregoContext(tb testing.TB) *defaultContext {
 		gpActiveTexture:         fn,
 		gpBindBuffer:            fn,
 		gpBindBufferBase:        fn,
+		gpBindBufferRange:       fn,
 		gpBindFramebuffer:       fn,
 		gpBindTexture:           fn,
 		gpBindVertexArray:       fn,
@@ -66,6 +67,7 @@ func TestPuregoPerDrawZeroAllocs(t *testing.T) {
 		c.BindVertexArray(4)
 		c.BindBuffer(UNIFORM_BUFFER, 5)
 		c.BindBufferBase(UNIFORM_BUFFER, 1, 5)
+		c.BindBufferRange(UNIFORM_BUFFER, 1, 5, 256, len(buf))
 		c.BufferInit(UNIFORM_BUFFER, len(buf), DYNAMIC_DRAW)
 		c.BufferSubData(UNIFORM_BUFFER, 0, buf)
 		c.BlendFuncSeparate(ONE, ONE_MINUS_SRC_ALPHA, ONE, ONE_MINUS_SRC_ALPHA)

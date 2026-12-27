@@ -28,6 +28,7 @@ type defaultContext struct {
 	gpAttachShader            uintptr
 	gpBindBuffer              uintptr
 	gpBindBufferBase          uintptr
+	gpBindBufferRange         uintptr
 	gpGetUniformBlockIndex    uintptr
 	gpUniformBlockBinding     uintptr
 	gpBindFramebuffer         uintptr
@@ -212,6 +213,10 @@ func (c *defaultContext) BindBuffer(target uint32, buffer uint32) {
 
 func (c *defaultContext) BindBufferBase(target uint32, index uint32, buffer uint32) {
 	c.call3(c.gpBindBufferBase, uintptr(target), uintptr(index), uintptr(buffer))
+}
+
+func (c *defaultContext) BindBufferRange(target uint32, index uint32, buffer uint32, offset int, size int) {
+	c.call5(c.gpBindBufferRange, uintptr(target), uintptr(index), uintptr(buffer), uintptr(offset), uintptr(size))
 }
 
 func (c *defaultContext) GetUniformBlockIndex(program uint32, name string) uint32 {
@@ -561,6 +566,7 @@ func (c *defaultContext) LoadFunctions() error {
 	c.gpAttachShader = g.get("glAttachShader")
 	c.gpBindBuffer = g.get("glBindBuffer")
 	c.gpBindBufferBase = g.get("glBindBufferBase")
+	c.gpBindBufferRange = g.get("glBindBufferRange")
 	c.gpGetUniformBlockIndex = g.get("glGetUniformBlockIndex")
 	c.gpUniformBlockBinding = g.get("glUniformBlockBinding")
 	c.gpBindFramebuffer = g.get("glBindFramebuffer")

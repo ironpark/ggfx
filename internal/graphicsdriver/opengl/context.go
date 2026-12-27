@@ -22,6 +22,7 @@ import (
 	"image"
 	"runtime"
 
+	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl/gl"
 )
@@ -108,33 +109,54 @@ const invalidFramebuffer = (1 << 32) - 1
 type context struct {
 	ctx gl.Context
 
-	screenFramebuffer         framebufferNative // This might not be the default frame buffer '0' (e.g. iOS).
-	screenFramebufferCaptured bool
-	lastFramebuffer           framebufferNative
-	lastTexture               textureNative
-	lastViewportWidth         int
-	lastViewportHeight        int
-	lastBlend                 graphicsdriver.Blend
-	lastRenderState           graphicsdriver.RenderState
-	lastRenderStateValid      bool
-	lastFrontFace             uint32
-	lastScissor               [4]int32
-	lastScissorValid          bool
-	maxTextureSize            int
-	loaded                    bool
-	loadErr                   error
-	parallelShaderCompileDone bool
+	screenFramebuffer            framebufferNative // This might not be the default frame buffer '0' (e.g. iOS).
+	screenFramebufferCaptured    bool
+	lastFramebuffer              framebufferNative
+	lastTextures                 [graphics.ShaderSrcImageCount]textureNative
+	activeTexture                int
+	lastViewportWidth            int
+	lastViewportHeight           int
+	lastBlend                    graphicsdriver.Blend
+	lastBlendValid               bool
+	lastRenderState              graphicsdriver.RenderState
+	lastDepthValid               bool
+	lastCullValid                bool
+	lastFrontFace                uint32
+	lastScissor                  [4]int32
+	lastScissorValid             bool
+	maxTextureSize               int
+	uniformBufferOffsetAlignment int
+	loaded                       bool
+	loadErr                      error
+	parallelShaderCompileDone    bool
 
 	// tmpPixels is scratch for reading an A8 framebuffer as RGBA on OpenGL ES.
 	tmpPixels []byte
 }
 
+func (c *context) setActiveTexture(unit int) {
+	if c.activeTexture == unit {
+		return
+	}
+	c.ctx.ActiveTexture(uint32(gl.TEXTURE0 + unit))
+	c.activeTexture = unit
+}
+
 func (c *context) bindTexture(t textureNative) {
-	if c.lastTexture == t {
+	if c.lastTextures[c.activeTexture] == t {
 		return
 	}
 	c.ctx.BindTexture(gl.TEXTURE_2D, uint32(t))
-	c.lastTexture = t
+	c.lastTextures[c.activeTexture] = t
+}
+
+func (c *context) bindTextureAt(unit int, t textureNative) {
+	if c.lastTextures[unit] == t {
+		return
+	}
+	c.setActiveTexture(unit)
+	c.ctx.BindTexture(gl.TEXTURE_2D, uint32(t))
+	c.lastTextures[unit] = t
 }
 
 func (c *context) bindFramebuffer(f framebufferNative) {
@@ -156,16 +178,8 @@ func (c *context) setViewport(f *framebuffer) {
 	// Use the same size of the framebuffer here.
 	c.ctx.Viewport(0, 0, int32(f.viewportWidth), int32(f.viewportHeight))
 
-	// glViewport must be called at least at every frame on iOS.
-	// As the screen framebuffer is the last render target, next SetViewport should be
-	// the first call at a frame.
-	if f.native == c.screenFramebuffer {
-		c.lastViewportWidth = 0
-		c.lastViewportHeight = 0
-	} else {
-		c.lastViewportWidth = f.viewportWidth
-		c.lastViewportHeight = f.viewportHeight
-	}
+	c.lastViewportWidth = f.viewportWidth
+	c.lastViewportHeight = f.viewportHeight
 }
 
 func (c *context) newScreenFramebuffer(width, height int) *framebuffer {
@@ -199,16 +213,20 @@ func (c *context) reset() error {
 
 	c.maxTextureSize = 0
 	c.parallelShaderCompileDone = false
-	c.lastTexture = 0
+	c.lastTextures = [graphics.ShaderSrcImageCount]textureNative{}
+	c.activeTexture = 0
 	c.lastFramebuffer = invalidFramebuffer
 	c.lastViewportWidth = 0
 	c.lastViewportHeight = 0
 	c.lastBlend = graphicsdriver.Blend{}
+	c.lastBlendValid = false
 	c.lastRenderState = graphicsdriver.RenderState{}
-	c.lastRenderStateValid = false
+	c.lastDepthValid = false
+	c.lastCullValid = false
 	c.lastFrontFace = 0
 	c.lastScissorValid = false
 
+	c.ctx.ActiveTexture(gl.TEXTURE0)
 	c.ctx.Enable(gl.BLEND)
 	c.ctx.Enable(gl.SCISSOR_TEST)
 	c.ctx.Disable(gl.DEPTH_TEST)
@@ -220,6 +238,11 @@ func (c *context) reset() error {
 		c.screenFramebufferCaptured = true
 	}
 	c.bindFramebuffer(c.screenFramebuffer)
+	align := c.ctx.GetInteger(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT)
+	if align <= 0 {
+		align = 256
+	}
+	c.uniformBufferOffsetAlignment = align
 	// TODO: Need to update screenFramebufferWidth/Height?
 	return nil
 }
@@ -235,20 +258,31 @@ func (c *context) scissor(x, y, width, height int32) {
 }
 
 func (c *context) blend(blend graphicsdriver.Blend) {
-	if c.lastBlend == blend {
+	if c.lastBlendValid && c.lastBlend == blend {
 		return
 	}
+	if !c.lastBlendValid ||
+		c.lastBlend.BlendFactorSourceRGB != blend.BlendFactorSourceRGB ||
+		c.lastBlend.BlendFactorDestinationRGB != blend.BlendFactorDestinationRGB ||
+		c.lastBlend.BlendFactorSourceAlpha != blend.BlendFactorSourceAlpha ||
+		c.lastBlend.BlendFactorDestinationAlpha != blend.BlendFactorDestinationAlpha {
+		c.ctx.BlendFuncSeparate(
+			uint32(convertBlendFactor(blend.BlendFactorSourceRGB)),
+			uint32(convertBlendFactor(blend.BlendFactorDestinationRGB)),
+			uint32(convertBlendFactor(blend.BlendFactorSourceAlpha)),
+			uint32(convertBlendFactor(blend.BlendFactorDestinationAlpha)),
+		)
+	}
+	if !c.lastBlendValid ||
+		c.lastBlend.BlendOperationRGB != blend.BlendOperationRGB ||
+		c.lastBlend.BlendOperationAlpha != blend.BlendOperationAlpha {
+		c.ctx.BlendEquationSeparate(
+			uint32(convertBlendOperation(blend.BlendOperationRGB)),
+			uint32(convertBlendOperation(blend.BlendOperationAlpha)),
+		)
+	}
 	c.lastBlend = blend
-	c.ctx.BlendFuncSeparate(
-		uint32(convertBlendFactor(blend.BlendFactorSourceRGB)),
-		uint32(convertBlendFactor(blend.BlendFactorDestinationRGB)),
-		uint32(convertBlendFactor(blend.BlendFactorSourceAlpha)),
-		uint32(convertBlendFactor(blend.BlendFactorDestinationAlpha)),
-	)
-	c.ctx.BlendEquationSeparate(
-		uint32(convertBlendOperation(blend.BlendOperationRGB)),
-		uint32(convertBlendOperation(blend.BlendOperationAlpha)),
-	)
+	c.lastBlendValid = true
 }
 
 func (c *context) setRenderState(rs graphicsdriver.RenderState, hasDepth bool, flipsY bool, is3D bool) {
@@ -256,7 +290,7 @@ func (c *context) setRenderState(rs graphicsdriver.RenderState, hasDepth bool, f
 		rs.DepthTest = graphicsdriver.DepthNone
 		rs.DepthWrite = false
 	}
-	if !c.lastRenderStateValid || c.lastRenderState != rs {
+	if !c.lastDepthValid || c.lastRenderState.DepthTest != rs.DepthTest || c.lastRenderState.DepthWrite != rs.DepthWrite {
 		if rs.DepthTest == graphicsdriver.DepthNone && !rs.DepthWrite {
 			c.ctx.Disable(gl.DEPTH_TEST)
 			c.ctx.DepthMask(false)
@@ -265,6 +299,11 @@ func (c *context) setRenderState(rs graphicsdriver.RenderState, hasDepth bool, f
 			c.ctx.DepthFunc(convertDepthFunc(rs.DepthTest))
 			c.ctx.DepthMask(rs.DepthWrite)
 		}
+		c.lastRenderState.DepthTest = rs.DepthTest
+		c.lastRenderState.DepthWrite = rs.DepthWrite
+		c.lastDepthValid = true
+	}
+	if !c.lastCullValid || c.lastRenderState.CullMode != rs.CullMode {
 		switch rs.CullMode {
 		case graphicsdriver.CullNone:
 			c.ctx.Disable(gl.CULL_FACE)
@@ -277,8 +316,8 @@ func (c *context) setRenderState(rs graphicsdriver.RenderState, hasDepth bool, f
 		default:
 			panic(fmt.Sprintf("opengl: invalid cull mode %d", rs.CullMode))
 		}
-		c.lastRenderState = rs
-		c.lastRenderStateValid = true
+		c.lastRenderState.CullMode = rs.CullMode
+		c.lastCullValid = true
 	}
 
 	// 2D shaders treat clockwise in Y-down destination coordinates as front-facing
@@ -305,7 +344,7 @@ func (c *context) clearDepth(f *framebuffer, depth float32, region image.Rectang
 	c.ctx.DepthMask(true)
 	c.ctx.ClearDepthf(depth)
 	c.ctx.Clear(gl.DEPTH_BUFFER_BIT)
-	c.lastRenderStateValid = false
+	c.lastDepthValid = false
 }
 
 func (c *context) newDepthTexture(width, height int) (textureNative, error) {
@@ -390,55 +429,89 @@ func (c *context) supportsTextureSwizzle() bool {
 	return major > 3 || major == 3 && minor >= 3
 }
 
-// framebufferPixels reads the pixels of region of f, whose color attachment is of format, into buf,
-// rows tightly packed.
-func (c *context) framebufferPixels(buf []byte, f *framebuffer, region image.Rectangle, format graphicsdriver.PixelFormat) error {
-	if got, want := len(buf), format.BytesPerPixel()*region.Dx()*region.Dy(); got != want {
-		return fmt.Errorf("opengl: len(buf) must be %d but was %d at framebufferPixels", want, got)
-	}
-	if region.Empty() {
-		return nil
-	}
-
-	c.ctx.Flush()
+// readFramebufferPixels reads the requested regions of f, whose color attachment is of format,
+// into each arg's tightly packed Pixels buffer. Callers must validate arg buffer lengths first.
+func (c *context) readFramebufferPixels(f *framebuffer, format graphicsdriver.PixelFormat, args []graphicsdriver.PixelsArgs) {
 	c.bindFramebuffer(f.native)
-	x := int32(region.Min.X)
-	y := int32(region.Min.Y)
-	width := int32(region.Dx())
-	height := int32(region.Dy())
+
 	if format != graphicsdriver.PixelFormatA8 {
-		c.ctx.ReadPixels(buf, x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE)
-		return nil
+		for _, arg := range args {
+			if arg.Region.Empty() {
+				continue
+			}
+			c.ctx.ReadPixels(
+				arg.Pixels,
+				int32(arg.Region.Min.X),
+				int32(arg.Region.Min.Y),
+				int32(arg.Region.Dx()),
+				int32(arg.Region.Dy()),
+				gl.RGBA,
+				gl.UNSIGNED_BYTE,
+			)
+		}
+		return
 	}
 
 	if c.ctx.IsES() {
 		// OpenGL ES guarantees only GL_RGBA/GL_UNSIGNED_BYTE for a normalized color buffer (the
 		// other pair it reads is the implementation's choice), so read RGBA and keep red.
-		n := region.Dx() * region.Dy()
-		if cap(c.tmpPixels) < 4*n {
-			c.tmpPixels = make([]byte, 4*n)
+		maxBytes := 0
+		for _, arg := range args {
+			if arg.Region.Empty() {
+				continue
+			}
+			n := arg.Region.Dx() * arg.Region.Dy()
+			need := 4 * n
+			if need > maxBytes {
+				maxBytes = need
+			}
+			if cap(c.tmpPixels) < need {
+				c.tmpPixels = make([]byte, need)
+			}
+			tmp := c.tmpPixels[:need]
+			c.ctx.ReadPixels(
+				tmp,
+				int32(arg.Region.Min.X),
+				int32(arg.Region.Min.Y),
+				int32(arg.Region.Dx()),
+				int32(arg.Region.Dy()),
+				gl.RGBA,
+				gl.UNSIGNED_BYTE,
+			)
+			for i := range n {
+				arg.Pixels[i] = tmp[4*i]
+			}
 		}
-		tmp := c.tmpPixels[:4*n]
-		c.ctx.ReadPixels(tmp, x, y, width, height, gl.RGBA, gl.UNSIGNED_BYTE)
-		for i := range n {
-			buf[i] = tmp[4*i]
-		}
-		if cap(c.tmpPixels) > 64*1024 && 4*n < cap(c.tmpPixels)/4 {
+		if cap(c.tmpPixels) > 64*1024 && maxBytes < cap(c.tmpPixels)/4 {
 			c.tmpPixels = nil
 		}
-		return nil
+		return
 	}
 
 	// A row of 1 byte a pixel need not be a multiple of the default alignment of 4.
 	c.ctx.PixelStorei(gl.PACK_ALIGNMENT, 1)
-	c.ctx.ReadPixels(buf, x, y, width, height, gl.RED, gl.UNSIGNED_BYTE)
+	for _, arg := range args {
+		if arg.Region.Empty() {
+			continue
+		}
+		c.ctx.ReadPixels(
+			arg.Pixels,
+			int32(arg.Region.Min.X),
+			int32(arg.Region.Min.Y),
+			int32(arg.Region.Dx()),
+			int32(arg.Region.Dy()),
+			gl.RED,
+			gl.UNSIGNED_BYTE,
+		)
+	}
 	c.ctx.PixelStorei(gl.PACK_ALIGNMENT, 4)
-	return nil
 }
 
 func (c *context) deleteTexture(t textureNative) {
-	if c.lastTexture == t {
-		c.lastTexture = 0
+	for i, lt := range c.lastTextures {
+		if lt == t {
+			c.lastTextures[i] = 0
+		}
 	}
 	c.ctx.DeleteTexture(uint32(t))
 }

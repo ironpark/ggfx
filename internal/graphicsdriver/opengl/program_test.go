@@ -18,6 +18,7 @@ package opengl
 
 import (
 	"errors"
+	"image"
 	"slices"
 	"testing"
 
@@ -25,11 +26,13 @@ import (
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl/gl"
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
 type glCall struct {
 	op   string
 	u0   uint32
+	u1   uint32
 	i0   int
 	i1   int
 	size int
@@ -46,6 +49,8 @@ type recordingGLContext struct {
 	loadCalls     int
 	enableCalls   int
 	maxTexSizeVal int
+	uboAlignVal   int
+	isES          bool
 
 	boundFramebuffer uint32
 	nextFramebuffer  uint32
@@ -57,20 +62,43 @@ func (r *recordingGLContext) LoadFunctions() error {
 	r.loadCalls++
 	return r.loadErr
 }
-func (r *recordingGLContext) IsES() bool       { return false }
+func (r *recordingGLContext) IsES() bool       { return r.isES }
 func (r *recordingGLContext) GetError() uint32 { return gl.NO_ERROR }
 
-func (r *recordingGLContext) Enable(uint32)                                    { r.enableCalls++ }
-func (r *recordingGLContext) Disable(uint32)                                   {}
-func (r *recordingGLContext) DepthMask(bool)                                   {}
-func (r *recordingGLContext) BlendFuncSeparate(uint32, uint32, uint32, uint32) {}
-func (r *recordingGLContext) BlendEquationSeparate(uint32, uint32)             {}
+func (r *recordingGLContext) Enable(cap uint32) {
+	r.enableCalls++
+	r.calls = append(r.calls, glCall{op: "Enable", u0: cap})
+}
+func (r *recordingGLContext) Disable(cap uint32) {
+	r.calls = append(r.calls, glCall{op: "Disable", u0: cap})
+}
+func (r *recordingGLContext) DepthMask(flag bool) {
+	v := 0
+	if flag {
+		v = 1
+	}
+	r.calls = append(r.calls, glCall{op: "DepthMask", i0: v})
+}
+func (r *recordingGLContext) ClearDepthf(float32) {
+	r.calls = append(r.calls, glCall{op: "ClearDepthf"})
+}
+func (r *recordingGLContext) Clear(mask uint32) {
+	r.calls = append(r.calls, glCall{op: "Clear", u0: mask})
+}
+func (r *recordingGLContext) BlendFuncSeparate(srcRGB, dstRGB, srcA, dstA uint32) {
+	r.calls = append(r.calls, glCall{op: "BlendFuncSeparate", u0: srcRGB, u1: dstRGB, i0: int(srcA), i1: int(dstA)})
+}
+func (r *recordingGLContext) BlendEquationSeparate(modeRGB, modeA uint32) {
+	r.calls = append(r.calls, glCall{op: "BlendEquationSeparate", u0: modeRGB, u1: modeA})
+}
 func (r *recordingGLContext) GetInteger(pname uint32) int {
 	switch pname {
 	case gl.MAX_TEXTURE_SIZE:
 		return r.maxTexSizeVal
 	case gl.FRAMEBUFFER_BINDING:
 		return int(r.boundFramebuffer)
+	case gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT:
+		return r.uboAlignVal
 	default:
 		return 0
 	}
@@ -165,7 +193,31 @@ func (r *recordingGLContext) BindBuffer(target uint32, b uint32) {
 }
 
 func (r *recordingGLContext) BindBufferBase(target uint32, index uint32, b uint32) {
-	r.calls = append(r.calls, glCall{op: "BindBufferBase", u0: target, i0: int(index), i1: int(b)})
+	r.calls = append(r.calls, glCall{op: "BindBufferBase", u0: target, u1: b, i0: int(index), i1: int(b)})
+}
+
+func (r *recordingGLContext) BindBufferRange(target uint32, index uint32, b uint32, offset int, size int) {
+	r.calls = append(r.calls, glCall{op: "BindBufferRange", u0: target, u1: b, i0: int(index), i1: offset, size: size})
+}
+
+func (r *recordingGLContext) PixelStorei(pname uint32, param int32) {
+	r.calls = append(r.calls, glCall{op: "PixelStorei", u0: pname, i0: int(param)})
+}
+
+func (r *recordingGLContext) ReadPixels(dst []byte, x, y, width, height int32, format, xtype uint32) {
+	r.calls = append(r.calls, glCall{op: "ReadPixels", u0: format, i0: int(x), i1: int(y), size: len(dst)})
+}
+
+func (r *recordingGLContext) TexSubImage2D(target uint32, level, xoffset, yoffset, width, height int32, format, xtype uint32, pixels []byte) {
+	r.calls = append(r.calls, glCall{op: "TexSubImage2D", u0: format, size: len(pixels)})
+}
+
+func (r *recordingGLContext) Finish() {
+	r.calls = append(r.calls, glCall{op: "Finish"})
+}
+
+func (r *recordingGLContext) Flush() {
+	r.calls = append(r.calls, glCall{op: "Flush"})
 }
 
 func (r *recordingGLContext) BufferInit(target uint32, size int, usage uint32) {
@@ -197,7 +249,7 @@ func (r *recordingGLContext) resetCalls() {
 }
 
 func TestSetUniformsOrphaningAndCaching(t *testing.T) {
-	rec := &recordingGLContext{}
+	rec := &recordingGLContext{uboAlignVal: 256}
 	g := newGraphics(rec, color.ColorSpaceSRGB)
 	if err := g.state.reset(&g.context); err != nil {
 		t.Fatal(err)
@@ -205,78 +257,206 @@ func TestSetUniformsOrphaningAndCaching(t *testing.T) {
 	rec.resetCalls()
 
 	// Internal block + 16-byte user block (4 uint32s).
+	internalSize := graphics.PreservedUniformDwordCount * 4
+	internalAligned := alignUp(internalSize, 256)
 	u16 := make([]uint32, graphics.PreservedUniformDwordCount+4)
 	g.state.setUniforms(&g.context, u16, graphicsdriver.UniformVersions{Internal: 1, User: 10})
 
-	// Initial creation calls BufferInit once per block via newUniformBuffer, then BufferSubData,
-	// without a redundant second BufferInit.
-	var initCount, subCount int
-	for _, c := range rec.calls {
-		switch c.op {
-		case "BufferInit":
-			initCount++
-		case "BufferSubData":
-			subCount++
-		}
+	// Initial creation allocates one ring UBO (CreateBuffer + BindBuffer + BufferInit),
+	// uploads both blocks at aligned offsets, and binds each with BindBufferRange.
+	ubo := uint32(g.state.uniformBuffer)
+	wantFirst := []glCall{
+		{op: "CreateBuffer", u0: ubo},
+		{op: "BindBuffer", u0: gl.UNIFORM_BUFFER, i0: int(ubo)},
+		{op: "BufferInit", u0: gl.UNIFORM_BUFFER, i0: gl.DYNAMIC_DRAW, size: minUniformBufferBytes},
+		{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: 0, size: internalSize},
+		{op: "BindBufferRange", u0: gl.UNIFORM_BUFFER, u1: ubo, i0: int(graphicsdriver.GLInternalUniformBlockBinding), i1: 0, size: internalSize},
+		{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: internalAligned, size: 16},
+		{op: "BindBufferRange", u0: gl.UNIFORM_BUFFER, u1: ubo, i0: int(graphicsdriver.GLUserUniformBlockBinding), i1: internalAligned, size: 16},
 	}
-	if initCount != 2 || subCount != 2 {
-		t.Fatalf("first upload: got BufferInit=%d BufferSubData=%d, want 2, 2 (calls: %v)", initCount, subCount, rec.calls)
+	if !slices.Equal(rec.calls, wantFirst) {
+		t.Fatalf("first upload:\n got: %v\nwant: %v", rec.calls, wantFirst)
 	}
 
-	// Same non-zero versions: no uploads at all.
+	// Same non-zero versions: no GL calls at all.
 	rec.resetCalls()
 	g.state.setUniforms(&g.context, u16, graphicsdriver.UniformVersions{Internal: 1, User: 10})
 	if len(rec.calls) != 0 {
 		t.Fatalf("unchanged versions: got %v, want no GL calls", rec.calls)
 	}
 
-	// Distinct user version: must orphan the existing UBO, upload data, and re-bind its
-	// indexed UBO binding point on desktop GL so drivers that cache backing storage addresses
-	// at BindBufferBase (e.g. NVIDIA Linux) sample the freshly orphaned allocation.
+	// Distinct user version: appends at next aligned offset in the ring with NO BufferInit
+	// and only rebinds the user block via BindBufferRange (leaving internal binding untouched).
+	nextOff := internalAligned + 256
 	rec.resetCalls()
 	g.state.setUniforms(&g.context, u16, graphicsdriver.UniformVersions{Internal: 1, User: 11})
-	var want []glCall
-	if orphanBuffers {
-		want = append(want, glCall{op: "BufferInit", u0: gl.UNIFORM_BUFFER, size: 16, i0: gl.DYNAMIC_DRAW})
+	wantUser := []glCall{
+		{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: nextOff, size: 16},
+		{op: "BindBufferRange", u0: gl.UNIFORM_BUFFER, u1: ubo, i0: int(graphicsdriver.GLUserUniformBlockBinding), i1: nextOff, size: 16},
 	}
-	want = append(want, glCall{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: 0, size: 16})
-	if orphanBuffers {
-		want = append(want, glCall{op: "BindBufferBase", u0: gl.UNIFORM_BUFFER, i0: 1, i1: int(g.state.uniformBuffers[1])})
-	}
-	if !slices.Equal(rec.calls, want) {
-		t.Fatalf("user rewrite: got %v, want %v", rec.calls, want)
+	if !slices.Equal(rec.calls, wantUser) {
+		t.Fatalf("user rewrite:\n got: %v\nwant: %v", rec.calls, wantUser)
 	}
 
-	// Growing the user block to 64 bytes, then writing a 16-byte block, must orphan at the
-	// allocated 64-byte buffer size so a subsequent 64-byte write stays within storage bounds,
-	// and re-bind the indexed binding point afterward.
+	// Larger 64-byte user block still appends cleanly at the next aligned offset without orphaning.
 	u64 := make([]uint32, graphics.PreservedUniformDwordCount+16)
-	g.state.setUniforms(&g.context, u64, graphicsdriver.UniformVersions{Internal: 1, User: 12})
+	nextOff += 256
 	rec.resetCalls()
-	g.state.setUniforms(&g.context, u16, graphicsdriver.UniformVersions{Internal: 1, User: 13})
-	if orphanBuffers {
-		wantSmall := []glCall{
-			{op: "BufferInit", u0: gl.UNIFORM_BUFFER, size: 64, i0: gl.DYNAMIC_DRAW},
-			{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: 0, size: 16},
-			{op: "BindBufferBase", u0: gl.UNIFORM_BUFFER, i0: 1, i1: int(g.state.uniformBuffers[1])},
-		}
-		if !slices.Equal(rec.calls, wantSmall) {
-			t.Fatalf("smaller rewrite after grow: got %v, want %v", rec.calls, wantSmall)
-		}
+	g.state.setUniforms(&g.context, u64, graphicsdriver.UniformVersions{Internal: 1, User: 12})
+	want64 := []glCall{
+		{op: "BufferSubData", u0: gl.UNIFORM_BUFFER, i0: nextOff, size: 64},
+		{op: "BindBufferRange", u0: gl.UNIFORM_BUFFER, u1: ubo, i0: int(graphicsdriver.GLUserUniformBlockBinding), i1: nextOff, size: 64},
+	}
+	if !slices.Equal(rec.calls, want64) {
+		t.Fatalf("64-byte user update:\n got: %v\nwant: %v", rec.calls, want64)
 	}
 
-	// Version 0 (unknown) must still upload instead of matching a zero cached version.
+	// Version 0 (unknown) must still upload both blocks into fresh aligned ring slots.
 	g.state.resetLastUniforms()
 	rec.resetCalls()
 	g.state.setUniforms(&g.context, u16, graphicsdriver.UniformVersions{})
-	subCount = 0
+	var subCount, rangeCount int
 	for _, c := range rec.calls {
-		if c.op == "BufferSubData" {
+		switch c.op {
+		case "BufferSubData":
 			subCount++
+		case "BindBufferRange":
+			rangeCount++
 		}
 	}
-	if subCount != 2 {
-		t.Fatalf("version 0 upload: got BufferSubData=%d, want 2 (calls: %v)", subCount, rec.calls)
+	if subCount != 2 || rangeCount != 2 {
+		t.Fatalf("version 0 upload: got BufferSubData=%d BindBufferRange=%d, want 2, 2 (calls: %v)", subCount, rangeCount, rec.calls)
+	}
+}
+
+// TestSetUniformsRingAlignmentWraparoundAndShrink verifies go_opengl-O3: offset alignment
+// (including default fallback and non-power-of-two), ring wraparound rebinding unchanged blocks,
+// frame boundary orphaning, and recent.Peak auto-shrinking.
+func TestSetUniformsRingAlignmentWraparoundAndShrink(t *testing.T) {
+	// 1. Default alignment fallback (GetInteger returning 0 -> 256) and custom/non-POT alignment.
+	for _, tc := range []struct {
+		query int
+		want  int
+	}{
+		{query: 0, want: 256},
+		{query: 64, want: 64},
+		{query: 48, want: 48},
+	} {
+		rec := &recordingGLContext{uboAlignVal: tc.query}
+		g := newGraphics(rec, color.ColorSpaceSRGB)
+		if err := g.state.reset(&g.context); err != nil {
+			t.Fatal(err)
+		}
+		if g.context.uniformBufferOffsetAlignment != tc.want {
+			t.Fatalf("align query=%d: got %d, want %d", tc.query, g.context.uniformBufferOffsetAlignment, tc.want)
+		}
+		u := make([]uint32, graphics.PreservedUniformDwordCount+5) // 20 bytes
+		rec.resetCalls()
+		for v := uint64(1); v <= 5; v++ {
+			g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: v, User: v + 100})
+		}
+		for _, c := range rec.calls {
+			if c.op == "BindBufferRange" {
+				if c.i1%tc.want != 0 {
+					t.Fatalf("align=%d: BindBufferRange offset=%d not aligned", tc.want, c.i1)
+				}
+				if c.i1+c.size > g.state.uniformBufferSizeInBytes {
+					t.Fatalf("align=%d: range [%d, %d) exceeds buffer size %d", tc.want, c.i1, c.i1+c.size, g.state.uniformBufferSizeInBytes)
+				}
+			}
+		}
+	}
+
+	// 2. Wraparound must re-upload and re-bind unchanged blocks in the new/orphaned ring pass,
+	// and recent.Peak must shrink the ring back down after a spike ages out.
+	rec := &recordingGLContext{uboAlignVal: 256}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.state.reset(&g.context); err != nil {
+		t.Fatal(err)
+	}
+	u := make([]uint32, graphics.PreservedUniformDwordCount+16)
+	// First upload sets internal=1, user=1.
+	g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 1, User: 1})
+	initialCap := g.state.uniformBufferSizeInBytes
+
+	// Keep internal=1 constant while updating user version enough times to overflow initialCap,
+	// and verify wraparound rebinds both blocks; then grow past ShrinkFactor*minUniformBufferBytes
+	// so aging out exercises automatic shrinking back to minUniformBufferBytes.
+	v := uint64(2)
+	for g.state.uniformBufferSizeInBytes == initialCap {
+		rec.resetCalls()
+		g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 1, User: v})
+		v++
+		if v > 1000 {
+			t.Fatal("ring UBO did not wrap/grow within 1000 draws")
+		}
+	}
+	// On the wrap/grow draw, BOTH internal (binding 0, even though version 1 was unchanged) and
+	// user (binding 1) must have been re-bound via BindBufferRange starting at offset 0.
+	var sawInternalAt0, sawUser bool
+	for _, c := range rec.calls {
+		if c.op == "BindBufferRange" {
+			if c.i0 == int(graphicsdriver.GLInternalUniformBlockBinding) && c.i1 == 0 {
+				sawInternalAt0 = true
+			}
+			if c.i0 == int(graphicsdriver.GLUserUniformBlockBinding) && c.i1 > 0 {
+				sawUser = true
+			}
+		}
+	}
+	if !sawInternalAt0 || !sawUser {
+		t.Fatalf("wraparound draw must rebind both internal@0 and user; calls=%v", rec.calls)
+	}
+	// Continue growing past recent.ShrinkFactor * minUniformBufferBytes (256 KiB) to test auto-shrink.
+	for g.state.uniformBufferSizeInBytes <= recent.ShrinkFactor*minUniformBufferBytes {
+		g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 1, User: v})
+		v++
+		if v > 4000 {
+			t.Fatal("ring UBO did not grow past ShrinkFactor*minUniformBufferBytes")
+		}
+	}
+	grownCap := g.state.uniformBufferSizeInBytes
+	if grownCap <= initialCap {
+		t.Fatalf("expected ring growth: grownCap=%d initialCap=%d", grownCap, initialCap)
+	}
+
+	// End frame and verify frame-start reset orphans once on desktop without reallocating while peak is recent.
+	g.state.endUniformFrame()
+	rec.resetCalls()
+	g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 2, User: v})
+	if g.state.uniformBufferSizeInBytes != grownCap {
+		t.Fatalf("immediate next frame shrank prematurely: got %d, want %d", g.state.uniformBufferSizeInBytes, grownCap)
+	}
+	var frameStartInits int
+	for _, c := range rec.calls {
+		if c.op == "BufferInit" {
+			frameStartInits++
+		}
+	}
+	if orphanBuffers && frameStartInits != 1 {
+		t.Fatalf("frame-start orphan BufferInit count = %d, want 1 (calls=%v)", frameStartInits, rec.calls)
+	}
+
+	// Advance frame clock past recent.Window so spike ages out; next frame shrinks back to minUniformBufferBytes.
+	g.state.endUniformFrame()
+	recent.AdvanceBy(3 * recent.Window)
+	g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 3, User: v + 1})
+	if g.state.uniformBufferSizeInBytes != minUniformBufferBytes {
+		t.Fatalf("after aging out, ring UBO size = %d, want %d", g.state.uniformBufferSizeInBytes, minUniformBufferBytes)
+	}
+
+	// Frame start with unchanged uniforms must not reset offset back to 0 mid-frame when a
+	// second draw in the same frame updates uniforms.
+	g.state.endUniformFrame()
+	offBefore := g.state.uniformBufferOffset
+	rec.resetCalls()
+	g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 3, User: v + 1})
+	if len(rec.calls) != 0 {
+		t.Fatalf("unchanged frame-start draw calls = %v, want none", rec.calls)
+	}
+	g.state.setUniforms(&g.context, u, graphicsdriver.UniformVersions{Internal: 3, User: v + 2})
+	if g.state.uniformBufferOffset <= offBefore {
+		t.Fatalf("subsequent dirty draw after unchanged frame-start draw overwrote offset: before=%d after=%d", offBefore, g.state.uniformBufferOffset)
 	}
 }
 
@@ -350,22 +530,90 @@ func TestUseProgramPreservesTextureBindings(t *testing.T) {
 		t.Fatalf("switch to shaderB with same texture: got %v, want %v", rec.calls, want)
 	}
 
-	// Multi-texture draw activates TEXTURE1 for tex2; switching back to shaderA with tex1 must
-	// switch back to TEXTURE0 and rebind tex1.
+	// Multi-texture draw activates TEXTURE1 for tex2 while tex1 remains cached on TEXTURE0.
 	if err := g.useProgram(shaderMulti, uniforms, versions, tex12); err != nil {
 		t.Fatal(err)
 	}
+
+	// Consecutive multi-texture draw with the same textures must emit zero ActiveTexture or BindTexture calls.
+	rec.resetCalls()
+	if err := g.useProgram(shaderMulti, uniforms, versions, tex12); err != nil {
+		t.Fatal(err)
+	}
+	if len(rec.calls) != 0 {
+		t.Fatalf("repeated multi-texture draw: got %v, want no GL calls", rec.calls)
+	}
+
+	// Switching back to shaderA with tex1 must NOT call ActiveTexture or BindTexture because tex1
+	// is still bound on TEXTURE0 (per-unit cache, go_opengl-O1).
 	rec.resetCalls()
 	if err := g.useProgram(shaderA, uniforms, versions, tex1); err != nil {
 		t.Fatal(err)
 	}
 	want = []glCall{
 		{op: "UseProgram", u0: 1},
-		{op: "ActiveTexture", u0: gl.TEXTURE0},
-		{op: "BindTexture", u0: gl.TEXTURE_2D, i0: 100},
 	}
 	if !slices.Equal(rec.calls, want) {
 		t.Fatalf("switch back from multi-texture: got %v, want %v", rec.calls, want)
+	}
+
+	// Drawing shaderA with a different texture on unit 0 switches activeTexture to TEXTURE0 and
+	// binds the new texture without disturbing unit 1's cached binding.
+	tex3 := [graphics.ShaderSrcImageCount]textureVariable{{valid: true, native: 300}}
+	rec.resetCalls()
+	if err := g.useProgram(shaderA, uniforms, versions, tex3); err != nil {
+		t.Fatal(err)
+	}
+	want = []glCall{
+		{op: "ActiveTexture", u0: gl.TEXTURE0},
+		{op: "BindTexture", u0: gl.TEXTURE_2D, i0: 300},
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("bind new texture on unit 0: got %v, want %v", rec.calls, want)
+	}
+
+	// Back to multi-texture with [tex3, tex2]: unit 0 has tex3, unit 1 STILL has tex2 -> only UseProgram!
+	tex32 := [graphics.ShaderSrcImageCount]textureVariable{
+		{valid: true, native: 300},
+		{valid: true, native: 200},
+	}
+	rec.resetCalls()
+	if err := g.useProgram(shaderMulti, uniforms, versions, tex32); err != nil {
+		t.Fatal(err)
+	}
+	want = []glCall{
+		{op: "UseProgram", u0: 4},
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("unit 1 preserved across unit 0 rebind: got %v, want %v", rec.calls, want)
+	}
+
+	// Deleting tex2 invalidates unit 1, so rebinding tex2 (e.g. reused GL ID) emits ActiveTexture+BindTexture.
+	g.context.deleteTexture(200)
+	rec.resetCalls()
+	if err := g.useProgram(shaderMulti, uniforms, versions, tex32); err != nil {
+		t.Fatal(err)
+	}
+	want = []glCall{
+		{op: "ActiveTexture", u0: gl.TEXTURE0 + 1},
+		{op: "BindTexture", u0: gl.TEXTURE_2D, i0: 200},
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("rebind after deleteTexture: got %v, want %v", rec.calls, want)
+	}
+
+	// bindTexture (used by WritePixels/newTexture) operates on activeTexture (unit 1) and
+	// invalidates unit 1's prior binding so the next draw rebinds tex2.
+	g.context.bindTexture(400)
+	rec.resetCalls()
+	if err := g.useProgram(shaderMulti, uniforms, versions, tex32); err != nil {
+		t.Fatal(err)
+	}
+	want = []glCall{
+		{op: "BindTexture", u0: gl.TEXTURE_2D, i0: 200},
+	}
+	if !slices.Equal(rec.calls, want) {
+		t.Fatalf("rebind after bindTexture on active unit 1: got %v, want %v", rec.calls, want)
 	}
 }
 
@@ -601,5 +849,382 @@ func TestStateResetDeletesSharedVertexShaders(t *testing.T) {
 	slices.Sort(deleted)
 	if !slices.Equal(deleted, []uint32{31, 32}) {
 		t.Fatalf("deleted shared vertex shaders = %v, want [31 32]", deleted)
+	}
+}
+
+// TestSetViewportCachesScreenFramebuffer verifies go_opengl-O5.
+func TestSetViewportCachesScreenFramebuffer(t *testing.T) {
+	rec := &recordingGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+
+	sfb := g.context.newScreenFramebuffer(800, 600)
+	rec.resetCalls()
+	g.context.setViewport(sfb)
+	g.context.setViewport(sfb)
+	g.context.setViewport(sfb)
+
+	var vpCalls []glCall
+	for _, c := range rec.calls {
+		if c.op == "Viewport" {
+			vpCalls = append(vpCalls, c)
+		}
+	}
+	wantVP := []glCall{{op: "Viewport", i0: 800, i1: 600}}
+	if !slices.Equal(vpCalls, wantVP) {
+		t.Fatalf("repeated screen setViewport calls = %v, want %v", vpCalls, wantVP)
+	}
+
+	// Resized screen framebuffer updates viewport once.
+	sfb2 := g.context.newScreenFramebuffer(1024, 768)
+	rec.resetCalls()
+	g.context.setViewport(sfb2)
+	g.context.setViewport(sfb2)
+	vpCalls = nil
+	for _, c := range rec.calls {
+		if c.op == "Viewport" {
+			vpCalls = append(vpCalls, c)
+		}
+	}
+	wantVP = []glCall{{op: "Viewport", i0: 1024, i1: 768}}
+	if !slices.Equal(vpCalls, wantVP) {
+		t.Fatalf("resized screen setViewport calls = %v, want %v", vpCalls, wantVP)
+	}
+
+	// Reset invalidates viewport cache.
+	if err := g.context.reset(); err != nil {
+		t.Fatal(err)
+	}
+	rec.resetCalls()
+	g.context.setViewport(sfb2)
+	vpCalls = nil
+	for _, c := range rec.calls {
+		if c.op == "Viewport" {
+			vpCalls = append(vpCalls, c)
+		}
+	}
+	if !slices.Equal(vpCalls, wantVP) {
+		t.Fatalf("post-reset setViewport calls = %v, want %v", vpCalls, wantVP)
+	}
+}
+
+// TestBlendAndRenderStateIndependentDiffing verifies go_opengl-O7.
+func TestBlendAndRenderStateIndependentDiffing(t *testing.T) {
+	rec := &recordingGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+
+	// reset() must emit both BlendFuncSeparate and BlendEquationSeparate for BlendSourceOver
+	// even though zero Blend{} already has BlendOperationAdd == 0.
+	if err := g.context.reset(); err != nil {
+		t.Fatal(err)
+	}
+	var funcCalls, eqCalls int
+	for _, c := range rec.calls {
+		switch c.op {
+		case "BlendFuncSeparate":
+			funcCalls++
+		case "BlendEquationSeparate":
+			eqCalls++
+		}
+	}
+	if funcCalls != 1 || eqCalls != 1 {
+		t.Fatalf("after reset(): BlendFuncSeparate=%d BlendEquationSeparate=%d, want 1, 1", funcCalls, eqCalls)
+	}
+
+	// Changing factors only (all standard blends use BlendOperationAdd) skips BlendEquationSeparate.
+	rec.resetCalls()
+	g.context.blend(graphicsdriver.BlendCopy)
+	g.context.blend(graphicsdriver.BlendLighter)
+	funcCalls, eqCalls = 0, 0
+	for _, c := range rec.calls {
+		switch c.op {
+		case "BlendFuncSeparate":
+			funcCalls++
+		case "BlendEquationSeparate":
+			eqCalls++
+		}
+	}
+	if funcCalls != 2 || eqCalls != 0 {
+		t.Fatalf("factor-only blend transitions: BlendFuncSeparate=%d BlendEquationSeparate=%d, want 2, 0", funcCalls, eqCalls)
+	}
+
+	// Changing operation only skips BlendFuncSeparate.
+	subBlend := graphicsdriver.BlendLighter
+	subBlend.BlendOperationRGB = graphicsdriver.BlendOperationSubtract
+	rec.resetCalls()
+	g.context.blend(subBlend)
+	funcCalls, eqCalls = 0, 0
+	for _, c := range rec.calls {
+		switch c.op {
+		case "BlendFuncSeparate":
+			funcCalls++
+		case "BlendEquationSeparate":
+			eqCalls++
+		}
+	}
+	if funcCalls != 0 || eqCalls != 1 {
+		t.Fatalf("op-only blend transition: BlendFuncSeparate=%d BlendEquationSeparate=%d, want 0, 1", funcCalls, eqCalls)
+	}
+
+	// setRenderState diffs depth vs cull independently, and clearDepth invalidates only depth.
+	rs0 := graphicsdriver.RenderState{DepthTest: graphicsdriver.DepthLess, DepthWrite: true, CullMode: graphicsdriver.CullBack}
+	g.context.setRenderState(rs0, true, false, true)
+
+	// Change CullMode only: no depth GL calls.
+	rec.resetCalls()
+	rsCullOnly := rs0
+	rsCullOnly.CullMode = graphicsdriver.CullFront
+	g.context.setRenderState(rsCullOnly, true, false, true)
+	for _, c := range rec.calls {
+		if c.op == "DepthFunc" || c.op == "DepthMask" || (c.op == "Enable" && c.u0 == gl.DEPTH_TEST) || (c.op == "Disable" && c.u0 == gl.DEPTH_TEST) {
+			t.Fatalf("cull-only transition emitted depth call: %v (all=%v)", c, rec.calls)
+		}
+	}
+
+	// Change DepthWrite only: no cull GL calls.
+	rec.resetCalls()
+	rsDepthOnly := rsCullOnly
+	rsDepthOnly.DepthWrite = false
+	g.context.setRenderState(rsDepthOnly, true, false, true)
+	for _, c := range rec.calls {
+		if c.op == "CullFace" || (c.op == "Enable" && c.u0 == gl.CULL_FACE) || (c.op == "Disable" && c.u0 == gl.CULL_FACE) {
+			t.Fatalf("depth-only transition emitted cull call: %v (all=%v)", c, rec.calls)
+		}
+	}
+
+	// clearDepth invalidates only depth, leaving cull cached.
+	fb := &framebuffer{native: 5, viewportWidth: 64, viewportHeight: 64}
+	g.context.clearDepth(fb, 1.0, image.Rect(0, 0, 64, 64), false)
+	rec.resetCalls()
+	g.context.setRenderState(rsDepthOnly, true, false, true)
+	var sawDepth, sawCull bool
+	for _, c := range rec.calls {
+		switch {
+		case c.op == "DepthFunc" || c.op == "DepthMask" || ((c.op == "Enable" || c.op == "Disable") && c.u0 == gl.DEPTH_TEST):
+			sawDepth = true
+		case c.op == "CullFace" || ((c.op == "Enable" || c.op == "Disable") && c.u0 == gl.CULL_FACE):
+			sawCull = true
+		}
+	}
+	if !sawDepth || sawCull {
+		t.Fatalf("after clearDepth, setRenderState sawDepth=%v sawCull=%v (calls=%v), want true, false", sawDepth, sawCull, rec.calls)
+	}
+}
+
+// TestReadPixelsHoistsBindAndPackAlignmentNoFlush verifies go_opengl-O6.
+func TestReadPixelsHoistsBindAndPackAlignmentNoFlush(t *testing.T) {
+	t.Run("desktop_a8_multi_region", func(t *testing.T) {
+		rec := &recordingGLContext{}
+		g := newGraphics(rec, color.ColorSpaceSRGB)
+		if err := g.Initialize(); err != nil {
+			t.Fatal(err)
+		}
+		img := &Image{
+			graphics: g,
+			texture:  10,
+			width:    16,
+			height:   16,
+			format:   graphicsdriver.PixelFormatA8,
+		}
+		args := []graphicsdriver.PixelsArgs{
+			{Pixels: make([]byte, 4*4), Region: image.Rect(0, 0, 4, 4)},
+			{Pixels: make([]byte, 2*3), Region: image.Rect(4, 4, 6, 7)},
+			{Pixels: make([]byte, 0), Region: image.Rect(0, 0, 0, 0)},
+		}
+		rec.resetCalls()
+		if err := img.ReadPixels(args); err != nil {
+			t.Fatalf("ReadPixels: %v", err)
+		}
+		var flushCount, pack1, pack4, readCount int
+		for _, c := range rec.calls {
+			switch c.op {
+			case "Flush":
+				flushCount++
+			case "PixelStorei":
+				if c.u0 == gl.PACK_ALIGNMENT && c.i0 == 1 {
+					pack1++
+				} else if c.u0 == gl.PACK_ALIGNMENT && c.i0 == 4 {
+					pack4++
+				}
+			case "ReadPixels":
+				readCount++
+			}
+		}
+		if flushCount != 0 || pack1 != 1 || pack4 != 1 || readCount != 2 {
+			t.Fatalf("desktop A8 ReadPixels: flush=%d pack1=%d pack4=%d read=%d, want 0, 1, 1, 2 (calls=%v)",
+				flushCount, pack1, pack4, readCount, rec.calls)
+		}
+	})
+
+	t.Run("validates_all_args_upfront_and_skips_empty", func(t *testing.T) {
+		rec := &recordingGLContext{}
+		g := newGraphics(rec, color.ColorSpaceSRGB)
+		if err := g.Initialize(); err != nil {
+			t.Fatal(err)
+		}
+		img := &Image{
+			graphics: g,
+			texture:  11,
+			width:    16,
+			height:   16,
+			format:   graphicsdriver.PixelFormatRGBA8,
+		}
+
+		// Empty args or empty regions perform zero GL calls (no FBO creation).
+		rec.resetCalls()
+		if err := img.ReadPixels(nil); err != nil {
+			t.Fatalf("ReadPixels(nil): %v", err)
+		}
+		if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: nil, Region: image.Rect(0, 0, 0, 0)}}); err != nil {
+			t.Fatalf("ReadPixels(empty region): %v", err)
+		}
+		if len(rec.calls) != 0 || img.framebuffer != nil {
+			t.Fatalf("empty ReadPixels emitted calls=%v fbo=%v, want none", rec.calls, img.framebuffer)
+		}
+
+		// Second arg has wrong buffer length: must fail before creating FBO or issuing ReadPixels for arg 0.
+		badArgs := []graphicsdriver.PixelsArgs{
+			{Pixels: make([]byte, 4*2*2), Region: image.Rect(0, 0, 2, 2)},
+			{Pixels: make([]byte, 3), Region: image.Rect(2, 2, 4, 4)},
+		}
+		rec.resetCalls()
+		if err := img.ReadPixels(badArgs); err == nil {
+			t.Fatal("expected error for mismatched buffer length in second arg")
+		}
+		if len(rec.calls) != 0 {
+			t.Fatalf("failed upfront validation emitted GL calls: %v", rec.calls)
+		}
+	})
+
+	t.Run("es_a8_multi_region_no_flush_no_pack_alignment", func(t *testing.T) {
+		rec := &recordingGLContext{isES: true}
+		g := newGraphics(rec, color.ColorSpaceSRGB)
+		if err := g.Initialize(); err != nil {
+			t.Fatal(err)
+		}
+		img := &Image{
+			graphics: g,
+			texture:  12,
+			width:    16,
+			height:   16,
+			format:   graphicsdriver.PixelFormatA8,
+		}
+		args := []graphicsdriver.PixelsArgs{
+			{Pixels: make([]byte, 2*2), Region: image.Rect(0, 0, 2, 2)},
+			{Pixels: make([]byte, 3*2), Region: image.Rect(2, 2, 5, 4)},
+		}
+		rec.resetCalls()
+		if err := img.ReadPixels(args); err != nil {
+			t.Fatalf("ReadPixels(ES A8): %v", err)
+		}
+		var flushCount, packCount, rgbaReads int
+		for _, c := range rec.calls {
+			switch c.op {
+			case "Flush":
+				flushCount++
+			case "PixelStorei":
+				packCount++
+			case "ReadPixels":
+				if c.u0 == gl.RGBA {
+					rgbaReads++
+				}
+			}
+		}
+		if flushCount != 0 || packCount != 0 || rgbaReads != 2 {
+			t.Fatalf("ES A8 ReadPixels: flush=%d pack=%d rgbaReads=%d, want 0, 0, 2", flushCount, packCount, rgbaReads)
+		}
+	})
+}
+
+// TestWritePixelsPerImageFinishGen verifies go_opengl-O2.
+func TestWritePixelsPerImageFinishGen(t *testing.T) {
+	rec := &recordingGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+
+	srcA := &Image{graphics: g, texture: 101, width: 8, height: 8, format: graphicsdriver.PixelFormatRGBA8}
+	dstB := &Image{graphics: g, texture: 102, width: 8, height: 8, format: graphicsdriver.PixelFormatRGBA8}
+	untouchedC := &Image{graphics: g, texture: 103, width: 8, height: 8, format: graphicsdriver.PixelFormatRGBA8}
+
+	sh := makeLinkedShader(g, 1, [graphics.ShaderSrcImageCount]int32{0, -1, -1, -1})
+	sh.desc = &graphicsdriver.ShaderDescriptor{}
+	uniforms := make([]uint32, graphics.PreservedUniformDwordCount)
+	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 6}}
+	px := []graphicsdriver.PixelsArgs{{Pixels: make([]byte, 4*2*2), Region: image.Rect(0, 0, 2, 2)}}
+
+	countFinish := func() int {
+		n := 0
+		for _, c := range rec.calls {
+			if c.op == "Finish" {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Draw srcA -> dstB.
+	if err := g.DrawTriangles(dstB, [graphics.ShaderSrcImageCount]graphicsdriver.Image{srcA}, sh, regions, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. WritePixels on untouched image C does NOT call Finish().
+	rec.resetCalls()
+	if err := untouchedC.WritePixels(px); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFinish(); n != 0 {
+		t.Fatalf("WritePixels on untouched image called Finish %d times, want 0", n)
+	}
+
+	// 2. WritePixels on srcA (used in current generation) calls Finish() once and advances finishGen.
+	rec.resetCalls()
+	if err := srcA.WritePixels(px); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFinish(); n != 1 {
+		t.Fatalf("WritePixels on drawn srcA called Finish %d times, want 1", n)
+	}
+
+	// 3. WritePixels on dstB immediately afterward does NOT call a second Finish().
+	rec.resetCalls()
+	if err := dstB.WritePixels(px); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFinish(); n != 0 {
+		t.Fatalf("WritePixels on dstB after Finish called Finish %d times, want 0", n)
+	}
+
+	// 4. Trim() calls Finish() and advances finishGen, so subsequent WritePixels skips Finish().
+	if err := g.DrawTriangles(dstB, [graphics.ShaderSrcImageCount]graphicsdriver.Image{srcA}, sh, regions, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Trim(); err != nil {
+		t.Fatal(err)
+	}
+	rec.resetCalls()
+	if err := dstB.WritePixels(px); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFinish(); n != 0 {
+		t.Fatalf("WritePixels on dstB after Trim called Finish %d times, want 0", n)
+	}
+
+	// 5. Reset() advances finishGen, so WritePixels on previously drawn image skips Finish().
+	if err := g.DrawTriangles(dstB, [graphics.ShaderSrcImageCount]graphicsdriver.Image{srcA}, sh, regions, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	rec.resetCalls()
+	if err := srcA.WritePixels(px); err != nil {
+		t.Fatal(err)
+	}
+	if n := countFinish(); n != 0 {
+		t.Fatalf("WritePixels on srcA after Reset called Finish %d times, want 0", n)
 	}
 }

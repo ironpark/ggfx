@@ -31,6 +31,7 @@ type Context interface {
 	AttachShader(program uint32, shader uint32)
 	BindBuffer(target uint32, buffer uint32)
 	BindBufferBase(target uint32, index uint32, buffer uint32)
+	BindBufferRange(target uint32, index uint32, buffer uint32, offset int, size int)
 	BindFramebuffer(target uint32, framebuffer uint32)
 	BindTexture(target uint32, texture uint32)
 	BindVertexArray(array uint32)
