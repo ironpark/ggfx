@@ -941,3 +941,282 @@ func TestAppendIndicesWraparound(t *testing.T) {
 		t.Fatalf("wraparound SetVertices indices mismatch:\ngot:  %v\nwant: %v", driver.batches[0], want)
 	}
 }
+
+// TestFallbackQuadBuffersSteadyStateAndShrink verifies O1:
+//   - pure-quad fallback draws (> 1024 quads) retain fbVertices and monotonically-populated
+//     fbStaticIndices across steady frames with 0 allocs/op;
+//   - mixed triangle+quad fallback draws retain fbIndices across steady frames;
+//   - after 2*BufferPeakWindow small/empty frames, fallback buffers shrink/release properly;
+//   - Trim releases fallback buffers immediately.
+func TestFallbackQuadBuffersSteadyStateAndShrink(t *testing.T) {
+	const largeQuads = 2048 // > old 1024-quad keepSmall cap
+	var q graphicscommand.CommandQueueForTesting
+	var driver indicesCaptureDriver
+	dst := graphicscommand.NewFakeImageForTesting(64, 64)
+	sh := nearestFilterShader.FakeForTesting()
+	dr := image.Rect(0, 0, 64, 64)
+	quads := make([]graphics.QuadInstance, largeQuads)
+	for i := range quads {
+		quads[i] = graphics.QuadInstance{DstX0: float32(i), DstX1: float32(i + 1)}
+	}
+
+	flushQuads := func(n int) {
+		t.Helper()
+		if n > 0 {
+			q.EnqueueDrawQuadsCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quads[:n], graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		}
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		recent.Advance()
+	}
+
+	// Warm up 2 frames.
+	flushQuads(largeQuads)
+	flushQuads(largeQuads)
+
+	// Verify exact generated static quad indices on pure-quad fallback.
+	gotIdx := driver.batches[len(driver.batches)-1]
+	if len(gotIdx) != largeQuads*6 {
+		t.Fatalf("static quad index count = %d, want %d", len(gotIdx), largeQuads*6)
+	}
+	for k := range largeQuads {
+		b := uint32(4 * k)
+		off := 6 * k
+		if gotIdx[off] != b || gotIdx[off+1] != b+1 || gotIdx[off+2] != b+2 ||
+			gotIdx[off+3] != b+1 || gotIdx[off+4] != b+2 || gotIdx[off+5] != b+3 {
+			t.Fatalf("static quad %d indices = %v, want [%d %d %d %d %d %d]", k, gotIdx[off:off+6], b, b+1, b+2, b+1, b+2, b+3)
+		}
+	}
+
+	fbV0, fbI0, fbSCap0, fbSLen0 := q.FallbackBufferCapsForTesting()
+	if fbV0 < largeQuads*4*graphics.VertexFloatCount || fbI0 != 0 || fbSCap0 < largeQuads*6 || fbSLen0 != largeQuads*6 {
+		t.Fatalf("after warmup: caps=(%d, %d, %d, len=%d)", fbV0, fbI0, fbSCap0, fbSLen0)
+	}
+
+	// Steady state must retain capacities and allocate 0 bytes on a plain drawDriver.
+	var quietDriver drawDriver
+	allocs := testing.AllocsPerRun(50, func() {
+		q.EnqueueDrawQuadsCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quads, graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		if err := q.FlushForTesting(&quietDriver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		recent.Advance()
+	})
+	if allocs != 0 {
+		t.Errorf("steady-state fallback quad flush allocated %.2f allocs/op, want 0", allocs)
+	}
+	if fbV, fbI, fbSCap, fbSLen := q.FallbackBufferCapsForTesting(); fbV != fbV0 || fbI != 0 || fbSCap != fbSCap0 || fbSLen != fbSLen0 {
+		t.Errorf("steady-state caps changed: (%d,%d,%d,%d) -> (%d,%d,%d,%d)", fbV0, fbI0, fbSCap0, fbSLen0, fbV, fbI, fbSCap, fbSLen)
+	}
+
+	// Long idle with small frames (1 quad/frame) shrinks fbVertices and fbStaticIndices to <= 2*MinRetainedElements
+	// while keeping fbStaticIndices populated as a valid multiple of 6.
+	for range 2*graphicscommand.BufferPeakWindow + 10 {
+		q.EnqueueDrawQuadsCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quads[:1], graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		if err := q.FlushForTesting(&quietDriver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		recent.Advance()
+	}
+	const limit = 2 * graphicscommand.MinRetainedElements
+	if fbV, _, fbSCap, fbSLen := q.FallbackBufferCapsForTesting(); fbV > limit || fbSCap > limit || fbSLen%6 != 0 || fbSLen < 6 {
+		t.Errorf("after long small idle: fbV=%d fbSCap=%d fbSLen=%d; want <=%d, <=%d, >=6 multiple of 6", fbV, fbSCap, fbSLen, limit, limit)
+	}
+
+	// Long idle with 0 quads releases fallback slices completely (cap == 0).
+	for range 2*graphicscommand.BufferPeakWindow + 10 {
+		if err := q.FlushForTesting(&quietDriver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		recent.Advance()
+	}
+	if fbV, fbI, fbSCap, fbSLen := q.FallbackBufferCapsForTesting(); fbV != 0 || fbI != 0 || fbSCap != 0 || fbSLen != 0 {
+		t.Errorf("after long zero-quad idle: (%d,%d,%d,%d), want all 0", fbV, fbI, fbSCap, fbSLen)
+	}
+
+	// Managed queue: pool sweep at 60 frames must retain active fallback buffers, while explicit
+	// Trim releases them immediately.
+	mgr := graphicscommand.NewCommandQueueManagerForTesting()
+	for range 70 {
+		mgr.EnqueueDrawQuadsForTesting(dst, quads, graphicsdriver.BlendSourceOver, dr, sh)
+		if err := mgr.FlushSyncForTesting(&quietDriver, graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		recent.Advance()
+	}
+	if fbV, _, fbSCap, _ := mgr.CurrentFallbackCapsForTesting(); fbV < largeQuads*4*graphics.VertexFloatCount || fbSCap < largeQuads*6 {
+		t.Errorf("active managed fallback caps after 70 frames (past pool sweep): fbV=%d fbSCap=%d, want retained", fbV, fbSCap)
+	}
+	mgr.TrimForTesting()
+	if fbV, fbI, fbSCap, fbSLen := mgr.CurrentFallbackCapsForTesting(); fbV != 0 || fbI != 0 || fbSCap != 0 || fbSLen != 0 {
+		t.Errorf("after Trim: managed fallback caps = (%d,%d,%d,%d), want all 0", fbV, fbI, fbSCap, fbSLen)
+	}
+}
+
+func BenchmarkFlushFallbackQuads(b *testing.B) {
+	const nq = 2048
+	var q graphicscommand.CommandQueueForTesting
+	var driver drawDriver
+	dst := graphicscommand.NewFakeImageForTesting(64, 64)
+	sh := nearestFilterShader.FakeForTesting()
+	dr := image.Rect(0, 0, 64, 64)
+	quads := make([]graphics.QuadInstance, nq)
+	for i := range quads {
+		quads[i] = graphics.QuadInstance{DstX0: float32(i), DstX1: float32(i + 1)}
+	}
+	// Warm up buffers.
+	for range 2 {
+		q.EnqueueDrawQuadsCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quads, graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		q.EnqueueDrawQuadsCommand(dst, [graphics.ShaderSrcImageCount]*graphicscommand.Image{}, quads, graphicsdriver.BlendSourceOver, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		if err := q.FlushForTesting(&driver, graphicsdriver.FlushModeEndFrame); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// TestFineGrainedSameRegionsAsLastMerging verifies O5: size-only and origin-only shaders merge
+// consecutive draws without allocating slow-path uniforms when only unread region components differ.
+func TestFineGrainedSameRegionsAsLastMerging(t *testing.T) {
+	compile := func(src string) *graphicscommand.Shader {
+		t.Helper()
+		p, err := shader.CompileUser([]byte(src))
+		if err != nil {
+			t.Fatalf("compile failed: %v", err)
+		}
+		realSh := graphicscommand.NewShader(p, "")
+		t.Cleanup(realSh.Dispose)
+		return realSh.FakeForTesting()
+	}
+
+	dstSizeOnly := compile(`fn fragment(v: Vertex) -> vec4f { return vec4f(dst_size(), 0.0, 1.0); }`)
+	dstOriginOnly := compile(`fn fragment(v: Vertex) -> vec4f { return vec4f(dst_origin(), 0.0, 1.0); }`)
+	srcSizesOnly := compile(`fn fragment(v: Vertex) -> vec4f { return ggfx_internal.src_sizes[0]; }`)
+	srcOriginsOnly := compile(`fn fragment(v: Vertex) -> vec4f { return ggfx_internal.src_origins[0]; }`)
+
+	dst := graphicscommand.NewFakeImageForTesting(64, 64)
+	src := graphicscommand.NewFakeImageForTesting(64, 64)
+	srcs := [graphics.ShaderSrcImageCount]*graphicscommand.Image{src}
+	vs := quadVertices(16, 16)
+	is := graphics.QuadIndices()
+	qs := []graphics.QuadInstance{{DstX0: 0, DstY0: 0, DstX1: 16, DstY1: 16}}
+
+	for _, tc := range []struct {
+		name      string
+		sh        *graphicscommand.Shader
+		dr1, dr2  image.Rectangle
+		sr1, sr2  [graphics.ShaderSrcImageCount]image.Rectangle
+		wantMerge bool
+	}{
+		{
+			name:      "dst_size-only same size different origin merges",
+			sh:        dstSizeOnly,
+			dr1:       image.Rect(0, 0, 16, 16),
+			dr2:       image.Rect(20, 30, 36, 46),
+			wantMerge: true,
+		},
+		{
+			name:      "dst_size-only different size same origin splits",
+			sh:        dstSizeOnly,
+			dr1:       image.Rect(0, 0, 16, 16),
+			dr2:       image.Rect(0, 0, 24, 16),
+			wantMerge: false,
+		},
+		{
+			name:      "dst_origin-only same origin different size merges",
+			sh:        dstOriginOnly,
+			dr1:       image.Rect(4, 8, 20, 24),
+			dr2:       image.Rect(4, 8, 40, 48),
+			wantMerge: true,
+		},
+		{
+			name:      "dst_origin-only different origin same size splits",
+			sh:        dstOriginOnly,
+			dr1:       image.Rect(4, 8, 20, 24),
+			dr2:       image.Rect(5, 8, 21, 24),
+			wantMerge: false,
+		},
+		{
+			name:      "src_sizes-only same size different origin merges",
+			sh:        srcSizesOnly,
+			dr1:       image.Rect(0, 0, 16, 16),
+			dr2:       image.Rect(10, 10, 40, 40),
+			sr1:       [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(0, 0, 8, 12)},
+			sr2:       [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(16, 24, 24, 36)},
+			wantMerge: true,
+		},
+		{
+			name:      "src_sizes-only different size on slot 2 splits",
+			sh:        srcSizesOnly,
+			dr1:       image.Rect(0, 0, 16, 16),
+			dr2:       image.Rect(0, 0, 16, 16),
+			sr1:       [graphics.ShaderSrcImageCount]image.Rectangle{2: image.Rect(0, 0, 8, 12)},
+			sr2:       [graphics.ShaderSrcImageCount]image.Rectangle{2: image.Rect(0, 0, 9, 12)},
+			wantMerge: false,
+		},
+		{
+			name:      "src_origins-only same origin different size merges",
+			sh:        srcOriginsOnly,
+			dr1:       image.Rect(0, 0, 16, 16),
+			dr2:       image.Rect(20, 20, 50, 50),
+			sr1:       [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(3, 5, 11, 13)},
+			sr2:       [graphics.ShaderSrcImageCount]image.Rectangle{image.Rect(3, 5, 30, 40)},
+			wantMerge: true,
+		},
+		{
+			name:      "src_origins-only different origin on slot 1 splits",
+			sh:        srcOriginsOnly,
+			dr1:       image.Rect(0, 0, 16, 16),
+			dr2:       image.Rect(0, 0, 16, 16),
+			sr1:       [graphics.ShaderSrcImageCount]image.Rectangle{1: image.Rect(3, 5, 11, 13)},
+			sr2:       [graphics.ShaderSrcImageCount]image.Rectangle{1: image.Rect(4, 5, 12, 13)},
+			wantMerge: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wantDraws := 2
+			wantUniforms := 2 * graphics.PreservedUniformDwordCount
+			if tc.wantMerge {
+				wantDraws = 1
+				wantUniforms = graphics.PreservedUniformDwordCount
+			}
+
+			// Triangles path
+			var qt graphicscommand.CommandQueueForTesting
+			var dt versionDriver
+			qt.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, tc.dr1, tc.sr1, tc.sh, nil)
+			qt.EnqueueDrawTrianglesCommand(dst, srcs, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, tc.dr2, tc.sr2, tc.sh, nil)
+			if u, _ := qt.PendingResourcesForTesting(); u != wantUniforms {
+				t.Errorf("triangles uniforms = %d, want %d", u, wantUniforms)
+			}
+			if err := qt.FlushForTesting(&dt, graphicsdriver.FlushModeEndFrame); err != nil {
+				t.Fatal(err)
+			}
+			if len(dt.draws) != wantDraws {
+				t.Errorf("triangles draw count = %d, want %d", len(dt.draws), wantDraws)
+			}
+
+			// Quads path
+			var qq graphicscommand.CommandQueueForTesting
+			var dq versionDriver
+			qq.EnqueueDrawQuadsCommand(dst, srcs, qs, graphicsdriver.BlendSourceOver, tc.dr1, tc.sr1, tc.sh, nil)
+			qq.EnqueueDrawQuadsCommand(dst, srcs, qs, graphicsdriver.BlendSourceOver, tc.dr2, tc.sr2, tc.sh, nil)
+			if u, _ := qq.PendingResourcesForTesting(); u != wantUniforms {
+				t.Errorf("quads uniforms = %d, want %d", u, wantUniforms)
+			}
+			if err := qq.FlushForTesting(&dq, graphicsdriver.FlushModeEndFrame); err != nil {
+				t.Fatal(err)
+			}
+			if len(dq.draws) != wantDraws {
+				t.Errorf("quads draw count = %d, want %d", len(dq.draws), wantDraws)
+			}
+		})
+	}
+}
