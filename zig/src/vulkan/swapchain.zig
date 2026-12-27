@@ -818,7 +818,9 @@ pub fn presentSurfaces(
                 surf.drawn = false;
                 surf.cleared = false;
                 surf.needs_recreate = true;
-                if (loader_mod.check(r, diag, "vkQueuePresentKHR")) |_| {} else |err| {
+                var scratch_diag = Diag.none();
+                const target_diag = if (outcome.err == null) diag else &scratch_diag;
+                if (loader_mod.check(r, target_diag, "vkQueuePresentKHR")) |_| {} else |err| {
                     if (outcome.err == null) outcome.err = err;
                 }
             },
@@ -835,7 +837,9 @@ pub fn presentSurfaces(
                 // other non-queued errors: only this surface's semaphore/image state is unknown,
                 // so abandon it and continue presenting the remaining surfaces.
                 surf.abandonAfterFailedPresent();
-                if (loader_mod.check(r, diag, "vkQueuePresentKHR")) |_| {} else |err| {
+                var scratch_diag = Diag.none();
+                const target_diag = if (outcome.err == null) diag else &scratch_diag;
+                if (loader_mod.check(r, target_diag, "vkQueuePresentKHR")) |_| {} else |err| {
                     if (outcome.err == null) outcome.err = err;
                 }
             },

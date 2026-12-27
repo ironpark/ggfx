@@ -3402,6 +3402,7 @@ test "X1: CmdPoolRing polls fences non-blockingly and resets/reuses completed CB
     }
 
     try std.testing.expectEqual(@as(usize, 2), ring.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), ring.inFlightCount());
     try std.testing.expectEqual(@as(usize, 2), mock.liveCmdBufCount());
     try std.testing.expectEqual(@as(usize, 2), mock.liveFenceCount());
     // Steps 2..19 (18 steps) each reused a previously submitted entry via vkResetCommandBuffer.
@@ -3616,18 +3617,44 @@ test "B1: presentSurfaces isolates per-surface render semaphores and present err
         try std.testing.expect(surfs[0].needs_recreate);
     }
 
-    // Case 5: S0 DEVICE_LOST aborts remaining present calls and abandons remaining surfaces cleanly.
+    // Case 5: S0 OUT_OF_DEVICE_MEMORY + S1 SURFACE_LOST_KHR preserves S0's diag message (matching
+    // outcome.err == error.OutOfMemory), while S2 DEVICE_LOST overwrites both outcome.err and diag.
     {
         const p = try prepAll(gpa, &inst, &dev, &rp_cache, &surfs, &mock, 5, &diag);
         mock.present_calls.clearRetainingCapacity();
         mock.present_results.clearRetainingCapacity();
-        try mock.present_results.put(gpa, @backingInt(p.scs[0]), .error_device_lost);
+        try mock.present_results.put(gpa, @backingInt(p.scs[0]), .error_out_of_device_memory);
+        try mock.present_results.put(gpa, @backingInt(p.scs[1]), .error_surface_lost_khr);
+        try mock.present_results.put(gpa, @backingInt(p.scs[2]), .success);
 
-        const out = swapchain_mod.presentSurfaces(&dev, &surfs, &p.scs, &p.idxs, &p.sems, &diag);
+        var err_buf: [256]u8 = undefined;
+        var err_diag = Diag.init(&err_buf, err_buf.len);
+        const out = swapchain_mod.presentSurfaces(&dev, &surfs, &p.scs, &p.idxs, &p.sems, &err_diag);
+        try std.testing.expectEqual(@as(u32, 1), out.presented);
+        try std.testing.expectEqual(@as(?errors.Error, error.OutOfMemory), out.err);
+        try std.testing.expect(!out.device_lost);
+        // VK_ERROR_OUT_OF_DEVICE_MEMORY = -2, NOT VK_ERROR_SURFACE_LOST_KHR (-1000000000).
+        try std.testing.expect(std.mem.indexOf(u8, err_diag.slice(), "-2") != null);
+    }
+
+    // Case 6: S0 OUT_OF_DEVICE_MEMORY + S1 DEVICE_LOST aborts S2, abandons remaining surfaces,
+    // and lets DEVICE_LOST overwrite both outcome.err and diag.
+    {
+        const p = try prepAll(gpa, &inst, &dev, &rp_cache, &surfs, &mock, 6, &diag);
+        mock.present_calls.clearRetainingCapacity();
+        mock.present_results.clearRetainingCapacity();
+        try mock.present_results.put(gpa, @backingInt(p.scs[0]), .error_out_of_device_memory);
+        try mock.present_results.put(gpa, @backingInt(p.scs[1]), .error_device_lost);
+
+        var err_buf: [256]u8 = undefined;
+        var err_diag = Diag.init(&err_buf, err_buf.len);
+        const out = swapchain_mod.presentSurfaces(&dev, &surfs, &p.scs, &p.idxs, &p.sems, &err_diag);
         try std.testing.expectEqual(@as(u32, 0), out.presented);
         try std.testing.expectEqual(@as(?errors.Error, error.DeviceLost), out.err);
         try std.testing.expect(out.device_lost);
-        try std.testing.expectEqual(@as(usize, 1), mock.present_calls.items.len);
+        try std.testing.expectEqual(@as(usize, 2), mock.present_calls.items.len);
+        // VK_ERROR_DEVICE_LOST = -4 overwrites the earlier -2 diagnostic.
+        try std.testing.expect(std.mem.indexOf(u8, err_diag.slice(), "-4") != null);
         for (surfs) |s| {
             try std.testing.expectEqual(@as(?u32, null), s.acquired_index);
             try std.testing.expect(s.needs_recreate);

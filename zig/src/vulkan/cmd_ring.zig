@@ -197,10 +197,15 @@ pub const CmdPoolRing = struct {
     }
 
     pub fn hasInFlight(self: *const CmdPoolRing) bool {
+        return self.inFlightCount() > 0;
+    }
+
+    pub fn inFlightCount(self: *const CmdPoolRing) usize {
+        var count: usize = 0;
         for (self.entries.items) |entry| {
-            if (entry.submitted) return true;
+            if (entry.submitted) count += 1;
         }
-        return false;
+        return count;
     }
 
     pub fn anyFenceNotReady(self: *const CmdPoolRing, dev: *const device_mod.Device) bool {

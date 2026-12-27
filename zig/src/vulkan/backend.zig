@@ -1523,7 +1523,8 @@ pub const Backend = struct {
                     // the GPU signals fences: drain in-flight fences when retired upload chunks
                     // or deferred destructions exceed bounded thresholds.
                     if (self.last_completed_serial < self.last_submitted_serial and
-                        (frame.upload.retired.items.len >= 16 or
+                        (frame.cmd.inFlightCount() >= 16 or
+                            frame.upload.retired.items.len >= 16 or
                             self.shared.retired.items.len >= 16 or
                             self.deferred_images.items.len + self.deferred_shaders.items.len >= 64))
                     {
@@ -1545,6 +1546,7 @@ pub const Backend = struct {
                                 return err;
                             };
                         }
+                        frame.drainDeferred(&self.dev);
                         if (frame.desc_dirty or frame.desc_pool.cache.count() > max_cached_descriptor_sets) {
                             frame.desc_pool.reset(&self.dev);
                             frame.desc_dirty = false;
@@ -3192,7 +3194,7 @@ pub const Backend = struct {
         const res = self.shared.rotate(self.gpa, &self.dev, &self.mem, capacity, diag) catch |err| blk: {
             if (err != error.OutOfMemory) return err;
             if (!self.slot_ready[self.frame_index]) {
-                diag.* = Diag.none();
+                diag.set("");
                 _ = try self.readySlot(diag);
                 _ = self.mem.reclaimAllEmptyBlocks();
                 break :blk try self.shared.rotate(self.gpa, &self.dev, &self.mem, capacity, diag);
