@@ -179,6 +179,16 @@ func StrokeLine(dst *ggfx.Image, x0, y0, x1, y1 float32, strokeWidth float32, cl
 
 // FillRect fills a rectangle with the specified width and color.
 func FillRect(dst *ggfx.Image, x, y, width, height float32, clr color.Color, antialias bool) {
+	if !isRegularF32(x) || !isRegularF32(y) || !isRegularF32(width) || !isRegularF32(height) {
+		return
+	}
+	if width == 0 || height == 0 {
+		return
+	}
+	if !isRegularF32(x+width) || !isRegularF32(y+height) {
+		return
+	}
+
 	if antialias {
 		path := thePathPool.Get()
 		defer func() {
@@ -196,16 +206,6 @@ func FillRect(dst *ggfx.Image, x, y, width, height float32, clr color.Color, ant
 		return
 	}
 
-	if !isRegularF32(x) || !isRegularF32(y) || !isRegularF32(width) || !isRegularF32(height) {
-		return
-	}
-	if width == 0 || height == 0 {
-		return
-	}
-	if !isRegularF32(x+width) || !isRegularF32(y+height) {
-		return
-	}
-
 	// Use a regular DrawImage for batching.
 	op := &ggfx.DrawImageOptions{}
 	op.GeoM.Scale(float64(width), float64(height))
@@ -216,27 +216,6 @@ func FillRect(dst *ggfx.Image, x, y, width, height float32, clr color.Color, ant
 
 // StrokeRect strokes a rectangle with the specified width and color.
 func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float32, clr color.Color, antialias bool) {
-	if antialias {
-		path := thePathPool.Get()
-		defer func() {
-			path.Reset()
-			thePathPool.Put(path)
-		}()
-		path.MoveTo(x, y)
-		path.LineTo(x, y+height)
-		path.LineTo(x+width, y+height)
-		path.LineTo(x+width, y)
-		path.Close()
-		strokeOp := &StrokeOptions{}
-		strokeOp.Width = strokeWidth
-		strokeOp.MiterLimit = 10
-		drawOp := &DrawPathOptions{}
-		drawOp.AntiAlias = true
-		drawOp.ColorScale.ScaleWithColor(clr)
-		StrokePath(dst, path, strokeOp, drawOp)
-		return
-	}
-
 	if !isRegularF32(x) || !isRegularF32(y) || !isRegularF32(width) || !isRegularF32(height) || !isRegularF32(strokeWidth) {
 		return
 	}
@@ -268,7 +247,28 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 	}
 
 	if strokeWidth >= width || strokeWidth >= height {
-		FillRect(dst, left, top, outerW, outerH, clr, false)
+		FillRect(dst, left, top, outerW, outerH, clr, antialias)
+		return
+	}
+
+	if antialias {
+		path := thePathPool.Get()
+		defer func() {
+			path.Reset()
+			thePathPool.Put(path)
+		}()
+		path.MoveTo(x, y)
+		path.LineTo(x, y+height)
+		path.LineTo(x+width, y+height)
+		path.LineTo(x+width, y)
+		path.Close()
+		strokeOp := &StrokeOptions{}
+		strokeOp.Width = strokeWidth
+		strokeOp.MiterLimit = 10
+		drawOp := &DrawPathOptions{}
+		drawOp.AntiAlias = true
+		drawOp.ColorScale.ScaleWithColor(clr)
+		StrokePath(dst, path, strokeOp, drawOp)
 		return
 	}
 
@@ -309,6 +309,16 @@ func StrokeRect(dst *ggfx.Image, x, y, width, height float32, strokeWidth float3
 
 // FillCircle fills a circle with the specified center position (cx, cy), the radius (r) and color.
 func FillCircle(dst *ggfx.Image, cx, cy, r float32, clr color.Color, antialias bool) {
+	if !isRegularF32(cx) || !isRegularF32(cy) || !isRegularF32(r) {
+		return
+	}
+	if r <= 0 {
+		return
+	}
+	if !isRegularF32(cx+r) || !isRegularF32(cx-r) || !isRegularF32(cy+r) || !isRegularF32(cy-r) {
+		return
+	}
+
 	if antialias {
 		path := thePathPool.Get()
 		defer func() {
@@ -323,12 +333,6 @@ func FillCircle(dst *ggfx.Image, cx, cy, r float32, clr color.Color, antialias b
 		return
 	}
 
-	if !isRegularF32(cx) || !isRegularF32(cy) || !isRegularF32(r) {
-		return
-	}
-	if !isRegularF32(cx+r) || !isRegularF32(cx-r) || !isRegularF32(cy+r) || !isRegularF32(cy-r) {
-		return
-	}
 	count := circleVertexCount(r)
 	if count == 0 {
 		return
@@ -370,24 +374,6 @@ func FillCircle(dst *ggfx.Image, cx, cy, r float32, clr color.Color, antialias b
 
 // StrokeCircle strokes a circle with the specified center position (cx, cy), the radius (r), width and color.
 func StrokeCircle(dst *ggfx.Image, cx, cy, r float32, strokeWidth float32, clr color.Color, antialias bool) {
-	if antialias {
-		path := thePathPool.Get()
-		defer func() {
-			path.Reset()
-			thePathPool.Put(path)
-		}()
-		path.Arc(cx, cy, r, 0, 2*math.Pi, Clockwise)
-		path.Close()
-		strokeOp := &StrokeOptions{}
-		strokeOp.Width = strokeWidth
-		strokeOp.LineJoin = LineJoinRound
-		drawOp := &DrawPathOptions{}
-		drawOp.AntiAlias = true
-		drawOp.ColorScale.ScaleWithColor(clr)
-		StrokePath(dst, path, strokeOp, drawOp)
-		return
-	}
-
 	if !isRegularF32(cx) || !isRegularF32(cy) || !isRegularF32(r) || !isRegularF32(strokeWidth) {
 		return
 	}
@@ -403,7 +389,25 @@ func StrokeCircle(dst *ggfx.Image, cx, cy, r float32, strokeWidth float32, clr c
 	}
 
 	if half >= r {
-		FillCircle(dst, cx, cy, outerR, clr, false)
+		FillCircle(dst, cx, cy, outerR, clr, antialias)
+		return
+	}
+
+	if antialias {
+		path := thePathPool.Get()
+		defer func() {
+			path.Reset()
+			thePathPool.Put(path)
+		}()
+		path.Arc(cx, cy, r, 0, 2*math.Pi, Clockwise)
+		path.Close()
+		strokeOp := &StrokeOptions{}
+		strokeOp.Width = strokeWidth
+		strokeOp.LineJoin = LineJoinRound
+		drawOp := &DrawPathOptions{}
+		drawOp.AntiAlias = true
+		drawOp.ColorScale.ScaleWithColor(clr)
+		StrokePath(dst, path, strokeOp, drawOp)
 		return
 	}
 

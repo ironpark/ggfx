@@ -80,9 +80,22 @@ func FillPath(dst *ggfx.Image, path *Path, fillOptions *FillOptions, drawPathOpt
 	fillPath(dst, path, nil, fillOptions, drawPathOptions)
 }
 
+// pathHasValidOps reports whether p has at least one valid sub-path with drawing operations.
+func pathHasValidOps(p *Path) bool {
+	for i := range p.subPaths {
+		if p.subPaths[i].isValid() && len(p.subPaths[i].ops) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // fillPath fills path, or its stroke if stroke is not nil. The stroke is built in the batch's own
 // path rather than built elsewhere and copied.
 func fillPath(dst *ggfx.Image, path *Path, stroke *AddStrokeOptions, fillOptions *FillOptions, drawPathOptions *DrawPathOptions) {
+	if path == nil || (stroke != nil && (!isRegularF32(stroke.Width) || stroke.Width <= 0)) {
+		return
+	}
 	if drawPathOptions == nil {
 		drawPathOptions = &DrawPathOptions{}
 	}
@@ -91,6 +104,9 @@ func fillPath(dst *ggfx.Image, path *Path, stroke *AddStrokeOptions, fillOptions
 	}
 
 	bounds := dst.Bounds()
+	if bounds.Empty() || !pathHasValidOps(path) {
+		return
+	}
 
 	// The pending slot is the original image's, which the paths drawn to sub-images share.
 	dst = originalImage(dst)
@@ -105,12 +121,9 @@ func fillPath(dst *ggfx.Image, path *Path, stroke *AddStrokeOptions, fillOptions
 		s = p.(*fillPathsState)
 	}
 	if s != nil && s.blend != drawPathOptions.Blend {
-		// Filling draws to dst, which would flush the slot, so it is emptied first. s is kept
-		// for the next batch.
-		imageHooks.ClearPending(dst)
-		s.fillPaths(dst)
-		s.reset()
-		imageHooks.SetPending(dst, s)
+		// Keep s in dst's pending slot while flushing so concurrent uses wait for all cover draws
+		// to be enqueued; s is kept for the next batch on normal completion.
+		flushBlendSwitch(dst, s)
 	}
 	if s == nil {
 		s = theFillPathsStatesPool.Get()
@@ -118,6 +131,20 @@ func fillPath(dst *ggfx.Image, path *Path, stroke *AddStrokeOptions, fillOptions
 	}
 	s.blend = drawPathOptions.Blend
 	s.addPath(path, stroke, bounds, drawPathOptions.ColorScale, drawPathOptions.AntiAlias, fillOptions.FillRule)
+}
+
+func flushBlendSwitch(dst *ggfx.Image, s *fillPathsState) {
+	ok := false
+	defer func() {
+		if !ok {
+			imageHooks.ClearPending(dst)
+			s.reset()
+			theFillPathsStatesPool.Put(s)
+		}
+	}()
+	s.fillPaths(dst)
+	s.reset()
+	ok = true
 }
 
 // FlushPending fills the paths pending for dst, before dst is used. A use of dst on another
@@ -130,10 +157,20 @@ func (f *fillPathsState) FlushPending(dst *ggfx.Image) {
 	if p := imageHooks.Pending(dst); p == nil || p.(*fillPathsState) != f {
 		return
 	}
-	imageHooks.ClearPending(dst)
+	defer func() {
+		imageHooks.ClearPending(dst)
+		f.reset()
+		theFillPathsStatesPool.Put(f)
+	}()
 	f.fillPaths(dst)
-	f.reset()
-	theFillPathsStatesPool.Put(f)
+}
+
+// SkipFlushPending reports whether img is the private cover-draw sub-image currently being drawn
+// by this flush. Keeping dst's pending slot occupied while skipping only this private target lets
+// cover draws execute without deadlocking while concurrent uses of dst or its sub-images block on
+// theFillPathM until the flush completes.
+func (f *fillPathsState) SkipFlushPending(img *ggfx.Image) bool {
+	return img != nil && f.coverTarget.Load() == img
 }
 
 // DiscardPending cancels the paths pending for dst without rendering them, returning f to the pool
@@ -275,9 +312,14 @@ type fillPathsState struct {
 	hasQuads []bool
 
 	blend ggfx.Blend
+
+	// coverTarget is the private recyclable sub-image currently receiving a cover draw during
+	// fillPaths, so SkipFlushPending lets it bypass re-entering FlushPending.
+	coverTarget atomic.Pointer[ggfx.Image]
 }
 
 func (f *fillPathsState) reset() {
+	f.coverTarget.Store(nil)
 	for _, p := range f.paths {
 		p.Reset()
 	}
@@ -336,6 +378,10 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 	}()
 
 	theRenderTarget = dst
+	defer func() {
+		clear(f.slots)
+		theRenderTarget = nil
+	}()
 	f.placeStencilBuffers(dst.Bounds())
 
 	fillShader, err := ensureStencilBufferShaders()
@@ -465,6 +511,11 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 	coverOp := &ggfx.DrawTrianglesShaderOptions{}
 	coverOp.Blend = f.blend
 
+	// Route every cover draw through a private recyclable sub-image of dst so dst's pending slot
+	// can stay occupied until all cover draws are enqueued.
+	coverDst := dst.RecyclableSubImage(dst.Bounds())
+	defer coverDst.Recycle()
+
 	// The paths are drawn in one call while their stencil images fit in the call's sources. The
 	// cover shader reads the stencil buffers at absolute positions on the source a vertex names, so
 	// the whole images work as the sources: the cache's pages and the atlas's images are unmanaged,
@@ -486,12 +537,12 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 				if len(is) > maxIs {
 					maxIs = len(is)
 				}
-				f.drawTrianglesShader(dst, vs, is, coverShader, coverOp)
+				f.drawCoverTrianglesShader(coverDst, vs, is, coverShader, coverOp)
 				vs, is = vs[:0], is[:0]
 				coverOp.Images = [len(coverOp.Images)]*ggfx.Image{}
 				sources = 0
 			}
-			vs, is, maxVs, maxIs = f.fillTiledPath(dst, i, fillShader, bezierShader, coverShader, stencilOp, vs, is, maxVs, maxIs)
+			vs, is, maxVs, maxIs = f.fillTiledPath(coverDst, i, fillShader, bezierShader, coverShader, stencilOp, vs, is, maxVs, maxIs)
 			vs, is = vs[:0], is[:0]
 			continue
 		}
@@ -518,7 +569,7 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 					if len(is) > maxIs {
 						maxIs = len(is)
 					}
-					f.drawTrianglesShader(dst, vs, is, coverShader, coverOp)
+					f.drawCoverTrianglesShader(coverDst, vs, is, coverShader, coverOp)
 					vs, is = vs[:0], is[:0]
 					coverOp.Images = [len(coverOp.Images)]*ggfx.Image{}
 					sources = 0
@@ -536,20 +587,15 @@ func (f *fillPathsState) fillPaths(dst *ggfx.Image) {
 		op.Blend = f.blend
 		op.Images[0] = atlasImage.SubImage(srcRegion).(*ggfx.Image)
 		vs, is = f.appendCoverQuad(vs[:0], is[:0], dst, i, srcRegion, offsetX, offsetY, 0, dst.Bounds())
-		dst2 := dst
-		if dst.Bounds() != f.bounds[i] {
-			dst2 = dst.RecyclableSubImage(f.bounds[i])
-		}
-		f.drawTrianglesShader(dst2, vs, is, coverShader, op)
-		if dst2 != dst {
-			dst2.Recycle()
+		if dst.Bounds() == f.bounds[i] {
+			f.drawCoverTrianglesShader(coverDst, vs, is, coverShader, op)
+		} else {
+			f.drawCoverSubImage(dst, f.bounds[i], vs, is, coverShader, op)
 		}
 		vs, is = vs[:0], is[:0]
 	}
-	f.drawTrianglesShader(dst, vs, is, coverShader, coverOp)
-	clear(f.slots)
+	f.drawCoverTrianglesShader(coverDst, vs, is, coverShader, coverOp)
 	noteRenderTarget(dst)
-	theRenderTarget = nil
 }
 
 func needsTiling(rb image.Rectangle, aa bool, limit int) bool {
@@ -572,7 +618,7 @@ func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 	n := len(f.paths)
 	thePathCountUse.ObserveNow(n)
 	limit := maxStencilImageSize()
-	theRenderingBounds, theContained = setRenderingBounds(theRenderingBounds, theContained, dstBounds, f.paths, f.bounds)
+	theVisibleBounds, theRenderingBounds, theContained = setRenderingBounds(theVisibleBounds, theRenderingBounds, theContained, dstBounds, f.paths, f.bounds)
 	f.slots = slices.Grow(f.slots[:0], n)[:n]
 	clear(f.slots)
 	for i := range f.slots {
@@ -669,7 +715,7 @@ func (t *tileStencil) dispose() {
 // original anchors, winding directions, and AA sample phases intact, and hardware-scissored to
 // each stencil buffer half.
 func (f *fillPathsState) fillTiledPath(
-	dst *ggfx.Image,
+	coverDst *ggfx.Image,
 	i int,
 	fillShader, bezierShader, coverShader *ggfx.Shader,
 	stencilOp *ggfx.DrawTrianglesShaderOptions,
@@ -678,7 +724,7 @@ func (f *fillPathsState) fillTiledPath(
 	maxVs, maxIs int,
 ) ([]ggfx.Vertex, []uint32, int, int) {
 	path := f.paths[i]
-	visBounds := path.Bounds().Intersect(f.bounds[i]).Intersect(dst.Bounds())
+	visBounds := theVisibleBounds[i]
 	if visBounds.Empty() {
 		return vs, is, maxVs, maxIs
 	}
@@ -776,7 +822,7 @@ func (f *fillPathsState) fillTiledPath(
 			if len(is) > maxIs {
 				maxIs = len(is)
 			}
-			f.drawTrianglesShader(dst, vs, is, coverShader, coverOp)
+			f.drawCoverTrianglesShader(coverDst, vs, is, coverShader, coverOp)
 		}
 	}
 	return vs, is, maxVs, maxIs
@@ -798,8 +844,10 @@ var (
 	theIndicesUse  recent.Peak
 	// theStencilImages are the images a flush draws stencil buffers to.
 	theStencilImages []*ggfx.Image
-	// theRenderingBounds are the rendering bounds of the paths of a flush, and theContained whether
+	// theVisibleBounds are the exact unrounded visible bounds of the paths, theRenderingBounds
+	// are the 16px-rounded rendering bounds of the paths of a flush, and theContained whether
 	// each path lies in them.
+	theVisibleBounds   []image.Rectangle
 	theRenderingBounds []image.Rectangle
 	theContained       []bool
 	thePathCountUse    recent.Peak
@@ -814,6 +862,7 @@ func updateFillScratchRetainedLocked() {
 	theFillScratchRetained.Store(
 		cap(theVertices) > 0 ||
 			cap(theIndices) > 0 ||
+			cap(theVisibleBounds) > 0 ||
 			cap(theRenderingBounds) > 0 ||
 			cap(theContained) > 0 ||
 			cap(theStencilImages) > 0,
@@ -838,11 +887,15 @@ func shrinkFillScratchLocked(now int64) {
 	thePathCountUse.AdvanceTo(now)
 	pathPeak := thePathCountUse.Max()
 	if pathPeak == 0 {
+		theVisibleBounds = nil
 		theRenderingBounds = nil
 		theContained = nil
 		theStencilImages = nil
 	} else {
 		limit := recent.ShrinkFactor * max(pathPeak, minRetainedPathScratch)
+		if cap(theVisibleBounds) > limit {
+			theVisibleBounds = nil
+		}
 		if cap(theRenderingBounds) > limit {
 			theRenderingBounds = nil
 		}
@@ -884,6 +937,24 @@ func (f *fillPathsState) drawTrianglesShader(dst *ggfx.Image, vs []ggfx.Vertex, 
 	theDrawCallCountForTesting++
 	noteRenderTarget(dst)
 	dst.DrawTrianglesShader(vs, is, shader, op)
+}
+
+// drawCoverTrianglesShader draws cover triangles to a private recyclable sub-image of the
+// destination while keeping the destination's pending slot occupied so concurrent uses wait
+// for the flush to finish.
+func (f *fillPathsState) drawCoverTrianglesShader(dst *ggfx.Image, vs []ggfx.Vertex, is []uint32, shader *ggfx.Shader, op *ggfx.DrawTrianglesShaderOptions) {
+	if len(is) == 0 {
+		return
+	}
+	f.coverTarget.Store(dst)
+	defer f.coverTarget.Store(nil)
+	f.drawTrianglesShader(dst, vs, is, shader, op)
+}
+
+func (f *fillPathsState) drawCoverSubImage(dst *ggfx.Image, bounds image.Rectangle, vs []ggfx.Vertex, is []uint32, shader *ggfx.Shader, op *ggfx.DrawTrianglesShaderOptions) {
+	dst2 := dst.RecyclableSubImage(bounds)
+	defer dst2.Recycle()
+	f.drawCoverTrianglesShader(dst2, vs, is, shader, op)
 }
 
 // theRenderTarget is the image fillPaths last drew to, and theRenderTargetSwitchCountForTesting
@@ -1083,7 +1154,7 @@ func (f *fillPathsState) appendCoverQuad(vs []ggfx.Vertex, is []uint32, dst *ggf
 	dstOffsetY := max(0, dst.Bounds().Min.Y-pp.Y)
 	d := image.Rectangle{Min: pp.Add(image.Pt(dstOffsetX, dstOffsetY))}
 	d.Max = d.Min.Add(srcRegion.Size())
-	c := d.Intersect(clip)
+	c := d.Intersect(clip).Intersect(theVisibleBounds[i])
 	if c.Empty() {
 		return vs, is
 	}

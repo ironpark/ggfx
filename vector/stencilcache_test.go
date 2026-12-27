@@ -489,3 +489,129 @@ func TestStencilCacheRespectsMaxImageSize(t *testing.T) {
 		})
 	}
 }
+
+// TestStencilCacheSmallPathNotPackedOnOversizedPage verifies that a small path is never packed
+// onto leftover space of a reused oversized dedicated page, so the oversized page can expire
+// while the small path remains active.
+func TestStencilCacheSmallPathNotPackedOnOversizedPage(t *testing.T) {
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+
+	dst := ggfx.NewImage(1024, 1600)
+	defer dst.Deallocate()
+
+	makeRect := func(x0, y0, x1, y1 float32) *vector.Path {
+		var p vector.Path
+		p.MoveTo(x0, y0)
+		p.LineTo(x1, y0)
+		p.LineTo(x1, y1)
+		p.LineTo(x0, y1)
+		p.Close()
+		return &p
+	}
+
+	// 1. Cache oversized path A: 1024x1600 AA -> 2048x1600 dedicated page.
+	pathA := makeRect(0, 0, 1024, 1600)
+	for range 2 {
+		fillPath(dst, pathA, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		dst.At(0, 0)
+	}
+	if pages := vector.StencilCachePageSizes(); len(pages) != 1 || pages[0] != image.Pt(2048, 1600) {
+		t.Fatalf("after pathA: pages = %v, want [2048x1600]", pages)
+	}
+
+	// 2. Age pathA's page so it is eligible for reuse (pg.frame < now-1).
+	for range 3 {
+		if err := vector.NextFrame(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Cache smaller oversized path B within ShrinkFactor area: 800x1200 AA -> 1600x1200.
+	// It should reuse the 2048x1600 page, leaving free shelf/bottom space on it.
+	pathB := makeRect(0, 0, 800, 1200)
+	for range 2 {
+		fillPath(dst, pathB, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		dst.At(0, 0)
+	}
+	if pages := vector.StencilCachePageSizes(); len(pages) != 1 || pages[0] != image.Pt(2048, 1600) {
+		t.Fatalf("after pathB reuse: pages = %v, want [2048x1600]", pages)
+	}
+
+	// 4. Cache small path C (32x32 AA -> 64x32). It must allocate its own 256x256 page instead
+	// of packing onto the leftover space of the 2048x1600 oversized page.
+	pathC := makeRect(16, 16, 48, 48)
+	for range 2 {
+		fillPath(dst, pathC, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		dst.At(0, 0)
+	}
+	pages := vector.StencilCachePageSizes()
+	if len(pages) != 2 {
+		t.Fatalf("after small pathC: pages = %v, want 2 pages (oversized + small)", pages)
+	}
+	hasSmall := false
+	for _, sz := range pages {
+		if sz == image.Pt(256, 256) {
+			hasSmall = true
+		}
+	}
+	if !hasSmall {
+		t.Fatalf("after small pathC: pages = %v, expected a 256x256 page for small path", pages)
+	}
+
+	// 5. Advance > 2*AtlasRecentWindow frames while continuing to draw ONLY small pathC.
+	// The oversized 2048x1600 page must expire and be freed, leaving only the small 256x256 page.
+	for i := range 2*vector.AtlasRecentWindow + 10 {
+		if err := vector.NextFrame(); err != nil {
+			t.Fatal(err)
+		}
+		if i%10 == 0 {
+			fillPath(dst, pathC, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+			dst.At(32, 32)
+		}
+	}
+	// One final draw of pathC ensures expire has run at the current frame.
+	fillPath(dst, pathC, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	dst.At(32, 32)
+
+	pagesAfter := vector.StencilCachePageSizes()
+	if len(pagesAfter) != 1 || pagesAfter[0] != image.Pt(256, 256) {
+		t.Errorf("after aging oversized page while drawing small pathC: pages = %v, want [(256,256)]", pagesAfter)
+	}
+}
+
+// TestStencilCacheTrailingEmptySubPathHitsCache verifies that a path with a trailing empty
+// sub-path (MoveTo with no drawing ops) produces the same stencil cache key and hits the cache
+// of the identical path without the trailing MoveTo.
+func TestStencilCacheTrailingEmptySubPathHitsCache(t *testing.T) {
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+
+	dst := ggfx.NewImage(128, 128)
+	defer dst.Deallocate()
+
+	var base vector.Path
+	base.MoveTo(10, 10)
+	base.LineTo(50, 10)
+	base.LineTo(50, 50)
+	base.LineTo(10, 50)
+	base.Close()
+
+	var withTrailing vector.Path
+	withTrailing.AddPath(&base, nil)
+	withTrailing.MoveTo(99, 99)
+
+	// Warm base twice so it is cached.
+	for range 2 {
+		fillPath(dst, &base, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		dst.At(25, 25)
+	}
+
+	// Drawing withTrailing must hit base's cache entry (1 draw call, 0 render target switches).
+	d0, s0 := vector.DrawCallCount(), vector.RenderTargetSwitchCount()
+	fillPath(dst, &withTrailing, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+	dst.At(25, 25)
+	if d, s := vector.DrawCallCount()-d0, vector.RenderTargetSwitchCount()-s0; d != 1 || s != 0 {
+		t.Errorf("path with trailing MoveTo: got %d draw calls and %d switches, want 1 and 0 (cache hit)", d, s)
+	}
+}

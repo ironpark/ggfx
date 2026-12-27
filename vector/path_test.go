@@ -600,6 +600,22 @@ func TestBounds(t *testing.T) {
 			},
 			want: image.Rect(0, math.MinInt, math.MaxInt, 0),
 		},
+		{
+			name: "overflowed quadratic control point",
+			path: func(p *vector.Path) {
+				p.MoveTo(10, 0)
+				p.QuadTo(2e38, 50, 20, 100)
+			},
+			want: image.Rect(10, 0, math.MaxInt, 100),
+		},
+		{
+			name: "large-coordinate quadratic curve",
+			path: func(p *vector.Path) {
+				p.MoveTo(10000000, 0)
+				p.QuadTo(10000001, 50, 10000000, 100)
+			},
+			want: image.Rect(10000000, 0, 10000001, 100),
+		},
 	}
 
 	for _, tc := range testCases {
@@ -1324,4 +1340,248 @@ func TestAddStrokeNumericEdgeCases(t *testing.T) {
 			t.Errorf("expected non-zero normal offset from (3e38, 0), got %v (ok=%t)", pos, ok)
 		}
 	})
+}
+
+func TestArcFullCircleAndSweeps(t *testing.T) {
+	const (
+		cx     = 32
+		cy     = 32
+		radius = 12
+	)
+	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+
+	assertFullCircle := func(t *testing.T, startAngle, endAngle float32, dir vector.Direction) {
+		t.Helper()
+		var p vector.Path
+		p.Arc(cx, cy, radius, startAngle, endAngle, dir)
+		p.Close()
+
+		b := p.Bounds()
+		if b.Min.X > cx-radius || b.Max.X < cx+radius || b.Min.Y > cy-radius || b.Max.Y < cy+radius {
+			t.Errorf("Arc(start=%v, end=%v, dir=%d) bounds = %v, want full 4-quadrant circle covering [%d..%d, %d..%d]",
+				startAngle, endAngle, dir, b, cx-radius, cx+radius, cy-radius, cy+radius)
+		}
+
+		dst := ggfx.NewImage(64, 64)
+		defer dst.Deallocate()
+		op := &vector.DrawPathOptions{}
+		op.ColorScale.ScaleWithColor(color.White)
+		vector.FillPath(dst, &p, nil, op)
+		if got := dst.At(cx, cy).(color.RGBA); got != white {
+			t.Errorf("Arc(start=%v, end=%v, dir=%d) center pixel = %v, want %v", startAngle, endAngle, dir, got, white)
+		}
+	}
+
+	t.Run("large base angles full circle", func(t *testing.T) {
+		for _, start := range []float32{512, 1024, 2048} {
+			endPlus := start + float32(2*math.Pi)
+			assertFullCircle(t, start, endPlus, vector.Clockwise)
+			assertFullCircle(t, start, endPlus, vector.CounterClockwise)
+			endMinus := start - float32(2*math.Pi)
+			assertFullCircle(t, start, endMinus, vector.CounterClockwise)
+		}
+	})
+
+	t.Run("forward sweeps >= 2pi", func(t *testing.T) {
+		for _, sweep := range []float32{float32(2*math.Pi) + 1e-4, float32(3 * math.Pi)} {
+			assertFullCircle(t, 0, sweep, vector.Clockwise)
+			assertFullCircle(t, 0, -sweep, vector.CounterClockwise)
+			assertFullCircle(t, 1.0, 1.0+sweep, vector.Clockwise)
+			assertFullCircle(t, 1.0, 1.0-sweep, vector.CounterClockwise)
+		}
+	})
+
+	t.Run("negative sweep 3/4 circle", func(t *testing.T) {
+		// From +pi/2 (bottom) clockwise to 0 (right) sweeps 3*pi/2 through left and top,
+		// leaving the bottom-right quadrant (+x, +y) open.
+		var p vector.Path
+		p.MoveTo(cx, cy)
+		p.Arc(cx, cy, radius, float32(math.Pi/2), 0, vector.Clockwise)
+		p.Close()
+
+		b := p.Bounds()
+		if b.Min.X > cx-radius || b.Max.X < cx+radius || b.Min.Y > cy-radius || b.Max.Y < cy+radius {
+			t.Errorf("3/4 circle bounds = %v, want covering [%d..%d, %d..%d]", b, cx-radius, cx+radius, cy-radius, cy+radius)
+		}
+
+		dst := ggfx.NewImage(64, 64)
+		defer dst.Deallocate()
+		op := &vector.DrawPathOptions{}
+		op.ColorScale.ScaleWithColor(color.White)
+		vector.FillPath(dst, &p, nil, op)
+		// Top-left, top-right, bottom-left sectors filled; bottom-right sector empty.
+		for _, pt := range []image.Point{{cx - 5, cy - 5}, {cx + 5, cy - 5}, {cx - 5, cy + 5}} {
+			if got := dst.At(pt.X, pt.Y).(color.RGBA); got != white {
+				t.Errorf("3/4 circle pixel %v = %v, want %v", pt, got, white)
+			}
+		}
+		if got := dst.At(cx+5, cy+5).(color.RGBA); got != (color.RGBA{}) {
+			t.Errorf("3/4 circle open quadrant pixel (%d, %d) = %v, want empty", cx+5, cy+5, got)
+		}
+	})
+
+	t.Run("negative sweep full circle", func(t *testing.T) {
+		assertFullCircle(t, float32(2*math.Pi), 0, vector.Clockwise)
+	})
+}
+
+func TestAddStrokeSmallCoordsWithGeoM(t *testing.T) {
+	joins := []vector.LineJoin{vector.LineJoinMiter, vector.LineJoinBevel, vector.LineJoinRound}
+
+	t.Run("power-of-2 square exact pixel and bounds match", func(t *testing.T) {
+		const scale = 16384.0
+		const (
+			a     = float32(2.0 / 1024.0) // scales to 32
+			b     = float32(6.0 / 1024.0) // scales to 96
+			width = float32(1.0 / 1024.0) // scales to 16
+		)
+		var smallPath vector.Path
+		smallPath.MoveTo(a, a)
+		smallPath.LineTo(b, a)
+		smallPath.LineTo(b, b)
+		smallPath.LineTo(a, b)
+		smallPath.Close()
+
+		var refPath vector.Path
+		refPath.MoveTo(32, 32)
+		refPath.LineTo(96, 32)
+		refPath.LineTo(96, 96)
+		refPath.LineTo(32, 96)
+		refPath.Close()
+
+		for _, lj := range joins {
+			var smallStroke, refStroke vector.Path
+			smallOp := &vector.AddStrokeOptions{
+				StrokeOptions: vector.StrokeOptions{
+					Width:      width,
+					LineJoin:   lj,
+					MiterLimit: 4,
+				},
+			}
+			smallOp.GeoM.Scale(scale, scale)
+			smallStroke.AddStroke(&smallPath, smallOp)
+
+			refOp := &vector.AddStrokeOptions{
+				StrokeOptions: vector.StrokeOptions{
+					Width:      16,
+					LineJoin:   lj,
+					MiterLimit: 4,
+				},
+			}
+			refStroke.AddStroke(&refPath, refOp)
+
+			if got, want := smallStroke.Bounds(), refStroke.Bounds(); got != want {
+				t.Errorf("join=%d bounds: got %v, want %v", lj, got, want)
+			}
+
+			dstSmall := ggfx.NewImage(128, 128)
+			dstRef := ggfx.NewImage(128, 128)
+			vector.FillPath(dstSmall, &smallStroke, nil, nil)
+			vector.FillPath(dstRef, &refStroke, nil, nil)
+			for y := range 128 {
+				for x := range 128 {
+					if dstSmall.At(x, y) != dstRef.At(x, y) {
+						t.Fatalf("join=%d pixel mismatch at (%d, %d): got %v, want %v", lj, x, y, dstSmall.At(x, y), dstRef.At(x, y))
+					}
+				}
+			}
+			dstSmall.Deallocate()
+			dstRef.Deallocate()
+		}
+	})
+
+	t.Run("decimal [0, 0.01] L-shape with Width=0.001 and Scale(10000)", func(t *testing.T) {
+		var smallL vector.Path
+		smallL.MoveTo(0.002, 0.002)
+		smallL.LineTo(0.008, 0.002)
+		smallL.LineTo(0.008, 0.008)
+
+		var refL vector.Path
+		refL.MoveTo(20, 20)
+		refL.LineTo(80, 20)
+		refL.LineTo(80, 80)
+
+		white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+		for _, lj := range joins {
+			var smallStroke, refStroke vector.Path
+			smallOp := &vector.AddStrokeOptions{
+				StrokeOptions: vector.StrokeOptions{
+					Width:      0.001,
+					LineJoin:   lj,
+					MiterLimit: 4,
+				},
+			}
+			smallOp.GeoM.Scale(10000, 10000)
+			smallStroke.AddStroke(&smallL, smallOp)
+
+			refStroke.AddStroke(&refL, &vector.AddStrokeOptions{
+				StrokeOptions: vector.StrokeOptions{
+					Width:      10,
+					LineJoin:   lj,
+					MiterLimit: 4,
+				},
+			})
+
+			sb, rb := smallStroke.Bounds(), refStroke.Bounds()
+			if math.Abs(float64(sb.Min.X-rb.Min.X)) > 1 || math.Abs(float64(sb.Min.Y-rb.Min.Y)) > 1 ||
+				math.Abs(float64(sb.Max.X-rb.Max.X)) > 1 || math.Abs(float64(sb.Max.Y-rb.Max.Y)) > 1 {
+				t.Errorf("join=%d bounds mismatch: got %v, want ~%v", lj, sb, rb)
+			}
+
+			dstSmall := ggfx.NewImage(100, 100)
+			dstRef := ggfx.NewImage(100, 100)
+			vector.FillPath(dstSmall, &smallStroke, nil, nil)
+			vector.FillPath(dstRef, &refStroke, nil, nil)
+
+			// Check outer corner region and along the vertical edge near the corner:
+			// (83, 25) is right past the corner on the vertical arm; (84, 16) is the miter corner;
+			// (83, 17) is inside miter & round joins, outside bevel.
+			for _, pt := range []image.Point{{80, 20}, {83, 25}, {83, 17}, {84, 16}, {50, 20}, {80, 50}} {
+				got := dstSmall.At(pt.X, pt.Y).(color.RGBA)
+				want := dstRef.At(pt.X, pt.Y).(color.RGBA)
+				if got != want {
+					t.Errorf("join=%d at %v: got %v, want %v", lj, pt, got, want)
+				}
+			}
+			if lj == vector.LineJoinMiter {
+				if got := dstSmall.At(84, 16).(color.RGBA); got != white {
+					t.Errorf("miter outer corner (84, 16) = %v, want %v", got, white)
+				}
+			}
+			dstSmall.Deallocate()
+			dstRef.Deallocate()
+		}
+	})
+}
+
+func TestDoubleClose(t *testing.T) {
+	var p vector.Path
+	p.MoveTo(10, 20)
+	p.LineTo(30, 20)
+	p.LineTo(30, 40)
+	p.Close()
+
+	wantCount := vector.SubPathCount(&p)
+	wantOps := vector.PathOperationsString(&p)
+
+	p.Close()
+	if got := vector.SubPathCount(&p); got != wantCount {
+		t.Errorf("SubPathCount after duplicate Close() = %d, want %d", got, wantCount)
+	}
+	if got := vector.PathOperationsString(&p); got != wantOps {
+		t.Errorf("PathOperationsString after duplicate Close():\ngot:\n%s\nwant:\n%s", got, wantOps)
+	}
+
+	// Duplicate Close() on an empty sub-path should also be a no-op.
+	var empty vector.Path
+	empty.MoveTo(5, 5)
+	empty.Close()
+	emptyOps := vector.PathOperationsString(&empty)
+	empty.Close()
+	if got := vector.SubPathCount(&empty); got != 1 {
+		t.Errorf("empty sub-path SubPathCount after duplicate Close() = %d, want 1", got)
+	}
+	if got := vector.PathOperationsString(&empty); got != emptyOps {
+		t.Errorf("empty sub-path ops changed after duplicate Close():\ngot:\n%s\nwant:\n%s", got, emptyOps)
+	}
 }

@@ -114,14 +114,17 @@ func roundUp16(x int) int {
 	return (x + 15) &^ 15
 }
 
-// setRenderingBounds sets rbs to the rendering bounds of paths, and contained to whether each path
-// lies in them, which is when the path is not clipped by the destination or its bounds.
-func setRenderingBounds(rbs []image.Rectangle, contained []bool, dstBounds image.Rectangle, paths []*Path, bounds []image.Rectangle) ([]image.Rectangle, []bool) {
+// setRenderingBounds sets visBounds to the exact visible bounds of paths, rbs to their 16px-rounded
+// rendering bounds, and contained to whether each path lies in them, which is when the path is not
+// clipped by the destination or its bounds.
+func setRenderingBounds(visBounds, rbs []image.Rectangle, contained []bool, dstBounds image.Rectangle, paths []*Path, bounds []image.Rectangle) ([]image.Rectangle, []image.Rectangle, []bool) {
+	visBounds = slices.Grow(visBounds[:0], len(paths))[:len(paths)]
 	rbs = slices.Grow(rbs[:0], len(paths))[:len(paths)]
 	contained = slices.Grow(contained[:0], len(paths))[:len(paths)]
 	for i, p := range paths {
 		pb := p.Bounds()
 		b := pb.Intersect(bounds[i]).Intersect(dstBounds)
+		visBounds[i] = b
 		contained[i] = !b.Empty() && b == pb
 		// Round up the size to 16px in order to encourage reusing sub image cache.
 		rbs[i] = image.Rectangle{
@@ -129,7 +132,7 @@ func setRenderingBounds(rbs []image.Rectangle, contained []bool, dstBounds image
 			Max: b.Min.Add(image.Pt(roundUp16(b.Dx()), roundUp16(b.Dy()))),
 		}
 	}
-	return rbs, contained
+	return visBounds, rbs, contained
 }
 
 // layout lays out the paths whose rendering bounds are rbs, but the ones whose slot is not

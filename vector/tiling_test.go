@@ -855,3 +855,98 @@ func FuzzVectorGeometryAndTiling(f *testing.F) {
 		compareTiledWithRefAndOracle(t, tiled, ref, bounds, clip, &o, aa, rule, false)
 	})
 }
+
+// TestCoverQuadClippedToUnroundedVisibleBounds verifies that cover quads for non-16-aligned paths
+// are clipped to exact unrounded path visible bounds rather than 16px-rounded rendering bounds,
+// preventing up to 15px corruption outside path.Bounds() under destination-modifying blends and
+// keeping untiled and tiled rendering identical.
+func TestCoverQuadClippedToUnroundedVisibleBounds(t *testing.T) {
+	const w, h = 100, 100
+	bg := color.RGBA{0x20, 0x40, 0x80, 0xff}
+	fg := color.RGBA{0xc0, 0x30, 0x10, 0xff}
+
+	// 20x20 rect at (10,10)-(30,30): 16px-rounded rendering bounds would be 32x32 extending to (42,42).
+	var p vector.Path
+	p.MoveTo(10, 10)
+	p.LineTo(30, 10)
+	p.LineTo(30, 30)
+	p.LineTo(10, 30)
+	p.Close()
+
+	blends := []struct {
+		name  string
+		blend ggfx.Blend
+	}{
+		{"BlendCopy", ggfx.BlendCopy},
+		{"BlendClear", ggfx.BlendClear},
+		{"BlendSourceIn", ggfx.BlendSourceIn},
+		{"BlendDestinationIn", ggfx.BlendDestinationIn},
+		{"BlendDestinationAtop", ggfx.BlendDestinationAtop},
+	}
+
+	render := func(blend ggfx.Blend, aa bool, limit int, clip image.Rectangle) []byte {
+		vector.ResetStencilCache()
+		vector.ResetStencilAtlas()
+		vector.SetMaxStencilImageSizeForTesting(limit)
+		defer vector.SetMaxStencilImageSizeForTesting(0)
+
+		dst := ggfx.NewImage(w, h)
+		defer dst.Deallocate()
+		dst.Fill(bg)
+		target := dst
+		if !clip.Empty() {
+			target = dst.SubImage(clip).(*ggfx.Image)
+		}
+		fillPath(target, &p, fg, aa, vector.FillRuleNonZero, blend)
+		pix := make([]byte, 4*w*h)
+		dst.ReadPixels(pix)
+		return pix
+	}
+
+	outsidePts := [][2]int{
+		{9, 15}, {15, 9},
+		{30, 15}, {31, 15}, {41, 15},
+		{15, 30}, {15, 31}, {15, 41},
+		{30, 30}, {35, 35}, {41, 41},
+	}
+
+	for _, tc := range blends {
+		for _, aa := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/aa=%t", tc.name, aa), func(t *testing.T) {
+				// limit=16 forces tiling for both AA (40x20 > 16) and non-AA (20x20 > 16).
+				untiled := render(tc.blend, aa, 0, image.Rectangle{})
+				tiled := render(tc.blend, aa, 16, image.Rectangle{})
+
+				if diffs := diffPixels(untiled, tiled, w, 5); len(diffs) > 0 {
+					t.Errorf("untiled and tiled pixels differ: %v", diffs)
+				}
+				for _, pt := range outsidePts {
+					off := 4 * (pt[1]*w + pt[0])
+					got := color.RGBA{untiled[off], untiled[off+1], untiled[off+2], untiled[off+3]}
+					if got != bg {
+						t.Errorf("untiled pixel (%d,%d) outside path.Bounds() = %v, want background %v", pt[0], pt[1], got, bg)
+					}
+					gotT := color.RGBA{tiled[off], tiled[off+1], tiled[off+2], tiled[off+3]}
+					if gotT != bg {
+						t.Errorf("tiled pixel (%d,%d) outside path.Bounds() = %v, want background %v", pt[0], pt[1], gotT, bg)
+					}
+				}
+			})
+		}
+	}
+
+	// Also verify sub-image clipping with non-16-aligned clipped bounds under BlendCopy.
+	subClip := image.Rect(15, 15, 28, 28) // visible bounds = 13x13
+	untiledSub := render(ggfx.BlendCopy, true, 0, subClip)
+	tiledSub := render(ggfx.BlendCopy, true, 8, subClip)
+	if diffs := diffPixels(untiledSub, tiledSub, w, 5); len(diffs) > 0 {
+		t.Errorf("sub-image untiled and tiled pixels differ: %v", diffs)
+	}
+	for _, pt := range [][2]int{{14, 20}, {20, 14}, {28, 20}, {20, 28}, {29, 29}} {
+		off := 4 * (pt[1]*w + pt[0])
+		got := color.RGBA{untiledSub[off], untiledSub[off+1], untiledSub[off+2], untiledSub[off+3]}
+		if got != bg {
+			t.Errorf("sub-image pixel (%d,%d) outside clip = %v, want background %v", pt[0], pt[1], got, bg)
+		}
+	}
+}

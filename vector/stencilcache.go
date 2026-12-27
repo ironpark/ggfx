@@ -309,6 +309,9 @@ func minNewPageSize(s image.Point, limit int) image.Point {
 // only the pages this flush uses could make room.
 func (c *stencilCache) alloc(now int64, s image.Point) *stencilEntry {
 	for _, pg := range c.pages {
+		if pg.size.X > stencilPageMaxSize || pg.size.Y > stencilPageMaxSize {
+			continue
+		}
 		if r, ok := pg.alloc(s); ok {
 			return c.newEntry(pg, r)
 		}
@@ -599,7 +602,7 @@ func appendStencilKey(key []uint32, p *Path, rb image.Rectangle, antialias bool)
 	ox, oy := float32(rb.Min.X), float32(rb.Min.Y)
 	for i := range p.subPaths {
 		subPath := &p.subPaths[i]
-		if !subPath.isValid() {
+		if !subPath.isValid() || len(subPath.ops) == 0 {
 			continue
 		}
 		x, y := math.Float32bits(subPath.start.x-ox), math.Float32bits(subPath.start.y-oy)
