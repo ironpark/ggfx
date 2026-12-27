@@ -357,7 +357,19 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 			s.drawn = false
 			s.touchedInBatch = true
 		}
-		s.resetDamageLocked()
+		if mode == graphicsdriver.FlushModePresent {
+			s.resetDamageLocked()
+		} else if s.screen != nil && s.drawn {
+			// FlushModeEndFrame leaves unpresented screen draws in s.screen for a later present.
+			// Keep accumulated partial damage so subsequent frames union with it, and promote an
+			// unpresented full-screen update (pendingKept or no SetDamage) to damageAll so a later
+			// frame's partial SetDamage cannot narrow it. When !s.drawn, do not reset damage here
+			// because Flush(false) can run FlushModeEndFrame asynchronously after the app goroutine
+			// has already recorded the next frame's damage.
+			if !s.damageAll && (s.pendingKept || !s.damaged) {
+				s.setDamageAllLocked()
+			}
+		}
 		s.damageM.Unlock()
 	}
 	if !anyPresent && len(g.e.b) == HeaderSize {
@@ -386,6 +398,17 @@ func (s *Surface) resetDamageLocked() {
 	s.pendingKept = false
 }
 
+func (s *Surface) setDamageAllLocked() {
+	if cap(s.damage) > 64 {
+		s.damage = nil
+	} else {
+		s.damage = s.damage[:0]
+	}
+	s.damaged = false
+	s.damageAll = true
+	s.pendingKept = false
+}
+
 func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	if err := g.lostErr(); err != nil {
 		return err
@@ -406,6 +429,12 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
 	if err := g.lostErr(); err != nil {
 		return nil, err
+	}
+	if width < 1 || height < 1 || width > g.info.MaxImageSize || height > g.info.MaxImageSize {
+		return nil, fmt.Errorf("remote: image size %dx%d out of range [1, %d]", width, height, g.info.MaxImageSize)
+	}
+	if !g.SupportsPixelFormat(format) {
+		return nil, fmt.Errorf("remote: unsupported pixel format %s", format)
 	}
 	i := &Image{g: g, id: g.newID(), width: width, height: height, format: format}
 	g.e.u8(opNewImage)
@@ -566,6 +595,9 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	if err := g.lostErr(); err != nil {
 		return nil, err
 	}
+	if width < 1 || height < 1 || width > g.info.MaxImageSize || height > g.info.MaxImageSize {
+		return nil, fmt.Errorf("remote: screen size %dx%d out of range [1, %d]", width, height, g.info.MaxImageSize)
+	}
 	if s.touchedInBatch {
 		if err := g.flushSplit(); err != nil {
 			return nil, err
@@ -577,10 +609,21 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	g.e.u32(i.id)
 	g.e.u32(uint32(width))
 	g.e.u32(uint32(height))
+	replacing := s.createdOnWire
 	s.screen = i
 	s.drawn = false
 	s.createdOnWire = true
 	s.touchedInBatch = true
+	// Clear stale partial or empty damage recorded on a prior screen. When replacing an existing
+	// screen (resize/recreate), widen to damageAll so a coalesced partial SetDamage cannot narrow
+	// the first presentation of the replacement screen.
+	s.damageM.Lock()
+	if replacing {
+		s.setDamageAllLocked()
+	} else {
+		s.resetDamageLocked()
+	}
+	s.damageM.Unlock()
 	return i, nil
 }
 
@@ -663,9 +706,14 @@ type Image struct {
 	width, height int
 	format        graphicsdriver.PixelFormat
 	screen        bool
+	disposed      bool
 }
 
 func (i *Image) Dispose() {
+	if i.disposed {
+		return
+	}
+	i.disposed = true
 	g := i.g
 	if g.lost == nil && i.screen && i.surface != nil && i.surface.touchedInBatch {
 		_ = g.flushSplit()
@@ -730,11 +778,16 @@ func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
 
 // Shader is a shader of the app's, compiled again on the viewer's side.
 type Shader struct {
-	g  *Graphics
-	id uint32
+	g        *Graphics
+	id       uint32
+	disposed bool
 }
 
 func (s *Shader) Dispose() {
+	if s.disposed {
+		return
+	}
+	s.disposed = true
 	g := s.g
 	if g.lost != nil {
 		return

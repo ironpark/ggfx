@@ -990,3 +990,113 @@ func TestReplayMultiFiltersOffTrailerTargets(t *testing.T) {
 		t.Fatalf("driver executed %d draw(s) against off-trailer target before rejecting", len(drv.seen)-drawsBefore)
 	}
 }
+
+// TestMultiSurfaceBudgetOrderIndependent verifies remote_driver_common-B5:
+// CheckScreens and ReplayBatch evaluate multi-surface pixel budgets independently of SurfaceID
+// order when a lower-ID surface grows while a higher-ID surface shrinks within MaxPixels.
+func TestMultiSurfaceBudgetOrderIndependent(t *testing.T) {
+	fake := fakedriver.New()
+	r := NewReplayer()
+	defer r.Dispose()
+
+	// 32x32 unmanaged backing is 48x48 = 2304 px; 64x64 unmanaged backing is 80x80 = 6400 px.
+	// Exact combined budget for one 32x32 + one 64x64 surface = 8704 px.
+	const px32 = 48 * 48
+	const px64 = 80 * 80
+	r.SetLimits(Limits{MaxPixels: px32 + px64})
+
+	t1Small := newTargetForSize(fake, 32, 32)
+	t2Big := newTargetForSize(fake, 64, 64)
+	defer t1Small.Image.Dispose()
+	defer t2Big.Image.Dispose()
+
+	var setup enc
+	setup.startBatch()
+	setup.u8(opNewScreenImage)
+	setup.u32(1)
+	setup.u32(1)
+	setup.u32(32)
+	setup.u32(32)
+	setup.u8(opNewScreenImage)
+	setup.u32(2)
+	setup.u32(2)
+	setup.u32(64)
+	setup.u32(64)
+	setup.finishBatch(
+		ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 32, Height: 32},
+		ScreenDesc{SurfaceID: 2, ScreenID: 2, Width: 64, Height: 64},
+	)
+	if _, err := r.ReplayMulti(fake, setup.b, map[uint32]*Target{1: t1Small, 2: t2Big}); err != nil {
+		t.Fatalf("initial setup failed: %v", err)
+	}
+
+	// Swap sizes in one batch: surface 1 (lower ID) grows to 64x64 while surface 2 (higher ID)
+	// shrinks to 32x32. Ops shrink surface 2 first so intermediate totalScreenPixels never exceeds
+	// budget, while trailer lists surface 1 before surface 2 (sorted ascending by SurfaceID).
+	t1Big := newTargetForSize(fake, 64, 64)
+	t2Small := newTargetForSize(fake, 32, 32)
+	defer t1Big.Image.Dispose()
+	defer t2Small.Image.Dispose()
+
+	var swap enc
+	swap.startBatch()
+	swap.u8(opDisposeImage)
+	swap.u32(2)
+	swap.u8(opNewScreenImage)
+	swap.u32(2)
+	swap.u32(4)
+	swap.u32(32)
+	swap.u32(32)
+	swap.u8(opDisposeImage)
+	swap.u32(1)
+	swap.u8(opNewScreenImage)
+	swap.u32(1)
+	swap.u32(3)
+	swap.u32(64)
+	swap.u32(64)
+	swap.finishBatch(
+		ScreenDesc{SurfaceID: 1, ScreenID: 3, Width: 64, Height: 64},
+		ScreenDesc{SurfaceID: 2, ScreenID: 4, Width: 32, Height: 32},
+	)
+	if _, err := r.ScreenSizes(swap.b, fake.MaxImageSize()); err != nil {
+		t.Fatalf("CheckScreens falsely rejected order-dependent multi-surface resize: %v", err)
+	}
+	if _, err := r.ReplayMulti(fake, swap.b, map[uint32]*Target{1: t1Big, 2: t2Small}); err != nil {
+		t.Fatalf("ReplayMulti failed on multi-surface swap: %v", err)
+	}
+
+	// Also verify continuing-surface atomic physical target pixel swap in ReplayBatch:
+	// surface 1 (lower ID) increases physical backing from 80x80 -> 96x80 (+1280 px) while
+	// surface 2 (higher ID) shrinks physical backing from 48x48 -> 32x32 (-1280 px), keeping
+	// total physical pixels at exact MaxPixels (7680 + 1024 = 8704).
+	t1Wider := &Target{Image: fake.NewTarget(96, 80), Width: 64, Height: 64, InternalWidth: 96, InternalHeight: 80}
+	t2Tighter := &Target{Image: fake.NewTarget(32, 32), Width: 32, Height: 32, InternalWidth: 32, InternalHeight: 32}
+	defer t1Wider.Image.Dispose()
+	defer t2Tighter.Image.Dispose()
+
+	var cont enc
+	cont.startBatch()
+	cont.finishBatch(
+		ScreenDesc{SurfaceID: 1, ScreenID: 3, Width: 64, Height: 64},
+		ScreenDesc{SurfaceID: 2, ScreenID: 4, Width: 32, Height: 32},
+	)
+	if _, err := r.ReplayMulti(fake, cont.b, map[uint32]*Target{1: t1Wider, 2: t2Tighter}); err != nil {
+		t.Fatalf("ReplayBatch falsely rejected order-dependent continuing-surface target swap: %v", err)
+	}
+
+	// Verify combined sizes exceeding MaxPixels are still rejected.
+	var over enc
+	over.startBatch()
+	over.finishBatch(
+		ScreenDesc{SurfaceID: 1, ScreenID: 3, Width: 64, Height: 64},
+		ScreenDesc{SurfaceID: 2, ScreenID: 4, Width: 64, Height: 64},
+	)
+	if _, err := r.ScreenSizes(over.b, fake.MaxImageSize()); err == nil {
+		t.Fatal("CheckScreens accepted two 64x64 screens exceeding MaxPixels")
+	}
+	t2Over := &Target{Image: fake.NewTarget(48, 48), Width: 32, Height: 32, InternalWidth: 48, InternalHeight: 48}
+	defer t2Over.Image.Dispose()
+	if _, err := r.ReplayMulti(fake, cont.b, map[uint32]*Target{1: t1Wider, 2: t2Over}); err == nil {
+		t.Fatal("ReplayBatch accepted continuing-surface targets exceeding MaxPixels")
+	}
+}

@@ -402,16 +402,21 @@ func (r *Replayer) CheckScreens(b *Batch, maxImageSize int) error {
 	defer r.mu.Unlock()
 
 	budget := r.limits.MaxPixels - r.livePixels - r.pendingPixels()
+	// Subtract all existing charges for surfaces named in screens first so multi-surface
+	// resizes are checked independently of SurfaceID order (e.g., surface 1 growing while
+	// surface 2 shrinks).
 	projected := r.totalScreenPixels
+	for _, sd := range screens {
+		if existing := r.surfaces[sd.SurfaceID]; existing != nil {
+			projected -= existing.screenPixels
+		}
+	}
 	for _, sd := range screens {
 		px, err := r.screenBackingPixels(sd.Width, sd.Height, maxImageSize)
 		if err != nil {
 			return err
 		}
-		if existing := r.surfaces[sd.SurfaceID]; existing != nil {
-			projected -= existing.screenPixels
-		}
-		if px > budget-projected {
+		if projected > budget || px > budget-projected {
 			return fmt.Errorf("remote: screen of %dx%d exceeds live pixel limit (%d)", sd.Width, sd.Height, r.limits.MaxPixels)
 		}
 		projected += px
@@ -627,7 +632,18 @@ func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[
 		if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
 			if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
 				projectedExisting -= surf.screenPixels
-				if targetPixels > budget-projectedExisting {
+			}
+		}
+	}
+	// Validate continuing surfaces' updated physical target pixels in a second pass after all
+	// old continuing charges have been subtracted, making the budget check independent of
+	// SurfaceID order.
+	for _, sd := range screens {
+		if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
+			if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
+				target := ctx.targets[sd.SurfaceID]
+				targetPixels := ctx.targetPixelsBySurface[sd.SurfaceID]
+				if projectedExisting > budget || targetPixels > budget-projectedExisting {
 					return MultiResult{}, fmt.Errorf("remote: screen target of %dx%d (%dx%d physical) exceeds live pixel limit (%d)", target.Width, target.Height, target.InternalWidth, target.InternalHeight, r.limits.MaxPixels)
 				}
 				projectedExisting += targetPixels
@@ -936,21 +952,30 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		if int64(len(src)) > int64(r.limits.MaxShaderSourceBytes)-r.liveShaderBytes-r.pendingShaderBytes() {
 			return fmt.Errorf("remote: shader source byte limit (%d) exceeded", r.limits.MaxShaderSourceBytes)
 		}
-		p, usedTextures, err := compile(src, int(textures))
+		owned := bytes.Clone(src)
+		p, usedTextures, err := compileOwned(owned, int(textures))
 		if err != nil {
 			return err
 		}
-		s, err := g.NewShader(p.Descriptor())
+		desc := p.Descriptor()
+		if _, isRemote := g.(*Graphics); isRemote && desc.WGSL == nil {
+			// Nested remote-on-remote replay still needs the WGSL bytes for the downstream
+			// remote encoder without retaining Program.Source in the process-wide cache.
+			d := *desc
+			d.WGSL = owned
+			desc = &d
+		}
+		s, err := g.NewShader(desc)
 		if err != nil {
 			return err
 		}
 		r.nextShaderSeq++
-		r.liveShaderBytes += int64(len(src))
+		r.liveShaderBytes += int64(len(owned))
 		r.shaders[id] = &replayedShader{
 			shader:       s,
 			program:      p,
 			seq:          r.nextShaderSeq,
-			sourceBytes:  len(src),
+			sourceBytes:  len(owned),
 			usedTextures: usedTextures,
 		}
 		return nil
@@ -1442,26 +1467,109 @@ func (r *Replayer) Dispose() {
 }
 
 type cachedProgram struct {
+	key          [32]byte
 	program      *shader.Program
 	usedTextures uint8
+	bytes        int
+	prev, next   *cachedProgram
 }
 
 // programs caches the programs compiled from the sources apps sent, so that an app's restart
 // skips the parse and the validation of its shaders. The compiled programs are immutable.
+// Eviction uses a bounded LRU list constrained by both entry count and estimated memory bytes.
 var (
-	programsM sync.Mutex
-	programs  = map[[32]byte]cachedProgram{}
+	programsM    sync.Mutex
+	programs     = map[[32]byte]*cachedProgram{}
+	programHead  *cachedProgram // most recently used
+	programTail  *cachedProgram // least recently used
+	programBytes int
 )
 
-// maxPrograms bounds the cache, which a viewer running app after app would otherwise grow.
-const maxPrograms = 512
+const (
+	// maxPrograms bounds the cache entry count across apps.
+	maxPrograms = 512
+	// maxCachedProgramSource skips global caching for oversized shader sources so a single
+	// untrusted app cannot bloat the process-wide cache past Replayer.Dispose.
+	maxCachedProgramSource = 64 << 10
+	// maxCachedProgramEntryBytes caps the estimated source/IR cost of any single cached entry.
+	maxCachedProgramEntryBytes = 256 << 10
+	// maxCachedProgramBytes bounds the total estimated source/IR bytes across all cached programs.
+	maxCachedProgramBytes = 4 << 20
+)
 
-func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, err error) {
+func programCacheBytes(srcLen int, p *shader.Program) int {
+	irBytes := 0
+	if p != nil && p.Module != nil {
+		m := p.Module
+		irBytes = len(m.Types)*64 +
+			len(m.Constants)*48 +
+			len(m.GlobalVariables)*96 +
+			len(m.Functions)*128 +
+			len(m.EntryPoints)*128
+		for i := range m.Functions {
+			fn := &m.Functions[i]
+			irBytes += len(fn.Expressions)*64 + len(fn.Body)*48 + len(fn.LocalVars)*64
+		}
+		for i := range m.EntryPoints {
+			fn := &m.EntryPoints[i].Function
+			irBytes += len(fn.Expressions)*64 + len(fn.Body)*48 + len(fn.LocalVars)*64
+		}
+	}
+	return max(srcLen, irBytes, 1)
+}
+
+func unlinkProgramLocked(e *cachedProgram) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else if programHead == e {
+		programHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if programTail == e {
+		programTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func pushFrontProgramLocked(e *cachedProgram) {
+	e.prev = nil
+	e.next = programHead
+	if programHead != nil {
+		programHead.prev = e
+	} else {
+		programTail = e
+	}
+	programHead = e
+}
+
+func moveToFrontProgramLocked(e *cachedProgram) {
+	if programHead == e {
+		return
+	}
+	unlinkProgramLocked(e)
+	pushFrontProgramLocked(e)
+}
+
+func evictTailProgramLocked() {
+	tail := programTail
+	if tail == nil {
+		return
+	}
+	unlinkProgramLocked(tail)
+	delete(programs, tail.key)
+	programBytes -= tail.bytes
+}
+
+func compile(src []byte, textures int) (*shader.Program, uint8, error) {
 	// Snapshot src into an owned slice before hashing or compiling: under a shared-memory
 	// transport, src aliases the mutable batch buffer, and an untrusted app could otherwise
 	// mutate it between hashing and WGSL compilation (TOCTOU cache poisoning across apps).
-	owned := bytes.Clone(src)
+	return compileOwned(bytes.Clone(src), textures)
+}
 
+func compileOwned(owned []byte, textures int) (p *shader.Program, usedTextures uint8, err error) {
 	h := sha256.New()
 	var n [4]byte
 	binary.LittleEndian.PutUint32(n[:], uint32(textures))
@@ -1472,6 +1580,7 @@ func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, e
 
 	programsM.Lock()
 	if cp, ok := programs[k]; ok {
+		moveToFrontProgramLocked(cp)
 		programsM.Unlock()
 		return cp.program, cp.usedTextures, nil
 	}
@@ -1492,16 +1601,33 @@ func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, e
 	if err != nil {
 		return nil, 0, err
 	}
+	cost := programCacheBytes(len(owned), p)
+	// Drop the WGSL source copy before Descriptor() is ever called: viewer backends translate
+	// p.Module directly and never re-encode WGSL.
+	p.Source = nil
+
+	if len(owned) > maxCachedProgramSource || cost > maxCachedProgramEntryBytes {
+		return p, usedTextures, nil
+	}
 
 	programsM.Lock()
 	if cached, ok := programs[k]; ok {
+		moveToFrontProgramLocked(cached)
 		programsM.Unlock()
 		return cached.program, cached.usedTextures, nil
 	}
-	if len(programs) >= maxPrograms {
-		clear(programs)
+	for programTail != nil && (len(programs) >= maxPrograms || programBytes+cost > maxCachedProgramBytes) {
+		evictTailProgramLocked()
 	}
-	programs[k] = cachedProgram{program: p, usedTextures: usedTextures}
+	entry := &cachedProgram{
+		key:          k,
+		program:      p,
+		usedTextures: usedTextures,
+		bytes:        cost,
+	}
+	programs[k] = entry
+	pushFrontProgramLocked(entry)
+	programBytes += cost
 	programsM.Unlock()
 	return p, usedTextures, nil
 }
