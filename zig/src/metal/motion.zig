@@ -312,6 +312,105 @@ fn tintOf(color: [4]u8) [4]u8 {
     return if (std.mem.eql(u8, &color, &.{ 0, 0, 0, 0 })) untinted else color;
 }
 
+/// Above this layer/slot count, temporary hash maps replace linear scans in `record` and `apply`.
+const linear_lookup_threshold: usize = 8;
+
+/// Converts `src` (tightly packed premultiplied RGBA8, length a multiple of 4) into premultiplied
+/// BGRA8 in `dst` (same length), multiplied by unpremultiplied RGBA8 `color`.
+fn tintRowRGBAtoBGRA(dst: []u8, src: []const u8, color: [4]u8) void {
+    std.debug.assert(dst.len == src.len and (src.len & 3) == 0);
+    const tr: u32 = color[0];
+    const tg: u32 = color[1];
+    const tb: u32 = color[2];
+    const ta: u32 = color[3];
+    if (ta == 0) {
+        @memset(dst, 0);
+        return;
+    }
+    if (tr == 255 and tg == 255 and tb == 255 and ta == 255) {
+        var i: usize = 0;
+        while (i < src.len) : (i += 4) {
+            const sa = src[i + 3];
+            if (sa == 0) {
+                dst[i..][0..4].* = .{ 0, 0, 0, 0 };
+                continue;
+            }
+            dst[i + 0] = src[i + 2];
+            dst[i + 1] = src[i + 1];
+            dst[i + 2] = src[i + 0];
+            dst[i + 3] = sa;
+        }
+        return;
+    }
+    var i: usize = 0;
+    while (i < src.len) : (i += 4) {
+        const sa: u32 = src[i + 3];
+        if (sa == 0) {
+            dst[i..][0..4].* = .{ 0, 0, 0, 0 };
+            continue;
+        }
+        const sr: u32 = src[i + 0];
+        const sg: u32 = src[i + 1];
+        const sb: u32 = src[i + 2];
+        dst[i + 0] = @intCast((sb * tb * ta + 32512) / 65025);
+        dst[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
+        dst[i + 2] = @intCast((sr * tr * ta + 32512) / 65025);
+        dst[i + 3] = @intCast((sa * ta + 127) / 255);
+    }
+}
+
+/// Packs and tints `frames` directly into a BGRA8 pixel buffer with row pitch `dst_stride` at
+/// `grid.origin(i)`, duplicating each frame's already-tinted edge pixels and top/bottom rows into
+/// its 1px border. Unused trailing grid cells are left untouched.
+fn packTintedFrames(dst_base: [*]u8, dst_stride: usize, grid: Grid, frames: []const abi.MotionFrame, color: [4]u8) void {
+    const w: usize = grid.w;
+    const h: usize = grid.h;
+    const row: usize = w * 4;
+    const cell_row: usize = row + 8;
+    std.debug.assert(frames.len == grid.count);
+    std.debug.assert(dst_stride >= @as(usize, grid.width()) * 4);
+    for (frames, 0..) |fr, i| {
+        const at = grid.origin(@intCast(i));
+        const cell_x: usize = (@as(usize, at.x) - 1) * 4;
+        for (0..h) |y| {
+            const src_line = fr.pixels.?[y * @as(usize, fr.stride) ..][0..row];
+            const out = dst_base[(@as(usize, at.y) + y) * dst_stride + cell_x ..][0..cell_row];
+            tintRowRGBAtoBGRA(out[4..][0..row], src_line, color);
+            // Repeat the already-tinted first and last pixels into the 1px left/right border.
+            out[0..4].* = out[4..][0..4].*;
+            out[4 + row ..][0..4].* = out[row..][0..4].*;
+        }
+        // Repeat the already-tinted first and last rows into the 1px top/bottom border, corners included.
+        const first = dst_base[@as(usize, at.y) * dst_stride + cell_x ..][0..cell_row];
+        const last = dst_base[(@as(usize, at.y) + h - 1) * dst_stride + cell_x ..][0..cell_row];
+        @memcpy(dst_base[(@as(usize, at.y) - 1) * dst_stride + cell_x ..][0..cell_row], first);
+        @memcpy(dst_base[(@as(usize, at.y) + h) * dst_stride + cell_x ..][0..cell_row], last);
+    }
+}
+
+/// Returns a +1 BGRA IOSurface holding `frames` packed into `grid` with 1px clamped borders and
+/// multiplied by `color`, without an intermediate RGBA atlas allocation. Unused trailing grid
+/// cells remain zero-initialized by the IOSurface backing pages. The caller releases it.
+fn tintedFramesSurface(grid: Grid, frames: []const abi.MotionFrame, color: [4]u8, color_space: u32) iosurface.IOSurfaceRef {
+    const cff = cf.ensureLoaded() orelse return null;
+    const aw = grid.width();
+    const ah = grid.height();
+    if (aw == 0 or ah == 0 or frames.len != grid.count) return null;
+    const surface = iosurface.createBGRA(aw, ah, color_space) orelse return null;
+    const px = iosurface.lock(surface) orelse {
+        cff.cf_release(surface);
+        return null;
+    };
+    if (px.stride < @as(usize, aw) * 4) {
+        iosurface.unlock(surface);
+        cff.cf_release(surface);
+        return null;
+    }
+    packTintedFrames(px.base, px.stride, grid, frames, color);
+    iosurface.unlock(surface);
+    return surface;
+}
+
 /// Returns a +1 IOSurface of the `w` by `h` premultiplied RGBA pixels `pix`, in rows of `w`,
 /// multiplied by `color`, or null when none can be made. The caller releases it.
 ///
@@ -336,28 +435,8 @@ fn tintedSurface(pix: []const u8, width: u32, height: u32, color: [4]u8, color_s
     // Premultiplied BGRA of the pixels multiplied by the tint: a white premultiplied mask
     // (r==g==b==a) comes out as the tint by its alpha, and colored pixels keep their own
     // colors.
-    const tr: u32 = color[0];
-    const tg: u32 = color[1];
-    const tb: u32 = color[2];
-    const ta: u32 = color[3];
     for (0..h) |y| {
-        const src = pix[y * w * 4 ..][0 .. w * 4];
-        const dst = px.base[y * px.stride ..][0 .. w * 4];
-        var i: usize = 0;
-        while (i < w * 4) : (i += 4) {
-            const sa: u32 = src[i + 3];
-            if (sa == 0 or ta == 0) {
-                dst[i..][0..4].* = .{ 0, 0, 0, 0 };
-                continue;
-            }
-            const sr: u32 = src[i + 0];
-            const sg: u32 = src[i + 1];
-            const sb: u32 = src[i + 2];
-            dst[i + 0] = @intCast((sb * tb * ta + 32512) / 65025);
-            dst[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
-            dst[i + 2] = @intCast((sr * tr * ta + 32512) / 65025);
-            dst[i + 3] = @intCast((sa * ta + 127) / 255);
-        }
+        tintRowRGBAtoBGRA(px.base[y * px.stride ..][0 .. w * 4], pix[y * w * 4 ..][0 .. w * 4], color);
     }
     iosurface.unlock(surface);
     return surface;
@@ -433,6 +512,240 @@ const ContentKey = struct {
 const ResidentKey = struct {
     id: u64,
     version: u64,
+};
+
+const RankedSprite = struct {
+    sprite: *Sprite,
+    rank: u64,
+};
+
+const KeyedSpriteKey = struct {
+    id: u64,
+    version: u64,
+    width: u32,
+    height: u32,
+};
+
+const KeyedSpriteTintedKey = struct {
+    id: u64,
+    version: u64,
+    width: u32,
+    height: u32,
+    color: [4]u8,
+};
+
+const ResidentSpriteTintedKey = struct {
+    id: u64,
+    version: u64,
+    color: [4]u8,
+};
+
+const UnkeyedSpriteKey = struct {
+    sum: u64,
+    width: u32,
+    height: u32,
+};
+
+const KeyedBookKey = struct {
+    id: u64,
+    version: u64,
+    grid: Grid,
+    color: [4]u8,
+};
+
+const UnkeyedBookKey = struct {
+    sum: u64,
+    grid: Grid,
+    color: [4]u8,
+};
+
+const ResidentBookKey = struct {
+    id: u64,
+    version: u64,
+    color: [4]u8,
+};
+
+const ResidentBookCountedKey = struct {
+    id: u64,
+    version: u64,
+    color: [4]u8,
+    count: u32,
+};
+
+/// Temporary O(1) lookup tables used during `Manager.record()` when `layers.len` exceeds
+/// `linear_lookup_threshold`, preserving exact `[next, self.pending]` first-match precedence via
+/// monotonic ranks. Backed by `record`'s scratch arena so all memory is freed on return.
+const RecordIndex = struct {
+    const pending_rank_base: u64 = @as(u64, 1) << 63;
+
+    sa: Allocator,
+    sprites_seeded: bool = false,
+    books_seeded: bool = false,
+
+    keyed_sprite_pix: std.AutoHashMapUnmanaged(KeyedSpriteKey, RankedSprite) = .empty,
+    keyed_sprite_surf: std.AutoHashMapUnmanaged(KeyedSpriteTintedKey, RankedSprite) = .empty,
+    resident_sprite_pix: std.AutoHashMapUnmanaged(ResidentKey, RankedSprite) = .empty,
+    resident_sprite_surf: std.AutoHashMapUnmanaged(ResidentSpriteTintedKey, RankedSprite) = .empty,
+    unkeyed_sprite: std.AutoHashMapUnmanaged(UnkeyedSpriteKey, RankedSprite) = .empty,
+
+    keyed_book: std.AutoHashMapUnmanaged(KeyedBookKey, RankedSprite) = .empty,
+    unkeyed_book: std.AutoHashMapUnmanaged(UnkeyedBookKey, RankedSprite) = .empty,
+    resident_book_any: std.AutoHashMapUnmanaged(ResidentBookKey, RankedSprite) = .empty,
+    resident_book_counted: std.AutoHashMapUnmanaged(ResidentBookCountedKey, RankedSprite) = .empty,
+
+    fn putEarlier(map: anytype, alloc: Allocator, key: anytype, sprite: *Sprite, rank: u64) Error!void {
+        const gop = map.getOrPut(alloc, key) catch return error.OutOfMemory;
+        if (!gop.found_existing or rank < gop.value_ptr.rank) {
+            gop.value_ptr.* = .{ .sprite = sprite, .rank = rank };
+        }
+    }
+
+    fn pickEarlier(a: ?RankedSprite, b: ?RankedSprite) ?*Sprite {
+        if (a) |va| {
+            if (b) |vb| return if (va.rank <= vb.rank) va.sprite else vb.sprite;
+            return va.sprite;
+        }
+        if (b) |vb| return vb.sprite;
+        return null;
+    }
+
+    fn indexSprite(self: *RecordIndex, sprite: *Sprite, rank: u64) Error!void {
+        if (sprite.grid.count != 0) return;
+        if (sprite.id != 0) {
+            if (sprite.pix.len > 0) {
+                try putEarlier(&self.keyed_sprite_pix, self.sa, KeyedSpriteKey{
+                    .id = sprite.id,
+                    .version = sprite.version,
+                    .width = sprite.width,
+                    .height = sprite.height,
+                }, sprite, rank);
+                try putEarlier(&self.resident_sprite_pix, self.sa, ResidentKey{
+                    .id = sprite.id,
+                    .version = sprite.version,
+                }, sprite, rank);
+            } else if (sprite.surface != null) {
+                try putEarlier(&self.keyed_sprite_surf, self.sa, KeyedSpriteTintedKey{
+                    .id = sprite.id,
+                    .version = sprite.version,
+                    .width = sprite.width,
+                    .height = sprite.height,
+                    .color = sprite.color,
+                }, sprite, rank);
+                try putEarlier(&self.resident_sprite_surf, self.sa, ResidentSpriteTintedKey{
+                    .id = sprite.id,
+                    .version = sprite.version,
+                    .color = sprite.color,
+                }, sprite, rank);
+            }
+        } else if (sprite.pix.len > 0) {
+            try putEarlier(&self.unkeyed_sprite, self.sa, UnkeyedSpriteKey{
+                .sum = sprite.sum,
+                .width = sprite.width,
+                .height = sprite.height,
+            }, sprite, rank);
+        }
+    }
+
+    fn indexBook(self: *RecordIndex, sprite: *Sprite, rank: u64) Error!void {
+        if (sprite.grid.count == 0) return;
+        if (sprite.id != 0) {
+            try putEarlier(&self.keyed_book, self.sa, KeyedBookKey{
+                .id = sprite.id,
+                .version = sprite.version,
+                .grid = sprite.grid,
+                .color = sprite.color,
+            }, sprite, rank);
+            try putEarlier(&self.resident_book_any, self.sa, ResidentBookKey{
+                .id = sprite.id,
+                .version = sprite.version,
+                .color = sprite.color,
+            }, sprite, rank);
+            try putEarlier(&self.resident_book_counted, self.sa, ResidentBookCountedKey{
+                .id = sprite.id,
+                .version = sprite.version,
+                .color = sprite.color,
+                .count = sprite.grid.count,
+            }, sprite, rank);
+        } else {
+            try putEarlier(&self.unkeyed_book, self.sa, UnkeyedBookKey{
+                .sum = sprite.sum,
+                .grid = sprite.grid,
+                .color = sprite.color,
+            }, sprite, rank);
+        }
+    }
+
+    fn ensureSprites(self: *RecordIndex, next: []const Layer, pending: []const Layer) Error!void {
+        if (self.sprites_seeded) return;
+        for (next, 0..) |l, i| {
+            const s = l.sprite orelse continue;
+            if (s.grid.count == 0) try self.indexSprite(s, @intCast(i));
+        }
+        for (pending, 0..) |l, i| {
+            const s = l.sprite orelse continue;
+            if (s.grid.count == 0) try self.indexSprite(s, pending_rank_base | @as(u64, @intCast(i)));
+        }
+        self.sprites_seeded = true;
+    }
+
+    fn ensureBooks(self: *RecordIndex, next: []const Layer, pending: []const Layer) Error!void {
+        if (self.books_seeded) return;
+        for (next, 0..) |l, i| {
+            const s = l.sprite orelse continue;
+            if (s.grid.count != 0) try self.indexBook(s, @intCast(i));
+        }
+        for (pending, 0..) |l, i| {
+            const s = l.sprite orelse continue;
+            if (s.grid.count != 0) try self.indexBook(s, pending_rank_base | @as(u64, @intCast(i)));
+        }
+        self.books_seeded = true;
+    }
+
+    fn addNext(self: *RecordIndex, sprite: *Sprite, next_idx: usize) Error!void {
+        if (sprite.grid.count == 0) {
+            if (self.sprites_seeded) try self.indexSprite(sprite, @intCast(next_idx));
+        } else {
+            if (self.books_seeded) try self.indexBook(sprite, @intCast(next_idx));
+        }
+    }
+
+    fn findResidentSprite(self: *RecordIndex, next: []const Layer, pending: []const Layer, id: u64, version: u64, tint: [4]u8) Error!?*Sprite {
+        try self.ensureSprites(next, pending);
+        return pickEarlier(
+            self.resident_sprite_pix.get(.{ .id = id, .version = version }),
+            self.resident_sprite_surf.get(.{ .id = id, .version = version, .color = tint }),
+        );
+    }
+
+    fn findSprite(self: *RecordIndex, next: []const Layer, pending: []const Layer, keyed: bool, id: u64, version: u64, sum: u64, w: u32, h: u32, tint: [4]u8) Error!?*Sprite {
+        try self.ensureSprites(next, pending);
+        if (keyed) {
+            return pickEarlier(
+                self.keyed_sprite_pix.get(.{ .id = id, .version = version, .width = w, .height = h }),
+                self.keyed_sprite_surf.get(.{ .id = id, .version = version, .width = w, .height = h, .color = tint }),
+            );
+        }
+        const found = self.unkeyed_sprite.get(.{ .sum = sum, .width = w, .height = h }) orelse return null;
+        return found.sprite;
+    }
+
+    fn findResidentFrames(self: *RecordIndex, next: []const Layer, pending: []const Layer, id: u64, version: u64, tint: [4]u8, want_count: u32) Error!?*Sprite {
+        try self.ensureBooks(next, pending);
+        const found = if (want_count != 0)
+            self.resident_book_counted.get(.{ .id = id, .version = version, .color = tint, .count = want_count })
+        else
+            self.resident_book_any.get(.{ .id = id, .version = version, .color = tint });
+        return if (found) |e| e.sprite else null;
+    }
+
+    fn findFrames(self: *RecordIndex, next: []const Layer, pending: []const Layer, keyed: bool, id: u64, version: u64, sum: u64, grid: Grid, tint: [4]u8) Error!?*Sprite {
+        try self.ensureBooks(next, pending);
+        const found = if (keyed)
+            self.keyed_book.get(.{ .id = id, .version = version, .grid = grid, .color = tint })
+        else
+            self.unkeyed_book.get(.{ .sum = sum, .grid = grid, .color = tint });
+        return if (found) |e| e.sprite else null;
+    }
 };
 
 const CachedSprite = struct {
@@ -838,6 +1151,9 @@ pub const Manager = struct {
         var arena = std.heap.ArenaAllocator.init(gpa);
         errdefer arena.deinit();
         const a = arena.allocator();
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
         const next = a.alloc(Layer, layers.len) catch return error.OutOfMemory;
         var made: usize = 0;
         errdefer for (next[0..made]) |l| {
@@ -845,7 +1161,21 @@ pub const Manager = struct {
         };
         // The IDs seen so far, for a parent to be one of and a layer's own not to be.
         var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        ids.ensureTotalCapacity(a, @intCast(layers.len)) catch return error.OutOfMemory;
+        ids.ensureTotalCapacity(sa, @intCast(layers.len)) catch return error.OutOfMemory;
+
+        // Index previous pending layers by non-zero ID when both lists exceed the linear threshold.
+        var old_by_id: std.AutoHashMapUnmanaged(u64, *const Layer) = .empty;
+        const use_old_map = layers.len > linear_lookup_threshold and self.pending.len > linear_lookup_threshold;
+        if (use_old_map) {
+            old_by_id.ensureTotalCapacity(sa, @intCast(self.pending.len)) catch return error.OutOfMemory;
+            for (self.pending) |*p| {
+                if (p.id == 0) continue;
+                const gop = old_by_id.getOrPutAssumeCapacity(p.id);
+                if (!gop.found_existing) gop.value_ptr.* = p;
+            }
+        }
+        var record_index_storage: RecordIndex = .{ .sa = sa };
+        const record_index: ?*RecordIndex = if (layers.len > linear_lookup_threshold) &record_index_storage else null;
 
         for (layers, 0..) |*src, i| {
             if (src.parent != 0 and !ids.contains(src.parent)) return error.InvalidArgument;
@@ -867,25 +1197,25 @@ pub const Manager = struct {
                 abi.motion_content_none, abi.motion_content_rect => {},
                 abi.motion_content_sprite => {
                     if (src.sprite == null and src.sprite_width == 0 and src.sprite_height == 0 and src.sprite_id != 0 and src.sprite_version != 0) {
-                        sprite = try self.ownResidentSprite(gpa, next[0..made], src);
+                        sprite = try self.ownResidentSprite(gpa, next[0..made], src, record_index);
                     } else if (src.sprite_width == 0 or src.sprite_height == 0) {
                         // A sprite with no pixels shows nothing.
                         content = abi.motion_content_none;
                     } else {
-                        sprite = try self.ownSprite(gpa, next[0..made], src);
+                        sprite = try self.ownSprite(gpa, next[0..made], src, record_index);
                     }
                 },
                 abi.motion_content_frames => {
                     if (src.sprite == null and src.sprite_width == 0 and src.sprite_height == 0 and src.sprite_id != 0 and src.sprite_version != 0) {
                         if (src.sprite_stride > abi.motion_max_frames) return error.InvalidArgument;
-                        sprite = try self.ownResidentFrames(gpa, next[0..made], src);
+                        sprite = try self.ownResidentFrames(gpa, next[0..made], src, record_index);
                     } else {
                         if (src.sprite_stride == 0 or src.sprite_stride > abi.motion_max_frames) return error.InvalidArgument;
                         if (src.sprite_width == 0 or src.sprite_height == 0) {
                             // Frames with no pixels show nothing.
                             content = abi.motion_content_none;
                         } else {
-                            sprite = try self.ownFrames(gpa, next[0..made], src);
+                            sprite = try self.ownFrames(gpa, next[0..made], src, record_index);
                         }
                     }
                 },
@@ -909,10 +1239,14 @@ pub const Manager = struct {
                 .tracks = &.{},
             };
             made = i + 1;
+            if (record_index) |idx| {
+                if (sprite) |s| try idx.addNext(s, i);
+            }
 
             // The layer this one was in the list before, whose running tracks it goes on with.
             const old: ?*const Layer = blk: {
                 if (src.id != 0) {
+                    if (use_old_map) break :blk old_by_id.get(src.id);
                     for (self.pending) |*p| {
                         if (p.id == src.id) break :blk p;
                     }
@@ -983,7 +1317,7 @@ pub const Manager = struct {
 
     /// Resolves a resident keyed `motion_content_sprite` (`sprite == null`, `width == 0`,
     /// `height == 0`) from `sprite_cache` (dropping CPU copies once cached) or pending layers.
-    fn ownResidentSprite(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+    fn ownResidentSprite(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer, record_index: ?*RecordIndex) Error!*Sprite {
         const tint = tintOf(src.color);
         var best: ?*const CachedSprite = null;
         for (self.sprite_cache.items) |*e| {
@@ -1010,13 +1344,20 @@ pub const Manager = struct {
             };
             return s;
         }
-        for ([_][]const Layer{ next, self.pending }) |list| {
-            for (list) |l| {
-                const s = l.sprite orelse continue;
-                if (s.grid.count != 0 or s.id != src.sprite_id or s.version != src.sprite_version) continue;
-                if (s.pix.len > 0 or (s.surface != null and std.mem.eql(u8, &s.color, &tint))) {
-                    s.refs += 1;
-                    return s;
+        if (record_index) |idx| {
+            if (try idx.findResidentSprite(next, self.pending, src.sprite_id, src.sprite_version, tint)) |s| {
+                s.refs += 1;
+                return s;
+            }
+        } else {
+            for ([_][]const Layer{ next, self.pending }) |list| {
+                for (list) |l| {
+                    const s = l.sprite orelse continue;
+                    if (s.grid.count != 0 or s.id != src.sprite_id or s.version != src.sprite_version) continue;
+                    if (s.pix.len > 0 or (s.surface != null and std.mem.eql(u8, &s.color, &tint))) {
+                        s.refs += 1;
+                        return s;
+                    }
                 }
             }
         }
@@ -1026,7 +1367,7 @@ pub const Manager = struct {
     /// Returns a referenced copy of `src`'s sprite, sharing the copy a layer in `next` or one
     /// still pending already holds: of the same name for a keyed sprite, whose pixels are then
     /// not read, or of the same pixels.
-    fn ownSprite(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+    fn ownSprite(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer, record_index: ?*RecordIndex) Error!*Sprite {
         const w = src.sprite_width;
         const h = src.sprite_height;
         const keyed = src.sprite_id != 0;
@@ -1061,14 +1402,21 @@ pub const Manager = struct {
                 }
             }
         }
-        for ([_][]const Layer{ next, self.pending }) |list| {
-            for (list) |l| {
-                const s = l.sprite orelse continue;
-                if (s.grid.count != 0 or s.id != src.sprite_id or s.width != w or s.height != h) continue;
-                if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
-                    if (s.pix.len > 0 or (s.surface != null and std.mem.eql(u8, &s.color, &tint))) {
-                        s.refs += 1;
-                        return s;
+        if (record_index) |idx| {
+            if (try idx.findSprite(next, self.pending, keyed, src.sprite_id, src.sprite_version, sum, w, h, tint)) |s| {
+                s.refs += 1;
+                return s;
+            }
+        } else {
+            for ([_][]const Layer{ next, self.pending }) |list| {
+                for (list) |l| {
+                    const s = l.sprite orelse continue;
+                    if (s.grid.count != 0 or s.id != src.sprite_id or s.width != w or s.height != h) continue;
+                    if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
+                        if (s.pix.len > 0 or (s.surface != null and std.mem.eql(u8, &s.color, &tint))) {
+                            s.refs += 1;
+                            return s;
+                        }
                     }
                 }
             }
@@ -1089,16 +1437,23 @@ pub const Manager = struct {
 
     /// Resolves a resident keyed `motion_content_frames` (`sprite == null`, `width == 0`,
     /// `height == 0`) from pending layers or `book_cache`.
-    fn ownResidentFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+    fn ownResidentFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer, record_index: ?*RecordIndex) Error!*Sprite {
         const tint = tintOf(src.color);
         const want_count = src.sprite_stride;
-        for ([_][]const Layer{ next, self.pending }) |list| {
-            for (list) |l| {
-                const s = l.sprite orelse continue;
-                if (s.grid.count == 0 or s.id != src.sprite_id or s.version != src.sprite_version or !std.mem.eql(u8, &s.color, &tint)) continue;
-                if (want_count != 0 and s.grid.count != want_count) continue;
+        if (record_index) |idx| {
+            if (try idx.findResidentFrames(next, self.pending, src.sprite_id, src.sprite_version, tint, want_count)) |s| {
                 s.refs += 1;
                 return s;
+            }
+        } else {
+            for ([_][]const Layer{ next, self.pending }) |list| {
+                for (list) |l| {
+                    const s = l.sprite orelse continue;
+                    if (s.grid.count == 0 or s.id != src.sprite_id or s.version != src.sprite_version or !std.mem.eql(u8, &s.color, &tint)) continue;
+                    if (want_count != 0 and s.grid.count != want_count) continue;
+                    s.refs += 1;
+                    return s;
+                }
             }
         }
         var best: ?*const CachedBook = null;
@@ -1135,7 +1490,7 @@ pub const Manager = struct {
     /// `self.pending`, or `self.book_cache` already holds: of the same name for keyed frames,
     /// whose pixels are then not read, or of the same pixels. A book is the one image of its
     /// frames in the layer's color, as an IOSurface: what its layers show is all that is kept of it.
-    fn ownFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer) Error!*Sprite {
+    fn ownFrames(self: *Manager, gpa: Allocator, next: []const Layer, src: *const abi.MotionLayer, record_index: ?*RecordIndex) Error!*Sprite {
         const w = src.sprite_width;
         const h = src.sprite_height;
         const n = src.sprite_stride;
@@ -1160,13 +1515,20 @@ pub const Manager = struct {
             sum = hasher.final();
             self.sprites_hashed += 1;
         }
-        for ([_][]const Layer{ next, self.pending }) |list| {
-            for (list) |l| {
-                const s = l.sprite orelse continue;
-                if (s.id != src.sprite_id or !std.meta.eql(s.grid, grid) or !std.mem.eql(u8, &s.color, &tint)) continue;
-                if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
-                    s.refs += 1;
-                    return s;
+        if (record_index) |idx| {
+            if (try idx.findFrames(next, self.pending, keyed, src.sprite_id, src.sprite_version, sum, grid, tint)) |s| {
+                s.refs += 1;
+                return s;
+            }
+        } else {
+            for ([_][]const Layer{ next, self.pending }) |list| {
+                for (list) |l| {
+                    const s = l.sprite orelse continue;
+                    if (s.id != src.sprite_id or !std.meta.eql(s.grid, grid) or !std.mem.eql(u8, &s.color, &tint)) continue;
+                    if (if (keyed) s.version == src.sprite_version else s.sum == sum) {
+                        s.refs += 1;
+                        return s;
+                    }
                 }
             }
         }
@@ -1202,30 +1564,9 @@ pub const Manager = struct {
             }
         }
         const from = frames orelse return error.InvalidArgument;
-        const aw: usize = grid.width();
-        const ah: usize = grid.height();
-        const pix = gpa.alloc(u8, aw * ah * 4) catch return error.OutOfMemory;
-        defer gpa.free(pix);
-        @memset(pix, 0);
-        const cell_row = row + 8;
-        for (from, 0..) |fr, i| {
-            const at = grid.origin(@intCast(i));
-            for (0..h) |y| {
-                const line = fr.pixels.?[y * @as(usize, fr.stride) ..][0..row];
-                // The frame's row, with its first and last pixels again on either side.
-                const out = pix[((at.y + y) * aw + at.x - 1) * 4 ..][0..cell_row];
-                @memcpy(out[4..][0..row], line);
-                @memcpy(out[0..4], line[0..4]);
-                @memcpy(out[4 + row ..][0..4], line[row - 4 ..][0..4]);
-            }
-            // The rows above and below repeat the first and the last, corners included.
-            const first = (at.y * aw + at.x - 1) * 4;
-            const last = ((at.y + h - 1) * aw + at.x - 1) * 4;
-            @memcpy(pix[first - aw * 4 ..][0..cell_row], pix[first..][0..cell_row]);
-            @memcpy(pix[last + aw * 4 ..][0..cell_row], pix[last..][0..cell_row]);
-        }
+        // Pack and tint straight into the locked BGRA IOSurface without an intermediate RGBA atlas.
         // The color space is the swap chain's when the book is shown.
-        const surface = tintedSurface(pix, grid.width(), grid.height(), tint, 1) orelse return error.OutOfMemory;
+        const surface = tintedFramesSurface(grid, from, tint, 1) orelse return error.OutOfMemory;
         const s = gpa.create(Sprite) catch {
             cf.release(surface);
             return error.OutOfMemory;
@@ -1528,13 +1869,65 @@ pub const Manager = struct {
 
         msg(void, self.root, r.setFrame, .{bounds});
 
+        // Build temporary O(1) lookup indexes for placed parents and existing slots when counts
+        // exceed `linear_lookup_threshold`. On OOM, fall back gracefully to linear scans.
+        var placed_by_id: std.AutoHashMapUnmanaged(u64, *Slot) = .empty;
+        defer placed_by_id.deinit(gpa);
+        var use_placed_map = false;
+        if (self.pending.len > linear_lookup_threshold) {
+            for (self.pending) |l| {
+                if (l.parent != 0) {
+                    if (placed_by_id.ensureTotalCapacity(gpa, @intCast(self.pending.len))) |_| {
+                        use_placed_map = true;
+                    } else |_| {}
+                    break;
+                }
+            }
+        }
+
+        const slot_list_end: u32 = std.math.maxInt(u32);
+        var slots_by_id: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        defer slots_by_id.deinit(gpa);
+        var slot_next: []u32 = &.{};
+        defer if (slot_next.len > 0) gpa.free(slot_next);
+        var use_slot_map = false;
+        if (self.pending.len > linear_lookup_threshold and
+            self.slots.items.len > linear_lookup_threshold and
+            self.slots.items.len < slot_list_end)
+        {
+            if (gpa.alloc(u32, self.slots.items.len)) |links| {
+                if (slots_by_id.ensureTotalCapacity(gpa, @intCast(self.slots.items.len))) |_| {
+                    slot_next = links;
+                    var j = self.slots.items.len;
+                    while (j > 0) {
+                        j -= 1;
+                        const id = self.slots.items[j].id;
+                        if (id == 0) {
+                            slot_next[j] = slot_list_end;
+                            continue;
+                        }
+                        const gop = slots_by_id.getOrPutAssumeCapacity(id);
+                        slot_next[j] = if (gop.found_existing) gop.value_ptr.* else slot_list_end;
+                        gop.value_ptr.* = @intCast(j);
+                    }
+                    use_slot_map = true;
+                } else |_| {
+                    gpa.free(links);
+                }
+            } else |_| {}
+        }
+
         for (self.slots.items) |s| s.used = false;
         for (self.pending, 0..) |*l, i| {
             // The slot of the layer this one is in, placed earlier in this pass.
             var parent: ?*Slot = null;
             if (l.parent != 0) {
-                for (next.items) |p| {
-                    if (p.id == l.parent) parent = p;
+                if (use_placed_map) {
+                    parent = placed_by_id.get(l.parent);
+                } else {
+                    for (next.items) |p| {
+                        if (p.id == l.parent) parent = p;
+                    }
                 }
                 if (parent == null) continue;
             }
@@ -1542,7 +1935,18 @@ pub const Manager = struct {
             // ID; an unnamed one by its place in the list.
             var slot: ?*Slot = null;
             if (l.id != 0) {
-                slot = self.findSlot(l.id);
+                if (use_slot_map) {
+                    if (slots_by_id.getPtr(l.id)) |head| {
+                        if (head.* != slot_list_end) {
+                            const idx = head.*;
+                            head.* = slot_next[idx];
+                            slot = self.slots.items[idx];
+                            std.debug.assert(slot.?.id == l.id and !slot.?.used);
+                        }
+                    }
+                } else {
+                    slot = self.findSlot(l.id);
+                }
             } else if (i < self.slots.items.len and self.slots.items[i].id == 0 and !self.slots.items[i].used) {
                 slot = self.slots.items[i];
             }
@@ -1566,6 +1970,9 @@ pub const Manager = struct {
             s.id = l.id;
             s.used = true;
             next.appendAssumeCapacity(s);
+            if (use_placed_map and s.id != 0) {
+                placed_by_id.putAssumeCapacity(s.id, s);
+            }
 
             const parent_serial: u64 = if (parent) |p| p.serial else 0;
             if (!s.attached or s.parent_serial != parent_serial) {
@@ -3660,4 +4067,612 @@ test "transitioning between scale_x/scale_y and uniform scale does not clobber C
     try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
 
     try std.testing.expectEqual(@as(u64, 1), m.slots_made);
+}
+
+test "direct flip-book packing matches reference RGBA atlas + tint bit-for-bit across sizes, strides, tints, and borders" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const refPack = struct {
+        fn build(alloc: Allocator, grid: Grid, frames: []const abi.MotionFrame, color: [4]u8) ![]u8 {
+            const w: usize = grid.w;
+            const h: usize = grid.h;
+            const aw: usize = grid.width();
+            const ah: usize = grid.height();
+            const row = w * 4;
+            const cell_row = row + 8;
+            const rgba = try alloc.alloc(u8, aw * ah * 4);
+            defer alloc.free(rgba);
+            @memset(rgba, 0);
+            for (frames, 0..) |fr, i| {
+                const at = grid.origin(@intCast(i));
+                for (0..h) |y| {
+                    const line = fr.pixels.?[y * @as(usize, fr.stride) ..][0..row];
+                    const out = rgba[((at.y + y) * aw + at.x - 1) * 4 ..][0..cell_row];
+                    @memcpy(out[4..][0..row], line);
+                    @memcpy(out[0..4], line[0..4]);
+                    @memcpy(out[4 + row ..][0..4], line[row - 4 ..][0..4]);
+                }
+                const first = (at.y * aw + at.x - 1) * 4;
+                const last = ((at.y + h - 1) * aw + at.x - 1) * 4;
+                @memcpy(rgba[first - aw * 4 ..][0..cell_row], rgba[first..][0..cell_row]);
+                @memcpy(rgba[last + aw * 4 ..][0..cell_row], rgba[last..][0..cell_row]);
+            }
+            const bgra = try alloc.alloc(u8, aw * ah * 4);
+            const tr: u32 = color[0];
+            const tg: u32 = color[1];
+            const tb: u32 = color[2];
+            const ta: u32 = color[3];
+            var i: usize = 0;
+            while (i < rgba.len) : (i += 4) {
+                const sa: u32 = rgba[i + 3];
+                if (sa == 0 or ta == 0) {
+                    bgra[i..][0..4].* = .{ 0, 0, 0, 0 };
+                    continue;
+                }
+                const sr: u32 = rgba[i + 0];
+                const sg: u32 = rgba[i + 1];
+                const sb: u32 = rgba[i + 2];
+                bgra[i + 0] = @intCast((sb * tb * ta + 32512) / 65025);
+                bgra[i + 1] = @intCast((sg * tg * ta + 32512) / 65025);
+                bgra[i + 2] = @intCast((sr * tr * ta + 32512) / 65025);
+                bgra[i + 3] = @intCast((sa * ta + 127) / 255);
+            }
+            return bgra;
+        }
+    }.build;
+
+    const Case = struct { w: u32, h: u32, n: u32, src_pad: usize, dst_pad: usize };
+    const cases = [_]Case{
+        .{ .w = 1, .h = 1, .n = 1, .src_pad = 0, .dst_pad = 0 },
+        .{ .w = 1, .h = 1, .n = 3, .src_pad = 12, .dst_pad = 20 },
+        .{ .w = 3, .h = 2, .n = 5, .src_pad = 4, .dst_pad = 28 },
+        .{ .w = 5, .h = 3, .n = 7, .src_pad = 16, .dst_pad = 32 },
+    };
+    const tints = [_][4]u8{
+        untinted,
+        .{ 255, 128, 64, 128 },
+        .{ 17, 203, 91, 1 },
+        .{ 200, 150, 100, 255 },
+        .{ 255, 128, 64, 0 },
+    };
+
+    for (cases) |c| {
+        const grid = Grid.of(c.w, c.h, c.n).?;
+        const aw: usize = grid.width();
+        const ah: usize = grid.height();
+        const src_stride: usize = @as(usize, c.w) * 4 + c.src_pad;
+        const frame_bytes = src_stride * c.h;
+        const storage = try gpa.alloc(u8, frame_bytes * c.n);
+        defer gpa.free(storage);
+        @memset(storage, 0xA5);
+
+        const frames = try gpa.alloc(abi.MotionFrame, c.n);
+        defer gpa.free(frames);
+        for (0..c.n) |fi| {
+            const base = storage[fi * frame_bytes ..][0..frame_bytes];
+            for (0..c.h) |y| {
+                for (0..c.w) |x| {
+                    const idx = fi * 97 + y * 31 + x * 13;
+                    // Cover alpha=0 (even with non-zero RGB), partial alpha, and full alpha.
+                    const a: u8 = switch (idx % 5) {
+                        0 => 0,
+                        1 => 1,
+                        2 => 127,
+                        3 => 128,
+                        else => 255,
+                    };
+                    const r_val: u8 = if (a == 0) 99 else @intCast((idx * 17 + 5) % (@as(usize, a) + 1));
+                    const g_val: u8 = if (a == 0) 77 else @intCast((idx * 29 + 11) % (@as(usize, a) + 1));
+                    const b_val: u8 = if (a == 0) 55 else @intCast((idx * 43 + 19) % (@as(usize, a) + 1));
+                    base[y * src_stride + x * 4 ..][0..4].* = .{ r_val, g_val, b_val, a };
+                }
+            }
+            frames[fi] = .{ .pixels = base.ptr, .stride = @intCast(src_stride), .reserved = 0 };
+        }
+
+        const dst_stride: usize = aw * 4 + c.dst_pad;
+        const dst_buf = try gpa.alloc(u8, dst_stride * ah);
+        defer gpa.free(dst_buf);
+
+        for (tints) |tint| {
+            const want = try refPack(gpa, grid, frames, tint);
+            defer gpa.free(want);
+
+            // Zero active atlas area (matching zero-initialized IOSurface pages) and mark
+            // row padding with sentinel 0x5A to ensure packTintedFrames respects dst_stride.
+            @memset(dst_buf, 0x5A);
+            for (0..ah) |y| {
+                @memset(dst_buf[y * dst_stride ..][0 .. aw * 4], 0);
+            }
+            packTintedFrames(dst_buf.ptr, dst_stride, grid, frames, tint);
+            for (0..ah) |y| {
+                try std.testing.expectEqualSlices(u8, want[y * aw * 4 ..][0 .. aw * 4], dst_buf[y * dst_stride ..][0 .. aw * 4]);
+                for (dst_buf[y * dst_stride + aw * 4 ..][0..c.dst_pad]) |pad| {
+                    try std.testing.expectEqual(@as(u8, 0x5A), pad);
+                }
+            }
+
+            // Also verify end-to-end on a real IOSurface via tintedFramesSurface (including
+            // zero-initialized unused trailing cells).
+            const surf = tintedFramesSurface(grid, frames, tint, 1) orelse return error.TestUnexpectedResult;
+            defer cf.release(surf);
+            const px = iosurface.lock(surf) orelse return error.TestUnexpectedResult;
+            defer iosurface.unlock(surf);
+            for (0..ah) |y| {
+                try std.testing.expectEqualSlices(u8, want[y * aw * 4 ..][0 .. aw * 4], px.base[y * px.stride ..][0 .. aw * 4]);
+            }
+        }
+    }
+}
+
+test "ownFrames packs flip books directly into IOSurface without a temporary RGBA atlas allocation" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    // Track the largest single heap allocation made by Manager.setPending().
+    // A 16-frame 64x64 flip book has a 4x4 grid of 66x66 cells = 264x264x4 = 278,784 bytes.
+    // Direct IOSurface packing must not allocate anywhere near that on the heap.
+    const TrackingAllocator = struct {
+        child: Allocator,
+        max_alloc: usize = 0,
+        limit: usize,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (len > self.limit) return null;
+            if (len > self.max_alloc) self.max_alloc = len;
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > self.limit) return false;
+            if (new_len > self.max_alloc) self.max_alloc = new_len;
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (new_len > self.limit) return null;
+            if (new_len > self.max_alloc) self.max_alloc = new_len;
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+
+    const w: u32 = 64;
+    const h: u32 = 64;
+    const n: u32 = 15; // 4x4 grid with 1 unused trailing cell
+    const frame_bytes: usize = w * h * 4;
+    const pix = try gpa.alloc(u8, frame_bytes);
+    defer gpa.free(pix);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            pix[(y * w + x) * 4 ..][0..4].* = .{ @intCast(x * 3), @intCast(y * 3), 120, 255 };
+        }
+    }
+    var frames: [n]abi.MotionFrame = @splat(.{ .pixels = pix.ptr, .stride = w * 4, .reserved = 0 });
+
+    var layer = testLayer(1, 0, .{ .x0 = 0, .y0 = 0, .x1 = 64, .y1 = 64 }, &.{});
+    layer.content = abi.motion_content_frames;
+    layer.color = .{ 255, 128, 64, 255 };
+    layer.sprite_id = 77;
+    layer.sprite_version = 1;
+    layer.sprite = @ptrCast(&frames);
+    layer.sprite_width = w;
+    layer.sprite_height = h;
+    layer.sprite_stride = n;
+
+    var tracker: TrackingAllocator = .{ .child = gpa, .limit = 16 * 1024 };
+    var m: Manager = .{};
+    defer m.clear();
+
+    try m.setPending(tracker.allocator(), &.{layer});
+    try std.testing.expect(tracker.max_alloc < 16 * 1024);
+
+    // Spot-check frame 0 corner border and unused trailing cell (col 3, row 3) in the IOSurface.
+    const book = m.pending[0].sprite.?;
+    const grid = book.grid;
+    try std.testing.expectEqual(@as(u32, 4), grid.cols);
+    try std.testing.expectEqual(@as(u32, 4), grid.rows);
+    const surf_px = iosurface.lock(book.surface) orelse return error.TestUnexpectedResult;
+    defer iosurface.unlock(book.surface);
+    // Top-left border corner (0, 0) equals tinted pixel (0, 0) = RGBA(0, 0, 120, 255) * (255, 128, 64, 255).
+    const want_b: u8 = @intCast((@as(u32, 120) * 64 * 255 + 32512) / 65025);
+    try std.testing.expectEqualSlices(u8, &.{ want_b, 0, 0, 255 }, surf_px.base[0..4]);
+    // Unused trailing cell at (col=3, row=3) starts at x=3*66=198, y=3*66=198 and must be zero.
+    const trailing_y: usize = 3 * (h + 2) + 10;
+    const trailing_x: usize = 3 * (w + 2) + 10;
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, surf_px.base[trailing_y * surf_px.stride + trailing_x * 4 ..][0..4]);
+}
+
+test "large layer hierarchy (> 8) reuses slots, preserves phases, reparents, and removes without leaks" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+    const r = runtime.get().?;
+    const superlayer = objc.get().sel_registerName("superlayer");
+    const z_position = objc.nsStringFromSlice("zPosition");
+
+    var m: Manager = .{};
+    defer m.clear();
+    const frame: abi.Rect = .{ .x0 = 0, .y0 = 0, .x1 = 20, .y1 = 20 };
+
+    var rot = testTrack(abi.motion_rotate, &.{ 0, 1 });
+    rot.flags = abi.motion_track_keep_phase;
+    const alpha = testTrack(abi.motion_opacity, &.{0.75});
+
+    // Build 36 layers (> linear_lookup_threshold = 8):
+    // 4 root groups (ids 1..4), 16 children (ids 101..116), 12 grandchildren (ids 201..212),
+    // plus 4 unnamed root layers (id 0).
+    var batch1: [36]abi.MotionLayer = undefined;
+    var idx: usize = 0;
+    for (1..5) |gid| {
+        batch1[idx] = testLayer(gid, 0, frame, &.{rot});
+        idx += 1;
+    }
+    for (0..16) |ci| {
+        batch1[idx] = testLayer(101 + ci, 1 + (ci % 4), frame, &.{ rot, alpha });
+        idx += 1;
+    }
+    for (0..12) |gi| {
+        batch1[idx] = testLayer(201 + gi, 101 + gi, frame, &.{alpha});
+        idx += 1;
+    }
+    for (0..4) |_| {
+        batch1[idx] = testLayer(0, 0, frame, &.{alpha});
+        idx += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 36), idx);
+
+    try m.setPending(gpa, &batch1);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 36), m.slots.items.len);
+    try std.testing.expectEqual(@as(u64, 36), m.slots_made);
+
+    // Verify hierarchy and record surviving slot pointers + keep_phase animation begin times.
+    var slot_by_id = std.AutoHashMap(u64, *Slot).init(gpa);
+    defer slot_by_id.deinit();
+    var begin_by_id = std.AutoHashMap(u64, f64).init(gpa);
+    defer begin_by_id.deinit();
+    for (m.slots.items, batch1, 0..) |s, l, i| {
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i)), layerNumber(r, s.clip_layer, z_position));
+        if (l.id != 0) {
+            try slot_by_id.put(l.id, s);
+            if (animationBegin(r, s, abi.motion_rotate)) |bt| try begin_by_id.put(l.id, bt);
+        }
+        const expected_super = if (l.parent == 0) m.root else slot_by_id.get(l.parent).?.content_layer;
+        try std.testing.expectEqual(expected_super, msg(Id, s.clip_layer, superlayer, .{}));
+    }
+
+    // Sleep slightly so non-preserved tracks would visibly shift beginTime.
+    @import("../time.zig").sleepNs(20 * std.time.ns_per_ms);
+
+    // Second batch (32 layers > 8): reverse root order, reparent children to a different group,
+    // drop 12 layers (4 children + 6 grandchildren + 2 unnamed), add 8 brand-new layers (ids 301..308).
+    var batch2: [32]abi.MotionLayer = undefined;
+    idx = 0;
+    // Roots in reversed order: 4, 3, 2, 1.
+    for ([_]u64{ 4, 3, 2, 1 }) |gid| {
+        batch2[idx] = testLayer(gid, 0, frame, &.{rot});
+        idx += 1;
+    }
+    // 12 surviving children (ids 101..112), reparented to ((ci + 1) % 4) + 1.
+    for (0..12) |ci| {
+        batch2[idx] = testLayer(101 + ci, 1 + ((ci + 1) % 4), frame, &.{ rot, alpha });
+        idx += 1;
+    }
+    // 6 surviving grandchildren (ids 201..206), reparented to child 112 - gi.
+    for (0..6) |gi| {
+        batch2[idx] = testLayer(201 + gi, 112 - gi, frame, &.{alpha});
+        idx += 1;
+    }
+    // 8 brand-new layers under group 2 and child 105.
+    for (0..8) |ni| {
+        const parent: u64 = if (ni < 4) 2 else 105;
+        batch2[idx] = testLayer(301 + ni, parent, frame, &.{rot});
+        idx += 1;
+    }
+    // 2 unnamed layers at the tail.
+    for (0..2) |_| {
+        batch2[idx] = testLayer(0, 0, frame, &.{alpha});
+        idx += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 32), idx);
+
+    const anims_before = m.animations_set;
+    try m.setPending(gpa, &batch2);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 32), m.slots.items.len);
+    // 22 surviving keyed slots reused; 8 new keyed + 2 unnamed (moved to indices 30, 31 where
+    // old slots 30, 31 were keyed id=211, 212) made fresh = 10 new slots.
+    try std.testing.expectEqual(@as(u64, 36 + 10), m.slots_made);
+    // Only the 8 new keyed layers added rotate animations; all 16 surviving rotate tracks kept phase.
+    try std.testing.expectEqual(anims_before + 8, m.animations_set);
+
+    var slot2_by_id = std.AutoHashMap(u64, *Slot).init(gpa);
+    defer slot2_by_id.deinit();
+    for (m.slots.items, batch2, 0..) |s, l, i| {
+        try std.testing.expectEqual(@as(f64, @floatFromInt(i)), layerNumber(r, s.clip_layer, z_position));
+        if (l.id != 0) {
+            try slot2_by_id.put(l.id, s);
+            if (slot_by_id.get(l.id)) |prev| {
+                try std.testing.expectEqual(prev, s);
+            }
+            if (begin_by_id.get(l.id)) |prev_begin| {
+                try std.testing.expectEqual(prev_begin, animationBegin(r, s, abi.motion_rotate).?);
+            }
+        }
+        const expected_super = if (l.parent == 0) m.root else slot2_by_id.get(l.parent).?.content_layer;
+        try std.testing.expectEqual(expected_super, msg(Id, s.clip_layer, superlayer, .{}));
+    }
+
+    // Clear all layers cleanly.
+    try m.setPending(gpa, &.{});
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 0), m.slots.items.len);
+    try std.testing.expect(m.root == null);
+}
+
+test "large sprite and flip-book batches (> 8) deduplicate via RecordIndex and roll back cleanly on error" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    var m: Manager = .{};
+    defer m.clear();
+    const frame: abi.Rect = .{ .x0 = 0, .y0 = 0, .x1 = 16, .y1 = 16 };
+
+    // Two distinct 2x2 sprites + a duplicate buffer with identical pixels to sprite A.
+    const sp_a = [16]u8{ 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255 };
+    const sp_a_copy = sp_a;
+    const sp_b = [16]u8{ 128, 64, 32, 255, 32, 64, 128, 255, 10, 20, 30, 255, 40, 50, 60, 255 };
+
+    // Flip-book frames (3 frames of 2x2) + duplicate buffer.
+    var fb_pix: [3][16]u8 = undefined;
+    var fb_frames: [3]abi.MotionFrame = undefined;
+    var fb_pix_copy: [3][16]u8 = undefined;
+    var fb_frames_copy: [3]abi.MotionFrame = undefined;
+    for (0..3) |fi| {
+        @memset(&fb_pix[fi], @intCast(60 * (fi + 1)));
+        fb_pix_copy[fi] = fb_pix[fi];
+        fb_frames[fi] = .{ .pixels = &fb_pix[fi], .stride = 8, .reserved = 0 };
+        fb_frames_copy[fi] = .{ .pixels = &fb_pix_copy[fi], .stride = 8, .reserved = 0 };
+    }
+
+    // Build a 24-layer batch (> linear_lookup_threshold = 8) exercising every RecordIndex table:
+    //  0..3:   keyed sprite (id=10, v=1): 0 uploads pixels, 1 reuses via pixels=null, 2..3 reuse via resident ref (different tints)
+    //  4..7:   unkeyed sprite: 4..5 share sp_a / sp_a_copy, 6..7 share sp_b
+    //  8..11:  keyed flip-book (id=20, v=1): 8 uploads, 9 reuses via sprite=null, 10 resident ref (count=0), 11 resident ref (count=3)
+    // 12..15:  unkeyed flip-book: 12..13 share fb_frames / fb_frames_copy (untinted), 14..15 share fb_frames (red tint)
+    // 16..23:  rects (mixed content)
+    var layers: [24]abi.MotionLayer = undefined;
+    for (0..24) |i| layers[i] = testLayer(i + 1, 0, frame, &.{});
+
+    // Keyed sprite group (0..3)
+    for (0..4) |i| {
+        layers[i].content = abi.motion_content_sprite;
+        layers[i].sprite_id = 10;
+        layers[i].sprite_version = 1;
+        layers[i].color = if (i == 3) .{ 255, 0, 0, 255 } else .{ 0, 0, 0, 0 };
+    }
+    layers[0].sprite = &sp_a;
+    layers[0].sprite_width = 2;
+    layers[0].sprite_height = 2;
+    layers[0].sprite_stride = 8;
+    layers[1].sprite = null;
+    layers[1].sprite_width = 2;
+    layers[1].sprite_height = 2;
+    layers[1].sprite_stride = 8;
+    // 2 & 3 are resident refs (sprite=null, width=0, height=0)
+
+    // Unkeyed sprite group (4..7)
+    for (4..8) |i| {
+        layers[i].content = abi.motion_content_sprite;
+        layers[i].sprite_width = 2;
+        layers[i].sprite_height = 2;
+        layers[i].sprite_stride = 8;
+    }
+    layers[4].sprite = &sp_a;
+    layers[5].sprite = &sp_a_copy;
+    layers[6].sprite = &sp_b;
+    layers[7].sprite = &sp_b;
+
+    // Keyed flip-book group (8..11)
+    for (8..12) |i| {
+        layers[i].content = abi.motion_content_frames;
+        layers[i].sprite_id = 20;
+        layers[i].sprite_version = 1;
+        layers[i].color = .{ 0, 0, 0, 0 };
+    }
+    layers[8].sprite = @ptrCast(&fb_frames);
+    layers[8].sprite_width = 2;
+    layers[8].sprite_height = 2;
+    layers[8].sprite_stride = 3;
+    layers[9].sprite = null;
+    layers[9].sprite_width = 2;
+    layers[9].sprite_height = 2;
+    layers[9].sprite_stride = 3;
+    layers[10].sprite_stride = 0; // resident ref accepting any frame count
+    layers[11].sprite_stride = 3; // resident ref checking exact frame count
+
+    // Unkeyed flip-book group (12..15)
+    for (12..16) |i| {
+        layers[i].content = abi.motion_content_frames;
+        layers[i].sprite_width = 2;
+        layers[i].sprite_height = 2;
+        layers[i].sprite_stride = 3;
+        layers[i].color = if (i >= 14) .{ 255, 0, 0, 255 } else .{ 0, 0, 0, 0 };
+    }
+    layers[12].sprite = @ptrCast(&fb_frames);
+    layers[13].sprite = @ptrCast(&fb_frames_copy);
+    layers[14].sprite = @ptrCast(&fb_frames);
+    layers[15].sprite = @ptrCast(&fb_frames_copy);
+
+    try m.setPending(gpa, &layers);
+    // Expected unique copies: 1 keyed sprite + 2 unkeyed sprites + 1 keyed book + 2 unkeyed books = 6.
+    try std.testing.expectEqual(@as(u64, 6), m.sprites_copied);
+    // Pointer-level sharing checks across RecordIndex.
+    try std.testing.expectEqual(m.pending[0].sprite.?, m.pending[1].sprite.?);
+    try std.testing.expectEqual(m.pending[0].sprite.?, m.pending[2].sprite.?);
+    try std.testing.expectEqual(m.pending[0].sprite.?, m.pending[3].sprite.?);
+    try std.testing.expectEqual(m.pending[4].sprite.?, m.pending[5].sprite.?);
+    try std.testing.expectEqual(m.pending[6].sprite.?, m.pending[7].sprite.?);
+    try std.testing.expect(m.pending[4].sprite.? != m.pending[6].sprite.?);
+    try std.testing.expectEqual(m.pending[8].sprite.?, m.pending[9].sprite.?);
+    try std.testing.expectEqual(m.pending[8].sprite.?, m.pending[10].sprite.?);
+    try std.testing.expectEqual(m.pending[8].sprite.?, m.pending[11].sprite.?);
+    try std.testing.expectEqual(m.pending[12].sprite.?, m.pending[13].sprite.?);
+    try std.testing.expectEqual(m.pending[14].sprite.?, m.pending[15].sprite.?);
+    try std.testing.expect(m.pending[12].sprite.? != m.pending[14].sprite.?);
+
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 24), m.slots.items.len);
+
+    // Re-submit all 24 layers with resident/pixel-less refs first (reordering so resolution hits
+    // self.pending and sprite_cache/book_cache): zero new copies!
+    var layers2 = layers;
+    layers2[0].sprite = null;
+    layers2[8].sprite = null;
+    try m.setPending(gpa, &layers2);
+    try std.testing.expectEqual(@as(u64, 6), m.sprites_copied);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 24), m.slots.items.len);
+
+    // Atomic rollback on error late in a > 8 layer batch: layer 20 duplicates layer 1's ID after
+    // 20 layers (including sprites and flip books) have been owned and indexed in RecordIndex.
+    var bad = layers;
+    bad[20].id = bad[0].id;
+    const prev_pending = m.pending.ptr;
+    try std.testing.expectError(error.InvalidArgument, m.setPending(gpa, &bad));
+    try std.testing.expectEqual(prev_pending, m.pending.ptr);
+}
+
+test "large duplicate-ID loop sets (> 8) reuse all slots and handle OOM fallback in apply" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    var m: Manager = .{};
+    defer m.clear();
+
+    // 20 loops with repeated non-zero IDs (5x id=10, 5x id=20, 5x id=30, 5x id=0).
+    var loops1: [20]abi.NativeLoop = undefined;
+    for (0..20) |i| {
+        const id: u64 = switch (i / 5) {
+            0 => 10,
+            1 => 20,
+            2 => 30,
+            else => 0,
+        };
+        loops1[i] = testLoop(id, @intCast(i * 10), abi.native_loop_rotate);
+    }
+    try m.setLoops(gpa, &loops1);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 20), m.slots.items.len);
+    try std.testing.expectEqual(@as(u64, 20), m.slots_made);
+
+    var saved: [20]*Slot = undefined;
+    @memcpy(&saved, m.slots.items[0..20]);
+
+    // Re-submit same 20 loops: every duplicate-ID slot must be reused in exact order.
+    try m.setLoops(gpa, &loops1);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(u64, 20), m.slots_made);
+    for (0..20) |i| try std.testing.expectEqual(saved[i], m.slots.items[i]);
+
+    // Grow to 24 loops (add 4 more with id=10): the first 5 id=10 slots reuse saved[0..5],
+    // and only the 4 extra create new slots.
+    var loops2: [24]abi.NativeLoop = undefined;
+    @memcpy(loops2[0..20], &loops1);
+    for (20..24) |i| loops2[i] = testLoop(10, @intCast(i * 10), abi.native_loop_pulse);
+    try m.setLoops(gpa, &loops2);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 24), m.slots.items.len);
+    try std.testing.expectEqual(@as(u64, 24), m.slots_made);
+    for (0..20) |i| try std.testing.expectEqual(saved[i], m.slots.items[i]);
+
+    // Shrink to 14 loops (3x id=10, 3x id=20, 4x id=30, 4x id=0): excess keyed slots are
+    // destroyed cleanly; the 10 surviving keyed duplicate-ID loops reuse saved[0..3],
+    // saved[5..8], and saved[10..14], while the 4 unnamed loops moved from indices 15..19 to
+    // 10..13 (where prior slots had id=30) and therefore allocate 4 new slots (24 + 4 = 28).
+    var loops3: [14]abi.NativeLoop = undefined;
+    var k: usize = 0;
+    for (0..3) |i| {
+        loops3[k] = testLoop(10, @intCast(i * 10), abi.native_loop_rotate);
+        k += 1;
+    }
+    for (0..3) |i| {
+        loops3[k] = testLoop(20, @intCast(i * 10), abi.native_loop_rotate);
+        k += 1;
+    }
+    for (0..4) |i| {
+        loops3[k] = testLoop(30, @intCast(i * 10), abi.native_loop_rotate);
+        k += 1;
+    }
+    for (0..4) |i| {
+        loops3[k] = testLoop(0, @intCast(i * 10), abi.native_loop_rotate);
+        k += 1;
+    }
+    try m.setLoops(gpa, &loops3);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 14), m.slots.items.len);
+    try std.testing.expectEqual(@as(u64, 28), m.slots_made);
+    for (0..3) |i| try std.testing.expectEqual(saved[i], m.slots.items[i]);
+    for (0..3) |i| try std.testing.expectEqual(saved[5 + i], m.slots.items[3 + i]);
+    for (0..4) |i| try std.testing.expectEqual(saved[10 + i], m.slots.items[6 + i]);
+
+    // Shrink again keeping only keyed duplicate-ID loops (10 loops > 8): zero new slots made!
+    try m.setLoops(gpa, loops3[0..10]);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 10), m.slots.items.len);
+    try std.testing.expectEqual(@as(u64, 28), m.slots_made);
+    for (0..3) |i| try std.testing.expectEqual(saved[i], m.slots.items[i]);
+    for (0..3) |i| try std.testing.expectEqual(saved[5 + i], m.slots.items[3 + i]);
+    for (0..4) |i| try std.testing.expectEqual(saved[10 + i], m.slots.items[6 + i]);
+
+    // Verify apply() falls back gracefully to linear scan without leaking when temporary
+    // hash-map allocations fail under OOM.
+    const frame: abi.Rect = .{ .x0 = 0, .y0 = 0, .x1 = 10, .y1 = 10 };
+    var tree: [12]abi.MotionLayer = undefined;
+    tree[0] = testLayer(1, 0, frame, &.{});
+    for (1..12) |i| tree[i] = testLayer(i + 1, 1, frame, &.{});
+    try m.setPending(gpa, &tree);
+    testApply(&m, host);
+    try std.testing.expectEqual(@as(usize, 12), m.slots.items.len);
+
+    // Inject OOM at the 2nd, 3rd, and 4th allocations inside apply() (hitting placed_by_id,
+    // slot_next, and slots_by_id after `next` succeeds). Every attempt must still succeed
+    // cleanly via linear fallback with zero leaks!
+    for ([_]usize{ 1, 2, 3 }) |fail_at| {
+        try m.setPending(gpa, &tree);
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at });
+        m.gpa = failing.allocator();
+        testApply(&m, host);
+        m.gpa = gpa;
+        try std.testing.expectEqual(@as(usize, 12), m.slots.items.len);
+    }
 }
