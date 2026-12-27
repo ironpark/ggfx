@@ -731,3 +731,278 @@ func TestInstancedQuadsParityWithTriangles(t *testing.T) {
 		}
 	}
 }
+
+// TestDrawImageLinearSubUnitMergesDrawQuadBatch verifies O3: axis-aligned FilterLinear DrawImage
+// calls that select mipmap level 0 (including [0.5, 1.0) scales, flips, non-uniform scales with
+// one axis >= 0.5, and narrow 1px sources) stay on the DrawQuad fast path and merge into a single
+// drawQuadsCommand with adjacent 1:1 DrawImage and DrawImages calls.
+func TestDrawImageLinearSubUnitMergesDrawQuadBatch(t *testing.T) {
+	src := ggfx.NewImageWithOptions(image.Rect(0, 0, 32, 32), &ggfx.NewImageOptions{Unmanaged: true})
+	defer src.Deallocate()
+	src.Fill(color.RGBA{R: 0x80, G: 0x40, B: 0xc0, A: 0xff})
+
+	dst := ggfx.NewImageWithOptions(image.Rect(0, 0, 256, 64), &ggfx.NewImageOptions{Unmanaged: true})
+	defer dst.Deallocate()
+	dst.Fill(color.RGBA{A: 0xff})
+
+	// Flush allocations and initial fills so only the measured draws count.
+	var pixel [4]byte
+	dst.SubImage(image.Rect(0, 0, 1, 1)).(*ggfx.Image).ReadPixels(pixel[:])
+
+	var before ggfx.DebugInfo
+	ggfx.ReadDebugInfo(&before)
+
+	drawAt := func(sx, sy, tx, ty float64) {
+		op := &ggfx.DrawImageOptions{Filter: ggfx.FilterLinear}
+		op.GeoM.Scale(sx, sy)
+		op.GeoM.Translate(tx, ty)
+		dst.DrawImage(src, op)
+	}
+
+	// Interleave 1.0, [0.5, 1.0), flipped, non-uniform (>=0.5 on one axis), and DrawImages at 0.75.
+	drawAt(1.0, 1.0, 0, 0)
+	drawAt(0.9, 0.9, 36, 0)
+	drawAt(0.75, 0.75, 70, 0)
+	drawAt(0.6, 0.6, 100, 0)
+	drawAt(0.5, 0.5, 125, 0)
+	drawAt(-0.75, 0.75, 175, 0)
+	drawAt(-0.6, -0.8, 205, 30)
+	drawAt(0.4, 0.9, 210, 0)
+	batchOp := &ggfx.DrawImageOptions{Filter: ggfx.FilterLinear}
+	batchOp.GeoM.Scale(0.75, 0.75)
+	batchOp.GeoM.Translate(0, 34)
+	dst.DrawImages([]ggfx.ImageDraw{
+		{Image: src, X: 0, Y: 0},
+		{Image: src, X: 40, Y: 0},
+		{Image: src, X: 80, Y: 0},
+	}, batchOp)
+	drawAt(1.0, 1.0, 100, 32)
+
+	dst.SubImage(image.Rect(0, 0, 1, 1)).(*ggfx.Image).ReadPixels(pixel[:])
+
+	var after ggfx.DebugInfo
+	ggfx.ReadDebugInfo(&after)
+	if got := after.Commands - before.Commands; got != 1 {
+		t.Fatalf("interleaved FilterLinear [0.5, 1.0] DrawImage/DrawImages emitted %d commands, want 1 merged drawQuadsCommand", got)
+	}
+
+	// Narrow 1x16 source cannot generate level 1 (sizeForLevel(1, 1) == 0), so even at scale 0.25
+	// it stays on DrawQuad and merges with a 1:1 draw of the same source.
+	narrow := ggfx.NewImageWithOptions(image.Rect(0, 0, 1, 16), &ggfx.NewImageOptions{Unmanaged: true})
+	defer narrow.Deallocate()
+	narrow.Fill(color.RGBA{R: 0xff, G: 0xff, A: 0xff})
+	narrow.SubImage(image.Rect(0, 0, 1, 1)).(*ggfx.Image).ReadPixels(pixel[:])
+
+	ggfx.ReadDebugInfo(&before)
+	narrowOp1 := &ggfx.DrawImageOptions{Filter: ggfx.FilterLinear}
+	dst.DrawImage(narrow, narrowOp1)
+	narrowOp2 := &ggfx.DrawImageOptions{Filter: ggfx.FilterLinear}
+	narrowOp2.GeoM.Scale(0.25, 0.25)
+	narrowOp2.GeoM.Translate(4, 0)
+	dst.DrawImage(narrow, narrowOp2)
+	dst.SubImage(image.Rect(0, 0, 1, 1)).(*ggfx.Image).ReadPixels(pixel[:])
+	ggfx.ReadDebugInfo(&after)
+	if got := after.Commands - before.Commands; got != 1 {
+		t.Fatalf("narrow 1x16 FilterLinear scale 1.0 + 0.25 emitted %d commands, want 1 merged drawQuadsCommand", got)
+	}
+}
+
+// TestDrawImageAndDrawImagesMipmapEdgeCases checks O3 parity across [0.5, 1.0), <0.5, flips,
+// non-uniform, skewed, rotated, ColorScale/Blend/sub-image, and degenerate (zero/tiny/NaN/Inf)
+// transforms for both DrawImage and DrawImages.
+func TestDrawImageAndDrawImagesMipmapEdgeCases(t *testing.T) {
+	const sz = 64
+	checker := ggfx.NewImage(sz, sz)
+	defer checker.Deallocate()
+	pixC := make([]byte, 4*sz*sz)
+	for y := range sz {
+		for x := range sz {
+			off := 4 * (y*sz + x)
+			if (x+y)%2 == 0 {
+				pixC[off], pixC[off+1], pixC[off+2], pixC[off+3] = 0xff, 0, 0, 0xff
+			} else {
+				pixC[off], pixC[off+1], pixC[off+2], pixC[off+3] = 0, 0, 0xff, 0xff
+			}
+		}
+	}
+	checker.WritePixels(pixC)
+
+	level1Ref := ggfx.NewImage(sz/2, sz/2)
+	defer level1Ref.Deallocate()
+	{
+		var op ggfx.DrawImageOptions
+		op.GeoM.Scale(0.5, 0.5)
+		op.Filter = ggfx.FilterLinear
+		op.DisableMipmaps = true
+		level1Ref.DrawImage(checker, &op)
+	}
+
+	var tint ggfx.ColorScale
+	tint.Scale(0.8, 0.6, 0.9, 0.75)
+
+	makeGeo := func(sx, sy, rot, skewX, skewY, tx, ty float64) ggfx.GeoM {
+		var g ggfx.GeoM
+		g.Scale(sx, sy)
+		if skewX != 0 || skewY != 0 {
+			g.Skew(skewX, skewY)
+		}
+		if rot != 0 {
+			g.Rotate(rot)
+		}
+		g.Translate(tx, ty)
+		return g
+	}
+
+	cases := []struct {
+		name       string
+		geo        ggfx.GeoM
+		colorScale ggfx.ColorScale
+		blend      ggfx.Blend
+		wantMipmap bool
+	}{
+		{"scale 0.5 exact", makeGeo(0.5, 0.5, 0, 0, 0, 8, 8), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"scale 0.5001", makeGeo(0.5001, 0.5001, 0, 0, 0, 8, 8), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"scale 0.75 tinted BlendCopy", makeGeo(0.75, 0.75, 0, 0, 0, 8, 8), tint, ggfx.BlendCopy, false},
+		{"scale 0.99", makeGeo(0.99, 0.99, 0, 0, 0, 4, 4), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"flip X 0.75", makeGeo(-0.75, 0.75, 0, 0, 0, 64, 8), tint, ggfx.BlendSourceOver, false},
+		{"flip Y 0.75", makeGeo(0.75, -0.75, 0, 0, 0, 8, 64), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"flip XY 0.6", makeGeo(-0.6, -0.6, 0, 0, 0, 64, 64), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"flip XY 0.4 mipmap", makeGeo(-0.4, -0.4, 0, 0, 0, 48, 48), ggfx.ColorScale{}, ggfx.BlendSourceOver, true},
+		{"non-uniform 0.9x0.4", makeGeo(0.9, 0.4, 0, 0, 0, 8, 8), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"skew 0.75", makeGeo(0.75, 0.75, 0, 0.25, 0.15, 8, 8), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"skew 0.35 mipmap", makeGeo(0.35, 0.35, 0, 0.25, 0.15, 16, 16), ggfx.ColorScale{}, ggfx.BlendSourceOver, true},
+		{"rotate 0.7 at 0.6", makeGeo(0.6, 0.6, 0.7, 0, 0, 48, 8), ggfx.ColorScale{}, ggfx.BlendSourceOver, false},
+		{"rotate 0.7 at 0.4 mipmap", makeGeo(0.4, 0.4, 0.7, 0, 0, 48, 8), ggfx.ColorScale{}, ggfx.BlendSourceOver, true},
+	}
+
+	const dstW, dstH = 96, 96
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			paint := func(src *ggfx.Image, geo ggfx.GeoM, disableMip, batched bool) []byte {
+				dst := ggfx.NewImage(dstW, dstH)
+				defer dst.Deallocate()
+				dst.Fill(color.RGBA{R: 0x10, G: 0x20, B: 0x30, A: 0xff})
+				op := &ggfx.DrawImageOptions{
+					GeoM:           geo,
+					ColorScale:     tc.colorScale,
+					Blend:          tc.blend,
+					Filter:         ggfx.FilterLinear,
+					DisableMipmaps: disableMip,
+				}
+				if batched {
+					dst.DrawImages([]ggfx.ImageDraw{{Image: src, ColorScale: tc.colorScale}}, op)
+				} else {
+					dst.DrawImage(src, op)
+				}
+				out := make([]byte, 4*dstW*dstH)
+				dst.ReadPixels(out)
+				return out
+			}
+
+			var baseline []byte
+			if tc.wantMipmap {
+				var g ggfx.GeoM
+				g.Scale(2, 2)
+				g.Concat(tc.geo)
+				baseline = paint(level1Ref, g, true, false)
+			} else {
+				baseline = paint(checker, tc.geo, true, false)
+			}
+
+			gotSingle := paint(checker, tc.geo, false, false)
+			gotBatch := paint(checker, tc.geo, false, true)
+			for p := range baseline {
+				if abs(int(gotSingle[p])-int(baseline[p])) > 2 {
+					t.Fatalf("DrawImage differs from baseline at (%d,%d): got %v, want %v",
+						p/4%dstW, p/4/dstW, gotSingle[p&^3:p&^3+4], baseline[p&^3:p&^3+4])
+				}
+				if abs(int(gotBatch[p])-int(baseline[p])) > 2 {
+					t.Fatalf("DrawImages differs from baseline at (%d,%d): got %v, want %v",
+						p/4%dstW, p/4/dstW, gotBatch[p&^3:p&^3+4], baseline[p&^3:p&^3+4])
+				}
+			}
+		})
+	}
+
+	// Sub-image source at scale 0.75 with FilterLinear must match DisableMipmaps: true pixel-for-pixel.
+	t.Run("subImage 0.75", func(t *testing.T) {
+		sub := checker.SubImage(image.Rect(8, 8, 40, 40)).(*ggfx.Image)
+		var g ggfx.GeoM
+		g.Scale(0.75, 0.75)
+		g.Translate(4, 4)
+
+		run := func(disableMip, batched bool) []byte {
+			dst := ggfx.NewImage(48, 48)
+			defer dst.Deallocate()
+			op := &ggfx.DrawImageOptions{GeoM: g, Filter: ggfx.FilterLinear, DisableMipmaps: disableMip}
+			if batched {
+				dst.DrawImages([]ggfx.ImageDraw{{Image: sub}}, op)
+			} else {
+				dst.DrawImage(sub, op)
+			}
+			out := make([]byte, 4*48*48)
+			dst.ReadPixels(out)
+			return out
+		}
+		want := run(true, false)
+		gotSingle := run(false, false)
+		gotBatch := run(false, true)
+		if !bytes.Equal(gotSingle, want) {
+			t.Fatalf("DrawImage sub-image at 0.75 differed from DisableMipmaps baseline")
+		}
+		if !bytes.Equal(gotBatch, want) {
+			t.Fatalf("DrawImages sub-image at 0.75 differed from DisableMipmaps baseline")
+		}
+	})
+
+	// Degenerate scales (zero, tiny, NaN, Inf*0) must not panic or diverge between DrawImage and DrawImages.
+	t.Run("degenerate scales", func(t *testing.T) {
+		src := ggfx.NewImage(16, 16)
+		defer src.Deallocate()
+		src.Fill(color.RGBA{R: 0xff, A: 0xff})
+
+		bg := color.RGBA{G: 0x40, A: 0xff}
+		degen := []struct {
+			name   string
+			sx, sy float64
+		}{
+			{"zero", 0, 0},
+			{"zero X", 0, 0.75},
+			{"zero Y", 0.75, 0},
+			{"tiny 1e-8", 1e-8, 1e-8},
+			{"NaN X", math.NaN(), 1},
+			{"NaN Y", 1, math.NaN()},
+			{"NaN XY", math.NaN(), math.NaN()},
+			{"Inf*0", math.Inf(1), 0},
+		}
+		for _, tc := range degen {
+			t.Run(tc.name, func(t *testing.T) {
+				var g ggfx.GeoM
+				g.Scale(tc.sx, tc.sy)
+				run := func(disableMip, batched bool) []byte {
+					dst := ggfx.NewImage(16, 16)
+					defer dst.Deallocate()
+					dst.Fill(bg)
+					op := &ggfx.DrawImageOptions{GeoM: g, Filter: ggfx.FilterLinear, DisableMipmaps: disableMip}
+					if batched {
+						dst.DrawImages([]ggfx.ImageDraw{{Image: src}}, op)
+					} else {
+						dst.DrawImage(src, op)
+					}
+					out := make([]byte, 4*16*16)
+					dst.ReadPixels(out)
+					return out
+				}
+				want := run(true, false)
+				gotSingle := run(false, false)
+				gotBatch := run(false, true)
+				if !bytes.Equal(gotSingle, want) {
+					t.Fatalf("DrawImage(%s) differed from DisableMipmaps baseline", tc.name)
+				}
+				if !bytes.Equal(gotBatch, want) {
+					t.Fatalf("DrawImages(%s) differed from DisableMipmaps baseline", tc.name)
+				}
+			})
+		}
+	})
+}

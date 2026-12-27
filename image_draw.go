@@ -165,13 +165,19 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 	cr, cg, cb, ca := options.ColorScale.apply(1, 1, 1, 1)
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
-	skipMipmap := options.DisableMipmaps
-	if !skipMipmap {
-		skipMipmap = canSkipMipmap(det, filter)
-	}
-	if b == 0 && c == 0 && skipMipmap {
+	skipMipmap := options.DisableMipmaps || canSkipMipmap(det, filter)
+	if b == 0 && c == 0 {
 		q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, tx, ty, cr, cg, cb, ca)
-		i.image.DrawQuad(img.image, q, blend, dr, sr, shader.shader)
+		if skipMipmap || !render.QuadInstanceUsesMipmap(q) {
+			i.image.DrawQuad(img.image, q, blend, dr, sr, shader.shader)
+			return
+		}
+		var vs [4 * graphics.VertexFloatCount]float32
+		qa := [1]graphics.QuadInstance{q}
+		graphics.ExpandQuadInstances(vs[:], qa[:])
+		is := graphics.QuadIndices()
+		srcs := [graphics.ShaderSrcImageCount]*render.Image{img.image}
+		i.image.DrawTriangles(srcs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, shader.shader, nil, false)
 		return
 	}
 

@@ -105,7 +105,6 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 		// Axis-aligned fast path: emit compact 48-byte QuadInstance records (no index buffer)
 		// for index-free instanced rendering on supporting drivers.
 		qs := s.ensureQuadInstances(len(draws))
-		var mipVerts [4 * graphics.VertexFloatCount]float32
 		for k, dr := range draws {
 			img := dr.Image
 			img.flushPending()
@@ -117,19 +116,16 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 			cr, cg, cb, ca := dr.ColorScale.apply(1, 1, 1, 1)
 			q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, float32(tx), float32(ty), cr, cg, cb, ca)
-			if checkMipmap {
-				graphics.ExpandQuadInstances(mipVerts[:], []graphics.QuadInstance{q})
-				if render.QuadUsesMipmap(mipVerts[:]) {
-					op := *options
-					for _, dr := range draws {
-						op.GeoM.Reset()
-						op.GeoM.Translate(dr.X, dr.Y)
-						op.GeoM.Concat(options.GeoM)
-						op.ColorScale = dr.ColorScale
-						i.DrawImage(dr.Image, &op)
-					}
-					return
+			if checkMipmap && render.QuadInstanceUsesMipmap(q) {
+				op := *options
+				for _, dr := range draws {
+					op.GeoM.Reset()
+					op.GeoM.Translate(dr.X, dr.Y)
+					op.GeoM.Concat(options.GeoM)
+					op.ColorScale = dr.ColorScale
+					i.DrawImage(dr.Image, &op)
 				}
+				return
 			}
 			qs[k] = q
 			srcs[k] = img.image
