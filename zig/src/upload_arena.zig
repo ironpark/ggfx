@@ -8,6 +8,16 @@ pub const max_size: u64 = 256 << 20; // 256 MiB
 /// Default vertex offset alignment (bytes) reported in GgfxDriverCaps.vertex_alignment.
 pub const default_vertex_alignment: u32 = 16;
 
+/// Largest pooled buffer a request of `min_size` bytes may reuse.
+/// Requests at or below `default_size` cap at `default_size` so default-size
+/// arenas never pin a spike buffer; larger requests allow up to +50% (at least
+/// 1 MiB) so steady heavy workloads still reuse their buffers without taking
+/// wildly oversized ones.
+pub fn reuseLimit(min_size: u64) u64 {
+    if (min_size <= default_size) return default_size;
+    return min_size +| @max(min_size / 2, 1 << 20);
+}
+
 /// Read-only snapshot of a backend's active shared upload arena for Pass 1 validation.
 pub const SharedArenaInfo = struct {
     arena_id: u32 = 0,
@@ -76,12 +86,14 @@ pub fn Pool(
         len: usize = 0,
         bytes: u64 = 0,
 
-        /// Removes and returns the smallest idle entry holding at least `min_size` bytes.
-        pub fn take(self: *Self, min_size: u64) ?Entry {
+        /// Removes and returns the smallest idle entry holding between `min_size`
+        /// and `max_bytes` bytes (inclusive).
+        pub fn takeBounded(self: *Self, min_size: u64, max_bytes: u64) ?Entry {
+            if (max_bytes < min_size) return null;
             var best: ?usize = null;
             for (self.idle[0..self.len], 0..) |entry, i| {
                 const sz = sizeFn(entry);
-                if (sz < min_size) continue;
+                if (sz < min_size or sz > max_bytes) continue;
                 if (best == null or sz < sizeFn(self.idle[best.?])) best = i;
             }
             const i = best orelse return null;
@@ -90,6 +102,12 @@ pub fn Pool(
             self.idle[i] = self.idle[self.len];
             self.bytes -= sizeFn(entry);
             return entry;
+        }
+
+        /// Removes and returns the smallest idle entry holding at least `min_size`
+        /// bytes and at most `reuseLimit(min_size)` bytes.
+        pub fn take(self: *Self, min_size: u64) ?Entry {
+            return self.takeBounded(min_size, reuseLimit(min_size));
         }
 
         /// Keeps `entry` for reuse, or destroys it if the pool is full.
@@ -157,6 +175,55 @@ test "Pool best-fit take, caps, and deinit" {
     try std.testing.expectEqual(@as(usize, 0), pool.len);
     try std.testing.expectEqual(@as(u64, 0), pool.bytes);
     try std.testing.expectEqual(@as(u32, 6), destroyed);
+}
+
+test "Pool.take enforces upper reuse bound so default requests never take spike buffers" {
+    const std = @import("std");
+    const FakeEntry = struct { id: u32, size: u64 };
+    const Ctx = struct { destroyed: *u32 };
+    const Helpers = struct {
+        fn sizeOf(e: FakeEntry) u64 {
+            return e.size;
+        }
+        fn destroy(ctx: Ctx, _: FakeEntry) void {
+            ctx.destroyed.* += 1;
+        }
+    };
+
+    var destroyed: u32 = 0;
+    const ctx = Ctx{ .destroyed = &destroyed };
+    var pool: Pool(FakeEntry, Ctx, Helpers.sizeOf, Helpers.destroy) = .{};
+    defer pool.deinit(ctx);
+
+    // Pool holds only spike buffers (> default_size).
+    pool.put(ctx, .{ .id = 1, .size = 8 << 20 });
+    pool.put(ctx, .{ .id = 2, .size = 32 << 20 });
+
+    // Default-size (and smaller) requests must NEVER take a spike buffer.
+    try std.testing.expectEqual(@as(?FakeEntry, null), pool.take(0));
+    try std.testing.expectEqual(@as(?FakeEntry, null), pool.take(1 << 20));
+    try std.testing.expectEqual(@as(?FakeEntry, null), pool.take(default_size));
+    try std.testing.expectEqual(@as(usize, 2), pool.len);
+
+    // A large request rejects wildly oversized spike buffers (e.g. 10 MiB won't take 32 MiB).
+    try std.testing.expectEqual(@as(?FakeEntry, null), pool.take(10 << 20));
+
+    // A default-size entry IS reused by default-size requests, leaving spikes untouched.
+    pool.put(ctx, .{ .id = 3, .size = default_size });
+    const def = pool.take(default_size).?;
+    try std.testing.expectEqual(@as(u32, 3), def.id);
+    try std.testing.expectEqual(@as(usize, 2), pool.len);
+
+    // A steady large request reuses a nearby spike buffer within reuseLimit.
+    const steady = pool.take(7 << 20).?;
+    try std.testing.expectEqual(@as(u32, 1), steady.id);
+    try std.testing.expectEqual(@as(usize, 1), pool.len);
+
+    // takeBounded enforces explicit caller bounds cleanly.
+    try std.testing.expectEqual(@as(?FakeEntry, null), pool.takeBounded(16 << 20, 24 << 20));
+    const bounded = pool.takeBounded(16 << 20, 32 << 20).?;
+    try std.testing.expectEqual(@as(u32, 2), bounded.id);
+    try std.testing.expectEqual(@as(usize, 0), pool.len);
 }
 
 test "offsetWithin accepts slices inside the mapping, including its end" {

@@ -28,6 +28,7 @@ import (
 
 	"github.com/ebitengine/purego"
 
+	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
 )
@@ -786,5 +787,164 @@ func TestSurfaceSetDamageCanonClampAndFilter(t *testing.T) {
 	s.SetDamage(nil)
 	if !s.damageFull || len(s.damageRects) != 0 {
 		t.Fatalf("SetDamage(nil): damageFull=%v len=%d, want true, 0", s.damageFull, len(s.damageRects))
+	}
+}
+
+func TestSharedDefaultCapDoesNotRatchetUpward(t *testing.T) {
+	_, smallBuf := allocAligned16(4096)
+	_, spikeBuf := allocAligned16(16384)
+	smallPtr := uintptr(unsafe.Pointer(&smallBuf[0]))
+	spikePtr := uintptr(unsafe.Pointer(&spikeBuf[0]))
+
+	var (
+		nextID       uint32
+		returnSpike  bool
+		acquireCalls int
+		lastMinBytes uint64
+	)
+	fnAcquire := purego.NewCallback(func(dev uintptr, minBytes uint64, out *UploadArena, errBuf *byte, errLen uintptr) uintptr {
+		acquireCalls++
+		lastMinBytes = minBytes
+		nextID++
+		ptr, capBytes := smallPtr, uint64(len(smallBuf))
+		if minBytes > uint64(len(smallBuf)) || returnSpike {
+			ptr, capBytes = spikePtr, uint64(len(spikeBuf))
+		}
+		*out = UploadArena{
+			StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+			ArenaID:    nextID,
+			Ptr:        ptr,
+			Capacity:   capBytes,
+			Alignment:  16,
+			Flags:      ArenaFlagGPUMapped | ArenaFlagCoherent,
+		}
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		dev: 1,
+		caps: DriverCaps{
+			Flags:               CapFlagSharedUploadArena,
+			MaxUploadArenaBytes: 1 << 20,
+		},
+		lib: &library{fnAcquireUploadArena: fnAcquire},
+	}
+
+	// Initial minBytes==0 acquisition establishes sharedDefaultCap = 4096.
+	if !g.acquireSharedArena(0) {
+		t.Fatal("initial acquireSharedArena(0) failed")
+	}
+	if g.sharedDefaultCap != len(smallBuf) {
+		t.Fatalf("sharedDefaultCap = %d, want %d", g.sharedDefaultCap, len(smallBuf))
+	}
+
+	// Spike acquisition grows g.shared.buf to 16384 without raising sharedDefaultCap.
+	if !g.acquireSharedArena(8192) {
+		t.Fatal("spike acquireSharedArena(8192) failed")
+	}
+	if len(g.shared.buf) != len(spikeBuf) || g.sharedDefaultCap != len(smallBuf) {
+		t.Fatalf("after spike: buf=%d defaultCap=%d, want %d/%d", len(g.shared.buf), g.sharedDefaultCap, len(spikeBuf), len(smallBuf))
+	}
+
+	// Even if a minBytes==0 rotation receives a spike-sized buffer, sharedDefaultCap MUST NOT ratchet upward.
+	returnSpike = true
+	g.shrinkSharedArena()
+	if g.sharedDefaultCap != len(smallBuf) {
+		t.Fatalf("sharedDefaultCap ratcheted upward to %d, want %d", g.sharedDefaultCap, len(smallBuf))
+	}
+	if len(g.shared.buf) != len(spikeBuf) {
+		t.Fatalf("expected spike buffer while returnSpike=true")
+	}
+
+	// Subsequent shrinkSharedArena must still attempt to shrink and succeed once a default buffer is available.
+	returnSpike = false
+	prevCalls := acquireCalls
+	g.shrinkSharedArena()
+	if acquireCalls != prevCalls+1 || lastMinBytes != 0 {
+		t.Fatalf("shrinkSharedArena did not retry acquireUploadArena(0): calls=%d->%d minBytes=%d", prevCalls, acquireCalls, lastMinBytes)
+	}
+	if len(g.shared.buf) != len(smallBuf) {
+		t.Fatalf("after shrink: len(g.shared.buf) = %d, want %d", len(g.shared.buf), len(smallBuf))
+	}
+
+	// If initial default acquisition somehow started large, a smaller minBytes==0 ratchets sharedDefaultCap downward.
+	g.sharedDefaultCap = len(spikeBuf)
+	if !g.acquireSharedArena(0) {
+		t.Fatal("acquireSharedArena(0) downward ratchet failed")
+	}
+	if g.sharedDefaultCap != len(smallBuf) {
+		t.Fatalf("sharedDefaultCap = %d, want downward ratchet to %d", g.sharedDefaultCap, len(smallBuf))
+	}
+}
+
+func TestNarrowingUint32Validation(t *testing.T) {
+	g := &Graphics{
+		caps: DriverCaps{
+			Flags:        CapFlagInstancedQuads,
+			ShaderFormat: ShaderFormatMSL,
+		},
+	}
+	g.ring.init(2)
+
+	// NewShader must reject UniformDwordCount >= 1<<32 that would wrap past MaxUserUniformDwords on uint32 cast.
+	type dummySource struct{ graphicsdriver.ShaderSource }
+	_, err := g.NewShader(&graphicsdriver.ShaderDescriptor{
+		Source:            dummySource{},
+		UniformDwordCount: (1 << 32) + 1,
+	})
+	if !errors.Is(err, ErrInvalidArgument) {
+		t.Fatalf("NewShader(UniformDwordCount=(1<<32)+1) = %v, want ErrInvalidArgument", err)
+	}
+
+	dst := &Image{g: g, id: 1}
+	sh := &Shader{g: g, id: 1}
+	uniforms := make([]uint32, InternalUniformDwords)
+	vers := graphicsdriver.UniformVersions{Internal: 1}
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+
+	// DrawTriangles must reject >MaxUint32 indexOffset and negative / >MaxUint32 IndexCount without mutating the slot.
+	for _, tc := range []struct {
+		name   string
+		offset int
+		count  int
+	}{
+		{"offset_overflow", 1 << 32, 3},
+		{"negative_count", 0, -1},
+		{"count_overflow", 0, 1 << 32},
+	} {
+		err := g.DrawTriangles(
+			dst, srcs, sh,
+			[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 4), IndexCount: tc.count}},
+			tc.offset, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, vers,
+		)
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("DrawTriangles(%s) = %v, want ErrInvalidArgument", tc.name, err)
+		}
+		if g.ring.cur().cmdCount != 0 {
+			t.Fatalf("DrawTriangles(%s) encoded command into slot (cmdCount=%d)", tc.name, g.ring.cur().cmdCount)
+		}
+	}
+
+	// DrawQuads must reject >MaxUint32 quadOffset and negative / >MaxUint32 QuadCount without mutating the slot.
+	for _, tc := range []struct {
+		name   string
+		offset int
+		count  int
+	}{
+		{"offset_overflow", 1 << 32, 1},
+		{"negative_count", 0, -1},
+		{"count_overflow", 0, 1 << 32},
+	} {
+		err := g.DrawQuads(
+			dst, srcs, sh,
+			[]graphicsdriver.QuadDstRegion{{Region: image.Rect(0, 0, 4, 4), QuadCount: tc.count}},
+			tc.offset, graphicsdriver.BlendCopy, uniforms, vers,
+		)
+		if !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("DrawQuads(%s) = %v, want ErrInvalidArgument", tc.name, err)
+		}
+		if g.ring.cur().cmdCount != 0 {
+			t.Fatalf("DrawQuads(%s) encoded command into slot (cmdCount=%d)", tc.name, g.ring.cur().cmdCount)
+		}
 	}
 }

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build ((darwin && !ios) || windows || (linux && !android)) && (amd64 || arm64)
+
 package zigdriver
 
 import (

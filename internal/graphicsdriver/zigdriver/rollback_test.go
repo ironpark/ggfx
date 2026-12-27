@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"image"
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/builtinshader"
 	"github.com/ironpark/ggfx/internal/graphics"
@@ -378,5 +379,105 @@ func TestShaderCompileFailureDoesNotFailBatch(t *testing.T) {
 	}
 	if !bytes.Equal(got, f.green) {
 		t.Fatalf("pixels written in the batch of a failed NewShader = %v..., want %v...", got[:4], f.green[:4])
+	}
+}
+
+// Regression test for [zig_bridge_core-B8]: when a batch fails Pass 1 after Begin() encoded
+// OP_SET_DAMAGE and cleared Surface.damageDirty, retireBatch must re-mark live surfaces dirty so
+// the next Begin() re-emits their damage rects (including full-damage nil resets).
+func TestSetDamageRestoredOnPass1Failure(t *testing.T) {
+	f := newRollbackFixture(t)
+
+	// Register a synthetic damage-capable surface on g to inspect OP_SET_DAMAGE re-emission
+	// independently of window-system surface creation.
+	s := &Surface{
+		g:    f.g,
+		id:   0x1234,
+		caps: SurfaceCaps{Flags: SurfaceCapFlagDamage},
+	}
+	f.g.surfacesMu.Lock()
+	f.g.surfaces = append(f.g.surfaces, s)
+	f.g.surfacesMu.Unlock()
+	t.Cleanup(func() {
+		f.g.surfacesMu.Lock()
+		for i, existing := range f.g.surfaces {
+			if existing == s {
+				f.g.surfaces = append(f.g.surfaces[:i], f.g.surfaces[i+1:]...)
+				break
+			}
+		}
+		f.g.surfacesMu.Unlock()
+	})
+
+	wantRect := image.Rect(1, 2, 10, 12)
+	s.SetDamage([]image.Rectangle{wantRect})
+	if !s.damageDirty {
+		t.Fatal("damageDirty = false after SetDamage")
+	}
+
+	// Begin encodes OP_SET_DAMAGE and clears damageDirty.
+	if err := f.g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if s.damageDirty {
+		t.Fatal("damageDirty still true immediately after Begin")
+	}
+	// Fail Pass 1 (unknown surface handle in OP_SET_DAMAGE or self-sampling draw).
+	if err := f.g.SetVertices(f.quad, graphics.QuadIndices()); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.draw(f.dst); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.g.End(graphicsdriver.FlushModeIntermediate); !rolledBack(err) {
+		t.Fatalf("End of Pass-1-failing batch = %v, want rollback error", err)
+	}
+
+	// After rollback, damageDirty MUST be restored to true.
+	if !s.damageDirty {
+		t.Fatal("damageDirty was lost after Pass 1 batch failure")
+	}
+
+	// Next Begin() must re-encode OP_SET_DAMAGE with wantRect.
+	if err := f.g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	cur := f.g.ring.cur()
+	if cur.cmdCount == 0 {
+		t.Fatal("expected Begin() after rollback to re-encode OP_SET_DAMAGE")
+	}
+	cmd := (*CmdSetDamage)(unsafe.Pointer(&cur.cmdBytes()[0]))
+	if cmd.Hdr.Op != OpSetDamage || cmd.SurfaceHandle != s.id || cmd.Count != 1 {
+		t.Fatalf("re-emitted cmd = %+v, want OpSetDamage surface=%#x count=1", *cmd, s.id)
+	}
+	recRect := *(*Rect)(unsafe.Pointer(&cur.cmdBytes()[unsafe.Sizeof(CmdSetDamage{})]))
+	if recRect != (Rect{X0: 1, Y0: 2, X1: 10, Y1: 12}) {
+		t.Fatalf("re-emitted damage rect = %+v, want (1,2)-(10,12)", recRect)
+	}
+
+	// Also test full-damage (nil) restoration and disposed surface suppression.
+	s.SetDamage(nil)
+	if err := f.g.End(graphicsdriver.FlushModeIntermediate); !rolledBack(err) {
+		t.Fatalf("second rejected End = %v, want rollback error", err)
+	}
+	if !s.damageDirty || !s.damageFull {
+		t.Fatalf("full damage state after rollback: dirty=%v full=%v, want true, true", s.damageDirty, s.damageFull)
+	}
+
+	if err := f.g.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	cur = f.g.ring.cur()
+	fullCmd := (*CmdSetDamage)(unsafe.Pointer(&cur.cmdBytes()[0]))
+	if fullCmd.Hdr.Op != OpSetDamage || fullCmd.Count != DamageFull {
+		t.Fatalf("re-emitted full damage cmd = %+v, want DamageFull", *fullCmd)
+	}
+	// Mark s disposed before rollback: disposed surfaces must NOT be re-marked dirty.
+	s.disposed.Store(true)
+	if err := f.g.End(graphicsdriver.FlushModeIntermediate); !rolledBack(err) {
+		t.Fatalf("third rejected End = %v, want rollback error", err)
+	}
+	if s.damageDirty {
+		t.Fatal("disposed surface was re-marked damageDirty on rollback")
 	}
 }

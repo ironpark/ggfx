@@ -857,7 +857,7 @@ pub const Backend = struct {
         }
         const raw_want: usize = @intCast(@max(min_bytes, default_cap));
         const want = (raw_want + 15) & ~@as(usize, 15);
-        if (self.shared_arena.len < want) {
+        if (self.shared_arena.len < want or (min_bytes == 0 and self.shared_arena.len > want)) {
             const next = self.gpa.alignedAlloc(u8, .@"16", want) catch return error.OutOfMemory;
             if (self.shared_arena.len > 0) self.gpa.free(self.shared_arena);
             self.shared_arena = next;
@@ -1308,4 +1308,40 @@ test "null backend ABI v3 depth image, clearDepth, RenderState, shared arena ver
         error.InvalidArgument,
         be.setVerticesShared(old_arena_id, 0, 32, 32, 24, &diag),
     );
+}
+
+test "null backend acquireUploadArena shrinks back to default capacity on min_bytes == 0" {
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    const opts = abi.DeviceOptions{
+        .struct_size = @sizeOf(abi.DeviceOptions),
+        .abi_version = abi.driver_abi_version,
+        .backend = @backingInt(abi.Backend.null),
+        .color_space = 1,
+        .flags = 0,
+        .frames_in_flight = 2,
+        .dx_feature_level = 0,
+        .main_thread_mode = 0,
+        .reserved = .{ 0, 0 },
+    };
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    var def_arena: abi.UploadArena = undefined;
+    try be.acquireUploadArena(0, &def_arena, &diag);
+    try std.testing.expectEqual(@as(u64, 256 << 10), def_arena.capacity);
+
+    // Spike acquisition grows the arena.
+    var spike_arena: abi.UploadArena = undefined;
+    try be.acquireUploadArena(1 << 20, &spike_arena, &diag);
+    try std.testing.expectEqual(@as(u64, 1 << 20), spike_arena.capacity);
+    try std.testing.expect(spike_arena.arena_id != def_arena.arena_id);
+
+    // Requesting a default arena (min_bytes == 0) shrinks back to default_cap (256 KiB).
+    var shrunk_arena: abi.UploadArena = undefined;
+    try be.acquireUploadArena(0, &shrunk_arena, &diag);
+    try std.testing.expectEqual(@as(u64, 256 << 10), shrunk_arena.capacity);
+    try std.testing.expectEqual(@as(usize, 256 << 10), be.shared_arena.len);
+    try std.testing.expect(shrunk_arena.arena_id != spike_arena.arena_id);
 }

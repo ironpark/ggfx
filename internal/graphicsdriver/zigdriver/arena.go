@@ -282,6 +282,10 @@ type slot struct {
 	// invalidate them in lockstep with the Zig replayer's HandleUndo rollback.
 	createdImages []*Image
 
+	// damageSurfaces tracks surfaces whose OP_SET_DAMAGE was encoded in this slot
+	// so a failed batch restores their damageDirty flag for the next Begin().
+	damageSurfaces []*Surface
+
 	lastInternalVer uint64
 	lastUserVer     uint64
 	lastInternalOff uint32
@@ -460,6 +464,10 @@ func (s *slot) reset() {
 	if len(s.createdImages) > 0 {
 		clear(s.createdImages)
 		s.createdImages = s.createdImages[:0]
+	}
+	if len(s.damageSurfaces) > 0 {
+		clear(s.damageSurfaces)
+		s.damageSurfaces = s.damageSurfaces[:0]
 	}
 	s.lastInternalVer = 0
 	s.lastUserVer = 0

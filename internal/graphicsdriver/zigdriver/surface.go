@@ -930,9 +930,11 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 		return false
 	}
 	if s.g.caps.Backend == BackendDX12 {
-		return s.g.tryAppendSyncPresentHook(s.id, fn)
+		return s.g.tryAppendSyncPresentHook(s, fn)
 	}
-	s.g.appendSyncPresentHook(s.id, fn)
+	if !s.g.appendSyncPresentHookIfLive(s, fn) {
+		return false
+	}
 	s.g.lib.surfaceRequestMainThreadPresent(s.g.dev, s.id)
 	return true
 }

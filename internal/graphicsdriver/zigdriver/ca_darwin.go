@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios && (amd64 || arm64)
 
 package zigdriver
 
@@ -42,8 +42,14 @@ func withCATransaction(fn func()) bool {
 	}
 	objc.ID(caClassTransaction).Send(caSelBegin)
 	objc.ID(caClassTransaction).Send(caSelSetDisable, true)
+	panicking := true
+	defer func() {
+		objc.ID(caClassTransaction).Send(caSelCommit)
+		if !panicking {
+			objc.ID(caClassTransaction).Send(caSelFlush)
+		}
+	}()
 	fn()
-	objc.ID(caClassTransaction).Send(caSelCommit)
-	objc.ID(caClassTransaction).Send(caSelFlush)
+	panicking = false
 	return true
 }
