@@ -597,10 +597,14 @@ func finite32(vs ...float32) bool {
 var easeInEaseOut = MotionEase{Kind: MotionBezier, X1: 0.42, Y1: 0, X2: 0.58, Y2: 1}
 
 // MotionLayerFromLoop returns the motion layer that shows and moves as lp does, for a loop that
-// is Phase into its period at now. It reports false for a loop that shows nothing: one with no
-// bounds, no period or a kind it does not know.
+// is Phase into its period at now. It reports false for a loop that shows nothing or carries
+// non-finite parameters: one with no bounds, no period, non-finite floats, or an unknown kind.
+// Every layer returned with ok == true satisfies ValidMotionLayers.
 func MotionLayerFromLoop(lp *NativeLoop, now time.Time) (MotionLayer, bool) {
-	if lp.Bounds.Empty() || lp.Period <= 0 {
+	if lp == nil || lp.Bounds.Empty() || lp.Period <= 0 {
+		return MotionLayer{}, false
+	}
+	if !finite32(lp.ClipRadius, lp.CornerRadius) || math.IsNaN(lp.Scale) || math.IsInf(lp.Scale, 0) {
 		return MotionLayer{}, false
 	}
 	l := MotionLayer{
@@ -626,11 +630,17 @@ func MotionLayerFromLoop(lp *NativeLoop, now time.Time) (MotionLayer, bool) {
 		t.Property = MotionRotate
 		t.Values = []float32{0, 2 * math.Pi}
 	case NativeLoopPulse:
+		if !finite32(lp.MinOpacity) {
+			return MotionLayer{}, false
+		}
 		t.Property = MotionOpacity
 		t.Values = []float32{1, min(max(lp.MinOpacity, 0), 1), 1}
 		t.Times = []float32{0, 0.5, 1}
 		t.Eases = []MotionEase{easeInEaseOut, easeInEaseOut}
 	case NativeLoopHop:
+		if !finite32(lp.HopPx) {
+			return MotionLayer{}, false
+		}
 		t.Property = MotionTranslateY
 		t.Values = []float32{0, lp.HopPx, 0}
 		t.Times = []float32{0, 0.5, 1}

@@ -24,6 +24,7 @@ type defaultContext struct {
 	fnAttachShader            js.Value
 	fnBindBuffer              js.Value
 	fnBindBufferBase          js.Value
+	fnBindBufferRange         js.Value
 	fnGetUniformBlockIndex    js.Value
 	fnUniformBlockBinding     js.Value
 	fnBindFramebuffer         js.Value
@@ -112,6 +113,9 @@ type values struct {
 }
 
 func (v *values) create(value js.Value) uint32 {
+	if value.IsNull() || value.IsUndefined() {
+		return 0
+	}
 	v.lastID++
 	id := v.lastID
 	if v.idToValue == nil {
@@ -126,6 +130,9 @@ func (v *values) get(id uint32) js.Value {
 }
 
 func (v *values) getID(value js.Value) (uint32, bool) {
+	if value.IsNull() || value.IsUndefined() {
+		return 0, false
+	}
 	for id, v := range v.idToValue {
 		if v.Equal(value) {
 			return id, true
@@ -146,6 +153,7 @@ func NewDefaultContext(v js.Value) (Context, error) {
 		fnAttachShader:            v.Get("attachShader").Call("bind", v),
 		fnBindBuffer:              v.Get("bindBuffer").Call("bind", v),
 		fnBindBufferBase:          v.Get("bindBufferBase").Call("bind", v),
+		fnBindBufferRange:         v.Get("bindBufferRange").Call("bind", v),
 		fnGetUniformBlockIndex:    v.Get("getUniformBlockIndex").Call("bind", v),
 		fnUniformBlockBinding:     v.Get("uniformBlockBinding").Call("bind", v),
 		fnBindFramebuffer:         v.Get("bindFramebuffer").Call("bind", v),
@@ -250,6 +258,10 @@ func (c *defaultContext) BindBuffer(target uint32, buffer uint32) {
 
 func (c *defaultContext) BindBufferBase(target uint32, index uint32, buffer uint32) {
 	c.fnBindBufferBase.Invoke(target, index, c.buffers.get(buffer))
+}
+
+func (c *defaultContext) BindBufferRange(target uint32, index uint32, buffer uint32, offset int, size int) {
+	c.fnBindBufferRange.Invoke(target, index, c.buffers.get(buffer), offset, size)
 }
 
 func (c *defaultContext) GetUniformBlockIndex(program uint32, name string) uint32 {
@@ -463,6 +475,14 @@ func (c *defaultContext) GetInteger(pname uint32) int {
 		}
 		return int(id)
 	case MAX_TEXTURE_SIZE:
+		if ret.Type() != js.TypeNumber {
+			return 0
+		}
+		return ret.Int()
+	case UNIFORM_BUFFER_OFFSET_ALIGNMENT:
+		if ret.Type() != js.TypeNumber {
+			return 256
+		}
 		return ret.Int()
 	default:
 		panic(fmt.Sprintf("gl: unexpected pname at GetInteger: %d", pname))

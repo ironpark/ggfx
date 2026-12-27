@@ -61,6 +61,14 @@ func (d *DebugContext) BindBufferBase(arg0 uint32, arg1 uint32, arg2 uint32) {
 	}
 }
 
+func (d *DebugContext) BindBufferRange(arg0 uint32, arg1 uint32, arg2 uint32, arg3 int, arg4 int) {
+	d.Context.BindBufferRange(arg0, arg1, arg2, arg3, arg4)
+	fmt.Fprintln(os.Stderr, "BindBufferRange")
+	if e := d.Context.GetError(); e != NO_ERROR {
+		panic(fmt.Sprintf("gl: GetError() returned %d at BindBufferRange", e))
+	}
+}
+
 func (d *DebugContext) BindFramebuffer(arg0 uint32, arg1 uint32) {
 	d.Context.BindFramebuffer(arg0, arg1)
 	fmt.Fprintln(os.Stderr, "BindFramebuffer")

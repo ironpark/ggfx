@@ -269,15 +269,60 @@ func TestMotionLayerFromLoop(t *testing.T) {
 	}
 
 	for name, change := range map[string]func(*graphicsdriver.NativeLoop){
-		"no bounds":       func(lp *graphicsdriver.NativeLoop) { lp.Bounds = image.Rectangle{} },
-		"no period":       func(lp *graphicsdriver.NativeLoop) { lp.Period = 0 },
-		"a kind unknown":  func(lp *graphicsdriver.NativeLoop) { lp.Kind = 9 },
-		"a period before": func(lp *graphicsdriver.NativeLoop) { lp.Period = -time.Second },
+		"no bounds":          func(lp *graphicsdriver.NativeLoop) { lp.Bounds = image.Rectangle{} },
+		"no period":          func(lp *graphicsdriver.NativeLoop) { lp.Period = 0 },
+		"a kind unknown":     func(lp *graphicsdriver.NativeLoop) { lp.Kind = 9 },
+		"a period before":    func(lp *graphicsdriver.NativeLoop) { lp.Period = -time.Second },
+		"NaN clip radius":    func(lp *graphicsdriver.NativeLoop) { lp.ClipRadius = float32(math.NaN()) },
+		"+Inf clip radius":   func(lp *graphicsdriver.NativeLoop) { lp.ClipRadius = float32(math.Inf(1)) },
+		"-Inf clip radius":   func(lp *graphicsdriver.NativeLoop) { lp.ClipRadius = float32(math.Inf(-1)) },
+		"NaN corner radius":  func(lp *graphicsdriver.NativeLoop) { lp.CornerRadius = float32(math.NaN()) },
+		"+Inf corner radius": func(lp *graphicsdriver.NativeLoop) { lp.CornerRadius = float32(math.Inf(1)) },
+		"-Inf corner radius": func(lp *graphicsdriver.NativeLoop) { lp.CornerRadius = float32(math.Inf(-1)) },
+		"NaN scale":          func(lp *graphicsdriver.NativeLoop) { lp.Scale = math.NaN() },
+		"+Inf scale":         func(lp *graphicsdriver.NativeLoop) { lp.Scale = math.Inf(1) },
+		"-Inf scale":         func(lp *graphicsdriver.NativeLoop) { lp.Scale = math.Inf(-1) },
 	} {
 		lp := rotate
 		change(&lp)
 		if _, ok := graphicsdriver.MotionLayerFromLoop(&lp, now); ok {
 			t.Errorf("a loop with %s made a layer", name)
+		}
+	}
+
+	if _, ok := graphicsdriver.MotionLayerFromLoop(nil, now); ok {
+		t.Error("nil loop made a layer")
+	}
+
+	for name, v := range map[string]float32{
+		"NaN":  float32(math.NaN()),
+		"+Inf": float32(math.Inf(1)),
+		"-Inf": float32(math.Inf(-1)),
+	} {
+		p := pulse
+		p.MinOpacity = v
+		if _, ok := graphicsdriver.MotionLayerFromLoop(&p, now); ok {
+			t.Errorf("pulse loop with %s MinOpacity made a layer", name)
+		}
+		h := hop
+		h.HopPx = v
+		if _, ok := graphicsdriver.MotionLayerFromLoop(&h, now); ok {
+			t.Errorf("hop loop with %s HopPx made a layer", name)
+		}
+	}
+
+	// Verify all three valid loop kinds produce layers that satisfy ValidMotionLayers.
+	for name, lp := range map[string]graphicsdriver.NativeLoop{
+		"rotate": rotate,
+		"pulse":  pulse,
+		"hop":    hop,
+	} {
+		layer, ok := graphicsdriver.MotionLayerFromLoop(&lp, now)
+		if !ok {
+			t.Fatalf("%s loop failed unexpectedly", name)
+		}
+		if !graphicsdriver.ValidMotionLayers([]graphicsdriver.MotionLayer{layer}) {
+			t.Errorf("%s loop produced invalid MotionLayer: %+v", name, layer)
 		}
 	}
 }

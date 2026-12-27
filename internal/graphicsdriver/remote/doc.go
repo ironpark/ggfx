@@ -54,8 +54,12 @@
 //	8  DrawTriangles    dst id, 4 × source id, shader id, count u32, count × (rectangle, index
 //	                    count u32), index offset u32, 6 × blend u8 (source RGB, source alpha,
 //	                    destination RGB, destination alpha factors, RGB and alpha operations),
-//	                    internal uniform version u64, user uniform version u64, uniforms
-//	                    (uint32 array)
+//	                    uniform flags u8 (bit 0: reuse previous draw's internal uniform block,
+//	                    bit 1: reuse previous draw's user uniform block; other bits must be 0),
+//	                    internal uniform version u64, user uniform version u64, and unless both
+//	                    uniform flags are set, uniforms (uint32 array of the non-reused blocks
+//	                    in order: internal block if bit 0 is clear, then user block if bit 1 is
+//	                    clear)
 //	9  Present          surface id, screen id, count u32, count × rectangle: what changed; a count
 //	                    of 0xffffffff is all of the screen
 //	10 DisposeSurface   surface id

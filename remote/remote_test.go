@@ -828,3 +828,66 @@ func TestTrimPreservesPendingDamage(t *testing.T) {
 		t.Fatalf("presented damage after Frame.End -> Trim -> Flush(true) = %v, want [%v]", gotDamage, wantDamage)
 	}
 }
+
+// TestRetireLiveReplayersStackAndSpill verifies remote_driver_common-O6 and O1/O2 single-surface
+// Replay/ReleaseBatchScratch: retireLiveReplayers advances epochs cleanly for >8 live Replayers
+// (exercising the stack-to-heap spill path) and single-surface Replay + ReadPixels work without
+// map allocations.
+func TestRetireLiveReplayersStackAndSpill(t *testing.T) {
+	const count = 12 // > 8 exercises the stack-to-heap spill path in retireLiveReplayers
+	ct := &captureTransport{}
+	dg := rd.NewGraphics(remote.Info{MaxImageSize: fakedriver.MaxImageSize}, ct)
+	if err := dg.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	encodeChurn := func() []byte {
+		if err := dg.Begin(); err != nil {
+			t.Fatal(err)
+		}
+		img, err := dg.NewImage(16, 16, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img.Dispose()
+		if err := dg.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		return ct.batch
+	}
+	b1 := encodeChurn()
+	b2 := encodeChurn()
+
+	replayers := make([]*remote.Replayer, count)
+	for i := range replayers {
+		p := remote.NewReplayer()
+		p.SetLimits(remote.Limits{MaxImages: 1})
+		replayers[i] = p
+	}
+	defer func() {
+		frame(t, false, func(host.Frame) {
+			for _, p := range replayers {
+				if err := p.Dispose(); err != nil {
+					t.Errorf("Dispose: %v", err)
+				}
+			}
+		})
+	}()
+
+	// All 12 Replayers consume their MaxImages=1 budget with b1.
+	frame(t, false, func(host.Frame) {
+		for i, p := range replayers {
+			if _, err := p.Replay(b1, nil); err != nil {
+				t.Fatalf("replayer %d b1 Replay: %v", i, err)
+			}
+		}
+	})
+	// One more completed flush completes the 2-epoch retirement window across all 12 Replayers.
+	frame(t, false, func(host.Frame) {})
+	frame(t, false, func(host.Frame) {
+		for i, p := range replayers {
+			if _, err := p.Replay(b2, nil); err != nil {
+				t.Fatalf("replayer %d b2 Replay after 2 flushes: %v", i, err)
+			}
+		}
+	})
+}

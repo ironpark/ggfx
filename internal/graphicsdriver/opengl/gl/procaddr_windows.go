@@ -15,7 +15,7 @@
 package gl
 
 import (
-	"fmt"
+	"runtime"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -36,18 +36,19 @@ func (c *defaultContext) getProcAddress(namea string) (uintptr, error) {
 		return 0, err
 	}
 
-	r, _, err := procWglGetProcAddress.Call(uintptr(unsafe.Pointer(cname)))
-	// wglGetProcAddress may return 0, 1, 2, 3, or -1 on failure (e.g. for OpenGL 1.1 core functions).
-	if r != 0 && r != 1 && r != 2 && r != 3 && r != ^uintptr(0) {
-		return r, nil
-	}
-	if err != nil && err != windows.ERROR_SUCCESS && err != windows.ERROR_PROC_NOT_FOUND {
-		return 0, fmt.Errorf("gl: wglGetProcAddress failed for %s: %w", namea, err)
-	}
-
-	p := opengl32.NewProc(namea)
-	if err := p.Find(); err != nil {
-		return 0, err
-	}
-	return p.Addr(), nil
+	return resolveWGLProcAddress(
+		procWglGetProcAddress.Find,
+		func() (uintptr, error) {
+			r, _, callErr := procWglGetProcAddress.Call(uintptr(unsafe.Pointer(cname)))
+			runtime.KeepAlive(cname)
+			return r, callErr
+		},
+		func() (uintptr, error) {
+			p := opengl32.NewProc(namea)
+			if err := p.Find(); err != nil {
+				return 0, err
+			}
+			return p.Addr(), nil
+		},
+	)
 }

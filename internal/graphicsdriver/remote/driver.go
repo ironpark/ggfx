@@ -95,6 +95,19 @@ type Graphics struct {
 	needResendVerts    bool
 	savedVerts         []byte
 	savedIdxs          []byte
+
+	// Render-thread scratch slices reused by snapshotSurfaces and finishBatch to avoid per-frame
+	// allocations. Pointer slots in surfScratch are cleared after every use.
+	surfScratch   []*Surface
+	screenScratch []ScreenDesc
+
+	// Per-batch uniform deduplication state (wire Version 3); reset in reset() on every batch
+	// boundary (End, flushSplit, ReadPixels, discardBatch) while persisting across
+	// FlushModeIntermediate within the same wire batch.
+	lastInternalVer   uint64
+	lastInternalDstID uint32
+	lastUserVer       uint64
+	lastUserShaderID  uint32
 }
 
 var _ graphicsdriver.Graphics = (*Graphics)(nil)
@@ -113,6 +126,10 @@ func NewGraphics(info Info, t Transport) *Graphics {
 
 // reset starts the next batch, its header to be written when it is shipped.
 func (g *Graphics) reset() {
+	g.lastInternalVer = 0
+	g.lastInternalDstID = 0
+	g.lastUserVer = 0
+	g.lastUserShaderID = 0
 	const minRetainedBatch = 64 * 1024
 	limit := max(g.batchUse.Max(), minRetainedBatch)
 	if cap(g.e.b) > recent.ShrinkFactor*limit {
@@ -125,13 +142,25 @@ func (g *Graphics) reset() {
 
 func (g *Graphics) snapshotSurfaces() []*Surface {
 	g.surfacesM.Lock()
-	surfs := make([]*Surface, 0, len(g.surfaces))
+	surfs := g.surfScratch[:0]
 	for _, s := range g.surfaces {
 		surfs = append(surfs, s)
 	}
 	g.surfacesM.Unlock()
-	slices.SortFunc(surfs, func(a, b *Surface) int { return cmp.Compare(a.id, b.id) })
+	if len(surfs) > 1 {
+		slices.SortFunc(surfs, func(a, b *Surface) int { return cmp.Compare(a.id, b.id) })
+	}
+	g.surfScratch = surfs
 	return surfs
+}
+
+func (g *Graphics) clearSurfScratch() {
+	clear(g.surfScratch)
+	if cap(g.surfScratch) > 64 {
+		g.surfScratch = nil
+	} else {
+		g.surfScratch = g.surfScratch[:0]
+	}
 }
 
 // lostErr returns the latched transport failure, or nil. It returns a nil error interface, not a
@@ -153,13 +182,23 @@ func (g *Graphics) lose(op string, err error) error {
 	return g.lost
 }
 
+const maxRetainedSplitVertBytes = 64 * 1024
+
 func (g *Graphics) clearVerts() {
 	g.hasVerts = false
 	g.needResendVerts = false
 	g.vertStart, g.vertEnd = 0, 0
 	g.idxStart, g.idxEnd = 0, 0
-	g.savedVerts = g.savedVerts[:0]
-	g.savedIdxs = g.savedIdxs[:0]
+	if cap(g.savedVerts) > maxRetainedSplitVertBytes {
+		g.savedVerts = nil
+	} else {
+		g.savedVerts = g.savedVerts[:0]
+	}
+	if cap(g.savedIdxs) > maxRetainedSplitVertBytes {
+		g.savedIdxs = nil
+	} else {
+		g.savedIdxs = g.savedIdxs[:0]
+	}
 }
 
 func (g *Graphics) snapshotVertsForSplit() {
@@ -176,20 +215,21 @@ func (g *Graphics) snapshotVertsForSplit() {
 func (g *Graphics) discardBatch() {
 	g.clearVerts()
 	g.reset()
-	for _, s := range g.snapshotSurfaces() {
+	surfs := g.snapshotSurfaces()
+	for _, s := range surfs {
 		s.touchedInBatch = false
 		s.damageM.Lock()
 		s.resetDamageLocked()
 		s.damageM.Unlock()
 	}
+	g.clearSurfScratch()
 }
 
 // finishBatch writes the fixed header, appends the screen trailer for every surface referenced in
 // this batch, resets touchedInBatch flags, and returns the finalized batch bytes. The caller must
 // call g.reset() immediately after shipping the returned slice.
-func (g *Graphics) finishBatch() []byte {
-	surfs := g.snapshotSurfaces()
-	var screens []ScreenDesc
+func (g *Graphics) finishBatch(surfs []*Surface) []byte {
+	screens := g.screenScratch[:0]
 	for _, s := range surfs {
 		if s.touchedInBatch && s.screen != nil {
 			screens = append(screens, ScreenDesc{
@@ -203,6 +243,11 @@ func (g *Graphics) finishBatch() []byte {
 	}
 	writeHeader(g.e.b)
 	g.e.b = appendTrailer(g.e.b, screens)
+	if cap(screens) > 64 {
+		g.screenScratch = nil
+	} else {
+		g.screenScratch = screens[:0]
+	}
 	return g.e.b
 }
 
@@ -213,15 +258,19 @@ func (g *Graphics) flushSplit() error {
 	if err := g.lostErr(); err != nil {
 		return err
 	}
+	surfs := g.snapshotSurfaces()
 	if len(g.e.b) <= HeaderSize {
-		for _, s := range g.snapshotSurfaces() {
+		for _, s := range surfs {
 			s.touchedInBatch = false
 		}
+		g.clearSurfScratch()
 		return nil
 	}
 	g.snapshotVertsForSplit()
 	g.batchUse.ObserveNow(len(g.e.b))
-	err := g.t.Send(g.finishBatch(), false)
+	batch := g.finishBatch(surfs)
+	g.clearSurfScratch()
+	err := g.t.Send(batch, false)
 	g.reset()
 	if err != nil {
 		return g.lose("Send", err)
@@ -270,13 +319,17 @@ func (g *Graphics) Trim() error {
 		g.savedVerts = nil
 		g.savedIdxs = nil
 	}
-	for _, s := range g.snapshotSurfaces() {
+	surfs := g.snapshotSurfaces()
+	for _, s := range surfs {
 		s.damageM.Lock()
 		if len(s.damage) == 0 && cap(s.damage) > 0 {
 			s.damage = nil
 		}
 		s.damageM.Unlock()
 	}
+	g.clearSurfScratch()
+	g.surfScratch = nil
+	g.screenScratch = nil
 	return nil
 }
 
@@ -286,6 +339,12 @@ func (g *Graphics) Close() error {
 	g.clearVerts()
 	g.savedVerts = nil
 	g.savedIdxs = nil
+	g.surfScratch = nil
+	g.screenScratch = nil
+	g.lastInternalVer = 0
+	g.lastInternalDstID = 0
+	g.lastUserVer = 0
+	g.lastUserShaderID = 0
 	g.surfacesM.Lock()
 	surfs := make([]*Surface, 0, len(g.surfaces))
 	for _, s := range g.surfaces {
@@ -357,17 +416,32 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 			s.drawn = false
 			s.touchedInBatch = true
 		}
-		s.resetDamageLocked()
+		if mode == graphicsdriver.FlushModePresent {
+			s.resetDamageLocked()
+		} else if s.screen != nil && s.drawn {
+			// FlushModeEndFrame leaves unpresented screen draws in s.screen for a later present.
+			// Keep accumulated partial damage so subsequent frames union with it, and promote an
+			// unpresented full-screen update (pendingKept or no SetDamage) to damageAll so a later
+			// frame's partial SetDamage cannot narrow it. When !s.drawn, do not reset damage here
+			// because Flush(false) can run FlushModeEndFrame asynchronously after the app goroutine
+			// has already recorded the next frame's damage.
+			if !s.damageAll && (s.pendingKept || !s.damaged) {
+				s.setDamageAllLocked()
+			}
+		}
 		s.damageM.Unlock()
 	}
 	if !anyPresent && len(g.e.b) == HeaderSize {
 		for _, s := range surfs {
 			s.touchedInBatch = false
 		}
+		g.clearSurfScratch()
 		return nil
 	}
 	g.batchUse.ObserveNow(len(g.e.b))
-	err := g.t.Send(g.finishBatch(), anyPresent)
+	batch := g.finishBatch(surfs)
+	g.clearSurfScratch()
+	err := g.t.Send(batch, anyPresent)
 	g.reset()
 	if err != nil {
 		return g.lose("Send", err)
@@ -383,6 +457,17 @@ func (s *Surface) resetDamageLocked() {
 	}
 	s.damaged = false
 	s.damageAll = false
+	s.pendingKept = false
+}
+
+func (s *Surface) setDamageAllLocked() {
+	if cap(s.damage) > 64 {
+		s.damage = nil
+	} else {
+		s.damage = s.damage[:0]
+	}
+	s.damaged = false
+	s.damageAll = true
 	s.pendingKept = false
 }
 
@@ -406,6 +491,12 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 func (g *Graphics) NewImage(width, height int, format graphicsdriver.PixelFormat) (graphicsdriver.Image, error) {
 	if err := g.lostErr(); err != nil {
 		return nil, err
+	}
+	if width < 1 || height < 1 || width > g.info.MaxImageSize || height > g.info.MaxImageSize {
+		return nil, fmt.Errorf("remote: image size %dx%d out of range [1, %d]", width, height, g.info.MaxImageSize)
+	}
+	if !g.SupportsPixelFormat(format) {
+		return nil, fmt.Errorf("remote: unsupported pixel format %s", format)
 	}
 	i := &Image{g: g, id: g.newID(), width: width, height: height, format: format}
 	g.e.u8(opNewImage)
@@ -498,10 +589,29 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 		d.surface.drawn = true
 		d.surface.touchedInBatch = true
 	}
+	shID := sh.(*Shader).id
+	var uFlags uint8
+	if len(uniforms) >= graphics.PreservedUniformDwordCount {
+		if versions.Internal != 0 && g.lastInternalVer == versions.Internal && g.lastInternalDstID == d.id {
+			uFlags |= drawUniformReuseInternal
+		}
+		if versions.User != 0 && g.lastUserVer == versions.User && g.lastUserShaderID == shID {
+			uFlags |= drawUniformReuseUser
+		}
+	}
 	nRegions := len(dstRegions)
 	const headerLen = 1 + 4 + 4*graphics.ShaderSrcImageCount + 4 + 4
-	fixedLen := headerLen + 20*nRegions + 26
-	g.e.b = slices.Grow(g.e.b, fixedLen+7+4*len(uniforms))
+	fixedLen := headerLen + 20*nRegions + 27
+	var uniformBytes int
+	switch uFlags {
+	case 0:
+		uniformBytes = 7 + 4*len(uniforms)
+	case drawUniformReuseInternal:
+		uniformBytes = 7 + 4*(len(uniforms)-graphics.PreservedUniformDwordCount)
+	case drawUniformReuseUser:
+		uniformBytes = 7 + 4*graphics.PreservedUniformDwordCount
+	}
+	g.e.b = slices.Grow(g.e.b, fixedLen+uniformBytes)
 
 	start := len(g.e.b)
 	b := g.e.b[start : start+fixedLen]
@@ -512,7 +622,7 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 		binary.LittleEndian.PutUint32(b[p:], idOf(s))
 		p += 4
 	}
-	binary.LittleEndian.PutUint32(b[p:], sh.(*Shader).id)
+	binary.LittleEndian.PutUint32(b[p:], shID)
 	binary.LittleEndian.PutUint32(b[p+4:], uint32(nRegions))
 	p += 8
 	for _, r := range dstRegions {
@@ -530,10 +640,36 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 	b[p+7] = uint8(blend.BlendFactorDestinationAlpha)
 	b[p+8] = uint8(blend.BlendOperationRGB)
 	b[p+9] = uint8(blend.BlendOperationAlpha)
-	binary.LittleEndian.PutUint64(b[p+10:], versions.Internal)
-	binary.LittleEndian.PutUint64(b[p+18:], versions.User)
+	b[p+10] = uFlags
+	binary.LittleEndian.PutUint64(b[p+11:], versions.Internal)
+	binary.LittleEndian.PutUint64(b[p+19:], versions.User)
 	g.e.b = g.e.b[:start+fixedLen]
-	g.e.u32s(uniforms)
+	switch uFlags {
+	case 0:
+		g.e.u32s(uniforms)
+	case drawUniformReuseInternal:
+		g.e.u32s(uniforms[graphics.PreservedUniformDwordCount:])
+	case drawUniformReuseUser:
+		g.e.u32s(uniforms[:graphics.PreservedUniformDwordCount])
+	case drawUniformKnownFlags:
+		// Both blocks reused; omit uniform array.
+	}
+	if len(uniforms) >= graphics.PreservedUniformDwordCount {
+		if versions.Internal != 0 {
+			g.lastInternalVer = versions.Internal
+			g.lastInternalDstID = d.id
+		} else {
+			g.lastInternalVer = 0
+			g.lastInternalDstID = 0
+		}
+		if versions.User != 0 {
+			g.lastUserVer = versions.User
+			g.lastUserShaderID = shID
+		} else {
+			g.lastUserVer = 0
+			g.lastUserShaderID = 0
+		}
+	}
 	return nil
 }
 
@@ -566,6 +702,9 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	if err := g.lostErr(); err != nil {
 		return nil, err
 	}
+	if width < 1 || height < 1 || width > g.info.MaxImageSize || height > g.info.MaxImageSize {
+		return nil, fmt.Errorf("remote: screen size %dx%d out of range [1, %d]", width, height, g.info.MaxImageSize)
+	}
 	if s.touchedInBatch {
 		if err := g.flushSplit(); err != nil {
 			return nil, err
@@ -577,10 +716,21 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	g.e.u32(i.id)
 	g.e.u32(uint32(width))
 	g.e.u32(uint32(height))
+	replacing := s.createdOnWire
 	s.screen = i
 	s.drawn = false
 	s.createdOnWire = true
 	s.touchedInBatch = true
+	// Clear stale partial or empty damage recorded on a prior screen. When replacing an existing
+	// screen (resize/recreate), widen to damageAll so a coalesced partial SetDamage cannot narrow
+	// the first presentation of the replacement screen.
+	s.damageM.Lock()
+	if replacing {
+		s.setDamageAllLocked()
+	} else {
+		s.resetDamageLocked()
+	}
+	s.damageM.Unlock()
 	return i, nil
 }
 
@@ -663,9 +813,14 @@ type Image struct {
 	width, height int
 	format        graphicsdriver.PixelFormat
 	screen        bool
+	disposed      bool
 }
 
 func (i *Image) Dispose() {
+	if i.disposed {
+		return
+	}
+	i.disposed = true
 	g := i.g
 	if g.lost == nil && i.screen && i.surface != nil && i.surface.touchedInBatch {
 		_ = g.flushSplit()
@@ -716,7 +871,11 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		regions[k], dsts[k] = a.Region, a.Pixels
 	}
 	g.snapshotVertsForSplit()
-	err := g.t.ReadPixels(g.finishBatch(), i.id, regions, dsts)
+	g.batchUse.ObserveNow(len(g.e.b))
+	surfs := g.snapshotSurfaces()
+	batch := g.finishBatch(surfs)
+	g.clearSurfScratch()
+	err := g.t.ReadPixels(batch, i.id, regions, dsts)
 	g.reset()
 	if err != nil {
 		return g.lose("ReadPixels", err)
@@ -730,11 +889,16 @@ func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
 
 // Shader is a shader of the app's, compiled again on the viewer's side.
 type Shader struct {
-	g  *Graphics
-	id uint32
+	g        *Graphics
+	id       uint32
+	disposed bool
 }
 
 func (s *Shader) Dispose() {
+	if s.disposed {
+		return
+	}
+	s.disposed = true
 	g := s.g
 	if g.lost != nil {
 		return

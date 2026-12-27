@@ -29,6 +29,7 @@ import (
 
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 	"github.com/ironpark/ggfx/internal/shader"
 )
 
@@ -197,12 +198,14 @@ type pipelineKey struct {
 }
 
 type replayedShader struct {
-	shader       graphicsdriver.Shader
-	program      *shader.Program
-	seq          uint64
-	sourceBytes  int
-	usedTextures uint8
-	pipelines    map[pipelineKey]struct{}
+	shader          graphicsdriver.Shader
+	program         *shader.Program
+	seq             uint64
+	sourceBytes     int
+	usedTextures    uint8
+	hasLastPipeline bool
+	lastPipeline    pipelineKey
+	pipelines       map[pipelineKey]struct{}
 }
 
 // retiredCharges holds resource charges from disposed resources and staged uploads accumulated
@@ -262,6 +265,24 @@ type Replayer struct {
 	regions     []graphicsdriver.DstRegion
 	retargetBuf []uint32
 	pixelsArgs  []graphicsdriver.PixelsArgs
+
+	// Reusable per-batch multi-surface scratch map (cleared before ReplayBatch returns).
+	batchSurfaces map[uint32]batchSurface
+
+	// Bump-allocated index scratch arena for opSetVertices. Slices are disjoint within a batch
+	// (an overflow allocates a fresh backing slice so earlier pinned slices remain intact) and
+	// released via ReleaseBatchScratch after the viewer's Begin..End batch completes.
+	indexArena          []uint32
+	indexArenaUse       recent.Peak
+	indexArenaBatchUsed int
+
+	// Per-batch cached raw (pre-retarget) uniform blocks for wire Version 3 deduplication.
+	// Reset at the start of every ReplayBatch and in Dispose.
+	hasLastInternalUniform bool
+	hasLastUserUniform     bool
+	lastInternalUniform    [graphics.PreservedUniformDwordCount]uint32
+	lastUserUniform        []uint32
+	uniformScratch         []uint32
 }
 
 // NewReplayer returns the replayer of a new app with DefaultLimits.
@@ -402,16 +423,21 @@ func (r *Replayer) CheckScreens(b *Batch, maxImageSize int) error {
 	defer r.mu.Unlock()
 
 	budget := r.limits.MaxPixels - r.livePixels - r.pendingPixels()
+	// Subtract all existing charges for surfaces named in screens first so multi-surface
+	// resizes are checked independently of SurfaceID order (e.g., surface 1 growing while
+	// surface 2 shrinks).
 	projected := r.totalScreenPixels
+	for _, sd := range screens {
+		if existing := r.surfaces[sd.SurfaceID]; existing != nil {
+			projected -= existing.screenPixels
+		}
+	}
 	for _, sd := range screens {
 		px, err := r.screenBackingPixels(sd.Width, sd.Height, maxImageSize)
 		if err != nil {
 			return err
 		}
-		if existing := r.surfaces[sd.SurfaceID]; existing != nil {
-			projected -= existing.screenPixels
-		}
-		if px > budget-projected {
+		if projected > budget || px > budget-projected {
 			return fmt.Errorf("remote: screen of %dx%d exceeds live pixel limit (%d)", sd.Width, sd.Height, r.limits.MaxPixels)
 		}
 		projected += px
@@ -535,6 +561,26 @@ func validateShaderGlobals(p *shader.Program) (uint8, error) {
 	return mask, nil
 }
 
+const minIndexArena = 4096 // 16 KiB of uint32 indices
+
+// ReleaseBatchScratch resets and optionally resizes r's per-batch index scratch arena after the
+// viewer's graphics command batch (Begin..End) has completed and unpinned all index slices.
+func (r *Replayer) ReleaseBatchScratch() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	used := r.indexArenaBatchUsed
+	r.indexArenaBatchUsed = 0
+	if cap(r.indexArena) == 0 && used == 0 {
+		return
+	}
+	want := r.indexArenaUse.Capacity(cap(r.indexArena), used, minIndexArena)
+	if want != cap(r.indexArena) {
+		r.indexArena = make([]uint32, 0, want)
+	} else {
+		r.indexArena = r.indexArena[:0]
+	}
+}
+
 // Replay runs a single-surface batch on g. It returns ErrMultiSurface if batch references more
 // than one surface.
 func (r *Replayer) Replay(g graphicsdriver.Graphics, batch []byte, target *Target) (Result, error) {
@@ -546,11 +592,12 @@ func (r *Replayer) Replay(g graphicsdriver.Graphics, batch []byte, target *Targe
 	if len(screens) > 1 {
 		return Result{}, ErrMultiSurface
 	}
-	var targets map[uint32]*Target
-	if len(screens) == 1 && target != nil {
-		targets = map[uint32]*Target{screens[0].SurfaceID: target}
+	var singleID uint32
+	if len(screens) == 1 {
+		singleID = screens[0].SurfaceID
 	}
-	mr, err := r.ReplayBatch(g, &b, targets)
+	var presentBuf [1]SurfacePresent
+	mr, err := r.replayBatch(g, &b, singleID, target, nil, presentBuf[:0])
 	res := Result{Draws: mr.Draws}
 	if len(mr.Presents) > 0 {
 		p := mr.Presents[len(mr.Presents)-1]
@@ -560,13 +607,115 @@ func (r *Replayer) Replay(g graphicsdriver.Graphics, batch []byte, target *Targe
 	return res, err
 }
 
-// replayCtx carries per-ReplayMulti batch state across opcode execution.
+// batchSurface consolidates all per-batch tracking for one surface inside ReplayBatch.
+type batchSurface struct {
+	target        *Target
+	header        ScreenDesc
+	targetPixels  int64
+	hasHeader     bool
+	newScreenSeen bool
+	referenced    bool
+}
+
+// replayCtx carries per-ReplayBatch surface state with a zero-map fast path for 0/1 surfaces
+// and a Replayer-owned reusable map for multi-surface batches.
 type replayCtx struct {
-	targets               map[uint32]*Target
-	headerBySurface       map[uint32]ScreenDesc
-	targetPixelsBySurface map[uint32]int64
-	newScreenSeen         map[uint32]struct{}
-	referencedSurfaces    map[uint32]struct{}
+	singleID uint32
+	single   batchSurface
+	multi    map[uint32]batchSurface
+	owner    *Replayer
+}
+
+func (c *replayCtx) ensureMulti() map[uint32]batchSurface {
+	if c.multi != nil {
+		return c.multi
+	}
+	if c.owner.batchSurfaces == nil {
+		c.owner.batchSurfaces = make(map[uint32]batchSurface, 4)
+	}
+	c.multi = c.owner.batchSurfaces
+	if c.singleID != 0 {
+		c.multi[c.singleID] = c.single
+	}
+	return c.multi
+}
+
+func (c *replayCtx) targetOf(surfaceID uint32) *Target {
+	if c.multi == nil {
+		if surfaceID == c.singleID {
+			return c.single.target
+		}
+		return nil
+	}
+	return c.multi[surfaceID].target
+}
+
+func (c *replayCtx) headerOf(surfaceID uint32) (ScreenDesc, int64, bool) {
+	if c.multi == nil {
+		if surfaceID == c.singleID && c.single.hasHeader {
+			return c.single.header, c.single.targetPixels, true
+		}
+		return ScreenDesc{}, 0, false
+	}
+	bs, ok := c.multi[surfaceID]
+	if !ok || !bs.hasHeader {
+		return ScreenDesc{}, 0, false
+	}
+	return bs.header, bs.targetPixels, true
+}
+
+func (c *replayCtx) hasNewScreenSeen(surfaceID uint32) bool {
+	if c.multi == nil {
+		return surfaceID == c.singleID && c.single.newScreenSeen
+	}
+	return c.multi[surfaceID].newScreenSeen
+}
+
+func (c *replayCtx) markNewScreenAndReferenced(surfaceID uint32) {
+	if c.multi == nil {
+		if c.singleID == 0 {
+			c.singleID = surfaceID
+		}
+		if c.singleID == surfaceID {
+			c.single.newScreenSeen = true
+			c.single.referenced = true
+			return
+		}
+	}
+	m := c.ensureMulti()
+	bs := m[surfaceID]
+	bs.newScreenSeen = true
+	bs.referenced = true
+	m[surfaceID] = bs
+}
+
+func (c *replayCtx) markReferenced(surfaceID uint32) {
+	if c.multi == nil {
+		if c.singleID == 0 {
+			c.singleID = surfaceID
+		}
+		if c.singleID == surfaceID {
+			c.single.referenced = true
+			return
+		}
+	}
+	m := c.ensureMulti()
+	bs := m[surfaceID]
+	bs.referenced = true
+	m[surfaceID] = bs
+}
+
+func (c *replayCtx) unmarkReferenced(surfaceID uint32) {
+	if c.multi == nil {
+		if c.singleID == surfaceID {
+			c.single.referenced = false
+		}
+		return
+	}
+	if bs, ok := c.multi[surfaceID]; ok {
+		bs.referenced = false
+		c.multi[surfaceID] = bs
+	}
 }
 
 // ReplayMulti parses batch and runs it on g as ReplayBatch does.
@@ -578,16 +727,45 @@ func (r *Replayer) ReplayMulti(g graphicsdriver.Graphics, batch []byte, targets 
 	return r.ReplayBatch(g, &b, targets)
 }
 
+// ReplayBatchSingle runs a 0- or 1-surface parsed Batch on g against target without allocating a
+// targets map. It returns ErrMultiSurface if b references more than one surface.
+func (r *Replayer) ReplayBatchSingle(g graphicsdriver.Graphics, b *Batch, target *Target) (MultiResult, error) {
+	screens := b.Screens()
+	if len(screens) > 1 {
+		return MultiResult{}, ErrMultiSurface
+	}
+	var singleID uint32
+	if len(screens) == 1 {
+		singleID = screens[0].SurfaceID
+	}
+	return r.replayBatch(g, b, singleID, target, nil, nil)
+}
+
 // ReplayBatch runs b on g, targeting the images in targets keyed by SurfaceID. targets may be
 // nil or empty when the batch references no screens. A batch that fails a check returns an error:
 // the operations before it have run, and the app's state on this side is then unreliable.
-func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[uint32]*Target) (res MultiResult, err error) {
+func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[uint32]*Target) (MultiResult, error) {
+	screens := b.Screens()
+	if len(screens) == 1 {
+		sid := screens[0].SurfaceID
+		return r.replayBatch(g, b, sid, targets[sid], nil, nil)
+	}
+	return r.replayBatch(g, b, 0, nil, targets, nil)
+}
+
+func (r *Replayer) replayBatch(g graphicsdriver.Graphics, b *Batch, singleID uint32, singleTarget *Target, targets map[uint32]*Target, presentsBuf []SurfacePresent) (res MultiResult, err error) {
 	if b.ops == nil {
 		return MultiResult{}, errors.New("remote: the batch was not parsed")
 	}
+	res.Presents = presentsBuf
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	var ctx replayCtx
+	ctx.owner = r
 	defer func() {
+		if ctx.multi != nil {
+			clear(ctx.multi)
+		}
 		// The checks are meant to keep every call the driver gets valid; a panic past them is
 		// still the app's input, which must not take the viewer down.
 		if e := recover(); e != nil {
@@ -596,17 +774,11 @@ func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[
 	}()
 	screens := b.Screens()
 	maxSize := g.MaxImageSize()
-	ctx := &replayCtx{
-		targets:               make(map[uint32]*Target, len(screens)),
-		headerBySurface:       make(map[uint32]ScreenDesc, len(screens)),
-		targetPixelsBySurface: make(map[uint32]int64, len(screens)),
-		newScreenSeen:         make(map[uint32]struct{}, len(screens)),
-		referencedSurfaces:    make(map[uint32]struct{}, len(screens)),
-	}
 	budget := r.limits.MaxPixels - r.livePixels - r.pendingPixels()
 	projectedExisting := r.totalScreenPixels
-	for _, sd := range screens {
-		target := targets[sd.SurfaceID]
+	if len(screens) == 1 {
+		sd := screens[0]
+		target := singleTarget
 		if target == nil || target.Image == nil || target.Width != sd.Width || target.Height != sd.Height {
 			return MultiResult{}, fmt.Errorf("remote: the batch draws to surface %d screen of %dx%d, which the target is not", sd.SurfaceID, sd.Width, sd.Height)
 		}
@@ -621,39 +793,91 @@ func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[
 		if !ok || targetPixels > budget {
 			return MultiResult{}, fmt.Errorf("remote: screen target of %dx%d (%dx%d physical) exceeds live pixel limit (%d)", target.Width, target.Height, target.InternalWidth, target.InternalHeight, r.limits.MaxPixels)
 		}
-		ctx.targets[sd.SurfaceID] = target
-		ctx.headerBySurface[sd.SurfaceID] = sd
-		ctx.targetPixelsBySurface[sd.SurfaceID] = targetPixels
+		ctx.singleID = sd.SurfaceID
+		ctx.single = batchSurface{
+			target:       target,
+			header:       sd,
+			targetPixels: targetPixels,
+			hasHeader:    true,
+		}
 		if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
 			if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
 				projectedExisting -= surf.screenPixels
-				if targetPixels > budget-projectedExisting {
+				if projectedExisting > budget || targetPixels > budget-projectedExisting {
 					return MultiResult{}, fmt.Errorf("remote: screen target of %dx%d (%dx%d physical) exceeds live pixel limit (%d)", target.Width, target.Height, target.InternalWidth, target.InternalHeight, r.limits.MaxPixels)
 				}
-				projectedExisting += targetPixels
+				r.totalScreenPixels += targetPixels - surf.screenPixels
+				surf.screenPixels = targetPixels
+			}
+		}
+	} else if len(screens) > 1 {
+		m := ctx.ensureMulti()
+		for _, sd := range screens {
+			target := targets[sd.SurfaceID]
+			if target == nil || target.Image == nil || target.Width != sd.Width || target.Height != sd.Height {
+				return MultiResult{}, fmt.Errorf("remote: the batch draws to surface %d screen of %dx%d, which the target is not", sd.SurfaceID, sd.Width, sd.Height)
+			}
+			if sd.Width > maxSize || sd.Height > maxSize {
+				return MultiResult{}, fmt.Errorf("remote: screen of %dx%d exceeds max image size %d", sd.Width, sd.Height, maxSize)
+			}
+			if target.InternalWidth < target.Width || target.InternalHeight < target.Height ||
+				target.InternalWidth > maxSize || target.InternalHeight > maxSize {
+				return MultiResult{}, fmt.Errorf("remote: target internal size %dx%d is invalid for screen %dx%d (max %d)", target.InternalWidth, target.InternalHeight, target.Width, target.Height, maxSize)
+			}
+			targetPixels, ok := checkedMul64(int64(target.InternalWidth), int64(target.InternalHeight))
+			if !ok || targetPixels > budget {
+				return MultiResult{}, fmt.Errorf("remote: screen target of %dx%d (%dx%d physical) exceeds live pixel limit (%d)", target.Width, target.Height, target.InternalWidth, target.InternalHeight, r.limits.MaxPixels)
+			}
+			m[sd.SurfaceID] = batchSurface{
+				target:       target,
+				header:       sd,
+				targetPixels: targetPixels,
+				hasHeader:    true,
+			}
+			if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
+				if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
+					projectedExisting -= surf.screenPixels
+				}
+			}
+		}
+		// Validate continuing surfaces' updated physical target pixels in a second pass after all
+		// old continuing charges have been subtracted, making the budget check independent of
+		// SurfaceID order.
+		for _, sd := range screens {
+			if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
+				if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
+					bs := m[sd.SurfaceID]
+					if projectedExisting > budget || bs.targetPixels > budget-projectedExisting {
+						return MultiResult{}, fmt.Errorf("remote: screen target of %dx%d (%dx%d physical) exceeds live pixel limit (%d)", bs.target.Width, bs.target.Height, bs.target.InternalWidth, bs.target.InternalHeight, r.limits.MaxPixels)
+					}
+					projectedExisting += bs.targetPixels
+				}
+			}
+		}
+		// Commit actual target pixel charges for surfaces continuing with the exact same active
+		// ScreenID and dimensions. Untouched active surfaces and surfaces awaiting opNewScreenImage
+		// keep their existing charges until opDisposeImage / opDisposeSurface / opNewScreenImage.
+		for _, sd := range screens {
+			if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
+				if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
+					tpx := m[sd.SurfaceID].targetPixels
+					r.totalScreenPixels += tpx - surf.screenPixels
+					surf.screenPixels = tpx
+				}
 			}
 		}
 	}
-	// Commit actual target pixel charges for surfaces continuing with the exact same active
-	// ScreenID and dimensions. Untouched active surfaces and surfaces awaiting opNewScreenImage
-	// keep their existing charges until opDisposeImage / opDisposeSurface / opNewScreenImage.
-	for _, sd := range screens {
-		if surf := r.surfaces[sd.SurfaceID]; surf != nil && surf.activeScreenID == sd.ScreenID {
-			if sc := r.images[sd.ScreenID]; sc != nil && sc.screen && sc.surfaceID == sd.SurfaceID && sc.width == sd.Width && sc.height == sd.Height {
-				tpx := ctx.targetPixelsBySurface[sd.SurfaceID]
-				r.totalScreenPixels += tpx - surf.screenPixels
-				surf.screenPixels = tpx
-			}
-		}
-	}
-	// Reset vertex/index counts and uniform version state on each Replay: between replays the
-	// viewer may overwrite or clear the driver's buffers or resize targets.
+	// Reset vertex/index counts, uniform version state, and wire-v3 uniform dedup cache on each
+	// Replay: between replays the viewer may overwrite buffers or resize targets.
 	r.vertices, r.indices = 0, 0
 	r.lastInternalDriver, r.lastUserDriver = 0, 0
+	r.hasLastInternalUniform = false
+	r.hasLastUserUniform = false
+	r.lastUserUniform = r.lastUserUniform[:0]
 	d := &dec{b: b.ops, p: HeaderSize}
 	for d.more() {
 		op := d.u8()
-		if err := r.op(g, d, op, ctx, &res); err != nil {
+		if err := r.op(g, d, op, &ctx, &res); err != nil {
 			return res, err
 		}
 		if d.err != nil {
@@ -679,10 +903,18 @@ func (r *Replayer) ReplayBatch(g graphicsdriver.Graphics, b *Batch, targets map[
 			return res, fmt.Errorf("remote: batch trailer screen (%d, %dx%d) does not match active screen on surface %d", sd.ScreenID, sd.Width, sd.Height, sd.SurfaceID)
 		}
 	}
-	for surfaceID := range ctx.referencedSurfaces {
-		if surf := r.surfaces[surfaceID]; surf != nil && surf.activeScreenID != 0 {
-			if _, ok := ctx.headerBySurface[surfaceID]; !ok {
-				return res, fmt.Errorf("remote: batch referenced active surface %d missing from screen trailer", surfaceID)
+	if ctx.multi == nil {
+		if ctx.singleID != 0 && ctx.single.referenced && !ctx.single.hasHeader {
+			if surf := r.surfaces[ctx.singleID]; surf != nil && surf.activeScreenID != 0 {
+				return res, fmt.Errorf("remote: batch referenced active surface %d missing from screen trailer", ctx.singleID)
+			}
+		}
+	} else {
+		for surfaceID, bs := range ctx.multi {
+			if bs.referenced && !bs.hasHeader {
+				if surf := r.surfaces[surfaceID]; surf != nil && surf.activeScreenID != 0 {
+					return res, fmt.Errorf("remote: batch referenced active surface %d missing from screen trailer", surfaceID)
+				}
 			}
 		}
 	}
@@ -711,7 +943,7 @@ func (r *Replayer) image(id uint32) (*replayedImage, error) {
 }
 
 // driverImage returns i's image of the driver's: the surface's target for its active screen.
-func (r *Replayer) driverImage(id uint32, i *replayedImage, targets map[uint32]*Target) (graphicsdriver.Image, *Target, error) {
+func (r *Replayer) driverImage(id uint32, i *replayedImage, target *Target) (graphicsdriver.Image, *Target, error) {
 	if !i.screen {
 		return i.img, nil, nil
 	}
@@ -723,7 +955,6 @@ func (r *Replayer) driverImage(id uint32, i *replayedImage, targets map[uint32]*
 		}
 		return nil, nil, fmt.Errorf("remote: screen %d is not the active screen of surface %d (%d)", id, i.surfaceID, active)
 	}
-	target := targets[i.surfaceID]
 	if target == nil || target.Image == nil || target.Width != i.width || target.Height != i.height {
 		return nil, nil, fmt.Errorf("remote: surface %d screen of %dx%d has no target of its size", i.surfaceID, i.width, i.height)
 	}
@@ -766,20 +997,35 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 			return fmt.Errorf("remote: %d floats are not whole vertices", len(vertices))
 		}
 		n := uint32(len(vertices) / graphics.VertexFloatCount)
+		if len(indices) == 0 {
+			r.vertices, r.indices = int(n), 0
+			return nil
+		}
 		// The batch may be memory the app can still write, such as a shared mapping, so the
-		// indices are copied before they are checked: the driver gets exactly what was checked.
-		// The copy is the replay's own, not a reused buffer, as a driver may keep the slice until
-		// its batch is submitted (the native driver pins it).
-		owned := slices.Clone(indices)
-		for _, i := range owned {
-			if i >= n {
-				return fmt.Errorf("remote: index %d past %d vertices", i, n)
+		// indices are copied into a Replayer-owned arena slice before validation: the driver gets
+		// exactly what was checked. Bump-allocating disjoint slices within r.indexArena (and
+		// replacing the backing slice on overflow) keeps every earlier pinned slice valid until
+		// the viewer's batch ends and ReleaseBatchScratch runs.
+		if cap(r.indexArena)-len(r.indexArena) < len(indices) {
+			r.indexArena = make([]uint32, 0, max(len(indices), minIndexArena))
+		}
+		start := len(r.indexArena)
+		owned := r.indexArena[start : start+len(indices) : start+len(indices)]
+		r.indexArena = r.indexArena[:start+len(indices)]
+		r.indexArenaBatchUsed += len(indices)
+
+		const indexChunk = 4096 // 16 KiB chunks fit in L1 cache for copy+validate in one pass
+		for i := 0; i < len(indices); i += indexChunk {
+			end := min(i+indexChunk, len(indices))
+			chunk := owned[i:end]
+			copy(chunk, indices[i:end])
+			for _, idx := range chunk {
+				if idx >= n {
+					return fmt.Errorf("remote: index %d past %d vertices", idx, n)
+				}
 			}
 		}
 		r.vertices, r.indices = int(n), len(owned)
-		if len(owned) == 0 {
-			return nil
-		}
 		return g.SetVertices(vertices, owned)
 
 	case opNewImage:
@@ -827,7 +1073,7 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		if surfaceID == 0 {
 			return errors.New("remote: surface id 0")
 		}
-		if _, dup := ctx.newScreenSeen[surfaceID]; dup {
+		if ctx.hasNewScreenSeen(surfaceID) {
 			return fmt.Errorf("remote: duplicate opNewScreenImage for surface %d in one batch", surfaceID)
 		}
 		if err := r.newID(id); err != nil {
@@ -840,8 +1086,8 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 			return fmt.Errorf("remote: live image limit (%d) exceeded", r.limits.MaxImages)
 		}
 		var newPixels int64
-		if sd, ok := ctx.headerBySurface[surfaceID]; ok && sd.ScreenID == id && sd.Width == int(w) && sd.Height == int(h) {
-			newPixels = ctx.targetPixelsBySurface[surfaceID]
+		if sd, tpx, ok := ctx.headerOf(surfaceID); ok && sd.ScreenID == id && sd.Width == int(w) && sd.Height == int(h) {
+			newPixels = tpx
 		} else {
 			px, err := r.screenBackingPixels(int(w), int(h), g.MaxImageSize())
 			if err != nil {
@@ -868,8 +1114,7 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		surf.screenPixels = newPixels
 		surf.activeScreenID = id
 		r.images[id] = &replayedImage{width: int(w), height: int(h), screen: true, surfaceID: surfaceID}
-		ctx.newScreenSeen[surfaceID] = struct{}{}
-		ctx.referencedSurfaces[surfaceID] = struct{}{}
+		ctx.markNewScreenAndReferenced(surfaceID)
 		return nil
 
 	case opDisposeImage:
@@ -914,7 +1159,7 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		surf.screenPixels = 0
 		surf.activeScreenID = 0
 		delete(r.surfaces, surfaceID)
-		delete(ctx.referencedSurfaces, surfaceID)
+		ctx.unmarkReferenced(surfaceID)
 		res.Disposed = append(res.Disposed, surfaceID)
 		return nil
 
@@ -936,21 +1181,30 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		if int64(len(src)) > int64(r.limits.MaxShaderSourceBytes)-r.liveShaderBytes-r.pendingShaderBytes() {
 			return fmt.Errorf("remote: shader source byte limit (%d) exceeded", r.limits.MaxShaderSourceBytes)
 		}
-		p, usedTextures, err := compile(src, int(textures))
+		owned := bytes.Clone(src)
+		p, usedTextures, err := compileOwned(owned, int(textures))
 		if err != nil {
 			return err
 		}
-		s, err := g.NewShader(p.Descriptor())
+		desc := p.Descriptor()
+		if _, isRemote := g.(*Graphics); isRemote && desc.WGSL == nil {
+			// Nested remote-on-remote replay still needs the WGSL bytes for the downstream
+			// remote encoder without retaining Program.Source in the process-wide cache.
+			d := *desc
+			d.WGSL = owned
+			desc = &d
+		}
+		s, err := g.NewShader(desc)
 		if err != nil {
 			return err
 		}
 		r.nextShaderSeq++
-		r.liveShaderBytes += int64(len(src))
+		r.liveShaderBytes += int64(len(owned))
 		r.shaders[id] = &replayedShader{
 			shader:       s,
 			program:      p,
 			seq:          r.nextShaderSeq,
-			sourceBytes:  len(src),
+			sourceBytes:  len(owned),
 			usedTextures: usedTextures,
 		}
 		return nil
@@ -1056,10 +1310,10 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		if !i.screen || i.surfaceID != surfaceID {
 			return fmt.Errorf("remote: image %d presented for surface %d, which is not its screen", id, surfaceID)
 		}
-		if _, _, err := r.driverImage(id, i, ctx.targets); err != nil {
+		if _, _, err := r.driverImage(id, i, ctx.targetOf(surfaceID)); err != nil {
 			return err
 		}
-		ctx.referencedSurfaces[surfaceID] = struct{}{}
+		ctx.markReferenced(surfaceID)
 		var damage []image.Rectangle
 		if n != allDamaged {
 			if uint64(n)*16 > uint64(len(d.b)-d.p) {
@@ -1114,26 +1368,46 @@ func checkPixels(i *replayedImage, region image.Rectangle, n int) error {
 }
 
 func (r *Replayer) draw(g graphicsdriver.Graphics, d *dec, ctx *replayCtx, res *MultiResult) error {
-	dstID := d.u32()
-	var srcIDs [graphics.ShaderSrcImageCount]uint32
-	for k := range srcIDs {
-		srcIDs[k] = d.u32()
-	}
-	shaderID := d.u32()
-	n := d.count(20)
-	if d.err != nil {
+	// Batch fixed header decode: dstID + 4*srcID + shaderID + regionCount = 28 bytes.
+	const drawHeaderLen = 4 + 4*graphics.ShaderSrcImageCount + 4 + 4
+	if !d.need(drawHeaderLen) {
 		return d.err
 	}
+	hdr := d.b[d.p : d.p+drawHeaderLen]
+	d.p += drawHeaderLen
+	dstID := binary.LittleEndian.Uint32(hdr[0:])
+	var srcIDs [graphics.ShaderSrcImageCount]uint32
+	for k := range srcIDs {
+		srcIDs[k] = binary.LittleEndian.Uint32(hdr[4+4*k:])
+	}
+	shaderID := binary.LittleEndian.Uint32(hdr[20:])
+	nU32 := binary.LittleEndian.Uint32(hdr[24:])
+
+	// Validate combined length of regions (20*n) + trailing fixed fields (27 bytes:
+	// indexOffset u32 + 6 blend u8 + uniformFlags u8 + internalVer u64 + userVer u64)
+	// before allocating regions or decoding individual fields.
+	const drawTailFixed = 4 + 6 + 1 + 8 + 8
+	needBody := 20*uint64(nU32) + drawTailFixed
+	if needBody > uint64(len(d.b)-d.p) {
+		d.err = errShort
+		return d.err
+	}
+	n := int(nU32)
+
 	dst, err := r.image(dstID)
 	if err != nil {
 		return err
 	}
-	dstImg, dstTarget, err := r.driverImage(dstID, dst, ctx.targets)
+	var dstTargetIn *Target
+	if dst.screen {
+		dstTargetIn = ctx.targetOf(dst.surfaceID)
+	}
+	dstImg, dstTarget, err := r.driverImage(dstID, dst, dstTargetIn)
 	if err != nil {
 		return err
 	}
 	if dst.screen {
-		ctx.referencedSurfaces[dst.surfaceID] = struct{}{}
+		ctx.markReferenced(dst.surfaceID)
 	}
 	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
 	for k, id := range srcIDs {
@@ -1174,72 +1448,131 @@ func (r *Replayer) draw(g graphicsdriver.Graphics, d *dec, ctx *replayCtx, res *
 	regions := r.regions
 	if cap(regions) < n {
 		regions = make([]graphicsdriver.DstRegion, n)
+		if cap(regions) <= 256 {
+			r.regions = regions[:0]
+		}
 	} else {
 		regions = regions[:n]
 	}
-	defer func() {
-		if cap(regions) <= 256 {
-			r.regions = regions[:0]
-		} else {
-			r.regions = nil
-		}
-	}()
+
+	body := d.b[d.p : d.p+int(needBody)]
+	d.p += int(needBody)
+	p := 0
 	var indices uint64
 	for k := range regions {
-		reg := d.rect()
-		c := d.u32()
-		if d.err != nil {
-			return d.err
-		}
-		if reg.Min.X < bounds.Min.X || reg.Min.Y < bounds.Min.Y || reg.Max.X > bounds.Max.X || reg.Max.Y > bounds.Max.Y || reg.Min.X > reg.Max.X || reg.Min.Y > reg.Max.Y {
-			return fmt.Errorf("remote: a draw to %v, out of an image of %v", reg, bounds)
+		x0 := int(int32(binary.LittleEndian.Uint32(body[p:])))
+		y0 := int(int32(binary.LittleEndian.Uint32(body[p+4:])))
+		x1 := int(int32(binary.LittleEndian.Uint32(body[p+8:])))
+		y1 := int(int32(binary.LittleEndian.Uint32(body[p+12:])))
+		c := binary.LittleEndian.Uint32(body[p+16:])
+		p += 20
+		if x0 < bounds.Min.X || y0 < bounds.Min.Y || x1 > bounds.Max.X || y1 > bounds.Max.Y || x0 > x1 || y0 > y1 {
+			return fmt.Errorf("remote: a draw to %v, out of an image of %v", image.Rect(x0, y0, x1, y1), bounds)
 		}
 		indices += uint64(c)
 		if indices > uint64(r.indices) {
 			return fmt.Errorf("remote: a draw of more indices than the %d set", r.indices)
 		}
 		regions[k] = graphicsdriver.DstRegion{
-			Region:     reg,
+			Region:     image.Rectangle{Min: image.Pt(x0, y0), Max: image.Pt(x1, y1)},
 			IndexCount: int(c),
 		}
 	}
-	offset := uint64(d.u32())
-	var b [6]uint8
-	for k := range b {
-		b[k] = d.u8()
+	offset := uint64(binary.LittleEndian.Uint32(body[p:]))
+	b0, b1, b2, b3 := body[p+4], body[p+5], body[p+6], body[p+7]
+	b4, b5 := body[p+8], body[p+9]
+	uFlags := body[p+10]
+	internal := binary.LittleEndian.Uint64(body[p+11:])
+	user := binary.LittleEndian.Uint64(body[p+19:])
+
+	if uFlags&^drawUniformKnownFlags != 0 {
+		return fmt.Errorf("remote: unknown draw uniform flags %#x", uFlags)
 	}
-	internal, user := d.u64(), d.u64()
-	uniforms := d.u32s()
-	if d.err != nil {
-		return d.err
+	var wireUniforms []uint32
+	if uFlags != drawUniformKnownFlags {
+		wireUniforms = d.u32s()
+		if d.err != nil {
+			return d.err
+		}
 	}
 	if offset > uint64(r.indices)-indices {
 		return fmt.Errorf("remote: a draw from index %d past the %d set", offset, r.indices)
 	}
-	for k := range 4 {
-		if graphicsdriver.BlendFactor(b[k]) > graphicsdriver.BlendFactorSourceAlphaSaturated {
-			return fmt.Errorf("remote: blend factor %d", b[k])
-		}
+	if graphicsdriver.BlendFactor(b0) > graphicsdriver.BlendFactorSourceAlphaSaturated {
+		return fmt.Errorf("remote: blend factor %d", b0)
 	}
-	for k := 4; k < 6; k++ {
-		if graphicsdriver.BlendOperation(b[k]) > graphicsdriver.BlendOperationMax {
-			return fmt.Errorf("remote: blend operation %d", b[k])
-		}
+	if graphicsdriver.BlendFactor(b1) > graphicsdriver.BlendFactorSourceAlphaSaturated {
+		return fmt.Errorf("remote: blend factor %d", b1)
+	}
+	if graphicsdriver.BlendFactor(b2) > graphicsdriver.BlendFactorSourceAlphaSaturated {
+		return fmt.Errorf("remote: blend factor %d", b2)
+	}
+	if graphicsdriver.BlendFactor(b3) > graphicsdriver.BlendFactorSourceAlphaSaturated {
+		return fmt.Errorf("remote: blend factor %d", b3)
+	}
+	if graphicsdriver.BlendOperation(b4) > graphicsdriver.BlendOperationMax {
+		return fmt.Errorf("remote: blend operation %d", b4)
+	}
+	if graphicsdriver.BlendOperation(b5) > graphicsdriver.BlendOperationMax {
+		return fmt.Errorf("remote: blend operation %d", b5)
 	}
 	blend := graphicsdriver.Blend{
-		BlendFactorSourceRGB:        graphicsdriver.BlendFactor(b[0]),
-		BlendFactorSourceAlpha:      graphicsdriver.BlendFactor(b[1]),
-		BlendFactorDestinationRGB:   graphicsdriver.BlendFactor(b[2]),
-		BlendFactorDestinationAlpha: graphicsdriver.BlendFactor(b[3]),
-		BlendOperationRGB:           graphicsdriver.BlendOperation(b[4]),
-		BlendOperationAlpha:         graphicsdriver.BlendOperation(b[5]),
+		BlendFactorSourceRGB:        graphicsdriver.BlendFactor(b0),
+		BlendFactorSourceAlpha:      graphicsdriver.BlendFactor(b1),
+		BlendFactorDestinationRGB:   graphicsdriver.BlendFactor(b2),
+		BlendFactorDestinationAlpha: graphicsdriver.BlendFactor(b3),
+		BlendOperationRGB:           graphicsdriver.BlendOperation(b4),
+		BlendOperationAlpha:         graphicsdriver.BlendOperation(b5),
 	}
 	if internal == 0 || user == 0 {
 		return fmt.Errorf("remote: uniform versions %d, %d", internal, user)
 	}
-	if want := graphics.PreservedUniformDwordCount + sh.program.UniformDwordCount; len(uniforms) != want {
-		return fmt.Errorf("remote: %d dwords of uniforms for a shader of %d", len(uniforms), want)
+
+	reuseInternal := uFlags&drawUniformReuseInternal != 0
+	reuseUser := uFlags&drawUniformReuseUser != 0
+	if reuseInternal && !r.hasLastInternalUniform {
+		return errors.New("remote: draw reuses internal uniforms before any were sent in this batch")
 	}
+	if reuseUser && !r.hasLastUserUniform {
+		return errors.New("remote: draw reuses user uniforms before any were sent in this batch")
+	}
+	userDwords := sh.program.UniformDwordCount
+	if reuseUser && len(r.lastUserUniform) != userDwords {
+		return fmt.Errorf("remote: reused user uniforms have %d dwords for a shader of %d", len(r.lastUserUniform), userDwords)
+	}
+	wantWire := 0
+	if !reuseInternal {
+		wantWire += graphics.PreservedUniformDwordCount
+	}
+	if !reuseUser {
+		wantWire += userDwords
+	}
+	if len(wireUniforms) != wantWire {
+		return fmt.Errorf("remote: %d dwords of uniforms for a shader of %d", len(wireUniforms), wantWire)
+	}
+
+	// Copy newly sent blocks into Replayer-owned raw (pre-retarget) cache before short-circuiting
+	// zero-index draws so subsequent draws in the batch stay in sync with the encoder and never
+	// alias the shared-memory wire buffer or retargeted screen uniforms.
+	wirePos := 0
+	if !reuseInternal {
+		copy(r.lastInternalUniform[:], wireUniforms[:graphics.PreservedUniformDwordCount])
+		r.hasLastInternalUniform = true
+		wirePos = graphics.PreservedUniformDwordCount
+	}
+	if !reuseUser {
+		if cap(r.lastUserUniform) < userDwords {
+			r.lastUserUniform = make([]uint32, userDwords)
+		} else {
+			r.lastUserUniform = r.lastUserUniform[:userDwords]
+		}
+		copy(r.lastUserUniform, wireUniforms[wirePos:])
+		r.hasLastUserUniform = true
+		if cap(r.lastUserUniform) > 1024 && userDwords <= 256 {
+			r.lastUserUniform = slices.Clone(r.lastUserUniform)
+		}
+	}
+
 	if indices == 0 {
 		// Short-circuit a validated all-zero draw so drivers never receive a draw call without
 		// vertex/index buffers set.
@@ -1250,21 +1583,50 @@ func (r *Replayer) draw(g graphicsdriver.Graphics, d *dec, ctx *replayCtx, res *
 		dstFormat = graphicsdriver.PixelFormatRGBA8
 	}
 	pk := pipelineKey{blend: blend, format: dstFormat}
-	if _, ok := sh.pipelines[pk]; !ok {
-		if r.livePipelines+r.pendingPipelines() >= r.limits.MaxPipelines {
-			return fmt.Errorf("remote: pipeline limit (%d) exceeded", r.limits.MaxPipelines)
+	if !sh.hasLastPipeline || sh.lastPipeline != pk {
+		if _, ok := sh.pipelines[pk]; !ok {
+			if r.livePipelines+r.pendingPipelines() >= r.limits.MaxPipelines {
+				return fmt.Errorf("remote: pipeline limit (%d) exceeded", r.limits.MaxPipelines)
+			}
+			if sh.pipelines == nil {
+				sh.pipelines = map[pipelineKey]struct{}{}
+			}
+			sh.pipelines[pk] = struct{}{}
+			r.livePipelines++
 		}
-		if sh.pipelines == nil {
-			sh.pipelines = map[pipelineKey]struct{}{}
-		}
-		sh.pipelines[pk] = struct{}{}
-		r.livePipelines++
+		sh.lastPipeline = pk
+		sh.hasLastPipeline = true
 	}
-	// The uniforms are used in place unless they are rewritten for a screen.
+
+	totalDwords := graphics.PreservedUniformDwordCount + userDwords
+	var uniforms []uint32
 	var surfaceID uint32
 	if dst.screen {
 		surfaceID = dst.surfaceID
-		uniforms = r.retarget(uniforms, dstTarget)
+		if cap(r.retargetBuf) < totalDwords {
+			r.retargetBuf = make([]uint32, totalDwords)
+		}
+		u := r.retargetBuf[:totalDwords]
+		copy(u[:graphics.PreservedUniformDwordCount], r.lastInternalUniform[:])
+		copy(u[graphics.PreservedUniformDwordCount:], r.lastUserUniform)
+		r.applyRetarget(u, dstTarget)
+		uniforms = u
+		if cap(r.retargetBuf) > 1024 && totalDwords <= 256 {
+			r.retargetBuf = nil
+		}
+	} else if !reuseInternal && !reuseUser {
+		uniforms = wireUniforms
+	} else {
+		if cap(r.uniformScratch) < totalDwords {
+			r.uniformScratch = make([]uint32, totalDwords)
+		}
+		u := r.uniformScratch[:totalDwords]
+		copy(u[:graphics.PreservedUniformDwordCount], r.lastInternalUniform[:])
+		copy(u[graphics.PreservedUniformDwordCount:], r.lastUserUniform)
+		uniforms = u
+		if cap(r.uniformScratch) > 1024 && totalDwords <= 256 {
+			r.uniformScratch = nil
+		}
 	}
 	versions := graphicsdriver.UniformVersions{
 		Internal: r.internalVersion(internal, sh.seq, surfaceID),
@@ -1272,6 +1634,17 @@ func (r *Replayer) draw(g graphicsdriver.Graphics, d *dec, ctx *replayCtx, res *
 	}
 	res.Draws++
 	return g.DrawTriangles(dstImg, srcs, sh.shader, regions, int(offset), blend, graphicsdriver.RenderState{}, uniforms, versions)
+}
+
+// applyRetarget rewrites u's destination texture size and projection scale in place for target's
+// internal size, keeping the Y sign bit.
+func (r *Replayer) applyRetarget(u []uint32, target *Target) {
+	w, h := float32(target.InternalWidth), float32(target.InternalHeight)
+	u[graphics.DstTextureSizeUniformDwordIndex] = math.Float32bits(w)
+	u[graphics.DstTextureSizeUniformDwordIndex+1] = math.Float32bits(h)
+	p := u[graphics.ProjectionMatrixUniformDwordIndex:]
+	p[0] = math.Float32bits(2 / w)
+	p[5] = math.Float32bits(2/h) | p[5]&(1<<31)
 }
 
 // retarget returns a copy of uniforms written for a screen of the target's size rewritten for the
@@ -1288,31 +1661,25 @@ func (r *Replayer) retarget(uniforms []uint32, target *Target) []uint32 {
 		// Drop oversized scratch on subsequent smaller draws.
 		r.retargetBuf = nil
 	}
-	w, h := float32(target.InternalWidth), float32(target.InternalHeight)
-	u[graphics.DstTextureSizeUniformDwordIndex] = math.Float32bits(w)
-	u[graphics.DstTextureSizeUniformDwordIndex+1] = math.Float32bits(h)
-	p := u[graphics.ProjectionMatrixUniformDwordIndex:]
-	p[0] = math.Float32bits(2 / w)
-	p[5] = math.Float32bits(2/h) | p[5]&(1<<31)
+	r.applyRetarget(u, target)
 	return u
 }
 
 // ReadPixels reads regions of the app's image id into dsts for a single-surface caller.
 func (r *Replayer) ReadPixels(id uint32, regions []image.Rectangle, dsts [][]byte, target *Target) error {
-	var targets map[uint32]*Target
-	if target != nil {
-		r.mu.Lock()
-		i := r.images[id]
-		var sid uint32
-		if i != nil && i.screen {
-			sid = i.surfaceID
-		}
-		r.mu.Unlock()
-		if sid != 0 {
-			targets = map[uint32]*Target{sid: target}
-		}
-	}
-	return r.ReadPixelsMulti(id, regions, dsts, targets)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readPixelsLocked(id, regions, dsts, 0, target, nil)
+}
+
+// ReadPixelsSingle reads regions of the app's image id into dsts against a single declared
+// surface target without allocating a targets map. When id names a screen image, its surface must
+// match surfaceID (when surfaceID != 0); otherwise the call fails rather than aliasing another
+// surface's target.
+func (r *Replayer) ReadPixelsSingle(id uint32, regions []image.Rectangle, dsts [][]byte, surfaceID uint32, target *Target) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readPixelsLocked(id, regions, dsts, surfaceID, target, nil)
 }
 
 // ReadPixelsMulti reads regions of the app's image id into dsts. It is called after the batch that
@@ -1320,11 +1687,25 @@ func (r *Replayer) ReadPixels(id uint32, regions []image.Rectangle, dsts [][]byt
 func (r *Replayer) ReadPixelsMulti(id uint32, regions []image.Rectangle, dsts [][]byte, targets map[uint32]*Target) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.readPixelsLocked(id, regions, dsts, 0, nil, targets)
+}
+
+func (r *Replayer) readPixelsLocked(id uint32, regions []image.Rectangle, dsts [][]byte, singleSurfaceID uint32, singleTarget *Target, targets map[uint32]*Target) error {
 	i, err := r.image(id)
 	if err != nil {
 		return err
 	}
-	img, _, err := r.driverImage(id, i, targets)
+	var target *Target
+	if i.screen {
+		if singleTarget != nil {
+			if singleSurfaceID == 0 || i.surfaceID == singleSurfaceID {
+				target = singleTarget
+			}
+		} else if targets != nil {
+			target = targets[i.surfaceID]
+		}
+	}
+	img, _, err := r.driverImage(id, i, target)
 	if err != nil {
 		return err
 	}
@@ -1439,29 +1820,123 @@ func (r *Replayer) Dispose() {
 	r.lastInternalDriver, r.lastUserDriver = 0, 0
 	r.lastInternalSurface = 0
 	r.vertices, r.indices = 0, 0
+	r.batchSurfaces = nil
+	r.indexArena = nil
+	r.indexArenaUse = recent.Peak{}
+	r.indexArenaBatchUsed = 0
+	r.hasLastInternalUniform = false
+	r.hasLastUserUniform = false
+	r.lastUserUniform = nil
+	r.uniformScratch = nil
+	r.retargetBuf = nil
+	r.regions = nil
+	r.pixelsArgs = nil
 }
 
 type cachedProgram struct {
+	key          [32]byte
 	program      *shader.Program
 	usedTextures uint8
+	bytes        int
+	prev, next   *cachedProgram
 }
 
 // programs caches the programs compiled from the sources apps sent, so that an app's restart
 // skips the parse and the validation of its shaders. The compiled programs are immutable.
+// Eviction uses a bounded LRU list constrained by both entry count and estimated memory bytes.
 var (
-	programsM sync.Mutex
-	programs  = map[[32]byte]cachedProgram{}
+	programsM    sync.Mutex
+	programs     = map[[32]byte]*cachedProgram{}
+	programHead  *cachedProgram // most recently used
+	programTail  *cachedProgram // least recently used
+	programBytes int
 )
 
-// maxPrograms bounds the cache, which a viewer running app after app would otherwise grow.
-const maxPrograms = 512
+const (
+	// maxPrograms bounds the cache entry count across apps.
+	maxPrograms = 512
+	// maxCachedProgramSource skips global caching for oversized shader sources so a single
+	// untrusted app cannot bloat the process-wide cache past Replayer.Dispose.
+	maxCachedProgramSource = 64 << 10
+	// maxCachedProgramEntryBytes caps the estimated source/IR cost of any single cached entry.
+	maxCachedProgramEntryBytes = 256 << 10
+	// maxCachedProgramBytes bounds the total estimated source/IR bytes across all cached programs.
+	maxCachedProgramBytes = 4 << 20
+)
 
-func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, err error) {
+func programCacheBytes(srcLen int, p *shader.Program) int {
+	irBytes := 0
+	if p != nil && p.Module != nil {
+		m := p.Module
+		irBytes = len(m.Types)*64 +
+			len(m.Constants)*48 +
+			len(m.GlobalVariables)*96 +
+			len(m.Functions)*128 +
+			len(m.EntryPoints)*128
+		for i := range m.Functions {
+			fn := &m.Functions[i]
+			irBytes += len(fn.Expressions)*64 + len(fn.Body)*48 + len(fn.LocalVars)*64
+		}
+		for i := range m.EntryPoints {
+			fn := &m.EntryPoints[i].Function
+			irBytes += len(fn.Expressions)*64 + len(fn.Body)*48 + len(fn.LocalVars)*64
+		}
+	}
+	return max(srcLen, irBytes, 1)
+}
+
+func unlinkProgramLocked(e *cachedProgram) {
+	if e.prev != nil {
+		e.prev.next = e.next
+	} else if programHead == e {
+		programHead = e.next
+	}
+	if e.next != nil {
+		e.next.prev = e.prev
+	} else if programTail == e {
+		programTail = e.prev
+	}
+	e.prev = nil
+	e.next = nil
+}
+
+func pushFrontProgramLocked(e *cachedProgram) {
+	e.prev = nil
+	e.next = programHead
+	if programHead != nil {
+		programHead.prev = e
+	} else {
+		programTail = e
+	}
+	programHead = e
+}
+
+func moveToFrontProgramLocked(e *cachedProgram) {
+	if programHead == e {
+		return
+	}
+	unlinkProgramLocked(e)
+	pushFrontProgramLocked(e)
+}
+
+func evictTailProgramLocked() {
+	tail := programTail
+	if tail == nil {
+		return
+	}
+	unlinkProgramLocked(tail)
+	delete(programs, tail.key)
+	programBytes -= tail.bytes
+}
+
+func compile(src []byte, textures int) (*shader.Program, uint8, error) {
 	// Snapshot src into an owned slice before hashing or compiling: under a shared-memory
 	// transport, src aliases the mutable batch buffer, and an untrusted app could otherwise
 	// mutate it between hashing and WGSL compilation (TOCTOU cache poisoning across apps).
-	owned := bytes.Clone(src)
+	return compileOwned(bytes.Clone(src), textures)
+}
 
+func compileOwned(owned []byte, textures int) (p *shader.Program, usedTextures uint8, err error) {
 	h := sha256.New()
 	var n [4]byte
 	binary.LittleEndian.PutUint32(n[:], uint32(textures))
@@ -1472,6 +1947,7 @@ func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, e
 
 	programsM.Lock()
 	if cp, ok := programs[k]; ok {
+		moveToFrontProgramLocked(cp)
 		programsM.Unlock()
 		return cp.program, cp.usedTextures, nil
 	}
@@ -1492,16 +1968,33 @@ func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, e
 	if err != nil {
 		return nil, 0, err
 	}
+	cost := programCacheBytes(len(owned), p)
+	// Drop the WGSL source copy before Descriptor() is ever called: viewer backends translate
+	// p.Module directly and never re-encode WGSL.
+	p.Source = nil
+
+	if len(owned) > maxCachedProgramSource || cost > maxCachedProgramEntryBytes {
+		return p, usedTextures, nil
+	}
 
 	programsM.Lock()
 	if cached, ok := programs[k]; ok {
+		moveToFrontProgramLocked(cached)
 		programsM.Unlock()
 		return cached.program, cached.usedTextures, nil
 	}
-	if len(programs) >= maxPrograms {
-		clear(programs)
+	for programTail != nil && (len(programs) >= maxPrograms || programBytes+cost > maxCachedProgramBytes) {
+		evictTailProgramLocked()
 	}
-	programs[k] = cachedProgram{program: p, usedTextures: usedTextures}
+	entry := &cachedProgram{
+		key:          k,
+		program:      p,
+		usedTextures: usedTextures,
+		bytes:        cost,
+	}
+	programs[k] = entry
+	pushFrontProgramLocked(entry)
+	programBytes += cost
 	programsM.Unlock()
 	return p, usedTextures, nil
 }

@@ -25,7 +25,18 @@ import (
 )
 
 // Version is the version of the wire format the package doc describes.
-const Version = 2
+const Version = 3
+
+// Uniform deduplication flags encoded in opDrawTriangles (wire Version 3+).
+const (
+	// drawUniformReuseInternal omits the internal uniform block from opDrawTriangles,
+	// reusing the previous draw's raw (pre-retarget) internal block within the same batch.
+	drawUniformReuseInternal uint8 = 1 << 0
+	// drawUniformReuseUser omits the user uniform block from opDrawTriangles,
+	// reusing the previous draw's user block within the same batch.
+	drawUniformReuseUser  uint8 = 1 << 1
+	drawUniformKnownFlags       = drawUniformReuseInternal | drawUniformReuseUser
+)
 
 // The operations of a batch.
 const (
@@ -160,7 +171,9 @@ const MaxSurfaces = 1024
 // trailer is neither read again nor read differently between the checks and the replay. A Batch
 // refers to the bytes it was parsed from, which must not change until it is replayed.
 type Batch struct {
-	screens []ScreenDesc
+	single    [1]ScreenDesc // inline storage when the trailer lists exactly 1 surface
+	hasSingle bool
+	screens   []ScreenDesc
 	// ops is the batch up to the end of its operations, header included; nil for a zero Batch.
 	ops []byte
 }
@@ -168,7 +181,12 @@ type Batch struct {
 // Screens returns the surfaces the batch references, sorted strictly ascending by SurfaceID,
 // with their active screen as of the end of the batch. The slice is the Batch's own: callers must
 // not modify it.
-func (b *Batch) Screens() []ScreenDesc { return b.screens }
+func (b *Batch) Screens() []ScreenDesc {
+	if b.hasSingle {
+		return b.single[:]
+	}
+	return b.screens
+}
 
 // ParseBatch validates batch's fixed header and end-of-batch screen trailer, returning the parsed
 // batch, whose screens are sorted strictly ascending by SurfaceID. It returns a *VersionError for
@@ -209,10 +227,36 @@ func ParseBatch(batch []byte) (Batch, error) {
 	if count == 0 {
 		return Batch{ops: batch[:opsEnd:opsEnd]}, nil
 	}
+	if count == 1 {
+		off := opsEnd
+		surfaceID := binary.LittleEndian.Uint32(batch[off:])
+		screenID := binary.LittleEndian.Uint32(batch[off+4:])
+		w := int(binary.LittleEndian.Uint32(batch[off+8:]))
+		h := int(binary.LittleEndian.Uint32(batch[off+12:]))
+		if surfaceID == 0 {
+			return Batch{}, fmt.Errorf("remote: invalid or unsorted surface id %d in screen trailer", surfaceID)
+		}
+		if screenID == 0 || w <= 0 || h <= 0 || w > math.MaxInt32 || h > math.MaxInt32 {
+			return Batch{}, fmt.Errorf("remote: invalid screen in the batch's trailer: surface %d, screen %d, %dx%d", surfaceID, screenID, w, h)
+		}
+		return Batch{
+			single: [1]ScreenDesc{{
+				SurfaceID: surfaceID,
+				ScreenID:  screenID,
+				Width:     w,
+				Height:    h,
+			}},
+			hasSingle: true,
+			ops:       batch[:opsEnd:opsEnd],
+		}, nil
+	}
 	screens := make([]ScreenDesc, count)
-	// Surface ids are sorted, which makes them unique; screen ids are not, so a set catches a
-	// screen id two surfaces both claim.
-	screenIDs := make(map[uint32]struct{}, count)
+	// Surface ids are sorted, which makes them unique; screen ids are not, so catch duplicates
+	// with a linear scan for small trailers and a map for larger ones.
+	var screenIDs map[uint32]struct{}
+	if count > 8 {
+		screenIDs = make(map[uint32]struct{}, count)
+	}
 	var prevSurface uint32
 	for i := range screens {
 		off := opsEnd + i*screenHeaderSize
@@ -226,10 +270,18 @@ func ParseBatch(batch []byte) (Batch, error) {
 		if screenID == 0 || w <= 0 || h <= 0 || w > math.MaxInt32 || h > math.MaxInt32 {
 			return Batch{}, fmt.Errorf("remote: invalid screen in the batch's trailer: surface %d, screen %d, %dx%d", surfaceID, screenID, w, h)
 		}
-		if _, dup := screenIDs[screenID]; dup {
-			return Batch{}, fmt.Errorf("remote: duplicate screen id %d in screen trailer", screenID)
+		if screenIDs != nil {
+			if _, dup := screenIDs[screenID]; dup {
+				return Batch{}, fmt.Errorf("remote: duplicate screen id %d in screen trailer", screenID)
+			}
+			screenIDs[screenID] = struct{}{}
+		} else {
+			for j := range i {
+				if screens[j].ScreenID == screenID {
+					return Batch{}, fmt.Errorf("remote: duplicate screen id %d in screen trailer", screenID)
+				}
+			}
 		}
-		screenIDs[screenID] = struct{}{}
 		prevSurface = surfaceID
 		screens[i] = ScreenDesc{
 			SurfaceID: surfaceID,
@@ -306,7 +358,7 @@ func (e *enc) u32s(v []uint32) {
 	e.bytes(unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), 4*len(v)))
 }
 
-// writeHeader writes the fixed v2 batch header into dst[:HeaderSize] without allocating.
+// writeHeader writes the fixed batch header into dst[:HeaderSize] without allocating.
 func writeHeader(dst []byte) {
 	_ = dst[HeaderSize-1]
 	copy(dst[:4], batchMagic)
@@ -314,7 +366,7 @@ func writeHeader(dst []byte) {
 	clear(dst[6:HeaderSize])
 }
 
-// appendTrailer appends the v2 screen trailer to dst and returns the extended slice.
+// appendTrailer appends the screen trailer to dst and returns the extended slice.
 func appendTrailer(dst []byte, screens []ScreenDesc) []byte {
 	dst = slices.Grow(dst, len(screens)*screenHeaderSize+trailerFooterSize)
 	for _, s := range screens {
@@ -328,13 +380,13 @@ func appendTrailer(dst []byte, screens []ScreenDesc) []byte {
 	return dst
 }
 
-// startBatch writes the fixed v2 header into e.b.
+// startBatch writes the fixed batch header into e.b.
 func (e *enc) startBatch() {
 	e.b = slices.Grow(e.b[:0], HeaderSize)[:HeaderSize]
 	writeHeader(e.b)
 }
 
-// finishBatch appends the v2 screen trailer for screens to e.b.
+// finishBatch appends the screen trailer for screens to e.b.
 func (e *enc) finishBatch(screens ...ScreenDesc) {
 	e.b = appendTrailer(e.b, screens)
 }

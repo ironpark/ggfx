@@ -33,3 +33,15 @@ func TrimTmpArrayBuffer(c Context) {
 func CloseTmpArrayBuffer(c Context) {
 	c.(*defaultContext).Close()
 }
+
+// TrackedObjectCount returns the total number of tracked WebGL object IDs across all tables.
+func TrackedObjectCount(c Context) int {
+	dc := c.(*defaultContext)
+	return len(dc.buffers.idToValue) +
+		len(dc.framebuffers.idToValue) +
+		len(dc.programs.idToValue) +
+		len(dc.shaders.idToValue) +
+		len(dc.syncs.idToValue) +
+		len(dc.textures.idToValue) +
+		len(dc.vertexArrays.idToValue)
+}

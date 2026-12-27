@@ -33,6 +33,7 @@ import (
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/remote/fakedriver"
+	"github.com/ironpark/ggfx/internal/recent"
 	"github.com/ironpark/ggfx/internal/shader"
 )
 
@@ -573,6 +574,7 @@ func encodeTestShaderAndDraw(t *testing.T, e *enc, withSetup bool, region image.
 	e.u8(uint8(b.BlendFactorDestinationAlpha))
 	e.u8(uint8(b.BlendOperationRGB))
 	e.u8(uint8(b.BlendOperationAlpha))
+	e.u8(0) // uniform flags
 	e.u64(1)
 	e.u64(1)
 	e.u32s(uniformsFor(src, screenW, screenH, 1))
@@ -674,6 +676,7 @@ func BenchmarkReplaySetVertices(b *testing.B) {
 		if _, err := r.ReplayMulti(noopDriver{}, e.b, nil); err != nil {
 			b.Fatal(err)
 		}
+		r.ReleaseBatchScratch()
 	}
 }
 
@@ -768,6 +771,7 @@ func TestReplayBindsEmptyTextureForUnboundShaderSlot(t *testing.T) {
 	e.u8(uint8(b.BlendFactorDestinationAlpha))
 	e.u8(uint8(b.BlendOperationRGB))
 	e.u8(uint8(b.BlendOperationAlpha))
+	e.u8(0) // uniform flags
 	e.u64(1)
 	e.u64(1)
 	e.u32s(uniformsFor(prog, screenW, screenH, 1))
@@ -908,6 +912,7 @@ fn fragment(v: Vertex) -> vec4f { return v.color * u.Tint; }
 		e.u8(uint8(b.BlendFactorDestinationAlpha))
 		e.u8(uint8(b.BlendOperationRGB))
 		e.u8(uint8(b.BlendOperationAlpha))
+		e.u8(0) // uniform flags
 		e.u64(intVer)
 		e.u64(userVer)
 		e.u32s(uniformsFor(p, screenW, screenH, 1))
@@ -1296,6 +1301,7 @@ func TestReplayResourceLimits(t *testing.T) {
 			b.u8(uint8(blend.BlendFactorDestinationAlpha))
 			b.u8(uint8(blend.BlendOperationRGB))
 			b.u8(uint8(blend.BlendOperationAlpha))
+			b.u8(0)  // uniform flags
 			b.u64(1) // internal version
 			b.u64(1) // user version
 			b.u32s(uniformsFor(pUser, 16, 16, 1))
@@ -2455,10 +2461,17 @@ fn fragment(v: Vertex) -> vec4f { return v.color; }
 	if used != 0 {
 		t.Fatalf("usedTextures = %d, want 0", used)
 	}
-	// Mutating the caller's slice (e.g., shared-memory batch buffer) must not affect the cached Program.
+	if p.Source != nil {
+		t.Fatalf("viewer-compiled Program.Source retained %d bytes, want nil", len(p.Source))
+	}
+	if desc := p.Descriptor(); desc.WGSL != nil {
+		t.Fatalf("viewer-compiled Descriptor().WGSL retained %d bytes, want nil", len(desc.WGSL))
+	}
+	// Mutating the caller's slice (e.g., shared-memory batch buffer) must not affect the cached
+	// Program or prevent translation from its compacted IR.
 	src[0] = 'X'
-	if string(p.Source) != srcText {
-		t.Fatalf("p.Source mutated after caller modified src buffer")
+	if _, err := p.FragmentStage(graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguageMSL}); err != nil {
+		t.Fatalf("FragmentStage translation failed after caller mutated src buffer: %v", err)
 	}
 
 	// Verify cache hit returns the exact same program and usedTextures for the original bytes.
@@ -2491,6 +2504,1230 @@ fn fragment(v: Vertex) -> vec4f { return v.color * extra; }
 	if cached {
 		t.Fatal("rejected shader was inserted into global programs cache")
 	}
+}
+
+// TestEndFramePreservesUnpresentedDamage verifies remote_driver_common-B2:
+// FlushModeEndFrame preserves accumulated partial damage when unpresented screen draws remain,
+// promotes unpresented full-screen draws (no SetDamage or pendingKept) to damageAll, never
+// clobbers concurrently recorded damage from an offscreen-only frame, and is race-safe.
+func TestEndFramePreservesUnpresentedDamage(t *testing.T) {
+	rec := &recorder{}
+	g := NewGraphics(testInfo, rec)
+	s, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	surf := s.(*Surface)
+	screen, err := s.NewScreenImage(screenW, screenH)
+	if err != nil {
+		t.Fatal(err)
+	}
+	offscreen, err := g.NewImage(32, 32, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := shader.Compile([]byte(userShader), graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(user.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs, is := quads(1)
+	drawTo := func(dst graphicsdriver.Image, w, h int) {
+		t.Helper()
+		if err := g.SetVertices(vs, is); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.DrawTriangles(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh,
+			[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+			graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniformsFor(user, w, h, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Prime initial present so subsequent frames are steady-state kept frames.
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Frame 1 draws with SetDamage([r1]) and ends with FlushModeEndFrame; Frame 2 calls
+	// Kept() + SetDamage([r2]) and ends with FlushModePresent -> must emit [r1, r2].
+	r1 := image.Rect(0, 0, 12, 12)
+	r2 := image.Rect(30, 30, 50, 50)
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{r1})
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{r2})
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 2: Frame 3 draws with no SetDamage (full-screen update) and ends with FlushModeEndFrame;
+	// Frame 4 calls Kept() + SetDamage([r3]) and ends with FlushModePresent -> must emit nil (allDamaged).
+	r3 := image.Rect(5, 5, 15, 15)
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{r3})
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 3: Frame 5 calls Kept() WITHOUT SetDamage (pendingKept) and ends with FlushModeEndFrame;
+	// Frame 6 calls Kept() + SetDamage([r4]) and ends with FlushModePresent -> must emit nil (allDamaged).
+	r4 := image.Rect(10, 10, 20, 20)
+	_ = surf.Kept()
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{r4})
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 4: Simulate async FlushModeEndFrame on an offscreen-only frame (!s.drawn) running AFTER
+	// the app goroutine has already recorded Frame 7's Kept() + SetDamage([r5]). Frame 7's damage
+	// must NOT be wiped by the offscreen FlushModeEndFrame.
+	r5 := image.Rect(60, 20, 80, 40)
+	drawTo(offscreen, 32, 32)
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{r5})
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	drawTo(screen, screenW, screenH)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Replay all batches and verify presented damages.
+	fake := fakedriver.New()
+	target := newTarget(fake)
+	r := NewReplayer()
+	defer r.Dispose()
+	var presents []Result
+	for _, b := range rec.batches {
+		res, err := r.Replay(fake, b, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Presented {
+			presents = append(presents, res)
+		}
+	}
+	if len(presents) != 5 {
+		t.Fatalf("got %d presents, want 5", len(presents))
+	}
+	if !slices.Equal(presents[1].Damage, []image.Rectangle{r1, r2}) {
+		t.Errorf("Case 1 (EndFrame r1 + Present r2): damage = %v, want [%v %v]", presents[1].Damage, r1, r2)
+	}
+	if presents[2].Damage != nil {
+		t.Errorf("Case 2 (EndFrame no SetDamage + Present r3): damage = %v, want nil (allDamaged)", presents[2].Damage)
+	}
+	if presents[3].Damage != nil {
+		t.Errorf("Case 3 (EndFrame pendingKept + Present r4): damage = %v, want nil (allDamaged)", presents[3].Damage)
+	}
+	if !slices.Equal(presents[4].Damage, []image.Rectangle{r5}) {
+		t.Errorf("Case 4 (async offscreen EndFrame vs next-frame SetDamage r5): damage = %v, want [%v]", presents[4].Damage, r5)
+	}
+
+	// Case 5: Concurrent Kept()/SetDamage() on an app goroutine while render thread alternates
+	// FlushModeEndFrame and FlushModePresent (verified under -race).
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = surf.Kept()
+				surf.SetDamage([]image.Rectangle{r1})
+				_ = surf.Kept()
+				surf.SetDamage(nil)
+			}
+		}
+	}()
+	for i := range 100 {
+		drawTo(screen, screenW, screenH)
+		mode := graphicsdriver.FlushModeEndFrame
+		if i%2 == 1 {
+			mode = graphicsdriver.FlushModePresent
+		}
+		if err := g.End(mode); err != nil {
+			close(done)
+			wg.Wait()
+			t.Fatal(err)
+		}
+	}
+	close(done)
+	wg.Wait()
+}
+
+// TestNewScreenImageResetsStaleDamage verifies remote_driver_common-B3:
+// creating a replacement screen image on resize widens/resets stale partial or empty damage
+// recorded on the previous screen so the resized screen presents full-screen damage.
+func TestNewScreenImageResetsStaleDamage(t *testing.T) {
+	rec := &recorder{}
+	g := NewGraphics(testInfo, rec)
+	s, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	surf := s.(*Surface)
+	user, err := shader.Compile([]byte(userShader), graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(user.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	vs, is := quads(1)
+	drawScreen := func(dst graphicsdriver.Image, w, h int) {
+		t.Helper()
+		if err := g.SetVertices(vs, is); err != nil {
+			t.Fatal(err)
+		}
+		if err := g.DrawTriangles(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh,
+			[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+			graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniformsFor(user, w, h, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Subcase 1: Stale partial damage recorded before FlushModeEndFrame, then resize without
+	// calling SetDamage -> resized screen must present allDamaged (nil).
+	sc1, err := s.NewScreenImage(64, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	surf.SetDamage([]image.Rectangle{image.Rect(0, 0, 8, 8)})
+	drawScreen(sc1, 64, 64)
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	sc1.Dispose()
+	sc2, err := s.NewScreenImage(96, 80)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawScreen(sc2, 96, 80)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 2: Stale empty non-nil damage slice recorded on sc2 before resize (coalesced without
+	// End), then resize to sc3 -> resized screen must present allDamaged (nil), not empty [].
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{})
+	drawScreen(sc2, 96, 80)
+	sc2.Dispose()
+	sc3, err := s.NewScreenImage(128, 96)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawScreen(sc3, 128, 96)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	// Subcase 3: Even if a coalesced frame calls Kept() + partial SetDamage after resize before
+	// the resized screen's first present, damageAll keeps the first present full-screen, and the
+	// subsequent frame on sc4 can once again use partial damage.
+	sc3.Dispose()
+	sc4, err := s.NewScreenImage(144, 112)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drawScreen(sc4, 144, 112)
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{image.Rect(2, 2, 12, 12)})
+	drawScreen(sc4, 144, 112)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+	// Next steady-state frame on sc4 gets its partial damage back.
+	wantNext := image.Rect(16, 16, 40, 40)
+	_ = surf.Kept()
+	surf.SetDamage([]image.Rectangle{wantNext})
+	drawScreen(sc4, 144, 112)
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := fakedriver.New()
+	r := NewReplayer()
+	defer r.Dispose()
+	var tgt *Target
+	defer func() {
+		if tgt != nil {
+			tgt.Image.Dispose()
+		}
+	}()
+	var presents []Result
+	for _, b := range rec.batches {
+		w, h, err := r.ScreenSize(b, fake.MaxImageSize())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if w > 0 && (tgt == nil || tgt.Width != w || tgt.Height != h) {
+			if tgt != nil {
+				tgt.Image.Dispose()
+			}
+			tgt = newTargetForSize(fake, w, h)
+		}
+		res, err := r.Replay(fake, b, tgt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Presented {
+			presents = append(presents, res)
+		}
+	}
+	if len(presents) != 4 {
+		t.Fatalf("got %d presents, want 4", len(presents))
+	}
+	for i := range 3 {
+		if presents[i].Damage != nil {
+			t.Errorf("resize present %d: damage = %#v, want nil (allDamaged)", i, presents[i].Damage)
+		}
+	}
+	if !slices.Equal(presents[3].Damage, []image.Rectangle{wantNext}) {
+		t.Errorf("post-resize steady-state present: damage = %v, want [%v]", presents[3].Damage, wantNext)
+	}
+}
+
+// TestProgramsCacheBoundsAndLRU verifies remote_driver_common-B4:
+// global programs cache enforces its byte bound, skips caching oversized shaders, performs
+// bounded LRU eviction instead of wholesale clear, and drops Program.Source.
+func TestProgramsCacheBoundsAndLRU(t *testing.T) {
+	programsM.Lock()
+	savedPrograms := programs
+	savedHead := programHead
+	savedTail := programTail
+	savedBytes := programBytes
+	programs = map[[32]byte]*cachedProgram{}
+	programHead = nil
+	programTail = nil
+	programBytes = 0
+	programsM.Unlock()
+	t.Cleanup(func() {
+		programsM.Lock()
+		programs = savedPrograms
+		programHead = savedHead
+		programTail = savedTail
+		programBytes = savedBytes
+		programsM.Unlock()
+	})
+
+	makeShader := func(tag string, padBytes int) []byte {
+		var buf bytes.Buffer
+		buf.WriteString("// ")
+		buf.WriteString(tag)
+		buf.WriteByte('\n')
+		if padBytes > 0 {
+			buf.WriteString("// ")
+			buf.Write(bytes.Repeat([]byte{'a'}, padBytes))
+			buf.WriteByte('\n')
+		}
+		buf.WriteString("fn fragment(v: Vertex) -> vec4f { return v.color; }\n")
+		return buf.Bytes()
+	}
+
+	// 1. Oversized shader (> maxCachedProgramSource) compiles, drops Source, and is NOT cached.
+	oversized := makeShader("oversized", maxCachedProgramSource+1024)
+	pBig1, _, err := compile(oversized, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatalf("compile oversized shader: %v", err)
+	}
+	if pBig1.Source != nil || pBig1.Descriptor().WGSL != nil {
+		t.Fatalf("oversized Program retained Source/WGSL")
+	}
+	pBig2, _, err := compile(oversized, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatalf("second compile oversized shader: %v", err)
+	}
+	if pBig1 == pBig2 {
+		t.Fatal("oversized shader was unexpectedly cached in global programs map")
+	}
+	programsM.Lock()
+	nAfterOversized, bytesAfterOversized := len(programs), programBytes
+	programsM.Unlock()
+	if nAfterOversized != 0 || bytesAfterOversized != 0 {
+		t.Fatalf("oversized shader polluted cache: len=%d bytes=%d", nAfterOversized, bytesAfterOversized)
+	}
+
+	// 2. Bounded byte budget + LRU eviction (no wholesale clear):
+	// Insert hot shader A (~48 KiB), then insert enough ~48 KiB shaders (> 4 MiB total) while
+	// periodically refreshing A so A remains MRU.
+	const pad = 48 << 10
+	hotSrc := makeShader("hot-A", pad)
+	pHot, _, err := compile(hotSrc, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatalf("compile hot shader: %v", err)
+	}
+	if pHot.Source != nil {
+		t.Fatalf("cached Program.Source retained %d bytes, want nil", len(pHot.Source))
+	}
+
+	cold0Src := makeShader("cold-0", pad)
+	pCold0, _, err := compile(cold0Src, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatalf("compile cold-0: %v", err)
+	}
+
+	// Total ~48 KiB * 100 ≈ 4.8 MiB > maxCachedProgramBytes (4 MiB).
+	for i := 1; i <= 100; i++ {
+		if i%20 == 0 {
+			// Touch hot-A to refresh its LRU recency.
+			pCheck, _, err := compile(hotSrc, graphics.ShaderSrcImageCount)
+			if err != nil {
+				t.Fatalf("refresh hot-A at %d: %v", i, err)
+			}
+			if pCheck != pHot {
+				t.Fatalf("hot-A evicted despite periodic refresh at step %d", i)
+			}
+		}
+		src := makeShader(string([]byte{'c', byte('0' + i/10), byte('0' + i%10)}), pad)
+		if _, _, err := compile(src, graphics.ShaderSrcImageCount); err != nil {
+			t.Fatalf("compile cold-%d: %v", i, err)
+		}
+		programsM.Lock()
+		curBytes, curLen := programBytes, len(programs)
+		programsM.Unlock()
+		if curBytes > maxCachedProgramBytes {
+			t.Fatalf("step %d: programBytes %d exceeded budget %d", i, curBytes, maxCachedProgramBytes)
+		}
+		if curLen > maxPrograms {
+			t.Fatalf("step %d: len(programs) %d exceeded maxPrograms %d", i, curLen, maxPrograms)
+		}
+	}
+
+	// Verify hot-A survived (LRU kept it, no wholesale wipe), cache remained populated near budget,
+	// and cold-0 was evicted.
+	programsM.Lock()
+	finalLen, finalBytes := len(programs), programBytes
+	programsM.Unlock()
+	if finalLen < 50 {
+		t.Fatalf("cache was wholesale-wiped or under-utilized: len=%d, want >= 50", finalLen)
+	}
+	if finalBytes > maxCachedProgramBytes {
+		t.Fatalf("finalBytes %d exceeded budget %d", finalBytes, maxCachedProgramBytes)
+	}
+	pHotAfter, _, err := compile(hotSrc, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pHotAfter != pHot {
+		t.Fatal("hot-A did not survive LRU eviction")
+	}
+	pCold0After, _, err := compile(cold0Src, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pCold0After == pCold0 {
+		t.Fatal("cold-0 was not evicted despite exceeding byte budget")
+	}
+
+	// 3. Chained Replayer -> *remote.Graphics must still succeed when cached Program.Source == nil.
+	downstreamRec := &recorder{}
+	downstream := NewGraphics(testInfo, downstreamRec)
+	var batch enc
+	batch.startBatch()
+	batch.u8(opNewShader)
+	batch.u32(1)
+	batch.u32(graphics.ShaderSrcImageCount)
+	batch.bytes(hotSrc)
+	batch.finishBatch()
+	r := NewReplayer()
+	defer r.Dispose()
+	if _, err := r.ReplayMulti(downstream, batch.b, nil); err != nil {
+		t.Fatalf("nested Replay onto *remote.Graphics with nil Program.Source failed: %v", err)
+	}
+}
+
+// TestDisposeIdempotency verifies remote_driver_common-B6:
+// calling Image.Dispose() or Shader.Dispose() multiple times is a no-op after the first call and
+// does not emit duplicate wire ops or trigger spurious flushSplits.
+func TestDisposeIdempotency(t *testing.T) {
+	rec := &recorder{}
+	g := NewGraphics(testInfo, rec)
+	s, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen, err := s.NewScreenImage(32, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := g.NewImage(16, 16, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := shader.Compile([]byte(userShader), graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := g.NewShader(user.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	// Touch screen, then dispose screen twice (second must not emit opDisposeImage or flushSplit),
+	// plus dispose offscreen image twice and shader twice.
+	vs, is := quads(1)
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	if err := g.DrawTriangles(screen, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh,
+		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}, 0,
+		graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniformsFor(user, 32, 32, 1), graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+		t.Fatal(err)
+	}
+	batchesBefore := len(rec.batches)
+	screen.Dispose()
+	batchesAfterFirst := len(rec.batches)
+	if batchesAfterFirst != batchesBefore+1 {
+		t.Fatalf("first Dispose on touched screen split %d batches, want 1", batchesAfterFirst-batchesBefore)
+	}
+	// Create a new screen so s.touchedInBatch is true again, then call Dispose on the ALREADY
+	// disposed screen image: must not trigger flushSplit or emit duplicate opDisposeImage.
+	screen2, err := s.NewScreenImage(48, 48)
+	if err != nil {
+		t.Fatal(err)
+	}
+	screen.Dispose()
+	if len(rec.batches) != batchesAfterFirst {
+		t.Fatalf("second Dispose on already-disposed screen triggered spurious flushSplit")
+	}
+	img.Dispose()
+	img.Dispose()
+	sh.Dispose()
+	sh.Dispose()
+	screen2.Dispose()
+	screen2.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+
+	fake := fakedriver.New()
+	r := NewReplayer()
+	defer r.Dispose()
+	var tgt *Target
+	defer func() {
+		if tgt != nil {
+			tgt.Image.Dispose()
+		}
+	}()
+	for idx, b := range rec.batches {
+		w, h, err := r.ScreenSize(b, fake.MaxImageSize())
+		if err != nil {
+			t.Fatalf("batch %d ScreenSize: %v", idx, err)
+		}
+		if w > 0 && (tgt == nil || tgt.Width != w || tgt.Height != h) {
+			if tgt != nil {
+				tgt.Image.Dispose()
+			}
+			tgt = newTargetForSize(fake, w, h)
+		}
+		if _, err := r.Replay(fake, b, tgt); err != nil {
+			t.Fatalf("batch %d Replay failed after double Dispose: %v", idx, err)
+		}
+	}
+	if imgs, shs := r.Live(); imgs != 0 || shs != 0 {
+		t.Errorf("Live() after disposes = (%d, %d), want (0, 0)", imgs, shs)
+	}
+}
+
+// TestNewImageAndScreenValidation verifies remote_driver_common-B7:
+// invalid sizes or unsupported formats fail locally without mutating encoder/surface state or
+// poisoning the wire stream.
+func TestNewImageAndScreenValidation(t *testing.T) {
+	rec := &recorder{}
+	info := Info{MaxImageSize: 128, A8: false}
+	g := NewGraphics(info, rec)
+	s, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	surf := s.(*Surface)
+	sc, err := s.NewScreenImage(32, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encLenBefore := len(g.e.b)
+	nextBefore := g.next
+	batchesBefore := len(rec.batches)
+
+	// Invalid NewImage sizes and unsupported formats must fail cleanly.
+	for _, tc := range []struct {
+		name   string
+		w, h   int
+		format graphicsdriver.PixelFormat
+	}{
+		{"zero width", 0, 16, graphicsdriver.PixelFormatRGBA8},
+		{"negative height", 16, -1, graphicsdriver.PixelFormatRGBA8},
+		{"width over max", 129, 16, graphicsdriver.PixelFormatRGBA8},
+		{"height over max", 16, 129, graphicsdriver.PixelFormatRGBA8},
+		{"unsupported A8", 16, 16, graphicsdriver.PixelFormatA8},
+		{"unknown format", 16, 16, graphicsdriver.PixelFormat(99)},
+	} {
+		if _, err := g.NewImage(tc.w, tc.h, tc.format); err == nil {
+			t.Errorf("NewImage(%s) succeeded, want error", tc.name)
+		}
+	}
+
+	// Invalid NewScreenImage sizes must fail without flushSplit or mutating s.screen.
+	for _, tc := range []struct {
+		name string
+		w, h int
+	}{
+		{"zero width", 0, 32},
+		{"negative height", 32, -4},
+		{"width over max", 129, 32},
+		{"height over max", 32, 129},
+	} {
+		if _, err := s.NewScreenImage(tc.w, tc.h); err == nil {
+			t.Errorf("NewScreenImage(%s) succeeded, want error", tc.name)
+		}
+	}
+
+	if len(g.e.b) != encLenBefore || g.next != nextBefore || len(rec.batches) != batchesBefore {
+		t.Fatalf("failed validation mutated encoder state: len=%d (want %d), next=%d (want %d), batches=%d (want %d)",
+			len(g.e.b), encLenBefore, g.next, nextBefore, len(rec.batches), batchesBefore)
+	}
+	if surf.screen != sc {
+		t.Fatal("failed NewScreenImage overwrote active s.screen")
+	}
+
+	// Subsequent valid operations and End must replay cleanly without stream poisoning.
+	okImg, err := g.NewImage(128, 128, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatalf("valid NewImage after rejected calls failed: %v", err)
+	}
+	okImg.Dispose()
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	fake := fakedriver.New()
+	r := NewReplayer()
+	defer r.Dispose()
+	tgt := newTargetForSize(fake, 32, 32)
+	defer tgt.Image.Dispose()
+	for _, b := range rec.batches {
+		if _, err := r.Replay(fake, b, tgt); err != nil {
+			t.Fatalf("replay after local validation errors failed: %v", err)
+		}
+	}
+}
+
+// pinningIndicesDriver retains every indices slice passed to SetVertices without copying,
+// simulating zigdriver's runtime.Pinner pinning slices until batch End.
+type pinningIndicesDriver struct {
+	*fakedriver.Graphics
+	pinned [][]uint32
+}
+
+func (d *pinningIndicesDriver) SetVertices(vertices []float32, indices []uint32) error {
+	d.pinned = append(d.pinned, indices)
+	return d.Graphics.SetVertices(vertices, indices)
+}
+
+// TestIndexArenaReuseOverflowAndShrink verifies remote_driver_common-O1:
+// opSetVertices bump-allocates disjoint index slices across multiple calls (allocating a fresh
+// backing slice on overflow so earlier pinned slices remain untouched), validates large meshes
+// across multiple L1 chunks, achieves steady-state reuse after ReleaseBatchScratch, and shrinks
+// after a spike ages out of recent.Peak.
+func TestIndexArenaReuseOverflowAndShrink(t *testing.T) {
+	// 1. Two opSetVertices calls in one batch exceeding initial minIndexArena (4096 uint32s):
+	// first call = 3000 indices, second call = 3000 indices (overflows initial 4096 backing slice).
+	vs1, is1 := quads(500) // 3000 indices
+	vs2, is2 := quads(500) // 3000 indices, distinct pattern
+	for i := range is2 {
+		is2[i] = uint32(len(vs2)/graphics.VertexFloatCount-1) - is2[i]
+	}
+	var batch enc
+	batch.startBatch()
+	batch.u8(opSetVertices)
+	batch.f32s(vs1)
+	batch.u32s(is1)
+	batch.u8(opSetVertices)
+	batch.f32s(vs2)
+	batch.u32s(is2)
+	batch.finishBatch()
+
+	drv := &pinningIndicesDriver{Graphics: fakedriver.New()}
+	r := NewReplayer()
+	defer r.Dispose()
+
+	// Batch 1 overflows the initial 4096-uint32 arena on the 2nd opSetVertices; the first
+	// pinned slice must remain completely intact.
+	if _, err := r.ReplayMulti(drv, batch.b, nil); err != nil {
+		t.Fatalf("batch 1 ReplayMulti: %v", err)
+	}
+	if len(drv.pinned) != 2 {
+		t.Fatalf("got %d pinned slices, want 2", len(drv.pinned))
+	}
+	if !slices.Equal(drv.pinned[0], is1) {
+		t.Fatal("first pinned indices slice was overwritten on arena overflow")
+	}
+	if !slices.Equal(drv.pinned[1], is2) {
+		t.Fatal("second pinned indices slice mismatch")
+	}
+
+	// ReleaseBatchScratch resizes the arena to hold both calls (6000 -> NextPowerOf2 = 8192).
+	r.ReleaseBatchScratch()
+	if cap(r.indexArena) < len(is1)+len(is2) {
+		t.Fatalf("indexArena cap after ReleaseBatchScratch = %d, want >= %d", cap(r.indexArena), len(is1)+len(is2))
+	}
+
+	// Batch 2 fits both opSetVertices in disjoint slices of the single arena with no overwrite.
+	drv.pinned = drv.pinned[:0]
+	if _, err := r.ReplayMulti(drv, batch.b, nil); err != nil {
+		t.Fatalf("batch 2 ReplayMulti: %v", err)
+	}
+	if !slices.Equal(drv.pinned[0], is1) || !slices.Equal(drv.pinned[1], is2) {
+		t.Fatal("batch 2 disjoint arena slices were corrupted")
+	}
+	r.ReleaseBatchScratch()
+
+	// 2. Large mesh spanning multiple 4096-uint32 L1 chunks: out-of-range index in chunk 3 must fail.
+	vsBig, isBig := quads(2000) // 12,000 indices (3 L1 chunks)
+	isBad := slices.Clone(isBig)
+	isBad[10000] = uint32(len(vsBig) / graphics.VertexFloatCount) // out of bounds in 3rd chunk
+	var badBatch enc
+	badBatch.startBatch()
+	badBatch.u8(opSetVertices)
+	badBatch.f32s(vsBig)
+	badBatch.u32s(isBad)
+	badBatch.finishBatch()
+	if _, err := r.ReplayMulti(noopDriver{}, badBatch.b, nil); err == nil {
+		t.Fatal("ReplayMulti accepted out-of-bounds index in 3rd L1 chunk")
+	}
+	r.ReleaseBatchScratch()
+
+	// 3. Peak spike followed by idle window shrinks indexArena back down via recent.Peak.
+	var bigBatch enc
+	bigBatch.startBatch()
+	bigBatch.u8(opSetVertices)
+	bigBatch.f32s(vsBig)
+	bigBatch.u32s(isBig)
+	bigBatch.finishBatch()
+	if _, err := r.ReplayMulti(noopDriver{}, bigBatch.b, nil); err != nil {
+		t.Fatalf("bigBatch ReplayMulti: %v", err)
+	}
+	r.ReleaseBatchScratch()
+	if cap(r.indexArena) < len(isBig) {
+		t.Fatalf("arena did not retain spike cap %d (got %d)", len(isBig), cap(r.indexArena))
+	}
+	// Advance frame clock past 2*recent.Window so the spike ages out.
+	recent.AdvanceBy(2*recent.Window + 1)
+	r.ReleaseBatchScratch()
+	if cap(r.indexArena) != minIndexArena {
+		t.Fatalf("arena did not shrink after idle window: cap=%d, want %d", cap(r.indexArena), minIndexArena)
+	}
+}
+
+// TestEncodeScratchClearedAndReadPixelsPeak verifies remote_driver_common-O3 and O5:
+// surfScratch clears pointer slots after End/flushSplit/ReadPixels/discardBatch/Trim,
+// ReadPixels observes batch size in batchUse, and clearVerts bounds savedVerts/savedIdxs.
+func TestEncodeScratchClearedAndReadPixelsPeak(t *testing.T) {
+	fake := fakedriver.New()
+	rec := &recorder{g: fake, r: NewReplayer()}
+	g := NewGraphics(testInfo, rec)
+	defer g.Close()
+	defer rec.r.Dispose()
+
+	s, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc, err := s.NewScreenImage(32, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec.target = newTargetForSize(fake, 32, 32)
+	defer rec.target.Image.Dispose()
+
+	// End clears surfScratch pointer slots.
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	for idx, p := range g.surfScratch[:cap(g.surfScratch)] {
+		if p != nil {
+			t.Fatalf("surfScratch slot %d retained non-nil Surface pointer after End", idx)
+		}
+	}
+
+	// O5: ReadPixels observes batch size (> 256 KiB) in batchUse so reset() keeps capacity.
+	img, err := g.NewImage(256, 256, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigPix := make([]byte, 4*256*256) // 256 KiB
+	if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: bigPix, Region: image.Rect(0, 0, 256, 256)}}); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, 4)
+	if err := img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: got, Region: image.Rect(0, 0, 1, 1)}}); err != nil {
+		t.Fatal(err)
+	}
+	if g.batchUse.Max() < len(bigPix) {
+		t.Fatalf("ReadPixels did not observe batch size in batchUse: max=%d, want >= %d", g.batchUse.Max(), len(bigPix))
+	}
+	if cap(g.e.b) < len(bigPix) {
+		t.Fatalf("batch buffer shrunk prematurely after ReadPixels: cap=%d, want >= %d", cap(g.e.b), len(bigPix))
+	}
+	for idx, p := range g.surfScratch[:cap(g.surfScratch)] {
+		if p != nil {
+			t.Fatalf("surfScratch slot %d retained non-nil Surface pointer after ReadPixels", idx)
+		}
+	}
+
+	// O5: clearVerts releases oversized savedVerts/savedIdxs (> 64 KiB) from a mid-batch split.
+	vs, is := quads(1000) // vertices = 4000*12*4 = 192 KiB > 64 KiB
+	if err := g.SetVertices(vs, is); err != nil {
+		t.Fatal(err)
+	}
+	sc.Dispose() // screen was not touchedInBatch; touch via NewScreenImage then trigger flushSplit
+	sc2, err := s.NewScreenImage(32, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sc2
+	if err := g.flushSplit(); err != nil {
+		t.Fatal(err)
+	}
+	if cap(g.savedVerts) <= maxRetainedSplitVertBytes {
+		t.Fatalf("expected savedVerts cap > %d after large split, got %d", maxRetainedSplitVertBytes, cap(g.savedVerts))
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	if g.savedVerts != nil || cap(g.savedIdxs) > maxRetainedSplitVertBytes {
+		t.Fatalf("clearVerts did not release oversized split buffers: savedVerts=%v cap(savedIdxs)=%d", g.savedVerts != nil, cap(g.savedIdxs))
+	}
+}
+
+// uniformCaptureDriver records uniform slices and versions received by DrawTriangles.
+type uniformCaptureDriver struct {
+	*fakedriver.Graphics
+	uniforms [][]uint32
+	versions []graphicsdriver.UniformVersions
+}
+
+func (d *uniformCaptureDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	d.uniforms = append(d.uniforms, slices.Clone(uniforms))
+	d.versions = append(d.versions, versions)
+	return d.Graphics.DrawTriangles(dst, srcs, sh, dstRegions, indexOffset, blend, renderState, uniforms, versions)
+}
+
+// TestWireV3UniformDedupAndSecurity verifies remote_driver_common-O4 and O7:
+// wire Version 3 uniform deduplication shrinks batches, replays identically (including across
+// partial reuse, zero-index draws, FlushModeIntermediate, flushSplit, and ReadPixels), and
+// upholds untrusted security invariants (flags validation, cache-before-reuse, shader length
+// validation, screen retargeting from raw cache, offscreen isolation, and TOCTOU safety).
+func TestWireV3UniformDedupAndSecurity(t *testing.T) {
+	if Version != 3 {
+		t.Fatalf("Version = %d, want 3", Version)
+	}
+
+	pUser, err := shader.CompileUser([]byte(userShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const bigUserShader = `
+struct Uniforms {
+	Pad: array<vec4f, 7>,
+	Tint: vec4f,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+fn fragment(v: Vertex) -> vec4f { return v.color * u.Tint; }
+`
+	pBig, err := shader.CompileUser([]byte(bigUserShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. 32 identical draws on remote.Graphics compress uniforms dramatically and match native log.
+	t.Run("EncoderDedupAndExactReplay", func(t *testing.T) {
+		runDraws := func(g graphicsdriver.Graphics, screen graphicsdriver.Image, offscreen graphicsdriver.Image) {
+			t.Helper()
+			sh1, err := g.NewShader(pUser.Descriptor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			sh2, err := g.NewShader(pBig.Descriptor())
+			if err != nil {
+				t.Fatal(err)
+			}
+			vs, is := quads(4)
+			if err := g.SetVertices(vs, is); err != nil {
+				t.Fatal(err)
+			}
+			var noSrcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+			u1a := uniformsFor(pUser, screenW, screenH, 10)
+			u1b := slices.Clone(u1a)
+			u1b[graphics.PreservedUniformDwordCount] = 0xdeadbeef // user block changed
+			u1c := uniformsFor(pUser, screenW, screenH, 99)
+			copy(u1c[graphics.PreservedUniformDwordCount:], u1b[graphics.PreservedUniformDwordCount:]) // internal changed, user same
+			uOff := uniformsFor(pUser, 32, 32, 55)
+			copy(uOff[graphics.PreservedUniformDwordCount:], u1b[graphics.PreservedUniformDwordCount:]) // same user block (User: 2), distinct internal block
+			uBig := uniformsFor(pBig, screenW, screenH, 77)
+
+			// Zero-index draw populates cache; next draw reuses BOTH blocks!
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(g.DrawTriangles(screen, noSrcs, sh1, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 0}}, 0,
+				graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u1a, graphicsdriver.UniformVersions{Internal: 1, User: 1}))
+			// 32 consecutive identical draws (reuse both internal and user).
+			for range 32 {
+				must(g.DrawTriangles(screen, noSrcs, sh1, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+					graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u1a, graphicsdriver.UniformVersions{Internal: 1, User: 1}))
+			}
+			// Reuse internal only (user changed).
+			must(g.DrawTriangles(screen, noSrcs, sh1, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+				graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u1b, graphicsdriver.UniformVersions{Internal: 1, User: 2}))
+			// FlushModeIntermediate must preserve dedup within the same wire batch.
+			must(g.End(graphicsdriver.FlushModeIntermediate))
+			// Reuse user only (internal changed).
+			must(g.DrawTriangles(screen, noSrcs, sh1, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+				graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u1c, graphicsdriver.UniformVersions{Internal: 2, User: 2}))
+			// Same Internal version on a DIFFERENT dst (offscreen) must NOT reuse screen's internal block.
+			must(g.DrawTriangles(offscreen, noSrcs, sh1, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+				graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uOff, graphicsdriver.UniformVersions{Internal: 2, User: 2}))
+			// Same User version on a DIFFERENT shader (sh2) must NOT reuse sh1's user block.
+			must(g.DrawTriangles(screen, noSrcs, sh2, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 10, 10), IndexCount: 6}}, 0,
+				graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uBig, graphicsdriver.UniformVersions{Internal: 3, User: 2}))
+		}
+
+		rec := &recorder{}
+		rg := NewGraphics(testInfo, rec)
+		surf, err := rg.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sc, err := surf.NewScreenImage(screenW, screenH)
+		if err != nil {
+			t.Fatal(err)
+		}
+		off, err := rg.NewImage(32, 32, graphicsdriver.PixelFormatRGBA8)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := rg.End(graphicsdriver.FlushModeEndFrame); err != nil {
+			t.Fatal(err)
+		}
+		runDraws(rg, sc, off)
+		if err := rg.End(graphicsdriver.FlushModePresent); err != nil {
+			t.Fatal(err)
+		}
+
+		// Without dedup, 37 draws * 304 B uniforms alone would exceed 11 KiB; with dedup it is tiny.
+		drawBatch := rec.batches[1]
+		if len(drawBatch) > 5500 {
+			t.Fatalf("deduplicated 37-draw batch is %d bytes, expected much smaller (uniform dedup inactive?)", len(drawBatch))
+		}
+
+		drv := &uniformCaptureDriver{Graphics: fakedriver.New()}
+		target := &Target{Image: drv.NewTarget(screenW, screenH), Width: screenW, Height: screenH, InternalWidth: screenW, InternalHeight: screenH}
+		r := NewReplayer()
+		defer r.Dispose()
+		if _, err := r.Replay(drv, rec.batches[0], target); err != nil {
+			t.Fatalf("setup Replay: %v", err)
+		}
+		res, err := r.Replay(drv, drawBatch, target)
+		if err != nil {
+			t.Fatalf("draw Replay: %v", err)
+		}
+		// 36 non-zero draws (the initial zero-index draw is short-circuited after caching).
+		if res.Draws != 36 {
+			t.Fatalf("res.Draws = %d, want 36", res.Draws)
+		}
+		// Verify draw 0 (from reused zero-index draw) received exact u1a, draw 32 received u1b,
+		// draw 33 received u1c, draw 34 (offscreen) received uOff, draw 35 (sh2) received uBig.
+		wantU1a := uniformsFor(pUser, screenW, screenH, 10)
+		wantU1b := slices.Clone(wantU1a)
+		wantU1b[graphics.PreservedUniformDwordCount] = 0xdeadbeef
+		wantU1c := uniformsFor(pUser, screenW, screenH, 99)
+		copy(wantU1c[graphics.PreservedUniformDwordCount:], wantU1b[graphics.PreservedUniformDwordCount:])
+		wantOff := uniformsFor(pUser, 32, 32, 55)
+		copy(wantOff[graphics.PreservedUniformDwordCount:], wantU1b[graphics.PreservedUniformDwordCount:])
+		wantBig := uniformsFor(pBig, screenW, screenH, 77)
+		if !slices.Equal(drv.uniforms[0], wantU1a) || !slices.Equal(drv.uniforms[31], wantU1a) {
+			t.Fatal("reused internal+user uniforms did not match u1a")
+		}
+		if !slices.Equal(drv.uniforms[32], wantU1b) {
+			t.Fatal("reused-internal + new-user uniforms did not match u1b")
+		}
+		if !slices.Equal(drv.uniforms[33], wantU1c) {
+			t.Fatal("new-internal + reused-user uniforms did not match u1c")
+		}
+		if !slices.Equal(drv.uniforms[34], wantOff) {
+			t.Fatal("offscreen draw received wrong uniforms")
+		}
+		if !slices.Equal(drv.uniforms[35], wantBig) {
+			t.Fatal("different shader draw received wrong uniforms")
+		}
+	})
+
+	// 2. Security invariants on hand-crafted untrusted v3 batches.
+	t.Run("UntrustedSecurityInvariants", func(t *testing.T) {
+		setupReplayer := func(t *testing.T) (*uniformCaptureDriver, *Replayer, *Target, *Target) {
+			t.Helper()
+			drv := &uniformCaptureDriver{Graphics: fakedriver.New()}
+			r := NewReplayer()
+			t1 := &Target{Image: drv.NewTarget(200, 100), Width: 200, Height: 100, InternalWidth: 208, InternalHeight: 112}
+			t2 := &Target{Image: drv.NewTarget(300, 150), Width: 300, Height: 150, InternalWidth: 320, InternalHeight: 160}
+			var setup enc
+			setup.startBatch()
+			setup.u8(opNewScreenImage)
+			setup.u32(1)
+			setup.u32(1)
+			setup.u32(200)
+			setup.u32(100)
+			setup.u8(opNewScreenImage)
+			setup.u32(2)
+			setup.u32(2)
+			setup.u32(300)
+			setup.u32(150)
+			setup.u8(opNewImage)
+			setup.u32(3)
+			setup.u32(32)
+			setup.u32(32)
+			setup.u8(uint8(graphicsdriver.PixelFormatRGBA8))
+			setup.u8(opNewShader)
+			setup.u32(10)
+			setup.u32(uint32(pUser.TextureCount))
+			setup.bytes(pUser.Source)
+			setup.u8(opNewShader)
+			setup.u32(11)
+			setup.u32(uint32(pBig.TextureCount))
+			setup.bytes(pBig.Source)
+			setup.finishBatch(
+				ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100},
+				ScreenDesc{SurfaceID: 2, ScreenID: 2, Width: 300, Height: 150},
+			)
+			if _, err := r.ReplayMulti(drv, setup.b, map[uint32]*Target{1: t1, 2: t2}); err != nil {
+				t.Fatalf("setup failed: %v", err)
+			}
+			return drv, r, t1, t2
+		}
+
+		emitRawDraw := func(e *enc, dstID, shID uint32, flags uint8, intVer, userVer uint64, payload []uint32) {
+			e.u8(opDrawTriangles)
+			e.u32(dstID)
+			for range graphics.ShaderSrcImageCount {
+				e.u32(0)
+			}
+			e.u32(shID)
+			e.u32(1)
+			e.rect(image.Rect(0, 0, 16, 16))
+			e.u32(6)
+			e.u32(0)
+			b := graphicsdriver.BlendCopy
+			e.u8(uint8(b.BlendFactorSourceRGB))
+			e.u8(uint8(b.BlendFactorSourceAlpha))
+			e.u8(uint8(b.BlendFactorDestinationRGB))
+			e.u8(uint8(b.BlendFactorDestinationAlpha))
+			e.u8(uint8(b.BlendOperationRGB))
+			e.u8(uint8(b.BlendOperationAlpha))
+			e.u8(flags)
+			e.u64(intVer)
+			e.u64(userVer)
+			if flags != drawUniformKnownFlags {
+				e.u32s(payload)
+			}
+		}
+
+		vs, is := quads(1)
+
+		// A. Unknown flag bits rejected.
+		{
+			drv, r, t1, t2 := setupReplayer(t)
+			defer r.Dispose()
+			var b enc
+			b.startBatch()
+			b.u8(opSetVertices)
+			b.f32s(vs)
+			b.u32s(is)
+			emitRawDraw(&b, 1, 10, 0x04, 1, 1, uniformsFor(pUser, 200, 100, 1))
+			b.finishBatch(ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100})
+			if _, err := r.ReplayMulti(drv, b.b, map[uint32]*Target{1: t1, 2: t2}); err == nil {
+				t.Error("accepted unknown draw uniform flags 0x04")
+			}
+		}
+
+		// B. Reuse before any uniform block was sent in this batch rejected.
+		for _, flags := range []uint8{drawUniformReuseInternal, drawUniformReuseUser, drawUniformKnownFlags} {
+			drv, r, t1, t2 := setupReplayer(t)
+			defer r.Dispose()
+			var b enc
+			b.startBatch()
+			b.u8(opSetVertices)
+			b.f32s(vs)
+			b.u32s(is)
+			emitRawDraw(&b, 1, 10, flags, 1, 1, nil)
+			b.finishBatch(ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100})
+			if _, err := r.ReplayMulti(drv, b.b, map[uint32]*Target{1: t1, 2: t2}); err == nil {
+				t.Errorf("accepted reuse flags %#x on first draw of batch", flags)
+			}
+		}
+
+		// C. Reusing user uniforms across shaders with different UniformDwordCount rejected.
+		{
+			drv, r, t1, t2 := setupReplayer(t)
+			defer r.Dispose()
+			var b enc
+			b.startBatch()
+			b.u8(opSetVertices)
+			b.f32s(vs)
+			b.u32s(is)
+			emitRawDraw(&b, 1, 10, 0, 1, 1, uniformsFor(pUser, 200, 100, 1))
+			emitRawDraw(&b, 1, 11, drawUniformReuseUser, 2, 1, uniformsFor(pUser, 200, 100, 2)[:graphics.PreservedUniformDwordCount])
+			b.finishBatch(ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100})
+			if _, err := r.ReplayMulti(drv, b.b, map[uint32]*Target{1: t1, 2: t2}); err == nil {
+				t.Error("accepted reusing 4-dword user uniform block on 32-dword shader")
+			}
+		}
+
+		// D. Untrusted draw reusing internal uniforms across surface 1 -> surface 2 -> offscreen:
+		// surface 1 must retarget to 208x112, surface 2 must retarget to 320x160 (distinct driver
+		// Internal version!), and offscreen must receive the RAW un-retargeted 200x100 values!
+		{
+			drv, r, t1, t2 := setupReplayer(t)
+			defer r.Dispose()
+			raw := uniformsFor(pUser, 200, 100, 5)
+			var b enc
+			b.startBatch()
+			b.u8(opSetVertices)
+			b.f32s(vs)
+			b.u32s(is)
+			emitRawDraw(&b, 1, 10, 0, 1, 1, raw)
+			emitRawDraw(&b, 2, 10, drawUniformKnownFlags, 1, 1, nil)
+			emitRawDraw(&b, 3, 10, drawUniformKnownFlags, 1, 1, nil)
+			b.finishBatch(
+				ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100},
+				ScreenDesc{SurfaceID: 2, ScreenID: 2, Width: 300, Height: 150},
+			)
+			if _, err := r.ReplayMulti(drv, b.b, map[uint32]*Target{1: t1, 2: t2}); err != nil {
+				t.Fatalf("multi-surface+offscreen reuse failed: %v", err)
+			}
+			if len(drv.uniforms) != 3 {
+				t.Fatalf("got %d draws, want 3", len(drv.uniforms))
+			}
+			// Draw 0 (surface 1): retargeted to 208x112.
+			if w := math.Float32frombits(drv.uniforms[0][graphics.DstTextureSizeUniformDwordIndex]); w != 208 {
+				t.Errorf("surface 1 dst width = %v, want 208", w)
+			}
+			// Draw 1 (surface 2): retargeted to 320x160 and distinct Internal driver version.
+			if w := math.Float32frombits(drv.uniforms[1][graphics.DstTextureSizeUniformDwordIndex]); w != 320 {
+				t.Errorf("surface 2 dst width = %v, want 320", w)
+			}
+			if p0 := math.Float32frombits(drv.uniforms[1][graphics.ProjectionMatrixUniformDwordIndex]); p0 != 2.0/320 {
+				t.Errorf("surface 2 projection[0] = %v, want %v", p0, 2.0/320)
+			}
+			if drv.versions[0].Internal == drv.versions[1].Internal {
+				t.Error("surface 1 and surface 2 aliased driver Internal uniform version on reuse")
+			}
+			// Draw 2 (offscreen): must keep RAW un-retargeted 200x100 values!
+			if !slices.Equal(drv.uniforms[2], raw) {
+				t.Errorf("offscreen draw reusing screen's cached uniforms was polluted by retargeting: got dstW=%v, want %v",
+					math.Float32frombits(drv.uniforms[2][graphics.DstTextureSizeUniformDwordIndex]),
+					math.Float32frombits(raw[graphics.DstTextureSizeUniformDwordIndex]))
+			}
+		}
+
+		// E. Wrong uniform length with partial reuse flag rejected.
+		{
+			drv, r, t1, t2 := setupReplayer(t)
+			defer r.Dispose()
+			raw := uniformsFor(pUser, 200, 100, 5)
+			var b enc
+			b.startBatch()
+			b.u8(opSetVertices)
+			b.f32s(vs)
+			b.u32s(is)
+			emitRawDraw(&b, 1, 10, 0, 1, 1, raw)
+			// Reuse internal, but send full internal+user dwords instead of user dwords only.
+			emitRawDraw(&b, 1, 10, drawUniformReuseInternal, 1, 2, raw)
+			b.finishBatch(ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100})
+			if _, err := r.ReplayMulti(drv, b.b, map[uint32]*Target{1: t1, 2: t2}); err == nil {
+				t.Error("accepted wrong uniform payload length with drawUniformReuseInternal")
+			}
+		}
+
+		// F. Inline pipeline cache (O4) preserves exact MaxPipelines enforcement when repeating
+		// and alternating blends.
+		{
+			drv, r, t1, t2 := setupReplayer(t)
+			defer r.Dispose()
+			r.SetLimits(Limits{MaxPipelines: 2})
+			raw := uniformsFor(pUser, 200, 100, 5)
+			var b enc
+			b.startBatch()
+			b.u8(opSetVertices)
+			b.f32s(vs)
+			b.u32s(is)
+			// Draw 1 & 2: BlendCopy (inline cache hit on draw 2).
+			emitRawDraw(&b, 1, 10, 0, 1, 1, raw)
+			emitRawDraw(&b, 1, 10, drawUniformKnownFlags, 1, 1, nil)
+			// Draw 3: BlendSourceOver on same screen (2nd pipeline).
+			b.u8(opDrawTriangles)
+			b.u32(1)
+			for range graphics.ShaderSrcImageCount {
+				b.u32(0)
+			}
+			b.u32(10)
+			b.u32(1)
+			b.rect(image.Rect(0, 0, 16, 16))
+			b.u32(6)
+			b.u32(0)
+			so := graphicsdriver.BlendSourceOver
+			b.u8(uint8(so.BlendFactorSourceRGB))
+			b.u8(uint8(so.BlendFactorSourceAlpha))
+			b.u8(uint8(so.BlendFactorDestinationRGB))
+			b.u8(uint8(so.BlendFactorDestinationAlpha))
+			b.u8(uint8(so.BlendOperationRGB))
+			b.u8(uint8(so.BlendOperationAlpha))
+			b.u8(drawUniformKnownFlags)
+			b.u64(1)
+			b.u64(1)
+			// Draw 4: Back to BlendCopy (inline cache miss, map hit -> must NOT consume 3rd slot).
+			emitRawDraw(&b, 1, 10, drawUniformKnownFlags, 1, 1, nil)
+			b.finishBatch(ScreenDesc{SurfaceID: 1, ScreenID: 1, Width: 200, Height: 100})
+			if _, err := r.ReplayMulti(drv, b.b, map[uint32]*Target{1: t1, 2: t2}); err != nil {
+				t.Fatalf("inline pipeline cache falsely rejected 2-pipeline alternating batch: %v", err)
+			}
+			if r.livePipelines != 2 {
+				t.Errorf("livePipelines = %d, want 2", r.livePipelines)
+			}
+		}
+	})
 }
 
 func FuzzReplay(f *testing.F) {

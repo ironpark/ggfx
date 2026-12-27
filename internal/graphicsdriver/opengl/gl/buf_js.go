@@ -41,15 +41,10 @@ type tmpArrayBufferState struct {
 }
 
 func (b *tmpArrayBufferState) ensureSize(byteLength int) {
-	b.use.ObserveNow(byteLength)
-	need := max(byteLength, minTmpArrayBufferBytes)
-	if b.byteLength < need {
-		bufl := max(b.byteLength, minTmpArrayBufferBytes)
-		for bufl < need {
-			bufl *= 2
-		}
-		b.byteLength = bufl
-		b.buf = arrayBuffer.New(bufl)
+	c := min(b.use.Capacity(b.byteLength, byteLength, minTmpArrayBufferBytes), maxRetainedTmpArrayBufferBytes)
+	if b.byteLength == 0 || c != b.byteLength {
+		b.byteLength = c
+		b.buf = arrayBuffer.New(c)
 		b.uint8Arr = uint8Array.New(b.buf)
 	}
 }
@@ -83,7 +78,13 @@ func (b *tmpArrayBufferState) release() {
 // data is copied to the head of the array for initialization, or nil if you don't need initialization.
 // Pass T explicitly for nil, e.g. tmpUint8ArrayFromSlice[uint8](b, n, nil).
 func tmpUint8ArrayFromSlice[T numeric](b *tmpArrayBufferState, minLength int, data []T) js.Value {
-	b.ensureSize(minLength * int(unsafe.Sizeof(T(0))))
+	byteLength := minLength * int(unsafe.Sizeof(T(0)))
+	if byteLength > maxRetainedTmpArrayBufferBytes {
+		arr := uint8Array.New(arrayBuffer.New(byteLength))
+		copySliceToTemporaryArrayBuffer(arr, data)
+		return arr
+	}
+	b.ensureSize(byteLength)
 	copySliceToTemporaryArrayBuffer(b.uint8Arr, data)
 	return b.uint8Arr
 }

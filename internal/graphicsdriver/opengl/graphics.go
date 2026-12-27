@@ -19,6 +19,7 @@ package opengl
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,10 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl/gl"
 )
+
+// flushOnEnd reports whether End/present issues a fallback glFlush. WebGL flushes implicitly
+// when compositing the canvas, so explicit gl.flush() adds unnecessary GPU-process IPC overhead.
+const flushOnEnd = runtime.GOOS != "js"
 
 type activatedTexture struct {
 	textureNative textureNative
@@ -44,8 +49,10 @@ type Graphics struct {
 	context    context
 	colorSpace color.ColorSpace
 
-	// drawCalled is true just after Draw is called. This holds true until WritePixels is called.
-	drawCalled bool
+	// finishGen is a monotonic generation counter starting at 1 and incremented whenever glFinish
+	// (or a full context reset) completes. DrawTriangles stamps each touched Image's lastDrawGen
+	// with finishGen so WritePixels only calls glFinish on images referenced since the last finish.
+	finishGen uint64
 
 	// surfaces are the presentation targets, in creation order.
 	surfacesMu sync.Mutex
@@ -92,6 +99,7 @@ func (g *Graphics) rawGLContext() gl.Context {
 func newGraphics(ctx gl.Context, colorSpace color.ColorSpace) *Graphics {
 	g := &Graphics{
 		colorSpace: colorSpace,
+		finishGen:  1,
 	}
 	if isDebug {
 		g.context.ctx = &gl.DebugContext{Context: ctx}
@@ -111,11 +119,18 @@ func (g *Graphics) Begin() error {
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
+	if mode == graphicsdriver.FlushModePresent || mode == graphicsdriver.FlushModeEndFrame {
+		g.state.endUniformFrame()
+		if runtime.GOOS == "ios" {
+			g.context.lastViewportWidth = 0
+			g.context.lastViewportHeight = 0
+		}
+	}
 	if mode == graphicsdriver.FlushModePresent {
 		return g.present()
 	}
 
-	if g.initialized {
+	if g.initialized && flushOnEnd {
 		// Call glFlush to prevent black flicking (especially on Android (#226) and iOS).
 		// TODO: examples/sprites worked without this. Is this really needed?
 		g.context.ctx.Flush()
@@ -161,7 +176,7 @@ func (g *Graphics) present() (retErr error) {
 			continue
 		}
 		s.drawn = false
-		if s.presenter == nil || s.hidden.Load() {
+		if s.presenter == nil || s.screen == nil || s.hidden.Load() {
 			continue
 		}
 		if !switched {
@@ -210,7 +225,7 @@ func (g *Graphics) present() (retErr error) {
 		}
 		presented = true
 	}
-	if !flushed && g.initialized {
+	if !flushed && g.initialized && flushOnEnd {
 		g.context.ctx.Flush()
 	}
 	return nil
@@ -232,6 +247,8 @@ func (g *Graphics) SetDrawingContext(context interface{ MakeContextCurrent() err
 	g.drawingContext = context
 	g.context.loaded = false
 	g.context.loadErr = nil
+	g.context.screenFramebuffer = 0
+	g.context.screenFramebufferCaptured = false
 	g.initialized = false
 	ctx := g.context.ctx
 	if d, ok := ctx.(*gl.DebugContext); ok {
@@ -383,6 +400,7 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	}
 	i.surface = s
 	s.screen = i
+	s.drawn = false
 	return i, nil
 }
 
@@ -400,7 +418,11 @@ func (s *Surface) copyScreen() {
 	}
 	ctx := s.graphics.context.ctx
 	if s.readFramebuffer == 0 {
-		s.readFramebuffer = framebufferNative(ctx.CreateFramebuffer())
+		f := ctx.CreateFramebuffer()
+		if f == 0 {
+			return
+		}
+		s.readFramebuffer = framebufferNative(f)
 	}
 	// Attaching the texture again each time is what makes the drawing context's changes to it
 	// visible here.
@@ -410,6 +432,9 @@ func (s *Surface) copyScreen() {
 	// the window's bottom: flip the rows.
 	w, h := int32(s.screen.width), int32(s.screen.height)
 	ctx.BlitFramebuffer(0, 0, w, h, 0, h, w, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+	// Detach the screen texture so glDeleteTextures in the drawing context does not leave its
+	// storage pinned by this shared presenter context's framebuffer across resizes.
+	ctx.FramebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, 0, 0)
 }
 
 // Dispose forgets the surface. The objects in its context go with the context, which the window
@@ -429,6 +454,7 @@ func (g *Graphics) Initialize() error {
 		return err
 	}
 	g.a8Supported = g.context.supportsTextureSwizzle()
+	g.finishGen++
 	g.initialized = true
 	return nil
 }
@@ -484,6 +510,7 @@ func (g *Graphics) Trim() error {
 		return err
 	}
 	g.context.ctx.Finish()
+	g.finishGen++
 	g.state.trimBuffers(&g.context)
 	return nil
 }
@@ -511,6 +538,7 @@ func (g *Graphics) Reset() error {
 		return err
 	}
 	g.a8Supported = g.context.supportsTextureSwizzle()
+	g.finishGen++
 	g.initialized = true
 	return nil
 }
@@ -526,11 +554,6 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 	}
 
 	destination := dst.(*Image)
-	if destination.surface != nil {
-		destination.surface.drawn = true
-	}
-
-	g.drawCalled = true
 
 	if err := destination.setViewport(); err != nil {
 		return err
@@ -555,6 +578,22 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 
 	if err := g.useProgram(shader.(*Shader), uniforms, versions, imgs); err != nil {
 		return err
+	}
+
+	if len(dstRegions) == 0 {
+		return nil
+	}
+	if destination.surface != nil {
+		destination.surface.drawn = true
+	}
+	if g.finishGen == 0 {
+		g.finishGen = 1
+	}
+	destination.lastDrawGen = g.finishGen
+	for _, src := range srcs {
+		if src != nil {
+			src.(*Image).lastDrawGen = g.finishGen
+		}
 	}
 
 	for _, dstRegion := range dstRegions {

@@ -134,20 +134,30 @@ func TestTmpArrayBufferTrimAndClose(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Grow past the 4 MiB retention cap.
+	// Uploads exceeding the 4 MiB retention cap use a transient ArrayBuffer and do not grow
+	// the retained scratch buffer permanently.
 	big := make([]byte, 8<<20)
 	c.BufferSubData(gl.ARRAY_BUFFER, 0, big)
-	if got := gl.TmpArrayBufferByteLength(c); got < len(big) {
-		t.Fatalf("TmpArrayBufferByteLength after 8 MiB upload = %d, want >= %d", got, len(big))
-	}
-
-	// Immediate Trim caps retained buffer at 4 MiB even while peak is still recent.
-	gl.TrimTmpArrayBuffer(c)
 	if got := gl.TmpArrayBufferByteLength(c); got > 4<<20 {
-		t.Fatalf("TmpArrayBufferByteLength after immediate Trim = %d, want <= %d", got, 4<<20)
+		t.Fatalf("TmpArrayBufferByteLength after 8 MiB upload = %d, want <= %d", got, 4<<20)
 	}
 
-	// Once the idle window elapses, Trim releases the scratch ArrayBuffer completely.
+	// Uploads within the cap grow the retained scratch buffer.
+	med := make([]byte, 2<<20)
+	c.BufferSubData(gl.ARRAY_BUFFER, 0, med)
+	if got := gl.TmpArrayBufferByteLength(c); got != 2<<20 {
+		t.Fatalf("TmpArrayBufferByteLength after 2 MiB upload = %d, want %d", got, 2<<20)
+	}
+
+	// Once the recent peak window elapses, a small upload auto-shrinks without manual Trim.
+	recent.AdvanceBy(3 * recent.Window)
+	small := make([]byte, 64)
+	c.BufferSubData(gl.ARRAY_BUFFER, 0, small)
+	if got := gl.TmpArrayBufferByteLength(c); got != 64 {
+		t.Fatalf("TmpArrayBufferByteLength after auto-shrink = %d, want 64", got)
+	}
+
+	// Once the idle window elapses with no uploads, Trim releases the scratch ArrayBuffer completely.
 	recent.AdvanceBy(3 * recent.Window)
 	gl.TrimTmpArrayBuffer(c)
 	if got := gl.TmpArrayBufferByteLength(c); got != 0 {
@@ -155,7 +165,6 @@ func TestTmpArrayBufferTrimAndClose(t *testing.T) {
 	}
 
 	// Subsequent upload reallocates cleanly, and Close releases it.
-	small := make([]byte, 64)
 	c.BufferSubData(gl.ARRAY_BUFFER, 0, small)
 	if got := gl.TmpArrayBufferByteLength(c); got < len(small) {
 		t.Fatalf("TmpArrayBufferByteLength after post-Trim upload = %d, want >= %d", got, len(small))
@@ -163,5 +172,140 @@ func TestTmpArrayBufferTrimAndClose(t *testing.T) {
 	gl.CloseTmpArrayBuffer(c)
 	if got := gl.TmpArrayBufferByteLength(c); got != 0 {
 		t.Fatalf("TmpArrayBufferByteLength after Close = %d, want 0", got)
+	}
+}
+
+func TestCreateReturnsZeroOnNullOrUndefined(t *testing.T) {
+	for _, retExpr := range []string{"null", "undefined"} {
+		t.Run(retExpr, func(t *testing.T) {
+			src := fmt.Sprintf(`(() => {
+  const nop = function () { return %s; };
+  const ctx = {
+    getParameter: function (pname) { return null; },
+  };
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop in target) { return target[prop]; }
+      return nop;
+    },
+  });
+})()`, retExpr)
+			v := js.Global().Call("eval", src)
+			c, err := gl.NewDefaultContext(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if id := c.CreateBuffer(); id != 0 {
+				t.Errorf("CreateBuffer() = %d, want 0", id)
+			}
+			if id := c.CreateFramebuffer(); id != 0 {
+				t.Errorf("CreateFramebuffer() = %d, want 0", id)
+			}
+			if id := c.CreateProgram(); id != 0 {
+				t.Errorf("CreateProgram() = %d, want 0", id)
+			}
+			if id := c.CreateShader(gl.VERTEX_SHADER); id != 0 {
+				t.Errorf("CreateShader() = %d, want 0", id)
+			}
+			if id := c.CreateTexture(); id != 0 {
+				t.Errorf("CreateTexture() = %d, want 0", id)
+			}
+			if id := c.CreateVertexArray(); id != 0 {
+				t.Errorf("CreateVertexArray() = %d, want 0", id)
+			}
+			if got := gl.TrackedObjectCount(c); got != 0 {
+				t.Errorf("TrackedObjectCount = %d, want 0", got)
+			}
+			if fb := c.GetInteger(gl.FRAMEBUFFER_BINDING); fb != 0 {
+				t.Errorf("GetInteger(FRAMEBUFFER_BINDING) = %d, want 0", fb)
+			}
+		})
+	}
+}
+
+func TestGetIntegerMaxTextureSizeContextLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retExpr string
+		want    int
+	}{
+		{name: "null", retExpr: "null", want: 0},
+		{name: "undefined", retExpr: "undefined", want: 0},
+		{name: "number", retExpr: "4096", want: 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf(`(() => {
+  const nop = function () { return null; };
+  const ctx = {
+    getParameter: function (pname) { return %s; },
+  };
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop in target) { return target[prop]; }
+      return nop;
+    },
+  });
+})()`, tc.retExpr)
+			v := js.Global().Call("eval", src)
+			c, err := gl.NewDefaultContext(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.GetInteger(gl.MAX_TEXTURE_SIZE); got != tc.want {
+				t.Fatalf("GetInteger(MAX_TEXTURE_SIZE) = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetIntegerUniformBufferOffsetAlignmentAndBindBufferRange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retExpr string
+		want    int
+	}{
+		{name: "null_context_loss", retExpr: "null", want: 256},
+		{name: "undefined_context_loss", retExpr: "undefined", want: 256},
+		{name: "number", retExpr: "64", want: 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf(`(() => {
+  const state = {rangeCalls: []};
+  const nop = function () { return null; };
+  const ctx = {
+    state: state,
+    createBuffer: function () { return {tag: "ubo"}; },
+    getParameter: function (pname) { return %s; },
+    bindBufferRange: function (target, index, buf, offset, size) {
+      state.rangeCalls.push([target, index, buf ? buf.tag : "", offset, size]);
+    },
+  };
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop in target) { return target[prop]; }
+      return nop;
+    },
+  });
+})()`, tc.retExpr)
+			v := js.Global().Call("eval", src)
+			c, err := gl.NewDefaultContext(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.GetInteger(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT); got != tc.want {
+				t.Fatalf("GetInteger(UNIFORM_BUFFER_OFFSET_ALIGNMENT) = %d, want %d", got, tc.want)
+			}
+			buf := c.CreateBuffer()
+			c.BindBufferRange(gl.UNIFORM_BUFFER, 1, buf, 256, 64)
+			calls := v.Get("state").Get("rangeCalls")
+			if calls.Length() != 1 {
+				t.Fatalf("bindBufferRange calls = %d, want 1", calls.Length())
+			}
+			call := calls.Index(0)
+			if call.Index(0).Int() != gl.UNIFORM_BUFFER || call.Index(1).Int() != 1 || call.Index(2).String() != "ubo" || call.Index(3).Int() != 256 || call.Index(4).Int() != 64 {
+				t.Fatalf("unexpected bindBufferRange args")
+			}
+		})
 	}
 }
