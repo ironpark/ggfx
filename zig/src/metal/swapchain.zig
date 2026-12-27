@@ -105,6 +105,15 @@ pub const SwapChain = struct {
     /// for its next present all the same. Safe to call from any thread. `error.Unsupported`
     /// once released.
     pub fn setMotionLayers(self: *SwapChain, gpa: std.mem.Allocator, layers: []const abi.MotionLayer, now: bool) errors.Error!void {
+        if (try self.setMotionLayersNoFlush(gpa, layers, now)) {
+            // The calling thread may have no run loop to commit the transaction.
+            ca.Transaction.flush();
+        }
+    }
+
+    /// Like `setMotionLayers`, but returns whether a CATransaction was committed so callers
+    /// holding outer locks (such as `Backend.surfaces_lock`) can flush after unlocking.
+    pub fn setMotionLayersNoFlush(self: *SwapChain, gpa: std.mem.Allocator, layers: []const abi.MotionLayer, now: bool) errors.Error!bool {
         if (!motion.Manager.available()) return error.Unsupported;
         self.mu.lock();
         if (self.released) {
@@ -124,8 +133,7 @@ pub const SwapChain = struct {
             ca.Transaction.commit();
         }
         self.mu.unlock();
-        // The calling thread may have no run loop to commit the transaction.
-        if (shown) ca.Transaction.flush();
+        return shown;
     }
 
     /// Whether the chain currently holds a GPU-resident sprite or flip book for
@@ -348,13 +356,22 @@ pub const SwapChain = struct {
 
     /// Drops both buffers and clears layer contents when the window is hidden.
     pub fn drop(self: *SwapChain) void {
+        if (self.dropNoFlush()) {
+            // drop may run on the rendering thread, which has no run loop to commit the transaction.
+            ca.Transaction.flush();
+        }
+    }
+
+    /// Like `drop`, but returns whether a CATransaction was committed so callers holding
+    /// outer locks (such as `Backend.surfaces_lock`) can flush after unlocking.
+    pub fn dropNoFlush(self: *SwapChain) bool {
         self.mu.lock();
         if (self.released or self.drawing >= 0) {
             self.mu.unlock();
-            return;
+            return false;
         }
         self.dropped = true;
-        var flush = false;
+        var need_flush = false;
         if (self.layer.id != null) {
             // Always clear contents (and any motion layers) in one transaction without implicit
             // animations. Motion layers stay pending: the first present after the window returns
@@ -366,15 +383,14 @@ pub const SwapChain = struct {
                 self.motion.dropLayers();
             }
             ca.Transaction.commit();
-            flush = true;
+            need_flush = true;
         }
         self.freeLocked(0);
         self.freeLocked(1);
         self.front = -1;
         self.on_screen = false;
         self.mu.unlock();
-        // drop may run on the rendering thread, which has no run loop to commit the transaction.
-        if (flush) ca.Transaction.flush();
+        return need_flush;
     }
 
     pub fn release(self: *SwapChain) void {

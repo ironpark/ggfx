@@ -89,6 +89,8 @@ pub const Sels = struct {
     newBufferWithLength_options: Sel = null,
     newTextureWithDescriptor: Sel = null,
     newTextureWithDescriptor_iosurface_plane: Sel = null,
+    minimumLinearTextureAlignmentForPixelFormat: Sel = null,
+    newTextureWithDescriptor_offset_bytesPerRow: Sel = null,
 
     // MTLLibrary
     newFunctionWithName: Sel = null,
@@ -313,6 +315,8 @@ fn loadInternal() ?Runtime {
         .newBufferWithLength_options = sel_reg("newBufferWithLength:options:"),
         .newTextureWithDescriptor = sel_reg("newTextureWithDescriptor:"),
         .newTextureWithDescriptor_iosurface_plane = sel_reg("newTextureWithDescriptor:iosurface:plane:"),
+        .minimumLinearTextureAlignmentForPixelFormat = sel_reg("minimumLinearTextureAlignmentForPixelFormat:"),
+        .newTextureWithDescriptor_offset_bytesPerRow = sel_reg("newTextureWithDescriptor:offset:bytesPerRow:"),
 
         .newFunctionWithName = sel_reg("newFunctionWithName:"),
 
@@ -394,10 +398,11 @@ fn loadInternal() ?Runtime {
     return rt;
 }
 
-/// Casts objc_msgSend to an exact non-variadic `callconv(.c)` function pointer.
+/// Casts `rt.objc_msgSend` to an exact non-variadic `callconv(.c)` function pointer without
+/// re-loading the `LazyOnce` runtime pointer.
 /// Enforces at comptime that the signature is non-variadic, C calling convention,
 /// and does not return a struct > 16 bytes (which would require objc_msgSend_stret on x86_64).
-pub inline fn send(comptime FnPtr: type) FnPtr {
+pub inline fn sendWith(rt: *const Runtime, comptime FnPtr: type) FnPtr {
     comptime {
         const ptr_info = @typeInfo(FnPtr).pointer;
         const fn_info = @typeInfo(ptr_info.child).@"fn";
@@ -413,7 +418,12 @@ pub inline fn send(comptime FnPtr: type) FnPtr {
             }
         }
     }
-    return @ptrCast(@alignCast(get().objc_msgSend));
+    return @ptrCast(@alignCast(rt.objc_msgSend));
+}
+
+/// Casts objc_msgSend to an exact non-variadic `callconv(.c)` function pointer.
+pub inline fn send(comptime FnPtr: type) FnPtr {
+    return sendWith(get(), FnPtr);
 }
 
 pub inline fn autoreleasePoolPush() ?*anyopaque {
@@ -547,4 +557,18 @@ test "dispatchSyncMain runs inline on the main thread instead of self-deadlockin
     const t2 = try std.Thread.spawn(.{}, Off.run, .{});
     t2.join();
     try std.testing.expectEqual(@as(?bool, false), Off.result);
+}
+
+test "sendWith dispatches using cached Runtime and linear texture selectors are registered (O1/O7)" {
+    const rt = ensureLoaded() orelse return error.SkipZigTest;
+    try std.testing.expect(rt.sels.minimumLinearTextureAlignmentForPixelFormat != null);
+    try std.testing.expect(rt.sels.newTextureWithDescriptor_offset_bytesPerRow != null);
+
+    const pool = autoreleasePoolPush();
+    defer autoreleasePoolPop(pool);
+    const ns_str = nsStringFromSlice("sendWith");
+    try std.testing.expect(ns_str != null);
+    defer release(ns_str);
+    const cstr = sendWith(rt, *const fn (Id, Sel) callconv(.c) ?[*:0]const u8)(ns_str, rt.sels.UTF8String) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("sendWith", std.mem.span(cstr));
 }

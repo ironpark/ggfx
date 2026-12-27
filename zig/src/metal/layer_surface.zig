@@ -83,12 +83,21 @@ pub const LayerSurface = struct {
     /// so the next acquire restores the real drawable size. Callers must serialize this against
     /// `applyDrawableSizeIfNeeded` / `nextDrawable` / `release` via `Surface.state_mu`.
     pub fn dropDrawables(self: *LayerSurface) void {
+        if (self.dropDrawablesNoFlush()) {
+            ca.Transaction.flush();
+        }
+    }
+
+    /// Like `dropDrawables`, but returns whether a CATransaction was committed so callers holding
+    /// outer locks (such as `Backend.surfaces_lock`) can flush after unlocking.
+    pub fn dropDrawablesNoFlush(self: *LayerSurface) bool {
+        var need_flush = false;
         if (self.ml.id != null) {
             ca.Transaction.begin();
             ca.Transaction.setDisableActions(true);
             self.ml.setDrawableSize(1, 1);
             ca.Transaction.commit();
-            ca.Transaction.flush();
+            need_flush = true;
         }
         self.dropped.store(true, .release);
         self.mu.lock();
@@ -96,6 +105,7 @@ pub const LayerSurface = struct {
             self.drawable_size_dirty = true;
         }
         self.mu.unlock();
+        return need_flush;
     }
 
     const SetTxCtx = struct {

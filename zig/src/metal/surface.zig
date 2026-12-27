@@ -199,22 +199,36 @@ pub const Surface = struct {
     /// Marks the end of a render batch on the rendering thread and, if the window is hidden
     /// and no intermediate-flush drawable remains in flight, runs the deferred drop.
     pub fn endFrameAndDropIfHidden(self: *Surface, end_of_frame: bool) void {
+        if (self.endFrameAndDropIfHiddenNoFlush(end_of_frame)) {
+            ca.Transaction.flush();
+        }
+    }
+
+    /// Like `endFrameAndDropIfHidden`, returning whether a CATransaction needs flushing outside
+    /// any outer locks.
+    pub fn endFrameAndDropIfHiddenNoFlush(self: *Surface, end_of_frame: bool) bool {
         self.state_mu.lock();
         self.in_frame = false;
         if (end_of_frame and self.has_pending) {
             self.pending_after_end_frame = true;
         }
-        self.dropIfHiddenLocked(true, true);
+        return self.dropIfHiddenLocked(true, true);
     }
 
     /// Reclaims drawables when no render batch or unpresented drawable is active and a hide
     /// transition or newly acquired hidden drawable needs reclamation.
     pub fn dropIfHidden(self: *Surface) void {
-        self.state_mu.lock();
-        self.dropIfHiddenLocked(false, true);
+        if (self.dropIfHiddenNoFlush()) {
+            ca.Transaction.flush();
+        }
     }
 
-    fn dropIfHiddenLocked(self: *Surface, allow_discard_pending: bool, reset_kept: bool) void {
+    pub fn dropIfHiddenNoFlush(self: *Surface) bool {
+        self.state_mu.lock();
+        return self.dropIfHiddenLocked(false, true);
+    }
+
+    fn dropIfHiddenLocked(self: *Surface, allow_discard_pending: bool, reset_kept: bool) bool {
         const can_drop_pending = allow_discard_pending and self.has_pending and self.pending_after_end_frame;
         if (self.released or
             self.in_frame or
@@ -224,7 +238,7 @@ pub const Surface = struct {
             (self.drop_hide_gen <= self.dropped_gen and self.drawables_dropped))
         {
             self.state_mu.unlock();
-            return;
+            return false;
         }
         const gen = self.drop_hide_gen;
         self.dropping = true;
@@ -234,10 +248,11 @@ pub const Surface = struct {
         }
         self.state_mu.unlock();
 
-        self.finishDrop(gen, can_drop_pending, reset_kept);
+        return self.finishDrop(gen, can_drop_pending, reset_kept);
     }
 
-    fn finishDrop(self: *Surface, gen: u64, discard_pending: bool, reset_kept: bool) void {
+    fn finishDrop(self: *Surface, gen: u64, discard_pending: bool, reset_kept: bool) bool {
+        var need_flush = false;
         defer {
             self.state_mu.lock();
             if (gen > self.dropped_gen) self.dropped_gen = gen;
@@ -256,10 +271,11 @@ pub const Surface = struct {
             hook.call(hook.ctx);
         }
         if (self.swap_chain) |*sc| {
-            sc.drop();
+            need_flush = sc.dropNoFlush();
         } else if (self.layer_surf) |*ls| {
-            ls.dropDrawables();
+            need_flush = ls.dropDrawablesNoFlush();
         }
+        return need_flush;
     }
 
     pub fn resetKeptAndDamage(self: *Surface) void {
@@ -358,9 +374,15 @@ pub const Surface = struct {
     /// Drops any acquired-but-unpresented drawable or swap-chain slot (including resetting `sc.drawing`).
     /// Must run on the rendering thread; callers flush any active render encoder targeting this surface first.
     pub fn discardPending(self: *Surface) void {
+        if (self.discardPendingNoFlush()) {
+            ca.Transaction.flush();
+        }
+    }
+
+    pub fn discardPendingNoFlush(self: *Surface) bool {
         self.discardPendingResources();
         self.clearPendingDrawable();
-        self.dropIfHidden();
+        return self.dropIfHiddenNoFlush();
     }
 
     /// Promotes uncommitted per-CB surface state once the command buffer `committed_gen`
@@ -395,15 +417,23 @@ pub const Surface = struct {
     /// Discards drawables acquired only in the aborted CB; preserves already-committed
     /// drawables and restores `cleared` to `committed_cleared`.
     pub fn rollbackUncommitted(self: *Surface) void {
+        if (self.rollbackUncommittedNoFlush()) {
+            ca.Transaction.flush();
+        }
+    }
+
+    pub fn rollbackUncommittedNoFlush(self: *Surface) bool {
         if (self.batch_acquired) {
-            self.discardPending();
+            const need_flush = self.discardPendingNoFlush();
             self.mu.lock();
             self.pending_state = .fresh;
             self.mu.unlock();
+            return need_flush;
         } else {
             self.cleared = self.committed_cleared;
             self.encoded_cb_gen = 0;
             self.cleared_cb_gen = 0;
+            return false;
         }
     }
 
@@ -514,6 +544,14 @@ pub const Surface = struct {
     }
 
     pub fn setWindowState(self: *Surface, flags: u32) void {
+        if (self.setWindowStateNoFlush(flags)) {
+            ca.Transaction.flush();
+        }
+    }
+
+    /// Like `setWindowState`, returning whether a CATransaction was committed so callers
+    /// holding `Backend.surfaces_lock` can flush after unlocking.
+    pub fn setWindowStateNoFlush(self: *Surface, flags: u32) bool {
         const live_resizing = (flags & abi.window_live_resizing) != 0;
         const fullscreen = (flags & abi.window_fullscreen) != 0;
         const hidden = (flags & abi.window_hidden) != 0;
@@ -530,7 +568,7 @@ pub const Surface = struct {
         }
 
         if (!hidden or was_hidden) {
-            return;
+            return false;
         }
 
         self.state_mu.lock();
@@ -539,7 +577,7 @@ pub const Surface = struct {
         const can_drop_pending = self.has_pending and self.pending_after_end_frame;
         if (self.released or self.in_frame or (self.has_pending and !can_drop_pending) or self.dropping) {
             self.state_mu.unlock();
-            return;
+            return false;
         }
         self.dropping = true;
         if (can_drop_pending) {
@@ -548,7 +586,7 @@ pub const Surface = struct {
         }
         self.state_mu.unlock();
 
-        self.finishDrop(gen, can_drop_pending, false);
+        return self.finishDrop(gen, can_drop_pending, false);
     }
 
     pub fn kept(self: *Surface) bool {
