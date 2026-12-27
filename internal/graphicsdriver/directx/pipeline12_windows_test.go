@@ -236,16 +236,16 @@ func TestDrawListState12RootCBVCache(t *testing.T) {
 	// Simulate an active SRV binding and verify resetDescriptorBindings invalidates b0, b1, and SRV.
 	var dummyRes _ID3D12Resource
 	state.srvValid = true
-	state.srvResources[0] = &dummyRes
-	state.srvFormats[0] = graphicsdriver.PixelFormatRGBA8
+	state.srvKey.resources[0] = &dummyRes
+	state.srvKey.formats[0] = graphicsdriver.PixelFormatRGBA8
 
 	state.resetDescriptorBindings()
 	if state.internalCBVValid || state.userCBVValid || state.srvValid {
 		t.Fatalf("resetDescriptorBindings did not clear valid flags: b0=%v b1=%v srv=%v",
 			state.internalCBVValid, state.userCBVValid, state.srvValid)
 	}
-	if state.srvResources[0] != nil || state.srvFormats[0] != 0 {
-		t.Fatalf("resetDescriptorBindings did not clear cached SRV arrays")
+	if state.srvKey != (srvTableKey{}) {
+		t.Fatalf("resetDescriptorBindings did not clear cached SRV key")
 	}
 	if !state.bindInternalCBV(0x1100) {
 		t.Fatal("b0 must rebind after resetDescriptorBindings even for same address")
@@ -323,13 +323,16 @@ func TestPipelineStatesDescriptorBudgetAndReset(t *testing.T) {
 
 	var p pipelineStates
 	p.frames[0].descriptors = maxDescriptorsPerFrame - graphics.ShaderSrcImageCount
-	if !p.hasRoom(0, 512) {
+	if !p.hasRoom(0, 512, true) {
 		t.Fatal("hasRoom should be true when exactly one SRV table and uniform budget fit")
 	}
 
 	p.frames[0].descriptors = maxDescriptorsPerFrame - graphics.ShaderSrcImageCount + 1
-	if p.hasRoom(0, 512) {
-		t.Fatal("hasRoom should be false when fewer than ShaderSrcImageCount descriptors remain")
+	if p.hasRoom(0, 512, true) {
+		t.Fatal("hasRoom should be false when fewer than ShaderSrcImageCount descriptors remain and needSRV is true")
+	}
+	if !p.hasRoom(0, 512, false) {
+		t.Fatal("hasRoom should be true when SRV table is cached (needSRV == false) even at descriptor limit")
 	}
 
 	p.frames[0].lastInternalVersion = 1
@@ -339,7 +342,7 @@ func TestPipelineStatesDescriptorBudgetAndReset(t *testing.T) {
 	p.frames[0].zeroUserGPU = 0x3000
 
 	p.resetFrame(0, false)
-	if !p.hasRoom(0, 512) {
+	if !p.hasRoom(0, 512, true) {
 		t.Fatal("hasRoom should be true after resetFrame")
 	}
 	f := &p.frames[0]
@@ -372,20 +375,20 @@ func TestUniformRingBudgetOverflowAndShrink(t *testing.T) {
 	// Ordinary full 16 MiB ring: fast path fits up to exact capacity, then forces drain.
 	f.size = maxUniformRingBytes
 	f.offset = maxUniformRingBytes - 512
-	if !p.hasRoom(0, 512) {
+	if !p.hasRoom(0, 512, true) {
 		t.Fatal("hasRoom should be true when exact remaining ring bytes fit")
 	}
-	if p.hasRoom(0, 768) {
+	if p.hasRoom(0, 768, true) {
 		t.Fatal("hasRoom should be false when growth would exceed maxUniformRingBytes")
 	}
-	if !p.hasRoom(0, 0) {
+	if !p.hasRoom(0, 0, true) {
 		t.Fatal("hasRoom should be true when draw reuses cached uniforms (needUniformBytes == 0)")
 	}
 
 	// Safe subtraction when offset is near MaxUint64 (must never wrap around).
 	f.size = math.MaxUint64
 	f.offset = math.MaxUint64 - 256
-	if p.hasRoom(0, 512) {
+	if p.hasRoom(0, 512, true) {
 		t.Fatal("hasRoom must reject near-MaxUint64 overflow")
 	}
 
@@ -393,16 +396,16 @@ func TestUniformRingBudgetOverflowAndShrink(t *testing.T) {
 	// allowed once the slot is drained empty (offset == 0 && retiredBytes == 0).
 	oversized := uint64(maxUniformRingBytes + 4096)
 	*f = frameUniforms12{size: minUniformRingSize, offset: 512}
-	if p.hasRoom(0, oversized) {
+	if p.hasRoom(0, oversized, true) {
 		t.Fatal("oversized draw must trigger drain when slot has live bytes")
 	}
 	*f = frameUniforms12{size: minUniformRingSize, offset: 0, retiredBytes: 0}
-	if !p.hasRoom(0, oversized) {
+	if !p.hasRoom(0, oversized, true) {
 		t.Fatal("oversized draw must be allowed once slot is drained empty")
 	}
 	// After an oversized draw ran, any subsequent draw must drain so the oversized buffer is freed.
 	*f = frameUniforms12{size: oversized, offset: oversized}
-	if p.hasRoom(0, 256) {
+	if p.hasRoom(0, 256, true) {
 		t.Fatal("follow-up draw after oversized buffer must trigger drain")
 	}
 
@@ -505,5 +508,264 @@ func TestUnderlayLocalClip(t *testing.T) {
 		if got := underlayLocalClip(b, tc.clip, tc.visible); got != tc.want {
 			t.Errorf("%s: underlayLocalClip = %+v, want %+v", tc.name, got, tc.want)
 		}
+	}
+}
+
+// O3: Verify quadInputElementDescsForDX12 matches QuadInstance per-instance layout and that
+// pipelineStateKey separates triangle PSOs from instanced-quad PSOs.
+func TestQuadInputLayoutAndPipelineStateKey(t *testing.T) {
+	if len(quadInputElementDescsForDX12) != 3 {
+		t.Fatalf("len(quadInputElementDescsForDX12) = %d, want 3", len(quadInputElementDescsForDX12))
+	}
+	for i, d := range quadInputElementDescsForDX12 {
+		if d.SemanticName != vertexAttributeSemanticName {
+			t.Errorf("desc[%d].SemanticName mismatch", i)
+		}
+		if d.SemanticIndex != uint32(i) {
+			t.Errorf("desc[%d].SemanticIndex = %d, want %d", i, d.SemanticIndex, i)
+		}
+		if d.Format != _DXGI_FORMAT_R32G32B32A32_FLOAT {
+			t.Errorf("desc[%d].Format = %d, want R32G32B32A32_FLOAT", i, d.Format)
+		}
+		if d.InputSlot != 0 {
+			t.Errorf("desc[%d].InputSlot = %d, want 0", i, d.InputSlot)
+		}
+		if d.AlignedByteOffset != _D3D12_APPEND_ALIGNED_ELEMENT {
+			t.Errorf("desc[%d].AlignedByteOffset = %#x, want APPEND_ALIGNED_ELEMENT", i, d.AlignedByteOffset)
+		}
+		if d.InputSlotClass != _D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA {
+			t.Errorf("desc[%d].InputSlotClass = %d, want PER_INSTANCE_DATA", i, d.InputSlotClass)
+		}
+		if d.InstanceDataStepRate != 1 {
+			t.Errorf("desc[%d].InstanceDataStepRate = %d, want 1", i, d.InstanceDataStepRate)
+		}
+	}
+
+	triPSO := &_ID3D12PipelineState{}
+	quadPSO := &_ID3D12PipelineState{}
+	triKey := pipelineStateKey{
+		blend:          graphicsdriver.BlendSourceOver,
+		rtvFormat:      _DXGI_FORMAT_R8G8B8A8_UNORM,
+		dsvFormat:      _DXGI_FORMAT_UNKNOWN,
+		instancedQuads: false,
+	}
+	quadKey := triKey
+	quadKey.instancedQuads = true
+	if triKey == quadKey {
+		t.Fatal("pipelineStateKey failed to distinguish triangles vs instancedQuads")
+	}
+
+	sh := &shader12{
+		pipelineStates: map[pipelineStateKey]*_ID3D12PipelineState{
+			triKey:  triPSO,
+			quadKey: quadPSO,
+		},
+	}
+	gotTri, err := sh.pipelineState(graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, _DXGI_FORMAT_R8G8B8A8_UNORM, _DXGI_FORMAT_UNKNOWN, false)
+	if err != nil || gotTri != triPSO {
+		t.Fatalf("triangle pipelineState = (%p, %v), want (%p, nil)", gotTri, err, triPSO)
+	}
+	gotQuad, err := sh.pipelineState(graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, _DXGI_FORMAT_R8G8B8A8_UNORM, _DXGI_FORMAT_UNKNOWN, true)
+	if err != nil || gotQuad != quadPSO {
+		t.Fatalf("quad pipelineState = (%p, %v), want (%p, nil)", gotQuad, err, quadPSO)
+	}
+}
+
+// O1: Per-frame SRV descriptor table cache reuses GPU handles for repeated source-texture tuples
+// without consuming extra descriptors or calling CreateShaderResourceView again, sustains >4096
+// alternating draws without exhausting the heap, distinguishes formats, and clears on resetFrame.
+func TestPipelineStatesSRVCache(t *testing.T) {
+	fake := newFakeD3D12(t)
+	device := &_ID3D12Device{vtbl: &fakeDeviceVtbl}
+	cmdList := &_ID3D12GraphicsCommandList{vtbl: &fakeListVtbl}
+	fake.listOpen = true
+
+	const descSize = 32
+	var p pipelineStates
+	p.rootSignature = &_ID3D12RootSignature{}
+	p.shaderDescriptorHeap = &_ID3D12DescriptorHeap{vtbl: &fakeHeapVtbl}
+	p.shaderDescriptorSize = descSize
+	p.shaderDescriptorCPUStart = _D3D12_CPU_DESCRIPTOR_HANDLE{ptr: 0x10000}
+	p.shaderDescriptorGPUStart = _D3D12_GPU_DESCRIPTOR_HANDLE{ptr: 0x20000}
+
+	// Pre-populate a backing uniform buffer so prepareDraw writes into real Go memory.
+	uniformBacking := make([]byte, minUniformRingSize)
+	p.frames[0] = frameUniforms12{
+		buffer:     &_ID3D12Resource{vtbl: &fakeResourceVtbl},
+		gpuAddress: 0x80000000,
+		data:       unsafe.Pointer(&uniformBacking[0]),
+		size:       uint64(len(uniformBacking)),
+	}
+
+	pso := &_ID3D12PipelineState{}
+	sh := &shader12{
+		pipelineStates: map[pipelineStateKey]*_ID3D12PipelineState{
+			{
+				blend:     graphicsdriver.BlendCopy,
+				rtvFormat: _DXGI_FORMAT_R8G8B8A8_UNORM,
+				dsvFormat: _DXGI_FORMAT_UNKNOWN,
+			}: pso,
+		},
+	}
+
+	makeImg := func(format graphicsdriver.PixelFormat) *image12 {
+		return &image12{
+			width:   16,
+			height:  16,
+			format:  format,
+			texture: &_ID3D12Resource{vtbl: &fakeResourceVtbl},
+		}
+	}
+	imgA := makeImg(graphicsdriver.PixelFormatRGBA8)
+	imgB := makeImg(graphicsdriver.PixelFormatRGBA8)
+	imgC := makeImg(graphicsdriver.PixelFormatA8)
+	imgD := makeImg(graphicsdriver.PixelFormatRGBA8)
+
+	tuples := [][graphics.ShaderSrcImageCount]*image12{
+		{imgA},
+		{imgB},
+		{imgC},
+		{imgA, imgD},
+	}
+
+	var listState drawListState12
+	internal := make([]uint32, graphics.PreservedUniformDwordCount)
+	versions := graphicsdriver.UniformVersions{Internal: 1}
+	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}
+
+	// First draw with each of the 4 distinct tuples populates the cache.
+	wantHandles := make([]uint64, len(tuples))
+	for idx, srcs := range tuples {
+		key := makeSRVTableKey(srcs)
+		if !p.needsSRVDescriptors(0, &listState, key) {
+			t.Fatalf("tuple %d unexpectedly cached before first draw", idx)
+		}
+		if err := p.drawTriangles(device, cmdList, &listState, 0, _DXGI_FORMAT_R8G8B8A8_UNORM, _DXGI_FORMAT_UNKNOWN, srcs, key, sh, regions, internal, nil, versions, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, 0); err != nil {
+			t.Fatalf("drawTriangles tuple %d: %v", idx, err)
+		}
+		wantHandles[idx] = fake.boundSRVHandles[len(fake.boundSRVHandles)-1]
+	}
+	if got, want := p.frames[0].descriptors, len(tuples)*graphics.ShaderSrcImageCount; got != want {
+		t.Fatalf("descriptors after 4 unique tuples = %d, want %d", got, want)
+	}
+	if got, want := fake.srvCreated, len(tuples)*graphics.ShaderSrcImageCount; got != want {
+		t.Fatalf("CreateShaderResourceView calls = %d, want %d", got, want)
+	}
+
+	// Alternate across the 4 cached tuples more than maxDrawsPerFrame times:
+	// ZERO new descriptors, ZERO new CreateShaderResourceView calls, exact GPU handle reuse.
+	const alternatingDraws = maxDrawsPerFrame + 512
+	for i := range alternatingDraws {
+		idx := i % len(tuples)
+		srcs := tuples[idx]
+		key := makeSRVTableKey(srcs)
+		if p.needsSRVDescriptors(0, &listState, key) {
+			t.Fatalf("draw %d: cached tuple %d reported needsSRVDescriptors=true", i, idx)
+		}
+		if !p.hasRoom(0, 0, false) {
+			t.Fatalf("draw %d: hasRoom returned false for cached SRV & cached uniforms", i)
+		}
+		if err := p.drawTriangles(device, cmdList, &listState, 0, _DXGI_FORMAT_R8G8B8A8_UNORM, _DXGI_FORMAT_UNKNOWN, srcs, key, sh, regions, internal, nil, versions, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, 0); err != nil {
+			t.Fatalf("draw %d: %v", i, err)
+		}
+		gotHandle := fake.boundSRVHandles[len(fake.boundSRVHandles)-1]
+		if gotHandle != wantHandles[idx] {
+			t.Fatalf("draw %d tuple %d: bound GPU handle %#x, want cached %#x", i, idx, gotHandle, wantHandles[idx])
+		}
+	}
+	if got, want := p.frames[0].descriptors, len(tuples)*graphics.ShaderSrcImageCount; got != want {
+		t.Fatalf("descriptors grew during cached alternating draws: got %d, want %d", got, want)
+	}
+	if got, want := fake.srvCreated, len(tuples)*graphics.ShaderSrcImageCount; got != want {
+		t.Fatalf("CreateShaderResourceView called during cached draws: got %d, want %d", got, want)
+	}
+
+	// Same resource pointer with different pixel format must miss the cache.
+	imgAAsA8 := &image12{width: 16, height: 16, format: graphicsdriver.PixelFormatA8, texture: imgA.texture}
+	altSrcs := [graphics.ShaderSrcImageCount]*image12{imgAAsA8}
+	altKey := makeSRVTableKey(altSrcs)
+	if !p.needsSRVDescriptors(0, &listState, altKey) {
+		t.Fatal("same resource with different PixelFormat must not alias srvCache entry")
+	}
+
+	// resetFrame clears srvCache and descriptors so subsequent draws re-populate from offset 0.
+	p.resetFrame(0, false)
+	listState = drawListState12{}
+	if len(p.frames[0].srvCache) != 0 || p.frames[0].descriptors != 0 {
+		t.Fatalf("resetFrame did not clear srvCache (%d) or descriptors (%d)", len(p.frames[0].srvCache), p.frames[0].descriptors)
+	}
+	if !p.needsSRVDescriptors(0, &listState, makeSRVTableKey(tuples[0])) {
+		t.Fatal("tuple 0 should need descriptors again after resetFrame")
+	}
+}
+
+// O6: Pooled CPU-only descriptor heap grows in 256-slot chunks, reuses freed slots without extra
+// COM heaps or GetCPUDescriptorHandleForHeapStart calls, and releases every chunk on release().
+func TestDescriptorPool12ChunkGrowthAndReuse(t *testing.T) {
+	fake := newFakeD3D12(t)
+	device := &_ID3D12Device{vtbl: &fakeDeviceVtbl}
+
+	const descSize = 32
+	var pool descriptorPool12
+	pool.init(_D3D12_DESCRIPTOR_HEAP_TYPE_RTV, descSize)
+
+	const totalAllocs = descriptorPoolChunkSize + 10
+	seenHandles := make(map[uintptr]int, totalAllocs)
+	slots := make([]int, totalAllocs)
+	handles := make([]_D3D12_CPU_DESCRIPTOR_HANDLE, totalAllocs)
+
+	for i := range totalAllocs {
+		slot, h, err := pool.alloc(device)
+		if err != nil {
+			t.Fatalf("alloc %d: %v", i, err)
+		}
+		if slot != i {
+			t.Fatalf("alloc %d: slot = %d, want %d", i, slot, i)
+		}
+		if prev, dup := seenHandles[h.ptr]; dup {
+			t.Fatalf("alloc %d duplicated handle %#x from slot %d", i, h.ptr, prev)
+		}
+		seenHandles[h.ptr] = slot
+		slots[i] = slot
+		handles[i] = h
+	}
+
+	if fake.heapsCreated != 2 {
+		t.Fatalf("heapsCreated = %d, want 2 chunks for %d allocs", fake.heapsCreated, totalAllocs)
+	}
+	if fake.heapStartCalls != 2 {
+		t.Fatalf("GetCPUDescriptorHandleForHeapStart called %d times, want 2 (once per chunk)", fake.heapStartCalls)
+	}
+
+	// Free three slots across both chunks and confirm LIFO reuse with zero new heaps/calls.
+	freed := []int{5, 100, descriptorPoolChunkSize + 4}
+	for _, s := range freed {
+		pool.freeSlot(s)
+	}
+	for i := len(freed) - 1; i >= 0; i-- {
+		wantSlot := freed[i]
+		gotSlot, gotHandle, err := pool.alloc(device)
+		if err != nil {
+			t.Fatalf("re-alloc %d: %v", wantSlot, err)
+		}
+		if gotSlot != wantSlot || gotHandle != handles[wantSlot] {
+			t.Fatalf("re-alloc got (%d, %#x), want (%d, %#x)", gotSlot, gotHandle.ptr, wantSlot, handles[wantSlot].ptr)
+		}
+	}
+	if fake.heapsCreated != 2 || fake.heapStartCalls != 2 {
+		t.Fatalf("reuse unexpectedly created heaps (%d) or queried heap starts (%d)", fake.heapsCreated, fake.heapStartCalls)
+	}
+
+	pool.release()
+	if fake.heapsReleased != 2 {
+		t.Fatalf("heapsReleased = %d, want 2", fake.heapsReleased)
+	}
+	if len(pool.heaps) != 0 || pool.nextIndex != 0 || len(pool.free) != 0 {
+		t.Fatalf("pool not cleared after release: heaps=%d next=%d free=%d", len(pool.heaps), pool.nextIndex, len(pool.free))
+	}
+	// Post-release freeSlot must be a safe no-op.
+	pool.freeSlot(0)
+	if len(pool.free) != 0 {
+		t.Fatalf("post-release freeSlot appended to free list")
 	}
 }

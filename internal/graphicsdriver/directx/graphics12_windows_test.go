@@ -61,10 +61,33 @@ type fakeD3D12 struct {
 	// executed are the barriers of the command lists submitted to the queue, in order.
 	executed []_D3D12_RESOURCE_BARRIER_Transition
 
-	resizes    map[uintptr]int
-	presents   map[uintptr]int
-	swapBufs   []*_ID3D12Resource
-	rtvCreated int
+	resizes              map[uintptr]int
+	presents             map[uintptr]int
+	swapBufs             []*_ID3D12Resource
+	rtvCreated           int
+	dsvCreated           int
+	srvCreated           int
+	heapsCreated         int
+	heapsReleased        int
+	heapStartCalls       int
+	nextHeapBase         uintptr
+	heapBases            map[uintptr]uintptr
+	buffersCreated       int
+	buffersReleased      int
+	mapCalls             int
+	unmapCalls           int
+	nextGPUAddr          uint64
+	bufferData           map[uintptr][]byte
+	bufferGPUAddr        map[uintptr]uint64
+	resourceBarrierCalls int
+	omSetRTCalls         int
+	clearDSVCalls        int
+	lastClearedDSV       uintptr
+	vertexBufferViews    []_D3D12_VERTEX_BUFFER_VIEW
+	indexBufferSets      int
+	boundSRVHandles      []uint64
+	drawInstancedCalls   [][4]uint32
+	drawIndexedCalls     [][5]uint32
 }
 
 var (
@@ -90,15 +113,51 @@ func initFakeVtbls() {
 	fakeDeviceVtbl.GetDeviceRemovedReason = syscall.NewCallback(func(this uintptr) uintptr {
 		return f().deviceRemovedHR
 	})
+	fakeDeviceVtbl.CreateCommittedResource = syscall.NewCallback(func(this uintptr, hp *_D3D12_HEAP_PROPERTIES, hf uintptr, desc *_D3D12_RESOURCE_DESC, initState uintptr, clearVal *_D3D12_CLEAR_VALUE, riid *windows.GUID, out **_ID3D12Resource) uintptr {
+		f().buffersCreated++
+		res := &_ID3D12Resource{vtbl: &fakeResourceVtbl}
+		key := uintptr(unsafe.Pointer(res))
+		size := desc.Width
+		if size == 0 {
+			size = 64
+		}
+		f().bufferData[key] = make([]byte, size)
+		f().nextGPUAddr += 0x1000000
+		f().bufferGPUAddr[key] = f().nextGPUAddr
+		*out = res
+		return 0
+	})
+	fakeDeviceVtbl.CreateDescriptorHeap = syscall.NewCallback(func(this uintptr, desc *_D3D12_DESCRIPTOR_HEAP_DESC, riid *windows.GUID, out **_ID3D12DescriptorHeap) uintptr {
+		f().heapsCreated++
+		h := &_ID3D12DescriptorHeap{vtbl: &fakeHeapVtbl}
+		f().nextHeapBase += 0x10000
+		f().heapBases[uintptr(unsafe.Pointer(h))] = f().nextHeapBase
+		*out = h
+		return 0
+	})
+	fakeDeviceVtbl.CreateShaderResourceView = syscall.NewCallback(func(this, res, desc, handle uintptr) uintptr {
+		f().srvCreated++
+		return 0
+	})
 	fakeDeviceVtbl.CreateRenderTargetView = syscall.NewCallback(func(this, res, desc, handle uintptr) uintptr {
 		f().rtvCreated++
 		return 0
 	})
+	fakeDeviceVtbl.CreateDepthStencilView = syscall.NewCallback(func(this, res, desc, handle uintptr) uintptr {
+		f().dsvCreated++
+		return 0
+	})
 	fakeHeapVtbl.Release = syscall.NewCallback(func(this uintptr) uintptr {
+		f().heapsReleased++
 		return 0
 	})
 	fakeHeapVtbl.GetCPUDescriptorHandleForHeapStart = syscall.NewCallback(func(this uintptr, out *_D3D12_CPU_DESCRIPTOR_HANDLE) uintptr {
-		out.ptr = 0x1000
+		f().heapStartCalls++
+		if base, ok := f().heapBases[this]; ok {
+			out.ptr = base
+		} else {
+			out.ptr = 0x1000
+		}
 		return 0
 	})
 	fakeListVtbl.Release = syscall.NewCallback(func(this uintptr) uintptr {
@@ -126,15 +185,134 @@ func initFakeVtbls() {
 		f().recording = nil
 		return 0
 	})
-	fakeListVtbl.ResourceBarrier = syscall.NewCallback(func(this, n, p uintptr) uintptr {
+	fakeListVtbl.ResourceBarrier = syscall.NewCallback(func(this, n uintptr, p *_D3D12_RESOURCE_BARRIER_Transition) uintptr {
 		if !f().listOpen {
 			f().misuses++
 			return 0
 		}
-		bs := unsafe.Slice((*_D3D12_RESOURCE_BARRIER_Transition)(unsafe.Pointer(p)), n)
+		f().resourceBarrierCalls++
+		bs := unsafe.Slice(p, n)
 		f().recording = append(f().recording, bs...)
 		return 0
 	})
+	fakeListVtbl.SetGraphicsRootSignature = syscall.NewCallback(func(this, rs uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+		}
+		return 0
+	})
+	fakeListVtbl.SetDescriptorHeaps = syscall.NewCallback(func(this, n, pp uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+		}
+		return 0
+	})
+	fakeListVtbl.IASetPrimitiveTopology = syscall.NewCallback(func(this, topo uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+		}
+		return 0
+	})
+	fakeListVtbl.SetPipelineState = syscall.NewCallback(func(this, ps uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+		}
+		return 0
+	})
+	fakeListVtbl.RSSetViewports = syscall.NewCallback(func(this, n uintptr, p *_D3D12_VIEWPORT) uintptr {
+		if !f().listOpen {
+			f().misuses++
+		}
+		return 0
+	})
+	fakeListVtbl.RSSetScissorRects = syscall.NewCallback(func(this, n uintptr, p *_D3D12_RECT) uintptr {
+		if !f().listOpen {
+			f().misuses++
+		}
+		return 0
+	})
+	fakeListVtbl.IASetVertexBuffers = syscall.NewCallback(func(this, startSlot, n uintptr, p *_D3D12_VERTEX_BUFFER_VIEW) uintptr {
+		if !f().listOpen {
+			f().misuses++
+			return 0
+		}
+		if n > 0 && p != nil {
+			f().vertexBufferViews = append(f().vertexBufferViews, unsafe.Slice(p, n)...)
+		}
+		return 0
+	})
+	fakeListVtbl.IASetIndexBuffer = syscall.NewCallback(func(this uintptr, p *_D3D12_INDEX_BUFFER_VIEW) uintptr {
+		if !f().listOpen {
+			f().misuses++
+			return 0
+		}
+		f().indexBufferSets++
+		return 0
+	})
+	fakeListVtbl.OMSetRenderTargets = syscall.NewCallback(func(this, n uintptr, p *_D3D12_CPU_DESCRIPTOR_HANDLE, single uintptr, dsv *_D3D12_CPU_DESCRIPTOR_HANDLE) uintptr {
+		if !f().listOpen {
+			f().misuses++
+			return 0
+		}
+		f().omSetRTCalls++
+		return 0
+	})
+	fakeListVtbl.ClearDepthStencilView = syscall.NewCallback(func(this, dsv, clearFlags, depthBits, stencil, numRects, rects uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+			return 0
+		}
+		f().clearDSVCalls++
+		f().lastClearedDSV = dsv
+		return 0
+	})
+	fakeListVtbl.DrawInstanced = syscall.NewCallback(func(this, vCount, instCount, startV, startInst uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+			return 0
+		}
+		f().drawInstancedCalls = append(f().drawInstancedCalls, [4]uint32{uint32(vCount), uint32(instCount), uint32(startV), uint32(startInst)})
+		return 0
+	})
+	fakeListVtbl.DrawIndexedInstanced = syscall.NewCallback(func(this, idxCount, instCount, startIdx, baseV, startInst uintptr) uintptr {
+		if !f().listOpen {
+			f().misuses++
+			return 0
+		}
+		f().drawIndexedCalls = append(f().drawIndexedCalls, [5]uint32{uint32(idxCount), uint32(instCount), uint32(startIdx), uint32(baseV), uint32(startInst)})
+		return 0
+	})
+	if is64bit {
+		fakeListVtbl.SetGraphicsRootConstantBufferView = syscall.NewCallback(func(this, idx, addr uintptr) uintptr {
+			if !f().listOpen {
+				f().misuses++
+			}
+			return 0
+		})
+		fakeListVtbl.SetGraphicsRootDescriptorTable = syscall.NewCallback(func(this, idx, handle uintptr) uintptr {
+			if !f().listOpen {
+				f().misuses++
+				return 0
+			}
+			f().boundSRVHandles = append(f().boundSRVHandles, uint64(handle))
+			return 0
+		})
+	} else {
+		fakeListVtbl.SetGraphicsRootConstantBufferView = syscall.NewCallback(func(this, idx, addrLo, addrHi uintptr) uintptr {
+			if !f().listOpen {
+				f().misuses++
+			}
+			return 0
+		})
+		fakeListVtbl.SetGraphicsRootDescriptorTable = syscall.NewCallback(func(this, idx, handleLo, handleHi uintptr) uintptr {
+			if !f().listOpen {
+				f().misuses++
+				return 0
+			}
+			f().boundSRVHandles = append(f().boundSRVHandles, uint64(handleLo)|(uint64(handleHi)<<32))
+			return 0
+		})
+	}
 	fakeAllocVtbl.Release = syscall.NewCallback(func(this uintptr) uintptr {
 		return 0
 	})
@@ -154,7 +332,24 @@ func initFakeVtbls() {
 		return 0
 	})
 	fakeResourceVtbl.Release = syscall.NewCallback(func(this uintptr) uintptr {
+		f().buffersReleased++
+		delete(f().bufferData, this)
+		delete(f().bufferGPUAddr, this)
 		return 0
+	})
+	fakeResourceVtbl.Map = syscall.NewCallback(func(this, subres uintptr, readRange *_D3D12_RANGE, out *unsafe.Pointer) uintptr {
+		f().mapCalls++
+		if data, ok := f().bufferData[this]; ok && len(data) > 0 {
+			*out = unsafe.Pointer(&data[0])
+		}
+		return 0
+	})
+	fakeResourceVtbl.Unmap = syscall.NewCallback(func(this, subres uintptr, writtenRange *_D3D12_RANGE) uintptr {
+		f().unmapCalls++
+		return 0
+	})
+	fakeResourceVtbl.GetGPUVirtualAddress = syscall.NewCallback(func(this uintptr) uintptr {
+		return uintptr(f().bufferGPUAddr[this])
 	})
 	fakeSwapVtbl.Release = syscall.NewCallback(func(this uintptr) uintptr {
 		return 0
@@ -216,6 +411,10 @@ func newFakeD3D12(t *testing.T) *fakeD3D12 {
 		fenceCompleted: math.MaxUint64 - 1,
 		resizes:        map[uintptr]int{},
 		presents:       map[uintptr]int{},
+		heapBases:      map[uintptr]uintptr{},
+		bufferData:     map[uintptr][]byte{},
+		bufferGPUAddr:  map[uintptr]uint64{},
+		nextGPUAddr:    0x40000000,
 	}
 	theFakeD3D12 = fake
 	t.Cleanup(func() { theFakeD3D12 = nil })
@@ -501,12 +700,13 @@ func TestGraphics12LostAndClosedCommandListGuards(t *testing.T) {
 		a := newFakeSurface12(g)
 		b := newFakeSurface12(g)
 		img := &image12{
-			graphics:          g,
-			width:             16,
-			height:            16,
-			format:            graphicsdriver.PixelFormatRGBA8,
-			texture:           &_ID3D12Resource{vtbl: &fakeResourceVtbl},
-			dsvDescriptorHeap: &_ID3D12DescriptorHeap{vtbl: &fakeHeapVtbl},
+			graphics:  g,
+			width:     16,
+			height:    16,
+			format:    graphicsdriver.PixelFormatRGBA8,
+			texture:   &_ID3D12Resource{vtbl: &fakeResourceVtbl},
+			hasDSV:    true,
+			dsvHandle: _D3D12_CPU_DESCRIPTOR_HANDLE{ptr: 0x3000},
 		}
 		sh := &shader12{graphics: g}
 		pix := make([]byte, 4*2*2)
@@ -525,8 +725,14 @@ func TestGraphics12LostAndClosedCommandListGuards(t *testing.T) {
 		if err := g.SetVertices([]float32{1, 2, 3}, []uint32{0, 1, 2}); err != wantLost {
 			t.Errorf("SetVertices = %v, want latched %v", err, wantLost)
 		}
+		if err := g.SetQuadInstances([]graphics.QuadInstance{{}}); err != wantLost {
+			t.Errorf("SetQuadInstances = %v, want latched %v", err, wantLost)
+		}
 		if err := g.DrawTriangles(img, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 3}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, make([]uint32, graphics.PreservedUniformDwordCount), graphicsdriver.UniformVersions{Internal: 1}); err != wantLost {
 			t.Errorf("DrawTriangles = %v, want latched %v", err, wantLost)
+		}
+		if err := g.DrawQuads(img, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh, []graphicsdriver.QuadDstRegion{{Region: image.Rect(0, 0, 16, 16), QuadCount: 1}}, 0, graphicsdriver.BlendCopy, make([]uint32, graphics.PreservedUniformDwordCount), graphicsdriver.UniformVersions{Internal: 1}); err != wantLost {
+			t.Errorf("DrawQuads = %v, want latched %v", err, wantLost)
 		}
 		if _, err := g.newScreenImage(a, 640, 480); err != wantLost {
 			t.Errorf("newScreenImage = %v, want latched %v", err, wantLost)
@@ -551,12 +757,13 @@ func TestGraphics12LostAndClosedCommandListGuards(t *testing.T) {
 	t.Run("closed command list without device lost", func(t *testing.T) {
 		g, fake := newFakeGraphics12(t)
 		img := &image12{
-			graphics:          g,
-			width:             16,
-			height:            16,
-			format:            graphicsdriver.PixelFormatRGBA8,
-			texture:           &_ID3D12Resource{vtbl: &fakeResourceVtbl},
-			dsvDescriptorHeap: &_ID3D12DescriptorHeap{vtbl: &fakeHeapVtbl},
+			graphics:  g,
+			width:     16,
+			height:    16,
+			format:    graphicsdriver.PixelFormatRGBA8,
+			texture:   &_ID3D12Resource{vtbl: &fakeResourceVtbl},
+			hasDSV:    true,
+			dsvHandle: _D3D12_CPU_DESCRIPTOR_HANDLE{ptr: 0x3000},
 		}
 		sh := &shader12{graphics: g}
 		pix := make([]byte, 4*2*2)
@@ -567,6 +774,9 @@ func TestGraphics12LostAndClosedCommandListGuards(t *testing.T) {
 		}
 		if err := g.DrawTriangles(img, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 3}}, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, make([]uint32, graphics.PreservedUniformDwordCount), graphicsdriver.UniformVersions{Internal: 1}); err == nil {
 			t.Error("DrawTriangles succeeded with closed command list")
+		}
+		if err := g.DrawQuads(img, [graphics.ShaderSrcImageCount]graphicsdriver.Image{}, sh, []graphicsdriver.QuadDstRegion{{Region: image.Rect(0, 0, 16, 16), QuadCount: 1}}, 0, graphicsdriver.BlendCopy, make([]uint32, graphics.PreservedUniformDwordCount), graphicsdriver.UniformVersions{Internal: 1}); err == nil {
+			t.Error("DrawQuads succeeded with closed command list")
 		}
 		if err := img.WritePixels(args); err == nil {
 			t.Error("WritePixels succeeded with closed command list")
@@ -722,46 +932,86 @@ func TestGraphics12NewScreenImageAndResizeClearDrawn(t *testing.T) {
 	})
 }
 
-// B8: Draining the GPU during End(FlushModeIntermediate) or finishGPUWork(false) must reset
-// prevBeginFrameIndex so the next Begin resets the command allocator instead of letting it grow
-// unbounded.
+// B8 + O2: Geometry rings avoid the old arbitrary 16-batch drain cliff for small batches, do not
+// Map/Unmap per call, drain and reset the command allocator when the 16 MiB ring budget fills
+// across sustained End(FlushModeIntermediate) calls, and preserve active geometry views across
+// unrelated finishGPUWork drains.
 func TestGraphics12IntermediateDrainResetsAllocator(t *testing.T) {
 	g, fake := newFakeGraphics12(t)
+	g.device = &_ID3D12Device{vtbl: &fakeDeviceVtbl}
 
+	smallVerts := make([]float32, graphics.VertexFloatCount*4)
+	smallIdx := []uint32{0, 1, 2, 1, 2, 3}
+
+	// 20 small intermediate batches fit easily inside the initial 64 KiB persistently mapped rings:
+	// no arbitrary 16-batch stall, only 2 Map calls total (1 vertex ring + 1 index ring), 0 Unmaps.
+	for i := range 20 {
+		if err := g.Begin(); err != nil {
+			t.Fatalf("small Begin %d: %v", i, err)
+		}
+		if err := g.SetVertices(smallVerts, smallIdx); err != nil {
+			t.Fatalf("small SetVertices %d: %v", i, err)
+		}
+		if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatalf("small End %d: %v", i, err)
+		}
+	}
+	if fake.allocatorResets != 1 {
+		t.Fatalf("small batches triggered unexpected allocator resets: got %d, want 1", fake.allocatorResets)
+	}
+	if fake.mapCalls != 2 || fake.unmapCalls != 0 {
+		t.Fatalf("small batches Map/Unmap = (%d, %d), want (2, 0)", fake.mapCalls, fake.unmapCalls)
+	}
+
+	// Sustained large batches across FlushModeIntermediate eventually hit the 16 MiB vertex ring
+	// budget, draining via finishGPUWork(true) which resets drawCommandAllocators[frameIndex].
+	largeVerts := make([]float32, 1024*1024) // 4 MiB per call
+	resetsBeforeLarge := fake.allocatorResets
+	for i := range 5 {
+		if err := g.Begin(); err != nil {
+			t.Fatalf("large Begin %d: %v", i, err)
+		}
+		if err := g.SetVertices(largeVerts, smallIdx); err != nil {
+			t.Fatalf("large SetVertices %d: %v", i, err)
+		}
+		if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatalf("large End %d: %v", i, err)
+		}
+	}
+	if fake.allocatorResets <= resetsBeforeLarge {
+		t.Fatalf("allocatorResets did not advance on ring-exhaustion drain: before=%d after=%d", resetsBeforeLarge, fake.allocatorResets)
+	}
+
+	// Unrelated mid-frame finishGPUWork(true) MUST NOT reset geometry rings or clear active views.
 	if err := g.Begin(); err != nil {
-		t.Fatalf("Begin 1: %v", err)
+		t.Fatalf("Begin before mid-frame drain: %v", err)
 	}
-	resetsAfterFirstBegin := fake.allocatorResets
-	if resetsAfterFirstBegin != 1 {
-		t.Fatalf("allocatorResets after Begin 1 = %d, want 1", resetsAfterFirstBegin)
+	if err := g.SetVertices(smallVerts, smallIdx); err != nil {
+		t.Fatalf("SetVertices before mid-frame drain: %v", err)
+	}
+	if err := g.SetQuadInstances([]graphics.QuadInstance{{DstX0: 1, DstY0: 2, DstX1: 3, DstY1: 4}}); err != nil {
+		t.Fatalf("SetQuadInstances before mid-frame drain: %v", err)
+	}
+	wantVB := g.activeVertexBuffer
+	wantIB := g.activeIndexBuffer
+	wantQB := g.activeQuadBuffer
+	wantVOff := g.vertexRings[g.frameIndex].offset
+	wantIOff := g.indexRings[g.frameIndex].offset
+	wantQOff := g.quadRings[g.frameIndex].offset
+	if err := g.finishGPUWork(true); err != nil {
+		t.Fatalf("finishGPUWork(true): %v", err)
+	}
+	if g.activeVertexBuffer != wantVB || g.activeIndexBuffer != wantIB || g.activeQuadBuffer != wantQB {
+		t.Fatal("finishGPUWork(true) clobbered active geometry buffer views")
+	}
+	if g.vertexRings[g.frameIndex].offset != wantVOff || g.indexRings[g.frameIndex].offset != wantIOff || g.quadRings[g.frameIndex].offset != wantQOff {
+		t.Fatal("finishGPUWork(true) reset geometry rings mid-batch")
 	}
 
-	// Simulate 16 batches uploaded in this frame slot to trigger the intermediate drain in End.
-	for range 16 {
-		g.vertices[g.frameIndex] = append(g.vertices[g.frameIndex], &resourceWithSize{
-			value: &_ID3D12Resource{vtbl: &fakeResourceVtbl},
-		})
-		g.indices[g.frameIndex] = append(g.indices[g.frameIndex], &resourceWithSize{
-			value: &_ID3D12Resource{vtbl: &fakeResourceVtbl},
-		})
-	}
+	// finishGPUWork(false) outside an open list must leave prevBeginFrameIndex == -1 so the next
+	// Begin resets the allocator.
 	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("End(Intermediate): %v", err)
-	}
-	if g.prevBeginFrameIndex != -1 {
-		t.Fatalf("prevBeginFrameIndex after intermediate drain = %d, want -1", g.prevBeginFrameIndex)
-	}
-
-	if err := g.Begin(); err != nil {
-		t.Fatalf("Begin 2: %v", err)
-	}
-	if fake.allocatorResets != resetsAfterFirstBegin+1 {
-		t.Fatalf("allocatorResets after Begin 2 = %d, want %d", fake.allocatorResets, resetsAfterFirstBegin+1)
-	}
-
-	// finishGPUWork(false) outside an open list must also leave prevBeginFrameIndex == -1.
-	if err := g.End(graphicsdriver.FlushModeIntermediate); err != nil {
-		t.Fatalf("End(Intermediate) 2: %v", err)
 	}
 	if err := g.finishGPUWork(false); err != nil {
 		t.Fatalf("finishGPUWork(false): %v", err)
@@ -769,15 +1019,18 @@ func TestGraphics12IntermediateDrainResetsAllocator(t *testing.T) {
 	if g.prevBeginFrameIndex != -1 {
 		t.Fatalf("prevBeginFrameIndex after finishGPUWork(false) = %d, want -1", g.prevBeginFrameIndex)
 	}
-	resetsBeforeBegin3 := fake.allocatorResets
+	resetsBeforeNextBegin := fake.allocatorResets
 	if err := g.Begin(); err != nil {
-		t.Fatalf("Begin 3: %v", err)
+		t.Fatalf("Begin after finishGPUWork(false): %v", err)
 	}
-	if fake.allocatorResets != resetsBeforeBegin3+1 {
-		t.Fatalf("allocatorResets after Begin 3 = %d, want %d", fake.allocatorResets, resetsBeforeBegin3+1)
+	if fake.allocatorResets != resetsBeforeNextBegin+1 {
+		t.Fatalf("allocatorResets after Begin = %d, want %d", fake.allocatorResets, resetsBeforeNextBegin+1)
 	}
 	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
 		t.Fatalf("End(EndFrame): %v", err)
+	}
+	if g.activeVertexBuffer.SizeInBytes != 0 || g.activeIndexBuffer.SizeInBytes != 0 || g.activeQuadBuffer.SizeInBytes != 0 {
+		t.Fatal("End(EndFrame) did not clear active geometry buffer views")
 	}
 	if fake.misuses != 0 {
 		t.Errorf("%d invalid command list calls", fake.misuses)
@@ -830,4 +1083,240 @@ func TestGraphics12FenceDeviceRemovedSentinel(t *testing.T) {
 			t.Errorf("g.lost = %v, want %v", g.lost, err)
 		}
 	})
+}
+
+// O3: graphics12 advertises SupportsInstancedQuads, validates shader/buffer state, copies quads
+// into the persistently mapped quad ring, binds vertex slot 0 without an index buffer, and issues
+// DrawInstanced(6, count, 0, offset) skipping empty regions.
+func TestGraphics12InstancedQuads(t *testing.T) {
+	g, fake := newFakeGraphics12(t)
+	g.device = &_ID3D12Device{vtbl: &fakeDeviceVtbl}
+	g.rtvDescriptorSize = 32
+	g.rtvPool.init(_D3D12_DESCRIPTOR_HEAP_TYPE_RTV, g.rtvDescriptorSize)
+	g.pipelineStates.rootSignature = &_ID3D12RootSignature{}
+	g.pipelineStates.shaderDescriptorHeap = &_ID3D12DescriptorHeap{vtbl: &fakeHeapVtbl}
+	g.pipelineStates.shaderDescriptorSize = 32
+	g.pipelineStates.shaderDescriptorCPUStart = _D3D12_CPU_DESCRIPTOR_HANDLE{ptr: 0x10000}
+	g.pipelineStates.shaderDescriptorGPUStart = _D3D12_GPU_DESCRIPTOR_HANDLE{ptr: 0x20000}
+
+	if !g.Capabilities().SupportsInstancedQuads {
+		t.Fatal("Capabilities().SupportsInstancedQuads = false, want true")
+	}
+
+	dst := &image12{
+		graphics: g,
+		width:    64,
+		height:   64,
+		format:   graphicsdriver.PixelFormatRGBA8,
+		texture:  &_ID3D12Resource{vtbl: &fakeResourceVtbl},
+		resState: _D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+	}
+	src := &image12{
+		graphics: g,
+		width:    32,
+		height:   32,
+		format:   graphicsdriver.PixelFormatRGBA8,
+		texture:  &_ID3D12Resource{vtbl: &fakeResourceVtbl},
+		resState: _D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+	}
+	quadPSO := &_ID3D12PipelineState{}
+	sh2D := &shader12{
+		graphics: g,
+		pipelineStates: map[pipelineStateKey]*_ID3D12PipelineState{
+			{
+				blend:          graphicsdriver.BlendSourceOver,
+				rtvFormat:      _DXGI_FORMAT_R8G8B8A8_UNORM,
+				dsvFormat:      _DXGI_FORMAT_UNKNOWN,
+				instancedQuads: true,
+			}: quadPSO,
+		},
+	}
+	sh3D := &shader12{graphics: g, is3D: true}
+	uniforms := make([]uint32, graphics.PreservedUniformDwordCount)
+	versions := graphicsdriver.UniformVersions{Internal: 1}
+	regions := []graphicsdriver.QuadDstRegion{
+		{Region: image.Rect(0, 0, 32, 32), QuadCount: 3},
+		{Region: image.Rect(0, 0, 16, 16), QuadCount: 0},
+		{Region: image.Rect(32, 0, 64, 64), QuadCount: 5},
+	}
+
+	if err := g.Begin(); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	if err := g.DrawQuads(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{src}, nil, regions, 0, graphicsdriver.BlendSourceOver, uniforms, versions); err == nil {
+		t.Fatal("DrawQuads with nil shader succeeded")
+	}
+	if err := g.DrawQuads(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{src}, sh3D, regions, 0, graphicsdriver.BlendSourceOver, uniforms, versions); err == nil {
+		t.Fatal("DrawQuads with 3D shader succeeded")
+	}
+	if err := g.DrawQuads(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{src}, sh2D, regions, 0, graphicsdriver.BlendSourceOver, uniforms, versions); err == nil {
+		t.Fatal("DrawQuads without SetQuadInstances succeeded")
+	}
+
+	quads := make([]graphics.QuadInstance, 10)
+	for i := range quads {
+		quads[i] = graphics.QuadInstance{
+			DstX0: float32(i), DstY0: float32(i + 1), DstX1: float32(i + 10), DstY1: float32(i + 11),
+			SrcX0: 0, SrcY0: 0, SrcX1: 1, SrcY1: 1,
+			ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1,
+		}
+	}
+	if err := g.SetQuadInstances(quads); err != nil {
+		t.Fatalf("SetQuadInstances: %v", err)
+	}
+
+	// Verify quad bytes were written directly into the persistently mapped ring buffer.
+	ringBufKey := uintptr(unsafe.Pointer(g.quadRings[g.frameIndex].buffer))
+	writtenQuads := unsafe.Slice((*graphics.QuadInstance)(unsafe.Pointer(&fake.bufferData[ringBufKey][0])), len(quads))
+	if !slices.Equal(writtenQuads, quads) {
+		t.Fatal("quad ring data mismatch after SetQuadInstances")
+	}
+
+	if err := g.DrawQuads(dst, [graphics.ShaderSrcImageCount]graphicsdriver.Image{src}, sh2D, regions, 2, graphicsdriver.BlendSourceOver, uniforms, versions); err != nil {
+		t.Fatalf("DrawQuads: %v", err)
+	}
+	if fake.indexBufferSets != 0 {
+		t.Errorf("DrawQuads bound index buffer %d times, want 0", fake.indexBufferSets)
+	}
+	if len(fake.vertexBufferViews) != 1 || fake.vertexBufferViews[0].StrideInBytes != graphics.QuadInstanceBytes {
+		t.Fatalf("vertexBufferViews = %+v, want 1 view with StrideInBytes=%d", fake.vertexBufferViews, graphics.QuadInstanceBytes)
+	}
+	wantDraws := [][4]uint32{
+		{6, 3, 0, 2},
+		{6, 5, 0, 5},
+	}
+	if !slices.Equal(fake.drawInstancedCalls, wantDraws) {
+		t.Fatalf("DrawInstanced calls = %v, want %v", fake.drawInstancedCalls, wantDraws)
+	}
+	if len(fake.drawIndexedCalls) != 0 {
+		t.Errorf("DrawQuads issued %d DrawIndexedInstanced calls, want 0", len(fake.drawIndexedCalls))
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	if fake.misuses != 0 {
+		t.Errorf("%d invalid command list calls", fake.misuses)
+	}
+}
+
+// O6: Offscreen RTV/DSV descriptors come from pooled heaps and screen/offscreen setAsRenderTarget
+// reuse cached CPU handles with zero GetCPUDescriptorHandleForHeapStart COM calls.
+func TestGraphics12PooledRTVDSVAndCachedHandles(t *testing.T) {
+	g, fake := newFakeGraphics12(t)
+	g.device = &_ID3D12Device{vtbl: &fakeDeviceVtbl}
+	g.rtvDescriptorSize = 32
+	g.dsvDescriptorSize = 32
+	g.rtvPool.init(_D3D12_DESCRIPTOR_HEAP_TYPE_RTV, g.rtvDescriptorSize)
+	g.dsvPool.init(_D3D12_DESCRIPTOR_HEAP_TYPE_DSV, g.dsvDescriptorSize)
+
+	img1, err := g.NewDepthImage(32, 32, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatalf("NewDepthImage 1: %v", err)
+	}
+	img2, err := g.NewDepthImage(32, 32, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatalf("NewDepthImage 2: %v", err)
+	}
+	// Both depth images share one DSV pool chunk (1 heap created, 1 heap-start query).
+	if fake.heapsCreated != 1 || fake.heapStartCalls != 1 {
+		t.Fatalf("after 2 depth images: heapsCreated=%d heapStartCalls=%d, want (1, 1)", fake.heapsCreated, fake.heapStartCalls)
+	}
+
+	if err := g.Begin(); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	im1 := img1.(*image12)
+	im2 := img2.(*image12)
+	if err := im1.setAsRenderTarget(g.drawCommandList, g.device); err != nil {
+		t.Fatalf("setAsRenderTarget img1: %v", err)
+	}
+	if err := im2.setAsRenderTarget(g.drawCommandList, g.device); err != nil {
+		t.Fatalf("setAsRenderTarget img2: %v", err)
+	}
+	// 1 RTV pool chunk + 1 DSV pool chunk = 2 total heaps and 2 heap-start queries.
+	if fake.heapsCreated != 2 || fake.heapStartCalls != 2 {
+		t.Fatalf("after first RTV allocs: heapsCreated=%d heapStartCalls=%d, want (2, 2)", fake.heapsCreated, fake.heapStartCalls)
+	}
+
+	// Repeated setAsRenderTarget and ClearDepth on offscreen & cached screen images must make ZERO
+	// GetCPUDescriptorHandleForHeapStart COM calls.
+	s := newFakeSurface12(g)
+	s.rtvDescriptorHeap = &_ID3D12DescriptorHeap{vtbl: &fakeHeapVtbl}
+	s.rtvStart = _D3D12_CPU_DESCRIPTOR_HANDLE{ptr: 0x90000}
+	startCallsBefore := fake.heapStartCalls
+	for range 5 {
+		if err := im1.setAsRenderTarget(g.drawCommandList, g.device); err != nil {
+			t.Fatalf("repeat setAsRenderTarget img1: %v", err)
+		}
+		if err := im2.setAsRenderTarget(g.drawCommandList, g.device); err != nil {
+			t.Fatalf("repeat setAsRenderTarget img2: %v", err)
+		}
+		if err := s.screenImage.setAsRenderTarget(g.drawCommandList, g.device); err != nil {
+			t.Fatalf("repeat setAsRenderTarget screen: %v", err)
+		}
+	}
+	if err := im1.ClearDepth(0.5, image.Rect(0, 0, 16, 16)); err != nil {
+		t.Fatalf("ClearDepth partial: %v", err)
+	}
+	if g.clearDepthRect[0] != (_D3D12_RECT{left: 0, top: 0, right: 16, bottom: 16}) {
+		t.Fatalf("clearDepthRect[0] = %+v, want {0 0 16 16}", g.clearDepthRect[0])
+	}
+	if err := im1.ClearDepth(1.0, image.Rect(0, 0, 32, 32)); err != nil {
+		t.Fatalf("ClearDepth full: %v", err)
+	}
+	if fake.clearDSVCalls != 3 {
+		t.Fatalf("ClearDepthStencilView calls = %d, want 3 (pending full + partial + full)", fake.clearDSVCalls)
+	}
+	if fake.lastClearedDSV != im1.dsvHandle.ptr {
+		t.Fatalf("lastClearedDSV = %#x, want cached %#x", fake.lastClearedDSV, im1.dsvHandle.ptr)
+	}
+	if fake.heapStartCalls != startCallsBefore {
+		t.Fatalf("setAsRenderTarget/ClearDepth called GetCPUDescriptorHandleForHeapStart %d times, want 0", fake.heapStartCalls-startCallsBefore)
+	}
+
+	// Disposing returns slots to pools; releaseMembers releases both chunk heaps.
+	im1.disposeImpl()
+	im2.disposeImpl()
+	if len(g.rtvPool.free) != 2 || len(g.dsvPool.free) != 2 {
+		t.Fatalf("pool free lists after dispose = (rtv=%d, dsv=%d), want (2, 2)", len(g.rtvPool.free), len(g.dsvPool.free))
+	}
+	if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatalf("End: %v", err)
+	}
+	g.releaseMembers()
+	if fake.heapsReleased != 2 {
+		t.Fatalf("heapsReleased after releaseMembers = %d, want 2", fake.heapsReleased)
+	}
+}
+
+// O7: End(FlushModePresent) batches all drawn surfaces' PRESENT barriers into a single
+// ID3D12GraphicsCommandList::ResourceBarrier call.
+func TestGraphics12EndBatchesPresentBarriers(t *testing.T) {
+	g, fake := newFakeGraphics12(t)
+	s1 := newFakeSurface12(g)
+	s2 := newFakeSurface12(g)
+	s3 := newFakeSurface12(g)
+
+	if err := g.Begin(); err != nil {
+		t.Fatalf("Begin: %v", err)
+	}
+	drawFakeScreen(t, g, s1)
+	drawFakeScreen(t, g, s2)
+	drawFakeScreen(t, g, s3)
+
+	fake.resourceBarrierCalls = 0
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("End(Present): %v", err)
+	}
+	if fake.resourceBarrierCalls != 1 {
+		t.Fatalf("End(Present) issued %d ResourceBarrier calls for 3 drawn surfaces, want 1 batched call", fake.resourceBarrierCalls)
+	}
+	for i, s := range []*surface12{s1, s2, s3} {
+		if !fake.submittedPresentBarrier(s.renderTargets[0]) {
+			t.Errorf("surface %d missing PRESENT barrier", i)
+		}
+	}
+	if fake.misuses != 0 {
+		t.Errorf("%d invalid command list calls", fake.misuses)
+	}
 }

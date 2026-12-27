@@ -1565,6 +1565,11 @@ func (i *_ID3D12GraphicsCommandList) CopyTextureRegion_SubresourceIndex_PlacedFo
 	runtime.KeepAlive(pSrcBox)
 }
 
+func (i *_ID3D12GraphicsCommandList) DrawInstanced(vertexCountPerInstance uint32, instanceCount uint32, startVertexLocation uint32, startInstanceLocation uint32) {
+	_, _, _ = syscall.Syscall6(i.vtbl.DrawInstanced, 5, uintptr(unsafe.Pointer(i)),
+		uintptr(vertexCountPerInstance), uintptr(instanceCount), uintptr(startVertexLocation), uintptr(startInstanceLocation), 0)
+}
+
 func (i *_ID3D12GraphicsCommandList) DrawIndexedInstanced(indexCountPerInstance uint32, instanceCount uint32, startIndexLocation uint32, baseVertexLocation int32, startInstanceLocation uint32) {
 	_, _, _ = syscall.Syscall6(i.vtbl.DrawIndexedInstanced, 6, uintptr(unsafe.Pointer(i)),
 		uintptr(indexCountPerInstance), uintptr(instanceCount), uintptr(startIndexLocation), uintptr(baseVertexLocation), uintptr(startInstanceLocation))
@@ -1759,14 +1764,14 @@ func (i *_ID3D12Resource) GetGPUVirtualAddress() _D3D12_GPU_VIRTUAL_ADDRESS {
 	}
 }
 
-func (i *_ID3D12Resource) Map(subresource uint32, pReadRange *_D3D12_RANGE) (uintptr, error) {
-	var data uintptr
+func (i *_ID3D12Resource) Map(subresource uint32, pReadRange *_D3D12_RANGE) (unsafe.Pointer, error) {
+	var data unsafe.Pointer
 	r, _, _ := syscall.Syscall6(i.vtbl.Map, 4, uintptr(unsafe.Pointer(i)),
 		uintptr(subresource), uintptr(unsafe.Pointer(pReadRange)), uintptr(unsafe.Pointer(&data)),
 		0, 0)
 	runtime.KeepAlive(pReadRange)
 	if uint32(r) != uint32(windows.S_OK) {
-		return 0, fmt.Errorf("directx: ID3D12Resource::Map failed: %w", handleError(windows.Handle(uint32(r))))
+		return nil, fmt.Errorf("directx: ID3D12Resource::Map failed: %w", handleError(windows.Handle(uint32(r))))
 	}
 	return data, nil
 }

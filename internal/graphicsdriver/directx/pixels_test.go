@@ -99,6 +99,53 @@ func TestCopyFootprint(t *testing.T) {
 	}
 }
 
+func TestCopyFootprintContiguousFastPath(t *testing.T) {
+	// Widths where rowBytes == rowPitch (exact multiples of 256-byte D3D12 pitch alignment)
+	// exercise the single-copy contiguous fast path in both copyToFootprint and copyFromFootprint.
+	for _, tc := range []struct {
+		name      string
+		w, h, bpp int
+	}{
+		{"RGBA8_64x8", 64, 8, 4},
+		{"RGBA8_128x5", 128, 5, 4},
+		{"A8_256x8", 256, 8, 1},
+		{"A8_512x3", 512, 3, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			region := image.Rect(17, 29, 17+tc.w, 29+tc.h)
+			dst, rowPitch := footprint(tc.w, tc.h, tc.bpp)
+			if rowPitch != tc.w*tc.bpp {
+				t.Fatalf("rowPitch = %d, want contiguous %d", rowPitch, tc.w*tc.bpp)
+			}
+
+			src := make([]byte, tc.w*tc.h*tc.bpp)
+			for y := range tc.h {
+				for x := range tc.w {
+					for c := range tc.bpp {
+						src[(y*tc.w+x)*tc.bpp+c] = pixelValue(region.Min.X+x, region.Min.Y+y, c)
+					}
+				}
+			}
+
+			// Add trailing guard bytes to ensure copyToFootprint copies exactly rowBytes*h bytes.
+			paddedDst := append(dst, 0xaa, 0xbb, 0xcc, 0xdd)
+			copyToFootprint(paddedDst, region.Min, rowPitch, src, region, tc.bpp)
+			if !bytes.Equal(paddedDst[:len(src)], src) {
+				t.Fatalf("copyToFootprint contiguous mismatch")
+			}
+			if !bytes.Equal(paddedDst[len(src):], []byte{0xaa, 0xbb, 0xcc, 0xdd}) {
+				t.Fatalf("copyToFootprint overwrote trailing bytes: got %x", paddedDst[len(src):])
+			}
+
+			got := make([]byte, len(src))
+			copyFromFootprint(got, region, paddedDst, region.Min, rowPitch, tc.bpp)
+			if !bytes.Equal(got, src) {
+				t.Fatalf("copyFromFootprint contiguous mismatch")
+			}
+		})
+	}
+}
+
 func TestPlaceFootprint(t *testing.T) {
 	// Each region's footprint starts on a 512-byte boundary after the last, with rows 256-byte
 	// aligned and the last row unpadded.

@@ -25,7 +25,10 @@ import (
 	"github.com/ironpark/ggfx/internal/recent"
 )
 
-var inputElementDescsForDX12 []_D3D12_INPUT_ELEMENT_DESC
+var (
+	inputElementDescsForDX12     []_D3D12_INPUT_ELEMENT_DESC
+	quadInputElementDescsForDX12 []_D3D12_INPUT_ELEMENT_DESC
+)
 
 func init() {
 	for i, f := range vertexAttributeFormats() {
@@ -37,6 +40,17 @@ func init() {
 			AlignedByteOffset:    _D3D12_APPEND_ALIGNED_ELEMENT,
 			InputSlotClass:       _D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA,
 			InstanceDataStepRate: 0,
+		})
+	}
+	for i, f := range quadAttributeFormats() {
+		quadInputElementDescsForDX12 = append(quadInputElementDescsForDX12, _D3D12_INPUT_ELEMENT_DESC{
+			SemanticName:         vertexAttributeSemanticName,
+			SemanticIndex:        uint32(i),
+			Format:               f,
+			InputSlot:            0,
+			AlignedByteOffset:    _D3D12_APPEND_ALIGNED_ELEMENT,
+			InputSlotClass:       _D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA,
+			InstanceDataStepRate: 1,
 		})
 	}
 }
@@ -75,13 +89,110 @@ type pipelineStates struct {
 	uniformRingUse recent.Peak
 }
 
+const descriptorPoolChunkSize = 256
+
+// descriptorPool12 is a chunked CPU-only descriptor heap pool for RTV or DSV descriptors.
+// Each chunk holds descriptorPoolChunkSize contiguous descriptors allocated once from the device;
+// freed slots are returned to a free list and reused across image lifetimes without creating one
+// COM descriptor heap per image.
+type descriptorPool12 struct {
+	heapType       _D3D12_DESCRIPTOR_HEAP_TYPE
+	descriptorSize uint32
+	heaps          []*_ID3D12DescriptorHeap
+	heapStarts     []_D3D12_CPU_DESCRIPTOR_HANDLE
+	nextIndex      int
+	free           []int
+}
+
+func (p *descriptorPool12) init(heapType _D3D12_DESCRIPTOR_HEAP_TYPE, descSize uint32) {
+	p.heapType = heapType
+	p.descriptorSize = descSize
+}
+
+func (p *descriptorPool12) alloc(device *_ID3D12Device) (int, _D3D12_CPU_DESCRIPTOR_HANDLE, error) {
+	if n := len(p.free); n > 0 {
+		slot := p.free[n-1]
+		p.free = p.free[:n-1]
+		return slot, p.handleForSlot(slot), nil
+	}
+	chunkIdx := p.nextIndex / descriptorPoolChunkSize
+	if chunkIdx >= len(p.heaps) {
+		h, err := device.CreateDescriptorHeap(&_D3D12_DESCRIPTOR_HEAP_DESC{
+			Type:           p.heapType,
+			NumDescriptors: descriptorPoolChunkSize,
+			Flags:          _D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+			NodeMask:       0,
+		})
+		if err != nil {
+			return -1, _D3D12_CPU_DESCRIPTOR_HANDLE{}, err
+		}
+		start, err := h.GetCPUDescriptorHandleForHeapStart()
+		if err != nil {
+			h.Release()
+			return -1, _D3D12_CPU_DESCRIPTOR_HANDLE{}, err
+		}
+		p.heaps = append(p.heaps, h)
+		p.heapStarts = append(p.heapStarts, start)
+	}
+	slot := p.nextIndex
+	p.nextIndex++
+	return slot, p.handleForSlot(slot), nil
+}
+
+func (p *descriptorPool12) handleForSlot(slot int) _D3D12_CPU_DESCRIPTOR_HANDLE {
+	chunkIdx := slot / descriptorPoolChunkSize
+	inChunk := slot % descriptorPoolChunkSize
+	h := p.heapStarts[chunkIdx]
+	h.Offset(int32(inChunk), p.descriptorSize)
+	return h
+}
+
+func (p *descriptorPool12) freeSlot(slot int) {
+	if slot < 0 || slot >= p.nextIndex {
+		return
+	}
+	p.free = append(p.free, slot)
+}
+
+func (p *descriptorPool12) release() {
+	for i, h := range p.heaps {
+		if h != nil {
+			h.Release()
+			p.heaps[i] = nil
+		}
+	}
+	p.heaps = nil
+	p.heapStarts = nil
+	p.nextIndex = 0
+	p.free = nil
+}
+
+// srvTableKey uniquely identifies a 4-slot pixel shader SRV descriptor table within a frame.
+// Disposed images are not released until the frame completes or the GPU drains (which clears
+// srvCache), so resource pointers remain unique for the life of the frame slot.
+type srvTableKey struct {
+	resources [graphics.ShaderSrcImageCount]*_ID3D12Resource
+	formats   [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
+}
+
+func makeSRVTableKey(srcs [graphics.ShaderSrcImageCount]*image12) srvTableKey {
+	var key srvTableKey
+	for i, src := range srcs {
+		if src != nil {
+			key.resources[i] = src.resource()
+			key.formats[i] = src.format
+		}
+	}
+	return key
+}
+
 // frameUniforms12 is one frame's upload ring for the uniform blocks and its share of the shader
 // descriptor heap.
 type frameUniforms12 struct {
 	// buffer is persistently mapped at data. Each draw takes the next aligned range from offset.
 	buffer     *_ID3D12Resource
 	gpuAddress _D3D12_GPU_VIRTUAL_ADDRESS
-	data       uintptr
+	data       unsafe.Pointer
 	size       uint64
 	offset     uint64
 	peakUse    uint64
@@ -105,6 +216,8 @@ type frameUniforms12 struct {
 
 	// descriptors is how many SRV descriptors have been taken from this frame's share of the heap.
 	descriptors int
+	// srvCache caches GPU descriptor table handles by source texture tuple within this frame slot.
+	srvCache map[srvTableKey]_D3D12_GPU_DESCRIPTOR_HANDLE
 }
 
 const (
@@ -208,14 +321,14 @@ func (f *frameUniforms12) drawUniformPlan(shaderUserSize uint32, userLen int, ve
 
 // alloc returns the GPU and CPU addresses of size bytes of the ring, growing it when it is full.
 // size must be a multiple of constantBufferAlignment, so every range stays aligned.
-func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint64) (_D3D12_GPU_VIRTUAL_ADDRESS, uintptr, error) {
+func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint64) (_D3D12_GPU_VIRTUAL_ADDRESS, unsafe.Pointer, error) {
 	if size == 0 {
-		return 0, 0, nil
+		return 0, nil, nil
 	}
 	if f.buffer == nil || f.offset > f.size || size > f.size-f.offset {
 		newSize := nextUniformRingSize(f.size, size)
 		if newSize > uint64(math.MaxInt) {
-			return 0, 0, fmt.Errorf("directx: uniform ring allocation size %d exceeds address space limit", newSize)
+			return 0, nil, fmt.Errorf("directx: uniform ring allocation size %d exceeds address space limit", newSize)
 		}
 		if f.buffer != nil {
 			if f.offset == 0 {
@@ -228,21 +341,21 @@ func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint64) (_D3D12_GPU_
 				f.retiredBytes += f.size
 			}
 		}
-		f.buffer, f.gpuAddress, f.data, f.size, f.offset = nil, 0, 0, 0, 0
+		f.buffer, f.gpuAddress, f.data, f.size, f.offset = nil, 0, nil, 0, 0
 
 		b, err := createBuffer(device, newSize, _D3D12_HEAP_TYPE_UPLOAD)
 		if err != nil {
-			return 0, 0, err
+			return 0, nil, err
 		}
 		// An upload heap resource can stay mapped while the GPU reads it; the CPU only writes it.
 		m, err := b.Map(0, &_D3D12_RANGE{Begin: 0, End: 0})
 		if err != nil {
 			b.Release()
-			return 0, 0, err
+			return 0, nil, err
 		}
-		if m == 0 {
+		if m == nil {
 			b.Release()
-			return 0, 0, fmt.Errorf("directx: ID3D12Resource::Map failed")
+			return 0, nil, fmt.Errorf("directx: ID3D12Resource::Map failed")
 		}
 		f.buffer = b
 		f.gpuAddress = b.GetGPUVirtualAddress()
@@ -256,7 +369,7 @@ func (f *frameUniforms12) alloc(device *_ID3D12Device, size uint64) (_D3D12_GPU_
 		totalUsed = maxUniformRingBytes
 	}
 	f.peakUse = max(f.peakUse, totalUsed)
-	return f.gpuAddress + _D3D12_GPU_VIRTUAL_ADDRESS(off), f.data + uintptr(off), nil
+	return f.gpuAddress + _D3D12_GPU_VIRTUAL_ADDRESS(off), unsafe.Add(f.data, off), nil
 }
 
 // reset makes the whole ring and the descriptors available again. The caller must make sure that
@@ -273,6 +386,7 @@ func (f *frameUniforms12) reset(use *recent.Peak) {
 	f.retiredBytes = 0
 	f.offset = 0
 	f.descriptors = 0
+	clear(f.srvCache)
 	f.lastInternalVersion = 0
 	f.lastInternalGPU = 0
 	f.lastInternalSize = 0
@@ -290,7 +404,7 @@ func (f *frameUniforms12) reset(use *recent.Peak) {
 		if shouldReleaseUniformRing(f.size, peak, use) {
 			f.buffer.Unmap(0, nil)
 			f.buffer.Release()
-			f.buffer, f.gpuAddress, f.data, f.size = nil, 0, 0, 0
+			f.buffer, f.gpuAddress, f.data, f.size = nil, 0, nil, 0
 		}
 	} else if use != nil {
 		use.ObserveNow(int(min(peak, maxUniformRingBytes)))
@@ -378,11 +492,21 @@ func (p *pipelineStates) release() {
 	p.uniformRingUse = recent.Peak{}
 }
 
-// hasRoom reports whether the frame has enough descriptors and uniform ring budget left for a draw
-// that may update the SRV descriptor table and upload needUniformBytes of uniform data.
-func (p *pipelineStates) hasRoom(frameIndex int, needUniformBytes uint64) bool {
+// needsSRVDescriptors reports whether binding key on listState requires allocating a new
+// 4-descriptor SRV table from frameIndex's share of the shader descriptor heap.
+func (p *pipelineStates) needsSRVDescriptors(frameIndex int, listState *drawListState12, key srvTableKey) bool {
+	if listState != nil && listState.srvValid && listState.srvKey == key {
+		return false
+	}
+	_, ok := p.frames[frameIndex].srvCache[key]
+	return !ok
+}
+
+// hasRoom reports whether the frame has enough descriptors (when needSRV is true) and uniform ring
+// budget left for a draw that uploads needUniformBytes of uniform data.
+func (p *pipelineStates) hasRoom(frameIndex int, needUniformBytes uint64, needSRV bool) bool {
 	f := &p.frames[frameIndex]
-	if f.descriptors+graphics.ShaderSrcImageCount > maxDescriptorsPerFrame {
+	if needSRV && f.descriptors+graphics.ShaderSrcImageCount > maxDescriptorsPerFrame {
 		return false
 	}
 	return f.hasUniformRoom(needUniformBytes)
@@ -423,9 +547,8 @@ type drawListState12 struct {
 	userCBVValid     bool
 	userCBVGPU       _D3D12_GPU_VIRTUAL_ADDRESS
 
-	srvValid     bool
-	srvResources [graphics.ShaderSrcImageCount]*_ID3D12Resource
-	srvFormats   [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
+	srvValid bool
+	srvKey   srvTableKey
 }
 
 func (d *drawListState12) resetDescriptorBindings() {
@@ -434,8 +557,7 @@ func (d *drawListState12) resetDescriptorBindings() {
 	d.userCBVValid = false
 	d.userCBVGPU = 0
 	d.srvValid = false
-	d.srvResources = [graphics.ShaderSrcImageCount]*_ID3D12Resource{}
-	d.srvFormats = [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat{}
+	d.srvKey = srvTableKey{}
 }
 
 // bindInternalCBV reports whether root parameter 0 (b0) needs to be bound to gpuAddr, updating the
@@ -471,15 +593,13 @@ var nullShaderResourceViewDesc = _D3D12_SHADER_RESOURCE_VIEW_DESC{
 	},
 }
 
-// drawTriangles records a draw. internal is the internal uniform block and user the user's block.
-// The caller must make sure that hasRoom(frameIndex) holds.
-func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat, dsvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, shader *shader12, dstRegions []graphicsdriver.DstRegion, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, indexOffset int) error {
+// prepareDraw binds root signature, descriptor heap, uniform root CBVs (b0, b1), cached SRV
+// descriptor table (t0..t3), and pipeline state for either an indexed triangle draw or an
+// instanced quad draw. The caller must make sure that hasRoom holds.
+func (p *pipelineStates) prepareDraw(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat, dsvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, srvKey srvTableKey, shader *shader12, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, instancedQuads bool) error {
 	f := &p.frames[frameIndex]
-	if f.descriptors+graphics.ShaderSrcImageCount > maxDescriptorsPerFrame {
-		return fmt.Errorf("directx: too many draws in a frame")
-	}
 
-	ps, err := shader.pipelineState(blend, renderState, rtvFormat, dsvFormat)
+	ps, err := shader.pipelineState(blend, renderState, rtvFormat, dsvFormat, instancedQuads)
 	if err != nil {
 		return err
 	}
@@ -501,7 +621,7 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 	}
 
 	var allocGPU _D3D12_GPU_VIRTUAL_ADDRESS
-	var allocCPU uintptr
+	var allocCPU unsafe.Pointer
 	if needSize > 0 {
 		allocGPU, allocCPU, err = f.alloc(device, needSize)
 		if err != nil {
@@ -512,9 +632,9 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 	internalGPU := f.lastInternalGPU
 	if !reuseInternal {
 		internalGPU = allocGPU
-		writeConstantBuffer(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), internalSize/4), internal)
+		writeConstantBuffer(unsafe.Slice((*uint32)(allocCPU), internalSize/4), internal)
 		allocGPU += _D3D12_GPU_VIRTUAL_ADDRESS(internalSize)
-		allocCPU += uintptr(internalSize)
+		allocCPU = unsafe.Add(allocCPU, internalSize)
 		f.lastInternalVersion = versions.Internal
 		f.lastInternalGPU = internalGPU
 		f.lastInternalSize = internalSize
@@ -526,14 +646,14 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 			userGPU = f.zeroUserGPU
 		} else {
 			userGPU = allocGPU
-			writeConstantBuffer(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), userSize/4), nil)
+			writeConstantBuffer(unsafe.Slice((*uint32)(allocCPU), userSize/4), nil)
 			f.zeroUserGPU = userGPU
 		}
 	} else {
 		userGPU = f.lastUserGPU
 		if !reuseUser {
 			userGPU = allocGPU
-			writeConstantBuffer(unsafe.Slice((*uint32)(unsafe.Pointer(allocCPU)), userSize/4), user)
+			writeConstantBuffer(unsafe.Slice((*uint32)(allocCPU), userSize/4), user)
 			f.lastUserVersion = versions.User
 			f.lastUserGPU = userGPU
 			f.lastUserSize = userSize
@@ -542,9 +662,9 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 
 	if !listState.invariantsSet {
 		commandList.SetGraphicsRootSignature(rs)
-		commandList.SetDescriptorHeaps([]*_ID3D12DescriptorHeap{
-			p.shaderDescriptorHeap,
-		})
+		var heaps [1]*_ID3D12DescriptorHeap
+		heaps[0] = p.shaderDescriptorHeap
+		commandList.SetDescriptorHeaps(heaps[:])
 		commandList.IASetPrimitiveTopology(_D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
 		listState.invariantsSet = true
 	}
@@ -558,42 +678,42 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 		commandList.SetGraphicsRootConstantBufferView(rootParamUserCBV, userGPU)
 	}
 
-	// Only write and bind the SRV table when the source textures or formats differ from the
-	// previous draw on this command list. Disposed images are not released until the frame
-	// completes, so resource pointers remain unique for the life of the command list.
-	var srvResources [graphics.ShaderSrcImageCount]*_ID3D12Resource
-	var srvFormats [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
-	for i, src := range srcs {
-		if src != nil {
-			srvResources[i] = src.resource()
-			srvFormats[i] = src.format
-		}
-	}
-	if !listState.srvValid || listState.srvResources != srvResources || listState.srvFormats != srvFormats {
-		srvOffset := int32(frameIndex*maxDescriptorsPerFrame + f.descriptors)
-		f.descriptors += graphics.ShaderSrcImageCount
-
-		h := p.shaderDescriptorCPUStart
-		h.Offset(srvOffset, p.shaderDescriptorSize)
-		for i, src := range srcs {
-			if i > 0 {
-				h.Offset(1, p.shaderDescriptorSize)
+	// Bind the SRV table only when the source textures or formats differ from the previous draw on
+	// this command list, reusing cached descriptor tables from earlier in the same frame slot.
+	if !listState.srvValid || listState.srvKey != srvKey {
+		gh, ok := f.srvCache[srvKey]
+		if !ok {
+			if f.descriptors+graphics.ShaderSrcImageCount > maxDescriptorsPerFrame {
+				return fmt.Errorf("directx: too many draws in a frame")
 			}
-			if src == nil {
-				device.CreateShaderResourceView(nil, &nullShaderResourceViewDesc, h)
-				continue
-			}
-			desc := src.shaderResourceViewDesc()
-			device.CreateShaderResourceView(srvResources[i], &desc, h)
-		}
+			srvOffset := int32(frameIndex*maxDescriptorsPerFrame + f.descriptors)
+			f.descriptors += graphics.ShaderSrcImageCount
 
-		gh := p.shaderDescriptorGPUStart
-		gh.Offset(srvOffset, p.shaderDescriptorSize)
+			h := p.shaderDescriptorCPUStart
+			h.Offset(srvOffset, p.shaderDescriptorSize)
+			for i, src := range srcs {
+				if i > 0 {
+					h.Offset(1, p.shaderDescriptorSize)
+				}
+				if src == nil {
+					device.CreateShaderResourceView(nil, &nullShaderResourceViewDesc, h)
+					continue
+				}
+				desc := src.shaderResourceViewDesc()
+				device.CreateShaderResourceView(srvKey.resources[i], &desc, h)
+			}
+
+			gh = p.shaderDescriptorGPUStart
+			gh.Offset(srvOffset, p.shaderDescriptorSize)
+			if f.srvCache == nil {
+				f.srvCache = make(map[srvTableKey]_D3D12_GPU_DESCRIPTOR_HANDLE)
+			}
+			f.srvCache[srvKey] = gh
+		}
 		commandList.SetGraphicsRootDescriptorTable(rootParamSRVTable, gh)
 
 		listState.srvValid = true
-		listState.srvResources = srvResources
-		listState.srvFormats = srvFormats
+		listState.srvKey = srvKey
 	}
 
 	if listState.pipelineState != ps {
@@ -601,6 +721,17 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 		listState.pipelineState = ps
 	}
 
+	return nil
+}
+
+// drawTriangles records an indexed triangle draw. internal is the internal uniform block and user
+// the user's block. The caller must make sure that hasRoom holds.
+func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat, dsvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, srvKey srvTableKey, shader *shader12, dstRegions []graphicsdriver.DstRegion, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, indexOffset int) error {
+	if err := p.prepareDraw(device, commandList, listState, frameIndex, rtvFormat, dsvFormat, srcs, srvKey, shader, internal, user, versions, blend, renderState, false); err != nil {
+		return err
+	}
+
+	var rBuf [1]_D3D12_RECT
 	for _, dstRegion := range dstRegions {
 		r := _D3D12_RECT{
 			left:   int32(dstRegion.Region.Min.X),
@@ -609,12 +740,44 @@ func (p *pipelineStates) drawTriangles(device *_ID3D12Device, commandList *_ID3D
 			bottom: int32(dstRegion.Region.Max.Y),
 		}
 		if !listState.scissorValid || listState.scissor != r {
-			commandList.RSSetScissorRects([]_D3D12_RECT{r})
+			rBuf[0] = r
+			commandList.RSSetScissorRects(rBuf[:])
 			listState.scissor = r
 			listState.scissorValid = true
 		}
 		commandList.DrawIndexedInstanced(uint32(dstRegion.IndexCount), 1, uint32(indexOffset), 0, 0)
 		indexOffset += dstRegion.IndexCount
+	}
+
+	return nil
+}
+
+// drawQuads records an index-free instanced quad draw (6 vertices per quad instance).
+// The caller must make sure that hasRoom holds.
+func (p *pipelineStates) drawQuads(device *_ID3D12Device, commandList *_ID3D12GraphicsCommandList, listState *drawListState12, frameIndex int, rtvFormat, dsvFormat _DXGI_FORMAT, srcs [graphics.ShaderSrcImageCount]*image12, srvKey srvTableKey, shader *shader12, dstRegions []graphicsdriver.QuadDstRegion, internal, user []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, quadOffset int) error {
+	if err := p.prepareDraw(device, commandList, listState, frameIndex, rtvFormat, dsvFormat, srcs, srvKey, shader, internal, user, versions, blend, renderState, true); err != nil {
+		return err
+	}
+
+	var rBuf [1]_D3D12_RECT
+	for _, dstRegion := range dstRegions {
+		if dstRegion.QuadCount <= 0 {
+			continue
+		}
+		r := _D3D12_RECT{
+			left:   int32(dstRegion.Region.Min.X),
+			top:    int32(dstRegion.Region.Min.Y),
+			right:  int32(dstRegion.Region.Max.X),
+			bottom: int32(dstRegion.Region.Max.Y),
+		}
+		if !listState.scissorValid || listState.scissor != r {
+			rBuf[0] = r
+			commandList.RSSetScissorRects(rBuf[:])
+			listState.scissor = r
+			listState.scissorValid = true
+		}
+		commandList.DrawInstanced(6, uint32(dstRegion.QuadCount), 0, uint32(quadOffset))
+		quadOffset += dstRegion.QuadCount
 	}
 
 	return nil
@@ -740,10 +903,15 @@ func depthFuncToD3D12(f graphicsdriver.DepthFunc) _D3D12_COMPARISON_FUNC {
 // channel, so a destination-alpha factor reads 1, as graphicsdriver.PixelFormatA8 documents;
 // the alpha part of blend is unused. R8_UNORM is a required render target and blendable format
 // at feature level 11_0, the lowest Direct3D 12 runs at.
-func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3DBlob, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, rtvFormat, dsvFormat _DXGI_FORMAT, is3D bool) (*_ID3D12PipelineState, error) {
+func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3DBlob, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, rtvFormat, dsvFormat _DXGI_FORMAT, is3D bool, instancedQuads bool) (*_ID3D12PipelineState, error) {
 	rootSignature, err := p.ensureRootSignature(device)
 	if err != nil {
 		return nil, err
+	}
+
+	inputLayout := inputElementDescsForDX12
+	if instancedQuads {
+		inputLayout = quadInputElementDescsForDX12
 	}
 
 	writeMask := uint8(_D3D12_COLOR_WRITE_ENABLE_ALL)
@@ -816,8 +984,8 @@ func (p *pipelineStates) newPipelineState(device *_ID3D12Device, vsh, psh *_ID3D
 			DepthFunc:      depthFunc,
 		},
 		InputLayout: _D3D12_INPUT_LAYOUT_DESC{
-			pInputElementDescs: &inputElementDescsForDX12[0],
-			NumElements:        uint32(len(inputElementDescsForDX12)),
+			pInputElementDescs: &inputLayout[0],
+			NumElements:        uint32(len(inputLayout)),
 		},
 		PrimitiveTopologyType: _D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
 		NumRenderTargets:      1,
