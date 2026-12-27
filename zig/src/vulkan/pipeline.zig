@@ -438,8 +438,13 @@ pub const PipelineCache = struct {
             .maxDepthBounds = 1.0,
         };
 
+        // Opaque BlendCopy (src=ONE, dst=ZERO, op=ADD for RGB and Alpha) is bit-exact with
+        // blendEnable = VK_FALSE on UNORM color targets and skips ROP destination reads.
+        const is_blend_copy =
+            src_rgb == .one and dst_rgb == .zero and op_rgb == .add and
+            src_a == .one and dst_a == .zero and op_a == .add;
         const color_blend_att = vk.PipelineColorBlendAttachmentState{
-            .blendEnable = vk.TRUE,
+            .blendEnable = if (is_blend_copy) vk.FALSE else vk.TRUE,
             .srcColorBlendFactor = src_rgb,
             .dstColorBlendFactor = dst_rgb,
             .colorBlendOp = op_rgb,

@@ -11,3 +11,4 @@ pub const upload = @import("upload.zig");
 pub const copy_batcher = @import("copy_batcher.zig");
 pub const dmabuf_sync = @import("dmabuf_sync.zig");
 pub const cmd_ring = @import("cmd_ring.zig");
+pub const barrier = @import("barrier.zig");

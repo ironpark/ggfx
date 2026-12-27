@@ -24,6 +24,7 @@ const upload_mod = vulkan.upload;
 const copy_batcher_mod = vulkan.copy_batcher;
 const dmabuf_sync = vulkan.dmabuf_sync;
 const cmd_ring_mod = vulkan.cmd_ring;
+const barrier_mod = vulkan.barrier;
 
 // =============================================================================
 // 1. BlockFreeList & MemoryAllocator OOM / Invariant / Reclamation Tests
@@ -663,7 +664,9 @@ const MockVk = struct {
     last_pipe_depth_test_enable: vk.Bool32 = vk.FALSE,
     last_pipe_depth_write_enable: vk.Bool32 = vk.FALSE,
     last_pipe_depth_compare_op: vk.CompareOp = .never,
+    last_pipe_blend_enable: vk.Bool32 = vk.FALSE,
     host_visible_alloc_sizes: std.ArrayList(u64) = .empty,
+    device_local_alloc_sizes: std.ArrayList(u64) = .empty,
 
     // Scratch memory returned by vkMapMemory.
     map_backing: [4096]u8 = @splat(0),
@@ -689,6 +692,7 @@ const MockVk = struct {
         self.desc_set_layouts.deinit(self.gpa);
         self.pipeline_layouts.deinit(self.gpa);
         self.host_visible_alloc_sizes.deinit(self.gpa);
+        self.device_local_alloc_sizes.deinit(self.gpa);
         self.cmd_pools.deinit(self.gpa);
         self.cmd_buffers.deinit(self.gpa);
         self.fences.deinit(self.gpa);
@@ -1163,7 +1167,9 @@ const MockVk = struct {
             .size = ai.allocationSize,
             .mem_type = ai.memoryTypeIndex,
         }) catch @panic("test OOM");
-        if (ai.memoryTypeIndex == 1) {
+        if (ai.memoryTypeIndex == 0) {
+            self.device_local_alloc_sizes.append(self.gpa, ai.allocationSize) catch @panic("test OOM");
+        } else if (ai.memoryTypeIndex == 1) {
             self.host_visible_alloc_sizes.append(self.gpa, ai.allocationSize) catch @panic("test OOM");
         }
         out.* = @fromBackingInt(@intCast(id));
@@ -1379,6 +1385,11 @@ const MockVk = struct {
                 self.last_pipe_depth_test_enable = vk.FALSE;
                 self.last_pipe_depth_write_enable = vk.FALSE;
                 self.last_pipe_depth_compare_op = .never;
+            }
+            if (info.pColorBlendState) |cb| {
+                if (cb.attachmentCount > 0 and cb.pAttachments != null) {
+                    self.last_pipe_blend_enable = cb.pAttachments.?[0].blendEnable;
+                }
             }
         }
         for (0..count) |i| {
@@ -4022,4 +4033,203 @@ test "X1/B2: CmdPoolRing.init and acquireEntry handle host OOM without leaking C
     }.run;
 
     try std.testing.checkAllAllocationFailures(std.testing.allocator, scenario, .{});
+}
+
+// =============================================================================
+// 6. Audit Track T8 Optimization Tests (O1, O3, O5, O7)
+// =============================================================================
+
+test "O1: DescriptorManager allocates persistent 1x1 dummy_image as dedicated instead of pinning a 64 MiB VRAM block" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var mem = memory_mod.MemoryAllocator.init(gpa, &dev);
+    defer mem.deinit();
+
+    var diag = Diag.none();
+    var descs = try descriptors_mod.DescriptorManager.init(&dev, &mem, &diag);
+    defer descs.deinit(&dev, &mem);
+
+    // dummy_image uses a small dedicated DEVICE_LOCAL allocation (4096 B), NEVER a 64 MiB suballoc block.
+    try std.testing.expectEqual(@as(usize, 1), mock.device_local_alloc_sizes.items.len);
+    try std.testing.expectEqual(@as(u64, 4096), mock.device_local_alloc_sizes.items[0]);
+    try std.testing.expectEqual(@as(usize, 1), mock.host_visible_alloc_sizes.items.len);
+    try std.testing.expectEqual(descriptors_mod.dummy_user_ubo_size, mock.host_visible_alloc_sizes.items[0]);
+
+    // A temporary non-dedicated texture allocates a 64 MiB block and trim reclaims it completely
+    // while DescriptorManager stays alive (proving dummy_image does not pin any 64 MiB block).
+    const dev_flags = vk.MemoryProperty.device_local_bit;
+    const tmp = try mem.alloc(.{ .size = 64 * 1024, .alignment = 256, .memoryTypeBits = 0b11 }, dev_flags, 0, false, false, false, &diag);
+    try std.testing.expectEqual(@as(usize, 3), mem.liveBlockCount());
+    mem.free(tmp);
+    try std.testing.expectEqual(@as(usize, 1), mem.reclaimAllEmptyBlocks());
+    try std.testing.expectEqual(@as(usize, 2), mem.liveBlockCount());
+    try std.testing.expectEqual(@as(usize, 0), mock.double_destroy_count);
+}
+
+test "O3: colorTransition uses COLOR_ATTACHMENT_OUTPUT for swapchain acquire UNDEFINED and PRESENT_SRC_KHR" {
+    const img: vk.Image = @fromBackingInt(42);
+
+    // Cleared swapchain image: UNDEFINED with is_swapchain_acquire=true uses COLOR_ATTACHMENT_OUTPUT.
+    const t_clear = barrier_mod.colorTransition(img, .undefined, .color_attachment_optimal, true);
+    try std.testing.expectEqual(vk.PipelineStage.color_attachment_output_bit, t_clear.src_stage);
+    try std.testing.expectEqual(vk.PipelineStage.color_attachment_output_bit, t_clear.dst_stage);
+    try std.testing.expectEqual(@as(vk.Flags, 0), t_clear.barrier.srcAccessMask);
+    try std.testing.expectEqual(vk.ImageLayout.undefined, t_clear.barrier.oldLayout);
+    try std.testing.expectEqual(vk.ImageLayout.color_attachment_optimal, t_clear.barrier.newLayout);
+
+    // Preserved swapchain image: PRESENT_SRC_KHR also uses COLOR_ATTACHMENT_OUTPUT (not BOTTOM_OF_PIPE).
+    const t_pres = barrier_mod.colorTransition(img, .present_src_khr, .color_attachment_optimal, false);
+    try std.testing.expectEqual(vk.PipelineStage.color_attachment_output_bit, t_pres.src_stage);
+    try std.testing.expectEqual(vk.PipelineStage.color_attachment_output_bit, t_pres.dst_stage);
+    try std.testing.expectEqual(@as(vk.Flags, 0), t_pres.barrier.srcAccessMask);
+
+    // Offscreen UNDEFINED transition still uses TOP_OF_PIPE.
+    const t_off = barrier_mod.colorTransition(img, .undefined, .color_attachment_optimal, false);
+    try std.testing.expectEqual(vk.PipelineStage.top_of_pipe_bit, t_off.src_stage);
+}
+
+test "O5: PipelineCache disables blendEnable (VK_FALSE) only for opaque BlendCopy pipelines" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const dev = mock.makeDevice();
+    var rp_cache = renderpass_mod.RenderPassCache{};
+    defer rp_cache.deinit(gpa, &dev);
+
+    var diag = Diag.none();
+    var pcache = try pipeline_mod.PipelineCache.init(&dev, &diag);
+    defer pcache.deinit(gpa, &dev);
+
+    const vs_words = [_]u32{ 0x07230203, 0x00010000, 0, 1, 0 };
+    const fs_words = [_]u32{ 0x07230203, 0x00010000, 1, 1, 0 };
+    const desc = abi.ShaderDesc{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.spirv),
+        .texture_count = 1,
+        .user_uniform_dwords = 0,
+        .flags = 0,
+        .reserved = 0,
+        .vertex = .{ .code = std.mem.sliceAsBytes(&vs_words).ptr, .code_len = 20, .entry = "main", .entry_len = 4, .reserved = 0 },
+        .fragment = .{ .code = std.mem.sliceAsBytes(&fs_words).ptr, .code_len = 20, .entry = "main", .entry_len = 4, .reserved = 0 },
+    };
+    var sh = try pcache.createShader(gpa, &dev, &desc, &diag);
+    defer {
+        pcache.onShaderDisposed(&sh);
+        sh.deinit(gpa, &dev);
+    }
+
+    const pl: vk.PipelineLayout = @fromBackingInt(1);
+    const rs = abi.RenderState{};
+
+    // Opaque BlendCopy: src=ONE(1), dst=ZERO(0), op=ADD(0) for RGB & A -> blendEnable = VK_FALSE.
+    const blend_copy = abi.Blend{ .src_rgb = 1, .dst_rgb = 0, .op_rgb = 0, .src_a = 1, .dst_a = 0, .op_a = 0 };
+    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, blend_copy, .r8g8b8a8_unorm, false, rs, &diag);
+    try std.testing.expectEqual(vk.FALSE, mock.last_pipe_blend_enable);
+
+    // BlendSourceOver -> blendEnable = VK_TRUE.
+    const blend_over = abi.Blend{ .src_rgb = 1, .dst_rgb = 5, .op_rgb = 0, .src_a = 1, .dst_a = 5, .op_a = 0 };
+    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, blend_over, .r8g8b8a8_unorm, false, rs, &diag);
+    try std.testing.expectEqual(vk.TRUE, mock.last_pipe_blend_enable);
+
+    // Non-ADD op (subtract=1) with src=ONE, dst=ZERO -> blendEnable = VK_TRUE.
+    const blend_sub = abi.Blend{ .src_rgb = 1, .dst_rgb = 0, .op_rgb = 1, .src_a = 1, .dst_a = 0, .op_a = 0 };
+    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, blend_sub, .r8g8b8a8_unorm, false, rs, &diag);
+    try std.testing.expectEqual(vk.TRUE, mock.last_pipe_blend_enable);
+
+    // RGB Copy but Alpha SourceOver -> blendEnable = VK_TRUE.
+    const blend_mixed = abi.Blend{ .src_rgb = 1, .dst_rgb = 0, .op_rgb = 0, .src_a = 1, .dst_a = 5, .op_a = 0 };
+    _ = try pcache.getOrCreatePipeline(gpa, &dev, pl, &rp_cache, &sh, blend_mixed, .r8g8b8a8_unorm, false, rs, &diag);
+    try std.testing.expectEqual(vk.TRUE, mock.last_pipe_blend_enable);
+}
+
+test "O7: ImageBarrierBatch coalesces multi-image color and depth transitions into one vkCmdPipelineBarrier" {
+    const gpa = std.testing.allocator;
+    var mock = MockVk.init(gpa);
+    defer mock.deinit();
+
+    const BarrierRecorder = struct {
+        var calls: usize = 0;
+        var last_src_stage: vk.Flags = 0;
+        var last_dst_stage: vk.Flags = 0;
+        var last_img_count: u32 = 0;
+        var last_barriers: [8]vk.ImageMemoryBarrier = undefined;
+
+        fn reset() void {
+            calls = 0;
+            last_src_stage = 0;
+            last_dst_stage = 0;
+            last_img_count = 0;
+        }
+
+        fn record(
+            _: vk.CommandBuffer,
+            src_stage: vk.Flags,
+            dst_stage: vk.Flags,
+            _: vk.Flags,
+            _: u32,
+            _: ?*const anyopaque,
+            _: u32,
+            _: ?*const anyopaque,
+            img_count: u32,
+            img_barriers: ?[*]const vk.ImageMemoryBarrier,
+        ) callconv(.c) void {
+            calls += 1;
+            last_src_stage = src_stage;
+            last_dst_stage = dst_stage;
+            last_img_count = img_count;
+            if (img_barriers) |ptr| {
+                const n = @min(img_count, @as(u32, last_barriers.len));
+                for (0..n) |i| last_barriers[i] = ptr[i];
+            }
+        }
+    };
+    BarrierRecorder.reset();
+
+    var dev = mock.makeDevice();
+    dev.disp.vkCmdPipelineBarrier = BarrierRecorder.record;
+    const cb: vk.CommandBuffer = @ptrFromInt(0x1000);
+
+    // Empty flush emits zero pipeline barriers.
+    var empty_batch: barrier_mod.ImageBarrierBatch(4) = .{};
+    empty_batch.flush(&dev, cb);
+    try std.testing.expectEqual(@as(usize, 0), BarrierRecorder.calls);
+
+    // 4 source images from mixed layouts -> 1 vkCmdPipelineBarrier with unioned stage masks.
+    var src_batch: barrier_mod.ImageBarrierBatch(abi.max_src_images) = .{};
+    src_batch.push(barrier_mod.colorTransition(@fromBackingInt(1), .color_attachment_optimal, .shader_read_only_optimal, false));
+    src_batch.push(barrier_mod.colorTransition(@fromBackingInt(2), .transfer_dst_optimal, .shader_read_only_optimal, false));
+    src_batch.push(barrier_mod.colorTransition(@fromBackingInt(3), .color_attachment_optimal, .shader_read_only_optimal, false));
+    src_batch.push(barrier_mod.colorTransition(@fromBackingInt(4), .transfer_src_optimal, .shader_read_only_optimal, false));
+    src_batch.flush(&dev, cb);
+
+    try std.testing.expectEqual(@as(usize, 1), BarrierRecorder.calls);
+    try std.testing.expectEqual(@as(u32, 4), BarrierRecorder.last_img_count);
+    try std.testing.expectEqual(
+        vk.PipelineStage.color_attachment_output_bit | vk.PipelineStage.transfer_bit,
+        BarrierRecorder.last_src_stage,
+    );
+    try std.testing.expectEqual(vk.PipelineStage.fragment_shader_bit, BarrierRecorder.last_dst_stage);
+    try std.testing.expectEqual(@as(usize, 0), src_batch.len);
+
+    // Offscreen color + depth transitions -> 1 vkCmdPipelineBarrier with 2 barriers.
+    var off_batch: barrier_mod.ImageBarrierBatch(2) = .{};
+    off_batch.push(barrier_mod.colorTransition(@fromBackingInt(10), .undefined, .color_attachment_optimal, false));
+    off_batch.push(barrier_mod.depthTransition(@fromBackingInt(11), .undefined, .depth_stencil_attachment_optimal));
+    off_batch.flush(&dev, cb);
+
+    try std.testing.expectEqual(@as(usize, 2), BarrierRecorder.calls);
+    try std.testing.expectEqual(@as(u32, 2), BarrierRecorder.last_img_count);
+    try std.testing.expectEqual(vk.PipelineStage.top_of_pipe_bit, BarrierRecorder.last_src_stage);
+    try std.testing.expectEqual(
+        vk.PipelineStage.color_attachment_output_bit |
+            vk.PipelineStage.early_fragment_tests_bit |
+            vk.PipelineStage.late_fragment_tests_bit,
+        BarrierRecorder.last_dst_stage,
+    );
+    try std.testing.expectEqual(vk.ImageAspect.color_bit, BarrierRecorder.last_barriers[0].subresourceRange.aspectMask);
+    try std.testing.expectEqual(vk.ImageAspect.depth_bit, BarrierRecorder.last_barriers[1].subresourceRange.aspectMask);
 }

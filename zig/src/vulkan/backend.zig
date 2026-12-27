@@ -22,6 +22,7 @@ const upload_mod = @import("upload.zig");
 const copy_batcher_mod = @import("copy_batcher.zig");
 const dmabuf_sync = @import("dmabuf_sync.zig");
 const cmd_ring_mod = @import("cmd_ring.zig");
+const barrier_mod = @import("barrier.zig");
 const Allocator = std.mem.Allocator;
 const Diag = errors.Diag;
 const Error = errors.Error;
@@ -253,6 +254,7 @@ const PresentScratch = struct {
     unpresented_surfs: std.ArrayList(*swapchain_mod.Surface) = .empty,
     swapchains: std.ArrayList(vk.SwapchainKHR) = .empty,
     img_indices: std.ArrayList(u32) = .empty,
+    barriers: std.ArrayList(vk.ImageMemoryBarrier) = .empty,
 
     fn clear(self: *PresentScratch) void {
         self.signal_sems.clearRetainingCapacity();
@@ -260,6 +262,7 @@ const PresentScratch = struct {
         self.unpresented_surfs.clearRetainingCapacity();
         self.swapchains.clearRetainingCapacity();
         self.img_indices.clearRetainingCapacity();
+        self.barriers.clearRetainingCapacity();
     }
 
     fn deinit(self: *PresentScratch, gpa: Allocator) void {
@@ -268,6 +271,7 @@ const PresentScratch = struct {
         self.unpresented_surfs.deinit(gpa);
         self.swapchains.deinit(gpa);
         self.img_indices.deinit(gpa);
+        self.barriers.deinit(gpa);
     }
 };
 
@@ -1022,94 +1026,8 @@ pub const Backend = struct {
         is_swapchain_acquire: bool,
     ) void {
         if (old_layout == new_layout) return;
-
-        const src: struct { stage: vk.Flags, access: vk.Flags } = switch (old_layout) {
-            .undefined => .{
-                .stage = if (is_swapchain_acquire)
-                    vk.PipelineStage.color_attachment_output_bit
-                else
-                    vk.PipelineStage.top_of_pipe_bit,
-                .access = 0,
-            },
-            .transfer_dst_optimal => .{
-                .stage = vk.PipelineStage.transfer_bit,
-                .access = vk.Access.transfer_write_bit,
-            },
-            .transfer_src_optimal => .{
-                .stage = vk.PipelineStage.transfer_bit,
-                .access = vk.Access.transfer_read_bit,
-            },
-            .shader_read_only_optimal => .{
-                .stage = vk.PipelineStage.fragment_shader_bit,
-                .access = vk.Access.shader_read_bit,
-            },
-            .color_attachment_optimal => .{
-                .stage = vk.PipelineStage.color_attachment_output_bit,
-                .access = vk.Access.color_attachment_write_bit,
-            },
-            .present_src_khr => .{
-                .stage = vk.PipelineStage.bottom_of_pipe_bit,
-                .access = 0,
-            },
-            else => .{
-                .stage = vk.PipelineStage.all_commands_bit,
-                .access = vk.Access.memory_write_bit,
-            },
-        };
-
-        const dst: struct { stage: vk.Flags, access: vk.Flags } = switch (new_layout) {
-            .transfer_dst_optimal => .{
-                .stage = vk.PipelineStage.transfer_bit,
-                .access = vk.Access.transfer_write_bit,
-            },
-            .transfer_src_optimal => .{
-                .stage = vk.PipelineStage.transfer_bit,
-                .access = vk.Access.transfer_read_bit,
-            },
-            .shader_read_only_optimal => .{
-                .stage = vk.PipelineStage.fragment_shader_bit,
-                .access = vk.Access.shader_read_bit,
-            },
-            .color_attachment_optimal => .{
-                .stage = vk.PipelineStage.color_attachment_output_bit,
-                .access = vk.Access.color_attachment_read_bit | vk.Access.color_attachment_write_bit,
-            },
-            .present_src_khr => .{
-                .stage = vk.PipelineStage.bottom_of_pipe_bit,
-                .access = 0,
-            },
-            else => .{
-                .stage = vk.PipelineStage.all_commands_bit,
-                .access = vk.Access.memory_read_bit | vk.Access.memory_write_bit,
-            },
-        };
-
-        const barrier = vk.ImageMemoryBarrier{
-            .srcAccessMask = src.access,
-            .dstAccessMask = dst.access,
-            .oldLayout = old_layout,
-            .newLayout = new_layout,
-            .image = vk_img,
-            .subresourceRange = .{
-                .aspectMask = vk.ImageAspect.color_bit,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-        };
-        self.dev.disp.vkCmdPipelineBarrier(
-            cb,
-            src.stage,
-            dst.stage,
-            0,
-            0,
-            null,
-            0,
-            null,
-            1,
-            @ptrCast(&barrier),
-        );
+        const t = barrier_mod.colorTransition(vk_img, old_layout, new_layout, is_swapchain_acquire);
+        barrier_mod.emitImageBarriers(&self.dev, cb, t.src_stage, t.dst_stage, @ptrCast(&t.barrier));
     }
 
     const ExtOwnershipTransfer = enum { acquire, release };
@@ -1254,42 +1172,6 @@ pub const Backend = struct {
         );
     }
 
-    fn cmdTransitionDepthImage(
-        self: *Backend,
-        cb: vk.CommandBuffer,
-        vk_img: vk.Image,
-        old_layout: vk.ImageLayout,
-        new_layout: vk.ImageLayout,
-    ) void {
-        if (old_layout == new_layout) return;
-        const barrier = vk.ImageMemoryBarrier{
-            .srcAccessMask = 0,
-            .dstAccessMask = vk.Access.depth_stencil_attachment_read_bit | vk.Access.depth_stencil_attachment_write_bit,
-            .oldLayout = old_layout,
-            .newLayout = new_layout,
-            .image = vk_img,
-            .subresourceRange = .{
-                .aspectMask = vk.ImageAspect.depth_bit,
-                .baseMipLevel = 0,
-                .levelCount = 1,
-                .baseArrayLayer = 0,
-                .layerCount = 1,
-            },
-        };
-        self.dev.disp.vkCmdPipelineBarrier(
-            cb,
-            vk.PipelineStage.top_of_pipe_bit,
-            vk.PipelineStage.early_fragment_tests_bit | vk.PipelineStage.late_fragment_tests_bit,
-            0,
-            0,
-            null,
-            0,
-            null,
-            1,
-            @ptrCast(&barrier),
-        );
-    }
-
     fn cmdClearUndefinedImage(self: *Backend, cb: vk.CommandBuffer, img_id: u32, img: *Image) Error!void {
         try self.recordImgLayoutUndo(img_id, img.layout, false);
         self.cmdTransitionImage(cb, img.vk_image, .undefined, .transfer_dst_optimal, false);
@@ -1314,25 +1196,27 @@ pub const Backend = struct {
         dst: *Image,
         diag: *Diag,
     ) Error!void {
+        var batch: barrier_mod.ImageBarrierBatch(2) = .{};
         var color_load_op: vk.AttachmentLoadOp = .load;
         if (dst.layout == .undefined) {
             try self.recordImgLayoutUndo(dst_id, dst.layout, false);
-            self.cmdTransitionImage(cb, dst.vk_image, .undefined, .color_attachment_optimal, false);
+            batch.push(barrier_mod.colorTransition(dst.vk_image, .undefined, .color_attachment_optimal, false));
             dst.layout = .color_attachment_optimal;
             color_load_op = .clear;
         } else if (dst.layout != .color_attachment_optimal) {
             try self.recordImgLayoutUndo(dst_id, dst.layout, false);
-            self.cmdTransitionImage(cb, dst.vk_image, dst.layout, .color_attachment_optimal, false);
+            batch.push(barrier_mod.colorTransition(dst.vk_image, dst.layout, .color_attachment_optimal, false));
             dst.layout = .color_attachment_optimal;
         }
 
         var depth_load_op: vk.AttachmentLoadOp = .load;
         if (dst.has_depth and dst.depth_layout == .undefined) {
             try self.recordImgLayoutUndo(dst_id, dst.depth_layout, true);
-            self.cmdTransitionDepthImage(cb, dst.depth_image, .undefined, .depth_stencil_attachment_optimal);
+            batch.push(barrier_mod.depthTransition(dst.depth_image, .undefined, .depth_stencil_attachment_optimal));
             dst.depth_layout = .depth_stencil_attachment_optimal;
             depth_load_op = .clear;
         }
+        batch.flush(&self.dev, cb);
 
         const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
             .format = dst.vk_format,
@@ -1707,6 +1591,7 @@ pub const Backend = struct {
                 scratch.unpresented_surfs.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 scratch.swapchains.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 scratch.img_indices.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
+                scratch.barriers.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 self.submit_scratch.wait_sems.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 self.submit_scratch.wait_stages.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
                 self.submit_scratch.pending_surfs.ensureTotalCapacity(self.gpa, max_surfs) catch return error.OutOfMemory;
@@ -1717,6 +1602,10 @@ pub const Backend = struct {
                 const unpresented_surfs = &scratch.unpresented_surfs;
                 const swapchains = &scratch.swapchains;
                 const img_indices = &scratch.img_indices;
+
+                var present_cb: vk.CommandBuffer = null;
+                var present_src_stage: vk.Flags = 0;
+                var present_dst_stage: vk.Flags = 0;
 
                 for (self.drawn_surfaces.items) |sid| {
                     const surf = self.lookupSurface(sid) orelse continue;
@@ -1731,16 +1620,32 @@ pub const Backend = struct {
                     }
                     const sc_img = surf.currentSwapchainImage() orelse continue;
                     const cb = try self.ensureRecording(diag);
+                    present_cb = cb;
                     // Undo entry so a failed vkEndCommandBuffer / vkResetFences restores the
                     // layout the GPU actually leaves the image in.
                     self.recordSwapchainUndoAssumeCapacity(sid, surf);
-                    self.cmdTransitionImage(cb, sc_img.image, sc_img.layout, .present_src_khr, false);
-                    sc_img.layout = .present_src_khr;
+                    if (sc_img.layout != .present_src_khr) {
+                        const t = barrier_mod.colorTransition(sc_img.image, sc_img.layout, .present_src_khr, false);
+                        scratch.barriers.appendAssumeCapacity(t.barrier);
+                        present_src_stage |= t.src_stage;
+                        present_dst_stage |= t.dst_stage;
+                        sc_img.layout = .present_src_khr;
+                    }
 
                     signal_sems.appendAssumeCapacity(surf.currentRenderSemaphore());
                     present_surfs.appendAssumeCapacity(surf);
                     swapchains.appendAssumeCapacity(surf.swapchain);
                     img_indices.appendAssumeCapacity(idx);
+                }
+
+                if (present_cb) |cb| {
+                    barrier_mod.emitImageBarriers(
+                        &self.dev,
+                        cb,
+                        present_src_stage,
+                        present_dst_stage,
+                        scratch.barriers.items,
+                    );
                 }
 
                 if (self.active_cb != null) {
@@ -2528,7 +2433,11 @@ pub const Backend = struct {
             }
             src_imgs[i] = s;
             src_views[i] = s.sample_view;
-            if (s.layout != .shader_read_only_optimal or s.needs_foreign_acquire or (self.in_render_pass and self.current_dst_id == src_id)) {
+            if (s.layout != .shader_read_only_optimal or
+                s.needs_foreign_acquire or
+                (s.is_external and !s.used_in_active_cb) or
+                (self.in_render_pass and self.current_dst_id == src_id))
+            {
                 need_src_barrier = true;
             }
         }
@@ -2564,137 +2473,159 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
 
-        // Ensure the active frame slot's previous GPU work (including its acquire semaphore)
-        // has completed before acquiring a swapchain image or allocating upload memory.
-        const frame = try self.readySlot(diag);
+        // Fast-path consecutive draws targeting the already-active render pass without any
+        // source barrier: skip `readySlot()`, undo/surface capacity checks, `surfaces_lock`
+        // acquisition, and `acquireNextImage()`.
+        const reuse_pass = self.in_render_pass and self.current_dst_id == dc.dst and !need_src_barrier;
+        var frame: *FrameSlot = undefined;
+        var cb: vk.CommandBuffer = undefined;
 
-        // Reserve undo-log, external-image tracking, and drawn-surface slots before acquiring or transitioning anything
-        // (up to 2 per source image + 1 destination color + 1 destination depth; 1 swapchain image).
-        self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 2) catch return error.OutOfMemory;
-        self.active_cb_ext_images.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
-        self.pending_ext_waits.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
-        self.sc_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
-        self.drawn_surfaces.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        if (reuse_pass) {
+            std.debug.assert(self.slot_ready[self.frame_index]);
+            frame = &self.slot_store[self.frame_index];
+            cb = self.active_cb.?;
+        } else {
+            // Ensure the active frame slot's previous GPU work (including its acquire semaphore)
+            // has completed before acquiring a swapchain image or allocating upload memory.
+            frame = try self.readySlot(diag);
 
-        // Resolve destination target (if screen, lazily acquire swapchain image).
-        var target_surf: ?*swapchain_mod.Surface = null;
-        if (dst.is_screen) {
-            const surf = self.lookupSurface(dst.surface_handle) orelse {
-                diag.print("vulkan: drawTriangles unknown surface 0x{x}", .{dst.surface_handle});
-                return error.UnknownHandle;
-            };
-            const acq = try surf.acquireNextImage(
-                self.gpa,
-                &self.inst,
-                &self.dev,
-                &self.rp_cache,
-                self.frame_index,
-                self.completed_frames,
-                &frame.deferred_semaphores,
-                diag,
-            );
-            // Hidden, minimized, zero-extent, or timed-out acquire: skip the draw (and, via the
-            // surface's per-frame latch, every later screen draw of this frame).
-            if (acq == .skipped) return;
-            // Track the surface as soon as it holds an image so `abortBatch` finds an acquire
-            // that a later failure in this call leaves unconsumed.
-            self.addDrawnSurfaceAssumeCapacity(dst.surface_handle);
-            target_surf = surf;
-            dst.vk_format = surf.format;
-        }
+            // Reserve undo-log, external-image tracking, and drawn-surface slots before acquiring or transitioning anything
+            // (up to 2 per source image + 1 destination color + 1 destination depth; 1 swapchain image).
+            self.img_layout_undo.ensureUnusedCapacity(self.gpa, 2 * abi.max_src_images + 2) catch return error.OutOfMemory;
+            self.active_cb_ext_images.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
+            self.pending_ext_waits.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
+            self.sc_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            self.drawn_surfaces.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
 
-        // End current render pass if destination changed or any source needs a layout barrier.
-        if (self.in_render_pass and (self.current_dst_id != dc.dst or need_src_barrier)) {
-            self.endRenderPass();
-        }
+            // Resolve destination target (if screen, lazily acquire swapchain image).
+            var target_surf: ?*swapchain_mod.Surface = null;
+            if (dst.is_screen) {
+                const surf = self.lookupSurface(dst.surface_handle) orelse {
+                    diag.print("vulkan: drawTriangles unknown surface 0x{x}", .{dst.surface_handle});
+                    return error.UnknownHandle;
+                };
+                const acq = try surf.acquireNextImage(
+                    self.gpa,
+                    &self.inst,
+                    &self.dev,
+                    &self.rp_cache,
+                    self.frame_index,
+                    self.completed_frames,
+                    &frame.deferred_semaphores,
+                    diag,
+                );
+                // Hidden, minimized, zero-extent, or timed-out acquire: skip the draw (and, via the
+                // surface's per-frame latch, every later screen draw of this frame).
+                if (acq == .skipped) return;
+                // Track the surface as soon as it holds an image so `abortBatch` finds an acquire
+                // that a later failure in this call leaves unconsumed.
+                self.addDrawnSurfaceAssumeCapacity(dst.surface_handle);
+                target_surf = surf;
+                dst.vk_format = surf.format;
+            }
 
-        const cb = try self.ensureRecording(diag);
+            // End current render pass if destination changed or any source needs a layout barrier.
+            if (self.in_render_pass and (self.current_dst_id != dc.dst or need_src_barrier)) {
+                self.endRenderPass();
+            }
 
-        // Transition any source images to SHADER_READ_ONLY_OPTIMAL (includes COLOR_ATTACHMENT_WRITE -> SHADER_READ).
-        if (need_src_barrier) {
+            cb = try self.ensureRecording(diag);
+
+            // Transition any source images to SHADER_READ_ONLY_OPTIMAL (includes COLOR_ATTACHMENT_WRITE -> SHADER_READ).
+            // First clear any `.undefined` images, then batch all unique layout transitions into one barrier.
+            if (need_src_barrier) {
+                for (src_imgs, 0..) |src_opt, i| {
+                    const s = src_opt orelse continue;
+                    if (s.is_external) continue;
+                    if (s.layout == .undefined) {
+                        try self.cmdClearUndefinedImage(cb, dc.srcs[i], s);
+                    }
+                }
+                var batch: barrier_mod.ImageBarrierBatch(abi.max_src_images) = .{};
+                for (src_imgs, 0..) |src_opt, i| {
+                    const s = src_opt orelse continue;
+                    if (s.is_external) continue;
+                    if (s.layout != .shader_read_only_optimal) {
+                        try self.recordImgLayoutUndo(dc.srcs[i], s.layout, false);
+                        batch.push(barrier_mod.colorTransition(s.vk_image, s.layout, .shader_read_only_optimal, false));
+                        s.layout = .shader_read_only_optimal;
+                    }
+                }
+                batch.flush(&self.dev, cb);
+            }
+
+            // Acquire or transition external source images and track them in this CB, so their
+            // GPU-completion serial, release, and any one-shot sync_file wait are bound to
+            // `submitActiveCommandBuffer`. Outside a render pass: `need_src_barrier` ended it.
             for (src_imgs, 0..) |src_opt, i| {
                 const s = src_opt orelse continue;
-                const src_id = dc.srcs[i];
-                if (s.is_external) continue; // see below
-
-                if (s.layout == .undefined) {
-                    try self.cmdClearUndefinedImage(cb, src_id, s);
-                }
-                if (s.layout != .shader_read_only_optimal) {
-                    try self.recordImgLayoutUndo(src_id, s.layout, false);
-                    self.cmdTransitionImage(cb, s.vk_image, s.layout, .shader_read_only_optimal, false);
-                    s.layout = .shader_read_only_optimal;
-                }
+                if (!s.is_external) continue;
+                if (s.used_in_active_cb and !s.needs_foreign_acquire and s.layout == .shader_read_only_optimal) continue;
+                self.useExternalImage(cb, dc.srcs[i], s, .shader_read_only_optimal);
             }
-        }
 
-        // Acquire or transition external source images and track them in this CB, so their
-        // GPU-completion serial, release, and any one-shot sync_file wait are bound to
-        // `submitActiveCommandBuffer`. Outside a render pass: `need_src_barrier` ended it.
-        for (src_imgs, 0..) |src_opt, i| {
-            const s = src_opt orelse continue;
-            if (!s.is_external) continue;
-            if (s.used_in_active_cb and !s.needs_foreign_acquire and s.layout == .shader_read_only_optimal) continue;
-            self.useExternalImage(cb, dc.srcs[i], s, .shader_read_only_optimal);
-        }
+            // Begin render pass if not already active on `dst`.
+            if (!self.in_render_pass) {
+                if (target_surf) |surf| {
+                    const sc_img = surf.currentSwapchainImage() orelse return;
+                    const rp_format = surf.format;
+                    const rp_fb = sc_img.framebuffer;
+                    const rp_extent = surf.extent;
+                    var load_op: vk.AttachmentLoadOp = .load;
+                    self.recordSwapchainUndoAssumeCapacity(dst.surface_handle, surf);
+                    if (sc_img.layout != .color_attachment_optimal) {
+                        // When clearing the full swapchain image (`!surf.cleared`), transition from
+                        // UNDEFINED at COLOR_ATTACHMENT_OUTPUT so drivers can discard prior
+                        // compression metadata instead of preserving PRESENT_SRC_KHR contents.
+                        const old_layout: vk.ImageLayout = if (!surf.cleared) .undefined else sc_img.layout;
+                        const is_acquire = (old_layout == .undefined);
+                        self.cmdTransitionImage(cb, sc_img.image, old_layout, .color_attachment_optimal, is_acquire);
+                        sc_img.layout = .color_attachment_optimal;
+                    }
+                    if (!surf.cleared) {
+                        load_op = .clear;
+                        surf.cleared = true;
+                    }
+                    surf.drawn = true;
 
-        // Begin render pass if not already active on `dst`.
-        if (!self.in_render_pass) {
-            if (target_surf) |surf| {
-                const sc_img = surf.currentSwapchainImage() orelse return;
-                const rp_format = surf.format;
-                const rp_fb = sc_img.framebuffer;
-                const rp_extent = surf.extent;
-                var load_op: vk.AttachmentLoadOp = .load;
-                self.recordSwapchainUndoAssumeCapacity(dst.surface_handle, surf);
-                if (sc_img.layout != .color_attachment_optimal) {
-                    const is_acquire = (sc_img.layout == .undefined);
-                    self.cmdTransitionImage(cb, sc_img.image, sc_img.layout, .color_attachment_optimal, is_acquire);
-                    sc_img.layout = .color_attachment_optimal;
+                    const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
+                        .format = rp_format,
+                        .load_op = load_op,
+                    }, diag);
+
+                    const clear_val = vk.ClearValue{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } };
+                    const rp_begin = vk.RenderPassBeginInfo{
+                        .renderPass = rp,
+                        .framebuffer = rp_fb,
+                        .renderArea = .{
+                            .offset = .{ .x = 0, .y = 0 },
+                            .extent = rp_extent,
+                        },
+                        .clearValueCount = if (load_op == .clear) 1 else 0,
+                        .pClearValues = if (load_op == .clear) @ptrCast(&clear_val) else null,
+                    };
+                    self.dev.disp.vkCmdBeginRenderPass(cb, &rp_begin, .@"inline");
+
+                    // Dynamic viewport with positive height (Vulkan FlipsY=false).
+                    const vp = vk.Viewport{
+                        .x = 0,
+                        .y = 0,
+                        .width = @floatFromInt(rp_extent.width),
+                        .height = @floatFromInt(rp_extent.height),
+                        .minDepth = 0,
+                        .maxDepth = 1,
+                    };
+                    self.dev.disp.vkCmdSetViewport(cb, 0, 1, @ptrCast(&vp));
+
+                    self.in_render_pass = true;
+                    self.current_dst_id = dc.dst;
+                    self.current_dst_is_screen = true;
+                    self.current_dst_surface_handle = dst.surface_handle;
+                    self.current_dst_extent = rp_extent;
+                    self.cache.scissor_valid = false;
+                } else {
+                    try self.beginOffscreenRenderPass(cb, dc.dst, dst, diag);
                 }
-                if (!surf.cleared) {
-                    load_op = .clear;
-                    surf.cleared = true;
-                }
-                surf.drawn = true;
-
-                const rp = try self.rp_cache.getOrCreate(self.gpa, &self.dev, .{
-                    .format = rp_format,
-                    .load_op = load_op,
-                }, diag);
-
-                const clear_val = vk.ClearValue{ .color = .{ .float32 = .{ 0, 0, 0, 0 } } };
-                const rp_begin = vk.RenderPassBeginInfo{
-                    .renderPass = rp,
-                    .framebuffer = rp_fb,
-                    .renderArea = .{
-                        .offset = .{ .x = 0, .y = 0 },
-                        .extent = rp_extent,
-                    },
-                    .clearValueCount = if (load_op == .clear) 1 else 0,
-                    .pClearValues = if (load_op == .clear) @ptrCast(&clear_val) else null,
-                };
-                self.dev.disp.vkCmdBeginRenderPass(cb, &rp_begin, .@"inline");
-
-                // Dynamic viewport with positive height (Vulkan FlipsY=false).
-                const vp = vk.Viewport{
-                    .x = 0,
-                    .y = 0,
-                    .width = @floatFromInt(rp_extent.width),
-                    .height = @floatFromInt(rp_extent.height),
-                    .minDepth = 0,
-                    .maxDepth = 1,
-                };
-                self.dev.disp.vkCmdSetViewport(cb, 0, 1, @ptrCast(&vp));
-
-                self.in_render_pass = true;
-                self.current_dst_id = dc.dst;
-                self.current_dst_is_screen = true;
-                self.current_dst_surface_handle = dst.surface_handle;
-                self.current_dst_extent = rp_extent;
-                self.cache.scissor_valid = false;
-            } else {
-                try self.beginOffscreenRenderPass(cb, dc.dst, dst, diag);
             }
         }
 
@@ -3245,8 +3176,10 @@ pub const Backend = struct {
             return error.OutOfMemory;
         }
 
-        _ = try self.readySlot(diag);
-        self.reclaimCompletedSharedChunks();
+        // Non-blocking fence poll + shared-chunk reclamation restores frame pipelining when
+        // callers rotate arenas right after a frame-boundary submit; only block on `readySlot`
+        // if memory pressure makes `shared.rotate` fail with OOM.
+        try self.pollCompletedSubmissions(diag);
 
         const min_align = @max(
             self.dev.props.limits.optimalBufferCopyOffsetAlignment,
@@ -3256,10 +3189,16 @@ pub const Backend = struct {
         const alignment: u32 = std.math.ceilPowerOfTwoAssert(u32, @max(@as(u32, 16), raw_align));
         const capacity: u64 = memory_mod.alignUp(@max(min_bytes, upload_arena.default_size), 16);
 
-        const res = try self.shared.rotate(self.gpa, &self.dev, &self.mem, capacity, diag);
-        if (res.rotated_old) {
-            self.markAllDescsDirty();
-        }
+        const res = self.shared.rotate(self.gpa, &self.dev, &self.mem, capacity, diag) catch |err| blk: {
+            if (err != error.OutOfMemory) return err;
+            if (!self.slot_ready[self.frame_index]) {
+                diag.* = Diag.none();
+                _ = try self.readySlot(diag);
+                _ = self.mem.reclaimAllEmptyBlocks();
+                break :blk try self.shared.rotate(self.gpa, &self.dev, &self.mem, capacity, diag);
+            }
+            return err;
+        };
 
         out_arena.* = .{
             .struct_size = @sizeOf(abi.UploadArena),

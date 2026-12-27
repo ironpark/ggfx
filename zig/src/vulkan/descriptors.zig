@@ -375,13 +375,15 @@ pub const DescriptorManager = struct {
 
         var img_req: vk.MemoryRequirements = undefined;
         dev.disp.vkGetImageMemoryRequirements(dev.handle, dummy_image, &img_req);
+        // Dedicated allocation: avoids permanently pinning an entire 64 MiB DEVICE_LOCAL
+        // suballocation block for this persistent 1x1 dummy texture.
         const dummy_alloc = try mem.alloc(
             img_req,
             vk.MemoryProperty.device_local_bit,
             0,
             false,
             false,
-            false,
+            true,
             diag,
         );
         errdefer mem.free(dummy_alloc);
