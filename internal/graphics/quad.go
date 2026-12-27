@@ -56,12 +56,24 @@ func QuadInstanceFromSrcAndScale(sx0, sy0, sx1, sy1, a, d, tx, ty, cr, cg, cb, c
 	}
 }
 
+// quadSIMDMinCount is the minimum number of QuadInstances for which SIMD translation beats Go.
+const quadSIMDMinCount = 4
+
 // TranslateQuadInstances adds (dx, dy) to every destination corner and (sx, sy) to every source
 // corner of quads in place.
 func TranslateQuadInstances(quads []QuadInstance, dx, dy, sx, sy float32) {
-	if dx == 0 && dy == 0 && sx == 0 && sy == 0 {
+	if len(quads) == 0 || (dx == 0 && dy == 0 && sx == 0 && sy == 0) {
 		return
 	}
+	if useSIMD && len(quads) >= quadSIMDMinCount {
+		offset := [8]float32{dx, dy, dx, dy, sx, sy, sx, sy}
+		translateQuadInstancesSIMD(&quads[0], len(quads), &offset)
+		return
+	}
+	translateQuadInstancesGeneric(quads, dx, dy, sx, sy)
+}
+
+func translateQuadInstancesGeneric(quads []QuadInstance, dx, dy, sx, sy float32) {
 	for i := range quads {
 		q := &quads[i]
 		q.DstX0 += dx

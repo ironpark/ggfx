@@ -541,3 +541,94 @@ func TestUsedAreaCountsAllocatedNodes(t *testing.T) {
 		t.Fatalf("after a free, used %d pixels in %d nodes", area, n)
 	}
 }
+
+func TestExtendSingleAxisInPlace(t *testing.T) {
+	t.Run("vertical only with full-width top strip", func(t *testing.T) {
+		p := packing.NewPage(256, 256, 4096, 1)
+		n0 := p.Alloc(256, 10)
+		if n0 == nil {
+			t.Fatal("Alloc(256, 10) failed")
+		}
+		if got, want := n0.Region(), image.Rect(1, 1, 257, 11); got != want {
+			t.Fatalf("n0.Region() = %v, want %v", got, want)
+		}
+
+		// Extending vertically should ignore the top strip on Max.X and extend the free bottom
+		// leaf in place to 256x502, fitting 256x300 in a 256x512 page.
+		n1 := p.Alloc(256, 300)
+		if n1 == nil {
+			t.Fatal("Alloc(256, 300) failed")
+		}
+		if w, h := p.Size(); w != 256 || h != 512 {
+			t.Fatalf("page size = %dx%d, want 256x512", w, h)
+		}
+		if got, want := n1.Region(), image.Rect(1, 11, 257, 311); got != want {
+			t.Fatalf("n1.Region() = %v, want %v", got, want)
+		}
+		if n0.Region().Overlaps(n1.Region()) {
+			t.Fatalf("n0 %v overlaps n1 %v", n0.Region(), n1.Region())
+		}
+
+		p.Free(n0)
+		p.Free(n1)
+		if !p.IsEmpty() {
+			t.Fatal("page should be empty after freeing all nodes")
+		}
+	})
+
+	t.Run("horizontal only with full-height left strip", func(t *testing.T) {
+		p := packing.NewPage(256, 256, 4096, 1)
+		n0 := p.Alloc(10, 256)
+		if n0 == nil {
+			t.Fatal("Alloc(10, 256) failed")
+		}
+		if got, want := n0.Region(), image.Rect(1, 1, 11, 257); got != want {
+			t.Fatalf("n0.Region() = %v, want %v", got, want)
+		}
+
+		n1 := p.Alloc(300, 256)
+		if n1 == nil {
+			t.Fatal("Alloc(300, 256) failed")
+		}
+		if w, h := p.Size(); w != 512 || h != 256 {
+			t.Fatalf("page size = %dx%d, want 512x256", w, h)
+		}
+		if got, want := n1.Region(), image.Rect(11, 1, 311, 257); got != want {
+			t.Fatalf("n1.Region() = %v, want %v", got, want)
+		}
+		if n0.Region().Overlaps(n1.Region()) {
+			t.Fatalf("n0 %v overlaps n1 %v", n0.Region(), n1.Region())
+		}
+
+		p.Free(n0)
+		p.Free(n1)
+		if !p.IsEmpty() {
+			t.Fatal("page should be empty after freeing all nodes")
+		}
+	})
+
+	t.Run("rollback after single-axis in-place extend cannot fit", func(t *testing.T) {
+		p := packing.NewPage(256, 256, 1024, 1)
+		n0 := p.Alloc(256, 10)
+		if n0 == nil {
+			t.Fatal("Alloc(256, 10) failed")
+		}
+		// 256x512 gives 502px below n0, so 256x503 must roll back 256x512 cleanly and succeed on
+		// a larger extension without corrupting n0 or tree free bounds.
+		n1 := p.Alloc(256, 503)
+		if n1 == nil {
+			t.Fatal("Alloc(256, 503) failed")
+		}
+		if got, want := n0.Region(), image.Rect(1, 1, 257, 11); got != want {
+			t.Fatalf("n0.Region() mutated: got %v, want %v", got, want)
+		}
+		if n0.Region().Overlaps(n1.Region()) {
+			t.Fatalf("n0 %v overlaps n1 %v", n0.Region(), n1.Region())
+		}
+		p.Free(n0)
+		p.Free(n1)
+		if !p.IsEmpty() {
+			t.Fatal("page should be empty after freeing all nodes")
+		}
+	})
+}

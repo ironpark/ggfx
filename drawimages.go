@@ -69,6 +69,14 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	if i.isDisposed() || len(draws) == 0 {
 		return
 	}
+	dstBounds, dstOrigin := i.geometry()
+	if dstBounds.Empty() {
+		for _, dr := range draws {
+			_, _ = dr.Image.geometry()
+		}
+		return
+	}
+	dstRegion := dstBounds.Sub(dstOrigin)
 	if options == nil {
 		options = &DrawImageOptions{}
 	}
@@ -89,8 +97,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 
 	// The translation by (X, Y) and then by geoM, as GeoM.Concat computes it.
 	ga, gb, gc, gd := geoM.a_1+1, geoM.b, geoM.c, geoM.d_1+1
-	ox, oy := i.adjustPosition(0, 0)
-	offsetX, offsetY := float64(ox), float64(oy)
+	offsetX, offsetY := float64(-dstOrigin.X), float64(-dstOrigin.Y)
 	srcs := s.ensureQuadSources(len(draws))
 	regs := s.ensureQuadRegions(len(draws))
 
@@ -98,7 +105,6 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 		// Axis-aligned fast path: emit compact 48-byte QuadInstance records (no index buffer)
 		// for index-free instanced rendering on supporting drivers.
 		qs := s.ensureQuadInstances(len(draws))
-		var mipVerts [4 * graphics.VertexFloatCount]float32
 		for k, dr := range draws {
 			img := dr.Image
 			img.flushPending()
@@ -110,26 +116,23 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 			cr, cg, cb, ca := dr.ColorScale.apply(1, 1, 1, 1)
 			q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, float32(tx), float32(ty), cr, cg, cb, ca)
-			if checkMipmap {
-				graphics.ExpandQuadInstances(mipVerts[:], []graphics.QuadInstance{q})
-				if render.QuadUsesMipmap(mipVerts[:]) {
-					op := *options
-					for _, dr := range draws {
-						op.GeoM.Reset()
-						op.GeoM.Translate(dr.X, dr.Y)
-						op.GeoM.Concat(options.GeoM)
-						op.ColorScale = dr.ColorScale
-						i.DrawImage(dr.Image, &op)
-					}
-					return
+			if checkMipmap && render.QuadInstanceUsesMipmap(q) {
+				op := *options
+				for _, dr := range draws {
+					op.GeoM.Reset()
+					op.GeoM.Translate(dr.X, dr.Y)
+					op.GeoM.Concat(options.GeoM)
+					op.ColorScale = dr.ColorScale
+					i.DrawImage(dr.Image, &op)
 				}
+				return
 			}
 			qs[k] = q
 			srcs[k] = img.image
 			regs[k] = sr
 		}
 		shader := builtinShader(filter, builtinshader.AddressUnsafe)
-		i.image.DrawQuadInstances(srcs, qs, options.Blend.internalBlend(), i.adjustedBounds(), regs, shader.shader)
+		i.image.DrawQuadInstances(srcs, qs, options.Blend.internalBlend(), dstRegion, regs, shader.shader)
 		return
 	}
 
@@ -164,5 +167,5 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	}
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
-	i.image.DrawQuads(srcs, vs, options.Blend.internalBlend(), i.adjustedBounds(), regs, shader.shader)
+	i.image.DrawQuads(srcs, vs, options.Blend.internalBlend(), dstRegion, regs, shader.shader)
 }

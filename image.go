@@ -56,7 +56,11 @@ type Image struct {
 	// subImageGCLastTick is the last tick when old sub images are removed from the cache.
 	subImageGCLastTick int64
 
-	// subImageCacheM is a mutex for subImageCache.
+	// inSubImageCacheRegistry reports whether the image is registered in theSubImageCacheRegistry.
+	// Protected by subImageCacheM.
+	inSubImageCacheRegistry bool
+
+	// subImageCacheM is a mutex for subImageCache, subImageGCLastTick, and inSubImageCacheRegistry.
 	// subImageCache can be accessed from the image and its sub-images at the same time,
 	// so the map must be protected by a mutex.
 	subImageCacheM sync.Mutex
@@ -133,12 +137,6 @@ func (i *Image) geometry() (bounds image.Rectangle, origin image.Point) {
 	return b, b.Min
 }
 
-// adjustPosition converts the position in the *Image coordinate to the *render.Image coordinate.
-func (i *Image) adjustPosition(x, y int) (int, int) {
-	_, origin := i.geometry()
-	return x - origin.X, y - origin.Y
-}
-
 // positionOffsetF32 returns the offset that converts a position in the *Image coordinate to
 // the *render.Image coordinate by addition.
 //
@@ -151,6 +149,9 @@ func (i *Image) positionOffsetF32() (float32, float32) {
 // adjustedBounds returns the image's bounds in the *render.Image coordinate.
 func (i *Image) adjustedBounds() image.Rectangle {
 	b, origin := i.geometry()
+	if b.Empty() {
+		return image.Rectangle{}
+	}
 	return b.Sub(origin)
 }
 
@@ -200,7 +201,7 @@ func (i *Image) SetOrigin(origin image.Point) {
 	if b.Min == origin {
 		return
 	}
-	clear(i.subImageCache)
+	i.clearSubImageCacheLocked()
 	i.geom.Store(newImageGeometry(b.Sub(b.Min).Add(origin)))
 }
 
@@ -242,6 +243,7 @@ func (i *Image) Deallocate() {
 	if i.isSubImage() {
 		return
 	}
+	i.clearSubImageCache()
 	i.discardPending()
 	i.image.Deallocate()
 }

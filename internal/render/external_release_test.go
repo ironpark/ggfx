@@ -133,7 +133,9 @@ func useImporterDriver(t *testing.T, singleThread bool) *importerDriver {
 	lifecycleM.Lock()
 	realDriver, realSingleThread := driver, options.SingleThread
 	d := &importerDriver{Graphics: realDriver, retired: make(chan func(), 1024)}
-	driver, options.SingleThread = d, singleThread
+	storeDriverLocked(d)
+	options.SingleThread = singleThread
+	isSingleThread.Store(singleThread)
 	lifecycleM.Unlock()
 
 	done := make(chan struct{})
@@ -154,7 +156,9 @@ func useImporterDriver(t *testing.T, singleThread bool) *importerDriver {
 			return pending == 0 && !releaserRunning()
 		})
 		lifecycleM.Lock()
-		driver, options.SingleThread = realDriver, realSingleThread
+		storeDriverLocked(realDriver)
+		options.SingleThread = realSingleThread
+		isSingleThread.Store(realSingleThread)
 		lifecycleM.Unlock()
 		close(d.retired)
 		<-done

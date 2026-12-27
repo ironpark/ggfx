@@ -293,3 +293,242 @@ func TestSetOriginConcurrent(t *testing.T) {
 	before()
 	after()
 }
+
+// TestEmptySubImageNonZeroOrigin is a regression test for B2: empty sub-images of non-zero-origin
+// images must return image.Rectangle{} from adjustedBounds (never negative/out-of-bounds scissor
+// coordinates), and Fill / DrawImage / DrawImages / DrawTriangles / DrawTrianglesShader /
+// DrawRectShader targeting an empty sub-image must short-circuit without crashing, corrupting
+// parent/neighbor pixels, or invalidating the parent's pixel cache, while preserving documented
+// validation panics.
+func TestEmptySubImageNonZeroOrigin(t *testing.T) {
+	sh2d := paintShader()
+	sh3d, err := ggfx.NewShader3D([]byte(passthrough3DShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sh3d.Dispose()
+
+	src := ggfx.NewImage(8, 8)
+	defer src.Deallocate()
+	src.Fill(color.RGBA{R: 0xff, A: 0xff})
+
+	blue := color.RGBA{B: 0xff, A: 0xff}
+	var red color.Color = color.RGBA{R: 0xff, A: 0xff}
+
+	vs2d := []ggfx.Vertex{
+		{DstX: 0, DstY: 0, SrcX: 0, SrcY: 0, ColorR: 1, ColorG: 0, ColorB: 0, ColorA: 1},
+		{DstX: 8, DstY: 0, SrcX: 8, SrcY: 0, ColorR: 1, ColorG: 0, ColorB: 0, ColorA: 1},
+		{DstX: 0, DstY: 8, SrcX: 0, SrcY: 8, ColorR: 1, ColorG: 0, ColorB: 0, ColorA: 1},
+	}
+	vs3d := []ggfx.Vertex{
+		ggfx.Vertex3D([3]float32{-1, -1, 0.5}, [3]float32{0, 0, 1}, [2]float32{0, 0}, [4]float32{1, 0, 0, 1}),
+		ggfx.Vertex3D([3]float32{1, -1, 0.5}, [3]float32{0, 0, 1}, [2]float32{1, 0}, [4]float32{1, 0, 0, 1}),
+		ggfx.Vertex3D([3]float32{0, 1, 0.5}, [3]float32{0, 0, 1}, [2]float32{0.5, 1}, [4]float32{1, 0, 0, 1}),
+	}
+	is16 := []uint16{0, 1, 2}
+	is32 := []uint32{0, 1, 2}
+
+	origins := []image.Point{
+		{X: 100, Y: 200},
+		{X: -50, Y: 7},
+		{X: 32, Y: -16},
+		{X: 0, Y: 0},
+	}
+
+	makeEmpty := []struct {
+		name string
+		fn   func(parent *ggfx.Image) (sub *ggfx.Image, cleanup func())
+	}{
+		{
+			name: "SubImage",
+			fn: func(parent *ggfx.Image) (*ggfx.Image, func()) {
+				// Disjoint from parent.Bounds() for every origin tested above.
+				return parent.SubImage(image.Rect(500, 500, 510, 510)).(*ggfx.Image), func() {}
+			},
+		},
+		{
+			name: "RecyclableSubImage",
+			fn: func(parent *ggfx.Image) (*ggfx.Image, func()) {
+				sub := parent.RecyclableSubImage(image.Rect(500, 500, 510, 510))
+				return sub, sub.Recycle
+			},
+		},
+		{
+			name: "SubImageOfSubImage",
+			fn: func(parent *ggfx.Image) (*ggfx.Image, func()) {
+				b := parent.Bounds()
+				nonEmpty := parent.SubImage(image.Rect(b.Min.X, b.Min.Y, b.Min.X+8, b.Min.Y+8)).(*ggfx.Image)
+				return nonEmpty.SubImage(image.Rect(b.Min.X+10, b.Min.Y+10, b.Min.X+14, b.Min.Y+14)).(*ggfx.Image), func() {}
+			},
+		},
+	}
+
+	var rotOp ggfx.DrawImageOptions
+	rotOp.GeoM.Rotate(0.5)
+	var mipOp ggfx.DrawImageOptions
+	mipOp.GeoM.Scale(0.25, 0.25)
+	mipOp.Filter = ggfx.FilterLinear
+	draws := []ggfx.ImageDraw{{Image: src}}
+	rectSrcOp := &ggfx.DrawRectShaderOptions{Blend: ggfx.BlendCopy}
+	rectSrcOp.Images[0] = src
+	triSrcOp := &ggfx.DrawTrianglesShaderOptions{Blend: ggfx.BlendCopy}
+	triSrcOp.Images[0] = src
+
+	for _, origin := range origins {
+		for _, kind := range makeEmpty {
+			t.Run(fmt.Sprintf("origin_%d_%d/%s", origin.X, origin.Y, kind.name), func(t *testing.T) {
+				before := newNeighbors(t, 8, 16)
+				parent := ggfx.NewImage(16, 16)
+				defer parent.Deallocate()
+				parent.Fill(blue)
+				parent.SetOrigin(origin)
+				after := newNeighbors(t, 8, 16)
+
+				sub, cleanup := kind.fn(parent)
+				defer cleanup()
+
+				if got := sub.AdjustedBoundsForTesting(); got != (image.Rectangle{}) {
+					t.Fatalf("empty sub AdjustedBounds = %v, want %v", got, image.Rectangle{})
+				}
+
+				// Prime parent's pixel cache so we can verify empty draws do not reset it.
+				wantRGBA64 := color.RGBA64{B: 0xffff, A: 0xffff}
+				if got := parent.RGBA64At(origin.X, origin.Y); got != wantRGBA64 {
+					t.Fatalf("initial parent.RGBA64At = %+v, want %+v", got, wantRGBA64)
+				}
+
+				// Exercise every draw/fill entry point targeting the empty sub-image.
+				sub.Fill(red)
+				sub.Clear()
+				sub.ClearDepth(1)
+				sub.DrawImage(src, nil)
+				sub.DrawImage(src, &rotOp)
+				sub.DrawImage(src, &mipOp)
+				sub.DrawImages(draws, nil)
+				sub.DrawImages(draws, &rotOp)
+				sub.DrawImages(draws, &mipOp)
+				sub.DrawTriangles(vs2d, is16, src, nil)
+				sub.DrawTriangles(vs2d, is32, src, nil)
+				sub.DrawTrianglesShader(vs2d, is16, sh2d, nil)
+				sub.DrawTrianglesShader(vs2d, is32, sh2d, triSrcOp)
+				sub.DrawTrianglesShader(vs3d, is16, sh3d, nil)
+				sub.DrawRectShader(8, 8, sh2d, nil)
+				sub.DrawRectShader(8, 8, sh2d, rectSrcOp)
+
+				// Also exercise using the empty sub-image as a source into a non-empty destination.
+				dst := ggfx.NewImage(16, 16)
+				defer dst.Deallocate()
+				dst.Fill(blue)
+				dst.DrawImage(sub, nil)
+				dst.DrawImage(sub, &mipOp)
+				dst.DrawImages([]ggfx.ImageDraw{{Image: sub}}, nil)
+				dst.DrawTriangles(vs2d, is16, sub, &ggfx.DrawTrianglesOptions{Address: ggfx.AddressClampToZero})
+				dst.DrawRectShader(0, 0, sh2d, &ggfx.DrawRectShaderOptions{Images: [4]*ggfx.Image{sub}})
+
+				// Verify empty draws do not invalidate parent's pixel cache: if any of these
+				// submitted a draw to render.Image, parent's cache would be reset and RGBA64At
+				// would re-read from the GPU and allocate a tile buffer on every iteration.
+				checkZeroAllocs := func(opName string, fn func()) {
+					t.Helper()
+					// Warm up any sync.Pool scratch first.
+					fn()
+					allocs := testing.AllocsPerRun(10, func() {
+						fn()
+						if got := parent.RGBA64At(origin.X, origin.Y); got != wantRGBA64 {
+							t.Fatalf("%s: parent.RGBA64At = %+v, want %+v", opName, got, wantRGBA64)
+						}
+					})
+					if allocs != 0 {
+						t.Errorf("%s + parent.RGBA64At allocs/run = %v, want 0 (pixel cache was invalidated or command submitted)", opName, allocs)
+					}
+				}
+				checkZeroAllocs("Fill", func() { sub.Fill(red) })
+				checkZeroAllocs("DrawImage", func() { sub.DrawImage(src, nil) })
+				checkZeroAllocs("DrawImages", func() { sub.DrawImages(draws, nil) })
+				checkZeroAllocs("DrawTriangles", func() { sub.DrawTriangles(vs2d, is32, src, nil) })
+				checkZeroAllocs("DrawTrianglesShader", func() { sub.DrawTrianglesShader(vs2d, is32, sh2d, nil) })
+				checkZeroAllocs("DrawRectShader", func() { sub.DrawRectShader(8, 8, sh2d, nil) })
+
+				// Verify every pixel of parent, dst, and atlas neighbors via GPU readback.
+				pix := make([]byte, 4*16*16)
+				parent.ReadPixels(pix)
+				for p := 0; p < len(pix); p += 4 {
+					if got := (color.RGBA{pix[p], pix[p+1], pix[p+2], pix[p+3]}); got != blue {
+						t.Fatalf("parent pixel (%d, %d) = %v, want %v", (p/4)%16, (p/4)/16, got, blue)
+					}
+				}
+				dst.ReadPixels(pix)
+				for p := 0; p < len(pix); p += 4 {
+					if got := (color.RGBA{pix[p], pix[p+1], pix[p+2], pix[p+3]}); got != blue {
+						t.Fatalf("dst pixel (%d, %d) = %v, want %v", (p/4)%16, (p/4)/16, got, blue)
+					}
+				}
+				before()
+				after()
+			})
+		}
+	}
+
+	// Verify documented validation panics still fire when the destination is an empty sub-image.
+	t.Run("ValidationPanicsPreserved", func(t *testing.T) {
+		parent := ggfx.NewImage(16, 16)
+		defer parent.Deallocate()
+		parent.SetOrigin(image.Pt(100, 200))
+		emptySub := parent.SubImage(image.Rectangle{}).(*ggfx.Image)
+
+		mustPanic := func(name, substr string, fn func()) {
+			t.Helper()
+			defer func() {
+				r := recover()
+				if r == nil {
+					t.Errorf("%s: expected panic containing %q, got none", name, substr)
+					return
+				}
+				if !strings.Contains(fmt.Sprint(r), substr) {
+					t.Errorf("%s: panic = %q, want substring %q", name, fmt.Sprint(r), substr)
+				}
+			}()
+			fn()
+		}
+
+		mustPanic("DrawImage nil", "must not be nil", func() { emptySub.DrawImage(nil, nil) })
+		mustPanic("DrawImage self", "must be different from the receiver", func() { emptySub.DrawImage(parent, nil) })
+		mustPanic("DrawImages self", "must be different from the receiver", func() {
+			emptySub.DrawImages([]ggfx.ImageDraw{{Image: parent}}, nil)
+		})
+		mustPanic("DrawTriangles bad len", "len(indices) % 3 must be 0", func() {
+			emptySub.DrawTriangles(vs2d, []uint16{0, 1}, src, nil)
+		})
+		mustPanic("DrawTriangles bad index", "must be less than len(vertices)", func() {
+			emptySub.DrawTriangles(vs2d, []uint16{0, 1, 99}, src, nil)
+		})
+		mustPanic("DrawTriangles self", "must be different from the receiver", func() {
+			emptySub.DrawTriangles(vs2d, is16, parent, nil)
+		})
+		mustPanic("DrawTrianglesShader bad len", "len(indices) % 3 must be 0", func() {
+			emptySub.DrawTrianglesShader(vs2d, []uint16{0, 1}, sh2d, nil)
+		})
+		mustPanic("DrawTrianglesShader bad index", "must be less than len(vertices)", func() {
+			emptySub.DrawTrianglesShader(vs2d, []uint16{0, 1, 99}, sh2d, nil)
+		})
+		mustPanic("DrawTrianglesShader self", "must be different from the receiver", func() {
+			emptySub.DrawTrianglesShader(vs2d, is16, sh2d, &ggfx.DrawTrianglesShaderOptions{Images: [4]*ggfx.Image{parent}})
+		})
+		mustPanic("DrawRectShader size mismatch", "must be the same size", func() {
+			emptySub.DrawRectShader(99, 99, sh2d, &ggfx.DrawRectShaderOptions{Images: [4]*ggfx.Image{src}})
+		})
+		mustPanic("DrawRectShader self", "must be different from the receiver", func() {
+			emptySub.DrawRectShader(16, 16, sh2d, &ggfx.DrawRectShaderOptions{Images: [4]*ggfx.Image{parent}})
+		})
+
+		// Stale empty sub-image after SetOrigin must still panic.
+		parent.SetOrigin(image.Pt(300, 400))
+		mustPanicStale(t, "stale empty AdjustedBounds", func() { _ = emptySub.AdjustedBoundsForTesting() })
+		mustPanicStale(t, "stale empty Fill", func() { emptySub.Fill(red) })
+		mustPanicStale(t, "stale empty DrawImage", func() { emptySub.DrawImage(src, nil) })
+		mustPanicStale(t, "stale empty DrawImages", func() { emptySub.DrawImages(draws, nil) })
+		mustPanicStale(t, "stale empty DrawTriangles", func() { emptySub.DrawTriangles(vs2d, is16, src, nil) })
+		mustPanicStale(t, "stale empty DrawTrianglesShader", func() { emptySub.DrawTrianglesShader(vs2d, is16, sh2d, nil) })
+		mustPanicStale(t, "stale empty DrawRectShader", func() { emptySub.DrawRectShader(8, 8, sh2d, nil) })
+	})
+}

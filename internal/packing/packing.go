@@ -339,12 +339,14 @@ func (p *Page) extendAndAlloc(width, height int) *Node {
 func (p *Page) extend(newWidth int, newHeight int) func() {
 	allocatableWidth, allocatableHeight := p.allocatableSize()
 	newAllocatableWidth, newAllocatableHeight := newWidth+p.overhang, newHeight+p.overhang
+	growX := newWidth > p.width
+	growY := newHeight > p.height
 
 	var edgeNodes []*Node
 	var edgeAllocated bool
 	if p.root != nil {
 		_ = walk(p.root, func(n *Node) error {
-			if n.region.Max.X < allocatableWidth && n.region.Max.Y < allocatableHeight {
+			if (!growX || n.region.Max.X < allocatableWidth) && (!growY || n.region.Max.Y < allocatableHeight) {
 				return errSkipChildren
 			}
 			if n.used {
@@ -416,10 +418,10 @@ func (p *Page) extend(newWidth int, newHeight int) func() {
 
 		for i, n := range edgeNodes {
 			saved[i] = savedEdge{node: n, maxX: n.region.Max.X, maxY: n.region.Max.Y}
-			if n.region.Max.X == allocatableWidth {
+			if growX && n.region.Max.X == allocatableWidth {
 				n.region.Max.X = newAllocatableWidth
 			}
-			if n.region.Max.Y == allocatableHeight {
+			if growY && n.region.Max.Y == allocatableHeight {
 				n.region.Max.Y = newAllocatableHeight
 			}
 		}

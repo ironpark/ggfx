@@ -16,6 +16,7 @@ package ggfx_test
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"math/big"
 	"math/rand"
@@ -491,6 +492,65 @@ func TestGeoMIsTheSameEverywhere(t *testing.T) {
 		g = gm
 		g.Invert()
 		check("Invert", g, m.invert())
+	}
+}
+
+func TestGeoMElements32SmallScale(t *testing.T) {
+	scales := [][2]float64{
+		{1e-9, 1e-9},
+		{1e-8, 1e-8},
+		{2e-8, 2e-8},
+		{1e-6, 1e-6},
+		{1e-4, 1e-4},
+		{-1e-9, -1e-9},
+		{-1e-8, 1e-4},
+		{1e-8, 1},
+		{1, 1},
+		{2.5, -3.25},
+	}
+
+	for _, sc := range scales {
+		var g ggfx.GeoM
+		g.Scale(sc[0], sc[1])
+		g.Translate(12.5, -7.25)
+
+		a, b, c, d, tx, ty := g.Elements32ForTesting()
+		wantA := float32(g.Element(0, 0))
+		wantD := float32(g.Element(1, 1))
+		if math.Float32bits(a) != math.Float32bits(wantA) || math.Float32bits(d) != math.Float32bits(wantD) {
+			t.Errorf("Scale(%g, %g): elements32 a=%g d=%g, want float32(Element) a=%g d=%g", sc[0], sc[1], a, d, wantA, wantD)
+		}
+		if a == 0 || d == 0 {
+			t.Errorf("Scale(%g, %g): diagonal element cancelled to zero: a=%g d=%g", sc[0], sc[1], a, d)
+		}
+		if det := a*d - b*c; det == 0 {
+			t.Errorf("Scale(%g, %g): float32 determinant cancelled to zero", sc[0], sc[1])
+		}
+		if relErrA := math.Abs(float64(a)-sc[0]) / math.Abs(sc[0]); relErrA > 1e-6 {
+			t.Errorf("Scale(%g, %g): a=%g relative error %g exceeds 1e-6", sc[0], sc[1], a, relErrA)
+		}
+		if relErrD := math.Abs(float64(d)-sc[1]) / math.Abs(sc[1]); relErrD > 1e-6 {
+			t.Errorf("Scale(%g, %g): d=%g relative error %g exceeds 1e-6", sc[0], sc[1], d, relErrD)
+		}
+		if b != 0 || c != 0 || tx != 12.5 || ty != -7.25 {
+			t.Errorf("Scale(%g, %g): unexpected off-diagonal/translation b=%g c=%g tx=%g ty=%g", sc[0], sc[1], b, c, tx, ty)
+		}
+	}
+
+	// End-to-end check: a DrawRectShader with a 1e-8 X scale over a 2e8-wide rect must render a
+	// 2x4 quad rather than being silently dropped because float32(a_1)+1 cancelled to 0.
+	dst := ggfx.NewImage(8, 8)
+	defer dst.Deallocate()
+	op := &ggfx.DrawRectShaderOptions{Blend: ggfx.BlendCopy}
+	op.GeoM.Scale(1e-8, 1)
+	red := color.RGBA{R: 0xff, A: 0xff}
+	op.ColorScale.ScaleWithColor(red)
+	dst.DrawRectShader(200_000_000, 4, paintShader(), op)
+	if got := dst.At(1, 2).(color.RGBA); got != red {
+		t.Errorf("DrawRectShader with Scale(1e-8, 1): dst.At(1, 2) = %v, want %v", got, red)
+	}
+	if got := dst.At(4, 2).(color.RGBA); got != (color.RGBA{}) {
+		t.Errorf("DrawRectShader with Scale(1e-8, 1): dst.At(4, 2) = %v, want transparent", got)
 	}
 }
 

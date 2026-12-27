@@ -155,3 +155,113 @@ func cached(p *bytesPool, size int) []byte {
 	bs, _ := p.getFromCache(size)
 	return bs
 }
+
+func checkBytesPoolInvariants(t *testing.T, p *bytesPool) {
+	t.Helper()
+	total := 0
+	count := 0
+	for c := range p.classes {
+		bk := &p.classes[c]
+		if bk.head < 0 || bk.head > len(bk.buf) {
+			t.Fatalf("class %d: invalid head=%d len=%d", c, bk.head, len(bk.buf))
+		}
+		if bk.head == len(bk.buf) && len(bk.buf) != 0 {
+			t.Fatalf("class %d: empty bucket did not reset head/len: head=%d len=%d", c, bk.head, len(bk.buf))
+		}
+		for i := 0; i < bk.head; i++ {
+			if bk.buf[i].bytes != nil || bk.buf[i].seq != 0 {
+				t.Fatalf("class %d: dropped slot %d (< head %d) not cleared", c, i, bk.head)
+			}
+		}
+		var prevSeq uint64
+		for i := bk.head; i < len(bk.buf); i++ {
+			if bk.buf[i].bytes == nil {
+				t.Fatalf("class %d: live slot %d has nil bytes", c, i)
+			}
+			if bk.buf[i].seq <= prevSeq {
+				t.Fatalf("class %d: non-monotonic seq at %d: %d <= %d", c, i, bk.buf[i].seq, prevSeq)
+			}
+			prevSeq = bk.buf[i].seq
+			total += cap(bk.buf[i].bytes)
+			count++
+		}
+		full := bk.buf[:cap(bk.buf)]
+		for i := len(bk.buf); i < len(full); i++ {
+			if full[i].bytes != nil || full[i].seq != 0 {
+				t.Fatalf("class %d: spare slot %d (>= len %d) not cleared", c, i, len(bk.buf))
+			}
+		}
+	}
+	if total != p.total || count != p.count {
+		t.Fatalf("accounting mismatch: got total=%d count=%d, tracked total=%d count=%d", total, count, p.total, p.count)
+	}
+}
+
+func TestBytesPoolLazyHeadBurstAndCompaction(t *testing.T) {
+	var p bytesPool
+	const burst = maxPooledArrays * 4
+
+	// Fill past maxPooledArrays with tagged 256-byte buffers so every put past 4096 evicts
+	// the oldest buffer from the front via lazy-head advancement and periodic compaction.
+	for i := range burst {
+		buf := make([]byte, 4, 256)
+		buf[0] = byte(i)
+		buf[1] = byte(i >> 8)
+		buf[2] = byte(i >> 16)
+		buf[3] = byte(i >> 24)
+		p.put(buf)
+		if i%512 == 0 {
+			checkBytesPoolInvariants(t, &p)
+		}
+	}
+	checkBytesPoolInvariants(t, &p)
+
+	if p.count != maxPooledArrays {
+		t.Fatalf("p.count = %d, want %d", p.count, maxPooledArrays)
+	}
+	if p.total != maxPooledArrays*256 {
+		t.Fatalf("p.total = %d, want %d", p.total, maxPooledArrays*256)
+	}
+
+	c := bytesClass(256)
+	if cap(p.classes[c].buf) > 4*maxPooledArrays {
+		t.Fatalf("bucket backing capacity grew unbounded: cap=%d", cap(p.classes[c].buf))
+	}
+
+	// Popping all retained entries via LIFO getFromCache must return the newest maxPooledArrays
+	// entries in exact reverse order (burst-1 down to burst-maxPooledArrays).
+	for k := range maxPooledArrays {
+		bs := cached(&p, 256)
+		if bs == nil {
+			t.Fatalf("cached pop %d returned nil", k)
+		}
+		got := int(bs[0]) | int(bs[1])<<8 | int(bs[2])<<16 | int(bs[3])<<24
+		want := burst - 1 - k
+		if got != want {
+			t.Fatalf("LIFO pop %d: got tag %d, want %d", k, got, want)
+		}
+	}
+	checkBytesPoolInvariants(t, &p)
+	if p.count != 0 || p.total != 0 {
+		t.Fatalf("after draining pool: count=%d total=%d, want 0, 0", p.count, p.total)
+	}
+}
+
+func TestBytesPoolMixedClassesAndNonPow2Stress(t *testing.T) {
+	var p bytesPool
+	sizes := []int{64, 100, 256, 300, 1024, 3000, 4096, 65536, 70000, 262144}
+
+	for step := range 6000 {
+		sz := sizes[step%len(sizes)]
+		if step%3 != 0 {
+			p.put(make([]byte, 0, sz))
+		} else {
+			_ = cached(&p, sz)
+		}
+		if step%1000 == 0 {
+			advanceFrame(&p)
+			checkBytesPoolInvariants(t, &p)
+		}
+	}
+	checkBytesPoolInvariants(t, &p)
+}

@@ -418,7 +418,12 @@ type MotionCaps = graphicsdriver.MotionCaps
 
 // MotionCaps reports what of motion layers s shows now: nothing on a surface that shows none,
 // or that is disposed of. It may be called from any goroutine.
-func (s *Surface) MotionCaps() MotionCaps { return s.surface.MotionCaps() }
+func (s *Surface) MotionCaps() MotionCaps {
+	if s == nil {
+		return MotionCaps{}
+	}
+	return s.surface.MotionCaps()
+}
 
 // SetMotionLayers replaces the layers the compositor shows over s, the later in the list over
 // the earlier, and the loops set with SetLoops, which are such layers. The list is all of them:
@@ -426,6 +431,9 @@ func (s *Surface) MotionCaps() MotionCaps { return s.surface.MotionCaps() }
 // and changes nothing, when s cannot show layers such as these, or they are not well formed.
 // It may be called from any goroutine.
 func (s *Surface) SetMotionLayers(layers []MotionLayer, commit MotionCommit) bool {
+	if s == nil {
+		return false
+	}
 	return s.surface.SetMotionLayers(layers, commit)
 }
 

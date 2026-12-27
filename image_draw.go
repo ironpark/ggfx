@@ -128,22 +128,24 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 	if i.isDisposed() {
 		return
 	}
+	if img.image == i.image {
+		panic("ggfx: the given image to DrawImage must be different from the receiver")
+	}
 
-	i.flushPending()
-	img.flushPending()
-
-	i.updateAccessTime()
-	img.updateAccessTime()
+	dstBounds, dstOrigin := i.geometry()
+	sr := img.adjustedBounds()
+	if dstBounds.Empty() {
+		return
+	}
+	dr := dstBounds.Sub(dstOrigin)
 
 	if options == nil {
 		options = &DrawImageOptions{}
 	}
 
-	blend := options.Blend.internalBlend()
-
 	geoM := options.GeoM
-	if offsetX, offsetY := i.adjustPosition(0, 0); offsetX != 0 || offsetY != 0 {
-		geoM.Translate(float64(offsetX), float64(offsetY))
+	if dstOrigin.X != 0 || dstOrigin.Y != 0 {
+		geoM.Translate(float64(-dstOrigin.X), float64(-dstOrigin.Y))
 	}
 	a, b, c, d, tx, ty := geoM.elements32()
 	det := a*d - b*c
@@ -151,23 +153,31 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 		return
 	}
 
-	// One snapshot of the source's region gives both its corners and its clip.
-	sr := img.adjustedBounds()
+	i.flushPending()
+	img.flushPending()
+
+	i.updateAccessTime()
+	img.updateAccessTime()
+
+	blend := options.Blend.internalBlend()
+
 	sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 	cr, cg, cb, ca := options.ColorScale.apply(1, 1, 1, 1)
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
-	dr := i.adjustedBounds()
-	skipMipmap := options.DisableMipmaps
-	if !skipMipmap {
-		skipMipmap = canSkipMipmap(det, filter)
-	}
-	if b == 0 && c == 0 && skipMipmap {
-		if img.image == i.image {
-			panic("ggfx: the given image to DrawImage must be different from the receiver")
-		}
+	skipMipmap := options.DisableMipmaps || canSkipMipmap(det, filter)
+	if b == 0 && c == 0 {
 		q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, tx, ty, cr, cg, cb, ca)
-		i.image.DrawQuad(img.image, q, blend, dr, sr, shader.shader)
+		if skipMipmap || !render.QuadInstanceUsesMipmap(q) {
+			i.image.DrawQuad(img.image, q, blend, dr, sr, shader.shader)
+			return
+		}
+		var vs [4 * graphics.VertexFloatCount]float32
+		qa := [1]graphics.QuadInstance{q}
+		graphics.ExpandQuadInstances(vs[:], qa[:])
+		is := graphics.QuadIndices()
+		srcs := [graphics.ShaderSrcImageCount]*render.Image{img.image}
+		i.image.DrawTriangles(srcs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, shader.shader, nil, false)
 		return
 	}
 
@@ -370,12 +380,6 @@ func checkIndices(indices []uint32, vertexCount int) {
 }
 
 func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint32, img *Image, options *DrawTrianglesOptions) {
-	i.flushPending()
-	img.flushPending()
-
-	img.updateAccessTime()
-	i.updateAccessTime()
-
 	if len(vertices) > graphicscommand.MaxVertexCount {
 		// The last part cannot be specified by indices. Just omit them.
 		vertices = vertices[:graphicscommand.MaxVertexCount]
@@ -384,6 +388,26 @@ func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint3
 		panic("ggfx: len(indices) % 3 must be 0")
 	}
 	checkIndices(indices, len(vertices))
+	if img.image == i.image {
+		panic("ggfx: the given image to DrawTriangles must be different from the receiver")
+	}
+
+	dstBounds, dstOrigin := i.geometry()
+	srcBounds, srcOrigin := img.geometry()
+	if dstBounds.Empty() {
+		return
+	}
+	dr := dstBounds.Sub(dstOrigin)
+	var sr image.Rectangle
+	if !srcBounds.Empty() {
+		sr = srcBounds.Sub(srcOrigin)
+	}
+
+	i.flushPending()
+	img.flushPending()
+
+	img.updateAccessTime()
+	i.updateAccessTime()
 
 	if options == nil {
 		options = &DrawTrianglesOptions{}
@@ -395,8 +419,8 @@ func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint3
 	filter := checkFilter(options.Filter)
 
 	vs := s.ensureVertices(len(vertices) * graphics.VertexFloatCount)
-	dx, dy := i.positionOffsetF32()
-	sx, sy := img.positionOffsetF32()
+	dx, dy := -float32(dstOrigin.X), -float32(dstOrigin.Y)
+	sx, sy := -float32(srcOrigin.X), -float32(srcOrigin.Y)
 	var flags graphics.ConvertVerticesFlags
 	if options.ColorScaleMode == ColorScaleModeStraightAlpha {
 		flags |= graphics.ConvertVerticesPremultiplyAlpha
@@ -411,7 +435,7 @@ func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint3
 	if !skipMipmap {
 		skipMipmap = filter != builtinshader.FilterLinear
 	}
-	i.image.DrawTriangles(srcs, vs, indices, blend, graphicsdriver.RenderState{}, i.adjustedBounds(), [graphics.ShaderSrcImageCount]image.Rectangle{img.adjustedBounds()}, shader.shader, nil, skipMipmap)
+	i.image.DrawTriangles(srcs, vs, indices, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, shader.shader, nil, skipMipmap)
 }
 
 // DepthFunc specifies the depth comparison function for depth testing.
@@ -553,10 +577,6 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 		options = &DrawTrianglesShaderOptions{}
 	}
 
-	i.flushPending()
-	imgs, srcRegions := useShaderSources(&options.Images)
-	i.updateAccessTime()
-
 	if len(vertices) > graphicscommand.MaxVertexCount {
 		// The last part cannot be specified by indices. Just omit them.
 		vertices = vertices[:graphicscommand.MaxVertexCount]
@@ -565,6 +585,26 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 		panic("ggfx: len(indices) % 3 must be 0")
 	}
 	checkIndices(indices, len(vertices))
+	for _, img := range options.Images {
+		if img != nil && img.image == i.image {
+			panic("ggfx: the given image to DrawTrianglesShader must be different from the receiver")
+		}
+	}
+
+	dstBounds, dstOrigin := i.geometry()
+	if dstBounds.Empty() {
+		for _, img := range options.Images {
+			if img != nil {
+				_, _ = img.geometry()
+			}
+		}
+		return
+	}
+	dr := dstBounds.Sub(dstOrigin)
+
+	i.flushPending()
+	imgs, srcRegions := useShaderSources(&options.Images)
+	i.updateAccessTime()
 
 	blend := options.Blend.internalBlend()
 
@@ -573,7 +613,7 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 		vs = vertexFloats(vertices)
 	} else {
 		vs = s.ensureVertices(len(vertices) * graphics.VertexFloatCount)
-		dx, dy := i.positionOffsetF32()
+		dx, dy := -float32(dstOrigin.X), -float32(dstOrigin.Y)
 		sx, sy := negZero, negZero
 		if src := options.Images[0]; src != nil {
 			sx, sy = src.positionOffsetF32()
@@ -588,7 +628,7 @@ func (i *Image) drawTrianglesShader(s *drawScratch, vertices []Vertex, indices [
 	}
 
 	uniforms := uniformsSlice(shader, options.Uniforms)
-	i.image.DrawTriangles(imgs, vs, indices, blend, renderState, i.adjustedBounds(), srcRegions, shader.shader, uniforms, true)
+	i.image.DrawTriangles(imgs, vs, indices, blend, renderState, dr, srcRegions, shader.shader, uniforms, true)
 }
 
 // useShaderSources flushes the pending work of the source images of a shader draw and marks them
@@ -687,15 +727,37 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 		options = &DrawRectShaderOptions{}
 	}
 
+	for _, img := range options.Images {
+		if img == nil {
+			continue
+		}
+		if img.image == i.image {
+			panic("ggfx: the given image to DrawRectShader must be different from the receiver")
+		}
+		if img.Bounds().Size() != image.Pt(width, height) {
+			panic("ggfx: all the source images must be the same size with the rectangle")
+		}
+	}
+
+	dstBounds, dstOrigin := i.geometry()
+	if dstBounds.Empty() {
+		return
+	}
+	dr := dstBounds.Sub(dstOrigin)
+
+	geoM := options.GeoM
+	if dstOrigin.X != 0 || dstOrigin.Y != 0 {
+		geoM.Translate(float64(-dstOrigin.X), float64(-dstOrigin.Y))
+	}
+	a, b, c, d, tx, ty := geoM.elements32()
+	if det := a*d - b*c; det == 0 {
+		return
+	}
+
 	imgs, srcRegions := useShaderSources(&options.Images)
 	i.flushPending()
 	i.updateAccessTime()
 
-	for _, img := range options.Images {
-		if img != nil && img.Bounds().Size() != image.Pt(width, height) {
-			panic("ggfx: all the source images must be the same size with the rectangle")
-		}
-	}
 	if options.Images[0] == nil {
 		// Give the source size so that users can get the source size via src0_size (#2166).
 		srcRegions[0] = image.Rect(0, 0, width, height)
@@ -703,14 +765,6 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 
 	blend := options.Blend.internalBlend()
 
-	geoM := options.GeoM
-	if offsetX, offsetY := i.adjustPosition(0, 0); offsetX != 0 || offsetY != 0 {
-		geoM.Translate(float64(offsetX), float64(offsetY))
-	}
-	a, b, c, d, tx, ty := geoM.elements32()
-	if det := a*d - b*c; det == 0 {
-		return
-	}
 	cr, cg, cb, ca := options.ColorScale.elements()
 	var vs [4 * graphics.VertexFloatCount]float32
 
@@ -722,7 +776,6 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 	is := graphics.QuadIndices()
 
 	uniforms := uniformsSlice(shader, options.Uniforms)
-	dr := i.adjustedBounds()
 	i.image.DrawTriangles(imgs, vs[:], is, blend, graphicsdriver.RenderState{}, dr, srcRegions, shader.shader, uniforms, true)
 }
 
@@ -737,15 +790,19 @@ type drawScratch struct {
 	quadSources   []*render.Image
 	quadRegions   []image.Rectangle
 
-	verticesUse recent.Peak
-	indicesUse  recent.Peak
+	verticesUse      recent.Peak
+	indicesUse       recent.Peak
+	quadInstancesUse recent.Peak
+	quadSourcesUse   recent.Peak
+	quadRegionsUse   recent.Peak
 }
 
 const (
 	minPooledScratch  = 4096
+	minPooledQuads    = 2048
 	maxPooledVertices = 1 << 22 // 4,194,304 floats (16 MiB)
 	maxPooledIndices  = 1 << 21 // 2,097,152 uint32s (8 MiB)
-	maxPooledQuads    = 2048
+	maxPooledQuads    = 1 << 18 // 262,144 quads (~22 MiB across instances, sources, and regions)
 )
 
 var theDrawScratchPool = pool.Pool[*drawScratch]{
@@ -757,29 +814,22 @@ func getDrawScratch() *drawScratch {
 }
 
 func putDrawScratch(s *drawScratch) {
-	s.vertices = trimScratchRecent(s.vertices, &s.verticesUse, maxPooledVertices)
-	s.indices = trimScratchRecent(s.indices, &s.indicesUse, maxPooledIndices)
+	s.vertices = trimScratchRecent(s.vertices, &s.verticesUse, minPooledScratch, maxPooledVertices)
+	s.indices = trimScratchRecent(s.indices, &s.indicesUse, minPooledScratch, maxPooledIndices)
 	clear(s.quadSources)
-	s.quadInstances = trimScratch(s.quadInstances, maxPooledQuads)
-	s.quadSources = trimScratch(s.quadSources, maxPooledQuads)
-	s.quadRegions = trimScratch(s.quadRegions, maxPooledQuads)
+	s.quadInstances = trimScratchRecent(s.quadInstances, &s.quadInstancesUse, minPooledQuads, maxPooledQuads)
+	s.quadSources = trimScratchRecent(s.quadSources, &s.quadSourcesUse, minPooledQuads, maxPooledQuads)
+	s.quadRegions = trimScratchRecent(s.quadRegions, &s.quadRegionsUse, minPooledQuads, maxPooledQuads)
 	theDrawScratchPool.Put(s)
 }
 
-func trimScratchRecent[T any](s []T, use *recent.Peak, hardLimit int) []T {
+func trimScratchRecent[T any](s []T, use *recent.Peak, minLimit, hardLimit int) []T {
 	if cap(s) > hardLimit {
 		return nil
 	}
 	use.ObserveNow(len(s))
-	limit := max(use.Max(), minPooledScratch)
+	limit := max(use.Max(), minLimit)
 	if cap(s) > recent.ShrinkFactor*limit {
-		return nil
-	}
-	return s[:0]
-}
-
-func trimScratch[T any](s []T, limit int) []T {
-	if cap(s) > limit {
 		return nil
 	}
 	return s[:0]

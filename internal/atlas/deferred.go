@@ -30,6 +30,7 @@ const (
 	deferredOpDrawTriangles
 	deferredOpDrawQuads
 	deferredOpDrawQuadInstances
+	deferredOpDrawSameSourceQuadInstances
 	deferredOpDrawQuad
 	deferredOpClearDepth
 	deferredOpWritePixels
@@ -66,6 +67,16 @@ type deferredDrawQuadInstances struct {
 	imgOff, nImg int
 	qOff, nQ     int
 	rOff, nR     int
+}
+
+type deferredDrawSameSourceQuadInstances struct {
+	dst       *Image
+	src       *Image
+	shader    *Shader
+	blend     graphicsdriver.Blend
+	dstRegion image.Rectangle
+	srcRegion image.Rectangle
+	qOff, nQ  int
 }
 
 type deferredDrawQuad struct {
@@ -126,13 +137,14 @@ const (
 type deferredBatch struct {
 	ops []deferredOp
 
-	drawTriangles     []deferredDrawTriangles
-	drawQuads         []deferredDrawQuads
-	drawQuadInstances []deferredDrawQuadInstances
-	drawQuad          []deferredDrawQuad
-	clearDepth        []deferredClearDepth
-	writePixels       []deferredWritePixels
-	funcs             []func()
+	drawTriangles               []deferredDrawTriangles
+	drawQuads                   []deferredDrawQuads
+	drawQuadInstances           []deferredDrawQuadInstances
+	drawSameSourceQuadInstances []deferredDrawSameSourceQuadInstances
+	drawQuad                    []deferredDrawQuad
+	clearDepth                  []deferredClearDepth
+	writePixels                 []deferredWritePixels
+	funcs                       []func()
 
 	vertices []float32
 	indices  []uint32
@@ -142,21 +154,22 @@ type deferredBatch struct {
 	rects    []image.Rectangle
 	pixels   []byte
 
-	opsUse               recent.Peak
-	drawTrianglesUse     recent.Peak
-	drawQuadsUse         recent.Peak
-	drawQuadInstancesUse recent.Peak
-	drawQuadUse          recent.Peak
-	clearDepthUse        recent.Peak
-	writePixelsUse       recent.Peak
-	funcsUse             recent.Peak
-	verticesUse          recent.Peak
-	indicesUse           recent.Peak
-	uniformsUse          recent.Peak
-	quadsUse             recent.Peak
-	imagesUse            recent.Peak
-	rectsUse             recent.Peak
-	pixelsUse            recent.Peak
+	opsUse                         recent.Peak
+	drawTrianglesUse               recent.Peak
+	drawQuadsUse                   recent.Peak
+	drawQuadInstancesUse           recent.Peak
+	drawSameSourceQuadInstancesUse recent.Peak
+	drawQuadUse                    recent.Peak
+	clearDepthUse                  recent.Peak
+	writePixelsUse                 recent.Peak
+	funcsUse                       recent.Peak
+	verticesUse                    recent.Peak
+	indicesUse                     recent.Peak
+	uniformsUse                    recent.Peak
+	quadsUse                       recent.Peak
+	imagesUse                      recent.Peak
+	rectsUse                       recent.Peak
+	pixelsUse                      recent.Peak
 
 	// lastActiveFrame is the recent.Now() frame tick when this batch last held queued work.
 	lastActiveFrame int64
@@ -214,6 +227,7 @@ func (b *deferredBatch) reset() {
 	b.drawTriangles = resetDeferredPtrSlice(b.drawTriangles, &b.drawTrianglesUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
 	b.drawQuads = resetDeferredPtrSlice(b.drawQuads, &b.drawQuadsUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
 	b.drawQuadInstances = resetDeferredPtrSlice(b.drawQuadInstances, &b.drawQuadInstancesUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
+	b.drawSameSourceQuadInstances = resetDeferredPtrSlice(b.drawSameSourceQuadInstances, &b.drawSameSourceQuadInstancesUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
 	b.drawQuad = resetDeferredPtrSlice(b.drawQuad, &b.drawQuadUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
 	b.clearDepth = resetDeferredPtrSlice(b.clearDepth, &b.clearDepthUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
 	b.writePixels = resetDeferredPtrSlice(b.writePixels, &b.writePixelsUse, minRetainedDeferredCmds, maxRetainedDeferredCmds)
@@ -235,6 +249,7 @@ func (b *deferredBatch) clearAll() {
 	clear(b.drawTriangles)
 	clear(b.drawQuads)
 	clear(b.drawQuadInstances)
+	clear(b.drawSameSourceQuadInstances)
 	clear(b.drawQuad)
 	clear(b.clearDepth)
 	clear(b.writePixels)
@@ -245,13 +260,14 @@ func (b *deferredBatch) clearAll() {
 
 func (b *deferredBatch) flush() {
 	var (
-		funcIdx int
-		dtIdx   int
-		dqIdx   int
-		dqiIdx  int
-		d1Idx   int
-		cdIdx   int
-		wpIdx   int
+		funcIdx  int
+		dtIdx    int
+		dqIdx    int
+		dqiIdx   int
+		dssqiIdx int
+		d1Idx    int
+		cdIdx    int
+		wpIdx    int
 	)
 	for _, op := range b.ops {
 		switch op {
@@ -306,6 +322,14 @@ func (b *deferredBatch) flush() {
 				rects = b.rects[cmd.rOff : cmd.rOff+cmd.nR : cmd.rOff+cmd.nR]
 			}
 			cmd.dst.drawQuadInstances(srcs, qs, cmd.blend, cmd.dstRegion, rects, cmd.shader)
+		case deferredOpDrawSameSourceQuadInstances:
+			cmd := &b.drawSameSourceQuadInstances[dssqiIdx]
+			dssqiIdx++
+			var qs []graphics.QuadInstance
+			if cmd.nQ > 0 {
+				qs = b.quads[cmd.qOff : cmd.qOff+cmd.nQ : cmd.qOff+cmd.nQ]
+			}
+			cmd.dst.drawSameSourceQuadInstances(cmd.src, qs, cmd.blend, cmd.dstRegion, cmd.srcRegion, cmd.shader)
 		case deferredOpDrawQuad:
 			cmd := &b.drawQuad[d1Idx]
 			d1Idx++
@@ -455,6 +479,30 @@ func deferDrawQuadInstances(dst *Image, srcs []*Image, quads []graphics.QuadInst
 		nR:        nR,
 	})
 	b.ops = append(b.ops, deferredOpDrawQuadInstances)
+}
+
+func deferDrawSameSourceQuadInstances(dst *Image, src *Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *Shader) {
+	deferredM.Lock()
+	defer deferredM.Unlock()
+	if deferredTerminated {
+		return
+	}
+	b := ensureDeferredBatchLocked()
+	qOff, nQ := len(b.quads), len(quads)
+	if nQ > 0 {
+		b.quads = append(b.quads, quads...)
+	}
+	b.drawSameSourceQuadInstances = append(b.drawSameSourceQuadInstances, deferredDrawSameSourceQuadInstances{
+		dst:       dst,
+		src:       src,
+		shader:    shader,
+		blend:     blend,
+		dstRegion: dstRegion,
+		srcRegion: srcRegion,
+		qOff:      qOff,
+		nQ:        nQ,
+	})
+	b.ops = append(b.ops, deferredOpDrawSameSourceQuadInstances)
 }
 
 func deferDrawQuad(dst *Image, src *Image, quad graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *Shader) {

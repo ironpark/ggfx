@@ -26,7 +26,7 @@ import (
 
 // Surface is a presentation target: a window's layer or swap chain, or its OpenGL context.
 type Surface struct {
-	surface   graphicsdriver.Surface
+	surface   atomic.Pointer[graphicsdriver.Surface]
 	screen    *Image
 	kept      bool // the frame being drawn starts from the last
 	minimized bool // last Screen call observed zero width or height; next non-zero frame must start fresh
@@ -39,6 +39,24 @@ type Surface struct {
 	resizeGen      uint64
 	disposedGen    atomic.Uint64
 	recreateScreen atomic.Bool
+}
+
+func newSurface(surf graphicsdriver.Surface) *Surface {
+	s := &Surface{}
+	if surf != nil {
+		s.surface.Store(&surf)
+	}
+	return s
+}
+
+func (s *Surface) driverSurface() graphicsdriver.Surface {
+	if s == nil {
+		return nil
+	}
+	if p := s.surface.Load(); p != nil {
+		return *p
+	}
+	return nil
 }
 
 // NewSurface makes a surface for the native target described by desc. In the browser, the first
@@ -73,19 +91,19 @@ func NewSurface(desc graphicsdriver.SurfaceDescriptor) (*Surface, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &Surface{surface: s}, nil
+		return newSurface(s), nil
 	}
 	defer lifecycleM.RUnlock()
 	s, err := g.NewSurface(desc)
 	if err != nil {
 		return nil, err
 	}
-	return &Surface{surface: s}, nil
+	return newSurface(s), nil
 }
 
 // IsDisposed reports whether s is nil or has been disposed.
 func (s *Surface) IsDisposed() bool {
-	return s == nil || s.surface == nil
+	return s.driverSurface() == nil
 }
 
 // Screen returns the image presented on s, width by height pixels, and whether the surface is
@@ -102,7 +120,8 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 	if s == nil {
 		panic("render: Screen surface must not be nil")
 	}
-	if s.surface == nil {
+	surf := s.driverSurface()
+	if surf == nil {
 		panic("render: Screen surface is already disposed")
 	}
 	if width < 0 || height < 0 {
@@ -118,7 +137,7 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 	if width == 0 || height == 0 {
 		s.kept = false
 		s.minimized = true
-		if r, ok := s.surface.(graphicsdriver.KeptResetter); ok {
+		if r, ok := surf.(graphicsdriver.KeptResetter); ok {
 			r.ResetKept()
 		}
 		return nil, false
@@ -140,32 +159,32 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 		s.screen = nil
 		replaced = true
 		if recreate {
-			if r, ok := s.surface.(graphicsdriver.KeptResetter); ok {
+			if r, ok := surf.(graphicsdriver.KeptResetter); ok {
 				r.ResetKept()
 			}
 		}
 	}
 	s.kept = false
-	reusedAfterMinimize := false
 	created := false
 	if s.screen == nil {
-		s.screen = NewScreenImage(width, height, s.surface)
+		s.screen = NewScreenImage(width, height, surf)
 		created = true
-	} else if wasMinimized {
-		reusedAfterMinimize = true
-	} else if s.disposedGen.Load() >= s.resizeGen {
-		if k, ok := s.surface.(graphicsdriver.KeptSurface); ok {
+	} else if !wasMinimized && s.disposedGen.Load() >= s.resizeGen {
+		if k, ok := surf.(graphicsdriver.KeptSurface); ok {
 			s.kept = k.Kept()
 		}
 	}
 	if wasMinimized {
-		if r, ok := s.surface.(graphicsdriver.KeptResetter); ok {
+		if r, ok := surf.(graphicsdriver.KeptResetter); ok {
 			r.ResetKept()
 		}
 		s.SetDamage(nil)
 	}
 	// A frame that starts from the last is drawn over it, not afresh.
-	if !s.kept && (reusedAfterMinimize || g.NeedsClearingScreen()) {
+	// Newly created screens are cleared by atlas when allocated, so on drivers with
+	// NeedsClearingScreen() == false we still must clear reused screens whenever !s.kept
+	// (such as after minimize, an unpresented frame, or an in-flight resize).
+	if !s.kept && (!created || g.NeedsClearingScreen()) {
 		s.screen.Clear()
 	}
 	if replaced {
@@ -189,6 +208,7 @@ func (s *Surface) Screen(width, height int) (*Image, bool) {
 			}
 		})
 	}
+	recordFrameScreen(s.screen)
 	return s.screen, true
 }
 
@@ -202,14 +222,14 @@ func (s *Surface) Kept() bool { return s.kept }
 // differ from the frame presented before it, so that the present shows
 // those alone; nil, or a driver that cannot, presents all of it.
 func (s *Surface) SetDamage(rects []image.Rectangle) {
-	if d, ok := s.surface.(graphicsdriver.DamagedSurface); ok {
+	if d, ok := s.driverSurface().(graphicsdriver.DamagedSurface); ok {
 		d.SetDamage(rects)
 	}
 }
 
 // SupportsLoops reports whether s can present compositor-driven NativeLoops.
 func (s *Surface) SupportsLoops() bool {
-	if l, ok := s.surface.(graphicsdriver.LoopedSurface); ok {
+	if l, ok := s.driverSurface().(graphicsdriver.LoopedSurface); ok {
 		return l.SupportsLoops()
 	}
 	return false
@@ -217,7 +237,7 @@ func (s *Surface) SupportsLoops() bool {
 
 // MotionCaps reports what of motion layers s shows.
 func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
-	if m, ok := s.surface.(graphicsdriver.MotionSurface); ok {
+	if m, ok := s.driverSurface().(graphicsdriver.MotionSurface); ok {
 		return m.MotionCaps()
 	}
 	return graphicsdriver.MotionCaps{}
@@ -226,7 +246,7 @@ func (s *Surface) MotionCaps() graphicsdriver.MotionCaps {
 // SetMotionLayers replaces the compositor-driven layers s shows. It reports false, and changes
 // nothing, when s cannot show them.
 func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit graphicsdriver.MotionCommit) bool {
-	if m, ok := s.surface.(graphicsdriver.MotionSurface); ok {
+	if m, ok := s.driverSurface().(graphicsdriver.MotionSurface); ok {
 		return m.SetMotionLayers(layers, commit)
 	}
 	return false
@@ -235,10 +255,7 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 // HasMotionSprite reports whether s currently holds a GPU-resident sprite or flip book for
 // (id, version). Reports false when s does not support resident sprites or is disposed.
 func (s *Surface) HasMotionSprite(id, version uint64) bool {
-	if s == nil {
-		return false
-	}
-	if m, ok := s.surface.(graphicsdriver.MotionSurface); ok {
+	if m, ok := s.driverSurface().(graphicsdriver.MotionSurface); ok {
 		return m.HasMotionSprite(id, version)
 	}
 	return false
@@ -247,7 +264,7 @@ func (s *Surface) HasMotionSprite(id, version uint64) bool {
 // SetLoops sets the compositor-driven NativeLoops presented atomically with the
 // current frame, returning false when the driver does not support them.
 func (s *Surface) SetLoops(loops []graphicsdriver.NativeLoop) bool {
-	if l, ok := s.surface.(graphicsdriver.LoopedSurface); ok {
+	if l, ok := s.driverSurface().(graphicsdriver.LoopedSurface); ok {
 		return l.SetLoops(loops)
 	}
 	return false
@@ -267,7 +284,7 @@ func (s *Surface) FramebufferSize() (width, height int, ok bool) {
 // SetWindowState tells the surface what its window is doing, for the frames after it.
 // Metal, Zig Vulkan, and OpenGL honor hidden; Metal also honors liveResizing and fullscreen.
 func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
-	if w, ok := s.surface.(graphicsdriver.WindowStateSurface); ok {
+	if w, ok := s.driverSurface().(graphicsdriver.WindowStateSurface); ok {
 		w.SetWindowState(liveResizing, fullscreen, hidden)
 	}
 }
@@ -276,7 +293,7 @@ func (s *Surface) SetWindowState(liveResizing, fullscreen, hidden bool) {
 // child views. Synchronized presentation hooks are a separate question: SyncNextPresent may
 // still report false.
 func (s *Surface) SupportsUnderlay() bool {
-	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
+	if u, ok := s.driverSurface().(graphicsdriver.UnderlaySurface); ok {
 		return u.SupportsUnderlay()
 	}
 	return false
@@ -285,7 +302,7 @@ func (s *Surface) SupportsUnderlay() bool {
 // SetOpaque sets the surface's target compositor opacity, applied from the next present (in the
 // same transaction on Metal, just before it on DirectComposition).
 func (s *Surface) SetOpaque(opaque bool) {
-	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
+	if u, ok := s.driverSurface().(graphicsdriver.UnderlaySurface); ok {
 		u.SetOpaque(opaque)
 	}
 }
@@ -293,7 +310,7 @@ func (s *Surface) SetOpaque(opaque bool) {
 // SyncNextPresent schedules fn to run on the main thread inside the surface's next presentation
 // transaction. Reports false when the surface does not support synchronized underlay presents.
 func (s *Surface) SyncNextPresent(fn func()) bool {
-	if u, ok := s.surface.(graphicsdriver.UnderlaySurface); ok {
+	if u, ok := s.driverSurface().(graphicsdriver.UnderlaySurface); ok {
 		return u.SyncNextPresent(fn)
 	}
 	return false
@@ -302,10 +319,7 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 // DCompDevice returns the surface's IDCompositionDevice pointer on Windows DirectComposition
 // drivers, or 0 on drivers without DirectComposition underlay support.
 func (s *Surface) DCompDevice() uintptr {
-	if s == nil || s.surface == nil {
-		return 0
-	}
-	if d, ok := s.surface.(graphicsdriver.DCompSurface); ok {
+	if d, ok := s.driverSurface().(graphicsdriver.DCompSurface); ok {
 		return d.DCompDevice()
 	}
 	return 0
@@ -314,10 +328,7 @@ func (s *Surface) DCompDevice() uintptr {
 // CreateUnderlayVisual creates an IDCompositionVisual inserted below the surface's swapchain
 // visual. Returns (0, errors.ErrUnsupported) on non-DComp surfaces.
 func (s *Surface) CreateUnderlayVisual() (uintptr, error) {
-	if s == nil || s.surface == nil {
-		return 0, errors.ErrUnsupported
-	}
-	if d, ok := s.surface.(graphicsdriver.DCompSurface); ok {
+	if d, ok := s.driverSurface().(graphicsdriver.DCompSurface); ok {
 		return d.CreateUnderlayVisual()
 	}
 	return 0, errors.ErrUnsupported
@@ -326,10 +337,7 @@ func (s *Surface) CreateUnderlayVisual() (uintptr, error) {
 // SetUnderlayVisualBounds updates the offset, clip rectangle, and visibility of an underlay
 // visual created by CreateUnderlayVisual. Returns errors.ErrUnsupported on non-DComp surfaces.
 func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error {
-	if s == nil || s.surface == nil {
-		return errors.ErrUnsupported
-	}
-	if d, ok := s.surface.(graphicsdriver.DCompSurface); ok {
+	if d, ok := s.driverSurface().(graphicsdriver.DCompSurface); ok {
 		return d.SetUnderlayVisualBounds(visual, bounds, clip, visible)
 	}
 	return errors.ErrUnsupported
@@ -338,10 +346,7 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 // RemoveUnderlayVisual removes an underlay visual from the surface's DirectComposition root
 // visual and releases it. No-op on non-DComp surfaces.
 func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
-	if s == nil || s.surface == nil {
-		return
-	}
-	if d, ok := s.surface.(graphicsdriver.DCompSurface); ok {
+	if d, ok := s.driverSurface().(graphicsdriver.DCompSurface); ok {
 		d.RemoveUnderlayVisual(visual)
 	}
 }
@@ -349,10 +354,7 @@ func (s *Surface) RemoveUnderlayVisual(visual uintptr) {
 // CommitDComp commits pending DirectComposition visual tree changes for s under the driver's
 // surface lock. Returns errors.ErrUnsupported on non-DComp surfaces.
 func (s *Surface) CommitDComp() error {
-	if s == nil || s.surface == nil {
-		return errors.ErrUnsupported
-	}
-	if d, ok := s.surface.(graphicsdriver.DCompSurface); ok {
+	if d, ok := s.driverSurface().(graphicsdriver.DCompSurface); ok {
 		return d.CommitDComp()
 	}
 	return errors.ErrUnsupported
@@ -360,15 +362,18 @@ func (s *Surface) CommitDComp() error {
 
 // Dispose deallocates the screen and releases s once the commands queued before it ran.
 func (s *Surface) Dispose() {
-	if s.surface == nil {
+	if s == nil {
+		return
+	}
+	p := s.surface.Swap(nil)
+	if p == nil {
 		return
 	}
 	if s.screen != nil {
 		s.screen.Dispose()
 		s.screen = nil
 	}
-	atlas.DisposeSurface(s.surface)
-	s.surface = nil
+	atlas.DisposeSurface(*p)
 }
 
 // DisposeSync deallocates the screen, releases s, and drains disposals synchronously on the

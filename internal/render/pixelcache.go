@@ -17,6 +17,7 @@ package render
 import (
 	"image"
 	"maps"
+	"sync"
 
 	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphics"
@@ -36,6 +37,33 @@ const dividedTileSize = 256
 
 // maxUnusedPixelCacheTicks is how many ticks a clean tile may go unaccessed before dropUnused drops it.
 const maxUnusedPixelCacheTicks = recent.Window
+
+const (
+	minPooledDotQuads = 256
+	maxPooledDotQuads = 16384 // retains 10,000-dot auto-flush batches while capping pool memory
+)
+
+type dotQuadScratch struct {
+	quads []graphics.QuadInstance
+	use   recent.Peak
+}
+
+var dotQuadScratches = sync.Pool{New: func() any { return new(dotQuadScratch) }}
+
+func getDotQuadScratch(n int) *dotQuadScratch {
+	s := dotQuadScratches.Get().(*dotQuadScratch)
+	if cap(s.quads) < n {
+		s.quads = make([]graphics.QuadInstance, n)
+	} else {
+		s.quads = s.quads[:n]
+	}
+	return s
+}
+
+func putDotQuadScratch(s *dotQuadScratch) {
+	s.quads = trimQuadScratch(s.quads, &s.use, minPooledDotQuads, maxPooledDotQuads)
+	dotQuadScratches.Put(s)
+}
 
 // tile is a unit of cached pixels.
 type tile struct {
@@ -165,7 +193,8 @@ func (c *pixelCache) readPixel(img *atlas.Image, graphicsDriver graphicsdriver.G
 	return clr, nil
 }
 
-// readPixels reads the pixels in region into pixels, loading the tiles intersecting region as needed.
+// readPixels reads the pixels in region into pixels, loading all uncached tiles intersecting
+// region in a single batched GPU ReadPixelsMulti round-trip.
 func (c *pixelCache) readPixels(img *atlas.Image, graphicsDriver graphicsdriver.Graphics, pixels []byte, region image.Rectangle) error {
 	if region.Empty() {
 		return nil
@@ -182,10 +211,65 @@ func (c *pixelCache) readPixels(img *atlas.Image, graphicsDriver graphicsdriver.
 
 	minTile := c.tileIndex(region.Min)
 	maxTile := c.tileIndex(region.Max.Sub(image.Point{X: 1, Y: 1}))
+
+	var (
+		stackIdxs    [16]image.Point
+		stackRegions [16]image.Rectangle
+		stackDsts    [16][]byte
+	)
+	missingIdxs := stackIdxs[:0]
+	missingRegions := stackRegions[:0]
+	missingDsts := stackDsts[:0]
+
 	for ty := minTile.Y; ty <= maxTile.Y; ty++ {
 		for tx := minTile.X; tx <= maxTile.X; tx++ {
-			if _, err := c.ensureTile(img, graphicsDriver, image.Point{X: tx, Y: ty}); err != nil {
-				return err
+			idx := image.Point{X: tx, Y: ty}
+			if _, ok := c.tiles[idx]; ok {
+				continue
+			}
+			r := c.tileRegion(idx)
+			missingIdxs = append(missingIdxs, idx)
+			missingRegions = append(missingRegions, r)
+			missingDsts = append(missingDsts, make([]byte, c.bpp*r.Dx()*r.Dy()))
+		}
+	}
+
+	now := recent.Now()
+	if len(missingIdxs) > 0 {
+		if _, err := img.ReadPixelsMulti(graphicsDriver, missingRegions, missingDsts); err != nil {
+			return err
+		}
+		if c.tiles == nil {
+			c.tiles = make(map[image.Point]*tile, len(missingIdxs))
+		}
+		for k, idx := range missingIdxs {
+			c.tiles[idx] = &tile{
+				pixels: missingDsts[k],
+				used:   now,
+			}
+		}
+		// Merge all pending dots falling into any newly loaded tile in a single pass.
+		// Previously cached tiles never have entries in c.dots.
+		if len(c.dots) > 0 {
+			for pos, clr := range c.dots {
+				idx := c.tileIndex(pos)
+				t, ok := c.tiles[idx]
+				if !ok {
+					continue
+				}
+				r := c.tileRegion(idx)
+				off := c.bpp * ((pos.Y-r.Min.Y)*r.Dx() + (pos.X - r.Min.X))
+				copy(t.pixels[off:off+c.bpp], clr[:c.bpp])
+				t.needsWriteBack = true
+				delete(c.dots, pos)
+			}
+		}
+		if c.owner != nil {
+			for _, idx := range missingIdxs {
+				if !c.tiles[idx].needsWriteBack {
+					c.owner.registerPixelCache()
+					break
+				}
 			}
 		}
 	}
@@ -194,6 +278,7 @@ func (c *pixelCache) readPixels(img *atlas.Image, graphicsDriver graphicsdriver.
 		for tx := minTile.X; tx <= maxTile.X; tx++ {
 			idx := image.Point{X: tx, Y: ty}
 			t := c.tiles[idx]
+			t.used = now
 			r := c.tileRegion(idx)
 			ir := r.Intersect(region)
 			lineWidth := c.bpp * ir.Dx()
@@ -242,6 +327,10 @@ func (c *pixelCache) writePixel(img *atlas.Image, x, y int, clr [4]byte) {
 
 // writePixels updates the cache for a write to region, and writes the pixels to the GPU if necessary.
 func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rectangle) {
+	if region.Empty() {
+		return
+	}
+
 	// Writing one pixel is a special case.
 	// Do not write pixels in GPU, as (image/draw).Image's functions might call WritePixels with pixels one by one.
 	if region.Dx() == 1 && region.Dy() == 1 {
@@ -255,11 +344,12 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 	// Keep and update the cached pixels in this case.
 	if len(c.tiles) > 0 {
 		now := recent.Now()
-		for idx, t := range c.tiles {
+		var becameClean bool
+		updateTile := func(idx image.Point, t *tile) {
 			r := c.tileRegion(idx)
 			ir := r.Intersect(region)
 			if ir.Empty() {
-				continue
+				return
 			}
 			lineWidth := c.bpp * ir.Dx()
 			for y := ir.Min.Y; y < ir.Max.Y; y++ {
@@ -268,8 +358,34 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 				copy(t.pixels[dstX:dstX+lineWidth], pix[srcX:srcX+lineWidth])
 			}
 			t.used = now
-			// needsWriteBack can NOT be set false as the outside pixels of the region are not written by writePixels here.
-			// See the test TestUnsyncedPixels.
+			// If region completely covers this tile, all pixels in the tile are being uploaded to
+			// the GPU below so no further write-back is needed. Otherwise, pixels outside region
+			// remain unsynced (see TestUnsyncedPixels).
+			if r.In(region) && t.needsWriteBack {
+				t.needsWriteBack = false
+				becameClean = true
+			}
+		}
+
+		minTile := c.tileIndex(region.Min)
+		maxTile := c.tileIndex(region.Max.Sub(image.Point{X: 1, Y: 1}))
+		regionTiles := (maxTile.X - minTile.X + 1) * (maxTile.Y - minTile.Y + 1)
+		if regionTiles < len(c.tiles) {
+			for ty := minTile.Y; ty <= maxTile.Y; ty++ {
+				for tx := minTile.X; tx <= maxTile.X; tx++ {
+					idx := image.Point{X: tx, Y: ty}
+					if t, ok := c.tiles[idx]; ok {
+						updateTile(idx, t)
+					}
+				}
+			}
+		} else {
+			for idx, t := range c.tiles {
+				updateTile(idx, t)
+			}
+		}
+		if becameClean && c.owner != nil {
+			c.owner.registerPixelCache()
 		}
 	}
 
@@ -278,17 +394,20 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 	// Avoid this unless ReadPixels is called.
 
 	// Remove entries in the dots buffer that are overwritten by this writePixels call.
-	maps.DeleteFunc(c.dots, func(pos image.Point, _ [4]byte) bool {
-		return pos.In(region)
-	})
+	if len(c.dots) > 0 {
+		maps.DeleteFunc(c.dots, func(pos image.Point, _ [4]byte) bool {
+			return pos.In(region)
+		})
+	}
 
-	img.WritePixels(driver, pix, region)
+	img.WritePixels(uploadDriver(), pix, region)
 }
 
-// writeBackPixelsIfNeeded applies the pending pixel writes to the GPU.
+// writeBackPixelsIfNeeded applies the pending pixel writes to the GPU and reports whether any
+// dirty cached tile was written back via img.WritePixels.
 // After writeBackPixelsIfNeeded, dots is cleared, but cached tiles might remain.
-func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) {
-	c.writeBackPixels(img, true)
+func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) bool {
+	return c.writeBackPixels(img, true)
 }
 
 // writeBackPixelsBeforeReset applies pending pixel writes immediately before a reset() that will
@@ -297,32 +416,33 @@ func (c *pixelCache) writeBackPixelsBeforeReset(img *atlas.Image) {
 	c.writeBackPixels(img, false)
 }
 
-func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
+func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) bool {
+	var wroteTile bool
 	if len(c.tiles) > 0 {
 		now := recent.Now()
-		var becameClean bool
 		for idx, t := range c.tiles {
 			if !t.needsWriteBack {
 				continue
 			}
-			img.WritePixels(driver, t.pixels, c.tileRegion(idx))
+			img.WritePixels(uploadDriver(), t.pixels, c.tileRegion(idx))
 			t.needsWriteBack = false
 			t.used = now
-			becameClean = true
+			wroteTile = true
 		}
-		if registerClean && becameClean && c.owner != nil {
+		if registerClean && wroteTile && c.owner != nil {
 			c.owner.registerPixelCache()
 		}
 	}
 
 	if len(c.dots) == 0 {
-		return
+		return wroteTile
 	}
 
 	l := len(c.dots)
-	vs := make([]float32, l*4*graphics.VertexFloatCount)
-	is := make([]uint32, l*6)
-	sx, sy := float32(1), float32(1)
+	scratch := getDotQuadScratch(l)
+	defer putDotQuadScratch(scratch)
+	quads := scratch.quads
+
 	var idx int
 	for p, clr := range c.dots {
 		dx := float32(p.X)
@@ -335,65 +455,31 @@ func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
 			// An alpha dot a is drawn as (a, a, a, a), which an A8 image stores as a.
 			cgf, cbf, caf = crf, crf, crf
 		}
-
-		vidx := 4 * idx
-		iidx := 6 * idx
-
-		vs[graphics.VertexFloatCount*vidx] = dx
-		vs[graphics.VertexFloatCount*vidx+1] = dy
-		vs[graphics.VertexFloatCount*vidx+2] = sx
-		vs[graphics.VertexFloatCount*vidx+3] = sy
-		vs[graphics.VertexFloatCount*vidx+4] = crf
-		vs[graphics.VertexFloatCount*vidx+5] = cgf
-		vs[graphics.VertexFloatCount*vidx+6] = cbf
-		vs[graphics.VertexFloatCount*vidx+7] = caf
-
-		vs[graphics.VertexFloatCount*(vidx+1)] = dx + 1
-		vs[graphics.VertexFloatCount*(vidx+1)+1] = dy
-		vs[graphics.VertexFloatCount*(vidx+1)+2] = sx + 1
-		vs[graphics.VertexFloatCount*(vidx+1)+3] = sy
-		vs[graphics.VertexFloatCount*(vidx+1)+4] = crf
-		vs[graphics.VertexFloatCount*(vidx+1)+5] = cgf
-		vs[graphics.VertexFloatCount*(vidx+1)+6] = cbf
-		vs[graphics.VertexFloatCount*(vidx+1)+7] = caf
-
-		vs[graphics.VertexFloatCount*(vidx+2)] = dx
-		vs[graphics.VertexFloatCount*(vidx+2)+1] = dy + 1
-		vs[graphics.VertexFloatCount*(vidx+2)+2] = sx
-		vs[graphics.VertexFloatCount*(vidx+2)+3] = sy + 1
-		vs[graphics.VertexFloatCount*(vidx+2)+4] = crf
-		vs[graphics.VertexFloatCount*(vidx+2)+5] = cgf
-		vs[graphics.VertexFloatCount*(vidx+2)+6] = cbf
-		vs[graphics.VertexFloatCount*(vidx+2)+7] = caf
-
-		vs[graphics.VertexFloatCount*(vidx+3)] = dx + 1
-		vs[graphics.VertexFloatCount*(vidx+3)+1] = dy + 1
-		vs[graphics.VertexFloatCount*(vidx+3)+2] = sx + 1
-		vs[graphics.VertexFloatCount*(vidx+3)+3] = sy + 1
-		vs[graphics.VertexFloatCount*(vidx+3)+4] = crf
-		vs[graphics.VertexFloatCount*(vidx+3)+5] = cgf
-		vs[graphics.VertexFloatCount*(vidx+3)+6] = cbf
-		vs[graphics.VertexFloatCount*(vidx+3)+7] = caf
-
-		is[iidx] = uint32(vidx)
-		is[iidx+1] = uint32(vidx + 1)
-		is[iidx+2] = uint32(vidx + 2)
-		is[iidx+3] = uint32(vidx + 1)
-		is[iidx+4] = uint32(vidx + 2)
-		is[iidx+5] = uint32(vidx + 3)
-
+		quads[idx] = graphics.QuadInstance{
+			DstX0:  dx,
+			DstY0:  dy,
+			DstX1:  dx + 1,
+			DstY1:  dy + 1,
+			SrcX0:  1,
+			SrcY0:  1,
+			SrcX1:  2,
+			SrcY1:  2,
+			ColorR: crf,
+			ColorG: cgf,
+			ColorB: cbf,
+			ColorA: caf,
+		}
 		idx++
 	}
 
 	// The white image is never modified after the initialization, so it has no writes pending.
 	white := whiteImage.Load()
-	srcs := [graphics.ShaderSrcImageCount]*atlas.Image{white.img}
 	dr := image.Rect(0, 0, c.width, c.height)
 	sr := image.Rect(0, 0, white.width, white.height)
-	blend := graphicsdriver.BlendCopy
-	img.DrawTriangles(srcs, vs, is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil)
+	img.DrawSameSourceQuadInstances(white.img, quads, graphicsdriver.BlendCopy, dr, sr, atlas.NearestFilterShader())
 
 	clear(c.dots)
+	return wroteTile
 }
 
 // reset clears the cached tiles, keeping the allocated capacity for reuse, and unregisters the

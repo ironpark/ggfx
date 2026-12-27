@@ -23,6 +23,7 @@ import (
 	"errors"
 	"image"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
 
@@ -36,11 +37,23 @@ import (
 var (
 	// driver is the graphics driver. It is set once, before any frame: by Init, or in the browser
 	// by the first NewSurface, as WebGL draws to the canvas it is created for.
-	driver  graphicsdriver.Graphics
-	library atomic.Int32
+	driver graphicsdriver.Graphics
+	// activeDriver mirrors driver for lock-free reads from pixelCache (which holds img.mu and
+	// therefore cannot acquire lifecycleM). Updated under lifecycleM.Lock in setDriver and
+	// cleared in Terminate before closing the driver.
+	activeDriver atomic.Pointer[graphicsdriver.Graphics]
+	// isSingleThread mirrors options.SingleThread for lock-free checks in uploadDriver.
+	isSingleThread atomic.Bool
+	library        atomic.Int32
 
 	// options are what Init was given, kept for a driver NewSurface creates.
 	options Options
+
+	// frameScreensM is a leaf lock protecting frameScreens, the screen images returned by
+	// Surface.Screen in the active frame whose pending pixelCache writes must be flushed before
+	// atlas.EndFrame.
+	frameScreensM sync.Mutex
+	frameScreens  []*Image
 
 	// Orthogonal lifecycle axes:
 	//  1. state: process lifecycle phase (phaseUninitialized -> phaseRunning -> phaseTerminating -> phaseTerminated).
@@ -138,6 +151,7 @@ func Init(o *Options) error {
 	}
 	options = *o
 	options.SingleThread = o.SingleThread || forceSingleThread
+	isSingleThread.Store(options.SingleThread)
 	if g != nil {
 		setDriver(g)
 	}
@@ -157,12 +171,70 @@ func Init(o *Options) error {
 	return nil
 }
 
+// storeDriverLocked updates driver and its atomic mirror activeDriver.
+// Caller must hold lifecycleM.Lock.
+func storeDriverLocked(g graphicsdriver.Graphics) {
+	driver = g
+	if g != nil {
+		activeDriver.Store(&g)
+	} else {
+		activeDriver.Store(nil)
+	}
+}
+
+// uploadDriver returns the graphics driver for pixel-upload auto-flushing without acquiring
+// lifecycleM (preserving the lifecycleM -> img.mu lock hierarchy). It returns nil outside
+// phaseRunning, before deviceReady, or in SingleThread mode so background WritePixels calls
+// cannot synchronously execute GPU commands on the caller's thread or race with Terminate.
+func uploadDriver() graphicsdriver.Graphics {
+	if state.Load() != phaseRunning || !deviceReady.Load() || isSingleThread.Load() {
+		return nil
+	}
+	if p := activeDriver.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+func recordFrameScreen(img *Image) {
+	if img == nil {
+		return
+	}
+	frameScreensM.Lock()
+	if !slices.Contains(frameScreens, img) {
+		frameScreens = append(frameScreens, img)
+	}
+	frameScreensM.Unlock()
+}
+
+func clearFrameScreens() {
+	frameScreensM.Lock()
+	clear(frameScreens)
+	frameScreens = frameScreens[:0]
+	frameScreensM.Unlock()
+}
+
+func flushFrameScreens() {
+	var stackBuf [4]*Image
+	var screens []*Image
+	frameScreensM.Lock()
+	if len(frameScreens) > 0 {
+		screens = append(stackBuf[:0], frameScreens...)
+		clear(frameScreens)
+		frameScreens = frameScreens[:0]
+	}
+	frameScreensM.Unlock()
+	for _, screen := range screens {
+		screen.flushPixelCache()
+	}
+}
+
 // setDriver makes g the graphics driver. Caller must hold lifecycleM.Lock.
 func setDriver(g graphicsdriver.Graphics) {
 	if r, ok := g.(graphicsdriver.MainThreadRunner); ok && options.MainThread != nil {
 		r.SetMainThreadRunner(options.MainThread)
 	}
-	driver = g
+	storeDriverLocked(g)
 	// Desktop OpenGL is not device-ready until SetGLContext binds its drawing context.
 	// WebGL creates its driver from the first canvas surface and needs no SetGLContext.
 	if _, needsGLContext := g.(graphicsdriver.GLContextSetter); !needsGLContext || runtime.GOOS == "js" {
@@ -182,6 +254,8 @@ func Terminate() error {
 	if !state.CompareAndSwap(phaseRunning, phaseTerminating) {
 		return nil
 	}
+	activeDriver.Store(nil)
+	clearFrameScreens()
 
 	var errs []error
 	if err := atlas.EndFrameIfInFrame(driver); err != nil {
@@ -209,7 +283,7 @@ func Terminate() error {
 		}
 	}
 	atlas.TerminateDeferred()
-	driver = nil
+	storeDriverLocked(nil)
 	deviceReady.Store(false)
 	state.Store(phaseTerminated)
 	return errors.Join(errs...)
@@ -454,6 +528,7 @@ func BeginFrame() error {
 	if err := atlas.BeginFrame(g); err != nil {
 		return err
 	}
+	clearFrameScreens()
 	inFrame.Store(true)
 	if err := drainError(); err != nil {
 		endErr := atlas.EndFrame(g)
@@ -483,6 +558,7 @@ func EndFrame() error {
 	}
 	g := driver
 	defer inFrame.Store(false)
+	flushFrameScreens()
 	return atlas.EndFrame(g)
 }
 

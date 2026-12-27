@@ -87,11 +87,21 @@ func convertVerticesGeneric(dst, src []float32, dx, dy, sx, sy float32, flags Co
 	}
 }
 
+// negZeroBits is the IEEE-754 bit pattern of -0.0.
+const negZeroBits = 0x80000000
+
 // TranslateVertices translates the destination positions of vertices by (dx, dy) and the source
 // positions by (sx, sy) in place. Pass -0 instead of 0 to leave a position untouched bit for bit.
 func TranslateVertices(vertices []float32, dx, dy, sx, sy float32) {
 	if len(vertices)%VertexFloatCount != 0 {
 		panic("graphics: len(vertices) must be a multiple of VertexFloatCount")
+	}
+	// Adding -0.0 is the IEEE-754 bit-exact identity for every non-NaN float32 (including -0.0).
+	if math.Float32bits(dx) == negZeroBits &&
+		math.Float32bits(dy) == negZeroBits &&
+		math.Float32bits(sx) == negZeroBits &&
+		math.Float32bits(sy) == negZeroBits {
+		return
 	}
 	if n := len(vertices) / VertexFloatCount; useSIMD && n >= simdMinCount {
 		offset := [4]float32{dx, dy, sx, sy}

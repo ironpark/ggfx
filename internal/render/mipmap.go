@@ -105,6 +105,12 @@ func (i *Image) level(level int) *atlas.Image {
 	}
 
 	l, ok := i.levels[level]
+	if ok && l.img != nil && l.img.IsInvalidated() {
+		l.img.Deallocate()
+		l.img = nil
+		l.dirty = true
+		delete(i.levels, level)
+	}
 	if ok && !l.dirty {
 		l.used = recent.Now()
 		i.levels[level] = l
@@ -178,11 +184,14 @@ func isMipmapRegionAligned(r image.Rectangle, srcW, srcH, level int) bool {
 //
 // An empty region is an unused-slot sentinel and imposes no alignment constraint. When the
 // shader does not read source regions (e.g. AddressUnsafe), a region covering the entire parent
-// has no out-of-bounds neighbors and keeps existing mipmap behavior as long as level L is
-// non-empty. When the shader reads source regions (e.g. AddressClampToZero / AddressRepeat) or r
-// is a strict sub-image, both Min and Max must align to the 2^L texel grid and stay completely
-// within [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L] so right/bottom odd tails
-// are neither clipped to zero nor wrapped early.
+// keeps mipmap sampling as long as dividing level-0 coordinates [0, srcW] by 2^L does not exceed
+// covW + 0.5 (i.e. srcW%(1<<L) <= 1<<(L-1) and srcH%(1<<L) <= 1<<(L-1)) so FilterLinear's
+// p1 = src_pos + 0.5 tap stays strictly inside [0, ox+covW+1) for every interior pixel center
+// and never crosses the 1px transparent atlas padding into a neighbor image.
+// When the shader reads source regions (e.g. AddressClampToZero / AddressRepeat) or r is a strict
+// sub-image, both Min and Max must align to the 2^L texel grid and stay completely within
+// [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L] so right/bottom odd tails are
+// neither clipped to zero nor wrapped early.
 func isMipmapRegionAlignedForMode(r image.Rectangle, srcW, srcH, level int, readsSrcRegions bool) bool {
 	if level <= 0 || r.Empty() {
 		return true
@@ -192,10 +201,11 @@ func isMipmapRegionAlignedForMode(r image.Rectangle, srcW, srcH, level int, read
 	if covW <= 0 || covH <= 0 {
 		return false
 	}
-	if !readsSrcRegions && r == image.Rect(0, 0, srcW, srcH) {
-		return true
-	}
 	mask := (1 << level) - 1
+	if !readsSrcRegions && r == image.Rect(0, 0, srcW, srcH) {
+		half := 1 << (level - 1)
+		return srcW&mask <= half && srcH&mask <= half
+	}
 	if r.Min.X&mask != 0 || r.Min.Y&mask != 0 || r.Max.X&mask != 0 || r.Max.Y&mask != 0 {
 		return false
 	}
@@ -285,6 +295,49 @@ func mipmapLevelFromScale(scale float32) int {
 // floats) drawn with linear filtering selects a mipmap level above 0.
 func QuadUsesMipmap(vertices []float32) bool {
 	return mipmapLevelFor(vertices, graphics.QuadIndices()) > 0
+}
+
+// QuadInstanceUsesMipmap reports whether an axis-aligned QuadInstance drawn with linear filtering
+// selects a mipmap level above 0. It matches expanding q via graphics.ExpandQuadInstances and
+// calling QuadUsesMipmap bit for bit without allocating or expanding vertices.
+func QuadInstanceUsesMipmap(q graphics.QuadInstance) bool {
+	dx := q.DstX1 - q.DstX0
+	dy := q.DstY1 - q.DstY0
+	sx := q.SrcX1 - q.SrcX0
+	sy := q.SrcY1 - q.SrcY0
+	if sx == 0 || sy == 0 {
+		return false
+	}
+
+	sx2 := sx * sx
+	sy2 := sy * sy
+	if !(sx2 > 0 && sy2 > 0) {
+		return false
+	}
+
+	dx2 := dx * dx
+	dy2 := dy * dy
+	scaleX := dx2 / sx2
+	if !(scaleX > 0 && scaleX < mipmapScaleThreshold) {
+		return false
+	}
+	scaleY := dy2 / sy2
+	if !(scaleY > 0 && scaleY < mipmapScaleThreshold) {
+		return false
+	}
+	// Evaluate the diagonal edge too so float32 rounding or sum overflow (e.g. sx2+sy2 -> +Inf)
+	// matches QuadUsesMipmap bit for bit.
+	scaleDiag := (dx2 + dy2) / (sx2 + sy2)
+	if !(scaleDiag > 0 && scaleDiag < mipmapScaleThreshold) {
+		return false
+	}
+
+	w := int(math.Abs(float64(sx)))
+	h := int(math.Abs(float64(sy)))
+	if (w > 0 && sizeForLevel(w, 1) == 0) || (h > 0 && sizeForLevel(h, 1) == 0) {
+		return false
+	}
+	return true
 }
 
 // mipmapLevelFromDistance returns an appropriate mipmap level for the given distance.

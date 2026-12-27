@@ -69,7 +69,7 @@ func mustScreen(t *testing.T, s *Surface, w, h int) *Image {
 // old size.
 func TestDisposedScreenNeverReallocates(t *testing.T) {
 	surf := &countingScreenSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 
 	oldScreen := mustScreen(t, s, 64, 64)
 	oldScreen.Fill(1, 0, 0, 1, image.Rect(0, 0, 64, 64))
@@ -139,7 +139,7 @@ func TestDisposedScreenNeverReallocates(t *testing.T) {
 // valid quad in order and never reallocating the disposed screen.
 func TestDrawQuadsSkipsOnlyDisposedSources(t *testing.T) {
 	surf := &countingScreenSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 
 	oldScreen := mustScreen(t, s, 32, 32)
 	oldScreen.Fill(0, 0, 1, 1, image.Rect(0, 0, 32, 32))
@@ -265,7 +265,7 @@ func (g *failOnceBeginDriver) Begin() error {
 func restoreAfterFaultInjection(t *testing.T, realDriver graphicsdriver.Graphics) {
 	t.Helper()
 	t.Cleanup(func() {
-		driver = realDriver
+		swapDriverForTesting(realDriver)
 		if !inFrame.Load() {
 			_ = BeginFrame()
 		}
@@ -307,7 +307,7 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	}
 
 	surf := &staleKeptSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 	defer s.Dispose()
 
 	// 1. Steady state (no resize in flight): initial Screen(64,64) creates screen without touching
@@ -420,11 +420,11 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	// without advancing disposedGen, keep Kept() == false on the next same-size Screen() call, and
 	// recreate s.screen so the recovery flush succeeds; once that flush completes, subsequent
 	// frames consult the driver's Kept().
-	realDriver := driver
+	realDriver := GraphicsDriver()
 	failDrv := &failOnceBeginDriver{Graphics: realDriver}
 	failDrv.failNext.Store(true)
-	driver = failDrv
-	defer func() { driver = realDriver }()
+	swapDriverForTesting(failDrv)
+	defer func() { swapDriverForTesting(realDriver) }()
 
 	failedScr := mustScreen(t, s, 192, 192)
 	if err := EndFrame(); err != nil {
@@ -433,7 +433,7 @@ func TestKeptAfterDeferredResize(t *testing.T) {
 	if err := Flush(true); err == nil {
 		t.Fatalf("expected injected Begin failure from Flush, got nil")
 	}
-	driver = realDriver
+	swapDriverForTesting(realDriver)
 	if err := BeginFrame(); err != nil {
 		t.Fatalf("BeginFrame after failing Begin: %v", err)
 	}
@@ -470,7 +470,7 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 	restoreAfterFaultInjection(t, realDriver)
 
 	surf := &countingScreenSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 	defer s.Dispose()
 
 	scr := mustScreen(t, s, 32, 32)
@@ -488,7 +488,7 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 	commitAtlasMaintenance(t, realDriver)
 	failDrv := &failOnceBeginDriver{Graphics: realDriver}
 	failDrv.failNext.Store(true)
-	driver = failDrv
+	swapDriverForTesting(failDrv)
 
 	failedScr := mustScreen(t, s, 64, 64)
 	failedScr.Fill(0, 1, 0, 1, image.Rect(0, 0, 64, 64))
@@ -498,7 +498,7 @@ func TestSurfaceResizeFailureSameSizeRecovery(t *testing.T) {
 	if err := Flush(true); err == nil {
 		t.Fatalf("expected injected Begin failure on resize flush, got nil")
 	}
-	driver = realDriver
+	swapDriverForTesting(realDriver)
 	if err := BeginFrame(); err != nil {
 		t.Fatalf("BeginFrame recovery: %v", err)
 	}
@@ -544,7 +544,7 @@ func TestSurfaceDisposeSync(t *testing.T) {
 	// TestMain runs inside an open frame. Calling DisposeSync inside a frame must panic before
 	// it has any effect: the surface, its screen, and the screen's pixels are all kept.
 	surfInFrame := &trackingDisposeSurface{}
-	sInFrame := &Surface{surface: surfInFrame}
+	sInFrame := newSurface(surfInFrame)
 	scrInFrame := mustScreen(t, sInFrame, 16, 16)
 	scrInFrame.Fill(0, 1, 0, 1, image.Rect(0, 0, 16, 16))
 	func() {
@@ -559,7 +559,7 @@ func TestSurfaceDisposeSync(t *testing.T) {
 		}()
 		_ = sInFrame.DisposeSync()
 	}()
-	if sInFrame.surface == nil || sInFrame.screen != scrInFrame {
+	if sInFrame.IsDisposed() || sInFrame.screen != scrInFrame {
 		t.Fatalf("DisposeSync inside frame released the surface or its screen before it panicked")
 	}
 	if err := EndFrame(); err != nil {
@@ -591,7 +591,7 @@ func TestSurfaceDisposeSync(t *testing.T) {
 		t.Fatalf("BeginFrame: %v", err)
 	}
 	surf := &trackingDisposeSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 	scr := mustScreen(t, s, 32, 32)
 	scr.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
 	if err := EndFrame(); err != nil {
@@ -657,7 +657,7 @@ func (s *damageTrackingKeptSurface) SetDamage(rects []image.Rectangle) {
 // Kept() == false, resets full damage (SetDamage(nil)), and clears the reused screen image.
 func TestSurfaceScreenMinimizeAndRestore(t *testing.T) {
 	surf := &damageTrackingKeptSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 	defer s.Dispose()
 
 	scr1 := mustScreen(t, s, 32, 32)
@@ -785,7 +785,7 @@ func TestBeginFrameErrorResetsInFrameAfterAtlasEndFrame(t *testing.T) {
 
 func TestSurfaceScreenContractPanics(t *testing.T) {
 	surf := &countingScreenSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 
 	cases := []struct {
 		name string
@@ -897,14 +897,14 @@ func TestSurfaceEndFailureSameSizeRecovery(t *testing.T) {
 	restoreAfterFaultInjection(t, realDriver)
 
 	surf := &deferredEndFailSurface{}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 	defer s.Dispose()
 
 	failDrv := &failOnceEndDriver{
 		Graphics: realDriver,
 		onFail:   surf.failLastCreated,
 	}
-	driver = failDrv
+	swapDriverForTesting(failDrv)
 
 	// 1. Initial creation fails at End(mode) with CreateFailed() == true.
 	commitAtlasMaintenance(t, realDriver)
@@ -1073,11 +1073,11 @@ func TestSurfaceScreenRecoversWhenIntermediateFlushPrecedesFirstScreenDraw(t *te
 	commitAtlasMaintenance(t, realDriver)
 
 	surf := &batchFailSurface{base: realDriver}
-	s := &Surface{surface: surf}
+	s := newSurface(surf)
 	defer s.Dispose()
 
 	drv := &noClearBatchFailDriver{Graphics: realDriver, surf: surf}
-	driver = drv
+	swapDriverForTesting(drv)
 
 	const w, h = 40, 24
 	scr := mustScreen(t, s, w, h)
@@ -1126,5 +1126,392 @@ func TestSurfaceScreenRecoversWhenIntermediateFlushPrecedesFirstScreenDraw(t *te
 	}
 	if got := surf.createdCount(); got < 1 {
 		t.Fatalf("driver screen creations = %d, want >= 1", got)
+	}
+}
+
+// presentInspectSurface captures the underlying graphicsdriver.Image created for its screen so
+// tests can read directly from the GPU image at present time, bypassing render.Image.pixelCache.
+type presentInspectSurface struct {
+	base graphicsdriver.Graphics
+	mu   sync.Mutex
+	img  graphicsdriver.Image
+	kept atomic.Bool
+}
+
+func (s *presentInspectSurface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
+	img, err := s.base.NewImage(width, height, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		return nil, err
+	}
+	s.mu.Lock()
+	s.img = img
+	s.mu.Unlock()
+	return img, nil
+}
+
+func (s *presentInspectSurface) FlipsY() bool   { return s.base.FlipsY() }
+func (s *presentInspectSurface) Readable() bool { return true }
+func (s *presentInspectSurface) Dispose()       {}
+func (s *presentInspectSurface) Kept() bool     { return s.kept.Load() }
+
+func (s *presentInspectSurface) currentImage() graphicsdriver.Image {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.img
+}
+
+type presentInspectDriver struct {
+	graphicsdriver.Graphics
+	surf      *presentInspectSurface
+	onPresent func(img graphicsdriver.Image)
+}
+
+func (g *presentInspectDriver) NeedsClearingScreen() bool { return false }
+
+func (g *presentInspectDriver) End(mode graphicsdriver.FlushMode) error {
+	if mode == graphicsdriver.FlushModePresent && g.onPresent != nil {
+		if img := g.surf.currentImage(); img != nil {
+			g.onPresent(img)
+		}
+	}
+	return g.Graphics.End(mode)
+}
+
+// TestScreenPixelCacheFlushedOnEndFrame verifies [core_api_render-B1]: pending 1x1 writes
+// (WritePixel / 1x1 WritePixels) and dirty cached tiles on a surface screen are flushed into the
+// frame's command queue during render.EndFrame before present.
+func TestScreenPixelCacheFlushedOnEndFrame(t *testing.T) {
+	realDriver := GraphicsDriver()
+	restoreAfterFaultInjection(t, realDriver)
+	commitAtlasMaintenance(t, realDriver)
+
+	surf := &presentInspectSurface{base: realDriver}
+	s := newSurface(surf)
+	defer s.Dispose()
+
+	var presentMu sync.Mutex
+	var presented [3][4]byte
+	var presentCalls int
+	var readErr error
+	readPoints := [3]image.Point{{3, 4}, {5, 6}, {7, 8}}
+
+	drv := &presentInspectDriver{
+		Graphics: realDriver,
+		surf:     surf,
+		onPresent: func(img graphicsdriver.Image) {
+			var bufs [3][4]byte
+			args := make([]graphicsdriver.PixelsArgs, len(readPoints))
+			for idx, pt := range readPoints {
+				args[idx] = graphicsdriver.PixelsArgs{
+					Pixels: bufs[idx][:],
+					Region: image.Rect(pt.X, pt.Y, pt.X+1, pt.Y+1),
+				}
+			}
+			err := img.ReadPixels(args)
+			presentMu.Lock()
+			presentCalls++
+			presented = bufs
+			readErr = err
+			presentMu.Unlock()
+		},
+	}
+	swapDriverForTesting(drv)
+
+	const w, h = 16, 16
+	red := [4]byte{0xff, 0x00, 0x00, 0xff}
+	green := [4]byte{0x00, 0xff, 0x00, 0xff}
+	blue := [4]byte{0x00, 0x00, 0xff, 0xff}
+
+	// Frame 1: buffer 1x1 writes in pixelCache.dots (WritePixel + 1x1 WritePixels) with no other draws.
+	scr := mustScreen(t, s, w, h)
+	scr.WritePixel(3, 4, red)
+	scr.WritePixels(green[:], image.Rect(5, 6, 6, 7))
+
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame frame 1: %v", err)
+	}
+	scr.mu.Lock()
+	dotsLeft := len(scr.cache.dots)
+	scr.mu.Unlock()
+	if dotsLeft != 0 {
+		t.Fatalf("after EndFrame frame 1: len(screen.cache.dots) = %d, want 0", dotsLeft)
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush(true) frame 1: %v", err)
+	}
+	graphicscommand.Sync()
+
+	presentMu.Lock()
+	calls1, err1, px1 := presentCalls, readErr, presented
+	presentMu.Unlock()
+	if err1 != nil {
+		t.Fatalf("GPU ReadPixels at present 1: %v", err1)
+	}
+	if calls1 != 1 {
+		t.Fatalf("present calls = %d, want 1", calls1)
+	}
+	if px1[0] != red {
+		t.Fatalf("GPU screen(3,4) at present 1 = %v, want %v", px1[0], red)
+	}
+	if px1[1] != green {
+		t.Fatalf("GPU screen(5,6) at present 1 = %v, want %v", px1[1], green)
+	}
+
+	// Frame 2: keep previous frame, populate a cached tile via ReadPixel, dirty it via WritePixel,
+	// and verify EndFrame flushes the dirty tile to the GPU before present.
+	surf.kept.Store(true)
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame frame 2: %v", err)
+	}
+	scr2 := mustScreen(t, s, w, h)
+	if scr2 != scr || !s.Kept() {
+		t.Fatalf("frame 2 expected kept screen reuse: same=%v kept=%v", scr2 == scr, s.Kept())
+	}
+	if got := scr2.ReadPixel(3, 4); got != red {
+		t.Fatalf("ReadPixel(3,4) on kept screen = %v, want %v", got, red)
+	}
+	scr2.WritePixel(7, 8, blue)
+
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame frame 2: %v", err)
+	}
+	scr2.mu.Lock()
+	var anyDirty bool
+	for _, tile := range scr2.cache.tiles {
+		if tile.needsWriteBack {
+			anyDirty = true
+		}
+	}
+	scr2.mu.Unlock()
+	if anyDirty {
+		t.Fatalf("after EndFrame frame 2: screen still has dirty cached tile")
+	}
+	if err := Flush(true); err != nil {
+		t.Fatalf("Flush(true) frame 2: %v", err)
+	}
+	graphicscommand.Sync()
+
+	presentMu.Lock()
+	calls2, err2, px2 := presentCalls, readErr, presented
+	presentMu.Unlock()
+	if err2 != nil {
+		t.Fatalf("GPU ReadPixels at present 2: %v", err2)
+	}
+	if calls2 != 2 {
+		t.Fatalf("present calls = %d, want 2", calls2)
+	}
+	if px2[0] != red || px2[1] != green || px2[2] != blue {
+		t.Fatalf("GPU screen pixels at present 2 = %v, want [%v %v %v]", px2, red, green, blue)
+	}
+}
+
+type mockMotionSurface struct {
+	mu       sync.Mutex
+	disposed bool
+	layers   int
+}
+
+func (s *mockMotionSurface) NewScreenImage(width, height int) (graphicsdriver.Image, error) {
+	return driver.NewImage(width, height, graphicsdriver.PixelFormatRGBA8)
+}
+
+func (s *mockMotionSurface) FlipsY() bool { return false }
+
+func (s *mockMotionSurface) Dispose() {
+	s.mu.Lock()
+	s.disposed = true
+	s.mu.Unlock()
+}
+
+func (s *mockMotionSurface) MotionCaps() graphicsdriver.MotionCaps {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disposed {
+		return graphicsdriver.MotionCaps{}
+	}
+	return graphicsdriver.MotionCaps{Tracks: true, CommitNow: true, ResidentSprites: true}
+}
+
+func (s *mockMotionSurface) SetMotionLayers(layers []graphicsdriver.MotionLayer, _ graphicsdriver.MotionCommit) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.disposed {
+		return false
+	}
+	s.layers = len(layers)
+	return true
+}
+
+func (s *mockMotionSurface) HasMotionSprite(id, version uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.disposed && id > 0 && version > 0
+}
+
+// TestSurfaceConcurrentMotionAndDisposeRace verifies [core_api_render-B3]: concurrent
+// MotionCaps / SetMotionLayers / HasMotionSprite / IsDisposed calls racing with Dispose and
+// DisposeSync are data-race free under -race.
+func TestSurfaceConcurrentMotionAndDisposeRace(t *testing.T) {
+	runConcurrent := func(t *testing.T, disposeFn func(s *Surface)) {
+		t.Helper()
+		for range 16 {
+			ms := &mockMotionSurface{}
+			s := newSurface(ms)
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range 4 {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					for range 128 {
+						_ = s.MotionCaps()
+						_ = s.SetMotionLayers(nil, graphicsdriver.MotionNow)
+						_ = s.HasMotionSprite(1, 1)
+						_ = s.IsDisposed()
+						s.SetDamage(nil)
+						_ = s.SupportsLoops()
+					}
+				}()
+			}
+			close(start)
+			disposeFn(s)
+			wg.Wait()
+
+			if !s.IsDisposed() {
+				t.Fatalf("IsDisposed() = false after dispose")
+			}
+			if got := s.MotionCaps(); got != (graphicsdriver.MotionCaps{}) {
+				t.Fatalf("MotionCaps() after dispose = %+v, want zero", got)
+			}
+			if s.SetMotionLayers(nil, graphicsdriver.MotionNow) {
+				t.Fatalf("SetMotionLayers() after dispose = true, want false")
+			}
+			if s.HasMotionSprite(1, 1) {
+				t.Fatalf("HasMotionSprite() after dispose = true, want false")
+			}
+		}
+	}
+
+	t.Run("Dispose", func(t *testing.T) {
+		runConcurrent(t, func(s *Surface) { s.Dispose() })
+	})
+
+	t.Run("DisposeSync", func(t *testing.T) {
+		if err := EndFrame(); err != nil {
+			t.Fatalf("EndFrame: %v", err)
+		}
+		defer func() {
+			if err := BeginFrame(); err != nil {
+				t.Fatalf("restore BeginFrame: %v", err)
+			}
+		}()
+		runConcurrent(t, func(s *Surface) {
+			if err := s.DisposeSync(); err != nil {
+				t.Errorf("DisposeSync: %v", err)
+			}
+		})
+	})
+}
+
+// TestUploadDriverGatedByLifecycleAndSingleThread verifies [core_api_render-B4]: uploadDriver
+// returns nil whenever SingleThread is active or lifecycle state is not phaseRunning.
+func TestUploadDriverGatedByLifecycleAndSingleThread(t *testing.T) {
+	if isSingleThread.Load() {
+		if got := uploadDriver(); got != nil {
+			t.Fatalf("uploadDriver() in SingleThread mode = %v, want nil", got)
+		}
+		return
+	}
+	if got := uploadDriver(); got == nil {
+		t.Fatalf("uploadDriver() during phaseRunning = nil, want active driver")
+	}
+
+	// SingleThread gate must return nil.
+	isSingleThread.Store(true)
+	if got := uploadDriver(); got != nil {
+		isSingleThread.Store(false)
+		t.Fatalf("uploadDriver() with isSingleThread=true = %v, want nil", got)
+	}
+	isSingleThread.Store(false)
+
+	// Leaving phaseRunning must return nil.
+	prevState := state.Swap(phaseTerminating)
+	got := uploadDriver()
+	state.Store(prevState)
+	if got != nil {
+		t.Fatalf("uploadDriver() during phaseTerminating = %v, want nil", got)
+	}
+}
+
+type noClearDriver struct {
+	graphicsdriver.Graphics
+}
+
+func (g *noClearDriver) NeedsClearingScreen() bool { return false }
+
+// TestSurfaceScreenClearsWhenNotKeptOnNoClearDriver verifies [core_api_render-B7]: on a driver
+// with NeedsClearingScreen() == false (such as Metal), reusing an existing screen when Kept() is
+// false—either after an unpresented frame or while a resize disposal is still in flight—clears the
+// screen instead of leaving stale unpresented pixels behind.
+func TestSurfaceScreenClearsWhenNotKeptOnNoClearDriver(t *testing.T) {
+	realDriver := GraphicsDriver()
+	restoreAfterFaultInjection(t, realDriver)
+	commitAtlasMaintenance(t, realDriver)
+
+	swapDriverForTesting(&noClearDriver{Graphics: realDriver})
+
+	surf := &staleKeptSurface{}
+	s := newSurface(surf)
+	defer s.Dispose()
+
+	// 1. Unpresented frame (Flush(false)) leaves stale red pixels on the screen; the next frame at
+	// the same size with Kept() == false (!created) must clear the screen.
+	scr1 := mustScreen(t, s, 32, 32)
+	scr1.Fill(1, 0, 0, 1, image.Rect(0, 0, 32, 32))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame 1: %v", err)
+	}
+	if err := Flush(false); err != nil {
+		t.Fatalf("Flush(false) 1: %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame 2: %v", err)
+	}
+
+	surf.setDriverKept(false)
+	scr2 := mustScreen(t, s, 32, 32)
+	if scr2 != scr1 {
+		t.Fatalf("expected same screen image to be reused at 32x32")
+	}
+	if s.Kept() {
+		t.Fatalf("Kept() after unpresented frame = true, want false")
+	}
+	if got, want := scr2.ReadPixel(4, 4), [4]byte{0, 0, 0, 0}; got != want {
+		t.Fatalf("screen pixel after unpresented frame with Kept()==false = %v, want cleared %v", got, want)
+	}
+
+	// 2. In-flight resize (no Flush between frames so disposedGen < resizeGen): even if the driver
+	// still reports Kept() == true from an older presentation, Screen keeps Kept() == false and
+	// must clear the reused resized screen.
+	scr3 := mustScreen(t, s, 48, 48)
+	scr3.Fill(0, 1, 0, 1, image.Rect(0, 0, 48, 48))
+	if err := EndFrame(); err != nil {
+		t.Fatalf("EndFrame 3 (no flush): %v", err)
+	}
+	if err := BeginFrame(); err != nil {
+		t.Fatalf("BeginFrame 4: %v", err)
+	}
+
+	surf.setDriverKept(true)
+	scr4 := mustScreen(t, s, 48, 48)
+	if scr4 != scr3 {
+		t.Fatalf("expected same 48x48 screen image to be reused during in-flight resize")
+	}
+	if s.Kept() {
+		t.Fatalf("Kept() during in-flight resize = true, want false")
+	}
+	if got, want := scr4.ReadPixel(4, 4), [4]byte{0, 0, 0, 0}; got != want {
+		t.Fatalf("screen pixel during in-flight resize with Kept()==false = %v, want cleared %v", got, want)
 	}
 }

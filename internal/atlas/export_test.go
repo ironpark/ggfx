@@ -262,3 +262,33 @@ func ConsolidateScratchRetainedPointersForTesting() (groups, removed, targets, t
 	}
 	return groups, removed, targets, cap(consolidateTargets)
 }
+
+func (i *Image) BackendLowAndSparseSinceForTesting() (lowSince, sparseSince int64) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	if i.backend == nil {
+		return 0, 0
+	}
+	return i.backend.lowSince, i.backend.sparseSince
+}
+
+func QuadIndicesStatsForTesting() (capLen, maxCount int) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+	return cap(quadIndices), quadIndicesMax
+}
+
+// IsolateBackendsForTesting temporarily sets aside all currently live backends so a test can
+// exercise atlas.Trim / compactPages deterministically without interference from backends left
+// behind by earlier tests. Call the returned restore function after deallocating test images.
+func IsolateBackendsForTesting() (restore func()) {
+	backendsM.Lock()
+	saved := theBackends
+	theBackends = nil
+	backendsM.Unlock()
+	return func() {
+		backendsM.Lock()
+		theBackends = append(saved, theBackends...)
+		backendsM.Unlock()
+	}
+}

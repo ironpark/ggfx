@@ -22,35 +22,58 @@ import (
 )
 
 func TestExpandAlpha(t *testing.T) {
-	src := []byte{0, 0x40, 0xff}
-	dst := make([]byte, 12)
-	graphics.ExpandAlpha(dst, src)
-	want := []byte{0, 0, 0, 0, 0x40, 0x40, 0x40, 0x40, 0xff, 0xff, 0xff, 0xff}
-	if !bytes.Equal(dst, want) {
-		t.Errorf("got %v, want %v", dst, want)
+	for n := 0; n <= 65; n++ {
+		src := make([]byte, n)
+		for i := range src {
+			src[i] = byte(i*37 + 13)
+		}
+		dst := make([]byte, 4*n)
+		graphics.ExpandAlpha(dst, src)
+		want := make([]byte, 4*n)
+		for i, a := range src {
+			want[4*i+0] = a
+			want[4*i+1] = a
+			want[4*i+2] = a
+			want[4*i+3] = a
+		}
+		if !bytes.Equal(dst, want) {
+			t.Fatalf("n=%d: got %v, want %v", n, dst, want)
+		}
 	}
 }
 
 func TestExtractChannel(t *testing.T) {
-	src := []byte{1, 2, 3, 4, 5, 6, 7, 8}
-	for c, want := range [][]byte{{1, 5}, {2, 6}, {3, 7}, {4, 8}} {
-		dst := make([]byte, 2)
-		graphics.ExtractChannel(dst, src, c)
-		if !bytes.Equal(dst, want) {
-			t.Errorf("channel %d: got %v, want %v", c, dst, want)
+	for n := 0; n <= 65; n++ {
+		src := make([]byte, 4*n)
+		for i := range src {
+			src[i] = byte(i*29 + 7)
+		}
+		for c := range 4 {
+			dst := make([]byte, n)
+			graphics.ExtractChannel(dst, src, c)
+			want := make([]byte, n)
+			for i := range want {
+				want[i] = src[4*i+c]
+			}
+			if !bytes.Equal(dst, want) {
+				t.Fatalf("n=%d channel=%d: got %v, want %v", n, c, dst, want)
+			}
 		}
 	}
 }
 
 func TestAlphaConversionLengths(t *testing.T) {
 	for name, f := range map[string]func(){
-		"ExpandAlpha":    func() { graphics.ExpandAlpha(make([]byte, 3), make([]byte, 1)) },
-		"ExtractChannel": func() { graphics.ExtractChannel(make([]byte, 1), make([]byte, 3), 0) },
+		"ExpandAlpha":           func() { graphics.ExpandAlpha(make([]byte, 3), make([]byte, 1)) },
+		"ExtractChannel":        func() { graphics.ExtractChannel(make([]byte, 1), make([]byte, 3), 0) },
+		"ExtractChannelNeg":     func() { graphics.ExtractChannel(make([]byte, 1), make([]byte, 4), -1) },
+		"ExtractChannelTooHigh": func() { graphics.ExtractChannel(make([]byte, 1), make([]byte, 4), 4) },
+		"ExtractChannelEmpty":   func() { graphics.ExtractChannel(nil, nil, 4) },
 	} {
 		func() {
 			defer func() {
 				if recover() == nil {
-					t.Errorf("%s with a wrong length did not panic", name)
+					t.Errorf("%s did not panic", name)
 				}
 			}()
 			f()

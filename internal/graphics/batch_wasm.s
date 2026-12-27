@@ -34,6 +34,34 @@
 // ADVANCE adds n to the register r.
 #define ADVANCE(r, n) Get r; I64Const $n; I64Add; Set r
 
+// Helper macros for unrolled vertex/quad operations (V128Store always takes immediate $0).
+#define CONV_POS0 \
+	ADDR(R0); ADDR(R1); V128Load $0; Get V1; F32x4Add; V128Store $0
+
+#define CONV_POS(off) \
+	ADDR(R0); I32Const $off; I32Add; ADDR(R1); V128Load $off; Get V1; F32x4Add; V128Store $0
+
+#define CONV_COPY16(off) \
+	ADDR(R0); I32Const $off; I32Add; ADDR(R1); V128Load $off; V128Store $0
+
+// Save original alpha before storing premultiplied color so dst == src (in-place) preserves it.
+#define CONV_PREMUL(colOff, alphaOff) \
+	ADDR(R1); V128Load $colOff; Set V2; \
+	ADDR(R1); I32Load $alphaOff; I64ExtendI32U; Set R5; \
+	ADDR(R0); I32Const $colOff; I32Add; \
+	Get V2; Get R5; I32WrapI64; F32ReinterpretI32; F32x4Splat; F32x4Mul; V128Store $0; \
+	ADDR(R0); Get R5; I32WrapI64; I32Store $alphaOff
+
+#define TRANS_VERT0 \
+	ADDR(R0); ADDR(R0); V128Load $0; Get V1; F32x4Add; V128Store $0
+
+#define TRANS_VERT(off) \
+	ADDR(R0); I32Const $off; I32Add; ADDR(R0); V128Load $off; Get V1; F32x4Add; V128Store $0
+
+#define TRANS_QUAD_PAIR(dstOff, srcOff) \
+	ADDR(R0); I32Const $dstOff; I32Add; ADDR(R0); V128Load $dstOff; Get V1; F32x4Add; V128Store $0; \
+	ADDR(R0); I32Const $srcOff; I32Add; ADDR(R0); V128Load $srcOff; Get V2; F32x4Add; V128Store $0
+
 // A vertex is 12 floats, which are three vectors: a position (dst x, dst y, src x, src y), a color,
 // and custom values.
 
@@ -51,75 +79,154 @@ TEXT ·convertVerticesSIMD(SB), NOSPLIT, $0-40
 	Set V1
 	I64Load flags+32(FP)
 	Set R3
+	// R4 holds the 2x-unrolled vertex count (n & ~1).
+	Get R2
+	I64Const $-2
+	I64And
+	Set R4
 
-	Loop
-		ADDR(R0)
-		ADDR(R1)
-		V128Load $0
-		Get V1
-		F32x4Add
-		V128Store $0
-
-		ADDR(R1)
-		V128Load $16
-		Set V2
+	Get R3
+	I64Const $2
+	I64And
+	I32WrapI64
+	If
 		Get R3
 		I64Const $1
 		I64And
-		Tee R4
 		I32WrapI64
 		If
-			// Save original alpha before storing V2 so dst == src (in-place) preserves it.
-			ADDR(R1)
-			I32Load $28
-			I64ExtendI32U
-			Set R5
-			// Multiply (r, g, b, a) by a. The alpha is restored below.
-			Get V2
-			Get R5
+			// Case 3: PremultiplyAlpha, CopyCustom.
+			Get R4
+			I64Eqz
+			I32Eqz
+			If
+				Loop
+					CONV_POS0
+					CONV_PREMUL(16, 28)
+					CONV_COPY16(32)
+					CONV_POS(48)
+					CONV_PREMUL(64, 76)
+					CONV_COPY16(80)
+					ADVANCE(R0, 96)
+					ADVANCE(R1, 96)
+					Get R4
+					I64Const $-2
+					I64Add
+					Tee R4
+					I64Eqz
+					I32Eqz
+					BrIf $0
+				End
+			End
+			Get R2
+			I64Const $1
+			I64And
 			I32WrapI64
-			F32ReinterpretI32
-			F32x4Splat
-			F32x4Mul
-			Set V2
-		End
-		ADDR(R0)
-		I32Const $16
-		I32Add
-		Get V2
-		V128Store $0
-		Get R4
-		I32WrapI64
-		If
-			ADDR(R0)
-			Get R5
+			If
+				CONV_POS0
+				CONV_PREMUL(16, 28)
+				CONV_COPY16(32)
+			End
+		Else
+			// Case 2: !PremultiplyAlpha, CopyCustom.
+			Get R4
+			I64Eqz
+			I32Eqz
+			If
+				Loop
+					CONV_POS0
+					CONV_COPY16(16)
+					CONV_COPY16(32)
+					CONV_POS(48)
+					CONV_COPY16(64)
+					CONV_COPY16(80)
+					ADVANCE(R0, 96)
+					ADVANCE(R1, 96)
+					Get R4
+					I64Const $-2
+					I64Add
+					Tee R4
+					I64Eqz
+					I32Eqz
+					BrIf $0
+				End
+			End
+			Get R2
+			I64Const $1
+			I64And
 			I32WrapI64
-			I32Store $28
+			If
+				CONV_POS0
+				CONV_COPY16(16)
+				CONV_COPY16(32)
+			End
 		End
-
+	Else
 		Get R3
-		I64Const $2
+		I64Const $1
 		I64And
 		I32WrapI64
-		// Without the flag, leave the custom values in dst as they are.
 		If
-			ADDR(R0)
-			I32Const $32
-			I32Add
-			ADDR(R1)
-			V128Load $32
-			V128Store $0
+			// Case 1: PremultiplyAlpha, !CopyCustom.
+			Get R4
+			I64Eqz
+			I32Eqz
+			If
+				Loop
+					CONV_POS0
+					CONV_PREMUL(16, 28)
+					CONV_POS(48)
+					CONV_PREMUL(64, 76)
+					ADVANCE(R0, 96)
+					ADVANCE(R1, 96)
+					Get R4
+					I64Const $-2
+					I64Add
+					Tee R4
+					I64Eqz
+					I32Eqz
+					BrIf $0
+				End
+			End
+			Get R2
+			I64Const $1
+			I64And
+			I32WrapI64
+			If
+				CONV_POS0
+				CONV_PREMUL(16, 28)
+			End
+		Else
+			// Case 0: !PremultiplyAlpha, !CopyCustom.
+			Get R4
+			I64Eqz
+			I32Eqz
+			If
+				Loop
+					CONV_POS0
+					CONV_COPY16(16)
+					CONV_POS(48)
+					CONV_COPY16(64)
+					ADVANCE(R0, 96)
+					ADVANCE(R1, 96)
+					Get R4
+					I64Const $-2
+					I64Add
+					Tee R4
+					I64Eqz
+					I32Eqz
+					BrIf $0
+				End
+			End
+			Get R2
+			I64Const $1
+			I64And
+			I32WrapI64
+			If
+				CONV_POS0
+				CONV_COPY16(16)
+			End
 		End
-
-		ADVANCE(R0, 48)
-		ADVANCE(R1, 48)
-		Get R2
-		I64Const $-1
-		I64Add
-		Tee R2
-		I64Eqz
-		I32Eqz
-		BrIf $0
 	End
 	RET
 
@@ -134,22 +241,118 @@ TEXT ·translateVerticesSIMD(SB), NOSPLIT, $0-24
 	V128Load $0
 	Set V1
 
-	Loop
+	Get R1
+	I64Const $-4
+	I64And
+	Tee R2
+	I64Eqz
+	I32Eqz
+	If
+		Loop
+			TRANS_VERT0
+			TRANS_VERT(48)
+			TRANS_VERT(96)
+			TRANS_VERT(144)
+			ADVANCE(R0, 192)
+			Get R2
+			I64Const $-4
+			I64Add
+			Tee R2
+			I64Eqz
+			I32Eqz
+			BrIf $0
+		End
+	End
+
+	Get R1
+	I64Const $3
+	I64And
+	Tee R1
+	I64Eqz
+	I32Eqz
+	If
+		Loop
+			TRANS_VERT0
+			ADVANCE(R0, 48)
+			Get R1
+			I64Const $-1
+			I64Add
+			Tee R1
+			I64Eqz
+			I32Eqz
+			BrIf $0
+		End
+	End
+	RET
+
+// func translateQuadInstancesSIMD(quads *QuadInstance, n int, offset *[8]float32)
+TEXT ·translateQuadInstancesSIMD(SB), NOSPLIT, $0-24
+	I64Load quads+0(FP)
+	Set R0
+	I64Load n+8(FP)
+	Set R1
+	I64Load offset+16(FP)
+	Set R2
+	ADDR(R2)
+	V128Load $0
+	Set V1
+	ADDR(R2)
+	V128Load $16
+	Set V2
+
+	Get R1
+	I64Const $-2
+	I64And
+	Tee R3
+	I64Eqz
+	I32Eqz
+	If
+		Loop
+			ADDR(R0)
+			ADDR(R0)
+			V128Load $0
+			Get V1
+			F32x4Add
+			V128Store $0
+			ADDR(R0)
+			I32Const $16
+			I32Add
+			ADDR(R0)
+			V128Load $16
+			Get V2
+			F32x4Add
+			V128Store $0
+			TRANS_QUAD_PAIR(48, 64)
+			ADVANCE(R0, 96)
+			Get R3
+			I64Const $-2
+			I64Add
+			Tee R3
+			I64Eqz
+			I32Eqz
+			BrIf $0
+		End
+	End
+
+	Get R1
+	I64Const $1
+	I64And
+	I32WrapI64
+	If
 		ADDR(R0)
 		ADDR(R0)
 		V128Load $0
 		Get V1
 		F32x4Add
 		V128Store $0
-
-		ADVANCE(R0, 48)
-		Get R1
-		I64Const $-1
-		I64Add
-		Tee R1
-		I64Eqz
-		I32Eqz
-		BrIf $0
+		ADDR(R0)
+		I32Const $16
+		I32Add
+		ADDR(R0)
+		V128Load $16
+		Get V2
+		F32x4Add
+		V128Store $0
 	End
 	RET
 

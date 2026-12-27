@@ -23,18 +23,60 @@ import (
 	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
+	"github.com/ironpark/ggfx/internal/recent"
 )
 
-// quadScratch is what a DrawQuads keeps its lists in.
+const (
+	minPooledQuadScratch  = 256
+	maxPooledQuadScratch  = 1 << 18 // 262,144 quads
+	maxPooledQuadVertices = 1 << 22 // 4,194,304 floats (16 MiB)
+)
+
+// quadScratch is what DrawQuads / DrawQuadInstances keep their temporary lists in.
 type quadScratch struct {
 	locked   []*Image
 	imgs     []*atlas.Image
 	vertices []float32
 	quads    []graphics.QuadInstance
 	regions  []image.Rectangle
+
+	lockedUse   recent.Peak
+	imgsUse     recent.Peak
+	verticesUse recent.Peak
+	quadsUse    recent.Peak
+	regionsUse  recent.Peak
 }
 
 var quadScratches = sync.Pool{New: func() any { return new(quadScratch) }}
+
+func trimQuadScratch[T any](s []T, use *recent.Peak, minCap, hardLimit int) []T {
+	if cap(s) > hardLimit {
+		return nil
+	}
+	use.ObserveNow(len(s))
+	limit := max(use.Max(), minCap)
+	if cap(s) > recent.ShrinkFactor*limit {
+		return nil
+	}
+	return s[:0]
+}
+
+func putQuadScratch(s *quadScratch) {
+	clear(s.locked)
+	s.locked = trimQuadScratch(s.locked, &s.lockedUse, minPooledQuadScratch, maxPooledQuadScratch)
+	clear(s.imgs)
+	s.imgs = trimQuadScratch(s.imgs, &s.imgsUse, minPooledQuadScratch, maxPooledQuadScratch)
+	if cap(s.vertices) > 0 {
+		s.vertices = trimQuadScratch(s.vertices, &s.verticesUse, minPooledQuadScratch*4*graphics.VertexFloatCount, maxPooledQuadVertices)
+	}
+	if cap(s.quads) > 0 {
+		s.quads = trimQuadScratch(s.quads, &s.quadsUse, minPooledQuadScratch, maxPooledQuadScratch)
+	}
+	if cap(s.regions) > 0 {
+		s.regions = trimQuadScratch(s.regions, &s.regionsUse, minPooledQuadScratch, maxPooledQuadScratch)
+	}
+	quadScratches.Put(s)
+}
 
 // DrawQuads draws quads, quad k of four vertices in vertices from srcs[k] within srcRegions[k],
 // as one DrawTriangles a quad would with canSkipMipmap, in order: the vertices are in the
@@ -47,7 +89,7 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 		return
 	}
 	s := quadScratches.Get().(*quadScratch)
-	defer quadScratches.Put(s)
+	defer putQuadScratch(s)
 
 	// Lock the destination and each source once, in the order of their IDs, as imagesLocker
 	// does. Deduplicate consecutive identical sources (the common case for glyph/sprite batches)
@@ -56,8 +98,7 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 	var prev *Image
 	for _, src := range srcs {
 		if src == i {
-			clear(locked)
-			s.locked = locked[:0]
+			s.locked = locked
 			panic("render: Image.DrawQuads: source images must be different from the receiver")
 		}
 		if src != prev {
@@ -73,6 +114,7 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 		slices.SortFunc(locked, func(a, b *Image) int { return cmp.Compare(a.id, b.id) })
 		locked = slices.Compact(locked)
 	}
+	s.locked = locked
 	for _, img := range locked {
 		img.mu.Lock()
 	}
@@ -80,8 +122,6 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 		for _, img := range slices.Backward(locked) {
 			img.mu.Unlock()
 		}
-		clear(locked)
-		s.locked = locked[:0]
 	}()
 
 	if i.disposed.Load() {
@@ -96,7 +136,7 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 		}
 	}
 
-	imgs := s.imgs[:0]
+	imgs := slices.Grow(s.imgs[:0], len(srcs))
 	verts := vertices
 	regs := srcRegions
 	if anyDisposed {
@@ -111,43 +151,31 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 			verts = append(verts, vertices[k*quad:(k+1)*quad]...)
 			regs = append(regs, srcRegions[k])
 		}
+		s.imgs = imgs
+		s.vertices = verts
+		s.regions = regs
 		if len(imgs) == 0 {
-			s.imgs = imgs[:0]
-			s.vertices = verts[:0]
-			s.regions = regs[:0]
 			return
 		}
 	} else {
 		for _, src := range srcs {
 			imgs = append(imgs, src.img)
 		}
+		s.imgs = imgs
 	}
 
 	i.lastBlend = blend
 
 	// As in drawTriangles, pending pixel writes go to the GPU first—once per unique live image.
 	for _, img := range locked {
-		if !img.disposed.Load() {
+		if img == i {
+			i.cache.writeBackPixelsBeforeReset(i.img)
+		} else if !img.disposed.Load() {
 			img.cache.writeBackPixelsIfNeeded(img.img)
 		}
 	}
 
-	defer func() {
-		clear(imgs)
-		s.imgs = imgs[:0]
-		if anyDisposed {
-			if cap(verts) > 65536 {
-				s.vertices = nil
-			} else {
-				s.vertices = verts[:0]
-			}
-			if cap(regs) > 2048 {
-				s.regions = nil
-			} else {
-				s.regions = regs[:0]
-			}
-		}
-	}()
+	i.hasScreenWritePixels = false
 	i.img.DrawQuads(imgs, verts, blend, dstRegion, regs, shader)
 
 	i.cache.reset()
@@ -176,8 +204,9 @@ func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 
 	i.lastBlend = blend
 	src.cache.writeBackPixelsIfNeeded(src.img)
-	i.cache.writeBackPixelsIfNeeded(i.img)
+	i.cache.writeBackPixelsBeforeReset(i.img)
 
+	i.hasScreenWritePixels = false
 	i.img.DrawQuad(src.img, quad, blend, dstRegion, srcRegion, shader)
 
 	i.cache.reset()
@@ -194,14 +223,13 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 		return
 	}
 	s := quadScratches.Get().(*quadScratch)
-	defer quadScratches.Put(s)
+	defer putQuadScratch(s)
 
 	locked := append(s.locked[:0], i)
 	var prev *Image
 	for _, src := range srcs {
 		if src == i {
-			clear(locked)
-			s.locked = locked[:0]
+			s.locked = locked
 			panic("render: Image.DrawQuadInstances: source images must be different from the receiver")
 		}
 		if src != prev {
@@ -217,6 +245,7 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 		slices.SortFunc(locked, func(a, b *Image) int { return cmp.Compare(a.id, b.id) })
 		locked = slices.Compact(locked)
 	}
+	s.locked = locked
 	for _, img := range locked {
 		img.mu.Lock()
 	}
@@ -224,8 +253,6 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 		for _, img := range slices.Backward(locked) {
 			img.mu.Unlock()
 		}
-		clear(locked)
-		s.locked = locked[:0]
 	}()
 
 	if i.disposed.Load() {
@@ -240,7 +267,7 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 		}
 	}
 
-	imgs := s.imgs[:0]
+	imgs := slices.Grow(s.imgs[:0], len(srcs))
 	qs := quads
 	regs := srcRegions
 	if anyDisposed {
@@ -254,42 +281,30 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 			qs = append(qs, quads[k])
 			regs = append(regs, srcRegions[k])
 		}
+		s.imgs = imgs
+		s.quads = qs
+		s.regions = regs
 		if len(imgs) == 0 {
-			s.imgs = imgs[:0]
-			s.quads = qs[:0]
-			s.regions = regs[:0]
 			return
 		}
 	} else {
 		for _, src := range srcs {
 			imgs = append(imgs, src.img)
 		}
+		s.imgs = imgs
 	}
 
 	i.lastBlend = blend
 
 	for _, img := range locked {
-		if !img.disposed.Load() {
+		if img == i {
+			i.cache.writeBackPixelsBeforeReset(i.img)
+		} else if !img.disposed.Load() {
 			img.cache.writeBackPixelsIfNeeded(img.img)
 		}
 	}
 
-	defer func() {
-		clear(imgs)
-		s.imgs = imgs[:0]
-		if anyDisposed {
-			if cap(qs) > 2048 {
-				s.quads = nil
-			} else {
-				s.quads = qs[:0]
-			}
-			if cap(regs) > 2048 {
-				s.regions = nil
-			} else {
-				s.regions = regs[:0]
-			}
-		}
-	}()
+	i.hasScreenWritePixels = false
 	i.img.DrawQuadInstances(imgs, qs, blend, dstRegion, regs, shader)
 
 	i.cache.reset()

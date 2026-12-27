@@ -78,6 +78,11 @@ func (i *Image) Fill(clr color.Color) {
 		return
 	}
 
+	region := i.adjustedBounds()
+	if region.Empty() {
+		return
+	}
+
 	i.flushPending()
 
 	i.updateAccessTime()
@@ -88,7 +93,7 @@ func (i *Image) Fill(clr color.Color) {
 	cgf = float32(cg) / 0xffff
 	cbf = float32(cb) / 0xffff
 	caf = float32(ca) / 0xffff
-	i.image.Fill(crf, cgf, cbf, caf, i.adjustedBounds())
+	i.image.Fill(crf, cgf, cbf, caf, region)
 }
 
 // ReadPixels reads the image's pixels from the image.

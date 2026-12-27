@@ -16,11 +16,142 @@ package ggfx
 
 import (
 	"image"
+	"sync"
+	"weak"
 
 	"github.com/ironpark/ggfx/internal/pool"
 	"github.com/ironpark/ggfx/internal/recent"
 	"github.com/ironpark/ggfx/internal/render"
 )
+
+// subImageSweepInterval is how many ticks apart subImageCache is swept on cache misses and
+// during Flush/Trim frame sweeps, matching render's mipmap/pixel-cache sweep intervals.
+const subImageSweepInterval = recent.Window / 4
+
+// subImageCacheRegistry tracks original images with a non-empty subImageCache using weak pointers
+// so idle caches are reclaimed on Flush/Trim without keeping otherwise-unreachable images alive.
+//
+// Lock ordering invariant:
+//
+//	img.subImageCacheM -> subImageCacheRegistry.mu
+//
+// mu is strictly a leaf lock: img.subImageCacheM is never acquired while mu is held.
+type subImageCacheRegistry struct {
+	mu        sync.Mutex
+	entries   map[weak.Pointer[Image]]struct{}
+	lastSweep int64
+}
+
+func (r *subImageCacheRegistry) add(img *Image) {
+	p := weak.Make(img)
+	r.mu.Lock()
+	if r.entries == nil {
+		r.entries = map[weak.Pointer[Image]]struct{}{}
+	}
+	r.entries[p] = struct{}{}
+	r.mu.Unlock()
+}
+
+func (r *subImageCacheRegistry) remove(p weak.Pointer[Image]) {
+	r.mu.Lock()
+	delete(r.entries, p)
+	if len(r.entries) == 0 {
+		r.entries = nil
+	}
+	r.mu.Unlock()
+}
+
+func (r *subImageCacheRegistry) removeValue(img *Image) {
+	r.remove(weak.Make(img))
+}
+
+func (r *subImageCacheRegistry) sweep(now, interval int64, visit func(img *Image, p weak.Pointer[Image])) {
+	r.mu.Lock()
+	if (interval > 0 && now-r.lastSweep < interval) || len(r.entries) == 0 {
+		r.mu.Unlock()
+		return
+	}
+	if now > r.lastSweep {
+		r.lastSweep = now
+	}
+	snapshot := make([]weak.Pointer[Image], 0, len(r.entries))
+	for p := range r.entries {
+		snapshot = append(snapshot, p)
+	}
+	r.mu.Unlock()
+
+	var dead []weak.Pointer[Image]
+	for _, p := range snapshot {
+		img := p.Value()
+		if img == nil {
+			dead = append(dead, p)
+			continue
+		}
+		visit(img, p)
+	}
+
+	if len(dead) > 0 {
+		r.mu.Lock()
+		for _, p := range dead {
+			delete(r.entries, p)
+		}
+		if len(r.entries) == 0 {
+			r.entries = nil
+		}
+		r.mu.Unlock()
+	}
+}
+
+var theSubImageCacheRegistry subImageCacheRegistry
+
+func init() {
+	render.AddFrameSweeper(sweepSubImageCaches)
+}
+
+func sweepSubImageCaches(now int64) {
+	theSubImageCacheRegistry.sweep(now, subImageSweepInterval, func(img *Image, p weak.Pointer[Image]) {
+		img.subImageCacheM.Lock()
+		if len(img.subImageCache) > 0 {
+			img.sweepSubImageCacheLocked(now)
+		}
+		if len(img.subImageCache) == 0 && img.inSubImageCacheRegistry {
+			img.inSubImageCacheRegistry = false
+			theSubImageCacheRegistry.remove(p)
+		}
+		img.subImageCacheM.Unlock()
+	})
+}
+
+// sweepSubImageCacheLocked evicts sub-image cache entries unused for more than recent.Window ticks
+// and nils the map when empty to release its buckets. Caller must hold i.subImageCacheM.
+func (i *Image) sweepSubImageCacheLocked(now int64) {
+	i.subImageGCLastTick = now
+	for r, img := range i.subImageCache {
+		if now-img.atime.Load() > recent.Window {
+			delete(i.subImageCache, r)
+		}
+	}
+	if len(i.subImageCache) == 0 {
+		i.subImageCache = nil
+	}
+}
+
+func (i *Image) clearSubImageCache() {
+	i.subImageCacheM.Lock()
+	i.clearSubImageCacheLocked()
+	i.subImageCacheM.Unlock()
+}
+
+// clearSubImageCacheLocked releases i.subImageCache and unregisters i from the frame sweeper.
+// Caller must hold i.subImageCacheM.
+func (i *Image) clearSubImageCacheLocked() {
+	i.subImageCache = nil
+	i.subImageGCLastTick = 0
+	if i.inSubImageCacheRegistry {
+		i.inSubImageCacheRegistry = false
+		theSubImageCacheRegistry.removeValue(i)
+	}
+}
 
 // theImagePool is a global pool of Image structs to reduce allocations.
 // [Image.RecyclableSubImage] draws from this pool; [Image.Recycle] returns to it.
@@ -78,14 +209,9 @@ func (i *Image) SubImage(r image.Rectangle) image.Image {
 		return img
 	}
 
-	if tick := render.Tick(); i.subImageGCLastTick < tick {
-		i.subImageGCLastTick = tick
-
-		for _, img := range i.subImageCache {
-			if img.atime.Load()+recent.Window < tick {
-				delete(i.subImageCache, img.bounds)
-			}
-		}
+	tick := render.Tick()
+	if len(i.subImageCache) > 0 && tick-i.subImageGCLastTick >= subImageSweepInterval {
+		i.sweepSubImageCacheLocked(tick)
 	}
 
 	img := &Image{}
@@ -97,9 +223,14 @@ func (i *Image) SubImage(r image.Rectangle) image.Image {
 
 	if i.subImageCache == nil {
 		i.subImageCache = map[image.Rectangle]*Image{}
+		i.subImageGCLastTick = tick
+		if !i.inSubImageCacheRegistry {
+			i.inSubImageCacheRegistry = true
+			theSubImageCacheRegistry.add(i)
+		}
 	}
 	i.subImageCache[r] = img
-	img.updateAccessTime()
+	img.atime.Store(tick)
 
 	return img
 }
@@ -161,8 +292,9 @@ func (i *Image) Recycle() {
 	i.original = nil
 	i.bounds = image.Rectangle{}
 	i.originGeom = nil
-	clear(i.subImageCache)
+	i.subImageCache = nil
 	i.subImageGCLastTick = 0
+	i.inSubImageCacheRegistry = false
 	i.atime.Store(0)
 	i.pending = nil
 	i.hasPending.Store(false)
