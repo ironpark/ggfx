@@ -1055,4 +1055,70 @@ func TestMidChunkRollbackReuploadsGeometry(t *testing.T) {
 			t.Errorf("re-uploaded without remaining draws: SetVertices=%d SetQuadInstances=%d, want 1/1", svCalls, sqCalls)
 		}
 	})
+
+	t.Run("re-upload SetQuadInstances rollback marks trianglesErr", func(t *testing.T) {
+		h := newFaultHarness(t, false)
+		drv := newTransactionalGeometryDriver(h.driver, true)
+		src := NewImage(4, 4, nil, "src")
+		pageAfter := NewImage(8, 8, nil, "pageAfter")
+		quadDstAfter := NewImage(8, 8, nil, "quadDstAfter")
+		disposable := NewImage(4, 4, nil, "disposable")
+		trigger := NewImage(2, 2, nil, "trigger")
+		sh := NewShader(faultHarnessShaderIR(), "sh")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		drv.geomMu.Lock()
+		drv.setQuadsHook = func(call int, _ []graphics.QuadInstance) error {
+			if call == 2 {
+				// Simulate transactional rollback during SetQuadInstances after SetVertices
+				// succeeded: driver discards uploaded vertices too.
+				drv.markGeometryLost()
+				return batchRolledBackError{}
+			}
+			return nil
+		}
+		drv.geomMu.Unlock()
+		h.driver.setHooks(faultHooks{
+			WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+				if img.width == 2 {
+					drv.markGeometryLost()
+					return batchRolledBackError{}
+				}
+				return nil
+			},
+		})
+
+		trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 1), image.Rect(0, 0, 2, 2))
+		trigger.flushBufferedWritePixels()
+		copyQuad(pageAfter, src, image.Rect(0, 0, 4, 4), sh)
+		quadDstAfter.DrawQuads([graphics.ShaderSrcImageCount]*Image{}, make([]graphics.QuadInstance, 2), graphicsdriver.BlendSourceOver, image.Rect(0, 0, 8, 8), [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		disposable.Dispose()
+
+		err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate)
+		h.driver.setHooks(faultHooks{})
+		if !errors.Is(err, batchRolledBackError{}) {
+			t.Fatalf("flush err = %v, want %v", err, batchRolledBackError{})
+		}
+		if errors.Is(err, errVerticesLost) || errors.Is(err, errQuadsLost) {
+			t.Fatalf("flush suffered cascading lost-geometry error after SetQuadInstances rollback: %v", err)
+		}
+		if !pageAfter.IsInvalidated() {
+			t.Error("pageAfter was not invalidated when SetQuadInstances rollback invalidated vertices")
+		}
+		if draws := drv.takeDraws(); len(draws) != 0 {
+			t.Errorf("draws after SetQuadInstances rollback = %v, want none (both triangles and quads skipped)", draws)
+		}
+		drv.geomMu.Lock()
+		svCalls := len(drv.uploadedVertices)
+		sqCalls := len(drv.uploadedQuads)
+		drv.geomMu.Unlock()
+		if svCalls != 2 || sqCalls != 2 {
+			t.Errorf("upload counts = (%d, %d), want (2, 2)", svCalls, sqCalls)
+		}
+		if disposable.state != proxyDisposed {
+			t.Errorf("disposable state = %v, want proxyDisposed (non-draw commands still run)", disposable.state)
+		}
+	})
 }

@@ -124,8 +124,8 @@ struct ContigMixed {
 }
 struct NonContigMixed {
 	f: f32,
-	v: vec2f,
 	s: i32,
+	v: vec3f,
 	u: u32,
 }
 struct Uniforms {
@@ -142,7 +142,7 @@ fn fragment(v: Vertex) -> vec4f {
 	let m = u.mat3 * vec3f(1.0);
 	return u.contig_f + vec4f(m, 0.0) + vec4f(u.contig_i) + vec4f(u.contig_u) +
 		vec4f(u.cmixed.f, f32(u.cmixed.s), f32(u.cmixed.u), u.cmixed.g) +
-		vec4f(u.nmixed.f, u.nmixed.v, f32(u.nmixed.s) + f32(u.nmixed.u));
+		vec4f(u.nmixed.f, u.nmixed.v.xy, f32(u.nmixed.s) + f32(u.nmixed.u) + u.nmixed.v.z);
 }
 `))
 	if err != nil {
@@ -256,9 +256,9 @@ fn fragment(v: Vertex) -> vec4f {
 			t.Errorf("uint32 -> ContigMixed: got %x, want %x", got, want)
 		}
 
-		// NonContigMixed: [Float, Float, Float, Sint, Uint]
-		prog.PutUniformSlice(block, "nmixed", []int{1, -2, 3, -4, 5})
-		if got, want := readSlots(block, "nmixed"), []uint32{f(1), f(-2), f(3), i32bits(-4), 5}; !slices.Equal(got, want) {
+		// NonContigMixed: [Float, Sint, Float, Float, Float, Uint]
+		prog.PutUniformSlice(block, "nmixed", []int{1, -2, 3, -4, 5, 6})
+		if got, want := readSlots(block, "nmixed"), []uint32{f(1), i32bits(-2), f(3), f(-4), f(5), 6}; !slices.Equal(got, want) {
 			t.Errorf("int -> NonContigMixed: got %x, want %x", got, want)
 		}
 	})
@@ -284,7 +284,7 @@ fn fragment(v: Vertex) -> vec4f {
 				prog.PutUniformSlice(block, "cmixed", []float32{1, 2, 3, 4})
 			}},
 			{"float64_on_noncontig_mixed", "a float was given for an integer uniform", func() {
-				prog.PutUniformSlice(block, "nmixed", []float64{1, 2, 3, 4, 5})
+				prog.PutUniformSlice(block, "nmixed", []float64{1, 2, 3, 4, 5, 6})
 			}},
 			{"length_mismatch", "unexpected uniform value length", func() {
 				prog.PutUniformSlice(block, "contig_f", []float32{1, 2, 3})

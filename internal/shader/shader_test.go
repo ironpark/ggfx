@@ -757,7 +757,7 @@ struct Inner { a: f32, b: f32 }
 struct U { inner: Inner }
 @group(1) @binding(0) var<uniform> u: U;
 fn fragment(v: Vertex) -> vec4f { return vec4f(u.inner.a); }`,
-			want: "at least 16 bytes",
+			want: "multiple of 16",
 		},
 		{
 			name: "non_final_nested_struct_span_not_16_even_with_align",
@@ -766,6 +766,34 @@ struct Inner { a: f32, b: f32 }
 struct U { inner: Inner, @align(16) after: f32 }
 @group(1) @binding(0) var<uniform> u: U;
 fn fragment(v: Vertex) -> vec4f { return vec4f(u.inner.a + u.after); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "nested_struct_non16_span_as_final_member",
+			src: `
+struct Inner { gain: f32, offset: vec2f, flags: u32 }
+struct U { head: vec4f, inner: Inner }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return u.head * u.inner.gain + vec4f(u.inner.offset, f32(u.inner.flags), 1.0); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "two_level_nested_struct_non16_final_member",
+			src: `
+struct Inner { gain: f32, offset: vec2f, flags: u32 }
+struct Mid { head: vec4f, inner: Inner }
+struct Outer { mid: Mid, after: f32 }
+@group(1) @binding(0) var<uniform> u: Outer;
+fn fragment(v: Vertex) -> vec4f { return u.mid.head * u.mid.inner.gain + vec4f(u.mid.inner.offset, f32(u.mid.inner.flags), u.after); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "array_of_struct_with_non16_final_nested_struct",
+			src: `
+struct Inner { gain: f32, offset: vec2f, flags: u32 }
+struct Mid { head: vec4f, inner: Inner }
+@group(1) @binding(0) var<uniform> arr: array<Mid, 2>;
+fn fragment(v: Vertex) -> vec4f { return arr[0].head * arr[1].inner.gain + vec4f(arr[0].inner.offset, f32(arr[1].inner.flags), 1.0); }`,
 			want: "multiple of 16",
 		},
 		{
@@ -942,17 +970,17 @@ fn fragment(v: Vertex) -> vec4f { return u.inner.a * (u.inner.b + u.after); }`,
 			},
 		},
 		{
-			name: "nested_struct_non16_span_as_final_member",
+			name: "nested_struct_16byte_span_as_final_member",
 			src: `
-struct Inner { gain: f32, offset: vec2f, flags: u32 }
+struct Inner { gain: f32, flags: u32, offset: vec2f }
 struct U { head: vec4f, inner: Inner }
 @group(1) @binding(0) var<uniform> u: U;
 fn fragment(v: Vertex) -> vec4f { return u.head * u.inner.gain + vec4f(u.inner.offset, f32(u.inner.flags), 1.0); }`,
-			// head@0..16, inner@16..40 (Span=24), U.Span=48 (48-16=32 >= roundUp(16,24)=32) -> 12 dwords.
-			wantDwords: 12,
+			// head@0..16, inner@16..32 (Span=16), U.Span=32 -> 8 dwords.
+			wantDwords: 8,
 			wantSlots: map[string][]int{
 				"head":  {0, 1, 2, 3},
-				"inner": {4, 6, 7, 8},
+				"inner": {4, 5, 6, 7},
 			},
 		},
 		{
@@ -1001,10 +1029,13 @@ fn fragment(v: Vertex) -> vec4f {
 				if len(fs.Code) == 0 {
 					t.Errorf("FragmentStage(%v) returned empty code", target)
 				}
-				// Verify HLSL does not emit bogus inter-member _pad between 32-byte Inner and after.
-				if tc.name == "nested_struct_16byte_span_with_following_member" && target.Language == graphicsdriver.ShaderLanguageHLSL {
-					if strings.Contains(string(fs.Code), "_pad1_") {
+				// Verify HLSL does not emit bogus inter-member _pad or _end_pad after 16B-aligned nested structs.
+				if target.Language == graphicsdriver.ShaderLanguageHLSL {
+					if tc.name == "nested_struct_16byte_span_with_following_member" && strings.Contains(string(fs.Code), "_pad1_") {
 						t.Errorf("HLSL unexpectedly emitted inter-member _pad after 32-byte nested struct:\n%s", fs.Code)
+					}
+					if tc.name == "nested_struct_16byte_span_as_final_member" && strings.Contains(string(fs.Code), "_end_pad_") {
+						t.Errorf("HLSL unexpectedly emitted _end_pad_ after 16-byte final nested struct:\n%s", fs.Code)
 					}
 				}
 			}

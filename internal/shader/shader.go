@@ -685,6 +685,14 @@ func (c *uniformTypeChecker) measure(t ir.TypeHandle, depth int) (uniformTypeMet
 					if mem.Offset%16 != 0 {
 						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q at offset %d must be 16-byte aligned", mem.Name, mem.Offset)
 					}
+					// Naga's HLSL writer sizes struct members by inner.Span and emits int _pad /
+					// _end_pad fields when spacing or enclosing Span exceeds offset + inner.Span;
+					// in HLSL cbuffers a nested struct already ends on a 16-byte register
+					// boundary, so a non-16-byte-multiple Span causes _pad / _end_pad to inflate
+					// the enclosing struct in HLSL compared to WGSL/GLSL/MSL/SPIR-V.
+					if child.size%16 != 0 {
+						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q has size %d; must be a multiple of 16 bytes", mem.Name, child.size)
+					}
 					minSpacing, ok := roundUpChecked(16, child.size)
 					if !ok {
 						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q size exceeds maximum size of %d bytes", mem.Name, c.maxBytes)
@@ -692,13 +700,6 @@ func (c *uniformTypeChecker) measure(t ir.TypeHandle, depth int) (uniformTypeMet
 					var nextOffset uint64
 					if i+1 < len(inner.Members) {
 						nextOffset = uint64(inner.Members[i+1].Offset)
-						// Naga's HLSL writer sizes struct members by inner.Span and emits int _pad
-						// fields when nextOffset > offset + Span; in HLSL cbuffers the member after
-						// a struct already starts on a new 16-byte register, so those _pad fields
-						// would shift subsequent members.
-						if child.size%16 != 0 {
-							return uniformTypeMetrics{}, fmt.Errorf("shader: non-final uniform struct member %q has size %d; must be a multiple of 16 bytes", mem.Name, child.size)
-						}
 					} else {
 						nextOffset = uint64(inner.Span)
 					}
@@ -773,8 +774,8 @@ func (c *uniformTypeChecker) measure(t ir.TypeHandle, depth int) (uniformTypeMet
 }
 
 // validateModuleTypes bounds every constant-sized aggregate in the compacted module (private
-// globals, function locals, arguments, return values, constants, overrides, and zero/composite
-// expressions) against lim.maxAggregateBytes / lim.maxAggregateElements individually and
+// globals, function locals, arguments, return values, constants, and zero/composite expressions)
+// against lim.maxAggregateBytes / lim.maxAggregateElements individually and
 // lim.maxModuleAggregateBytes / lim.maxModuleAggregateElements in total.
 func (p *Program) validateModuleTypes(lim compileLimits) error {
 	checker := uniformTypeChecker{
@@ -835,11 +836,6 @@ func (p *Program) validateModuleTypes(lim compileLimits) error {
 	}
 	for i := range p.Module.Constants {
 		if err := account(p.Module.Constants[i].Type); err != nil {
-			return err
-		}
-	}
-	for i := range p.Module.Overrides {
-		if err := account(p.Module.Overrides[i].Ty); err != nil {
 			return err
 		}
 	}

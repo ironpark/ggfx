@@ -1250,6 +1250,12 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 									batchFailed = true
 									return joinErrs(cmdErrs)
 								}
+								// If SetQuadInstances triggered a transactional rollback after
+								// SetVertices succeeded, the uploaded vertices were lost with the
+								// rolled-back batch too.
+								if needVertices && trianglesErr == nil && q.settleRollback(nil, false, reErr) {
+									trianglesErr = reErr
+								}
 							}
 						}
 					}
