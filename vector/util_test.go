@@ -539,3 +539,105 @@ func TestAntiAliasUtilGuardsAndThickStrokes(t *testing.T) {
 		}
 	})
 }
+
+func TestNonAACircleAccuracySmallAndLarge(t *testing.T) {
+	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+
+	t.Run("small circle fill and stroke", func(t *testing.T) {
+		const (
+			cx = 32.0
+			cy = 32.0
+			r  = 20.0
+			sw = 6.0
+		)
+		fillDst := ggfx.NewImage(64, 64)
+		defer fillDst.Deallocate()
+		vector.FillCircle(fillDst, cx, cy, r, color.White, false)
+
+		strokeDst := ggfx.NewImage(64, 64)
+		defer strokeDst.Deallocate()
+		vector.StrokeCircle(strokeDst, cx, cy, r, sw, color.White, false)
+
+		if got := fillDst.At(32, 32).(color.RGBA); got != white {
+			t.Errorf("small FillCircle center = %v, want %v", got, white)
+		}
+		if got := strokeDst.At(32, 32).(color.RGBA); got != (color.RGBA{}) {
+			t.Errorf("small StrokeCircle center = %v, want empty", got)
+		}
+
+		for deg := 0; deg < 360; deg += 15 {
+			rad := float64(deg) * math.Pi / 180
+			cos, sin := math.Cos(rad), math.Sin(rad)
+
+			// FillCircle: inside at r-2, outside at r+2.
+			inX, inY := int(math.Floor(cx+(r-2)*cos)), int(math.Floor(cy+(r-2)*sin))
+			if got := fillDst.At(inX, inY).(color.RGBA); got != white {
+				t.Errorf("small FillCircle deg=%d interior (%d,%d) = %v, want %v", deg, inX, inY, got, white)
+			}
+			outX, outY := int(math.Floor(cx+(r+2)*cos)), int(math.Floor(cy+(r+2)*sin))
+			if got := fillDst.At(outX, outY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("small FillCircle deg=%d exterior (%d,%d) = %v, want empty", deg, outX, outY, got)
+			}
+
+			// StrokeCircle: ring at r, empty inside at r-sw/2-2, empty outside at r+sw/2+2.
+			ringX, ringY := int(math.Floor(cx+r*cos)), int(math.Floor(cy+r*sin))
+			if got := strokeDst.At(ringX, ringY).(color.RGBA); got != white {
+				t.Errorf("small StrokeCircle deg=%d ring (%d,%d) = %v, want %v", deg, ringX, ringY, got, white)
+			}
+			holeX, holeY := int(math.Floor(cx+(r-sw/2-2)*cos)), int(math.Floor(cy+(r-sw/2-2)*sin))
+			if got := strokeDst.At(holeX, holeY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("small StrokeCircle deg=%d hole (%d,%d) = %v, want empty", deg, holeX, holeY, got)
+			}
+			extX, extY := int(math.Floor(cx+(r+sw/2+2)*cos)), int(math.Floor(cy+(r+sw/2+2)*sin))
+			if got := strokeDst.At(extX, extY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("small StrokeCircle deg=%d exterior (%d,%d) = %v, want empty", deg, extX, extY, got)
+			}
+		}
+	})
+
+	t.Run("large circle r=5000 (8192 vertices) boundary accuracy across all octants", func(t *testing.T) {
+		const (
+			r  = 5000.0
+			sw = 10.0
+		)
+		if got := vector.CircleVertexCount(r); got != 8192 {
+			t.Fatalf("CircleVertexCount(%v) = %d, want 8192", r, got)
+		}
+
+		// Position the r=5000 circle so each octant boundary point lands at (32, 32) on a 64x64 image,
+		// verifying incremental rotation and periodic re-anchoring do not drift across 8192 vertices.
+		for oct := range 8 {
+			theta := float64(oct) * math.Pi / 4
+			cos, sin := math.Cos(theta), math.Sin(theta)
+			cx := float32(32.5 - r*cos)
+			cy := float32(32.5 - r*sin)
+
+			fillDst := ggfx.NewImage(64, 64)
+			vector.FillCircle(fillDst, cx, cy, r, color.White, false)
+			inX, inY := int(math.Floor(32.5-4*cos)), int(math.Floor(32.5-4*sin))
+			outX, outY := int(math.Floor(32.5+4*cos)), int(math.Floor(32.5+4*sin))
+			if got := fillDst.At(inX, inY).(color.RGBA); got != white {
+				t.Errorf("large FillCircle oct=%d interior (%d,%d) = %v, want %v", oct, inX, inY, got, white)
+			}
+			if got := fillDst.At(outX, outY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("large FillCircle oct=%d exterior (%d,%d) = %v, want empty", oct, outX, outY, got)
+			}
+			fillDst.Deallocate()
+
+			strokeDst := ggfx.NewImage(64, 64)
+			vector.StrokeCircle(strokeDst, cx, cy, r, sw, color.White, false)
+			if got := strokeDst.At(32, 32).(color.RGBA); got != white {
+				t.Errorf("large StrokeCircle oct=%d ring (32,32) = %v, want %v", oct, got, white)
+			}
+			holeX, holeY := int(math.Floor(32.5-9*cos)), int(math.Floor(32.5-9*sin))
+			extX, extY := int(math.Floor(32.5+9*cos)), int(math.Floor(32.5+9*sin))
+			if got := strokeDst.At(holeX, holeY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("large StrokeCircle oct=%d hole (%d,%d) = %v, want empty", oct, holeX, holeY, got)
+			}
+			if got := strokeDst.At(extX, extY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("large StrokeCircle oct=%d exterior (%d,%d) = %v, want empty", oct, extX, extY, got)
+			}
+			strokeDst.Deallocate()
+		}
+	})
+}

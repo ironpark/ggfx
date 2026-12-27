@@ -1585,3 +1585,138 @@ func TestDoubleClose(t *testing.T) {
 		t.Errorf("empty sub-path ops changed after duplicate Close():\ngot:\n%s\nwant:\n%s", got, emptyOps)
 	}
 }
+
+func TestCubicToAccuracyAndEdgeCases(t *testing.T) {
+	t.Run("S-curve accuracy and bounds", func(t *testing.T) {
+		var p vector.Path
+		p.MoveTo(0, 0)
+		p.CubicTo(0, 100, 100, -100, 100, 0)
+
+		// Exact Y extrema of 300*t*(1-t)*(1-2t) are ±50/sqrt(3) ≈ ±28.8675.
+		if got, want := p.Bounds(), image.Rect(0, -29, 100, 29); got != want {
+			t.Errorf("S-curve Bounds = %v, want %v", got, want)
+		}
+		if pos, ok := vector.CurrentPosition(&p); !ok || pos != (vector.Point{100, 0}) {
+			t.Errorf("S-curve end position = %v (ok=%t), want (100, 0)", pos, ok)
+		}
+	})
+
+	t.Run("exact quadratic cubic emits single QuadTo", func(t *testing.T) {
+		var p vector.Path
+		p.MoveTo(0, 0)
+		p.CubicTo(20, 40, 40, 40, 60, 0)
+
+		want := "MoveTo(0, 0)\nQuadTo(30, 60, 60, 0)\n"
+		if got := vector.PathOperationsString(&p); got != want {
+			t.Errorf("exact quadratic CubicTo ops:\ngot:\n%s\nwant:\n%s", got, want)
+		}
+	})
+
+	t.Run("cubic circle rendering accuracy", func(t *testing.T) {
+		const (
+			cx = 64.0
+			cy = 64.0
+			r  = 40.0
+		)
+		k := float32(4.0 / 3.0 * math.Tan(math.Pi/8) * r)
+		var p vector.Path
+		p.MoveTo(cx+r, cy)
+		p.CubicTo(cx+r, cy+k, cx+k, cy+r, cx, cy+r)
+		p.CubicTo(cx-k, cy+r, cx-r, cy+k, cx-r, cy)
+		p.CubicTo(cx-r, cy-k, cx-k, cy-r, cx, cy-r)
+		p.CubicTo(cx+k, cy-r, cx+r, cy-k, cx+r, cy)
+		p.Close()
+
+		dst := ggfx.NewImage(128, 128)
+		defer dst.Deallocate()
+		vector.FillPath(dst, &p, nil, nil)
+
+		white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+		for deg := 0; deg < 360; deg += 15 {
+			rad := float64(deg) * math.Pi / 180
+			inX := int(math.Floor(cx + (r-2)*math.Cos(rad)))
+			inY := int(math.Floor(cy + (r-2)*math.Sin(rad)))
+			if got := dst.At(inX, inY).(color.RGBA); got != white {
+				t.Errorf("deg=%d interior (%d,%d) = %v, want %v", deg, inX, inY, got, white)
+			}
+			outX := int(math.Floor(cx + (r+2)*math.Cos(rad)))
+			outY := int(math.Floor(cy + (r+2)*math.Sin(rad)))
+			if got := dst.At(outX, outY).(color.RGBA); got != (color.RGBA{}) {
+				t.Errorf("deg=%d exterior (%d,%d) = %v, want empty", deg, outX, outY, got)
+			}
+		}
+	})
+
+	t.Run("large coordinates near float32 overflow stay finite", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			p0      [2]float32
+			p1      [2]float32
+			p2      [2]float32
+			p3      [2]float32
+			wantEnd vector.Point
+		}{
+			{
+				name:    "opposite signs spanning > MaxFloat32",
+				p0:      [2]float32{3e38, 0},
+				p1:      [2]float32{3e38, 3e38},
+				p2:      [2]float32{-3e38, 3e38},
+				p3:      [2]float32{-3e38, 0},
+				wantEnd: vector.Point{X: -3e38, Y: 0},
+			},
+			{
+				name:    "same sign near MaxFloat32",
+				p0:      [2]float32{2e38, 2e38},
+				p1:      [2]float32{2e38, 3e38},
+				p2:      [2]float32{3e38, 3e38},
+				p3:      [2]float32{3e38, 2e38},
+				wantEnd: vector.Point{X: 3e38, Y: 2e38},
+			},
+			{
+				name:    "exact quadratic whose midpoint m overflows float32 splits into finite halves",
+				p0:      [2]float32{-3e38, 0},
+				p1:      [2]float32{3e38, 0},
+				p2:      [2]float32{3e38, 0},
+				p3:      [2]float32{-3e38, 0},
+				wantEnd: vector.Point{X: -3e38, Y: 0},
+			},
+		}
+		for _, tc := range cases {
+			var p vector.Path
+			p.MoveTo(tc.p0[0], tc.p0[1])
+			p.CubicTo(tc.p1[0], tc.p1[1], tc.p2[0], tc.p2[1], tc.p3[0], tc.p3[1])
+
+			ops := vector.PathOperationsString(&p)
+			if !strings.Contains(ops, "QuadTo") || strings.Contains(ops, "NaN") || strings.Contains(ops, "Inf") {
+				t.Errorf("%s: expected finite QuadTo ops, got:\n%s", tc.name, ops)
+			}
+			if pos, ok := vector.CurrentPosition(&p); !ok || pos != tc.wantEnd {
+				t.Errorf("%s: end position = %v (ok=%t), want %v", tc.name, pos, ok, tc.wantEnd)
+			}
+			if b := p.Bounds(); b == (image.Rectangle{}) {
+				t.Errorf("%s: expected non-zero bounds, got empty", tc.name)
+			}
+		}
+	})
+
+	t.Run("non-finite control points terminate", func(t *testing.T) {
+		nan := float32(math.NaN())
+		posInf := float32(math.Inf(1))
+		negInf := float32(math.Inf(-1))
+		for _, bad := range []float32{nan, posInf, negInf} {
+			for _, pts := range [][8]float32{
+				{bad, 0, 10, 20, 30, 40, 50, 0},
+				{0, 0, bad, 20, 30, 40, 50, 0},
+				{0, 0, 10, 20, bad, 40, 50, 0},
+				{0, 0, 10, 20, 30, 40, bad, 0},
+			} {
+				var p vector.Path
+				p.MoveTo(pts[0], pts[1])
+				p.CubicTo(pts[2], pts[3], pts[4], pts[5], pts[6], pts[7])
+				if b := p.Bounds(); b != (image.Rectangle{}) {
+					t.Errorf("non-finite CubicTo(%v) bounds = %v, want empty", pts, b)
+				}
+			}
+		}
+	})
+}

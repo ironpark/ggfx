@@ -293,84 +293,70 @@ func (p *Path) CubicTo(x1, y1, x2, y2, x3, y3 float32) {
 	maxX := max(cur.x, x1, x2, x3)
 	minY := min(cur.y, y1, y2, y3)
 	maxY := max(cur.y, y1, y2, y3)
-	allowance := max(maxX-minX, maxY-minY) / 1024
-	p.cubicTo(x1, y1, x2, y2, x3, y3, 0, allowance)
+	allowance := max(float64(maxX)-float64(minX), float64(maxY)-float64(minY)) / 1024
+	p.cubicTo(cur, point{x: x1, y: y1}, point{x: x2, y: y2}, point{x: x3, y: y3}, 0, allowance)
 }
 
-func (p *Path) cubicTo(x1, y1, x2, y2, x3, y3 float32, level int, allowance float32) {
-	cur, ok := p.currentPosition()
-	if !ok {
-		cur = point{x: x1, y: y1}
-	}
-
+func (p *Path) cubicTo(p0, p1, p2, p3 point, level int, allowance float64) {
 	// Approximate a cubic Bézier curve to a quadratic Bézier curve.
 	// Assume that P0, P1, P2, and P3 are the control points of the cubic Bézier curve C.
 	// mid is the middle control point of the quadratic Bézier curve Q.
 	// mid equals to 2 * Q(0.5) - (1/2)*(P0 + P3).
-	// If Q(0.5) = C(0.5) = (1/8)*(P0 + 3*P1 + 3*P2 + P3), mid will be (1/4)*(-P0 + 3*P1 + 3*P2 + -P3).
-	p0 := cur
-	p1 := point{x: x1, y: y1}
-	p2 := point{x: x2, y: y2}
-	p3 := point{x: x3, y: y3}
+	// If Q(0.5) = C(0.5) = (1/8)*(P0 + 3*P1 + 3*P2 + P3), mid will be (1/4)*(-P0 + 3*P1 + 3*P2 - P3).
 	m := point{
-		x: -0.25*p0.x + 0.75*p1.x + 0.75*p2.x - 0.25*p3.x,
-		y: -0.25*p0.y + 0.75*p1.y + 0.75*p2.y - 0.25*p3.y,
+		x: float32(-0.25*float64(p0.x) + 0.75*float64(p1.x) + 0.75*float64(p2.x) - 0.25*float64(p3.x)),
+		y: float32(-0.25*float64(p0.y) + 0.75*float64(p1.y) + 0.75*float64(p2.y) - 0.25*float64(p3.y)),
 	}
-	if level > 5 || isQuadraticCloseEnoughToCubic(p0, p3, m, p1, p2, allowance) {
+
+	// If any of the points is not a regular float32, do not call this function recursively.
+	if !isRegularPoint(p0) || !isRegularPoint(p1) || !isRegularPoint(p2) || !isRegularPoint(p3) {
 		p.QuadTo(m.x, m.y, p3.x, p3.y)
 		return
 	}
 
-	// If any of the points is not a regular float32, do not call this function recursively.
-	if !isRegularF32(cur.x) || !isRegularF32(cur.y) || !isRegularF32(x1) || !isRegularF32(y1) || !isRegularF32(x2) || !isRegularF32(y2) || !isRegularF32(x3) || !isRegularF32(y3) {
+	if level > 5 {
+		p.QuadTo(m.x, m.y, p3.x, p3.y)
+		return
+	}
+
+	// For Q(0.5) = C(0.5), the error at t = 0.25 and t = 0.75 is exactly
+	// |C(t) - Q(t)| = (3/64) * |P3 - 3*P2 + 3*P1 - P0|.
+	dx := float64(p3.x) - 3*float64(p2.x) + 3*float64(p1.x) - float64(p0.x)
+	dy := float64(p3.y) - 3*float64(p2.y) + 3*float64(p1.y) - float64(p0.y)
+	limit := (64.0 / 3.0) * allowance
+	if isRegularPoint(m) && dx*dx+dy*dy <= limit*limit {
 		p.QuadTo(m.x, m.y, p3.x, p3.y)
 		return
 	}
 
 	// Split the cubic Bézier curve into two by De Casteljau's algorithm.
+	// Divide by 2 before adding so that midpoint computation cannot overflow float32.
 	p01 := point{
-		x: (p0.x + p1.x) / 2,
-		y: (p0.y + p1.y) / 2,
+		x: p0.x/2 + p1.x/2,
+		y: p0.y/2 + p1.y/2,
 	}
 	p12 := point{
-		x: (p1.x + p2.x) / 2,
-		y: (p1.y + p2.y) / 2,
+		x: p1.x/2 + p2.x/2,
+		y: p1.y/2 + p2.y/2,
 	}
 	p23 := point{
-		x: (p2.x + p3.x) / 2,
-		y: (p2.y + p3.y) / 2,
+		x: p2.x/2 + p3.x/2,
+		y: p2.y/2 + p3.y/2,
 	}
 	p012 := point{
-		x: (p01.x + p12.x) / 2,
-		y: (p01.y + p12.y) / 2,
+		x: p01.x/2 + p12.x/2,
+		y: p01.y/2 + p12.y/2,
 	}
 	p123 := point{
-		x: (p12.x + p23.x) / 2,
-		y: (p12.y + p23.y) / 2,
+		x: p12.x/2 + p23.x/2,
+		y: p12.y/2 + p23.y/2,
 	}
 	p0123 := point{
-		x: (p012.x + p123.x) / 2,
-		y: (p012.y + p123.y) / 2,
+		x: p012.x/2 + p123.x/2,
+		y: p012.y/2 + p123.y/2,
 	}
-	p.cubicTo(p01.x, p01.y, p012.x, p012.y, p0123.x, p0123.y, level+1, allowance)
-	p.cubicTo(p123.x, p123.y, p23.x, p23.y, p3.x, p3.y, level+1, allowance)
-}
-
-func isQuadraticCloseEnoughToCubic(start, end, qc1, cc1, cc2 point, allowance float32) bool {
-	for _, t := range []float32{0.25, 0.75} {
-		q := point{
-			x: (1-t)*(1-t)*start.x + 2*(1-t)*t*qc1.x + t*t*end.x,
-			y: (1-t)*(1-t)*start.y + 2*(1-t)*t*qc1.y + t*t*end.y,
-		}
-		c := point{
-			x: (1-t)*(1-t)*(1-t)*start.x + 3*(1-t)*(1-t)*t*cc1.x + 3*(1-t)*t*t*cc2.x + t*t*t*end.x,
-			y: (1-t)*(1-t)*(1-t)*start.y + 3*(1-t)*(1-t)*t*cc1.y + 3*(1-t)*t*t*cc2.y + t*t*t*end.y,
-		}
-		if !arePointsInRange(q, c, 0, allowance) {
-			return false
-		}
-	}
-	return true
+	p.cubicTo(p0, p01, p012, p0123, level+1, allowance)
+	p.cubicTo(p0123, p123, p23, p3, level+1, allowance)
 }
 
 func arePointsInRange(p0, p1 point, allowanceMin, allowanceMax float32) bool {

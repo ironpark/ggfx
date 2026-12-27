@@ -26,15 +26,15 @@ import (
 type atlasRegion struct {
 	pathIndex   int
 	imageIndex  int
+	size        image.Point
 	imageBounds image.Rectangle
 }
 
 type atlas struct {
 	// atlasRegions are in the order they are laid out in, so the regions of an atlas image are
 	// consecutive.
-	atlasRegions                []atlasRegion
-	pathIndexToAtlasRegionIndex []int
-	atlasSizes                  []image.Point
+	atlasRegions []atlasRegion
+	atlasSizes   []image.Point
 
 	// atlasImages are the atlas images the current paths are on: images[:len(atlasImages)].
 	atlasImages []*ggfx.Image
@@ -139,37 +139,37 @@ func setRenderingBounds(visBounds, rbs []image.Rectangle, contained []bool, dstB
 // transient, which get no region. slots may be nil, for all paths on the atlas.
 func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectangle, antialias []bool, slots []stencilSlot) {
 	// Reset the members.
-	a.atlasRegions = slices.Delete(a.atlasRegions, 0, len(a.atlasRegions))
-	a.pathIndexToAtlasRegionIndex = a.pathIndexToAtlasRegionIndex[:0]
-	a.atlasSizes = slices.Delete(a.atlasSizes, 0, len(a.atlasSizes))
+	a.atlasRegions = a.atlasRegions[:0]
+	a.atlasSizes = a.atlasSizes[:0]
 
-	n := len(rbs)
-	size := func(i int) image.Point {
+	var hasAA bool
+	for i := range rbs {
 		if slots != nil && !slots[i].transient {
-			return image.Point{}
+			continue
 		}
 		s := rbs[i].Size()
+		if s.X <= 0 || s.Y <= 0 {
+			continue
+		}
 		// An additional image for antialiasing must be on the same atlas,
 		// so extend the width and use it as a sub image.
 		if antialias != nil && antialias[i] {
 			s.X *= 2
+			hasAA = true
 		}
-		return s
-	}
-	var found, hasAA bool
-	for i := range n {
 		a.atlasRegions = append(a.atlasRegions, atlasRegion{
 			pathIndex: i,
+			size:      s,
 		})
-		if s := size(i); s.X > 0 && s.Y > 0 {
-			found = true
-			if antialias != nil && antialias[i] {
-				hasAA = true
-			}
-		}
 	}
 
 	limit := maxStencilImageSize()
+	if len(a.atlasRegions) == 0 {
+		// No image is needed, but the images kept still age.
+		a.ensureImages(now, 0, limit)
+		return
+	}
+
 	w, h := roundUp16(dstBounds.Dx()), roundUp16(dstBounds.Dy())
 	// For antialiasing, doubled regions in the X direction are used.
 	if hasAA {
@@ -178,28 +178,15 @@ func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectang
 	// Use 2^n - 1, as a region in internal/atlas has 1px padding, capped by the device limit.
 	maxImageSize := min(limit, max(defaultMaxStencilImageSize, w, h))
 
-	if !found {
-		// No image is needed, but the images kept still age.
-		a.ensureImages(now, 0, limit)
-		return
-	}
-
 	slices.SortFunc(a.atlasRegions, func(ra, rb atlasRegion) int {
-		ba := size(ra.pathIndex)
-		bb := size(rb.pathIndex)
-		if ba.Y != bb.Y {
-			return bb.Y - ba.Y
+		if ra.size.Y != rb.size.Y {
+			return rb.size.Y - ra.size.Y
 		}
-		if ba.X != bb.X {
-			return ba.X - bb.X
+		if ra.size.X != rb.size.X {
+			return ra.size.X - rb.size.X
 		}
 		return ra.pathIndex - rb.pathIndex
 	})
-
-	a.pathIndexToAtlasRegionIndex = slices.Grow(a.pathIndexToAtlasRegionIndex[:0], n)[:n]
-	for i, r := range a.atlasRegions {
-		a.pathIndexToAtlasRegionIndex[r.pathIndex] = i
-	}
 
 	// Pack the regions into an atlas with a very simple algorithm:
 	// Order the regions by height and then place them in a row.
@@ -212,7 +199,7 @@ func (a *atlas) layout(now int64, dstBounds image.Rectangle, rbs []image.Rectang
 		var currentPosition image.Point
 		for i := range a.atlasRegions {
 			// TODO: What if s already exceeds maxImageSize (#3357)?
-			s := size(a.atlasRegions[i].pathIndex)
+			s := a.atlasRegions[i].size
 			if i == 0 {
 				currentRowHeight = s.Y
 			} else if currentPosition.X+s.X > maxImageSize {
@@ -317,7 +304,6 @@ func (a *atlas) expire(now int64) {
 	a.atlasImages = a.atlasImages[:0]
 	if len(a.images) == 0 {
 		a.atlasRegions = nil
-		a.pathIndexToAtlasRegionIndex = nil
 		a.atlasSizes = nil
 		a.atlasImages = nil
 		a.images = nil
@@ -358,17 +344,4 @@ func (a *atlas) dispose() {
 	a.atlasImages = a.atlasImages[:0]
 	a.sizePeaks = a.sizePeaks[:0]
 	a.bytes.Store(0)
-}
-
-// regionAt returns the atlas image of path i and its region on it, which holds its stencil buffers.
-// ok is false if the path has no region.
-func (a *atlas) regionAt(i int) (img *ggfx.Image, region image.Rectangle, ok bool) {
-	if i >= len(a.pathIndexToAtlasRegionIndex) {
-		return nil, image.Rectangle{}, false
-	}
-	ar := a.atlasRegions[a.pathIndexToAtlasRegionIndex[i]]
-	if ar.imageBounds.Empty() {
-		return nil, image.Rectangle{}, false
-	}
-	return a.atlasImages[ar.imageIndex], ar.imageBounds, true
 }

@@ -615,3 +615,264 @@ func TestStencilCacheTrailingEmptySubPathHitsCache(t *testing.T) {
 		t.Errorf("path with trailing MoveTo: got %d draw calls and %d switches, want 1 and 0 (cache hit)", d, s)
 	}
 }
+
+// TestDeferredStrokeStencilCache verifies that steady-state repeated and whole-pixel-translated
+// StrokePath calls skip AddStroke tessellation completely (0 tessellations, 1 draw call, 0 render
+// target switches), match uncached and redrawn pixels, distinguish closed vs open and differing
+// StrokeOptions, canonicalize unused MiterLimit, never collide with FillPath keys, and keep exact
+// cover-quad bounds under BlendCopy/BlendClear.
+func TestDeferredStrokeStencilCache(t *testing.T) {
+	const w, h = 240, 220
+
+	buildCases := func(dx, dy float32) []struct {
+		name string
+		p    vector.Path
+		so   vector.StrokeOptions
+		aa   bool
+	} {
+		var hline vector.Path
+		hline.MoveTo(20+dx, 20+dy)
+		hline.LineTo(90+dx, 20+dy)
+
+		var vline vector.Path
+		vline.MoveTo(25+dx, 35+dy)
+		vline.LineTo(25+dx, 105+dy)
+
+		var openTri vector.Path
+		openTri.MoveTo(50+dx, 45+dy)
+		openTri.LineTo(95+dx, 45+dy)
+		openTri.LineTo(72+dx, 90+dy)
+
+		var closedTri vector.Path
+		closedTri.MoveTo(50+dx, 105+dy)
+		closedTri.LineTo(95+dx, 105+dy)
+		closedTri.LineTo(72+dx, 150+dy)
+		closedTri.Close()
+
+		var curved vector.Path
+		curved.MoveTo(120+dx, 40+dy)
+		curved.QuadTo(175+dx, 20+dy, 185+dx, 85+dy)
+		curved.QuadTo(145+dx, 125+dy, 120+dx, 90+dy)
+
+		var nearEdgeRect vector.Path
+		nearEdgeRect.MoveTo(5+dx, 145+dy)
+		nearEdgeRect.LineTo(45+dx, 145+dy)
+		nearEdgeRect.LineTo(45+dx, 185+dy)
+		nearEdgeRect.LineTo(5+dx, 185+dy)
+		nearEdgeRect.Close()
+
+		return []struct {
+			name string
+			p    vector.Path
+			so   vector.StrokeOptions
+			aa   bool
+		}{
+			{"hline-butt", hline, vector.StrokeOptions{Width: 4, LineCap: vector.LineCapButt}, true},
+			{"vline-square", vline, vector.StrokeOptions{Width: 3, LineCap: vector.LineCapSquare}, true},
+			{"open-round", openTri, vector.StrokeOptions{Width: 4, LineCap: vector.LineCapRound, LineJoin: vector.LineJoinRound}, true},
+			{"closed-miter", closedTri, vector.StrokeOptions{Width: 4, LineJoin: vector.LineJoinMiter, MiterLimit: 4}, true},
+			{"curved-bevel", curved, vector.StrokeOptions{Width: 3.5, LineCap: vector.LineCapRound, LineJoin: vector.LineJoinBevel}, true},
+			{"near-edge-miter10", nearEdgeRect, vector.StrokeOptions{Width: 2, LineJoin: vector.LineJoinMiter, MiterLimit: 10}, true},
+			{"hline-noaa", hline, vector.StrokeOptions{Width: 4, LineCap: vector.LineCapButt}, false},
+		}
+	}
+
+	drawAll := func(dst *ggfx.Image, dx, dy float32) {
+		for i, tc := range buildCases(dx, dy) {
+			op := &vector.DrawPathOptions{AntiAlias: tc.aa}
+			op.ColorScale.ScaleWithColor(color.RGBA{uint8(60 + i*25), uint8(220 - i*20), 0xc0, 0xff})
+			so := tc.so
+			p := tc.p
+			vector.StrokePath(dst, &p, &so, op)
+		}
+	}
+
+	// 1. Steady-state repeated and whole-pixel-translated strokes must do 0 AddStroke tessellations,
+	// 1 cover draw call, and 0 render target switches.
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+	dst := ggfx.NewImage(w, h)
+	defer dst.Deallocate()
+
+	// Warm twice so all strokes are admitted to the deferred stroke cache.
+	t0 := vector.StrokeTessellationCount()
+	drawAll(dst, 0, 0)
+	dst.At(0, 0)
+	drawAll(dst, 0, 0)
+	dst.At(0, 0)
+	if got := vector.StrokeTessellationCount() - t0; got != 14 {
+		t.Fatalf("warm-up stroke tessellations = %d, want 14 (2 passes * 7 strokes)", got)
+	}
+
+	for _, shift := range []struct {
+		name   string
+		dx, dy float32
+	}{
+		{"same-position", 0, 0},
+		{"translated-whole-pixels", 11, 7},
+	} {
+		dst.Clear()
+		tBefore := vector.StrokeTessellationCount()
+		dBefore := vector.DrawCallCount()
+		sBefore := vector.RenderTargetSwitchCount()
+		drawAll(dst, shift.dx, shift.dy)
+		pixCached := make([]byte, 4*w*h)
+		dst.ReadPixels(pixCached)
+
+		if got := vector.StrokeTessellationCount() - tBefore; got != 0 {
+			t.Errorf("%s: stroke tessellations = %d, want 0 on cache hit", shift.name, got)
+		}
+		if d, s := vector.DrawCallCount()-dBefore, vector.RenderTargetSwitchCount()-sBefore; d != 1 || s != 0 {
+			t.Errorf("%s: got %d draw calls and %d switches, want 1 and 0", shift.name, d, s)
+		}
+
+		// Compare against SetStencilCacheRedrawn(true) (which re-strokes and redraws cached entries).
+		dstRedrawn := ggfx.NewImage(w, h)
+		vector.SetStencilCacheRedrawn(true)
+		drawAll(dstRedrawn, shift.dx, shift.dy)
+		pixRedrawn := make([]byte, 4*w*h)
+		dstRedrawn.ReadPixels(pixRedrawn)
+		vector.SetStencilCacheRedrawn(false)
+		dstRedrawn.Deallocate()
+		if diffs := diffPixels(pixCached, pixRedrawn, w, 5); len(diffs) > 0 {
+			t.Errorf("%s: cached vs redrawn stroke pixels differ: %v", shift.name, diffs)
+		}
+
+		// Compare against SetStencilCacheDisabled(true).
+		dstDisabled := ggfx.NewImage(w, h)
+		vector.SetStencilCacheDisabled(true)
+		drawAll(dstDisabled, shift.dx, shift.dy)
+		pixDisabled := make([]byte, 4*w*h)
+		dstDisabled.ReadPixels(pixDisabled)
+		vector.SetStencilCacheDisabled(false)
+		dstDisabled.Deallocate()
+		if diffs := diffPixels(pixCached, pixDisabled, w, 5); len(diffs) > 0 {
+			t.Errorf("%s: cached vs disabled-cache stroke pixels differ: %v", shift.name, diffs)
+		}
+	}
+
+	// 2. Open vs closed path with identical ops must NOT collide, and FillPath vs StrokePath on
+	// the same path must NOT collide.
+	vector.ResetStencilCache()
+	var openP, closedP vector.Path
+	for _, p := range []*vector.Path{&openP, &closedP} {
+		p.MoveTo(20, 20)
+		p.LineTo(60, 20)
+		p.LineTo(60, 60)
+		p.LineTo(20, 60)
+		p.LineTo(20, 20)
+	}
+	closedP.Close()
+
+	soButt := &vector.StrokeOptions{Width: 6, LineCap: vector.LineCapButt, LineJoin: vector.LineJoinMiter, MiterLimit: 10}
+	opWhite := &vector.DrawPathOptions{AntiAlias: true}
+	opWhite.ColorScale.ScaleWithColor(color.White)
+
+	renderSingle := func(fn func(d *ggfx.Image)) []byte {
+		d := ggfx.NewImage(80, 80)
+		defer d.Deallocate()
+		fn(d)
+		pix := make([]byte, 4*80*80)
+		d.ReadPixels(pix)
+		return pix
+	}
+	// Cache openP twice, then render closedP and compare against uncached closedP.
+	for range 2 {
+		_ = renderSingle(func(d *ggfx.Image) { vector.StrokePath(d, &openP, soButt, opWhite) })
+	}
+	pixClosedCached := renderSingle(func(d *ggfx.Image) { vector.StrokePath(d, &closedP, soButt, opWhite) })
+	vector.SetStencilCacheDisabled(true)
+	pixClosedUncached := renderSingle(func(d *ggfx.Image) { vector.StrokePath(d, &closedP, soButt, opWhite) })
+	vector.SetStencilCacheDisabled(false)
+	if diffs := diffPixels(pixClosedCached, pixClosedUncached, 80, 5); len(diffs) > 0 {
+		t.Errorf("closed stroke collided with open stroke: %v", diffs)
+	}
+	// FillPath on closedP must also render filled interior, not the cached stroke.
+	pixFilled := renderSingle(func(d *ggfx.Image) { vector.FillPath(d, &closedP, nil, opWhite) })
+	offCenter := 4 * (40*80 + 40)
+	if got := (color.RGBA{pixFilled[offCenter], pixFilled[offCenter+1], pixFilled[offCenter+2], pixFilled[offCenter+3]}); got != (color.RGBA{0xff, 0xff, 0xff, 0xff}) {
+		t.Errorf("FillPath interior after StrokePath cache = %v, want white", got)
+	}
+
+	// 3. Canonical MiterLimit: LineJoinRound ignores MiterLimit, and LineJoinMiter with MiterLimit < 1
+	// behaves identically to 0 -> must hit the same stroke cache entry (0 tessellations).
+	vector.ResetStencilCache()
+	for range 2 {
+		_ = renderSingle(func(d *ggfx.Image) {
+			vector.StrokePath(d, &closedP, &vector.StrokeOptions{Width: 4, LineJoin: vector.LineJoinRound, MiterLimit: 2}, opWhite)
+		})
+	}
+	tBefore := vector.StrokeTessellationCount()
+	_ = renderSingle(func(d *ggfx.Image) {
+		vector.StrokePath(d, &closedP, &vector.StrokeOptions{Width: 4, LineJoin: vector.LineJoinRound, MiterLimit: 10}, opWhite)
+	})
+	if got := vector.StrokeTessellationCount() - tBefore; got != 0 {
+		t.Errorf("LineJoinRound with different MiterLimit ran %d tessellations, want 0 (canonical key hit)", got)
+	}
+
+	// 4. Exact cover-quad bounds under BlendCopy/BlendClear for a cached stroke with MiterLimit=10:
+	// must NOT bloat cover quad by 10x MiterLimit and corrupt surrounding background pixels.
+	vector.ResetStencilCache()
+	bg := color.RGBA{0x10, 0x30, 0x60, 0xff}
+	var rectP vector.Path
+	rectP.MoveTo(30, 30)
+	rectP.LineTo(60, 30)
+	rectP.LineTo(60, 60)
+	rectP.LineTo(30, 60)
+	rectP.Close()
+	soMiter10 := &vector.StrokeOptions{Width: 4, LineJoin: vector.LineJoinMiter, MiterLimit: 10}
+	for _, blend := range []ggfx.Blend{ggfx.BlendCopy, ggfx.BlendClear} {
+		// Warm up twice so rectP stroke is cached.
+		for range 2 {
+			d := ggfx.NewImage(100, 100)
+			vector.StrokePath(d, &rectP, soMiter10, opWhite)
+			d.At(0, 0)
+			d.Deallocate()
+		}
+		d := ggfx.NewImage(100, 100)
+		d.Fill(bg)
+		op := &vector.DrawPathOptions{AntiAlias: true, Blend: blend}
+		op.ColorScale.ScaleWithColor(color.White)
+		tBefore := vector.StrokeTessellationCount()
+		vector.StrokePath(d, &rectP, soMiter10, op)
+		// Exact stroke bounds of 30..60 rect with Width=4 are (28,28)-(62,62).
+		// Pixels at (25, 45), (65, 45), (45, 25), (45, 65) are inside a 10x miter envelope
+		// (pad ~22px -> 8..82) but OUTSIDE exact stroke bounds -> must remain bg!
+		for _, pt := range [][2]int{{25, 45}, {65, 45}, {45, 25}, {45, 65}} {
+			if got := d.At(pt[0], pt[1]).(color.RGBA); got != bg {
+				d.Deallocate()
+				t.Fatalf("blend=%v cached stroke pixel (%d,%d) = %v, want background %v (cover quad bloated)", blend, pt[0], pt[1], got, bg)
+			}
+		}
+		if got := vector.StrokeTessellationCount() - tBefore; got != 0 {
+			d.Deallocate()
+			t.Fatalf("blend=%v cached stroke ran %d tessellations, want 0", blend, got)
+		}
+		d.Deallocate()
+	}
+
+	// 5. Clipped and tiled strokes must match disabled-cache rendering.
+	var bigLine vector.Path
+	bigLine.MoveTo(-10, 40)
+	bigLine.QuadTo(80, -10, 170, 90)
+	bigLine.LineTo(210, 150)
+	for _, limit := range []int{0, 96} {
+		renderMode := func(disabled bool) []byte {
+			vector.ResetStencilCache()
+			vector.ResetStencilAtlas()
+			vector.SetStencilCacheDisabled(disabled)
+			defer vector.SetStencilCacheDisabled(false)
+			vector.SetMaxStencilImageSizeForTesting(limit)
+			defer vector.SetMaxStencilImageSizeForTesting(0)
+			d := ggfx.NewImage(180, 140)
+			defer d.Deallocate()
+			vector.StrokePath(d, &bigLine, &vector.StrokeOptions{Width: 6, LineCap: vector.LineCapRound, LineJoin: vector.LineJoinRound}, opWhite)
+			pix := make([]byte, 4*180*140)
+			d.ReadPixels(pix)
+			return pix
+		}
+		if diffs := diffPixels(renderMode(false), renderMode(true), 180, 5); len(diffs) > 0 {
+			t.Errorf("clipped/tiled stroke (limit=%d) cached vs uncached differ: %v", limit, diffs)
+		}
+	}
+}

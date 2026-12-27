@@ -169,6 +169,20 @@ func DrawCallCount() int {
 	return theDrawCallCountForTesting
 }
 
+// StrokeTessellationCount returns the number of AddStroke tessellations fillPaths has executed.
+func StrokeTessellationCount() int {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return theStrokeTessellationCountForTesting
+}
+
+// StencilAtlasRegionsCap returns the current backing capacity of theAtlas.atlasRegions.
+func StencilAtlasRegionsCap() int {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return cap(theAtlas.atlasRegions)
+}
+
 // AtlasRegion is a path's region in the stencil atlas.
 type AtlasRegion struct {
 	ImageIndex int
@@ -201,11 +215,11 @@ func AtlasRegions(dstBounds image.Rectangle, paths []*Path, bounds []image.Recta
 	_, contained := a.setPaths(0, dstBounds, paths, bounds, antialias)
 	defer a.dispose()
 	regions := make([]AtlasRegion, len(paths))
-	for i := range paths {
-		ar := a.atlasRegions[a.pathIndexToAtlasRegionIndex[i]]
+	for _, ar := range a.atlasRegions {
 		if ar.imageBounds.Empty() {
 			continue
 		}
+		i := ar.pathIndex
 		r := AtlasRegion{
 			ImageIndex: ar.imageIndex,
 			Region:     ar.imageBounds,
