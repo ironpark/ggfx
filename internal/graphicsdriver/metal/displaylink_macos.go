@@ -238,7 +238,7 @@ func (v *view) updatePresentationState() {
 	// be toggled at the beginning of window resizing, so it is kept enabled during the entire
 	// windowed lifetime instead.
 	presentsWithTransaction := !v.windowFullscreen.Load()
-	if v.presentsWithTransaction != presentsWithTransaction {
+	if v.presentsWithTransaction.Load() != presentsWithTransaction {
 		if presentsWithTransaction {
 			// Wait until all the drawables queued for asynchronous presentation are presented.
 			// Otherwise, a pending presentation can replace the layer content after the first
@@ -247,15 +247,22 @@ func (v *view) updatePresentationState() {
 				time.Sleep(time.Millisecond)
 			}
 		}
+		v.stateMu.Lock()
+		ml := v.ml
+		released := v.released
+		v.stateMu.Unlock()
+		if released || ml == (ca.MetalLayer{}) {
+			return
+		}
 		set := func() {
-			v.ml.SetPresentsWithTransaction(presentsWithTransaction)
+			ml.SetPresentsWithTransaction(presentsWithTransaction)
 		}
 		if v.runOnMainThread != nil {
 			v.runOnMainThread(set)
 		} else {
 			set()
 		}
-		v.presentsWithTransaction = presentsWithTransaction
+		v.presentsWithTransaction.Store(presentsWithTransaction)
 	}
 }
 
@@ -263,7 +270,15 @@ func (v *view) nextDrawable() ca.MetalDrawable {
 	v.applyDrawableSizeIfNeeded()
 	v.waitForDisplayLinkOutputCallback()
 
-	d, err := v.ml.NextDrawable()
+	v.stateMu.Lock()
+	ml := v.ml
+	released := v.released
+	v.stateMu.Unlock()
+	if released || ml == (ca.MetalLayer{}) {
+		return ca.MetalDrawable{}
+	}
+
+	d, err := ml.NextDrawable()
 	if err != nil {
 		// Drawable is nil. This can happen at the initial state. Let's wait and see.
 		return ca.MetalDrawable{}

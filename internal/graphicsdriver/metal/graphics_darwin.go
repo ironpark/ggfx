@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -84,8 +85,25 @@ type Graphics struct {
 	readbackBuffer mtl.Buffer
 	readbackPeak   recent.Peak
 
-	vb mtl.Buffer
-	ib mtl.Buffer
+	vb               mtl.Buffer
+	ib               mtl.Buffer
+	qb               mtl.Buffer
+	qbOffset         uintptr
+	quadCount        int
+	inlineQuads      [maxInlineQuads]graphics.QuadInstance
+	inlineQuadCount  int
+	usingInlineQuads bool
+	inlineQuadsGen   uint64
+
+	// Render-thread scratch slices reused across Begin/End/flushCommandBuffer so steady frames
+	// make zero per-frame surface-snapshot/partition slice allocations. Cleared to nil elements
+	// and zero length after each use so disposed Surfaces are never retained.
+	surfacesBuf        []*Surface
+	presentSurfacesBuf []*Surface
+	withTxBuf          []*Surface
+	nonTxBuf           []*Surface
+	chainedBuf         []*Surface
+	skippedBuf         []*Surface
 
 	maxImageSize int
 
@@ -118,7 +136,8 @@ type Graphics struct {
 	// passes so encoder creation does not allocate a new ObjC descriptor per pass.
 	reusableRenderPass mtl.ReusableRenderPassDescriptor
 
-	pool cocoa.NSAutoreleasePool
+	pool       cocoa.NSAutoreleasePool
+	poolLocked bool
 
 	// cbErr latches command buffer execution errors observed during internal flushes or buffer GC
 	// until the next error-returning entry point (End, Trim, ReadPixels, or Close) reports them.
@@ -130,7 +149,22 @@ type Graphics struct {
 	closed bool
 }
 
-var _ graphicsdriver.Graphics = (*Graphics)(nil)
+// maxInlineQuads is the most QuadInstances that fit within Metal's 4096-byte SetVertexBytes limit
+// (85 * 48 = 4080 bytes <= 4096).
+const maxInlineQuads = graphicsdriver.MetalMaxInlineUniformBytes / graphics.QuadInstanceBytes
+
+var (
+	_ graphicsdriver.Graphics            = (*Graphics)(nil)
+	_ graphicsdriver.InstancedQuadDrawer = (*Graphics)(nil)
+	_ [0]struct{}                        = [maxInlineQuads - 85]struct{}{}
+)
+
+func boolToUintptr(b bool) uintptr {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 type depthStencilKey struct {
 	depthTest  graphicsdriver.DepthFunc
@@ -213,8 +247,12 @@ type Surface struct {
 
 	// drawable is the drawable acquired for the current frame, and zero when none is. drawableTex
 	// is its texture, taken when it is acquired: a drawable must not be asked once presented.
-	drawable    ca.MetalDrawable
-	drawableTex mtl.Texture
+	// drawableTexW and drawableTexH cache drawableTex's immutable dimensions to avoid repeated
+	// Width()/Height() objc_msgSend calls on every screen render pass.
+	drawable     ca.MetalDrawable
+	drawableTex  mtl.Texture
+	drawableTexW int
+	drawableTexH int
 	// chained reports whether drawableTex is the view's swap chain's, for the current frame.
 	chained bool
 
@@ -243,17 +281,40 @@ type Surface struct {
 	// flush waits for; mu orders them.
 	mu           sync.Mutex
 	last         mtl.Texture
+	lastW        int
+	lastH        int
 	keep         bool
 	pendingState drawableState
 
 	// damage is what the frame being drawn changes, in pixels, as SetDamage told it, and
-	// damaged whether it did: a frame that does not says nothing of what it changes. lastDamage
-	// is what the frame on the screen changed of the one before it, nil for all of it. A frame
-	// that changes all draws over all, and copies nothing of the last; one drawn into the
+	// damaged whether it did: a frame that does not says nothing of what it changes. damageGen
+	// increments on every SetDamage call.
+	//
+	// At Begin(), beginBatch() snapshots (damage, damaged, damageGen) into batchDamage /
+	// batchDamaged / batchDamageGen (with batchActive = true) and records whether multiple
+	// producer Kept() calls overlapped (batchMultiKept) while an async FlushModeEndFrame was
+	// queued. This prevents a subsequent frame's SetDamage from making startFrom() skip copying
+	// s.last, and prevents endFrameWithoutPresent() from wiping the newer frame's damage.
+	//
+	// Note: if an offscreen-only frame (which never called Kept()) is queued asynchronously via
+	// FlushModeEndFrame and Frame N+1 calls SetDamage before Frame N's Begin() starts, Frame N's
+	// End(FlushModeEndFrame) conservatively clears damage (safe fallback to a full copy, never
+	// visual corruption) because SetDamage is invoked directly rather than via the command queue.
+	//
+	// lastDamage is what the frame on the screen changed of the one before it, nil for all of it.
+	// A frame that changes all draws over all, and copies nothing of the last; one drawn into the
 	// buffer that holds the frame before the last copies only what the last changed.
-	damage     []image.Rectangle
-	damaged    bool
-	lastDamage []image.Rectangle
+	damage           []image.Rectangle
+	damaged          bool
+	damageGen        uint64
+	batchDamage      []image.Rectangle
+	batchDamaged     bool
+	batchDamageGen   uint64
+	batchActive      bool
+	pendingKeptCalls int
+	frameUsedKept    bool
+	batchMultiKept   bool
+	lastDamage       []image.Rectangle
 
 	syncPresent   bool
 	syncHooks     []func()
@@ -265,6 +326,7 @@ type Surface struct {
 func (s *Surface) SetDamage(rects []image.Rectangle) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.damageGen++
 	if rects == nil {
 		s.damage = s.damage[:0]
 		s.damaged = false
@@ -274,18 +336,40 @@ func (s *Surface) SetDamage(rects []image.Rectangle) {
 	s.damaged = true
 }
 
-// coversLocked reports whether the frame being drawn changes all of a w by h frame.
-func (s *Surface) coversLocked(w, h int) bool {
-	if !s.damaged {
+func coversRects(rects []image.Rectangle, damaged bool, w, h int) bool {
+	if !damaged {
 		return false
 	}
 	all := image.Rect(0, 0, w, h)
-	for _, r := range s.damage {
+	for _, r := range rects {
 		if all.In(r) {
 			return true
 		}
 	}
 	return false
+}
+
+// beginBatch snapshots producer damage and overlapping Kept() state at the start of a render
+// batch on the render thread.
+func (s *Surface) beginBatch() {
+	s.mu.Lock()
+	s.batchDamage = append(s.batchDamage[:0], s.damage...)
+	s.batchDamaged = s.damaged
+	s.batchDamageGen = s.damageGen
+	s.batchActive = true
+	s.batchMultiKept = s.pendingKeptCalls > 1
+	s.mu.Unlock()
+}
+
+// endIntermediateBatch ends the render-batch damage snapshot for FlushModeIntermediate without
+// retiring logical-frame damage, frameUsedKept, or pendingKeptCalls.
+func (s *Surface) endIntermediateBatch() {
+	s.mu.Lock()
+	s.batchDamage = s.batchDamage[:0]
+	s.batchDamaged = false
+	s.batchActive = false
+	s.batchMultiKept = false
+	s.mu.Unlock()
 }
 
 // Kept reports whether the next frame starts from the last presented: when there is one, the
@@ -295,6 +379,13 @@ func (s *Surface) Kept() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.keep = s.last != (mtl.Texture{})
+	if s.keep {
+		s.pendingKeptCalls++
+		// Starting a new kept frame clears any unretired producer damage from an earlier async
+		// frame so a frame that never calls SetDamage cannot inherit a previous frame's damage.
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+	}
 	return s.keep
 }
 
@@ -304,7 +395,23 @@ func (s *Surface) Kept() bool {
 func (s *Surface) ResetKept() {
 	s.mu.Lock()
 	s.keep = false
+	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	s.mu.Unlock()
+}
+
+func (s *Surface) drawableSize(tex mtl.Texture) (int, int) {
+	if tex == s.drawableTex && s.drawableTexW > 0 && s.drawableTexH > 0 {
+		return s.drawableTexW, s.drawableTexH
+	}
+	return tex.Width(), tex.Height()
+}
+
+func (s *Surface) lastSizeLocked() (int, int) {
+	if s.lastW > 0 && s.lastH > 0 {
+		return s.lastW, s.lastH
+	}
+	return s.last.Width(), s.last.Height()
 }
 
 // startFrom copies the last presented frame into tex, the drawable just acquired, and reports
@@ -320,19 +427,30 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 		s.pendingState = drawableFresh
 		return false
 	}
+	s.frameUsedKept = true
 	if s.last == (mtl.Texture{}) {
 		s.pendingState = drawableIncomplete
 		return false
 	}
-	w, h := tex.Width(), tex.Height()
-	if s.last.Width() != w || s.last.Height() != h {
+	w, h := s.drawableSize(tex)
+	if lw, lh := s.lastSizeLocked(); lw != w || lh != h {
 		// A frame told it is kept would show what it did not draw over as cleared; that can only
 		// be a resize, which makes a new screen image and is not kept. The next is drawn whole.
 		s.forgetLastLocked()
 		s.pendingState = drawableIncomplete
 		return false
 	}
-	if s.coversLocked(w, h) {
+	covers := false
+	if s.batchActive {
+		// When multiple Kept() calls overlapped before Begin(), batchDamage may already belong
+		// to a newer frame; fall through to a conservative copy of s.last.
+		if !s.batchMultiKept {
+			covers = coversRects(s.batchDamage, s.batchDamaged, w, h)
+		}
+	} else {
+		covers = coversRects(s.damage, s.damaged, w, h)
+	}
+	if covers {
 		// It draws over all of it; what it starts from never shows.
 		s.pendingState = drawableFromLast
 		return true
@@ -343,7 +461,7 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 	}
 	g := s.graphics
 	g.flushRenderCommandEncoderIfNeeded()
-	if err := g.encodeTextureCopy(s.last, tex, copies, image.Point{}); err != nil {
+	if err := g.encodeTextureCopySized(s.last, tex, w, h, copies, image.Point{}); err != nil {
 		// The drawable is drawn whole from a cleared start, and the error reported at the next End.
 		g.cbErr = errors.Join(g.cbErr, err)
 		s.pendingState = drawableIncomplete
@@ -354,18 +472,28 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 }
 
 // presented keeps tex, the texture of the drawable just presented, as the frame the next one
-// may start from. It runs on the rendering thread.
+// may start from. It runs on the rendering thread during synchronous FlushModePresent.
 func (s *Surface) presented(tex mtl.Texture) {
+	w, h := s.drawableSize(tex)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.pendingState
 	s.pendingState = drawableFresh
 	s.keep = false
+	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
+	clearBatch := func() {
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+		s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+		s.batchActive = false
+		s.batchMultiKept = false
+	}
 	if state == drawableIncomplete {
 		// The drawable was told it started from last but could not copy it, so tex may hold only
 		// partial damage over a cleared buffer. Drop last so the next frame redraws whole.
 		s.forgetLastLocked()
-		s.damage, s.damaged = s.damage[:0], false
+		clearBatch()
 		return
 	}
 	// Only record partial lastDamage if this drawable started from last and last was not
@@ -377,13 +505,14 @@ func (s *Surface) presented(tex mtl.Texture) {
 		s.last.Release()
 	}
 	s.last = tex
+	s.lastW, s.lastH = w, h
 	// What this frame changed is what the next, drawn into the buffer before it, copies.
-	if validDiff && s.damaged && len(s.damage) > 0 && !s.coversLocked(tex.Width(), tex.Height()) {
+	if validDiff && s.damaged && len(s.damage) > 0 && !coversRects(s.damage, s.damaged, w, h) {
 		s.lastDamage = append(s.lastDamage[:0], s.damage...)
 	} else {
 		s.lastDamage = nil
 	}
-	s.damage, s.damaged = s.damage[:0], false
+	clearBatch()
 }
 
 // endFrameWithoutPresent retires damage for any surface that did not present at a final End
@@ -393,13 +522,27 @@ func (s *Surface) presented(tex mtl.Texture) {
 // lastDamage = nil on present. Note: s.keep is owned by producer-side Kept()/ResetKept() calls
 // and must not be cleared here because End(FlushModeEndFrame) executes asynchronously on the
 // render thread while the next frame's Screen() may have already latched s.keep = true.
-func (s *Surface) endFrameWithoutPresent() {
+// Likewise, on async FlushModeEndFrame (present == false), s.damage is retired only when no
+// newer SetDamage or overlapping Kept() call arrived for the next frame.
+func (s *Surface) endFrameWithoutPresent(present bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if (s.chained || s.drawable != (ca.MetalDrawable{})) && s.pendingState == drawableFromLast {
 		s.pendingState = drawableFresh
 	}
-	s.damage, s.damaged = s.damage[:0], false
+	if present || !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+	}
+	if present {
+		s.pendingKeptCalls = 0
+	} else if s.frameUsedKept && s.pendingKeptCalls > 0 {
+		s.pendingKeptCalls--
+	}
+	s.frameUsedKept = false
+	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+	s.batchActive = false
+	s.batchMultiKept = false
 }
 
 // discardPendingResources releases any acquired-but-unpresented drawable or swap-chain slot
@@ -412,12 +555,14 @@ func (s *Surface) discardPendingResources() {
 		}
 		s.chained = false
 		s.drawableTex = mtl.Texture{}
+		s.drawableTexW, s.drawableTexH = 0, 0
 		s.cleared = false
 	}
 	if s.drawable != (ca.MetalDrawable{}) {
 		s.drawable.Release()
 		s.drawable = ca.MetalDrawable{}
 		s.drawableTex = mtl.Texture{}
+		s.drawableTexW, s.drawableTexH = 0, 0
 		s.cleared = false
 	}
 }
@@ -449,10 +594,14 @@ func (s *Surface) resetKeptAndDamage() {
 	s.mu.Lock()
 	s.forgetLastLocked()
 	s.keep = false
+	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	s.pendingState = drawableFresh
-	s.damage, s.damaged = s.damage[:0], false
-	s.syncPresent = false
-	s.syncHooks = nil
+	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+	if !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+	}
 	s.mu.Unlock()
 }
 
@@ -462,6 +611,7 @@ func (s *Surface) forgetLastLocked() {
 		s.last.Release()
 		s.last = mtl.Texture{}
 	}
+	s.lastW, s.lastH = 0, 0
 }
 
 // NewSurface makes a layer the layer of the NSView described by desc. NewSurface must be
@@ -482,7 +632,7 @@ func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdr
 		return nil, err
 	}
 	if s.view.chain != nil {
-		s.view.chain.setOpaque(!transparent)
+		s.view.chain.setOpaqueInitial(!transparent)
 	} else {
 		s.view.ml.SetOpaque(!transparent)
 	}
@@ -508,7 +658,13 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	if resized {
 		s.forgetLastLocked()
 		s.pendingState = drawableFresh
-		s.damage, s.damaged = s.damage[:0], false
+		s.pendingKeptCalls = 0
+		s.frameUsedKept = false
+		s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+		if !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
+			s.damage, s.damaged = s.damage[:0], false
+			s.damageGen++
+		}
 	}
 	s.keep = false
 	s.mu.Unlock()
@@ -543,23 +699,27 @@ func (s *Surface) SupportsUnderlay() bool {
 		return false
 	}
 	if s.view.chain != nil {
-		return true
+		return s.view.chain.alive()
 	}
-	return s.view.ml != (ca.MetalLayer{}) && s.view.shouldPresentWithTransaction()
+	s.view.stateMu.Lock()
+	alive := !s.view.released && s.view.ml != (ca.MetalLayer{})
+	s.view.stateMu.Unlock()
+	return alive && s.view.shouldPresentWithTransaction()
 }
 
 // SetOpaque implements graphicsdriver.UnderlaySurface.
 func (s *Surface) SetOpaque(opaque bool) {
+	var chainChanged bool
+	if s.view.chain != nil {
+		chainChanged = s.view.chain.setOpaque(opaque)
+	}
 	s.mu.Lock()
-	changed := s.opaqueFlag != opaque
+	changed := s.opaqueFlag != opaque || chainChanged
 	s.opaqueFlag = opaque
 	if changed {
 		s.syncPresent = true
 	}
 	s.mu.Unlock()
-	if s.view.chain != nil {
-		s.view.chain.setOpaque(opaque)
-	}
 }
 
 // SyncNextPresent implements graphicsdriver.UnderlaySurface.
@@ -584,7 +744,27 @@ func (s *Surface) takeSyncPresent() (bool, []func()) {
 	return sync, hooks
 }
 
-func (s *Surface) applyMLOpaqueIfChanged() {
+func (s *Surface) hasPendingMLOpaque() bool {
+	s.view.stateMu.Lock()
+	alive := !s.view.released && s.view.ml != (ca.MetalLayer{})
+	s.view.stateMu.Unlock()
+	if !alive {
+		return false
+	}
+	s.mu.Lock()
+	changed := s.appliedOpaque != s.opaqueFlag
+	s.mu.Unlock()
+	return changed
+}
+
+func (s *Surface) applyMLOpaqueIfChanged() bool {
+	s.view.stateMu.Lock()
+	ml := s.view.ml
+	released := s.view.released
+	s.view.stateMu.Unlock()
+	if released || ml == (ca.MetalLayer{}) {
+		return false
+	}
 	s.mu.Lock()
 	want := s.opaqueFlag
 	changed := s.appliedOpaque != want
@@ -592,9 +772,46 @@ func (s *Surface) applyMLOpaqueIfChanged() {
 		s.appliedOpaque = want
 	}
 	s.mu.Unlock()
-	if changed && s.view.ml != (ca.MetalLayer{}) {
-		s.view.ml.SetOpaque(want)
+	if !changed {
+		return false
 	}
+	ml.SetOpaque(want)
+	return true
+}
+
+func (s *Surface) hasPendingOpaque() bool {
+	if s.view.chain != nil {
+		return s.view.chain.hasPendingOpaque()
+	}
+	return s.hasPendingMLOpaque()
+}
+
+func (s *Surface) applyOpaqueInTransaction() bool {
+	if s.view.chain != nil {
+		return s.view.chain.applyOpaqueInTransaction()
+	}
+	return s.applyMLOpaqueIfChanged()
+}
+
+// runInCATransaction runs fn inside a Core Animation transaction with implicit actions disabled,
+// pinning the OS thread and wrapping in a local NSAutoreleasePool. If fn returns true, it flushes
+// the transaction immediately after commit.
+func runInCATransaction(fn func() bool) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
+	cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+	shouldFlush := false
+	defer func() {
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
+		if shouldFlush {
+			ca.FlushTransaction()
+		}
+	}()
+	cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
+	shouldFlush = fn()
 }
 
 func (s *Surface) Dispose() {
@@ -610,8 +827,14 @@ func (s *Surface) Dispose() {
 	s.mu.Lock()
 	s.forgetLastLocked()
 	s.keep = false
+	s.pendingKeptCalls = 0
+	s.frameUsedKept = false
 	s.pendingState = drawableFresh
 	s.damage, s.damaged = s.damage[:0], false
+	s.damageGen++
+	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+	s.batchActive = false
+	s.batchMultiKept = false
 	s.syncPresent = false
 	s.syncHooks = nil
 	s.mu.Unlock()
@@ -624,13 +847,15 @@ func (s *Surface) Dispose() {
 // texture returns the drawable's texture for the current frame, acquiring a drawable if needed.
 // It returns a zero texture when no drawable is available.
 func (s *Surface) texture() mtl.Texture {
-	if s.drawableTex != (mtl.Texture{}) &&
-		(s.drawableTex.Width() != s.view.drawableWidth || s.drawableTex.Height() != s.view.drawableHeight) {
-		s.discardPending()
-		s.mu.Lock()
-		s.forgetLastLocked()
-		s.pendingState = drawableFresh
-		s.mu.Unlock()
+	if s.drawableTex != (mtl.Texture{}) {
+		w, h := s.drawableSize(s.drawableTex)
+		if w != s.view.drawableWidth || h != s.view.drawableHeight {
+			s.discardPending()
+			s.mu.Lock()
+			s.forgetLastLocked()
+			s.pendingState = drawableFresh
+			s.mu.Unlock()
+		}
 	}
 	if c := s.view.chain; c != nil {
 		if !s.chained {
@@ -639,13 +864,15 @@ func (s *Surface) texture() mtl.Texture {
 			}
 			s.graphics.commitBeforeAcquire()
 			s.view.waitForDisplayLinkOutputCallback()
-			tex, previous := c.acquire(s.view.drawableWidth, s.view.drawableHeight)
+			w, h := s.view.drawableWidth, s.view.drawableHeight
+			tex, previous := c.acquire(w, h)
 			if tex == (mtl.Texture{}) {
 				s.view.clearPendingDrawable()
 				s.view.dropIfHidden(s.resetKeptAndDamage)
 				return mtl.Texture{}
 			}
 			s.chained, s.drawableTex = true, tex
+			s.drawableTexW, s.drawableTexH = w, h
 			s.cleared = s.startFrom(tex, previous)
 			if err := s.graphics.gcBuffers(); err != nil {
 				s.graphics.cbErr = errors.Join(s.graphics.cbErr, err)
@@ -668,6 +895,11 @@ func (s *Surface) texture() mtl.Texture {
 		drawable.Retain()
 		s.drawable = drawable
 		s.drawableTex = drawable.Texture()
+		if s.drawableTex != (mtl.Texture{}) {
+			s.drawableTexW, s.drawableTexH = s.drawableTex.Width(), s.drawableTex.Height()
+		} else {
+			s.drawableTexW, s.drawableTexH = 0, 0
+		}
 		// A frame that starts from the last is not cleared.
 		s.cleared = s.startFrom(s.drawableTex, false)
 		// After nextDrawable, it is expected some command buffers are completed.
@@ -697,6 +929,11 @@ func (g *Graphics) ColorSpace() color.ColorSpace {
 	return g.colorSpace
 }
 
+func clearSurfacesBuf(buf []*Surface) []*Surface {
+	clear(buf)
+	return buf[:0]
+}
+
 func (g *Graphics) snapshotSurfaces() []*Surface {
 	g.surfacesMu.Lock()
 	defer g.surfacesMu.Unlock()
@@ -706,14 +943,63 @@ func (g *Graphics) snapshotSurfaces() []*Surface {
 	return append([]*Surface(nil), g.surfaces...)
 }
 
-func (g *Graphics) Begin() error {
-	// NSAutoreleasePool is required to release drawable correctly (#847).
-	// https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/Drawables.html
+func (g *Graphics) snapshotSurfacesInto(dst []*Surface) []*Surface {
+	g.surfacesMu.Lock()
+	n := len(g.surfaces)
+	if cap(dst) < n {
+		dst = make([]*Surface, n)
+	} else {
+		oldLen := len(dst)
+		dst = dst[:n]
+		if oldLen > n {
+			clear(dst[n:oldLen])
+		}
+	}
+	copy(dst, g.surfaces)
+	g.surfacesMu.Unlock()
+	return dst
+}
+
+func (g *Graphics) acquirePool() {
+	if g.pool.ID != 0 {
+		return
+	}
+	runtime.LockOSThread()
 	g.pool = cocoa.NSAutoreleasePool_new()
-	for _, s := range g.snapshotSurfaces() {
+	g.poolLocked = true
+}
+
+func (g *Graphics) releasePool() {
+	if g.pool.ID != 0 {
+		g.pool.Release()
+		g.pool.ID = 0
+	}
+	if g.poolLocked {
+		g.poolLocked = false
+		runtime.UnlockOSThread()
+	}
+}
+
+func (g *Graphics) Begin() error {
+	// NSAutoreleasePool is OS-thread-local and required to release drawable correctly (#847).
+	// Pin the OS thread for g.pool's lifetime so SingleThread/unlocked callers cannot migrate
+	// threads before End()/Close() drains the pool.
+	// https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/Drawables.html
+	g.acquirePool()
+	ok := false
+	defer func() {
+		if !ok {
+			g.releasePool()
+		}
+	}()
+	surfaces := g.snapshotSurfacesInto(g.surfacesBuf)
+	for _, s := range surfaces {
+		s.beginBatch()
 		s.view.beginFrame()
 		s.view.updatePresentationState()
 	}
+	g.surfacesBuf = clearSurfacesBuf(surfaces)
+	ok = true
 	return nil
 }
 
@@ -751,26 +1037,38 @@ func (g *Graphics) commandBufferError(cb mtl.CommandBuffer) error {
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
-	surfaces := g.snapshotSurfaces()
+	defer g.releasePool()
+
+	surfaces := g.snapshotSurfacesInto(g.surfacesBuf)
+	defer func() {
+		g.surfacesBuf = clearSurfacesBuf(surfaces)
+	}()
 	priorErr := g.cbErr
 	g.cbErr = nil
-	flushErr := g.flushCommandBufferIfNeeded(mode == graphicsdriver.FlushModePresent)
+	flushErr := g.flushCommandBuffer(mode == graphicsdriver.FlushModePresent, surfaces)
 	endOfFrame := mode != graphicsdriver.FlushModeIntermediate
 	if endOfFrame {
 		for _, s := range surfaces {
 			if s.view.windowHidden.Load() && (s.chained || s.drawable != (ca.MetalDrawable{})) {
 				s.discardPending()
 			}
-			s.endFrameWithoutPresent()
+			s.endFrameWithoutPresent(mode == graphicsdriver.FlushModePresent)
+		}
+	} else {
+		for _, s := range surfaces {
+			s.endIntermediateBatch()
 		}
 	}
 	for _, s := range surfaces {
 		s.view.endFrameAndDropIfHidden(endOfFrame, s.discardPendingResources, s.resetKeptAndDamage)
 	}
-	g.pool.Release()
-	g.pool.ID = 0
 	g.vb = mtl.Buffer{}
 	g.ib = mtl.Buffer{}
+	g.qb = mtl.Buffer{}
+	g.qbOffset = 0
+	g.quadCount = 0
+	g.inlineQuadCount = 0
+	g.usingInlineQuads = false
 	g.uploadBuffer = mtl.Buffer{}
 	g.uploadOffset = 0
 	g.gen++
@@ -943,8 +1241,86 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	return nil
 }
 
+func (g *Graphics) SetQuadInstances(quads []graphics.QuadInstance) error {
+	if len(quads) == 0 {
+		g.qb = mtl.Buffer{}
+		g.qbOffset = 0
+		g.quadCount = 0
+		g.inlineQuadCount = 0
+		g.usingInlineQuads = false
+		return nil
+	}
+	if len(quads) <= maxInlineQuads {
+		copy(g.inlineQuads[:len(quads)], quads)
+		g.inlineQuadCount = len(quads)
+		g.quadCount = len(quads)
+		g.usingInlineQuads = true
+		g.inlineQuadsGen++
+		g.qb = mtl.Buffer{}
+		g.qbOffset = 0
+		return nil
+	}
+	qbSize := uintptr(len(quads)) * graphics.QuadInstanceBytes
+	buf, offset := g.uploadSpace(qbSize, uploadAlignment)
+	if buf == (mtl.Buffer{}) {
+		g.qb = mtl.Buffer{}
+		g.qbOffset = 0
+		g.quadCount = 0
+		g.inlineQuadCount = 0
+		g.usingInlineQuads = false
+		return fmt.Errorf("metal: allocating quad instance buffer (%d bytes) failed", qbSize)
+	}
+	dstBuf := unsafe.Slice((*byte)(buf.Contents()), offset+qbSize)
+	srcBuf := unsafe.Slice((*byte)(unsafe.Pointer(&quads[0])), qbSize)
+	copy(dstBuf[offset:], srcBuf)
+	buf.DidModifyRange(offset, qbSize)
+	g.qb = buf
+	g.qbOffset = offset
+	g.quadCount = len(quads)
+	g.inlineQuadCount = 0
+	g.usingInlineQuads = false
+	return nil
+}
+
+// drainSkippedUnderlay applies pending underlay opacity changes and drains SyncNextPresent
+// hooks for surfaces that did not present a drawable on a FlushModePresent frame.
+func (g *Graphics) drainSkippedUnderlay(surfaces []*Surface) {
+	for _, s := range surfaces {
+		syncP, hooks := s.takeSyncPresent()
+		pendingOpaque := s.hasPendingOpaque()
+		if !syncP && !pendingOpaque && len(hooks) == 0 {
+			continue
+		}
+		if s.view.runOnMainThread != nil {
+			s.view.runOnMainThread(func() {
+				runInCATransaction(func() bool {
+					applied := s.applyOpaqueInTransaction()
+					for _, fn := range hooks {
+						fn()
+					}
+					return applied || len(hooks) > 0
+				})
+			})
+		} else if pendingOpaque {
+			runInCATransaction(func() bool {
+				return s.applyOpaqueInTransaction()
+			})
+		}
+	}
+}
+
 func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
-	surfaces := g.snapshotSurfaces()
+	if !present {
+		return g.flushCommandBuffer(false, nil)
+	}
+	surfaces := g.snapshotSurfacesInto(g.presentSurfacesBuf)
+	defer func() {
+		g.presentSurfacesBuf = clearSurfacesBuf(surfaces)
+	}()
+	return g.flushCommandBuffer(true, surfaces)
+}
+
+func (g *Graphics) flushCommandBuffer(present bool, surfaces []*Surface) error {
 	if g.cb == (mtl.CommandBuffer{}) {
 		if g.rce != (mtl.RenderCommandEncoder{}) {
 			panic("metal: render command encoder must be empty if command buffer is empty")
@@ -960,6 +1336,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 			}
 		}
 		if !hasPending {
+			g.drainSkippedUnderlay(surfaces)
 			return nil
 		}
 		// An intermediate flush (e.g. ReadPixels) already committed the draws to the screen;
@@ -970,9 +1347,16 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	g.flushRenderCommandEncoderIfNeeded()
 
 	cb := g.cb
-	var presented []*Surface
-	var withTransaction []*Surface
-	var chained []*Surface
+	withTransaction := g.withTxBuf[:0]
+	nonTransaction := g.nonTxBuf[:0]
+	chained := g.chainedBuf[:0]
+	skipped := g.skippedBuf[:0]
+	defer func() {
+		g.withTxBuf = clearSurfacesBuf(withTransaction)
+		g.nonTxBuf = clearSurfacesBuf(nonTransaction)
+		g.chainedBuf = clearSurfacesBuf(chained)
+		g.skippedBuf = clearSurfacesBuf(skipped)
+	}()
 	if present {
 		for _, s := range surfaces {
 			if s.chained {
@@ -980,6 +1364,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 				continue
 			}
 			if s.drawable == (ca.MetalDrawable{}) {
+				skipped = append(skipped, s)
 				continue
 			}
 			if s.view.shouldPresentWithTransaction() {
@@ -987,30 +1372,36 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 				withTransaction = append(withTransaction, s)
 			} else {
 				s.view.presentDrawable(cb, s.drawable)
+				nonTransaction = append(nonTransaction, s)
 			}
-			presented = append(presented, s)
 		}
 	}
 
 	cb.Commit()
 
+	cbWaited := false
 	for _, s := range withTransaction {
 		syncP, hooks := s.takeSyncPresent()
-		if (syncP || len(hooks) > 0) && s.view.runOnMainThread != nil {
-			s.view.runOnMainThread(func() {
+		if (syncP || len(hooks) > 0 || s.view.liveResizing.Load() || s.hasPendingMLOpaque()) && s.view.runOnMainThread != nil {
+			// Wait on the render thread so AppKit's main thread is never stalled on GPU execution.
+			if !cbWaited {
 				cb.WaitUntilCompleted()
-				objc.ID(class_CATransaction).Send(sel_begin)
-				objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-				s.applyMLOpaqueIfChanged()
-				s.drawable.Present()
-				for _, fn := range hooks {
-					fn()
-				}
-				objc.ID(class_CATransaction).Send(sel_commit)
-				ca.FlushTransaction()
+				cbWaited = true
+			}
+			s.view.runOnMainThread(func() {
+				runInCATransaction(func() bool {
+					s.applyMLOpaqueIfChanged()
+					s.drawable.Present()
+					for _, fn := range hooks {
+						fn()
+					}
+					return true
+				})
 			})
 		} else {
-			s.applyMLOpaqueIfChanged()
+			if s.view.runOnMainThread == nil {
+				s.applyMLOpaqueIfChanged()
+			}
 			s.view.presentDrawableWithTransaction(cb, s.drawable)
 		}
 	}
@@ -1018,7 +1409,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	for _, s := range chained {
 		syncP, hooks := s.takeSyncPresent()
 		var onMainThread func(func())
-		if s.view.liveResizing.Load() || syncP || len(hooks) > 0 {
+		if s.view.liveResizing.Load() || syncP || len(hooks) > 0 || s.view.chain.hasPendingOpaque() {
 			onMainThread = s.view.runOnMainThread
 		}
 		if onMainThread == nil {
@@ -1027,48 +1418,52 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 		s.view.chain.presentWithHooks(cb, onMainThread, hooks)
 		s.presented(s.drawableTex)
 		s.chained, s.drawableTex = false, mtl.Texture{}
+		s.drawableTexW, s.drawableTexH = 0, 0
 		s.view.clearPendingDrawable()
 	}
 
 	g.cb = mtl.CommandBuffer{}
 
-	for _, s := range presented {
-		// Non-transaction CAMetalLayer fallback: apply opacity changes and flush any hooks on main thread.
-		if !s.view.shouldPresentWithTransaction() {
-			s.applyMLOpaqueIfChanged()
-			if _, hooks := s.takeSyncPresent(); len(hooks) > 0 && s.view.runOnMainThread != nil {
-				s.view.runOnMainThread(func() {
-					objc.ID(class_CATransaction).Send(sel_begin)
-					objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+	for _, s := range withTransaction {
+		s.presented(s.drawableTex)
+		s.drawable.Release()
+		s.drawable, s.drawableTex = ca.MetalDrawable{}, mtl.Texture{}
+		s.drawableTexW, s.drawableTexH = 0, 0
+		s.view.clearPendingDrawable()
+	}
+
+	for _, s := range nonTransaction {
+		// Non-transaction CAMetalLayer fallback: apply opacity changes and flush any hooks on
+		// the main thread (or flush an explicit CATransaction on the render thread when no
+		// main-thread runner is installed).
+		syncP, hooks := s.takeSyncPresent()
+		pendingOpaque := s.hasPendingMLOpaque()
+		if s.view.runOnMainThread != nil && (syncP || pendingOpaque || len(hooks) > 0) {
+			s.view.runOnMainThread(func() {
+				runInCATransaction(func() bool {
+					applied := s.applyMLOpaqueIfChanged()
 					for _, fn := range hooks {
 						fn()
 					}
-					objc.ID(class_CATransaction).Send(sel_commit)
-					ca.FlushTransaction()
+					return applied || len(hooks) > 0
 				})
-			}
+			})
+		} else if pendingOpaque {
+			runInCATransaction(func() bool {
+				return s.applyMLOpaqueIfChanged()
+			})
 		}
 		s.presented(s.drawableTex)
 		s.drawable.Release()
 		s.drawable, s.drawableTex = ca.MetalDrawable{}, mtl.Texture{}
+		s.drawableTexW, s.drawableTexH = 0, 0
 		s.view.clearPendingDrawable()
 	}
 
-	// Drain any hooks queued for surfaces that skipped drawing on this present frame.
-	if present {
-		for _, s := range surfaces {
-			if _, hooks := s.takeSyncPresent(); len(hooks) > 0 && s.view.runOnMainThread != nil {
-				s.view.runOnMainThread(func() {
-					objc.ID(class_CATransaction).Send(sel_begin)
-					objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-					for _, fn := range hooks {
-						fn()
-					}
-					objc.ID(class_CATransaction).Send(sel_commit)
-					ca.FlushTransaction()
-				})
-			}
-		}
+	// Drain pending opacity/hooks ONLY for surfaces that skipped presenting on this frame so
+	// re-entrant hooks queued during present are preserved for the next frame.
+	if present && len(skipped) > 0 {
+		g.drainSkippedUnderlay(skipped)
 	}
 
 	return g.commandBufferError(cb)
@@ -1439,6 +1834,11 @@ func (g *Graphics) waitAndDrainInFlight() error {
 	}
 	g.vb = mtl.Buffer{}
 	g.ib = mtl.Buffer{}
+	g.qb = mtl.Buffer{}
+	g.qbOffset = 0
+	g.quadCount = 0
+	g.inlineQuadCount = 0
+	g.usingInlineQuads = false
 	g.uploadBuffer = mtl.Buffer{}
 	g.uploadOffset = 0
 	g.gen++
@@ -1474,6 +1874,8 @@ func (g *Graphics) Trim() error {
 	if g.closed {
 		return nil
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if g.pool.ID == 0 {
 		pool := cocoa.NSAutoreleasePool_new()
 		defer pool.Release()
@@ -1491,14 +1893,13 @@ func (g *Graphics) Close() error {
 		return nil
 	}
 	g.closed = true
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if g.pool.ID == 0 {
 		pool := cocoa.NSAutoreleasePool_new()
 		defer pool.Release()
 	} else {
-		defer func() {
-			g.pool.Release()
-			g.pool.ID = 0
-		}()
+		defer g.releasePool()
 	}
 
 	drainErr := g.waitAndDrainInFlight()
@@ -1508,6 +1909,12 @@ func (g *Graphics) Close() error {
 	for _, s := range g.snapshotSurfaces() {
 		s.Dispose()
 	}
+	g.surfacesBuf = nil
+	g.presentSurfacesBuf = nil
+	g.withTxBuf = nil
+	g.nonTxBuf = nil
+	g.chainedBuf = nil
+	g.skippedBuf = nil
 
 	for k, vs := range g.vertexStages {
 		if vs.fn != (mtl.Function{}) {
@@ -1567,6 +1974,7 @@ func (g *Graphics) Capabilities() graphicsdriver.DriverCapabilities {
 		NeedsClearingScreen:     g.NeedsClearingScreen(),
 		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
 		Supports3D:              true,
+		SupportsInstancedQuads:  true,
 	}
 }
 
@@ -1590,19 +1998,22 @@ func (g *Graphics) flushRenderCommandEncoderIfNeeded() {
 // rceState is the state set on a render command encoder, so that draw sets only what changed.
 // A new encoder has no textures bound, which the zero textures match.
 type rceState struct {
-	viewportWidth  int
-	viewportHeight int
-	vertexBuffer   mtl.Buffer
-	textures       [graphics.ShaderSrcImageCount]mtl.Texture
-	pipeline       mtl.RenderPipelineState
-	scissor        image.Rectangle
-	scissorSet     bool
-	dssKey         depthStencilKey
-	dssSet         bool
-	cullMode       graphicsdriver.CullMode
-	cullSet        bool
-	winding        mtl.Winding
-	windingSet     bool
+	viewportWidth      int
+	viewportHeight     int
+	vertexBuffer       mtl.Buffer
+	vertexBufferOffset uintptr
+	inlineQuadsBound   bool
+	inlineQuadsGen     uint64
+	textures           [graphics.ShaderSrcImageCount]mtl.Texture
+	pipeline           mtl.RenderPipelineState
+	scissor            image.Rectangle
+	scissorSet         bool
+	dssKey             depthStencilKey
+	dssSet             bool
+	cullMode           graphicsdriver.CullMode
+	cullSet            bool
+	winding            mtl.Winding
+	windingSet         bool
 
 	// The uniform blocks last set, which a draw does not send again: the projection, all the
 	// vertex function reads of the internal block (for 2D), or internal version (for 3D), and
@@ -1618,19 +2029,12 @@ type rceState struct {
 	userVertexBound         bool
 }
 
-func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs [graphics.ShaderSrcImageCount]*Image, indexOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState) error {
-	var totalIndices int
-	for _, r := range dstRegions {
-		if r.IndexCount < 0 {
-			return fmt.Errorf("metal: negative index count %d", r.IndexCount)
-		}
-		totalIndices += r.IndexCount
-	}
-	if totalIndices > 0 && (g.vb == (mtl.Buffer{}) || g.ib == (mtl.Buffer{})) {
-		return fmt.Errorf("metal: DrawTriangles called with %d indices without vertex/index buffers set", totalIndices)
-	}
-	if totalIndices == 0 {
-		return nil
+// prepareDraw sets up the render command encoder and all pipeline/buffer/uniform/texture state
+// shared between DrawTriangles (instanced == false) and DrawQuads (instanced == true).
+// It returns (false, nil) when a required screen source or destination drawable is unavailable.
+func (g *Graphics) prepareDraw(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, instanced bool) (bool, error) {
+	if len(uniforms) < graphics.PreservedUniformDwordCount {
+		return false, fmt.Errorf("metal: uniforms length %d < %d", len(uniforms), graphics.PreservedUniformDwordCount)
 	}
 
 	// A screen read as a source takes its texture before an encoder begins: acquiring it can
@@ -1643,7 +2047,7 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		srcTextures[i] = src.sampledTexture()
 		if src.screen {
 			if srcTextures[i] == (mtl.Texture{}) {
-				return nil
+				return false, nil
 			}
 			// If a non-kept screen is sampled before any draw targeted it, clear it first so it
 			// reads as transparent black rather than undefined swap-buffer pixels.
@@ -1676,7 +2080,7 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		var rpd mtl.RenderPassDescriptor
 		t := dst.mtlTexture()
 		if t == (mtl.Texture{}) {
-			return nil
+			return false, nil
 		}
 
 		// Even though the destination pixels are not used, mtl.LoadActionDontCare might cause glitches
@@ -1723,9 +2127,34 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		})
 		st.viewportWidth, st.viewportHeight = w, h
 	}
-	if st.vertexBuffer != g.vb {
-		g.rce.SetVertexBuffer(g.vb, 0, graphicsdriver.MetalVertexBufferIndex)
-		st.vertexBuffer = g.vb
+
+	// Buffer 0 is shared across DrawTriangles (g.vb), buffered DrawQuads (g.qb+g.qbOffset),
+	// and inline DrawQuads (SetVertexBytes). Track inline vs buffer + offset so they never alias.
+	if instanced {
+		if g.usingInlineQuads {
+			if !st.inlineQuadsBound || st.inlineQuadsGen != g.inlineQuadsGen {
+				byteLen := uintptr(g.inlineQuadCount) * graphics.QuadInstanceBytes
+				g.rce.SetVertexBytes(unsafe.Pointer(&g.inlineQuads[0]), byteLen, graphicsdriver.MetalVertexBufferIndex)
+				st.vertexBuffer = mtl.Buffer{}
+				st.vertexBufferOffset = 0
+				st.inlineQuadsBound = true
+				st.inlineQuadsGen = g.inlineQuadsGen
+			}
+		} else {
+			if st.inlineQuadsBound || st.vertexBuffer != g.qb || st.vertexBufferOffset != g.qbOffset {
+				g.rce.SetVertexBuffer(g.qb, int(g.qbOffset), graphicsdriver.MetalVertexBufferIndex)
+				st.vertexBuffer = g.qb
+				st.vertexBufferOffset = g.qbOffset
+				st.inlineQuadsBound = false
+			}
+		}
+	} else {
+		if st.inlineQuadsBound || st.vertexBuffer != g.vb || st.vertexBufferOffset != 0 {
+			g.rce.SetVertexBuffer(g.vb, 0, graphicsdriver.MetalVertexBufferIndex)
+			st.vertexBuffer = g.vb
+			st.vertexBufferOffset = 0
+			st.inlineQuadsBound = false
+		}
 	}
 
 	// The internal uniform block comes first, then the user's block. Both are already laid out as
@@ -1769,7 +2198,7 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 			} else {
 				buf, offset := g.uploadSpace(nbytes, uniformBufferAlignment)
 				if buf == (mtl.Buffer{}) {
-					return fmt.Errorf("metal: allocating uniform buffer (%d bytes) failed", nbytes)
+					return false, fmt.Errorf("metal: allocating uniform buffer (%d bytes) failed", nbytes)
 				}
 				dstBuf := unsafe.Slice((*byte)(buf.Contents()), offset+nbytes)
 				srcBuf := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(user))), nbytes)
@@ -1794,9 +2223,17 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		}
 	}
 
-	rps, err := shader.RenderPipelineState(dst.colorPixelFormat(), dst.depthPixelFormat(), blend)
+	var (
+		rps mtl.RenderPipelineState
+		err error
+	)
+	if instanced {
+		rps, err = shader.QuadRenderPipelineState(dst.colorPixelFormat(), dst.depthPixelFormat(), blend)
+	} else {
+		rps, err = shader.RenderPipelineState(dst.colorPixelFormat(), dst.depthPixelFormat(), blend)
+	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if st.pipeline != rps {
 		g.rce.SetRenderPipelineState(rps)
@@ -1811,7 +2248,7 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		if !st.dssSet || st.dssKey != dk {
 			dss, err := g.depthStencilState(dk)
 			if err != nil {
-				return err
+				return false, err
 			}
 			g.rce.SetDepthStencilState(dss)
 			st.dssKey = dk
@@ -1833,6 +2270,30 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 		st.cullSet = true
 	}
 
+	return true, nil
+}
+
+func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs [graphics.ShaderSrcImageCount]*Image, indexOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState) error {
+	var totalIndices int
+	for _, r := range dstRegions {
+		if r.IndexCount < 0 {
+			return fmt.Errorf("metal: negative index count %d", r.IndexCount)
+		}
+		totalIndices += r.IndexCount
+	}
+	if totalIndices > 0 && (g.vb == (mtl.Buffer{}) || g.ib == (mtl.Buffer{})) {
+		return fmt.Errorf("metal: DrawTriangles called with %d indices without vertex/index buffers set", totalIndices)
+	}
+	if totalIndices == 0 {
+		return nil
+	}
+
+	ok, err := g.prepareDraw(dst, srcs, shader, uniforms, versions, blend, renderState, false)
+	if err != nil || !ok {
+		return err
+	}
+
+	st := &g.rceState
 	for _, dstRegion := range dstRegions {
 		if dstRegion.IndexCount == 0 {
 			continue
@@ -1855,6 +2316,62 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 	return nil
 }
 
+func (g *Graphics) drawQuads(dst *Image, dstRegions []graphicsdriver.QuadDstRegion, srcs [graphics.ShaderSrcImageCount]*Image, quadOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend) error {
+	if shader.desc.Is3D {
+		return fmt.Errorf("metal: DrawQuads cannot be used with a 3D shader")
+	}
+	if quadOffset < 0 {
+		return fmt.Errorf("metal: negative quad offset %d", quadOffset)
+	}
+	var totalQuads int
+	for _, r := range dstRegions {
+		if r.QuadCount < 0 {
+			return fmt.Errorf("metal: negative quad count %d", r.QuadCount)
+		}
+		totalQuads += r.QuadCount
+	}
+	if totalQuads == 0 {
+		return nil
+	}
+	if (!g.usingInlineQuads && g.qb == (mtl.Buffer{})) || (g.usingInlineQuads && g.inlineQuadCount == 0) {
+		return fmt.Errorf("metal: DrawQuads called with %d quads without quad instances set", totalQuads)
+	}
+	if quadOffset > g.quadCount || totalQuads > g.quadCount-quadOffset {
+		return fmt.Errorf("metal: DrawQuads range [%d, %d) exceeds uploaded quad count %d", quadOffset, quadOffset+totalQuads, g.quadCount)
+	}
+
+	ok, err := g.prepareDraw(dst, srcs, shader, uniforms, versions, blend, graphicsdriver.RenderState{}, true)
+	if err != nil || !ok {
+		return err
+	}
+
+	st := &g.rceState
+	iw, ih := dst.internalSize()
+	vpBounds := image.Rect(0, 0, iw, ih)
+	for _, dstRegion := range dstRegions {
+		if dstRegion.QuadCount == 0 {
+			continue
+		}
+		scissor := dstRegion.Region.Intersect(vpBounds)
+		if !scissor.Empty() {
+			if !st.scissorSet || st.scissor != scissor {
+				g.rce.SetScissorRect(mtl.ScissorRect{
+					X:      scissor.Min.X,
+					Y:      scissor.Min.Y,
+					Width:  scissor.Dx(),
+					Height: scissor.Dy(),
+				})
+				st.scissor = scissor
+				st.scissorSet = true
+			}
+			g.rce.DrawPrimitivesInstanced(mtl.PrimitiveTypeTriangleStrip, 0, 4, dstRegion.QuadCount, quadOffset)
+		}
+		quadOffset += dstRegion.QuadCount
+	}
+
+	return nil
+}
+
 func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
 	if shader == nil {
 		return fmt.Errorf("metal: shader is nil")
@@ -1868,6 +2385,21 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 	}
 
 	return g.draw(dst.(*Image), dstRegions, srcImages, indexOffset, shader.(*Shader), uniforms, versions, blend, renderState)
+}
+
+func (g *Graphics) DrawQuads(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shader graphicsdriver.Shader, dstRegions []graphicsdriver.QuadDstRegion, quadOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	if shader == nil {
+		return fmt.Errorf("metal: shader is nil")
+	}
+
+	var srcImages [graphics.ShaderSrcImageCount]*Image
+	for i, src := range srcs {
+		if src != nil {
+			srcImages[i] = src.(*Image)
+		}
+	}
+
+	return g.drawQuads(dst.(*Image), dstRegions, srcImages, quadOffset, shader.(*Shader), uniforms, versions, blend)
 }
 
 // FlipsY reports true: a texture's rows go down from clip-space Y = 1.

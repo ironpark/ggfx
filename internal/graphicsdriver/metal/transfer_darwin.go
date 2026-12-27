@@ -221,11 +221,17 @@ func (g *Graphics) encodeUpload(dst *Image, buf mtl.Buffer, offset uintptr, args
 // encodeTextureCopy encodes a render pass that copies rects of dst from src: the pixel at p of
 // dst from the one at p.Add(offset) of src. No encoder may be open.
 func (g *Graphics) encodeTextureCopy(src, dst mtl.Texture, rects []image.Rectangle, offset image.Point) error {
+	return g.encodeTextureCopySized(src, dst, dst.Width(), dst.Height(), rects, offset)
+}
+
+// encodeTextureCopySized is encodeTextureCopy when the caller already knows dst's immutable
+// dimensions, avoiding extra Width()/Height() objc_msgSend calls.
+func (g *Graphics) encodeTextureCopySized(src, dst mtl.Texture, dstW, dstH int, rects []image.Rectangle, offset image.Point) error {
 	rps, err := g.transferPipeline(transferCopy, dst.PixelFormat())
 	if err != nil {
 		return err
 	}
-	bounds := image.Rect(0, 0, dst.Width(), dst.Height())
+	bounds := image.Rect(0, 0, dstW, dstH)
 
 	var rpd mtl.RenderPassDescriptor
 	rpd.ColorAttachments[0].LoadAction = mtl.LoadActionLoad
@@ -279,7 +285,7 @@ func (g *Graphics) encodeReadback(src mtl.Texture, buf mtl.Buffer, align uintptr
 		}
 		// The command buffer keeps dst for as long as it needs it.
 		all := [...]image.Rectangle{image.Rect(0, 0, r.Dx(), r.Dy())}
-		err := g.encodeTextureCopy(src, dst, all[:], r.Min)
+		err := g.encodeTextureCopySized(src, dst, r.Dx(), r.Dy(), all[:], r.Min)
 		dst.Release()
 		if err != nil {
 			return err

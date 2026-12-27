@@ -518,23 +518,32 @@ type motionSlot struct {
 	contentLayer objc.ID
 	// attached reports that clipLayer is in a layer: parent's content layer, or with no parent
 	// the root.
-	attached   bool
-	parent     *motionSlot
-	content    motionContentKey
-	hasContent bool
-	tracks     [graphicsdriver.MotionPropertyCount]appliedTrack
+	attached      bool
+	parent        *motionSlot
+	geomSet       bool
+	zPosition     float64
+	hasClip       bool
+	clipFrame     cgRect
+	clipRadius    float64
+	contentBounds cgRect
+	anchor        cgPoint
+	position      cgPoint
+	contentsScale float64
+	content       motionContentKey
+	hasContent    bool
+	tracks        [graphicsdriver.MotionPropertyCount]appliedTrack
 }
 
 func (s *motionSlot) destroy() {
 	if s.contentLayer != 0 {
-		s.contentLayer.Send(sel_removeAllAnimations)
-		s.contentLayer.Send(sel_removeFromSuperlayer)
-		s.contentLayer.Send(sel_release)
+		cocoa.MsgSend0(s.contentLayer, sel_removeAllAnimations)
+		cocoa.MsgSend0(s.contentLayer, sel_removeFromSuperlayer)
+		cocoa.MsgSend0(s.contentLayer, sel_release)
 		s.contentLayer = 0
 	}
 	if s.clipLayer != 0 {
-		s.clipLayer.Send(sel_removeFromSuperlayer)
-		s.clipLayer.Send(sel_release)
+		cocoa.MsgSend0(s.clipLayer, sel_removeFromSuperlayer)
+		cocoa.MsgSend0(s.clipLayer, sel_release)
 		s.clipLayer = 0
 	}
 	s.attached, s.parent = false, nil
@@ -544,8 +553,10 @@ func (s *motionSlot) destroy() {
 // cached IOSurface sprites for a swapChain. All methods are called with
 // swapChain.mu held.
 type motionManager struct {
-	root    objc.ID
-	pending []motionLayer
+	root          objc.ID
+	rootBoundsSet bool
+	rootBounds    cgRect
+	pending       []motionLayer
 	// dirty reports that pending differs from what the layers show, so the next applyLocked
 	// rebuilds them.
 	dirty       bool
@@ -569,6 +580,7 @@ type motionManager struct {
 
 	// What the manager did so far, for tests.
 	slotsMade, contentsSet, animationsSet, constantsSet, spritesCopied, spritesHashed, spritesBuilt int
+	rootFramesSet, geomPropsSet                                                                     int
 }
 
 func (m *motionManager) addResident(id, version uint64) {
@@ -906,8 +918,9 @@ func (m *motionManager) ownFrames(l *motionLayer, frames []*image.RGBA, prev, ne
 			return true
 		}
 	}
-	// The color space is the swap chain's when the book is shown.
-	l.book = newTintedSurface(graphicsdriver.PackMotionFrames(frames, grid), tint, 0)
+	// Pack and tint frames directly into the locked IOSurface without allocating a temporary
+	// heap atlas. The color space is set to the swap chain's when the book is shown.
+	l.book = newTintedFramesSurface(frames, grid, tint, 0)
 	if l.book == 0 {
 		return false
 	}
@@ -954,10 +967,12 @@ func (m *motionManager) destroyLayersLocked() {
 	clear(m.slots)
 	m.slots = m.slots[:0]
 	if m.root != 0 {
-		m.root.Send(sel_removeFromSuperlayer)
-		m.root.Send(sel_release)
+		cocoa.MsgSend0(m.root, sel_removeFromSuperlayer)
+		cocoa.MsgSend0(m.root, sel_release)
 		m.root = 0
 	}
+	m.rootBoundsSet = false
+	m.rootBounds = cgRect{}
 	for k, e := range m.spriteCache {
 		if e.surface != 0 {
 			purego.SyscallN(ioSurface.cfRelease, e.surface)
@@ -1112,6 +1127,182 @@ func (m *motionManager) surfaceForSprite(key motionSpriteKey, src *image.RGBA, c
 	return surface
 }
 
+type tintLUT struct {
+	r, g, b, a [256]byte
+}
+
+func makeTintLUT(col color.NRGBA) tintLUT {
+	var lut tintLUT
+	cr := uint32(col.R)
+	cg := uint32(col.G)
+	cb := uint32(col.B)
+	ca := uint32(col.A)
+	for v := range uint32(256) {
+		lut.r[v] = byte((v*cr*ca + 32512) / 65025)
+		lut.g[v] = byte((v*cg*ca + 32512) / 65025)
+		lut.b[v] = byte((v*cb*ca + 32512) / 65025)
+		lut.a[v] = byte((v*ca + 127) / 255)
+	}
+	return lut
+}
+
+var untintedWhite = color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0xff}
+
+func writeUntintedRowBGRA(dstRow, srcRow []byte) {
+	n := len(srcRow)
+	if n == 0 {
+		return
+	}
+	_ = dstRow[n-1]
+	for i := 0; i < n; i += 4 {
+		sa := srcRow[i+3]
+		if sa == 0 {
+			dstRow[i+3] = 0
+			dstRow[i+2] = 0
+			dstRow[i+1] = 0
+			dstRow[i+0] = 0
+			continue
+		}
+		dstRow[i+3] = sa
+		dstRow[i+2] = srcRow[i+0]
+		dstRow[i+1] = srcRow[i+1]
+		dstRow[i+0] = srcRow[i+2]
+	}
+}
+
+func writeTintedRowBGRA(dstRow, srcRow []byte, lut *tintLUT) {
+	n := len(srcRow)
+	if n == 0 {
+		return
+	}
+	_ = dstRow[n-1]
+	for i := 0; i < n; i += 4 {
+		sa := srcRow[i+3]
+		if sa == 0 {
+			dstRow[i+3] = 0
+			dstRow[i+2] = 0
+			dstRow[i+1] = 0
+			dstRow[i+0] = 0
+			continue
+		}
+		dstRow[i+3] = lut.a[sa]
+		dstRow[i+2] = lut.r[srcRow[i+0]]
+		dstRow[i+1] = lut.g[srcRow[i+1]]
+		dstRow[i+0] = lut.b[srcRow[i+2]]
+	}
+}
+
+// tintRGBAtoBGRA converts a w-by-h premultiplied RGBA region into premultiplied BGRA multiplied by
+// col. It is bit-exact with the integer division formula for every pixel and tint.
+func tintRGBAtoBGRA(dst, src []byte, w, h, dstStride, srcStride int, col color.NRGBA) {
+	if col.A == 0 {
+		clear(dst)
+		return
+	}
+	rowBytes := w * 4
+	if col == untintedWhite {
+		for y := range h {
+			writeUntintedRowBGRA(dst[y*dstStride:y*dstStride+rowBytes], src[y*srcStride:y*srcStride+rowBytes])
+		}
+		return
+	}
+	lut := makeTintLUT(col)
+	for y := range h {
+		writeTintedRowBGRA(dst[y*dstStride:y*dstStride+rowBytes], src[y*srcStride:y*srcStride+rowBytes], &lut)
+	}
+}
+
+// packTintedFramesBGRA packs frames directly into dst (a BGRA buffer of g.Size() pixels with
+// dstStride bytes per row), reproducing PackMotionFrames's 1-px repeated edge borders and tint
+// multiplication bit-for-bit without allocating an intermediate RGBA atlas.
+func packTintedFramesBGRA(dst []byte, dstStride int, frames []*image.RGBA, g graphicsdriver.MotionFrameGrid, col color.NRGBA) {
+	if col.A == 0 {
+		clear(dst)
+		return
+	}
+	white := col == untintedWhite
+	var lut tintLUT
+	if !white {
+		lut = makeTintLUT(col)
+	}
+	rowBytes := g.W * 4
+	cellRowLen := (g.W + 2) * 4
+	for i, f := range frames {
+		x0, y0 := g.Origin(i)
+		for y := range g.H {
+			srcRow := f.Pix[y*f.Stride : y*f.Stride+rowBytes]
+			cellStart := (y0+y)*dstStride + 4*(x0-1)
+			cellRow := dst[cellStart : cellStart+cellRowLen]
+			interior := cellRow[4 : 4+rowBytes]
+			if white {
+				writeUntintedRowBGRA(interior, srcRow)
+			} else {
+				writeTintedRowBGRA(interior, srcRow, &lut)
+			}
+			// Repeat left and right edge pixels of the tinted row.
+			copy(cellRow[:4], interior[:4])
+			copy(cellRow[4+rowBytes:cellRowLen], interior[rowBytes-4:rowBytes])
+		}
+		// Repeat the first and last rows (corners included) into the top and bottom 1-px borders.
+		first := y0*dstStride + 4*(x0-1)
+		last := (y0+g.H-1)*dstStride + 4*(x0-1)
+		copy(dst[first-dstStride:first-dstStride+cellRowLen], dst[first:first+cellRowLen])
+		copy(dst[last+dstStride:last+dstStride+cellRowLen], dst[last:last+cellRowLen])
+	}
+	// Clear any unused trailing grid cells so dst is deterministic even if the backing buffer was
+	// not pre-zeroed.
+	totalCells := g.Cols * g.Rows
+	for i := len(frames); i < totalCells; i++ {
+		cx := (i % g.Cols) * (g.W + 2)
+		cy := (i / g.Cols) * (g.H + 2)
+		for y := range g.H + 2 {
+			off := (cy+y)*dstStride + 4*cx
+			clear(dst[off : off+cellRowLen])
+		}
+	}
+}
+
+// newTintedFramesSurface packs frames directly into a newly allocated BGRA IOSurface matching
+// PackMotionFrames's grid and 1-px repeated edge borders, tinted by col. It returns 0 on failure;
+// the caller releases the returned IOSurface.
+func newTintedFramesSurface(frames []*image.RGBA, g graphicsdriver.MotionFrameGrid, col color.NRGBA, colorSpace uintptr) uintptr {
+	aw, ah := g.Size()
+	if aw <= 0 || ah <= 0 || g.W <= 0 || g.H <= 0 || len(frames) == 0 || len(frames) > g.Count || loadIOSurface() != nil {
+		return 0
+	}
+	for _, f := range frames {
+		if !spriteHasPixels(f) {
+			return 0
+		}
+		if sz := f.Bounds().Size(); sz.X != g.W || sz.Y != g.H {
+			return 0
+		}
+	}
+	io := &ioSurface
+	if colorSpace == 0 {
+		colorSpace = io.kSRGB
+	}
+	surface := newBGRASurface(aw, ah, colorSpace)
+	if surface == 0 {
+		return 0
+	}
+	if r, _, _ := purego.SyscallN(io.lock, surface, 0, 0); int32(r) != 0 {
+		purego.SyscallN(io.cfRelease, surface)
+		return 0
+	}
+	base, _, _ := purego.SyscallN(io.baseAddress, surface)
+	stride, _, _ := purego.SyscallN(io.bytesPerRow, surface)
+	if base == 0 || int(stride) < aw*4 {
+		purego.SyscallN(io.unlock, surface, 0, 0)
+		purego.SyscallN(io.cfRelease, surface)
+		return 0
+	}
+	dst := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), (ah-1)*int(stride)+aw*4)
+	packTintedFramesBGRA(dst, int(stride), frames, g, col)
+	purego.SyscallN(io.unlock, surface, 0, 0)
+	return surface
+}
+
 // newTintedSurface returns an IOSurface of src's pixels multiplied by col, whose colors are of
 // the color space that the CFString colorSpace names, sRGB for none. It returns 0 when none can
 // be made; the caller releases what it returns.
@@ -1149,29 +1340,7 @@ func newTintedSurface(src *image.RGBA, col color.NRGBA, colorSpace uintptr) uint
 	// Premultiplied BGRA of the source multiplied by the tint col. A white premultiplied alpha
 	// mask (r==g==b==a) comes out as the tint by its alpha, and a sprite of many colors keeps
 	// its own.
-	cr := uint32(col.R)
-	cg := uint32(col.G)
-	cb := uint32(col.B)
-	ca := uint32(col.A)
-	for y := range h {
-		srcRow := src.Pix[y*src.Stride:] // Pix begins at the first pixel of the bounds
-		dstRow := dst[y*int(stride):]
-		for x := range w {
-			i := x * 4
-			sa := uint32(srcRow[i+3])
-			if sa == 0 || ca == 0 {
-				dstRow[i+0], dstRow[i+1], dstRow[i+2], dstRow[i+3] = 0, 0, 0, 0
-				continue
-			}
-			sr := uint32(srcRow[i+0])
-			sg := uint32(srcRow[i+1])
-			sb := uint32(srcRow[i+2])
-			dstRow[i+0] = byte((sb*cb*ca + 32512) / 65025)
-			dstRow[i+1] = byte((sg*cg*ca + 32512) / 65025)
-			dstRow[i+2] = byte((sr*cr*ca + 32512) / 65025)
-			dstRow[i+3] = byte((sa*ca + 127) / 255)
-		}
-	}
+	tintRGBAtoBGRA(dst, src.Pix, w, h, int(stride), src.Stride, col)
 	purego.SyscallN(io.unlock, surface, 0, 0)
 	return surface
 }
@@ -1254,10 +1423,12 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 		clear(m.slots)
 		m.slots = m.slots[:0]
 		if m.root != 0 {
-			m.root.Send(sel_removeFromSuperlayer)
-			m.root.Send(sel_release)
+			cocoa.MsgSend0(m.root, sel_removeFromSuperlayer)
+			cocoa.MsgSend0(m.root, sel_release)
 			m.root = 0
 		}
+		m.rootBoundsSet = false
+		m.rootBounds = cgRect{}
 		return
 	}
 	cs := m.colorSpaceLocked(colorSpace)
@@ -1279,14 +1450,21 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 		sy = bounds.Size.Height / float64(pxH)
 	}
 
+	rootCreated := false
 	if m.root == 0 {
-		m.root = objc.ID(class_CALayer).Send(sel_layer)
-		m.root.Send(sel_retain)
-		m.root.Send(sel_setGeometryFlipped, true)
-		m.root.Send(sel_setMasksToBounds, true)
-		hostLayer.Send(sel_addSublayer, m.root)
+		m.root = objc.ID(cocoa.MsgSend0(objc.ID(class_CALayer), sel_layer))
+		cocoa.MsgSend0(m.root, sel_retain)
+		cocoa.MsgSend1(m.root, sel_setGeometryFlipped, 1)
+		cocoa.MsgSend1(m.root, sel_setMasksToBounds, 1)
+		cocoa.MsgSend1(hostLayer, sel_addSublayer, uintptr(m.root))
+		rootCreated = true
 	}
-	m.root.Send(sel_setFrame, bounds)
+	if rootCreated || !m.rootBoundsSet || m.rootBounds != bounds {
+		m.root.Send(sel_setFrame, bounds)
+		m.rootBounds = bounds
+		m.rootBoundsSet = true
+		m.rootFramesSet++
+	}
 
 	// Index existing slots by ID so scrolling/resizing reuses live layers and animations.
 	byID := make(map[uint64]*motionSlot, len(m.slots))
@@ -1319,12 +1497,12 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 			slot = m.slots[i]
 		}
 		if slot == nil {
-			clipL := objc.ID(class_CALayer).Send(sel_layer)
-			clipL.Send(sel_retain)
-			contentL := objc.ID(class_CALayer).Send(sel_layer)
-			contentL.Send(sel_retain)
-			contentL.Send(sel_setAllowsGroupOpacity, true)
-			clipL.Send(sel_addSublayer, contentL)
+			clipL := objc.ID(cocoa.MsgSend0(objc.ID(class_CALayer), sel_layer))
+			cocoa.MsgSend0(clipL, sel_retain)
+			contentL := objc.ID(cocoa.MsgSend0(objc.ID(class_CALayer), sel_layer))
+			cocoa.MsgSend0(contentL, sel_retain)
+			cocoa.MsgSend1(contentL, sel_setAllowsGroupOpacity, 1)
+			cocoa.MsgSend1(clipL, sel_addSublayer, uintptr(contentL))
 			slot = &motionSlot{clipLayer: clipL, contentLayer: contentL}
 			m.slotsMade++
 		}
@@ -1340,16 +1518,25 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 			if parent != nil {
 				super = parent.contentLayer
 			}
-			super.Send(sel_addSublayer, slot.clipLayer)
+			cocoa.MsgSend1(super, sel_addSublayer, uintptr(slot.clipLayer))
 			slot.attached, slot.parent = true, parent
 		}
 		// Later in the list is nearer the viewer, among the layers of one parent.
-		slot.clipLayer.Send(sel_setZPosition, float64(i))
+		zPos := float64(i)
+		if !slot.geomSet || slot.zPosition != zPos {
+			slot.clipLayer.Send(sel_setZPosition, zPos)
+			slot.zPosition = zPos
+			m.geomPropsSet++
+		}
 
 		// No clip, radius or fade leaves the layer clipped by what holds it alone (m.root
 		// masks to the surface), so a hop or a turned corner is never cut to the frame.
 		hasClip := !l.clip.Empty() || l.clipRadius > 0 || l.clipFade != (graphicsdriver.MotionInsets{})
-		slot.clipLayer.Send(sel_setMasksToBounds, hasClip)
+		if !slot.geomSet || slot.hasClip != hasClip {
+			cocoa.MsgSend1(slot.clipLayer, sel_setMasksToBounds, boolToUintptr(hasClip))
+			slot.hasClip = hasClip
+			m.geomPropsSet++
+		}
 		var clipPx image.Rectangle
 		var clipFrame cgRect
 		if hasClip {
@@ -1362,14 +1549,23 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 				Size:   cocoa.CGSize{Width: float64(clipPx.Dx()) * sx, Height: float64(clipPx.Dy()) * sy},
 			}
 		}
-		slot.clipLayer.Send(sel_setFrame, clipFrame)
-		slot.clipLayer.Send(sel_setCornerRadius, float64(l.clipRadius)*sx)
+		if !slot.geomSet || slot.clipFrame != clipFrame {
+			slot.clipLayer.Send(sel_setFrame, clipFrame)
+			slot.clipFrame = clipFrame
+			m.geomPropsSet++
+		}
+		clipRadius := float64(l.clipRadius) * sx
+		if !slot.geomSet || slot.clipRadius != clipRadius {
+			slot.clipLayer.Send(sel_setCornerRadius, clipRadius)
+			slot.clipRadius = clipRadius
+			m.geomPropsSet++
+		}
 		var fade motionFade
 		if l.clipFade != (graphicsdriver.MotionInsets{}) {
 			fade = motionFade{l.clipFade, clipPx.Size(), clipFrame.Size}
 		}
 		if slot.fade != fade {
-			slot.clipLayer.Send(sel_setMask, fade.mask())
+			cocoa.MsgSend1(slot.clipLayer, sel_setMask, uintptr(fade.mask()))
 			slot.fade = fade
 		}
 
@@ -1393,17 +1589,35 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 		} else {
 			contentBounds.Origin.Y = ay
 		}
-		slot.contentLayer.Send(sel_setBounds, contentBounds)
-		slot.contentLayer.Send(sel_setAnchorPoint, anchor)
-		slot.contentLayer.Send(sel_setPosition, cgPoint{
+		if !slot.geomSet || slot.contentBounds != contentBounds {
+			slot.contentLayer.Send(sel_setBounds, contentBounds)
+			slot.contentBounds = contentBounds
+			m.geomPropsSet++
+		}
+		if !slot.geomSet || slot.anchor != anchor {
+			slot.contentLayer.Send(sel_setAnchorPoint, anchor)
+			slot.anchor = anchor
+			m.geomPropsSet++
+		}
+		position := cgPoint{
 			X: float64(l.frame.Min.X-clipPx.Min.X)*sx + ax,
 			Y: float64(l.frame.Min.Y-clipPx.Min.Y)*sy + ay,
-		})
+		}
+		if !slot.geomSet || slot.position != position {
+			slot.contentLayer.Send(sel_setPosition, position)
+			slot.position = position
+			m.geomPropsSet++
+		}
 		layerScale := l.scale
 		if layerScale <= 0 {
 			layerScale = scale
 		}
-		slot.contentLayer.Send(sel_setContentsScale, layerScale)
+		if !slot.geomSet || slot.contentsScale != layerScale {
+			slot.contentLayer.Send(sel_setContentsScale, layerScale)
+			slot.contentsScale = layerScale
+			m.geomPropsSet++
+		}
+		slot.geomSet = true
 
 		// Update content only when visual identity changes.
 		ck := motionContentKey{kind: l.kind}
@@ -1433,23 +1647,23 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 				if l.spriteID != 0 {
 					m.cacheBookSurfaceLocked(ck.sprite, l.grid, l.book)
 				}
-				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+				cocoa.MsgSend1(slot.contentLayer, sel_setBackgroundColor, 0)
 				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
-				slot.contentLayer.Send(sel_setContents, l.book)
+				cocoa.MsgSend1(slot.contentLayer, sel_setContents, l.book)
 			case graphicsdriver.MotionSprite:
 				if l.surface != 0 {
 					if colorSpace != 0 {
 						purego.SyscallN(ioSurface.setValue, l.surface, ioSurface.kColorSpace, colorSpace)
 					}
 					m.cacheSpriteSurfaceLocked(ck.sprite, l.surface)
-					slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+					cocoa.MsgSend1(slot.contentLayer, sel_setBackgroundColor, 0)
 					slot.contentLayer.Send(sel_setCornerRadius, float64(0))
-					slot.contentLayer.Send(sel_setContents, l.surface)
+					cocoa.MsgSend1(slot.contentLayer, sel_setContents, l.surface)
 				} else {
 					surface := m.surfaceForSprite(ck.sprite, l.sprite, colorSpace)
-					slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+					cocoa.MsgSend1(slot.contentLayer, sel_setBackgroundColor, 0)
 					slot.contentLayer.Send(sel_setCornerRadius, float64(0))
-					slot.contentLayer.Send(sel_setContents, surface)
+					cocoa.MsgSend1(slot.contentLayer, sel_setContents, surface)
 					if surface != 0 {
 						_, cached := m.spriteCache[ck.sprite]
 						if ck.sprite.spriteID == 0 || !cached {
@@ -1458,7 +1672,7 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 					}
 				}
 			case graphicsdriver.MotionRect:
-				slot.contentLayer.Send(sel_setContents, uintptr(0))
+				cocoa.MsgSend1(slot.contentLayer, sel_setContents, 0)
 				comps := [4]float64{
 					float64(l.col.R) / 255.0,
 					float64(l.col.G) / 255.0,
@@ -1467,14 +1681,14 @@ func (m *motionManager) applyLocked(hostLayer objc.ID, pxW, pxH int, colorSpace 
 				}
 				col := cgColorCreate(cs, &comps[0])
 				runtime.KeepAlive(comps)
-				slot.contentLayer.Send(sel_setBackgroundColor, col)
+				cocoa.MsgSend1(slot.contentLayer, sel_setBackgroundColor, col)
 				if col != 0 {
 					cgColorRelease(col)
 				}
 				slot.contentLayer.Send(sel_setCornerRadius, ck.cornerRadius)
 			default:
-				slot.contentLayer.Send(sel_setContents, uintptr(0))
-				slot.contentLayer.Send(sel_setBackgroundColor, uintptr(0))
+				cocoa.MsgSend1(slot.contentLayer, sel_setContents, 0)
+				cocoa.MsgSend1(slot.contentLayer, sel_setBackgroundColor, 0)
 				slot.contentLayer.Send(sel_setCornerRadius, float64(0))
 			}
 			slot.content = ck
@@ -1502,9 +1716,28 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 		want[l.tracks[j].prop] = &l.tracks[j]
 	}
 	m.applyFrame(slot, l, want[graphicsdriver.MotionFrame])
-	for p := range want {
+	// Pass 1: remove animations and restore rest values for properties no longer present.
+	// Removals must run before active tracks so removing MotionScaleX/Y does not overwrite
+	// a newly applied MotionScale (which precedes them in enum order) on CALayer.transform.
+	for p, t := range want {
 		prop := graphicsdriver.MotionProperty(p)
-		if prop == graphicsdriver.MotionFrame {
+		if prop == graphicsdriver.MotionFrame || t != nil {
+			continue
+		}
+		cur := &slot.tracks[p]
+		if cur.state == trackAtRest {
+			continue
+		}
+		if cur.state == trackAnimated {
+			slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
+		}
+		setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
+		*cur = appliedTrack{}
+	}
+	// Pass 2: apply all active constant and animated tracks.
+	for p, t := range want {
+		prop := graphicsdriver.MotionProperty(p)
+		if prop == graphicsdriver.MotionFrame || t == nil {
 			continue
 		}
 		// A translation is in pixels, the layer's in points.
@@ -1516,18 +1749,7 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 			unit = sy
 		}
 		cur := &slot.tracks[p]
-		t := want[p]
-		switch {
-		case t == nil:
-			if cur.state == trackAtRest {
-				continue
-			}
-			if cur.state == trackAnimated {
-				slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
-			}
-			setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
-			*cur = appliedTrack{}
-		case t.constant():
+		if t.constant() {
 			v := float64(t.values[0]) * unit
 			if cur.state == trackConstant && cur.value == v {
 				continue
@@ -1538,18 +1760,18 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 			setLayerProperty(slot.contentLayer, prop, v)
 			*cur = appliedTrack{state: trackConstant, value: v}
 			m.constantsSet++
-		default:
-			if cur.state == trackAnimated && cur.unit == unit && cur.track.begin == t.begin && cur.track.sameShape(t) {
-				continue
-			}
-			if cur.state == trackConstant {
-				setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
-			}
-			// Adding under the same key replaces the animation that was there.
-			slot.contentLayer.Send(sel_addAnimationForKey, buildMotionAnimation(t, unit), nsMotionAnimKeys[p])
-			*cur = appliedTrack{state: trackAnimated, track: *t, unit: unit}
-			m.animationsSet++
+			continue
 		}
+		if cur.state == trackAnimated && cur.unit == unit && cur.track.begin == t.begin && cur.track.sameShape(t) {
+			continue
+		}
+		if cur.state == trackConstant {
+			setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
+		}
+		// Adding under the same key replaces the animation that was there.
+		slot.contentLayer.Send(sel_addAnimationForKey, buildMotionAnimation(t, unit), nsMotionAnimKeys[p])
+		*cur = appliedTrack{state: trackAnimated, track: *t, unit: unit}
+		m.animationsSet++
 	}
 }
 
