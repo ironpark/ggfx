@@ -64,7 +64,7 @@ func (g *GeoM) Apply(x, y float64) (float64, float64) {
 }
 
 func (g *GeoM) elements32() (a, b, c, d, tx, ty float32) {
-	return float32(g.a_1) + 1, float32(g.b), float32(g.c), float32(g.d_1) + 1, float32(g.tx), float32(g.ty)
+	return float32(g.a_1 + 1), float32(g.b), float32(g.c), float32(g.d_1 + 1), float32(g.tx), float32(g.ty)
 }
 
 // Element returns a value of a matrix at (i, j).

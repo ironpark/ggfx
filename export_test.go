@@ -14,6 +14,16 @@
 
 package ggfx
 
+import "image"
+
 var (
 	ImageToBytes = imageToBytes
 )
+
+func (i *Image) AdjustedBoundsForTesting() image.Rectangle {
+	return i.adjustedBounds()
+}
+
+func (g *GeoM) Elements32ForTesting() (a, b, c, d, tx, ty float32) {
+	return g.elements32()
+}

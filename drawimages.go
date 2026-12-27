@@ -69,6 +69,14 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	if i.isDisposed() || len(draws) == 0 {
 		return
 	}
+	dstBounds, dstOrigin := i.geometry()
+	if dstBounds.Empty() {
+		for _, dr := range draws {
+			_, _ = dr.Image.geometry()
+		}
+		return
+	}
+	dstRegion := dstBounds.Sub(dstOrigin)
 	if options == nil {
 		options = &DrawImageOptions{}
 	}
@@ -89,8 +97,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 
 	// The translation by (X, Y) and then by geoM, as GeoM.Concat computes it.
 	ga, gb, gc, gd := geoM.a_1+1, geoM.b, geoM.c, geoM.d_1+1
-	ox, oy := i.adjustPosition(0, 0)
-	offsetX, offsetY := float64(ox), float64(oy)
+	offsetX, offsetY := float64(-dstOrigin.X), float64(-dstOrigin.Y)
 	srcs := s.ensureQuadSources(len(draws))
 	regs := s.ensureQuadRegions(len(draws))
 
@@ -129,7 +136,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			regs[k] = sr
 		}
 		shader := builtinShader(filter, builtinshader.AddressUnsafe)
-		i.image.DrawQuadInstances(srcs, qs, options.Blend.internalBlend(), i.adjustedBounds(), regs, shader.shader)
+		i.image.DrawQuadInstances(srcs, qs, options.Blend.internalBlend(), dstRegion, regs, shader.shader)
 		return
 	}
 
@@ -164,5 +171,5 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	}
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
-	i.image.DrawQuads(srcs, vs, options.Blend.internalBlend(), i.adjustedBounds(), regs, shader.shader)
+	i.image.DrawQuads(srcs, vs, options.Blend.internalBlend(), dstRegion, regs, shader.shader)
 }

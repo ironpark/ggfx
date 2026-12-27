@@ -133,12 +133,6 @@ func (i *Image) geometry() (bounds image.Rectangle, origin image.Point) {
 	return b, b.Min
 }
 
-// adjustPosition converts the position in the *Image coordinate to the *render.Image coordinate.
-func (i *Image) adjustPosition(x, y int) (int, int) {
-	_, origin := i.geometry()
-	return x - origin.X, y - origin.Y
-}
-
 // positionOffsetF32 returns the offset that converts a position in the *Image coordinate to
 // the *render.Image coordinate by addition.
 //
@@ -151,6 +145,9 @@ func (i *Image) positionOffsetF32() (float32, float32) {
 // adjustedBounds returns the image's bounds in the *render.Image coordinate.
 func (i *Image) adjustedBounds() image.Rectangle {
 	b, origin := i.geometry()
+	if b.Empty() {
+		return image.Rectangle{}
+	}
 	return b.Sub(origin)
 }
 
