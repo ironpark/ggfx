@@ -538,3 +538,521 @@ func TestReadPixelsRollbackInvalidatesWrittenImages(t *testing.T) {
 		t.Error("destination of a copy before the rolled-back ReadPixels is not invalidated")
 	}
 }
+
+// Mid-flush and borrowed-tail transactional rollbacks must abort collected EnqueueCallbacks with
+// aborted=true, skip borrowed when an earlier command rolled back, and latch flushBatchFailed so
+// subsequent async-draining ReadPixels also see batchFailed=true (B4).
+func TestMidFlushRollbackAbortsCallbacksAndLatchesBatchFailed(t *testing.T) {
+	t.Run("mid-batch sync aborts callbacks and skips borrowed", func(t *testing.T) {
+		h := newFaultHarness(t, false)
+		drv := h.driver
+		written := NewImage(4, 4, nil, "written")
+		trigger := NewImage(2, 2, nil, "trigger")
+		reader := NewImage(2, 2, nil, "reader")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		drv.setHooks(faultHooks{
+			WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+				if img.width == 2 {
+					return batchRolledBackError{}
+				}
+				return nil
+			},
+		})
+
+		var order []string
+		var cb1Calls, cb2Calls int
+		written.WritePixels(nil, makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
+		written.flushBufferedWritePixels()
+		EnqueueCallback(func(aborted bool) {
+			cb1Calls++
+			if aborted {
+				order = append(order, "cb1:aborted")
+			} else {
+				order = append(order, "cb1:committed")
+			}
+		})
+		trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 2), image.Rect(0, 0, 2, 2))
+		trigger.flushBufferedWritePixels()
+		EnqueueCallback(func(aborted bool) {
+			cb2Calls++
+			if aborted {
+				order = append(order, "cb2:aborted")
+			} else {
+				order = append(order, "cb2:committed")
+			}
+		})
+
+		readsBefore := drv.readPixelsCalls.Load()
+		buf := make([]byte, 2*2*4)
+		err := reader.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 2, 2)}})
+		drv.setHooks(faultHooks{})
+		if err == nil {
+			t.Fatal("ReadPixels after mid-batch rollback succeeded, want error")
+		}
+		if got := drv.readPixelsCalls.Load() - readsBefore; got != 0 {
+			t.Errorf("ReadPixels driver calls = %d, want 0 (borrowed must be skipped after mid-batch rollback)", got)
+		}
+		if cb1Calls != 1 || cb2Calls != 1 {
+			t.Errorf("callback call counts = (%d, %d), want (1, 1)", cb1Calls, cb2Calls)
+		}
+		if want := []string{"cb1:aborted", "cb2:aborted"}; !slices.Equal(order, want) {
+			t.Errorf("callback outcomes = %v, want %v", order, want)
+		}
+		if !written.IsInvalidated() {
+			t.Error("written image before mid-batch rollback was not invalidated")
+		}
+	})
+
+	t.Run("borrowed-tail rollback aborts callbacks", func(t *testing.T) {
+		h := newFaultHarness(t, false)
+		drv := h.driver
+		written := NewImage(4, 4, nil, "written")
+		reader := NewImage(2, 2, nil, "reader")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		drv.setHooks(faultHooks{
+			ReadPixels: func(*faultImage, []graphicsdriver.PixelsArgs) error {
+				return batchRolledBackError{}
+			},
+		})
+
+		var cbCalls int
+		var cbAborted bool
+		written.WritePixels(nil, makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
+		written.flushBufferedWritePixels()
+		EnqueueCallback(func(aborted bool) {
+			cbCalls++
+			cbAborted = aborted
+		})
+
+		buf := make([]byte, 2*2*4)
+		err := reader.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 2, 2)}})
+		drv.setHooks(faultHooks{})
+		if err == nil {
+			t.Fatal("ReadPixels returning rollback succeeded, want error")
+		}
+		if cbCalls != 1 || !cbAborted {
+			t.Errorf("callback calls = %d, aborted = %v; want 1, true", cbCalls, cbAborted)
+		}
+		if !written.IsInvalidated() {
+			t.Error("written image before rolled-back ReadPixels was not invalidated")
+		}
+	})
+
+	t.Run("mid-batch async rollback propagates batchFailed to subsequent ReadPixels", func(t *testing.T) {
+		h := newFaultHarness(t, true)
+		drv := h.driver
+		written := NewImage(4, 4, nil, "written")
+		trigger := NewImage(2, 2, nil, "trigger")
+		other := NewImage(4, 4, nil, "other")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		drv.setHooks(faultHooks{
+			WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+				if img.width == 2 {
+					return batchRolledBackError{}
+				}
+				return nil
+			},
+		})
+
+		var cbCalls atomic.Int32
+		var cbAborted atomic.Bool
+		written.WritePixels(nil, makeFilledManagedBytes(4*4*4, 1), image.Rect(0, 0, 4, 4))
+		written.flushBufferedWritePixels()
+		EnqueueCallback(func(aborted bool) {
+			cbCalls.Add(1)
+			cbAborted.Store(aborted)
+		})
+		trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 2), image.Rect(0, 0, 2, 2))
+		trigger.flushBufferedWritePixels()
+
+		// Async end-of-frame flush: returns nil immediately while render thread runs.
+		if err := FlushCommands(drv, graphicsdriver.FlushModeEndFrame); err != nil && !errors.Is(err, batchRolledBackError{}) {
+			t.Fatalf("async flush unexpected error: %v", err)
+		}
+		Sync()
+		drv.setHooks(faultHooks{})
+
+		if cbCalls.Load() != 1 || !cbAborted.Load() {
+			t.Errorf("async rollback callback: calls = %d, aborted = %v; want 1, true", cbCalls.Load(), cbAborted.Load())
+		}
+		if !written.IsInvalidated() {
+			t.Error("written image in rolled-back async batch was not invalidated")
+		}
+
+		// Subsequent ReadPixels must observe priorBatchFailed=true, skip the driver read, and
+		// return the rolled-back error.
+		readsBefore := drv.readPixelsCalls.Load()
+		buf := make([]byte, 4*4*4)
+		err := other.ReadPixels(drv, []graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 4, 4)}})
+		if err == nil {
+			t.Fatal("ReadPixels after async rollback succeeded, want rolled-back error")
+		}
+		if got := drv.readPixelsCalls.Load() - readsBefore; got != 0 {
+			t.Errorf("ReadPixels driver calls after async rollback = %d, want 0", got)
+		}
+	})
+}
+
+// transactionalGeometryDriver models zigdriver's transactional batch semantics: a rollback sets
+// verticesLost and quadsLost, causing subsequent DrawTriangles/DrawQuads to fail until
+// SetVertices/SetQuadInstances are re-issued.
+type transactionalGeometryDriver struct {
+	*offsetDriver
+
+	geomMu           sync.Mutex
+	verticesLost     bool
+	quadsLost        bool
+	uploadedVertices [][]float32
+	uploadedIndices  [][]uint32
+	uploadedQuads    [][]graphics.QuadInstance
+	setVerticesHook  func(call int, vs []float32, es []uint32) error
+	setQuadsHook     func(call int, qs []graphics.QuadInstance) error
+	drawVersions     []graphicsdriver.UniformVersions
+	quadDrawVersions []graphicsdriver.UniformVersions
+}
+
+var (
+	errVerticesLost = errors.New("transactional driver: vertices were lost with a failed submission")
+	errQuadsLost    = errors.New("transactional driver: quads were lost with a failed submission")
+)
+
+func newTransactionalGeometryDriver(d *faultDriver, instanced bool) *transactionalGeometryDriver {
+	return &transactionalGeometryDriver{offsetDriver: newOffsetDriver(d, instanced)}
+}
+
+func (d *transactionalGeometryDriver) markGeometryLost() {
+	d.geomMu.Lock()
+	d.verticesLost = true
+	d.quadsLost = true
+	d.geomMu.Unlock()
+}
+
+func (d *transactionalGeometryDriver) SetVertices(vertices []float32, indices []uint32) error {
+	d.geomMu.Lock()
+	call := len(d.uploadedVertices) + 1
+	hook := d.setVerticesHook
+	d.uploadedVertices = append(d.uploadedVertices, slices.Clone(vertices))
+	d.uploadedIndices = append(d.uploadedIndices, slices.Clone(indices))
+	d.geomMu.Unlock()
+
+	if hook != nil {
+		if err := hook(call, vertices, indices); err != nil {
+			return err
+		}
+	}
+	if err := d.offsetDriver.SetVertices(vertices, indices); err != nil {
+		return err
+	}
+	d.geomMu.Lock()
+	d.verticesLost = false
+	d.geomMu.Unlock()
+	return nil
+}
+
+func (d *transactionalGeometryDriver) SetQuadInstances(quads []graphics.QuadInstance) error {
+	d.geomMu.Lock()
+	call := len(d.uploadedQuads) + 1
+	hook := d.setQuadsHook
+	d.uploadedQuads = append(d.uploadedQuads, slices.Clone(quads))
+	d.geomMu.Unlock()
+
+	if hook != nil {
+		if err := hook(call, quads); err != nil {
+			return err
+		}
+	}
+	if err := d.offsetDriver.SetQuadInstances(quads); err != nil {
+		return err
+	}
+	d.geomMu.Lock()
+	d.quadsLost = false
+	d.geomMu.Unlock()
+	return nil
+}
+
+func (d *transactionalGeometryDriver) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	d.geomMu.Lock()
+	lost := d.verticesLost
+	if !lost {
+		d.drawVersions = append(d.drawVersions, versions)
+	}
+	d.geomMu.Unlock()
+	if lost {
+		return errVerticesLost
+	}
+	return d.offsetDriver.DrawTriangles(dst, srcs, sh, dstRegions, indexOffset, blend, renderState, uniforms, versions)
+}
+
+func (d *transactionalGeometryDriver) DrawQuads(dst graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, sh graphicsdriver.Shader, dstRegions []graphicsdriver.QuadDstRegion, quadOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	d.geomMu.Lock()
+	lost := d.quadsLost
+	if !lost {
+		d.quadDrawVersions = append(d.quadDrawVersions, versions)
+	}
+	d.geomMu.Unlock()
+	if lost {
+		return errQuadsLost
+	}
+	return d.offsetDriver.DrawQuads(dst, srcs, sh, dstRegions, quadOffset, blend, uniforms, versions)
+}
+
+// Mid-chunk transactional rollback must re-upload active chunk vertices and quad instances so
+// remaining draws in the same chunk succeed instead of cascading lost-geometry errors into
+// commandLost / markContentLost on unrelated atlas pages (B5).
+func TestMidChunkRollbackReuploadsGeometry(t *testing.T) {
+	for _, instanced := range []bool{true, false} {
+		name := "fallback"
+		if instanced {
+			name = "instanced"
+		}
+		t.Run(name, func(t *testing.T) {
+			h := newFaultHarness(t, false)
+			drv := newTransactionalGeometryDriver(h.driver, instanced)
+			src := NewImage(4, 4, nil, "src")
+			pageBefore := NewImage(8, 8, nil, "pageBefore")
+			pageAfter := NewImage(8, 8, nil, "pageAfter")
+			quadDstBefore := NewImage(8, 8, nil, "quadDstBefore")
+			quadDstAfter := NewImage(8, 8, nil, "quadDstAfter")
+			trigger := NewImage(2, 2, nil, "trigger")
+			sh := NewShader(faultHarnessShaderIR(), "sh")
+			if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+				t.Fatal(err)
+			}
+
+			pageBeforeID := driverImageID(t, pageBefore)
+			pageAfterID := driverImageID(t, pageAfter)
+			quadDstBeforeID := driverImageID(t, quadDstBefore)
+			quadDstAfterID := driverImageID(t, quadDstAfter)
+			drv.takeDraws()
+
+			h.driver.setHooks(faultHooks{
+				WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+					if img.width == 2 {
+						drv.markGeometryLost()
+						return batchRolledBackError{}
+					}
+					return nil
+				},
+			})
+
+			var cbBeforeAborted, cbBeforeCalls int
+			copyQuad(pageBefore, src, image.Rect(0, 0, 4, 4), sh)
+			quadDstBefore.DrawQuads([graphics.ShaderSrcImageCount]*Image{}, make([]graphics.QuadInstance, 2), graphicsdriver.BlendSourceOver, image.Rect(0, 0, 8, 8), [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+			EnqueueCallback(func(aborted bool) {
+				cbBeforeCalls++
+				if aborted {
+					cbBeforeAborted++
+				}
+			})
+			trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 7), image.Rect(0, 0, 2, 2))
+			trigger.flushBufferedWritePixels()
+			// Unrelated atlas page copy and quad draw in the SAME chunk, AFTER the rollback.
+			copyQuad(pageAfter, src, image.Rect(0, 0, 4, 4), sh)
+			quadDstAfter.DrawQuads([graphics.ShaderSrcImageCount]*Image{}, make([]graphics.QuadInstance, 3), graphicsdriver.BlendSourceOver, image.Rect(0, 0, 8, 8), [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+
+			err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate)
+			h.driver.setHooks(faultHooks{})
+			if !errors.Is(err, batchRolledBackError{}) {
+				t.Fatalf("flush err = %v, want %v", err, batchRolledBackError{})
+			}
+			if errors.Is(err, errVerticesLost) || errors.Is(err, errQuadsLost) {
+				t.Fatalf("flush suffered cascading lost-geometry error: %v", err)
+			}
+			if !pageBefore.IsInvalidated() {
+				t.Error("pageBefore (copied before rollback) was not invalidated")
+			}
+			if pageAfter.IsInvalidated() || pageAfter.state != proxyLive {
+				t.Errorf("pageAfter (copied after rollback in same chunk): state=%v invalidated=%v, want proxyLive/false", pageAfter.state, pageAfter.IsInvalidated())
+			}
+			if cbBeforeCalls != 1 || cbBeforeAborted != 1 {
+				t.Errorf("cbBefore calls=%d aborted=%d, want 1/1", cbBeforeCalls, cbBeforeAborted)
+			}
+
+			drv.geomMu.Lock()
+			svCalls := len(drv.uploadedVertices)
+			sqCalls := len(drv.uploadedQuads)
+			vsEqual := svCalls == 2 && slices.Equal(drv.uploadedVertices[0], drv.uploadedVertices[1])
+			esEqual := svCalls == 2 && slices.Equal(drv.uploadedIndices[0], drv.uploadedIndices[1])
+			qsEqual := !instanced || (sqCalls == 2 && slices.Equal(drv.uploadedQuads[0], drv.uploadedQuads[1]))
+			drawVers := slices.Clone(drv.drawVersions)
+			drv.geomMu.Unlock()
+
+			if svCalls != 2 || !vsEqual || !esEqual {
+				t.Errorf("SetVertices re-upload: calls=%d vsEqual=%v esEqual=%v; want 2/true/true", svCalls, vsEqual, esEqual)
+			}
+			if instanced && (sqCalls != 2 || !qsEqual) {
+				t.Errorf("SetQuadInstances re-upload: calls=%d qsEqual=%v; want 2/true", sqCalls, qsEqual)
+			}
+
+			draws := drv.takeDraws()
+			var wantDraws []offsetDraw
+			if instanced {
+				wantDraws = []offsetDraw{
+					{kind: "t", dst: pageBeforeID, offset: 0},
+					{kind: "q", dst: quadDstBeforeID, offset: 0},
+					{kind: "t", dst: pageAfterID, offset: 6},
+					{kind: "q", dst: quadDstAfterID, offset: 2},
+				}
+			} else {
+				wantDraws = []offsetDraw{
+					{kind: "t", dst: pageBeforeID, offset: 0},
+					{kind: "t", dst: quadDstBeforeID, offset: 12},
+					{kind: "t", dst: pageAfterID, offset: 6},
+					{kind: "t", dst: quadDstAfterID, offset: 24},
+				}
+			}
+			if !slices.Equal(draws, wantDraws) {
+				t.Errorf("draws = %v, want %v", draws, wantDraws)
+			}
+			// Uniform versions after rollback must be refreshed (distinct from pre-rollback draw).
+			if len(drawVers) >= 2 && drawVers[0].Internal == drawVers[len(drawVers)-1].Internal {
+				t.Errorf("uniform version not refreshed after rollback: %+v", drawVers)
+			}
+		})
+	}
+
+	t.Run("re-upload recoverable failure skips remaining draws without panicking", func(t *testing.T) {
+		h := newFaultHarness(t, false)
+		drv := newTransactionalGeometryDriver(h.driver, false)
+		src := NewImage(4, 4, nil, "src")
+		pageAfter := NewImage(8, 8, nil, "pageAfter")
+		disposable := NewImage(4, 4, nil, "disposable")
+		trigger := NewImage(2, 2, nil, "trigger")
+		sh := NewShader(faultHarnessShaderIR(), "sh")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		reuploadErr := errors.New("re-upload SetVertices failed")
+		drv.geomMu.Lock()
+		drv.setVerticesHook = func(call int, _ []float32, _ []uint32) error {
+			if call == 2 {
+				return reuploadErr
+			}
+			return nil
+		}
+		drv.geomMu.Unlock()
+		h.driver.setHooks(faultHooks{
+			WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+				if img.width == 2 {
+					drv.markGeometryLost()
+					return batchRolledBackError{}
+				}
+				return nil
+			},
+		})
+
+		trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 1), image.Rect(0, 0, 2, 2))
+		trigger.flushBufferedWritePixels()
+		copyQuad(pageAfter, src, image.Rect(0, 0, 4, 4), sh)
+		disposable.Dispose()
+
+		err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate)
+		h.driver.setHooks(faultHooks{})
+		if !errors.Is(err, batchRolledBackError{}) || !errors.Is(err, reuploadErr) {
+			t.Fatalf("flush err = %v, want joined rollback + re-upload errors", err)
+		}
+		if !pageAfter.IsInvalidated() {
+			t.Error("pageAfter was not invalidated when re-upload SetVertices failed")
+		}
+		if disposable.state != proxyDisposed {
+			t.Errorf("disposable state = %v, want proxyDisposed (non-draw commands still run)", disposable.state)
+		}
+	})
+
+	t.Run("re-upload terminal failure aborts batch", func(t *testing.T) {
+		h := newFaultHarness(t, false)
+		drv := newTransactionalGeometryDriver(h.driver, false)
+		src := NewImage(4, 4, nil, "src")
+		pageAfter := NewImage(8, 8, nil, "pageAfter")
+		trigger := NewImage(2, 2, nil, "trigger")
+		sh := NewShader(faultHarnessShaderIR(), "sh")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		lostErr := fakeDeviceLostErr{msg: "device lost on re-upload"}
+		drv.geomMu.Lock()
+		drv.setVerticesHook = func(call int, _ []float32, _ []uint32) error {
+			if call == 2 {
+				return lostErr
+			}
+			return nil
+		}
+		drv.geomMu.Unlock()
+		h.driver.setHooks(faultHooks{
+			WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+				if img.width == 2 {
+					drv.markGeometryLost()
+					return batchRolledBackError{}
+				}
+				return nil
+			},
+		})
+
+		trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 1), image.Rect(0, 0, 2, 2))
+		trigger.flushBufferedWritePixels()
+		copyQuad(pageAfter, src, image.Rect(0, 0, 4, 4), sh)
+		createdAfter := NewImage(4, 4, nil, "createdAfter")
+
+		err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate)
+		h.driver.setHooks(faultHooks{})
+		if !errors.Is(err, lostErr) {
+			t.Fatalf("flush err = %v, want %v", err, lostErr)
+		}
+		if !createdAfter.IsInvalidated() || createdAfter.state != proxyFailed {
+			t.Errorf("createdAfter state=%v invalidated=%v, want proxyFailed/true", createdAfter.state, createdAfter.IsInvalidated())
+		}
+		if theCommandQueueManager.loadTerminalErr() == nil {
+			t.Error("terminal error was not latched after terminal re-upload error")
+		}
+	})
+
+	t.Run("no redundant re-upload when no draw follows rollback in chunk", func(t *testing.T) {
+		h := newFaultHarness(t, false)
+		drv := newTransactionalGeometryDriver(h.driver, true)
+		dst := NewImage(8, 8, nil, "dst")
+		trigger := NewImage(2, 2, nil, "trigger")
+		sh := NewShader(faultHarnessShaderIR(), "sh")
+		if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
+			t.Fatal(err)
+		}
+
+		h.driver.setHooks(faultHooks{
+			WritePixels: func(img *faultImage, _ []graphicsdriver.PixelsArgs) error {
+				if img.width == 2 {
+					drv.markGeometryLost()
+					return batchRolledBackError{}
+				}
+				return nil
+			},
+		})
+
+		drawQuad(dst, nil, image.Rectangle{}, sh)
+		dst.DrawQuads([graphics.ShaderSrcImageCount]*Image{}, make([]graphics.QuadInstance, 1), graphicsdriver.BlendSourceOver, image.Rect(0, 0, 8, 8), [graphics.ShaderSrcImageCount]image.Rectangle{}, sh, nil)
+		trigger.WritePixels(nil, makeFilledManagedBytes(4*2*2, 1), image.Rect(0, 0, 2, 2))
+		trigger.flushBufferedWritePixels()
+
+		err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate)
+		h.driver.setHooks(faultHooks{})
+		if !errors.Is(err, batchRolledBackError{}) {
+			t.Fatalf("flush err = %v, want %v", err, batchRolledBackError{})
+		}
+		drv.geomMu.Lock()
+		svCalls := len(drv.uploadedVertices)
+		sqCalls := len(drv.uploadedQuads)
+		drv.geomMu.Unlock()
+		if svCalls != 1 || sqCalls != 1 {
+			t.Errorf("re-uploaded without remaining draws: SetVertices=%d SetQuadInstances=%d, want 1/1", svCalls, sqCalls)
+		}
+	})
+}
