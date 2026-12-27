@@ -179,7 +179,8 @@ func retireLiveReplayers() {
 		liveReplayersM.Unlock()
 		return
 	}
-	var alive []*Replayer
+	var buf [8]*Replayer
+	alive := buf[:0]
 	for wp := range liveReplayers {
 		if p := wp.Value(); p != nil {
 			alive = append(alive, p)
@@ -366,11 +367,15 @@ func (p *Replayer) Replay(batch []byte, screen *ggfx.Image) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	targets, err := singleTarget(&b, screen)
-	if err != nil {
-		return Result{}, err
+	if len(b.Screens()) > 1 {
+		return Result{}, ErrMultiSurface
 	}
-	mr, err := p.replayBatch(&b, targets)
+	var mr MultiResult
+	err = p.runSingle(&b, screen, func(g graphicsdriver.Graphics, target *rd.Target) error {
+		var err error
+		mr, err = p.r.ReplayBatchSingle(g, &b, target)
+		return err
+	})
 	res := Result{Draws: mr.Draws}
 	if len(mr.Presents) > 0 {
 		last := mr.Presents[len(mr.Presents)-1]
@@ -388,20 +393,20 @@ func (p *Replayer) ReplayMulti(batch []byte, targets map[uint32]*ggfx.Image) (Mu
 	if err != nil {
 		return MultiResult{}, err
 	}
+	if screens := b.Screens(); len(screens) <= 1 {
+		var screen *ggfx.Image
+		if len(screens) == 1 {
+			screen = targets[screens[0].SurfaceID]
+		}
+		var mr MultiResult
+		err = p.runSingle(&b, screen, func(g graphicsdriver.Graphics, target *rd.Target) error {
+			var err error
+			mr, err = p.r.ReplayBatchSingle(g, &b, target)
+			return err
+		})
+		return mr, err
+	}
 	return p.replayBatch(&b, targets)
-}
-
-// singleTarget returns the targets of a single-surface batch b drawing to screen, or
-// ErrMultiSurface.
-func singleTarget(b *rd.Batch, screen *ggfx.Image) (map[uint32]*ggfx.Image, error) {
-	screens := b.Screens()
-	if len(screens) > 1 {
-		return nil, ErrMultiSurface
-	}
-	if len(screens) == 1 && screen != nil {
-		return map[uint32]*ggfx.Image{screens[0].SurfaceID: screen}, nil
-	}
-	return nil, nil
 }
 
 func (p *Replayer) replayBatch(b *rd.Batch, targets map[uint32]*ggfx.Image) (MultiResult, error) {
@@ -421,11 +426,20 @@ func (p *Replayer) ReadPixels(batch []byte, screen *ggfx.Image, id uint32, regio
 	if err != nil {
 		return err
 	}
-	targets, err := singleTarget(&b, screen)
-	if err != nil {
-		return err
+	screens := b.Screens()
+	if len(screens) > 1 {
+		return ErrMultiSurface
 	}
-	return p.readPixelsBatch(&b, targets, id, regions, dsts)
+	var surfaceID uint32
+	if len(screens) == 1 {
+		surfaceID = screens[0].SurfaceID
+	}
+	return p.runSingle(&b, screen, func(g graphicsdriver.Graphics, target *rd.Target) error {
+		if _, err := p.r.ReplayBatchSingle(g, &b, target); err != nil {
+			return err
+		}
+		return p.r.ReadPixelsSingle(id, regions, dsts, surfaceID, target)
+	})
 }
 
 // ReadPixelsMulti runs batch, as ReplayMulti does, and then reads regions of the app's image id
@@ -434,6 +448,20 @@ func (p *Replayer) ReadPixelsMulti(batch []byte, targets map[uint32]*ggfx.Image,
 	b, err := rd.ParseBatch(batch)
 	if err != nil {
 		return err
+	}
+	if screens := b.Screens(); len(screens) <= 1 {
+		var surfaceID uint32
+		var screen *ggfx.Image
+		if len(screens) == 1 {
+			surfaceID = screens[0].SurfaceID
+			screen = targets[surfaceID]
+		}
+		return p.runSingle(&b, screen, func(g graphicsdriver.Graphics, target *rd.Target) error {
+			if _, err := p.r.ReplayBatchSingle(g, &b, target); err != nil {
+				return err
+			}
+			return p.r.ReadPixelsSingle(id, regions, dsts, surfaceID, target)
+		})
 	}
 	return p.readPixelsBatch(&b, targets, id, regions, dsts)
 }
@@ -466,6 +494,59 @@ func (p *Replayer) Live() (images, shaders int) {
 	return p.r.Live()
 }
 
+// runSingle is the zero-map fast path of runMulti for batches referencing 0 or 1 surfaces.
+func (p *Replayer) runSingle(b *rd.Batch, screen *ggfx.Image, f func(graphicsdriver.Graphics, *rd.Target) error) error {
+	maxImageSize, _, err := render.DriverLimits()
+	if err != nil {
+		return err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.syncRetireLocked()
+
+	if err := p.r.CheckScreens(b, maxImageSize); err != nil {
+		return err
+	}
+	screens := b.Screens()
+	if len(screens) == 0 {
+		defer p.r.ReleaseBatchScratch()
+		return render.DrawExternallyMulti(nil, func(g graphicsdriver.Graphics, _ []*atlas.ExternalTarget) error {
+			// Consume any frame that finished on the render thread just before this callback.
+			p.syncRetireLocked()
+			return f(g, nil)
+		})
+	}
+	sd := screens[0]
+	if screen == nil {
+		return fmt.Errorf("remote: the batch draws to surface %d screen of %dx%d, and no image is given for it", sd.SurfaceID, sd.Width, sd.Height)
+	}
+	hooks := bridge.Image[*ggfx.Image]()
+	if hooks.Original(screen) != screen || screen.Bounds() != image.Rect(0, 0, sd.Width, sd.Height) {
+		return fmt.Errorf("remote: the screen for surface %d must be an image of %v, not a sub-image or an image of %v", sd.SurfaceID, image.Rect(0, 0, sd.Width, sd.Height), screen.Bounds())
+	}
+	if pending := hooks.Pending(screen); pending != nil {
+		pending.FlushPending(screen)
+	}
+	var renderImgs [1]*render.Image
+	renderImgs[0] = hooks.Render(screen)
+	defer p.r.ReleaseBatchScratch()
+	return render.DrawExternallyMulti(renderImgs[:], func(g graphicsdriver.Graphics, extTargets []*atlas.ExternalTarget) error {
+		t := extTargets[0]
+		if t == nil || t.Image == nil || t.Origin != (image.Point{}) {
+			return fmt.Errorf("remote: the screen image for surface %d is not an image of its own", sd.SurfaceID)
+		}
+		target := rd.Target{
+			Image:          t.Image,
+			Width:          sd.Width,
+			Height:         sd.Height,
+			InternalWidth:  t.InternalWidth,
+			InternalHeight: t.InternalHeight,
+		}
+		p.syncRetireLocked()
+		return f(g, &target)
+	})
+}
+
 // runMulti checks b's screens and targets and runs f in one command-queue flush. b is parsed by
 // the caller, outside p.mu, and once: the checks here and f's replay read the same trailer.
 func (p *Replayer) runMulti(b *rd.Batch, targets map[uint32]*ggfx.Image, f func(graphicsdriver.Graphics, map[uint32]*rd.Target) error) error {
@@ -482,6 +563,7 @@ func (p *Replayer) runMulti(b *rd.Batch, targets map[uint32]*ggfx.Image, f func(
 	}
 	screens := b.Screens()
 	if len(screens) == 0 {
+		defer p.r.ReleaseBatchScratch()
 		return render.DrawExternallyMulti(nil, func(g graphicsdriver.Graphics, _ []*atlas.ExternalTarget) error {
 			// Consume any frame that finished on the render thread just before this callback.
 			p.syncRetireLocked()
@@ -509,6 +591,7 @@ func (p *Replayer) runMulti(b *rd.Batch, targets map[uint32]*ggfx.Image, f func(
 		}
 		renderImgs[i] = hooks.Render(screen)
 	}
+	defer p.r.ReleaseBatchScratch()
 	return render.DrawExternallyMulti(renderImgs, func(g graphicsdriver.Graphics, extTargets []*atlas.ExternalTarget) error {
 		rdTargets := make(map[uint32]*rd.Target, len(screens))
 		for i, sd := range screens {

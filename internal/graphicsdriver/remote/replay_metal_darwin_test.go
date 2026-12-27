@@ -126,6 +126,7 @@ fn fragment(v: Vertex) -> vec4f {
 	e.u8(uint8(b.BlendFactorDestinationAlpha))
 	e.u8(uint8(b.BlendOperationRGB))
 	e.u8(uint8(b.BlendOperationAlpha))
+	e.u8(0) // uniform flags
 	e.u64(1)
 	e.u64(1)
 	e.u32s(u)

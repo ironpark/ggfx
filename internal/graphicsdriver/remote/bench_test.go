@@ -190,6 +190,7 @@ func BenchmarkReplayFrame(b *testing.B) {
 	if _, err := r.Replay(noopDriver{}, frameBatch, target); err != nil {
 		b.Fatal(err)
 	}
+	r.ReleaseBatchScratch()
 
 	b.ReportAllocs()
 	b.ResetTimer()
@@ -197,5 +198,6 @@ func BenchmarkReplayFrame(b *testing.B) {
 		if _, err := r.Replay(noopDriver{}, frameBatch, target); err != nil {
 			b.Fatal(err)
 		}
+		r.ReleaseBatchScratch()
 	}
 }

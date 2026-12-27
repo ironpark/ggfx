@@ -977,6 +977,7 @@ func TestReplayMultiFiltersOffTrailerTargets(t *testing.T) {
 	for range 6 {
 		offTrailer.u8(uint8(graphicsdriver.BlendFactorOne))
 	}
+	offTrailer.u8(0) // uniform flags
 	offTrailer.u64(1)
 	offTrailer.u64(1)
 	offTrailer.u32s(uniformsFor(prog, 32, 32, 1))
@@ -1098,5 +1099,108 @@ func TestMultiSurfaceBudgetOrderIndependent(t *testing.T) {
 	defer t2Over.Image.Dispose()
 	if _, err := r.ReplayMulti(fake, cont.b, map[uint32]*Target{1: t1Wider, 2: t2Over}); err == nil {
 		t.Fatal("ReplayBatch accepted continuing-surface targets exceeding MaxPixels")
+	}
+}
+
+// TestParseBatchAndReplayCtxFastPaths verifies remote_driver_common-O2:
+// ParseBatch zero-alloc single-surface path, small (2..8) linear duplicate scan, and large (>8)
+// map duplicate scan, plus replayCtx lazy promotion and cleanup of Replayer.batchSurfaces.
+func TestParseBatchAndReplayCtxFastPaths(t *testing.T) {
+	// Duplicate ScreenID caught across linear (2, 8) and map (9) thresholds.
+	for _, n := range []int{2, 8, 9} {
+		dup := trailerBatch(n, func(i int) uint32 {
+			if i == n-1 {
+				return 1
+			}
+			return uint32(i + 1)
+		})
+		if _, err := ParseBatch(dup); err == nil {
+			t.Errorf("ParseBatch(%d surfaces) accepted duplicate ScreenID", n)
+		}
+		okBatch := trailerBatch(n, func(i int) uint32 { return uint32(i + 1) })
+		b, err := ParseBatch(okBatch)
+		if err != nil || len(b.Screens()) != n {
+			t.Fatalf("ParseBatch(%d distinct surfaces) = (%d, %v)", n, len(b.Screens()), err)
+		}
+	}
+
+	// Single-surface ParseBatch allocates 0 bytes on the heap.
+	single := trailerBatch(1, func(int) uint32 { return 7 })
+	if allocs := testing.AllocsPerRun(50, func() {
+		b, err := ParseBatch(single)
+		screens := b.Screens()
+		if err != nil || len(screens) != 1 || screens[0].ScreenID != 7 {
+			t.Fatalf("unexpected ParseBatch(1): len=%d err=%v", len(screens), err)
+		}
+	}); allocs != 0 {
+		t.Errorf("ParseBatch(1) allocs = %v, want 0", allocs)
+	}
+
+	// Lazy promotion: 0-surface trailer creating 2 surfaces in ops must promote replayCtx cleanly,
+	// reject missing trailer entries, and clear Replayer.batchSurfaces on exit.
+	fake := fakedriver.New()
+	r := NewReplayer()
+	defer r.Dispose()
+	var twoUntrailed enc
+	twoUntrailed.startBatch()
+	twoUntrailed.u8(opNewScreenImage)
+	twoUntrailed.u32(1)
+	twoUntrailed.u32(1)
+	twoUntrailed.u32(16)
+	twoUntrailed.u32(16)
+	twoUntrailed.u8(opNewScreenImage)
+	twoUntrailed.u32(2)
+	twoUntrailed.u32(2)
+	twoUntrailed.u32(16)
+	twoUntrailed.u32(16)
+	twoUntrailed.finishBatch()
+	if _, err := r.ReplayMulti(fake, twoUntrailed.b, nil); err == nil {
+		t.Fatal("ReplayMulti accepted 2 active surfaces missing from trailer")
+	}
+	if len(r.batchSurfaces) != 0 {
+		t.Errorf("r.batchSurfaces not cleared after ReplayBatch exit: len=%d", len(r.batchSurfaces))
+	}
+
+	// Cross-surface ReadPixelsSingle isolation: two same-sized surfaces (surface 1 screen=10,
+	// surface 2 screen=20); requesting screen 20 with surfaceID=1 must be rejected rather than
+	// reading surface 1's target pixels.
+	t1 := newTargetForSize(fake, 32, 32)
+	t2 := newTargetForSize(fake, 32, 32)
+	defer t1.Image.Dispose()
+	defer t2.Image.Dispose()
+	want1 := []byte{11, 22, 33, 255}
+	if err := t1.Image.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: want1, Region: image.Rect(0, 0, 1, 1)}}); err != nil {
+		t.Fatal(err)
+	}
+	r2 := NewReplayer()
+	defer r2.Dispose()
+	var setup enc
+	setup.startBatch()
+	setup.u8(opNewScreenImage)
+	setup.u32(1)
+	setup.u32(10)
+	setup.u32(32)
+	setup.u32(32)
+	setup.u8(opNewScreenImage)
+	setup.u32(2)
+	setup.u32(20)
+	setup.u32(32)
+	setup.u32(32)
+	setup.finishBatch(
+		ScreenDesc{SurfaceID: 1, ScreenID: 10, Width: 32, Height: 32},
+		ScreenDesc{SurfaceID: 2, ScreenID: 20, Width: 32, Height: 32},
+	)
+	if _, err := r2.ReplayMulti(fake, setup.b, map[uint32]*Target{1: t1, 2: t2}); err != nil {
+		t.Fatalf("setup failed: %v", err)
+	}
+	got := make([]byte, 4)
+	if err := r2.ReadPixelsSingle(20, []image.Rectangle{image.Rect(0, 0, 1, 1)}, [][]byte{got}, 1, t1); err == nil {
+		t.Fatal("ReadPixelsSingle accepted off-surface screen ID 20 with surface 1 target")
+	}
+	if err := r2.ReadPixelsSingle(10, []image.Rectangle{image.Rect(0, 0, 1, 1)}, [][]byte{got}, 1, t1); err != nil {
+		t.Fatalf("ReadPixelsSingle for matching surface 1 screen failed: %v", err)
+	}
+	if !bytes.Equal(got, want1) {
+		t.Fatalf("ReadPixelsSingle got %v, want %v", got, want1)
 	}
 }

@@ -172,3 +172,103 @@ func TestReplayerReplayMultiAndDrawExternallyMulti(t *testing.T) {
 		}
 	})
 }
+
+// TestReplayerReadPixelsRejectsOffTrailerScreen verifies that the 1-surface fast path in
+// ReadPixels and ReadPixelsMulti enforces SurfaceID matching and rejects reading an off-trailer
+// surface's screen ID even when both surfaces have identical dimensions.
+func TestReplayerReadPixelsRejectsOffTrailerScreen(t *testing.T) {
+	capT := &captureTransport{}
+	info := remote.Info{FlipsY: true, A8: true, MaxImageSize: 4096}
+	encG := rd.NewGraphics(info, capT)
+	s1, err := encG.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote, RemoteID: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := encG.NewSurface(graphicsdriver.SurfaceDescriptor{Kind: graphicsdriver.SurfaceKindRemote, RemoteID: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sc1, err := s1.NewScreenImage(32, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s2.NewScreenImage(32, 32); err != nil {
+		t.Fatal(err)
+	}
+	prog, err := shader.CompileUser([]byte(`fn fragment(v: Vertex) -> vec4f { return v.color; }`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sh, err := encG.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := encG.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	setupBatch := capT.batch
+	screens, err := remote.ScreenSizes(setupBatch)
+	if err != nil || len(screens) != 2 {
+		t.Fatalf("setup ScreenSizes = (%+v, %v), want 2 surfaces", screens, err)
+	}
+	screen1ID := screens[0].ScreenID
+	screen2ID := screens[1].ScreenID
+
+	// Build a repeatable draw batch whose trailer names ONLY surface 1 (draws to sc1 only).
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 16, 16, 0, 0, 16, 16, 1, 1, 1, 1)
+	if err := encG.SetVertices(vs, graphics.QuadIndices()); err != nil {
+		t.Fatal(err)
+	}
+	var noSrcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+	u := make([]uint32, graphics.PreservedUniformDwordCount+prog.UniformDwordCount)
+	if err := encG.DrawTriangles(sc1, noSrcs, sh,
+		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 16, 16), IndexCount: 6}}, 0,
+		graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, u,
+		graphicsdriver.UniformVersions{Internal: 1, User: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if err := encG.End(graphicsdriver.FlushModeEndFrame); err != nil {
+		t.Fatal(err)
+	}
+	surf1OnlyBatch := capT.batch
+
+	p := remote.NewReplayer()
+	img1 := ggfx.NewImageWithOptions(image.Rect(0, 0, 32, 32), &ggfx.NewImageOptions{Unmanaged: true})
+	img2 := ggfx.NewImageWithOptions(image.Rect(0, 0, 32, 32), &ggfx.NewImageOptions{Unmanaged: true})
+	defer img1.Deallocate()
+	defer img2.Deallocate()
+	img1.Fill(color.RGBA{0x11, 0x22, 0x33, 0xff})
+	img2.Fill(color.RGBA{0x44, 0x55, 0x66, 0xff})
+
+	var setupErr, singleOffErr, multiOffErr, matchErr error
+	frame(t, false, func(host.Frame) {
+		defer func() {
+			if err := p.Dispose(); err != nil {
+				t.Errorf("p.Dispose: %v", err)
+			}
+		}()
+		if _, setupErr = p.ReplayMulti(setupBatch, map[uint32]*ggfx.Image{1: img1, 2: img2}); setupErr != nil {
+			return
+		}
+		dst := make([]byte, 4)
+		// Batch trailer names ONLY surface 1: reading surface 2's screen ID must be rejected
+		// by both ReadPixels and ReadPixelsMulti.
+		singleOffErr = p.ReadPixels(surf1OnlyBatch, img1, screen2ID, []image.Rectangle{image.Rect(0, 0, 1, 1)}, [][]byte{dst})
+		multiOffErr = p.ReadPixelsMulti(surf1OnlyBatch, map[uint32]*ggfx.Image{1: img1, 2: img2}, screen2ID, []image.Rectangle{image.Rect(0, 0, 1, 1)}, [][]byte{dst})
+		// Reading matching surface 1 screen ID must still succeed.
+		matchErr = p.ReadPixels(surf1OnlyBatch, img1, screen1ID, []image.Rectangle{image.Rect(0, 0, 1, 1)}, [][]byte{dst})
+	})
+	if setupErr != nil {
+		t.Fatalf("setup ReplayMulti: %v", setupErr)
+	}
+	if singleOffErr == nil {
+		t.Fatal("ReadPixels accepted off-trailer surface 2 screen ID with surface 1 target")
+	}
+	if multiOffErr == nil {
+		t.Fatal("ReadPixelsMulti accepted off-trailer surface 2 screen ID with surface 1 trailer")
+	}
+	if matchErr != nil {
+		t.Fatalf("ReadPixels for matching surface 1 screen ID failed: %v", matchErr)
+	}
+}
