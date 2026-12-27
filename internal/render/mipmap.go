@@ -105,6 +105,12 @@ func (i *Image) level(level int) *atlas.Image {
 	}
 
 	l, ok := i.levels[level]
+	if ok && l.img != nil && l.img.IsInvalidated() {
+		l.img.Deallocate()
+		l.img = nil
+		l.dirty = true
+		delete(i.levels, level)
+	}
 	if ok && !l.dirty {
 		l.used = recent.Now()
 		i.levels[level] = l
@@ -178,11 +184,14 @@ func isMipmapRegionAligned(r image.Rectangle, srcW, srcH, level int) bool {
 //
 // An empty region is an unused-slot sentinel and imposes no alignment constraint. When the
 // shader does not read source regions (e.g. AddressUnsafe), a region covering the entire parent
-// has no out-of-bounds neighbors and keeps existing mipmap behavior as long as level L is
-// non-empty. When the shader reads source regions (e.g. AddressClampToZero / AddressRepeat) or r
-// is a strict sub-image, both Min and Max must align to the 2^L texel grid and stay completely
-// within [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L] so right/bottom odd tails
-// are neither clipped to zero nor wrapped early.
+// keeps mipmap sampling as long as dividing level-0 coordinates [0, srcW] by 2^L does not exceed
+// covW + 0.5 (i.e. srcW%(1<<L) <= 1<<(L-1) and srcH%(1<<L) <= 1<<(L-1)) so FilterLinear's
+// p1 = src_pos + 0.5 tap stays strictly inside [0, ox+covW+1) for every interior pixel center
+// and never crosses the 1px transparent atlas padding into a neighbor image.
+// When the shader reads source regions (e.g. AddressClampToZero / AddressRepeat) or r is a strict
+// sub-image, both Min and Max must align to the 2^L texel grid and stay completely within
+// [0, sizeForLevel(srcW, L)<<L] x [0, sizeForLevel(srcH, L)<<L] so right/bottom odd tails are
+// neither clipped to zero nor wrapped early.
 func isMipmapRegionAlignedForMode(r image.Rectangle, srcW, srcH, level int, readsSrcRegions bool) bool {
 	if level <= 0 || r.Empty() {
 		return true
@@ -192,10 +201,11 @@ func isMipmapRegionAlignedForMode(r image.Rectangle, srcW, srcH, level int, read
 	if covW <= 0 || covH <= 0 {
 		return false
 	}
-	if !readsSrcRegions && r == image.Rect(0, 0, srcW, srcH) {
-		return true
-	}
 	mask := (1 << level) - 1
+	if !readsSrcRegions && r == image.Rect(0, 0, srcW, srcH) {
+		half := 1 << (level - 1)
+		return srcW&mask <= half && srcH&mask <= half
+	}
 	if r.Min.X&mask != 0 || r.Min.Y&mask != 0 || r.Max.X&mask != 0 || r.Max.Y&mask != 0 {
 		return false
 	}

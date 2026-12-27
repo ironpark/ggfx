@@ -1456,3 +1456,137 @@ func TestTrimAndTerminateEndToEndPropagationSubprocess(t *testing.T) {
 		}
 	}
 }
+
+// TestWritePixelsConcurrentWithLifecycleRace verifies [core_api_render-B4]: concurrent
+// WritePixels and dirty-tile write-back from background goroutines racing with Init, frame
+// rendering, and Terminate are data-race free in both multi-thread and SingleThread modes.
+func TestWritePixelsConcurrentWithLifecycleRace(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "" {
+		t.Skip("already inside subprocess")
+	}
+	t.Run("MultiThread", func(t *testing.T) {
+		runSubprocess(t, "lifecycle", "TestWritePixelsConcurrentWithLifecycleMultiThreadSubprocess")
+	})
+	t.Run("SingleThread", func(t *testing.T) {
+		runSubprocess(t, "lifecycle", "TestWritePixelsConcurrentWithLifecycleSingleThreadSubprocess")
+	})
+}
+
+func TestWritePixelsConcurrentWithLifecycleMultiThreadSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runWritePixelsConcurrentWithLifecycle(t, false)
+}
+
+func TestWritePixelsConcurrentWithLifecycleSingleThreadSubprocess(t *testing.T) {
+	if os.Getenv(subprocessEnv) != "lifecycle" {
+		t.Skip("subprocess helper")
+	}
+	runWritePixelsConcurrentWithLifecycle(t, true)
+}
+
+func runWritePixelsConcurrentWithLifecycle(t *testing.T, singleThread bool) {
+	t.Helper()
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	if err := render.SetDriver(fakedriver.New(), render.GraphicsLibraryAuto); err != nil {
+		t.Fatalf("render.SetDriver: %v", err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+
+	// Pre-create images before Init so workers hammer WritePixels right across Init -> frames -> Terminate.
+	imgs := make([]*ggfx.Image, 4)
+	for idx := range imgs {
+		imgs[idx] = ggfx.NewImage(32, 32)
+	}
+	// One larger image to also exercise the upload-threshold path during WritePixels.
+	bigImg := ggfx.NewImage(1024, 1024)
+
+	smallPix := make([]byte, 4*32*32)
+	for i := 0; i < len(smallPix); i += 4 {
+		smallPix[i] = 0x40
+		smallPix[i+3] = 0xff
+	}
+	bigPix := make([]byte, 4*1024*1024)
+
+	// Start worker goroutines BEFORE Init to race WritePixels against Init itself.
+	for idx, img := range imgs {
+		wg.Add(1)
+		go func(id int, im *ggfx.Image) {
+			defer wg.Done()
+			dst := ggfx.NewImage(32, 32)
+			defer dst.Deallocate()
+			for n := 0; ; n++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				im.WritePixels(smallPix)
+				im.Set(n%32, (n/32)%32, color.RGBA{R: 0xff, A: 0xff})
+				// Drawing from im triggers pixelCache.writeBackPixels (dots + dirty tiles).
+				dst.DrawImage(im, nil)
+				if id == 0 && n%32 == 0 {
+					bigImg.WritePixels(bigPix)
+				}
+			}
+		}(idx, img)
+	}
+
+	// Let workers spin briefly before Init.
+	time.Sleep(5 * time.Millisecond)
+
+	if err := host.Init(&host.Options{SingleThread: singleThread}); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("host.Init(SingleThread=%v): %v", singleThread, err)
+	}
+
+	// Run frames and read pixels (which populates cached tiles so concurrent Set + DrawImage
+	// exercises dirty-tile write-back via pixelCache.writeBackPixels) while workers keep writing.
+	for frame := range 10 {
+		f, err := host.BeginFrame()
+		if err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("BeginFrame %d: %v", frame, err)
+		}
+		if frame == 2 {
+			// Populate pixelCache tiles on the frame-driving thread (safe in SingleThread mode too).
+			_ = imgs[0].At(0, 0)
+			_ = imgs[1].At(0, 0)
+		}
+		if err := f.End(); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("End %d: %v", frame, err)
+		}
+		if _, err := host.Flush(false); err != nil {
+			close(stop)
+			wg.Wait()
+			t.Fatalf("Flush %d: %v", frame, err)
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Terminate WHILE workers are actively calling WritePixels and writeBackPixels.
+	if err := host.Terminate(); err != nil {
+		close(stop)
+		wg.Wait()
+		t.Fatalf("host.Terminate: %v", err)
+	}
+
+	// Keep hammering briefly after Terminate to verify post-Terminate WritePixels is race-free.
+	time.Sleep(5 * time.Millisecond)
+	close(stop)
+	wg.Wait()
+
+	for _, img := range imgs {
+		img.Deallocate()
+	}
+	bigImg.Deallocate()
+}

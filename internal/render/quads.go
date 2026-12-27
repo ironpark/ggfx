@@ -148,6 +148,7 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 			}
 		}
 	}()
+	i.hasScreenWritePixels = false
 	i.img.DrawQuads(imgs, verts, blend, dstRegion, regs, shader)
 
 	i.cache.reset()
@@ -178,6 +179,7 @@ func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 	src.cache.writeBackPixelsIfNeeded(src.img)
 	i.cache.writeBackPixelsIfNeeded(i.img)
 
+	i.hasScreenWritePixels = false
 	i.img.DrawQuad(src.img, quad, blend, dstRegion, srcRegion, shader)
 
 	i.cache.reset()
@@ -290,6 +292,7 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 			}
 		}
 	}()
+	i.hasScreenWritePixels = false
 	i.img.DrawQuadInstances(imgs, qs, blend, dstRegion, regs, shader)
 
 	i.cache.reset()

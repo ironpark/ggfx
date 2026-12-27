@@ -86,6 +86,10 @@ type Image struct {
 	// inPixelCacheRegistry reports whether the image is in thePixelCacheRegistry.
 	inPixelCacheRegistry bool
 
+	// hasScreenWritePixels reports whether a screen image received a multi-pixel WritePixels
+	// that graphicscommand buffered and has not yet been flushed by a draw in this frame.
+	hasScreenWritePixels bool
+
 	// disposed reports whether a screen image was permanently replaced or its surface disposed.
 	disposed atomic.Bool
 }
@@ -441,6 +445,7 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	}
 
 	i.cache.writeBackPixelsBeforeReset(i.img)
+	i.hasScreenWritePixels = false
 	i.img.DrawTriangles(imgs, vertices, indices, blend, renderState, dstRegion, srcRegions, shader, uniforms)
 
 	// After rendering, the pixel cache and the levels are no longer valid.
@@ -486,7 +491,31 @@ func (i *Image) WritePixels(pix []byte, region image.Rectangle) {
 		panic(fmt.Sprintf("render: len(pix) was %d but must be %d", len(pix), l))
 	}
 	i.cache.writePixels(i.img, pix, region)
+	if i.imageType == atlas.ImageTypeScreen && !region.Empty() && (region.Dx() != 1 || region.Dy() != 1) {
+		i.hasScreenWritePixels = true
+	}
 	i.markLevelsDirty()
+}
+
+// flushPixelCache writes back any pending CPU-side pixel writes (dots or dirty cached tiles)
+// to i's GPU backing image.
+func (i *Image) flushPixelCache() {
+	if i == nil {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if i.external || i.disposed.Load() {
+		return
+	}
+	wroteTile := i.cache.writeBackPixelsIfNeeded(i.img)
+	if i.imageType == atlas.ImageTypeScreen && (wroteTile || i.hasScreenWritePixels) {
+		i.hasScreenWritePixels = false
+		// Screen WritePixels uploads are buffered in graphicscommand and would be deferred past
+		// Flush(true) when no other draw command was enqueued for the frame. Enqueue a no-op
+		// callback so commandQueueManager.detach sees GPU work and uploads before present.
+		atlas.EnqueueCallback(func(bool) {})
+	}
 }
 
 // ReadPixel returns the raw bytes of the single pixel at (x, y). For an A8 image, the alpha byte

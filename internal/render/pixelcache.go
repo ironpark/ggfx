@@ -282,13 +282,14 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 		return pos.In(region)
 	})
 
-	img.WritePixels(driver, pix, region)
+	img.WritePixels(uploadDriver(), pix, region)
 }
 
-// writeBackPixelsIfNeeded applies the pending pixel writes to the GPU.
+// writeBackPixelsIfNeeded applies the pending pixel writes to the GPU and reports whether any
+// dirty cached tile was written back via img.WritePixels.
 // After writeBackPixelsIfNeeded, dots is cleared, but cached tiles might remain.
-func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) {
-	c.writeBackPixels(img, true)
+func (c *pixelCache) writeBackPixelsIfNeeded(img *atlas.Image) bool {
+	return c.writeBackPixels(img, true)
 }
 
 // writeBackPixelsBeforeReset applies pending pixel writes immediately before a reset() that will
@@ -297,26 +298,26 @@ func (c *pixelCache) writeBackPixelsBeforeReset(img *atlas.Image) {
 	c.writeBackPixels(img, false)
 }
 
-func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
+func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) bool {
+	var wroteTile bool
 	if len(c.tiles) > 0 {
 		now := recent.Now()
-		var becameClean bool
 		for idx, t := range c.tiles {
 			if !t.needsWriteBack {
 				continue
 			}
-			img.WritePixels(driver, t.pixels, c.tileRegion(idx))
+			img.WritePixels(uploadDriver(), t.pixels, c.tileRegion(idx))
 			t.needsWriteBack = false
 			t.used = now
-			becameClean = true
+			wroteTile = true
 		}
-		if registerClean && becameClean && c.owner != nil {
+		if registerClean && wroteTile && c.owner != nil {
 			c.owner.registerPixelCache()
 		}
 	}
 
 	if len(c.dots) == 0 {
-		return
+		return wroteTile
 	}
 
 	l := len(c.dots)
@@ -394,6 +395,7 @@ func (c *pixelCache) writeBackPixels(img *atlas.Image, registerClean bool) {
 	img.DrawTriangles(srcs, vs, is, blend, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil)
 
 	clear(c.dots)
+	return wroteTile
 }
 
 // reset clears the cached tiles, keeping the allocated capacity for reuse, and unregisters the

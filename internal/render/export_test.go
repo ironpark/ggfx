@@ -18,6 +18,8 @@ import (
 	"errors"
 	"image"
 	"testing"
+
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
 const (
@@ -36,8 +38,19 @@ func (i *Image) CachedPixelsSizeForTesting() int {
 
 // ReadPixelsForTesting reads the pixels of region.
 func (i *Image) ReadPixelsForTesting(pixels []byte, region image.Rectangle) (bool, error) {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
 	err := i.readPixels(pixels, region)
 	return err == nil, err
+}
+
+// swapDriverForTesting replaces the active driver under lifecycleM and returns the previous one.
+func swapDriverForTesting(g graphicsdriver.Graphics) graphicsdriver.Graphics {
+	lifecycleM.Lock()
+	prev := driver
+	storeDriverLocked(g)
+	lifecycleM.Unlock()
+	return prev
 }
 
 // LoseFrameForTesting ends the open frame with a flush that fails before any of its commands runs,
@@ -53,13 +66,13 @@ func LoseFrameForTesting(t testing.TB) {
 	realDriver := driver
 	d := &importerDriver{Graphics: realDriver}
 	d.beginErr.Store(&beginErr)
-	driver = d
+	storeDriverLocked(d)
 	lifecycleM.Unlock()
 
 	err := errors.Join(Flush(false), DrainDisposals())
 
 	lifecycleM.Lock()
-	driver = realDriver
+	storeDriverLocked(realDriver)
 	lifecycleM.Unlock()
 	theErr.Store(nil)
 	if err := BeginFrame(); err != nil {
