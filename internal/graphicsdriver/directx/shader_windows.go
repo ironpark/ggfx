@@ -55,12 +55,46 @@ func vertexAttributeFormats() []_DXGI_FORMAT {
 	return formats
 }
 
+// quadAttributeFormats returns the per-instance attribute formats matching graphics.QuadInstance
+// (dst_rect at LOC0, src_rect at LOC1, color at LOC2).
+func quadAttributeFormats() [3]_DXGI_FORMAT {
+	return [3]_DXGI_FORMAT{
+		_DXGI_FORMAT_R32G32B32A32_FLOAT,
+		_DXGI_FORMAT_R32G32B32A32_FLOAT,
+		_DXGI_FORMAT_R32G32B32A32_FLOAT,
+	}
+}
+
 const shaderCompileFlags = uint32(_D3DCOMPILE_OPTIMIZATION_LEVEL3)
 
 var (
-	vertexShaderBlobsM sync.Mutex
-	vertexShaderBlobs  = map[int]*_ID3DBlob{}
+	vertexShaderBlobsM     sync.Mutex
+	vertexShaderBlobs      = map[int]*_ID3DBlob{}
+	quadVertexShaderBlobsM sync.Mutex
+	quadVertexShaderBlobs  = map[int]*_ID3DBlob{}
 )
+
+// quadVertexShaderBlob returns the compiled instanced-quad vertex shader every 2D program with
+// textureCount source textures shares. The blob is device independent, lives as long as the
+// process, and must not be released.
+func quadVertexShaderBlob(textureCount int) (*_ID3DBlob, error) {
+	if textureCount < 0 {
+		return nil, fmt.Errorf("directx: invalid texture count %d", textureCount)
+	}
+	quadVertexShaderBlobsM.Lock()
+	defer quadVertexShaderBlobsM.Unlock()
+
+	if b, ok := quadVertexShaderBlobs[textureCount]; ok {
+		return b, nil
+	}
+	src := quadVertexShaderHLSL(textureCount)
+	b, err := _D3DCompile([]byte(src), "quad_shader", nil, nil, quadVertexEntryPoint, VertexShaderProfile, shaderCompileFlags, 0)
+	if err != nil {
+		return nil, fmt.Errorf("directx: D3DCompile for the quad vertex shader failed, original source: %s, %w", src, err)
+	}
+	quadVertexShaderBlobs[textureCount] = b
+	return b, nil
+}
 
 // vertexShaderBlob returns the compiled vertex shader every program with desc.TextureCount source
 // textures shares. The prelude fixes the vertex stage, so it is compiled once per texture count.
