@@ -4,6 +4,7 @@ const errors = @import("../errors.zig");
 const win32 = @import("win32.zig");
 const d3d12 = @import("d3d12.zig");
 const dxgi = @import("dxgi.zig");
+const policy = @import("policy.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = errors.Error;
@@ -116,15 +117,8 @@ pub const CpuDescriptorPool = struct {
     }
 };
 
-const SrvTableKey = [srv_table_size]usize;
-
-const FrameSrvRingState = struct {
-    used_tables: u32 = 0,
-    last_srcs: SrvTableKey = @splat(0),
-    last_gpu: d3d12.D3D12_GPU_DESCRIPTOR_HANDLE = .{ .ptr = 0 },
-    last_valid: bool = false,
-    cache: std.AutoHashMapUnmanaged(SrvTableKey, d3d12.D3D12_GPU_DESCRIPTOR_HANDLE) = .empty,
-};
+const SrvTableKey = policy.SrvTableKey;
+const FrameSrvRingState = policy.FrameSrvCache;
 
 pub const DescriptorManager = struct {
     cbv_srv_uav_size: u32,
@@ -219,7 +213,7 @@ pub const DescriptorManager = struct {
 
     pub fn deinit(self: *DescriptorManager, gpa: Allocator) void {
         for (&self.frames) |*f| {
-            f.cache.deinit(gpa);
+            f.deinit(gpa);
         }
         _ = self.shader_visible_heap.release();
         self.cpu_srv_pool.deinit(gpa);
@@ -295,28 +289,7 @@ pub const DescriptorManager = struct {
 
     pub fn invalidateSrcHandle(self: *DescriptorManager, cpu_ptr: usize) void {
         for (&self.frames) |*f| {
-            if (f.last_valid) {
-                for (f.last_srcs) |s| {
-                    if (s == cpu_ptr) {
-                        f.last_valid = false;
-                        break;
-                    }
-                }
-            }
-            var found = false;
-            var it = f.cache.keyIterator();
-            while (it.next()) |key_ptr| {
-                for (key_ptr.*) |s| {
-                    if (s == cpu_ptr) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (found) break;
-            }
-            if (found) {
-                f.cache.clearRetainingCapacity();
-            }
+            f.invalidateSrcHandle(cpu_ptr);
         }
     }
 
@@ -329,22 +302,15 @@ pub const DescriptorManager = struct {
         frame_index: usize,
         src_handles: [srv_table_size]d3d12.D3D12_CPU_DESCRIPTOR_HANDLE,
     ) bool {
-        const f = &self.frames[frame_index];
         var keys: SrvTableKey = undefined;
         for (src_handles, 0..) |h, i| {
             keys[i] = h.ptr;
         }
-        if (f.last_valid and std.mem.eql(usize, &f.last_srcs, &keys)) return true;
-        return f.cache.contains(keys);
+        return self.frames[frame_index].contains(keys);
     }
 
     pub fn resetFrame(self: *DescriptorManager, frame_index: usize) void {
-        const f = &self.frames[frame_index];
-        f.used_tables = 0;
-        f.last_valid = false;
-        f.last_srcs = @splat(0);
-        f.last_gpu = .{ .ptr = 0 };
-        f.cache.clearRetainingCapacity();
+        self.frames[frame_index].reset();
     }
 
     /// Returns a GPU descriptor handle for the 4-SRV table (t0..t3), reusing a
@@ -362,14 +328,8 @@ pub const DescriptorManager = struct {
         for (src_handles, 0..) |h, i| {
             keys[i] = h.ptr;
         }
-        if (f.last_valid and std.mem.eql(usize, &f.last_srcs, &keys)) {
-            return .{ .gpu = f.last_gpu, .reused = true };
-        }
-        if (f.cache.get(keys)) |cached_gpu| {
-            f.last_srcs = keys;
-            f.last_gpu = cached_gpu;
-            f.last_valid = true;
-            return .{ .gpu = cached_gpu, .reused = true };
+        if (f.lookupAndPromote(keys)) |cached_gpu| {
+            return .{ .gpu = .{ .ptr = cached_gpu }, .reused = true };
         }
 
         const table_idx = f.used_tables;
@@ -390,10 +350,7 @@ pub const DescriptorManager = struct {
         );
 
         const gpu = self.sv_gpu_start.offset(base_desc_idx, self.cbv_srv_uav_size);
-        f.cache.put(gpa, keys, gpu) catch {};
-        f.last_srcs = keys;
-        f.last_gpu = gpu;
-        f.last_valid = true;
+        f.insert(gpa, keys, gpu.ptr);
         return .{ .gpu = gpu, .reused = false };
     }
 };
@@ -463,4 +420,42 @@ test "CpuDescriptorPool alloc OOM while reserving the free-list entry carves no 
     try std.testing.expectEqual(@as(u32, 1), pool.carved);
     try std.testing.expect(pool.free_list.capacity >= 1);
     pool.free(sl);
+}
+
+test "O2: DescriptorManager.invalidateSrcHandle evicts matching keys across frames without flushing live entries" {
+    const gpa = std.testing.allocator;
+    var mgr = DescriptorManager{
+        .cbv_srv_uav_size = 32,
+        .rtv_size = 32,
+        .dsv_size = 32,
+        .frames_in_flight = 2,
+        .cpu_srv_pool = CpuDescriptorPool.init(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, 32),
+        .cpu_rtv_pool = CpuDescriptorPool.init(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4, 32),
+        .cpu_dsv_pool = CpuDescriptorPool.init(d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 4, 32),
+        .null_srv_slot = .{ .chunk_idx = 0, .slot_idx = 0, .handle = .{ .ptr = 0x999 } },
+        .shader_visible_heap = @ptrFromInt(0x1000),
+        .sv_cpu_start = .{ .ptr = 0x10000 },
+        .sv_gpu_start = .{ .ptr = 0x20000 },
+    };
+    defer {
+        for (&mgr.frames) |*f| f.deinit(gpa);
+    }
+
+    const h_dead = [srv_table_size]d3d12.D3D12_CPU_DESCRIPTOR_HANDLE{
+        .{ .ptr = 0x100 }, .{ .ptr = 0x999 }, .{ .ptr = 0x999 }, .{ .ptr = 0x999 },
+    };
+    const h_live = [srv_table_size]d3d12.D3D12_CPU_DESCRIPTOR_HANDLE{
+        .{ .ptr = 0x200 }, .{ .ptr = 0x999 }, .{ .ptr = 0x999 }, .{ .ptr = 0x999 },
+    };
+    mgr.frames[0].insert(gpa, .{ 0x100, 0x999, 0x999, 0x999 }, 0xA000);
+    mgr.frames[0].insert(gpa, .{ 0x200, 0x999, 0x999, 0x999 }, 0xB000);
+    mgr.frames[1].insert(gpa, .{ 0x200, 0x100, 0x999, 0x999 }, 0xC000);
+    mgr.frames[1].insert(gpa, .{ 0x200, 0x999, 0x999, 0x999 }, 0xD000);
+
+    mgr.invalidateSrcHandle(0x100);
+    try std.testing.expect(!mgr.isCached(0, h_dead));
+    try std.testing.expect(mgr.isCached(0, h_live));
+    try std.testing.expect(mgr.isCached(1, h_live));
+    try std.testing.expectEqual(@as(u32, 1), mgr.frames[0].cache.count());
+    try std.testing.expectEqual(@as(u32, 1), mgr.frames[1].cache.count());
 }

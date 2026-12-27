@@ -74,42 +74,7 @@ pub const OwnedBytecode = union(enum) {
     }
 };
 
-pub const PsoKey = struct {
-    rtv_format: dxgi.DXGI_FORMAT,
-    src_rgb: u8,
-    src_a: u8,
-    dst_rgb: u8,
-    dst_a: u8,
-    op_rgb: u8,
-    op_a: u8,
-    has_depth: bool,
-    depth_func: u8,
-    depth_write: bool,
-    cull_mode: u8,
-
-    pub fn init(
-        blend: abi.Blend,
-        rtv_format: dxgi.DXGI_FORMAT,
-        has_depth: bool,
-        render_state: abi.RenderState,
-    ) PsoKey {
-        const eff_depth_func: u8 = if (has_depth) render_state.depth_func else @backingInt(abi.DepthFunc.none);
-        const eff_depth_write: bool = has_depth and (render_state.depth_write != 0);
-        return .{
-            .rtv_format = rtv_format,
-            .src_rgb = blend.src_rgb,
-            .src_a = blend.src_a,
-            .dst_rgb = blend.dst_rgb,
-            .dst_a = blend.dst_a,
-            .op_rgb = blend.op_rgb,
-            .op_a = blend.op_a,
-            .has_depth = has_depth,
-            .depth_func = eff_depth_func,
-            .depth_write = eff_depth_write,
-            .cull_mode = render_state.cull_mode,
-        };
-    }
-};
+pub const PsoKey = policy.PsoKey;
 
 pub const Shader = struct {
     texture_count: u32,
@@ -121,7 +86,7 @@ pub const Shader = struct {
     vs_bytecode: []const u8,
     owned_vs: ?OwnedBytecode = null,
     ps_bytecode: OwnedBytecode,
-    psos: std.AutoHashMapUnmanaged(PsoKey, *d3d12.ID3D12PipelineState) = .empty,
+    psos: std.AutoHashMapUnmanaged(u64, *d3d12.ID3D12PipelineState) = .empty,
 
     pub inline fn is3D(self: *const Shader) bool {
         return (self.flags & abi.shader_is_3d) != 0;
@@ -345,20 +310,17 @@ pub const PipelineCache = struct {
         };
     }
 
-    pub fn getOrCreatePso(
+    pub fn getOrCreatePsoByKey(
         self: *PipelineCache,
         gpa: Allocator,
         device: *d3d12.ID3D12Device,
         shader: *Shader,
-        blend: abi.Blend,
-        rtv_format: dxgi.DXGI_FORMAT,
-        has_depth: bool,
-        render_state: abi.RenderState,
+        key: PsoKey,
         live_pipelines: *u64,
         diag: *Diag,
     ) Error!*d3d12.ID3D12PipelineState {
-        const key = PsoKey.init(blend, rtv_format, has_depth, render_state);
-        if (shader.psos.get(key)) |existing| {
+        const raw_key = key.asU64();
+        if (shader.psos.get(raw_key)) |existing| {
             return existing;
         }
 
@@ -378,12 +340,31 @@ pub const PipelineCache = struct {
             return win32.hrToError(hr);
         }
         const created = pso.?;
-        shader.psos.put(gpa, key, created) catch {
+        shader.psos.put(gpa, raw_key, created) catch {
             _ = created.release();
             return error.OutOfMemory;
         };
         live_pipelines.* += 1;
         return created;
+    }
+
+    pub fn getOrCreatePso(
+        self: *PipelineCache,
+        gpa: Allocator,
+        device: *d3d12.ID3D12Device,
+        shader: *Shader,
+        blend: abi.Blend,
+        rtv_format: dxgi.DXGI_FORMAT,
+        has_depth: bool,
+        render_state: abi.RenderState,
+        live_pipelines: *u64,
+        diag: *Diag,
+    ) Error!*d3d12.ID3D12PipelineState {
+        const key = PsoKey.init(blend, rtv_format, has_depth, render_state) catch |err| {
+            diag.set("directx: invalid blend or render state");
+            return err;
+        };
+        return self.getOrCreatePsoByKey(gpa, device, shader, key, live_pipelines, diag);
     }
 };
 
@@ -471,7 +452,7 @@ pub fn buildPsoDesc(
         .Flags = d3d12.D3D12_PIPELINE_STATE_FLAG_NONE,
     };
     pso_desc.BlendState.RenderTarget[0] = .{
-        .BlendEnable = 1,
+        .BlendEnable = if (key.isOpaqueBlendCopy()) 0 else 1,
         .LogicOpEnable = 0,
         .SrcBlend = src_rgb,
         .DestBlend = dst_rgb,
@@ -561,7 +542,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     const dummy_ps = "ps";
 
     // 2D without depth: depth disabled, CCW off, depth clip off, DSVFormat UNKNOWN.
-    const k2d = PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, false, .{
+    const k2d = try PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, false, .{
         .depth_func = @backingInt(abi.DepthFunc.less),
         .depth_write = 1,
         .cull_mode = @backingInt(abi.CullMode.none),
@@ -570,6 +551,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(@as(u8, @backingInt(abi.DepthFunc.none)), k2d.depth_func);
     try std.testing.expect(!k2d.depth_write);
     const d2d = try buildPsoDesc(null, dummy_vs, dummy_ps, false, k2d, &diag);
+    try std.testing.expectEqual(@as(win32.BOOL, 1), d2d.BlendState.RenderTarget[0].BlendEnable);
     try std.testing.expectEqual(@as(win32.BOOL, 0), d2d.DepthStencilState.DepthEnable);
     try std.testing.expectEqual(d3d12.D3D12_DEPTH_WRITE_MASK_ZERO, d2d.DepthStencilState.DepthWriteMask);
     try std.testing.expectEqual(d3d12.D3D12_COMPARISON_FUNC_ALWAYS, d2d.DepthStencilState.DepthFunc);
@@ -579,7 +561,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(dxgi.DXGI_FORMAT_UNKNOWN, d2d.DSVFormat);
 
     // 3D with depth + DepthLess + DepthWrite + CullBack.
-    const k3d = PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
+    const k3d = try PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
         .depth_func = @backingInt(abi.DepthFunc.less),
         .depth_write = 1,
         .cull_mode = @backingInt(abi.CullMode.back),
@@ -594,7 +576,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(dxgi.DXGI_FORMAT_D32_FLOAT, d3d.DSVFormat);
 
     // 3D without depth + CullFront still sets FrontCounterClockwise=1 and DepthClipEnable=1.
-    const k3d_nodepth = PsoKey.init(blend, dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, false, .{
+    const k3d_nodepth = try PsoKey.init(blend, dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, false, .{
         .depth_func = @backingInt(abi.DepthFunc.none),
         .depth_write = 0,
         .cull_mode = @backingInt(abi.CullMode.front),
@@ -607,7 +589,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(dxgi.DXGI_FORMAT_UNKNOWN, d3d_nd.DSVFormat);
 
     // DepthWrite=1 with DepthFunc=none on depth target enables depth with ALWAYS func.
-    const k_write_only = PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
+    const k_write_only = try PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
         .depth_func = @backingInt(abi.DepthFunc.none),
         .depth_write = 1,
         .cull_mode = @backingInt(abi.CullMode.none),
@@ -618,6 +600,12 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(d3d12.D3D12_COMPARISON_FUNC_ALWAYS, d_wo.DepthStencilState.DepthFunc);
     try std.testing.expectEqual(@as(win32.BOOL, 1), d_wo.RasterizerState.DepthClipEnable);
     try std.testing.expectEqual(@as(win32.BOOL, 0), d_wo.RasterizerState.FrontCounterClockwise);
+
+    // O6: Opaque BlendCopy disables ROP blending (BlendEnable = 0).
+    const blend_copy = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 };
+    const k_copy = try PsoKey.init(blend_copy, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, false, .{});
+    const d_copy = try buildPsoDesc(null, dummy_vs, dummy_ps, false, k_copy, &diag);
+    try std.testing.expectEqual(@as(win32.BOOL, 0), d_copy.BlendState.RenderTarget[0].BlendEnable);
 
     // Verify all DepthFunc & CullMode mappings.
     try std.testing.expectEqual(d3d12.D3D12_COMPARISON_FUNC_LESS_EQUAL, try depthFuncToD3D12(@backingInt(abi.DepthFunc.less_equal), &diag));

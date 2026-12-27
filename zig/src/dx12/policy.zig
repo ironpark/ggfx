@@ -277,6 +277,162 @@ pub fn findFaultingBreadcrumbOp(head: anytype) ?i32 {
     return null;
 }
 
+/// Number of SRV descriptors per shader-visible SRV table (`t0..t3`).
+pub const srv_table_size: u32 = abi.max_src_images;
+pub const SrvTableKey = [srv_table_size]usize;
+
+/// Per-frame SRV descriptor table cache with 1-entry MRU and selective eviction (`O2`).
+pub const FrameSrvCache = struct {
+    used_tables: u32 = 0,
+    last_srcs: SrvTableKey = @splat(0),
+    last_gpu_ptr: u64 = 0,
+    last_valid: bool = false,
+    cache: std.AutoHashMapUnmanaged(SrvTableKey, u64) = .empty,
+
+    pub fn deinit(self: *FrameSrvCache, gpa: std.mem.Allocator) void {
+        self.cache.deinit(gpa);
+    }
+
+    pub fn reset(self: *FrameSrvCache) void {
+        self.used_tables = 0;
+        self.last_valid = false;
+        self.last_srcs = @splat(0);
+        self.last_gpu_ptr = 0;
+        self.cache.clearRetainingCapacity();
+    }
+
+    pub fn contains(self: *const FrameSrvCache, keys: SrvTableKey) bool {
+        if (self.last_valid and std.mem.eql(usize, &self.last_srcs, &keys)) return true;
+        return self.cache.contains(keys);
+    }
+
+    pub fn lookupAndPromote(self: *FrameSrvCache, keys: SrvTableKey) ?u64 {
+        if (self.last_valid and std.mem.eql(usize, &self.last_srcs, &keys)) {
+            return self.last_gpu_ptr;
+        }
+        if (self.cache.get(keys)) |cached_gpu| {
+            self.last_srcs = keys;
+            self.last_gpu_ptr = cached_gpu;
+            self.last_valid = true;
+            return cached_gpu;
+        }
+        return null;
+    }
+
+    pub fn insert(self: *FrameSrvCache, gpa: std.mem.Allocator, keys: SrvTableKey, gpu_ptr: u64) void {
+        self.cache.put(gpa, keys, gpu_ptr) catch {};
+        self.last_srcs = keys;
+        self.last_gpu_ptr = gpu_ptr;
+        self.last_valid = true;
+    }
+
+    /// Removes only cached SRV table entries containing `cpu_ptr`, preserving all unrelated
+    /// live texture tuples so disposing one image does not flush the entire frame SRV cache (`O2`).
+    pub fn invalidateSrcHandle(self: *FrameSrvCache, cpu_ptr: usize) void {
+        if (cpu_ptr == 0) return;
+        if (self.last_valid and std.mem.indexOfScalar(usize, &self.last_srcs, cpu_ptr) != null) {
+            self.last_valid = false;
+        }
+        if (self.cache.count() == 0) return;
+        var it = self.cache.iterator();
+        while (it.next()) |entry| {
+            if (std.mem.indexOfScalar(usize, entry.key_ptr, cpu_ptr) != null) {
+                self.cache.removeByPtr(entry.key_ptr);
+            }
+        }
+    }
+};
+
+/// 64-bit packed PSO lookup key (`O3`).
+/// All validated blend, depth, cull, and DXGI_FORMAT fields fit in 61 bits (3 bits padding),
+/// enabling single-word `u64` equality and hashing without padding bytes.
+pub const PsoKey = packed struct(u64) {
+    rtv_format: i32 = 0,
+    src_rgb: u4 = 0,
+    src_a: u4 = 0,
+    dst_rgb: u4 = 0,
+    dst_a: u4 = 0,
+    op_rgb: u3 = 0,
+    op_a: u3 = 0,
+    has_depth: bool = false,
+    depth_func: u3 = 0,
+    depth_write: bool = false,
+    cull_mode: u2 = 0,
+    _pad: u3 = 0,
+
+    comptime {
+        std.debug.assert(@bitSizeOf(PsoKey) == 64);
+        std.debug.assert(@sizeOf(PsoKey) == 8);
+    }
+
+    pub inline fn asU64(self: PsoKey) u64 {
+        return @bitCast(self);
+    }
+
+    pub inline fn eql(a: PsoKey, b: PsoKey) bool {
+        return a.asU64() == b.asU64();
+    }
+
+    /// Validates `blend` and `render_state` before packing into narrow bitfields so out-of-range
+    /// C-ABI bytes return `error.InvalidArgument` instead of truncating or trapping (`O3`).
+    pub fn init(
+        blend: abi.Blend,
+        rtv_format: i32,
+        has_depth: bool,
+        render_state: abi.RenderState,
+    ) Error!PsoKey {
+        if (!blend.isValid()) return error.InvalidArgument;
+        if (render_state.cull_mode > @backingInt(abi.CullMode.front)) return error.InvalidArgument;
+        const eff_depth_func: u8 = if (has_depth) render_state.depth_func else @backingInt(abi.DepthFunc.none);
+        if (eff_depth_func > @backingInt(abi.DepthFunc.always)) return error.InvalidArgument;
+        const eff_depth_write: bool = has_depth and (render_state.depth_write != 0);
+        return .{
+            .rtv_format = rtv_format,
+            .src_rgb = @intCast(blend.src_rgb),
+            .src_a = @intCast(blend.src_a),
+            .dst_rgb = @intCast(blend.dst_rgb),
+            .dst_a = @intCast(blend.dst_a),
+            .op_rgb = @intCast(blend.op_rgb),
+            .op_a = @intCast(blend.op_a),
+            .has_depth = has_depth,
+            .depth_func = @intCast(eff_depth_func),
+            .depth_write = eff_depth_write,
+            .cull_mode = @intCast(render_state.cull_mode),
+        };
+    }
+
+    /// Reports whether this key represents opaque BlendCopy (`src=ONE, dst=ZERO, op=ADD` for
+    /// both RGB and alpha), where ROP blending can be disabled (`BlendEnable = 0`) bit-exactly
+    /// on UNORM render targets (`O6`).
+    pub inline fn isOpaqueBlendCopy(self: PsoKey) bool {
+        return self.src_rgb == 1 and
+            self.dst_rgb == 0 and
+            self.op_rgb == 0 and
+            self.src_a == 1 and
+            self.dst_a == 0 and
+            self.op_a == 0;
+    }
+};
+
+/// 1-entry MRU PSO fast-path cache for skipping per-draw PSO hash-map lookups (`O3`).
+pub const PsoMru = struct {
+    shader_id: u32 = 0,
+    key: PsoKey = .{},
+
+    pub inline fn reset(self: *PsoMru) void {
+        self.shader_id = 0;
+    }
+
+    pub inline fn matches(self: PsoMru, bound_pipeline: usize, shader_id: u32, key: PsoKey) bool {
+        return bound_pipeline != 0 and self.shader_id == shader_id and self.key.eql(key);
+    }
+
+    pub inline fn update(self: *PsoMru, shader_id: u32, key: PsoKey) void {
+        self.shader_id = shader_id;
+        self.key = key;
+    }
+};
+
 const testing = std.testing;
 
 test "B1: CmdAllocatorPoolState rotates and resets allocators during continuous intermediate submits" {
@@ -585,4 +741,80 @@ test "B7: findFaultingBreadcrumbOp walks pNext past completed head nodes" {
     };
     try testing.expectEqual(@as(?i32, null), findFaultingBreadcrumbOp(@as(?*const FakeNode, &node0_done)));
     try testing.expectEqual(@as(?i32, null), findFaultingBreadcrumbOp(@as(?*const FakeNode, null)));
+}
+
+test "O2: FrameSrvCache.invalidateSrcHandle selectively evicts only matching keys" {
+    const gpa = testing.allocator;
+    var cache = FrameSrvCache{};
+    defer cache.deinit(gpa);
+
+    const k_a = SrvTableKey{ 0x100, 0x999, 0x999, 0x999 };
+    const k_ab = SrvTableKey{ 0x200, 0x100, 0x999, 0x999 };
+    const k_b = SrvTableKey{ 0x200, 0x999, 0x999, 0x999 };
+    const k_cd = SrvTableKey{ 0x300, 0x400, 0x999, 0x999 };
+
+    cache.insert(gpa, k_a, 0xA000);
+    cache.insert(gpa, k_ab, 0xAB00);
+    cache.insert(gpa, k_b, 0xB000);
+    cache.insert(gpa, k_cd, 0xCD00); // last_srcs = k_cd
+    try testing.expectEqual(@as(u32, 4), cache.cache.count());
+
+    // Evicting 0x100 removes k_a and k_ab while preserving k_b, k_cd, and last_valid (k_cd).
+    cache.invalidateSrcHandle(0x100);
+    try testing.expectEqual(@as(u32, 2), cache.cache.count());
+    try testing.expect(!cache.contains(k_a));
+    try testing.expect(!cache.contains(k_ab));
+    try testing.expect(cache.last_valid);
+    try testing.expectEqual(@as(?u64, 0xB000), cache.lookupAndPromote(k_b));
+    try testing.expectEqual(@as(?u64, 0xCD00), cache.lookupAndPromote(k_cd));
+
+    // Evicting 0x400 removes k_cd and clears last_valid (since last_srcs was k_cd), keeping k_b.
+    cache.invalidateSrcHandle(0x400);
+    try testing.expectEqual(@as(u32, 1), cache.cache.count());
+    try testing.expect(!cache.last_valid);
+    try testing.expect(!cache.contains(k_cd));
+    try testing.expectEqual(@as(?u64, 0xB000), cache.lookupAndPromote(k_b));
+}
+
+test "O3 and O6: packed PsoKey validates fields, detects opaque BlendCopy, and drives PsoMru" {
+    const copy_blend = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 };
+    const src_over = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 5, .dst_a = 5, .op_rgb = 0, .op_a = 0 };
+    const sub_blend = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 1, .op_a = 0 };
+
+    const k_copy = try PsoKey.init(copy_blend, 28, false, .{});
+    const k_over = try PsoKey.init(src_over, 28, false, .{});
+    const k_sub = try PsoKey.init(sub_blend, 28, false, .{});
+    const k_depth = try PsoKey.init(copy_blend, 28, true, .{
+        .depth_func = @backingInt(abi.DepthFunc.less),
+        .depth_write = 1,
+        .cull_mode = @backingInt(abi.CullMode.back),
+    });
+
+    try testing.expect(k_copy.isOpaqueBlendCopy());
+    try testing.expect(!k_over.isOpaqueBlendCopy());
+    try testing.expect(!k_sub.isOpaqueBlendCopy());
+    try testing.expect(!k_copy.eql(k_over));
+    try testing.expect(!k_copy.eql(k_depth));
+    try testing.expectEqual(k_copy.asU64(), (try PsoKey.init(copy_blend, 28, false, .{
+        .depth_func = @backingInt(abi.DepthFunc.less),
+        .depth_write = 1,
+    })).asU64());
+
+    // Out-of-range blend/depth/cull values are rejected cleanly without truncation.
+    var bad_blend = copy_blend;
+    bad_blend.src_rgb = 16;
+    try testing.expectError(error.InvalidArgument, PsoKey.init(bad_blend, 28, false, .{}));
+    try testing.expectError(error.InvalidArgument, PsoKey.init(copy_blend, 28, true, .{ .depth_func = 99 }));
+    try testing.expectError(error.InvalidArgument, PsoKey.init(copy_blend, 28, false, .{ .cull_mode = 99 }));
+
+    // 1-entry MRU matches only when pipeline is bound and both shader_id and packed key match.
+    var mru = PsoMru{};
+    try testing.expect(!mru.matches(0x1234, 1, k_copy));
+    mru.update(1, k_copy);
+    try testing.expect(!mru.matches(0, 1, k_copy));
+    try testing.expect(mru.matches(0x1234, 1, k_copy));
+    try testing.expect(!mru.matches(0x1234, 2, k_copy));
+    try testing.expect(!mru.matches(0x1234, 1, k_over));
+    mru.reset();
+    try testing.expect(!mru.matches(0x1234, 1, k_copy));
 }

@@ -184,8 +184,10 @@ pub const Backend = struct {
     batch_slot_index: usize = 0,
     batch_new_images: usize = 0,
     batch_had_submit: bool = false,
-    /// Per-frame-in-flight resources. All operational paths MUST obtain the active slot via
-    /// `readySlot(diag)` so deferred fence waits and slot reclamation are never bypassed.
+    /// Per-frame-in-flight resources. Operational paths obtain the active slot via `readySlot(diag)`
+    /// so deferred fence waits and slot reclamation are never bypassed (except `acquireUploadArena`,
+    /// which checks `cur_slot.ready` non-blockingly since an unready slot clears its uniform cache in
+    /// `reclaimFrame()` before any draw can touch it).
     slots_unguarded: [max_frames]FrameSlot = @splat(.{}),
     cmd_allocators: [policy.cmd_allocator_count]?*d3d12.ID3D12CommandAllocator = @splat(null),
     cmd_alloc_pool: policy.CmdAllocatorPoolState = .{},
@@ -239,6 +241,7 @@ pub const Backend = struct {
 
     // Per-command-list binding state cache (reset on every cmd_list.Reset)
     cache: state_cache.BindCache = .{},
+    pso_mru: policy.PsoMru = .{},
     invariants_set: bool = false,
     bound_rtv: usize = 0,
     bound_dsv: usize = 0,
@@ -1163,6 +1166,15 @@ pub const Backend = struct {
         const i_bytes = std.mem.sliceAsBytes(indices);
 
         const slot = try self.readySlot(diag);
+        // Unpin obsolete active geometry before allocating new buffers so completed chunks
+        // and retired upload buffers holding only the previous geometry can be reclaimed
+        // immediately instead of triggering an unnecessary ring growth (O5). Open-CL uses are
+        // protected by `dirty`/`awaiting_submit`, in-flight GPU work by `serial`, and `v_alloc`
+        // dirties its own chunk before `i_alloc` runs.
+        self.active_buffers_valid = false;
+        self.active_vbv = .{};
+        self.active_ibv = .{};
+
         const ring = &slot.upload_ring;
         const v_alloc = try ring.alloc(self.gpa, self.device, v_bytes.len, upload.vb_ib_alignment, self.ringSync(), diag);
         @memcpy(v_alloc.cpu_ptr[0..v_bytes.len], v_bytes);
@@ -1500,6 +1512,7 @@ pub const Backend = struct {
         slot.deferred_shaders.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         const sh = try self.shaders.remove(id);
         self.cache.pipeline = 0;
+        self.pso_mru.reset();
         slot.deferred_shaders.appendAssumeCapacity(.{
             .shader = sh,
             .stamp = policy.stampDeferred(self.cmd_list_open, self.cmd_list_has_work, self.last_submitted_serial),
@@ -1740,6 +1753,12 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
 
+        const has_depth = dst.hasDepth();
+        const pso_key = pipeline.PsoKey.init(dc.blend, dst.dxgiFormat(), has_depth, dc.render_state) catch |err| {
+            diag.set("directx: invalid blend or render state");
+            return err;
+        };
+
         const user_cb_aligned: u32 = @max(std.mem.alignForward(u32, shader.user_cb_size, @intCast(upload.cbv_alignment)), @as(u32, @intCast(upload.cbv_alignment)));
 
         // Collect CPU SRV handles up front so we can check whether the tuple is already cached.
@@ -1750,12 +1769,6 @@ pub const Backend = struct {
             } else {
                 src_cpu_handles[i] = self.descriptors.null_srv_slot.handle;
             }
-        }
-
-        // Apply any deferred DirectComposition shrink scheduled by `trim()` or exiting live resize
-        // before opening the command list and acquiring back buffer transitions.
-        if (dst.is_screen) {
-            try self.maybeShrinkScreenSwapChain(dst.surface_handle, dst.width, dst.height, diag);
         }
 
         const slot = try self.readySlot(diag);
@@ -1788,15 +1801,58 @@ pub const Backend = struct {
         var barrier_count: usize = 0;
 
         if (dst.is_screen) {
+            // Coalesce swapchain shrink/alpha/detach inspection with back-buffer acquisition into
+            // a single `surfaces_lock` acquisition on the steady-state fast path (O4).
             self.surfaces_lock.lock();
-            const surf_opt = self.surfaces.getOpt(dst.surface_handle);
+            var surf_opt = self.surfaces.getOpt(dst.surface_handle);
             if (surf_opt == null or surf_opt.?.*.swapchain == null) {
                 self.surfaces_lock.unlock();
                 diag.print("directx: screen image surface 0x{x} has no swapchain", .{dst.surface_handle});
                 return error.SurfaceLost;
             }
-            const surf = surf_opt.?.*;
-            const sc = &surf.swapchain.?;
+            var surf = surf_opt.?.*;
+            var sc = &surf.swapchain.?;
+            const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
+            if (!live_resizing and surf.shrink_check_pending.swap(false, .acq_rel)) {
+                sc.requestShrinkAfterNonLiveResize(dst.width, dst.height);
+            }
+            const desired_opaque = surf.target_opaque.load(.acquire);
+            const need_alpha_recreate = !surf.drawn and surf.dcomp != null and sc.needsAlphaModeRecreate(desired_opaque);
+            const need_resize = !need_alpha_recreate and ((!live_resizing and sc.shrink_requested and !surf.drawn) or !sc.buffers_valid);
+            const may_detach = !surf.drawn and surf.dcomp != null and !sc.attach_pending and surf.sync_requested.load(.acquire);
+            if (need_alpha_recreate or need_resize or may_detach) {
+                // Slow path: unlock before DXGI/DComp calls and GPU waits.
+                if (!surf.drawn) surf.late = !surf.sync_requested.load(.acquire);
+                self.surfaces_lock.unlock();
+
+                try self.applyScreenSwapChainSlowPath(
+                    surf,
+                    dst.width,
+                    dst.height,
+                    desired_opaque,
+                    need_alpha_recreate,
+                    need_resize,
+                    may_detach,
+                    diag,
+                );
+                try self.ensureCmdListOpen(diag);
+
+                self.surfaces_lock.lock();
+                surf_opt = self.surfaces.getOpt(dst.surface_handle);
+                if (surf_opt == null or surf_opt.?.*.swapchain == null) {
+                    self.surfaces_lock.unlock();
+                    diag.print("directx: screen image surface 0x{x} has no swapchain", .{dst.surface_handle});
+                    return error.SurfaceLost;
+                }
+                surf = surf_opt.?.*;
+                sc = &surf.swapchain.?;
+                if (!surf.drawn) {
+                    surf.late = !sc.attach_pending;
+                }
+            } else if (!surf.drawn) {
+                surf.late = !sc.attach_pending;
+            }
+
             dst_res = sc.currentResource() catch |err| {
                 self.surfaces_lock.unlock();
                 diag.print("directx: screen image surface 0x{x} has no valid back buffer", .{dst.surface_handle});
@@ -1871,7 +1927,6 @@ pub const Backend = struct {
         }
 
         // Bind RTV (and optional DSV for depth-enabled offscreen targets).
-        const has_depth = dst.hasDepth();
         const dst_dsv_handle: ?d3d12.D3D12_CPU_DESCRIPTOR_HANDLE = if (has_depth) dst.cpu_dsv.?.handle else null;
         const dst_dsv_ptr: usize = if (dst_dsv_handle) |h| h.ptr else 0;
         if (self.bound_rtv != dst_rtv.ptr or self.bound_dsv != dst_dsv_ptr) {
@@ -1915,11 +1970,11 @@ pub const Backend = struct {
             self.binds_skipped += 1;
         }
 
-        // Vertex & Index buffers (stamp any shared upload chunk or upload-ring range referenced by
-        // active geometry, which may have been allocated by an earlier command list).
-        self.markSharedBuffersPendingForActiveGeometry();
-        for (self.activeGeometryRanges()) |g| slot.upload_ring.markUsed(g.addr, g.size);
+        // Vertex & Index buffers: only mark referenced shared/upload chunks when binding a view
+        // not already bound in the open command list (O4).
         if (!self.bound_vbv.eql(self.active_vbv)) {
+            self.markSharedBuffersPendingForAddr(self.active_vbv.BufferLocation);
+            slot.upload_ring.markUsed(self.active_vbv.BufferLocation, self.active_vbv.SizeInBytes);
             const vbvs = [1]d3d12.D3D12_VERTEX_BUFFER_VIEW{self.active_vbv};
             self.cmd_list.iaSetVertexBuffers(0, &vbvs);
             self.bound_vbv = self.active_vbv;
@@ -1927,40 +1982,43 @@ pub const Backend = struct {
             self.binds_skipped += 1;
         }
         if (!self.bound_ibv.eql(self.active_ibv)) {
+            self.markSharedBuffersPendingForAddr(self.active_ibv.BufferLocation);
+            slot.upload_ring.markUsed(self.active_ibv.BufferLocation, self.active_ibv.SizeInBytes);
             self.cmd_list.iaSetIndexBuffer(&self.active_ibv);
             self.bound_ibv = self.active_ibv;
         } else {
             self.binds_skipped += 1;
         }
 
-        // PSO (keyed by shader, blend, rtv_format, has_depth, render_state).
-        const pso = try self.pipelines.getOrCreatePso(
-            self.gpa,
-            self.device,
-            shader,
-            dc.blend,
-            dst.dxgiFormat(),
-            has_depth,
-            dc.render_state,
-            &self.live_pipelines,
-            diag,
-        );
-        const pso_addr = @intFromPtr(pso);
-        if (self.cache.pipeline != pso_addr) {
-            self.cmd_list.setPipelineState(pso);
-            self.cache.pipeline = pso_addr;
-        } else {
+        // PSO (1-entry MRU fast path skips hash-map lookup on unchanged shader + packed PsoKey, O3).
+        if (self.pso_mru.matches(self.cache.pipeline, dc.shader, pso_key)) {
             self.binds_skipped += 1;
+        } else {
+            const pso = try self.pipelines.getOrCreatePsoByKey(
+                self.gpa,
+                self.device,
+                shader,
+                pso_key,
+                &self.live_pipelines,
+                diag,
+            );
+            const pso_addr = @intFromPtr(pso);
+            if (self.cache.pipeline != pso_addr) {
+                self.cmd_list.setPipelineState(pso);
+                self.cache.pipeline = pso_addr;
+            } else {
+                self.binds_skipped += 1;
+            }
+            self.pso_mru.update(dc.shader, pso_key);
         }
 
         // Root Parameter [0]: Root CBV b0 (internal uniforms, 512 B = align256(288 B)).
         const ring = &slot.upload_ring;
         const internal_cb_size: usize = comptime std.mem.alignForward(usize, abi.internal_uniform_bytes, upload.cbv_alignment);
-        const internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (dc.internal_version != 0 and ring.last_internal_version == dc.internal_version) blk: {
-            self.markSharedBuffersPendingForAddr(ring.last_internal_gpu);
-            ring.markUsed(ring.last_internal_gpu, internal_cb_size);
-            break :blk ring.last_internal_gpu;
-        } else blk: {
+        const internal_dedup = dc.internal_version != 0 and ring.last_internal_version == dc.internal_version;
+        const internal_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (internal_dedup)
+            ring.last_internal_gpu
+        else blk: {
             const src_bytes = std.mem.asBytes(dc.internal);
             if (self.sharedCbvAddress(src_bytes, internal_cb_size)) |gpu_addr| {
                 ring.last_internal_version = dc.internal_version;
@@ -1977,6 +2035,10 @@ pub const Backend = struct {
         };
 
         if (self.bound_internal_gpu != internal_gpu) {
+            if (internal_dedup) {
+                self.markSharedBuffersPendingForAddr(internal_gpu);
+                ring.markUsed(internal_gpu, internal_cb_size);
+            }
             self.cmd_list.setGraphicsRootConstantBufferView(0, internal_gpu);
             self.bound_internal_gpu = internal_gpu;
         } else {
@@ -1984,13 +2046,13 @@ pub const Backend = struct {
         }
 
         // Root Parameter [1]: Root CBV b1 (user uniforms, max(align256(user_bytes), 256)).
+        const user_dedup = dc.user.len != 0 and dc.user_version != 0 and
+            ring.last_user_version == dc.user_version and ring.last_user_size == user_cb_aligned;
         const user_gpu: d3d12.D3D12_GPU_VIRTUAL_ADDRESS = if (dc.user.len == 0)
             self.dummy_cbv_gpu
-        else if (dc.user_version != 0 and ring.last_user_version == dc.user_version and ring.last_user_size == user_cb_aligned) blk: {
-            self.markSharedBuffersPendingForAddr(ring.last_user_gpu);
-            ring.markUsed(ring.last_user_gpu, user_cb_aligned);
-            break :blk ring.last_user_gpu;
-        } else blk: {
+        else if (user_dedup)
+            ring.last_user_gpu
+        else blk: {
             const src_bytes = std.mem.sliceAsBytes(dc.user);
             if (self.sharedCbvAddress(src_bytes, user_cb_aligned)) |gpu_addr| {
                 ring.last_user_version = dc.user_version;
@@ -2012,6 +2074,10 @@ pub const Backend = struct {
         };
 
         if (self.bound_user_gpu != user_gpu) {
+            if (user_dedup) {
+                self.markSharedBuffersPendingForAddr(user_gpu);
+                ring.markUsed(user_gpu, user_cb_aligned);
+            }
             self.cmd_list.setGraphicsRootConstantBufferView(1, user_gpu);
             self.bound_user_gpu = user_gpu;
         } else {
@@ -2629,7 +2695,9 @@ pub const Backend = struct {
             return error.OutOfMemory;
         }
 
-        const slot = try self.readySlot(diag);
+        // Non-blocking poll + reclaim only: calling `readySlot()` here would stall on a frame
+        // fence immediately after frame-boundary submits (O1). When `!cur_slot.ready`,
+        // `reclaimFrame()` already clears its upload ring uniform cache before any draw runs.
         self.reclaimRetiredShared();
 
         const alignment: u32 = @intCast(upload.texture_placement_alignment); // 512
@@ -2646,9 +2714,13 @@ pub const Backend = struct {
         // The old arena may still be referenced by in-flight GPU work or active VB/IB across
         // `.intermediate` batches: retire it with its tracked `last_used_serial` so it only
         // returns to `shared_pool` once GPU-complete and unbound. Clear cached uniform GPU VAs
-        // so subsequent draws do not reuse addresses inside the retired shared buffer.
+        // on the active ready slot so subsequent draws do not reuse addresses inside the retired
+        // shared buffer.
         if (self.shared_upload) |old| {
-            slot.upload_ring.clearUniformCache();
+            const cur_slot = &self.slots_unguarded[self.frame_index];
+            if (cur_slot.ready) {
+                cur_slot.upload_ring.clearUniformCache();
+            }
             self.retired_shared.retireAssumeCapacity(old);
             self.reclaimRetiredShared();
         }
@@ -2744,13 +2816,6 @@ pub const Backend = struct {
         return .{ self.active_vbv.BufferLocation, self.active_ibv.BufferLocation };
     }
 
-    fn markSharedBuffersPendingForActiveGeometry(self: *Backend) void {
-        if (!self.active_buffers_valid) return;
-        const addrs = self.activeBoundAddrs();
-        const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
-        self.retired_shared.markPendingForAddrs(active_ptr, &addrs);
-    }
-
     fn markSharedBuffersPendingForAddr(self: *Backend, addr: d3d12.D3D12_GPU_VIRTUAL_ADDRESS) void {
         if (addr == 0) return;
         const addrs = [1]u64{addr};
@@ -2799,37 +2864,18 @@ pub const Backend = struct {
         self.img_state_undo.append(self.gpa, .{ .id = id, .old_state = old_state }) catch return error.OutOfMemory;
     }
 
-    fn maybeShrinkScreenSwapChain(self: *Backend, surface_handle: u64, w: u32, h: u32, diag: *Diag) Error!void {
-        self.surfaces_lock.lock();
-        const surf_opt = self.surfaces.getOpt(surface_handle);
-        const surf: *Surface = if (surf_opt) |slot| slot.* else {
-            self.surfaces_lock.unlock();
-            return;
-        };
-        // Without a hook yet, the frame is drawn to the shown swapchain, so that no hook can be requested
-        // for it any more. Checking for one and refusing further ones is one step.
-        if (!surf.drawn) surf.late = !surf.sync_requested.load(.acquire);
-        const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
-        const desired_opaque = surf.target_opaque.load(.acquire);
-        var need_resize = false;
-        var need_alpha_recreate = false;
-        if (surf.swapchain) |*sc| {
-            if (!live_resizing and surf.shrink_check_pending.swap(false, .acq_rel)) {
-                sc.requestShrinkAfterNonLiveResize(w, h);
-            }
-            if (!surf.drawn and surf.dcomp != null and sc.needsAlphaModeRecreate(desired_opaque)) {
-                need_alpha_recreate = true;
-            } else {
-                // ResizeBuffers discards the current back buffer, so a shrink must only run before
-                // the frame's first draw to this surface (`!surf.drawn`); once the frame has drawn
-                // to it, keep `shrink_requested` latched until the next frame's first screen draw
-                // instead of losing the draws already recorded this frame.
-                need_resize = (!live_resizing and sc.shrink_requested and !surf.drawn) or !sc.buffers_valid;
-            }
-        }
-        self.surfaces_lock.unlock();
-
-        const detach = surf.detachRequested();
+    fn applyScreenSwapChainSlowPath(
+        self: *Backend,
+        surf: *Surface,
+        w: u32,
+        h: u32,
+        desired_opaque: bool,
+        need_alpha_recreate: bool,
+        need_resize: bool,
+        may_detach: bool,
+        diag: *Diag,
+    ) Error!void {
+        const detach = if (may_detach) surf.detachRequested() else false;
         if (need_alpha_recreate or (need_resize and detach)) {
             try self.recreateSurfaceSwapChainForOpaque(surf, w, h, desired_opaque, diag);
         } else if (need_resize) {
@@ -2845,6 +2891,41 @@ pub const Backend = struct {
             // The render target descriptors have the same handles as those of the replaced buffers.
             self.bound_rtv = 0;
         }
+    }
+
+    fn maybeShrinkScreenSwapChain(self: *Backend, surface_handle: u64, w: u32, h: u32, diag: *Diag) Error!void {
+        self.surfaces_lock.lock();
+        const surf_opt = self.surfaces.getOpt(surface_handle);
+        const surf: *Surface = if (surf_opt) |slot| slot.* else {
+            self.surfaces_lock.unlock();
+            return;
+        };
+        // Without a hook yet, the frame is drawn to the shown swapchain, so that no hook can be requested
+        // for it any more. Checking for one and refusing further ones is one step.
+        if (!surf.drawn) surf.late = !surf.sync_requested.load(.acquire);
+        const live_resizing = (surf.window_state.load(.acquire) & abi.window_live_resizing) != 0;
+        const desired_opaque = surf.target_opaque.load(.acquire);
+        var need_resize = false;
+        var need_alpha_recreate = false;
+        var may_detach = false;
+        if (surf.swapchain) |*sc| {
+            if (!live_resizing and surf.shrink_check_pending.swap(false, .acq_rel)) {
+                sc.requestShrinkAfterNonLiveResize(w, h);
+            }
+            if (!surf.drawn and surf.dcomp != null and sc.needsAlphaModeRecreate(desired_opaque)) {
+                need_alpha_recreate = true;
+            } else {
+                // ResizeBuffers discards the current back buffer, so a shrink must only run before
+                // the frame's first draw to this surface (`!surf.drawn`); once the frame has drawn
+                // to it, keep `shrink_requested` latched until the next frame's first screen draw
+                // instead of losing the draws already recorded this frame.
+                need_resize = (!live_resizing and sc.shrink_requested and !surf.drawn) or !sc.buffers_valid;
+            }
+            may_detach = !surf.drawn and surf.dcomp != null and !sc.attach_pending and surf.sync_requested.load(.acquire);
+        }
+        self.surfaces_lock.unlock();
+
+        try self.applyScreenSwapChainSlowPath(surf, w, h, desired_opaque, need_alpha_recreate, need_resize, may_detach, diag);
 
         if (!surf.drawn) {
             // In a swapchain that the visual does not show, the frame can wait for further hooks.
@@ -2937,6 +3018,7 @@ pub const Backend = struct {
 
     fn resetCmdListState(self: *Backend) void {
         self.cache.reset();
+        self.pso_mru.reset();
         self.invariants_set = false;
         self.bound_rtv = 0;
         self.bound_dsv = 0;

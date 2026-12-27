@@ -17,6 +17,9 @@ const Diag = errors.Diag;
 const max_buffers = descriptors.max_frames_in_flight;
 
 pub const dcomp_buffer_align: u32 = 1024;
+/// Flip-discard swap effect for all D3D12 swapchains (`O6`): the driver advertises
+/// `cap_needs_clearing_screen`, returns `false` from `surfaceKept()`, and ignores damage rects.
+pub const swap_effect: dxgi.DXGI_SWAP_EFFECT = dxgi.DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
 pub inline fn alignSwapChainBufferSize(size: u32) u32 {
     return ((size + dcomp_buffer_align - 1) / dcomp_buffer_align) * dcomp_buffer_align;
@@ -421,7 +424,7 @@ pub fn probeDirectComposition(
         .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
         .BufferCount = buffer_count,
         .Scaling = dxgi.DXGI_SCALING_STRETCH,
-        .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .SwapEffect = swap_effect,
         .AlphaMode = dxgi.DXGI_ALPHA_MODE_IGNORE,
         .Flags = if (allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0,
     };
@@ -512,7 +515,7 @@ pub const SwapChain = struct {
                 .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 .BufferCount = buffer_count,
                 .Scaling = dxgi.DXGI_SCALING_STRETCH,
-                .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                .SwapEffect = swap_effect,
                 .AlphaMode = alphaModeForOpaque(is_opaque),
                 .Flags = sc_flags,
             };
@@ -531,7 +534,7 @@ pub const SwapChain = struct {
                 .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 .BufferCount = buffer_count,
                 .Scaling = dxgi.DXGI_SCALING_STRETCH,
-                .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                .SwapEffect = swap_effect,
                 .AlphaMode = dxgi.DXGI_ALPHA_MODE_UNSPECIFIED,
                 .Flags = sc_flags,
             };
@@ -691,7 +694,7 @@ pub const SwapChain = struct {
             .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
             .BufferCount = self.buffer_count,
             .Scaling = dxgi.DXGI_SCALING_STRETCH,
-            .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            .SwapEffect = swap_effect,
             .AlphaMode = alphaModeForOpaque(is_opaque),
             .Flags = if (self.allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0,
         };
@@ -1666,4 +1669,8 @@ test "B4: SwapChain.isCompatibleWithSize distinguishes HWND exact size from DCom
     try std.testing.expect(sc.isCompatibleWithSize(800, 600));
     try std.testing.expect(!sc.isCompatibleWithSize(1281, 720));
     try std.testing.expect(!sc.isCompatibleWithSize(800, 721));
+}
+
+test "O6: swapchain uses DXGI_SWAP_EFFECT_FLIP_DISCARD" {
+    try std.testing.expectEqual(dxgi.DXGI_SWAP_EFFECT_FLIP_DISCARD, swap_effect);
 }
