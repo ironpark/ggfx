@@ -492,12 +492,12 @@ pub export fn ggfx_present_next_on_main_thread(
         diag.set("dev is null");
         return .err_invalid_argument;
     };
+    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     const out_surface_handle = out_surface_handle_opt orelse {
         diag.set("out_surface_handle is null");
         return .err_invalid_argument;
     };
     out_surface_handle.* = 0;
-    if (!checkNotLost(dev, &diag)) return .err_device_lost;
     if (!@hasDecl(backend.Impl, "presentNextOnMainThread")) {
         dev.impl.presentOnMainThread(&diag) catch |err| {
             if (err == error.DeviceLost or dev.impl.isDeviceLost()) {
@@ -1169,6 +1169,17 @@ test "terminal device-lost state rejects all subsequent operations until destroy
         abi.Status.err_device_lost,
         ggfx_present_on_main_thread(dev, &err_buf, err_buf.len),
     );
+    // ggfx_present_next_on_main_thread must check device_lost before null-checking or zeroing out_surface_handle.
+    try std.testing.expectEqual(
+        abi.Status.err_device_lost,
+        ggfx_present_next_on_main_thread(dev, 0, null, &err_buf, err_buf.len),
+    );
+    var next_present_handle: u64 = 0xCAFEBABE;
+    try std.testing.expectEqual(
+        abi.Status.err_device_lost,
+        ggfx_present_next_on_main_thread(dev, 0, &next_present_handle, &err_buf, err_buf.len),
+    );
+    try std.testing.expectEqual(@as(u64, 0xCAFEBABE), next_present_handle);
     try std.testing.expectEqual(
         abi.Status.err_device_lost,
         ggfx_device_trim(dev, &err_buf, err_buf.len),

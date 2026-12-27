@@ -469,6 +469,23 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 	if s.disposed.Load() {
 		return false
 	}
+
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetMotionLayers == 0 {
+		return false
+	}
+	var caps uint32
+	if s.g.lib.fnSurfaceMotionCaps != 0 {
+		caps = s.g.lib.surfaceMotionCaps(s.g.dev, s.id)
+	}
+	if caps == 0 {
+		return false
+	}
+	if commit == graphicsdriver.MotionNow && caps&MotionCapsCommitNow == 0 {
+		return false
+	}
+
 	sc := &s.motionScratch
 	defer sc.reset()
 
@@ -585,20 +602,14 @@ func (s *Surface) SetMotionLayers(layers []graphicsdriver.MotionLayer, commit gr
 		if seen[graphicsdriver.MotionScale] && (seen[graphicsdriver.MotionScaleX] || seen[graphicsdriver.MotionScaleY]) {
 			return false
 		}
+		if len(l.Tracks) > 0 {
+			required |= MotionCapsTracks
+		}
 		totalTracks += len(l.Tracks)
 	}
 
-	s.g.devMu.RLock()
-	defer s.g.devMu.RUnlock()
-	if s.g.closed.Load() || s.g.dev == 0 || s.g.lib.fnSurfaceSetMotionLayers == 0 {
-		return false
-	}
 	if required&MotionCapsResidentSprites != 0 && (s.g.lib.fnSurfaceHasMotionSprite == 0 || s.g.lib.fnSurfaceMotionFramesCount == 0) {
 		return false
-	}
-	var caps uint32
-	if s.g.lib.fnSurfaceMotionCaps != 0 {
-		caps = s.g.lib.surfaceMotionCaps(s.g.dev, s.id)
 	}
 	if caps&required != required {
 		return false
@@ -930,9 +941,11 @@ func (s *Surface) SyncNextPresent(fn func()) bool {
 		return false
 	}
 	if s.g.caps.Backend == BackendDX12 {
-		return s.g.tryAppendSyncPresentHook(s.id, fn)
+		return s.g.tryAppendSyncPresentHook(s, fn)
 	}
-	s.g.appendSyncPresentHook(s.id, fn)
+	if !s.g.appendSyncPresentHookIfLive(s, fn) {
+		return false
+	}
 	s.g.lib.surfaceRequestMainThreadPresent(s.g.dev, s.id)
 	return true
 }

@@ -650,6 +650,8 @@ pub const UploadArena = extern struct {
     alignment: u32,
     flags: u32,
     row_pitch_alignment: u32,
+    /// Optional uniform buffer offset alignment (power of 2, >= 16); 0 falls back to `alignment`.
+    /// Kept named `reserved` for ABI v3 source compatibility across backends.
     reserved: u32,
 };
 

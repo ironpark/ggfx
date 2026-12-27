@@ -17,6 +17,7 @@ const ca = @import("ca.zig");
 const buffers = @import("buffers.zig");
 const pipeline = @import("pipeline.zig");
 const swapchain = @import("swapchain.zig");
+const layer_surface = @import("layer_surface.zig");
 const surface_mod = @import("surface.zig");
 
 const Diag = errors.Diag;
@@ -31,6 +32,7 @@ const metal_user_uniform_buffer_index: usize = 2;
 const metal_depth_clear_buffer_index: usize = 3;
 const metal_max_inline_uniform_bytes: usize = 4096;
 const metal_max_inline_quads: usize = metal_max_inline_uniform_bytes / @sizeOf(abi.QuadInstance); // 85 quads (4080 B <= 4096 B)
+const max_inline_upload_regions: usize = metal_max_inline_uniform_bytes / @sizeOf(UploadParams); // 128 regions (4096 B <= 4096 B)
 const housekeeping_tick_ns: u64 = 50 * std.time.ns_per_ms;
 
 const quad_vertex_msl =
@@ -89,10 +91,11 @@ const depth_clear_msl =
     \\
 ;
 
-// Render-pass pixel upload and texture copy shaders. Executing WritePixels and kept-swapchain
-// copies through MTLRenderCommandEncoder instead of MTLBlitCommandEncoder avoids initializing
-// Apple Silicon AGX's separate ~212 MB Blit/Compute kernel shmem pool while keeping .private
-// texture compression and exact GPU command ordering.
+// Render-pass pixel upload, texture copy, and unified-memory readback shaders. Executing
+// WritePixels, kept-swapchain copies, and unified-memory ReadPixels through
+// MTLRenderCommandEncoder instead of MTLBlitCommandEncoder avoids initializing Apple Silicon
+// AGX's separate ~212 MB Blit/Compute kernel shmem pool while keeping .private texture
+// compression and exact GPU command ordering.
 const blit_render_msl =
     \\#include <metal_stdlib>
     \\using namespace metal;
@@ -102,28 +105,41 @@ const blit_render_msl =
     \\    uint   bpr;
     \\    uint   byte_off;
     \\};
-    \\vertex float4 ggfx_upload_vs(uint vid [[vertex_id]], constant GgfxUploadParams& p [[buffer(1)]]) {
+    \\struct GgfxUploadOut {
+    \\    float4 position [[position]];
+    \\    uint   iid      [[flat]];
+    \\};
+    \\vertex GgfxUploadOut ggfx_upload_vs(
+    \\    uint vid [[vertex_id]],
+    \\    uint iid [[instance_id]],
+    \\    constant GgfxUploadParams* params [[buffer(1)]]
+    \\) {
+    \\    constant GgfxUploadParams& p = params[iid];
     \\    float x = (vid & 1u) ? p.ndc_rect.z : p.ndc_rect.x;
     \\    float y = (vid & 2u) ? p.ndc_rect.w : p.ndc_rect.y;
-    \\    return float4(x, y, 0.0f, 1.0f);
+    \\    GgfxUploadOut out;
+    \\    out.position = float4(x, y, 0.0f, 1.0f);
+    \\    out.iid = iid;
+    \\    return out;
     \\}
     \\fragment float4 ggfx_upload_rgba8_fs(
-    \\    float4 pos [[position]],
-    \\    const device uchar* src [[buffer(0)]],
-    \\    constant GgfxUploadParams& p [[buffer(1)]]
+    \\    GgfxUploadOut in [[stage_in]],
+    \\    const device uchar4* src [[buffer(0)]],
+    \\    constant GgfxUploadParams* params [[buffer(1)]]
     \\) {
-    \\    uint x = uint(pos.x) - p.origin.x;
-    \\    uint y = uint(pos.y) - p.origin.y;
-    \\    uint off = p.byte_off + y * p.bpr + x * 4u;
-    \\    return float4(src[off], src[off + 1u], src[off + 2u], src[off + 3u]) * (1.0f / 255.0f);
+    \\    constant GgfxUploadParams& p = params[in.iid];
+    \\    uint x = uint(in.position.x) - p.origin.x;
+    \\    uint y = uint(in.position.y) - p.origin.y;
+    \\    return float4(src[(p.byte_off >> 2u) + y * (p.bpr >> 2u) + x]) * (1.0f / 255.0f);
     \\}
     \\fragment float4 ggfx_upload_r8_fs(
-    \\    float4 pos [[position]],
+    \\    GgfxUploadOut in [[stage_in]],
     \\    const device uchar* src [[buffer(0)]],
-    \\    constant GgfxUploadParams& p [[buffer(1)]]
+    \\    constant GgfxUploadParams* params [[buffer(1)]]
     \\) {
-    \\    uint x = uint(pos.x) - p.origin.x;
-    \\    uint y = uint(pos.y) - p.origin.y;
+    \\    constant GgfxUploadParams& p = params[in.iid];
+    \\    uint x = uint(in.position.x) - p.origin.x;
+    \\    uint y = uint(in.position.y) - p.origin.y;
     \\    uint off = p.byte_off + y * p.bpr + x;
     \\    return float4(float(src[off]) * (1.0f / 255.0f), 0.0f, 0.0f, 1.0f);
     \\}
@@ -131,8 +147,12 @@ const blit_render_msl =
     \\    float2 pos = float2((vid == 1u) ? 3.0f : -1.0f, (vid == 2u) ? 3.0f : -1.0f);
     \\    return float4(pos, 0.0f, 1.0f);
     \\}
-    \\fragment float4 ggfx_tex_copy_fs(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {
-    \\    return src.read(uint2(pos.xy));
+    \\fragment float4 ggfx_tex_copy_fs(
+    \\    float4 pos [[position]],
+    \\    texture2d<float> src [[texture(0)]],
+    \\    constant int2& offset [[buffer(0)]]
+    \\) {
+    \\    return src.read(uint2(int2(pos.xy) + offset));
     \\}
     \\
 ;
@@ -334,7 +354,7 @@ pub const Backend = struct {
     blit_render_lib: mtl.Library = .{},
     upload_rgba8_rps: mtl.RenderPipelineState = .{},
     upload_r8_rps: mtl.RenderPipelineState = .{},
-    tex_copy_bgra8_rps: mtl.RenderPipelineState = .{},
+    tex_copy_pipelines: [3]mtl.RenderPipelineState = @splat(.{}),
 
     images: handles.HandleTable(Image) = .{},
     shaders: handles.HandleTable(pipeline.Shader) = .{},
@@ -369,6 +389,7 @@ pub const Backend = struct {
 
     mem: MemoryCounters = .{},
     /// Textures of disposed images that submissions in flight may still hold.
+    released_images_mu: sync.Mutex = .{},
     released_images: buffers.ReleasedBytes = .{},
 
     /// Optional autorelease pool hooks called by `root.zig` around every exported C entry point.
@@ -477,7 +498,7 @@ pub const Backend = struct {
         self.flushBlitCommandEncoderIfNeeded();
         self.reusable_rpd.deinit();
         if (!self.cb.isNull()) {
-            _ = self.commitActiveCommandBuffer();
+            _ = self.commitActiveCommandBuffer(true);
         }
 
         // 3. Cancel/drain any pending main-thread presents before waiting/destroying surfaces.
@@ -556,9 +577,11 @@ pub const Backend = struct {
             self.quad_lib.release();
             self.quad_lib = .{};
         }
-        if (!self.tex_copy_bgra8_rps.isNull()) {
-            self.tex_copy_bgra8_rps.release();
-            self.tex_copy_bgra8_rps = .{};
+        for (&self.tex_copy_pipelines) |*rps| {
+            if (!rps.isNull()) {
+                rps.release();
+                rps.* = .{};
+            }
         }
         if (!self.upload_r8_rps.isNull()) {
             self.upload_r8_rps.release();
@@ -586,6 +609,7 @@ pub const Backend = struct {
         self.surfaces_lock.deinit();
 
         self.released_images.deinit(gpa);
+        self.released_images_mu.deinit();
 
         // 8. Release command queue and device.
         self.cq.release();
@@ -635,8 +659,17 @@ pub const Backend = struct {
             }
             self.surfaces_lock.unlock();
 
-            // Pooled buffers expire by time even when nothing submits any more.
-            if (self.ring.evictIdlePooled()) {
+            // Reclaim completed sealed submissions and expire idle pooled buffers even when
+            // the app stops submitting.
+            const hk = self.ring.tickHousekeeping(self.gpa);
+            if (hk.had_error) {
+                self.markDeviceLost();
+            }
+            self.reclaimReleasedImages(hk.oldest_epoch);
+            self.mem.in_flight_buffer_bytes.store(hk.in_flight.bytes, .monotonic);
+            self.mem.in_flight_buffer_count.store(hk.in_flight.count, .monotonic);
+            self.mem.in_flight_submissions.store(hk.in_flight_submissions, .monotonic);
+            if (hk.pending) {
                 pending = true;
             }
 
@@ -663,6 +696,7 @@ pub const Backend = struct {
         const surfs = snapshot.items();
 
         for (surfs) |surf| {
+            surf.beginFrame();
             surf.updatePresentationState(mode, &self.ring);
         }
     }
@@ -684,18 +718,22 @@ pub const Backend = struct {
         var snapshot: SurfaceSnapshot = .{};
         defer snapshot.deinit(self.gpa);
         var no_diag = Diag.none();
+        var need_flush = false;
         if (snapshot.take(self, &no_diag)) |_| {
             for (snapshot.items()) |s| {
-                s.rollbackUncommitted();
+                if (s.rollbackUncommittedNoFlush()) need_flush = true;
+                if (s.endFrameAndDropIfHiddenNoFlush(false)) need_flush = true;
             }
         } else |_| {
             self.surfaces_lock.lock();
             var it = self.surfaces.iterator();
             while (it.next()) |entry| {
-                entry.value.*.rollbackUncommitted();
+                if (entry.value.*.rollbackUncommittedNoFlush()) need_flush = true;
+                if (entry.value.*.endFrameAndDropIfHiddenNoFlush(false)) need_flush = true;
             }
             self.surfaces_lock.unlock();
         }
+        if (need_flush) ca.Transaction.flush();
 
         self.resetEncoderState();
         self.vb = .{};
@@ -805,32 +843,52 @@ pub const Backend = struct {
     pub fn endBatch(self: *Backend, mode: abi.FlushMode, res: *abi.SubmitResult, diag: *Diag) Error!void {
         self.submits += 1;
         res.* = std.mem.zeroes(abi.SubmitResult);
+        const end_of_frame = mode != .intermediate;
 
-        try self.flushCommandBufferIfNeeded(mode == .present, res, diag);
+        try self.flushCommandBufferIfNeeded(mode == .present, end_of_frame, res, diag);
 
         // Everything this batch encoded is committed now, so no surface state it touched can
-        // be rolled back by a later batch's abort.
+        // be rolled back by a later batch's abort. Also run any deferred hidden-window drops.
         {
             var snapshot: SurfaceSnapshot = .{};
             defer snapshot.deinit(self.gpa);
             var no_diag = Diag.none();
+            var need_flush = false;
             if (snapshot.take(self, &no_diag)) |_| {
                 for (snapshot.items()) |s| {
                     s.onBatchEnded();
-                    if (mode != .intermediate) s.endFrameWithoutPresent();
+                    if (end_of_frame) {
+                        if (s.window_hidden.load(.acquire) and (s.chained or !s.drawable.isNull())) {
+                            self.onDiscardSurfaceTexture(s.handle, s.drawable_tex);
+                            s.discardPendingResources();
+                            s.clearPendingDrawable();
+                        }
+                        s.endFrameWithoutPresent();
+                    }
+                    if (s.endFrameAndDropIfHiddenNoFlush(end_of_frame)) need_flush = true;
                 }
             } else |_| {
                 self.surfaces_lock.lock();
                 var it = self.surfaces.iterator();
                 while (it.next()) |entry| {
-                    entry.value.*.onBatchEnded();
-                    if (mode != .intermediate) entry.value.*.endFrameWithoutPresent();
+                    const s = entry.value.*;
+                    s.onBatchEnded();
+                    if (end_of_frame) {
+                        if (s.window_hidden.load(.acquire) and (s.chained or !s.drawable.isNull())) {
+                            self.onDiscardSurfaceTexture(s.handle, s.drawable_tex);
+                            s.discardPendingResources();
+                            s.clearPendingDrawable();
+                        }
+                        s.endFrameWithoutPresent();
+                    }
+                    if (s.endFrameAndDropIfHiddenNoFlush(end_of_frame)) need_flush = true;
                 }
                 self.surfaces_lock.unlock();
             }
+            if (need_flush) ca.Transaction.flush();
         }
 
-        if (mode != .intermediate) {
+        if (end_of_frame) {
             self.vb = .{};
             self.vb_offset = 0;
             self.ib = .{};
@@ -840,6 +898,11 @@ pub const Backend = struct {
             self.inline_quad_count = 0;
             self.using_inline_quads = false;
             self.bound_vb_offset = 0;
+            // If an earlier intermediate flush carried buffers into an open record and this
+            // final batch had no new CB to commit, seal that record now so gc/housekeeping can
+            // reclaim it once the earlier CBs complete.
+            self.ring.resetUploadBuffer();
+            self.ring.sealSubmission(self.gpa, &.{});
             self.ring.frame += 1;
             self.completed_frames += 1;
         }
@@ -1152,27 +1215,43 @@ pub const Backend = struct {
         if (!img.texture.isNull()) img.texture.release();
     }
 
+    fn reclaimReleasedImages(self: *Backend, oldest: ?u64) void {
+        self.released_images_mu.lock();
+        self.released_images.reclaim(oldest);
+        self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
+        self.released_images_mu.unlock();
+    }
+
     /// Takes an offscreen image the driver is letting go of out of the live count. A submission
     /// in flight may have drawn with its textures, which the GPU then keeps until it is done.
     fn noteImageReleased(self: *Backend, img: *const Image) void {
         const bytes = img.textureBytes();
         _ = self.mem.image_bytes.fetchSub(bytes, .monotonic);
         _ = self.mem.image_count.fetchSub(1, .monotonic);
-        if (self.ring.oldestEpoch() == null) return;
-        self.released_images.add(self.gpa, self.ring.epoch, bytes);
+        const active_epoch = self.ring.newestEpoch() orelse return;
+        self.released_images_mu.lock();
+        self.released_images.add(self.gpa, active_epoch, bytes);
         self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
+        self.released_images_mu.unlock();
+        // Re-check in case housekeeping reclaimed `active_epoch` concurrently before `add`.
+        if (self.ring.oldestEpoch()) |oldest| {
+            if (active_epoch < oldest) self.reclaimReleasedImages(oldest);
+        } else {
+            self.reclaimReleasedImages(null);
+        }
     }
 
     /// Stores what the ring and the standalone buffers hold, for `memoryStats`.
-    fn publishMemory(self: *Backend) void {
-        self.released_images.reclaim(self.ring.oldestEpoch());
-        self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
-        const held = self.ring.inFlight();
-        self.mem.in_flight_buffer_bytes.store(held.bytes, .monotonic);
-        self.mem.in_flight_buffer_count.store(held.count, .monotonic);
-        self.mem.in_flight_submissions.store(self.ring.in_flight.items.len, .monotonic);
+    /// Returns whether housekeeping should be armed for pooled or sealed in-flight resources.
+    fn publishMemory(self: *Backend) bool {
+        const snap = self.ring.snapshot();
+        self.reclaimReleasedImages(snap.oldest_epoch);
+        self.mem.in_flight_buffer_bytes.store(snap.in_flight.bytes, .monotonic);
+        self.mem.in_flight_buffer_count.store(snap.in_flight.count, .monotonic);
+        self.mem.in_flight_submissions.store(snap.in_flight_submissions, .monotonic);
         self.mem.upload_arena_bytes.store(self.shared_upload_buf.length, .monotonic);
         self.mem.readback_buffer_bytes.store(self.readback_buf.length, .monotonic);
+        return snap.needs_housekeeping;
     }
 
     /// Reports what the device holds on the GPU. Safe to call from any thread.
@@ -1219,14 +1298,15 @@ pub const Backend = struct {
     }
 
     pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
-        if (!self.hasSurface(handle)) return error.UnknownHandle;
+        const surf_pre = self.getSurfacePtr(handle) orelse return error.UnknownHandle;
         if (self.last_dst_surface_handle == handle) {
             // A non-present flush only commits; it cannot fail.
             var no_diag = Diag.none();
-            self.flushCommandBufferIfNeeded(false, null, &no_diag) catch {};
+            self.flushCommandBufferIfNeeded(false, false, null, &no_diag) catch {};
             self.last_dst_surface_handle = 0;
             self.last_dst_id = 0;
         }
+        self.onDiscardSurfaceTexture(handle, surf_pre.drawable_tex);
 
         // Serialize with any in-flight drainMainPresents item.execute() so `surf` cannot be freed
         // while a popped MainPresentItem is still accessing its swapchain.
@@ -1252,6 +1332,15 @@ pub const Backend = struct {
             return err;
         };
         self.surfaces_lock.unlock();
+
+        self.onDiscardSurfaceTexture(handle, surf.drawable_tex);
+        surf.mu.lock();
+        const last_tex = surf.last;
+        surf.mu.unlock();
+        if (!last_tex.isNull()) {
+            self.reusable_rpd.clearTextureIfMatches(last_tex);
+            self.cache.invalidateTexture(@intFromPtr(last_tex.id));
+        }
 
         surf.deinit(self.gpa);
         self.gpa.destroy(surf);
@@ -1325,7 +1414,7 @@ pub const Backend = struct {
         // next one like the frame's upload buffer), so the encoder that reads it must be in the
         // same command buffer.
         if (!self.cb.isNull() and self.encoders >= max_encoders_per_command_buffer) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
+            try self.flushCommandBufferIfNeeded(false, false, null, diag);
         }
         try self.ensureCommandBuffer(diag);
         const alloc = self.ring.uploadSpace(self.gpa, total_aligned) catch {
@@ -1396,11 +1485,41 @@ pub const Backend = struct {
             .znear = 0.0,
             .zfar = 1.0,
         });
+        rce.setScissorRect(.{
+            .x = 0,
+            .y = 0,
+            .width = img.internal_width,
+            .height = img.internal_height,
+        });
         rce.setRenderPipelineState(rps);
         rce.setCullMode(.none);
 
+        const FlushChunk = struct {
+            fn flush(
+                enc: mtl.RenderCommandEncoder,
+                src_buf: mtl.Buffer,
+                bound_off: *usize,
+                chunk_base: usize,
+                params: []const UploadParams,
+            ) void {
+                if (params.len == 0) return;
+                if (chunk_base != bound_off.*) {
+                    enc.setFragmentBuffer(src_buf, chunk_base, 0);
+                    bound_off.* = chunk_base;
+                }
+                const byte_len = params.len * @sizeOf(UploadParams);
+                enc.setVertexBytes(params.ptr, byte_len, 1);
+                enc.setFragmentBytes(params.ptr, byte_len, 1);
+                enc.drawPrimitivesInstanced(.triangle_strip, 0, 4, params.len, 0);
+            }
+        };
+
+        var chunk_params: [max_inline_upload_regions]UploadParams = undefined;
+        var chunk_count: usize = 0;
+        var chunk_base_off: usize = 0;
         var bound_buf_off: usize = std.math.maxInt(usize);
         var staging_off: usize = base_off;
+
         for (regions) |r| {
             if (r.payload_len == 0) continue;
             const raw_off: usize = if (use_region_payload_offset) base_off + r.payload_offset else staging_off;
@@ -1411,19 +1530,30 @@ pub const Backend = struct {
             const dy: u32 = @intCast(r.rect.y1 - r.rect.y0);
             if (dx == 0 or dy == 0) continue;
 
-            const aligned_off = raw_off & ~@as(usize, 15);
-            const byte_off: u32 = @intCast(raw_off - aligned_off);
-            if (aligned_off != bound_buf_off) {
-                rce.setFragmentBuffer(buf, aligned_off, 0);
-                bound_buf_off = aligned_off;
+            const bpr: u32 = @intCast(pixel_regions.rowPitch(dx, bpp, row_pitch_align));
+            if (img.format == .rgba8) {
+                std.debug.assert((raw_off & 3) == 0);
+                std.debug.assert((bpr & 3) == 0);
             }
 
-            const bpr: u32 = @intCast(pixel_regions.rowPitch(dx, bpp, row_pitch_align));
+            if (chunk_count > 0) {
+                const fits_chunk = chunk_count < max_inline_upload_regions and
+                    raw_off >= chunk_base_off and
+                    (raw_off - chunk_base_off) <= (@as(usize, std.math.maxInt(u32)) - @as(usize, r.payload_len));
+                if (!fits_chunk) {
+                    FlushChunk.flush(rce, buf, &bound_buf_off, chunk_base_off, chunk_params[0..chunk_count]);
+                    chunk_count = 0;
+                }
+            }
+            if (chunk_count == 0) {
+                chunk_base_off = raw_off & ~@as(usize, 15);
+            }
+            const byte_off: u32 = @intCast(raw_off - chunk_base_off);
             const x0f: f32 = @floatFromInt(r.rect.x0);
             const y0f: f32 = @floatFromInt(r.rect.y0);
             const x1f: f32 = @floatFromInt(r.rect.x1);
             const y1f: f32 = @floatFromInt(r.rect.y1);
-            const params = UploadParams{
+            chunk_params[chunk_count] = .{
                 .ndc_rect = .{
                     (2.0 * x0f) / iw - 1.0,
                     1.0 - (2.0 * y0f) / ih,
@@ -1435,16 +1565,9 @@ pub const Backend = struct {
                 .bpr = bpr,
                 .byte_off = byte_off,
             };
-            rce.setVertexBytes(&params, @sizeOf(UploadParams), 1);
-            rce.setFragmentBytes(&params, @sizeOf(UploadParams), 1);
-            rce.setScissorRect(.{
-                .x = @intCast(r.rect.x0),
-                .y = @intCast(r.rect.y0),
-                .width = dx,
-                .height = dy,
-            });
-            rce.drawPrimitives(.triangle_strip, 0, 4);
+            chunk_count += 1;
         }
+        FlushChunk.flush(rce, buf, &bound_buf_off, chunk_base_off, chunk_params[0..chunk_count]);
     }
 
     pub fn copyTextureRegions(
@@ -1457,7 +1580,7 @@ pub const Backend = struct {
         copies: []const abi.Rect,
         diag: *Diag,
     ) Error!void {
-        const rps = try self.getOrCreateTexCopyPipeline(diag);
+        const rps = try self.getOrCreateTexCopyPipeline(.bgra8_unorm, diag);
 
         const wi: i32 = @intCast(dst_w);
         const hi: i32 = @intCast(dst_h);
@@ -1487,6 +1610,8 @@ pub const Backend = struct {
         rce.setRenderPipelineState(rps);
         rce.setCullMode(.none);
         rce.setFragmentTexture(src, 0);
+        const zero_off: [2]i32 = .{ 0, 0 };
+        rce.setFragmentBytes(&zero_off, @sizeOf([2]i32), 0);
 
         for (copies) |raw| {
             const x0 = @max(raw.x0, 0);
@@ -2109,60 +2234,139 @@ pub const Backend = struct {
         );
         if (!summary.has_non_empty) return;
 
+        const pix_fmt = img.colorPixelFormat();
+        // On unified memory, copy each region via a render pass into a linear MTLTexture view over
+        // `read_buf` instead of opening an MTLBlitCommandEncoder, which would permanently trigger
+        // Apple Silicon AGX's ~212 MB Blit/Compute kernel shmem pool.
+        const min_linear_align: usize = if (self.device.has_unified_memory)
+            self.device.minimumLinearTextureAlignmentForPixelFormat(pix_fmt)
+        else
+            0;
+        const by_render_pass = min_linear_align > 0 and std.math.isPowerOfTwo(min_linear_align);
+        const align_bytes: usize = if (by_render_pass)
+            @max(buffers.upload_alignment, min_linear_align)
+        else
+            buffers.upload_alignment;
+
         var total_aligned: usize = 0;
         for (regions) |r| {
             const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
             const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
             if (dx == 0 or dy == 0) continue;
-            total_aligned += buffers.alignUploadOffset(bpp * dx * dy);
+            const row_bytes = bpp * dx;
+            const bpr = if (by_render_pass) buffers.alignUp(row_bytes, align_bytes) else row_bytes;
+            const region_bytes = std.math.mul(usize, bpr, dy) catch {
+                diag.set("metal: readPixels buffer size overflow");
+                return error.OutOfMemory;
+            };
+            const aligned_region = buffers.alignUp(region_bytes, align_bytes);
+            total_aligned = std.math.add(usize, total_aligned, aligned_region) catch {
+                diag.set("metal: readPixels total buffer size overflow");
+                return error.OutOfMemory;
+            };
         }
+
+        const copy_rps = if (by_render_pass) try self.getOrCreateTexCopyPipeline(pix_fmt, diag) else mtl.RenderPipelineState{};
 
         // Flush any open encoder and commit pending CB without presenting.
         self.flushBlitCommandEncoderIfNeeded();
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
 
         const read_buf = try self.ensureReadbackBuffer(total_aligned, diag);
         // A large readback's buffer is not kept for the next call.
         defer if (read_buf.id != self.readback_buf.id) read_buf.release();
 
-        // Texture -> buffer readback stays on a blit encoder: the render-pass copy paths
-        // (`uploadRegionsViaRenderPass`, `copyTextureRegions`) only write textures, and an
-        // occasional readback does not justify a fragment-shader buffer-write path.
         const cb = self.cq.commandBuffer();
         if (cb.isNull()) {
             diag.set("metal: commandBuffer returned nil in readPixels");
             return error.Internal;
         }
-        const bce = cb.blitCommandEncoder();
-        if (bce.isNull()) {
-            diag.set("metal: blitCommandEncoder returned nil in readPixels");
-            return error.Internal;
+
+        if (by_render_pass) {
+            defer self.reusable_rpd.clearTexture();
+            var o: usize = 0;
+            for (regions) |r| {
+                const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
+                const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
+                if (dx == 0 or dy == 0) continue;
+                const bpr = buffers.alignUp(bpp * dx, align_bytes);
+                const dst = read_buf.newTextureWithDescriptor(.{
+                    .texture_type = .type_2d,
+                    .pixel_format = pix_fmt,
+                    .width = dx,
+                    .height = dy,
+                    .storage_mode = .shared,
+                    .usage = mtl.texture_usage_render_target,
+                }, o, bpr);
+                if (dst.isNull()) {
+                    diag.print("metal: newTextureWithDescriptor({d}x{d}) on readback buffer failed", .{ dx, dy });
+                    return error.OutOfMemory;
+                }
+                defer dst.release();
+
+                const rce = self.reusable_rpd.beginEncoder(cb, dst, .dont_care, .{});
+                if (rce.isNull()) {
+                    diag.set("metal: renderCommandEncoderWithDescriptor(readPixels) returned nil");
+                    return error.Internal;
+                }
+                rce.setViewport(.{
+                    .origin_x = 0,
+                    .origin_y = 0,
+                    .width = @floatFromInt(dx),
+                    .height = @floatFromInt(dy),
+                    .znear = 0.0,
+                    .zfar = 1.0,
+                });
+                rce.setScissorRect(.{
+                    .x = 0,
+                    .y = 0,
+                    .width = dx,
+                    .height = dy,
+                });
+                rce.setRenderPipelineState(copy_rps);
+                rce.setCullMode(.none);
+                rce.setFragmentTexture(img.texture, 0);
+                const src_off: [2]i32 = .{ r.rect.x0, r.rect.y0 };
+                rce.setFragmentBytes(&src_off, @sizeOf([2]i32), 0);
+                rce.drawPrimitives(.triangle, 0, 3);
+                rce.endEncoding();
+
+                o += buffers.alignUp(bpr * dy, align_bytes);
+            }
+            self.reusable_rpd.clearTexture();
+        } else {
+            const bce = cb.blitCommandEncoder();
+            if (bce.isNull()) {
+                diag.set("metal: blitCommandEncoder returned nil in readPixels");
+                return error.Internal;
+            }
+            var o: usize = 0;
+            for (regions) |r| {
+                const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
+                const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
+                if (dx == 0 or dy == 0) continue;
+                const bpr = bpp * dx;
+                bce.copyFromTextureToBuffer(
+                    img.texture,
+                    0,
+                    0,
+                    .{ .x = @intCast(r.rect.x0), .y = @intCast(r.rect.y0), .z = 0 },
+                    .{ .width = dx, .height = dy, .depth = 1 },
+                    read_buf,
+                    o,
+                    bpr,
+                    0, // Apple Metal 2D texture spec: destinationBytesPerImage must be 0.
+                );
+                o += buffers.alignUploadOffset(bpr * dy);
+            }
+            bce.endEncoding();
         }
 
-        var o: usize = 0;
-        for (regions) |r| {
-            const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
-            const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
-            if (dx == 0 or dy == 0) continue;
-            const bpr = bpp * dx;
-            bce.copyFromTextureToBuffer(
-                img.texture,
-                0,
-                0,
-                .{ .x = @intCast(r.rect.x0), .y = @intCast(r.rect.y0), .z = 0 },
-                .{ .width = dx, .height = dy, .depth = 1 },
-                read_buf,
-                o,
-                bpr,
-                0, // Apple Metal 2D texture spec: destinationBytesPerImage must be 0.
-            );
-            o += buffers.alignUploadOffset(bpr * dy);
-        }
-        bce.endEncoding();
         cb.commit();
         _ = self.mem.committed_command_buffers.fetchAdd(1, .monotonic);
         cb.waitUntilCompleted();
         const had_err = cb.hasError() or self.ring.waitAllInFlightChecked();
+        self.gcBuffers();
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
             diag.set("metal: command buffer execution failed");
@@ -2173,19 +2377,30 @@ pub const Backend = struct {
             diag.set("metal: readPixels buffer contents() returned null");
             return error.Internal;
         };
-        o = 0;
+        var o: usize = 0;
         for (regions) |r| {
             const dx: usize = @intCast(r.rect.x1 - r.rect.x0);
             const dy: usize = @intCast(r.rect.y1 - r.rect.y0);
             if (dx == 0 or dy == 0) continue;
-            const raw_len = bpp * dx * dy;
-            @memcpy(r.dst.?[0..raw_len], src_base[o .. o + raw_len]);
-            o += buffers.alignUploadOffset(raw_len);
+            const row_bytes = bpp * dx;
+            const bpr = if (by_render_pass) buffers.alignUp(row_bytes, align_bytes) else row_bytes;
+            const dst_ptr = r.dst.?;
+            if (bpr == row_bytes) {
+                const raw_len = row_bytes * dy;
+                @memcpy(dst_ptr[0..raw_len], src_base[o .. o + raw_len]);
+            } else {
+                for (0..dy) |y| {
+                    const dst_off = y * row_bytes;
+                    const src_off = o + y * bpr;
+                    @memcpy(dst_ptr[dst_off .. dst_off + row_bytes], src_base[src_off .. src_off + row_bytes]);
+                }
+            }
+            o += buffers.alignUp(bpr * dy, align_bytes);
         }
     }
 
     pub fn finishForcedFrame(self: *Backend, diag: *Diag) Error!void {
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
         const had_err = self.ring.waitAllInFlightChecked();
         self.gcBuffers();
         if (had_err or self.isDeviceLost()) {
@@ -2273,14 +2488,21 @@ pub const Backend = struct {
     }
 
     pub fn setWindowState(self: *Backend, handle: u64, flags: u32) void {
+        const hidden = (flags & abi.window_hidden) != 0;
+        const pool = if (hidden) objc.autoreleasePoolPush() else null;
+        defer if (pool != null) objc.autoreleasePoolPop(pool);
+
+        var need_flush = false;
         self.surfaces_lock.lock();
         const surf_opt = self.surfaces.getOpt(handle);
         const surf: ?*Surface = if (surf_opt) |p| p.* else null;
-        // Note: setWindowState only touches atomic fields and per-surface/swapchain mutexes.
+        // Note: setWindowStateNoFlush only touches atomic fields and per-surface/swapchain
+        // mutexes; CATransaction.flush() runs after unlocking surfaces_lock (O6).
         if (surf) |s| {
-            s.setWindowState(flags);
+            need_flush = s.setWindowStateNoFlush(flags);
         }
         self.surfaces_lock.unlock();
+        if (need_flush) ca.Transaction.flush();
     }
 
     pub fn surfaceKept(self: *Backend, handle: u64) bool {
@@ -2326,11 +2548,19 @@ pub const Backend = struct {
     /// Sets the layers the surface shows, from its next present on or, with `now`, at once.
     /// Safe to call from any thread.
     pub fn surfaceSetMotionLayers(self: *Backend, handle: u64, layers: []const abi.MotionLayer, now: bool) Error!void {
-        self.surfaces_lock.lock();
-        defer self.surfaces_lock.unlock();
-        const p = self.surfaces.getOpt(handle) orelse return error.Unsupported;
-        if (p.*.swap_chain) |*sc| return sc.setMotionLayers(self.gpa, layers, now);
-        return error.Unsupported;
+        var need_flush = false;
+        {
+            self.surfaces_lock.lock();
+            defer self.surfaces_lock.unlock();
+            const p = self.surfaces.getOpt(handle) orelse return error.Unsupported;
+            if (p.*.swap_chain) |*sc| {
+                need_flush = try sc.setMotionLayersNoFlush(self.gpa, layers, now);
+            } else {
+                return error.Unsupported;
+            }
+        }
+        // Flush outside surfaces_lock so WindowServer IPC does not block other surface calls (O6).
+        if (need_flush) ca.Transaction.flush();
     }
 
     /// Whether the surface currently holds a GPU-resident sprite or flip book for
@@ -2380,6 +2610,9 @@ pub const Backend = struct {
     }
 
     pub fn surfaceResetKept(self: *Backend, handle: u64) void {
+        const pool = objc.autoreleasePoolPush();
+        defer objc.autoreleasePoolPop(pool);
+
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
         if (self.surfaces.getOpt(handle)) |p| {
@@ -2392,7 +2625,7 @@ pub const Backend = struct {
     }
 
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
         const had_err = self.ring.trim(self.gpa);
         if (!self.shared_upload_buf.isNull()) {
             self.shared_upload_buf.release();
@@ -2410,7 +2643,7 @@ pub const Backend = struct {
         self.inline_quad_count = 0;
         self.using_inline_quads = false;
         self.bound_vb_offset = 0;
-        self.publishMemory();
+        _ = self.publishMemory();
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
             diag.set("metal: command buffer execution failed");
@@ -2449,7 +2682,7 @@ pub const Backend = struct {
         // Flush any open command buffer so commands referencing the previous shared arena
         // are committed and tracked before we retire the buffer.
         if (!self.cb.isNull()) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
+            try self.flushCommandBufferIfNeeded(false, false, null, diag);
         }
 
         // If active VB/IB/quads still reference the previous shared buffer across an intermediate
@@ -2460,8 +2693,7 @@ pub const Backend = struct {
         const old_still_bound = !old_buf.isNull() and
             (self.vb.id == old_buf.id or self.ib.id == old_buf.id or self.qb.id == old_buf.id);
         if (old_still_bound) {
-            const cur = try self.ring.openRecord(self.gpa);
-            cur.buffers.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            try self.ring.ensureOpenRecordBufferCapacity(self.gpa, 1);
         }
 
         // Allocate and map the replacement buffer before retiring the previous one so a
@@ -2488,8 +2720,9 @@ pub const Backend = struct {
 
         if (!old_buf.isNull()) {
             self.ring.retireSharedBuffer(self.gpa, old_buf, old_still_bound);
-            // With no command buffer in flight the old arena went straight to the pool.
-            if (self.ring.hasPooledBuffers()) self.armHousekeeping();
+            // With no command buffer in flight the old arena went straight to the pool;
+            // otherwise a sealed submission owns it and housekeeping will reclaim it when idle.
+            if (self.ring.needsHousekeeping()) self.armHousekeeping();
         }
         self.shared_upload_buf = buf;
         self.shared_upload_ptr = ptr;
@@ -2645,15 +2878,19 @@ pub const Backend = struct {
         return rps;
     }
 
-    fn getOrCreateTexCopyPipeline(self: *Backend, diag: *Diag) Error!mtl.RenderPipelineState {
-        if (!self.tex_copy_bgra8_rps.isNull()) return self.tex_copy_bgra8_rps;
+    fn getOrCreateTexCopyPipeline(self: *Backend, pix: mtl.PixelFormat, diag: *Diag) Error!mtl.RenderPipelineState {
+        const idx = depthClearPipelineIndex(pix) orelse {
+            diag.print("metal: unsupported color pixel format {d} for texture copy", .{@backingInt(pix)});
+            return error.InvalidArgument;
+        };
+        if (!self.tex_copy_pipelines[idx].isNull()) return self.tex_copy_pipelines[idx];
         const lib = try self.ensureBlitRenderLib(diag);
         const vs = try lib.newFunctionWithName("ggfx_tex_copy_vs", diag);
         defer vs.release();
         const fs = try lib.newFunctionWithName("ggfx_tex_copy_fs", diag);
         defer fs.release();
-        const rps = try self.device.newColorCopyPipelineState(vs, fs, .bgra8_unorm, diag);
-        self.tex_copy_bgra8_rps = rps;
+        const rps = try self.device.newColorCopyPipelineState(vs, fs, pix, diag);
+        self.tex_copy_pipelines[idx] = rps;
         return rps;
     }
 
@@ -2724,14 +2961,14 @@ pub const Backend = struct {
     /// vertices opens one) is left open: committing it would cost a submission for no work.
     pub fn commitBeforeAcquire(self: *Backend, diag: *Diag) Error!void {
         if (self.cb.isNull() or self.encoders == 0) return;
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
     }
 
     pub fn gcBuffers(self: *Backend) void {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
-        self.publishMemory();
-        // The housekeeping thread evicts what stays idle in the pool, should no further gc come.
-        if (self.ring.hasPooledBuffers()) self.armHousekeeping();
+        // The housekeeping thread reclaims completed sealed submissions and evicts what stays
+        // idle in the pool, should no further gc come.
+        if (self.publishMemory()) self.armHousekeeping();
     }
 
     fn ensureCommandBuffer(self: *Backend, diag: *Diag) Error!void {
@@ -2758,7 +2995,7 @@ pub const Backend = struct {
     pub fn encoderCommandBuffer(self: *Backend, diag: *Diag) Error!mtl.CommandBuffer {
         std.debug.assert(self.bce.isNull());
         if (!self.cb.isNull() and self.encoders >= max_encoders_per_command_buffer) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
+            try self.flushCommandBufferIfNeeded(false, false, null, diag);
         }
         try self.ensureCommandBuffer(diag);
         self.encoders += 1;
@@ -2824,6 +3061,7 @@ pub const Backend = struct {
 
     const DispatchDrawableCtx = struct {
         cb: mtl.CommandBuffer,
+        ls: ?*layer_surface.LayerSurface,
         drawable: ca.MetalDrawable,
         failed: bool = false,
     };
@@ -2832,7 +3070,14 @@ pub const Backend = struct {
         const ctx: *DispatchDrawableCtx = @ptrCast(@alignCast(raw.?));
         ctx.cb.waitUntilCompleted();
         ctx.failed = ctx.cb.hasError();
-        ctx.drawable.present();
+        if (ctx.ls) |ls| {
+            if (ls.isDropped()) return;
+        }
+        ca.Transaction.begin();
+        ca.Transaction.setDisableActions(true);
+        if (ctx.ls) |ls| ls.applyOpaque();
+        if (!ctx.drawable.isNull()) ctx.drawable.present();
+        ca.Transaction.commit();
         ca.Transaction.flush();
     }
 
@@ -2865,7 +3110,9 @@ pub const Backend = struct {
     /// and promotes `committed_cleared` / clears `batch_acquired` on every live surface so
     /// mid-batch commits (drawable acquisition, readPixels, encoder cap, arena rotation) stay
     /// consistent with `abortBatch()` rollback.
-    fn commitActiveCommandBuffer(self: *Backend) mtl.CommandBuffer {
+    /// When `end_of_frame` is true, frame-scoped upload/geometry bindings are NOT carried into a
+    /// new open record so every dead end-of-frame buffer is reclaimed as soon as `cb` completes.
+    fn commitActiveCommandBuffer(self: *Backend, end_of_frame: bool) mtl.CommandBuffer {
         const cb = self.cb;
         const committed_gen = self.cb_gen;
         std.debug.assert(!cb.isNull());
@@ -2873,9 +3120,14 @@ pub const Backend = struct {
         _ = self.mem.committed_command_buffers.fetchAdd(1, .monotonic);
         self.cb = .{};
         self.encoders = 0;
-        // Vertex/index/quad bindings survive intermediate flushes, so later command buffers
-        // of this frame may still read them.
-        self.ring.sealSubmission(self.gpa, &.{ self.vb, self.ib, self.qb });
+        if (end_of_frame) {
+            self.ring.resetUploadBuffer();
+            self.ring.sealSubmission(self.gpa, &.{});
+        } else {
+            // Vertex/index/quad bindings survive intermediate flushes, so later command buffers
+            // of this frame may still read them.
+            self.ring.sealSubmission(self.gpa, &.{ self.vb, self.ib, self.qb });
+        }
 
         self.surfaces_lock.lock();
         var it = self.surfaces.iterator();
@@ -2886,14 +3138,14 @@ pub const Backend = struct {
         return cb;
     }
 
-    fn flushCommandBufferIfNeeded(self: *Backend, present: bool, out_res: ?*abi.SubmitResult, diag: *Diag) Error!void {
+    fn flushCommandBufferIfNeeded(self: *Backend, present: bool, end_of_frame: bool, out_res: ?*abi.SubmitResult, diag: *Diag) Error!void {
         self.flushBlitCommandEncoderIfNeeded();
         self.flushRenderCommandEncoderIfNeeded();
         self.reusable_rpd.clearTexture();
 
         if (!present) {
             if (self.cb.isNull()) return;
-            _ = self.commitActiveCommandBuffer();
+            _ = self.commitActiveCommandBuffer(end_of_frame);
             return;
         }
 
@@ -2926,7 +3178,7 @@ pub const Backend = struct {
             }
         }
 
-        const cb = self.commitActiveCommandBuffer();
+        const cb = self.commitActiveCommandBuffer(end_of_frame);
 
         var presented_count: u32 = 0;
         var cb_failed = false;
@@ -2941,6 +3193,7 @@ pub const Backend = struct {
                 s.batch_acquired = false;
                 s.encoded_cb_gen = 0;
                 s.cleared_cb_gen = 0;
+                s.clearPendingDrawable();
 
                 if (sc.beginPresent()) |tok| {
                     // Use `tok.tex` (retained by `beginPresent` under `sc.mu`) rather than the
@@ -2992,19 +3245,56 @@ pub const Backend = struct {
                 s.batch_acquired = false;
                 s.encoded_cb_gen = 0;
                 s.cleared_cb_gen = 0;
+                s.clearPendingDrawable();
                 s.presented(self.gpa, tex);
                 presented_count += 1;
 
-                const with_tx = if (s.layer_surf) |*ls| ls.shouldPresentWithTransaction() else false;
+                const ls_ptr = if (s.layer_surf) |*ls| ls else null;
+                const with_tx = if (ls_ptr) |ls| ls.shouldPresentWithTransaction() else false;
+                const sync_req = s.sync_present.swap(false, .acq_rel);
                 if (!with_tx) {
-                    _ = s.sync_present.swap(false, .acq_rel);
-                    if (s.layer_surf) |*ls| ls.applyOpaque();
                     // Already scheduled via cb.presentDrawable before commit.
                     d.release();
+                    if (sync_req and mode == @backingInt(abi.MainThreadMode.deferred)) {
+                        cb.retain();
+                        self.main_present_lock.lock();
+                        const push_err = self.main_presents.append(self.gpa, .{
+                            .surface_handle = s.handle,
+                            .cb = cb,
+                            .kind = .{ .metal_drawable = .{ .ls = ls_ptr, .drawable = .{} } },
+                        });
+                        self.main_present_lock.unlock();
+                        if (push_err) |_| {
+                            if (out_res) |r| r.flags |= abi.result_needs_main_thread_present;
+                        } else |_| {
+                            cb.waitUntilCompleted();
+                            if (cb.hasError()) cb_failed = true;
+                            cb.release();
+                            if (ls_ptr) |ls| {
+                                if (ls.hasPendingOpaqueChange()) {
+                                    ca.Transaction.begin();
+                                    ca.Transaction.setDisableActions(true);
+                                    ls.applyOpaque();
+                                    ca.Transaction.commit();
+                                    ca.Transaction.flush();
+                                }
+                            }
+                        }
+                    } else if (sync_req and mode == @backingInt(abi.MainThreadMode.dispatch)) {
+                        var ctx = DispatchDrawableCtx{ .cb = cb, .ls = ls_ptr, .drawable = .{} };
+                        objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
+                        if (ctx.failed) cb_failed = true;
+                    } else if (ls_ptr) |ls| {
+                        if (ls.hasPendingOpaqueChange()) {
+                            ca.Transaction.begin();
+                            ca.Transaction.setDisableActions(true);
+                            ls.applyOpaque();
+                            ca.Transaction.commit();
+                            ca.Transaction.flush();
+                        }
+                    }
                 } else {
-                    const sync_req = s.sync_present.swap(false, .acq_rel);
                     const need_main = s.live_resizing.load(.acquire) or sync_req;
-                    const ls_ptr = if (s.layer_surf) |*ls| ls else null;
                     if (need_main and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
@@ -3020,22 +3310,27 @@ pub const Backend = struct {
                             cb.waitUntilCompleted();
                             if (cb.hasError()) cb_failed = true;
                             cb.release();
+                            ca.Transaction.begin();
+                            ca.Transaction.setDisableActions(true);
                             if (ls_ptr) |ls| ls.applyOpaque();
                             d.present();
+                            ca.Transaction.commit();
                             ca.Transaction.flush();
                             d.release();
                         }
                     } else if (need_main and mode == @backingInt(abi.MainThreadMode.dispatch)) {
-                        var ctx = DispatchDrawableCtx{ .cb = cb, .drawable = d };
-                        if (ls_ptr) |ls| ls.applyOpaque();
+                        var ctx = DispatchDrawableCtx{ .cb = cb, .ls = ls_ptr, .drawable = d };
                         objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
                         if (ctx.failed) cb_failed = true;
                         d.release();
                     } else {
                         cb.waitUntilScheduled();
                         if (cb.hasError()) cb_failed = true;
+                        ca.Transaction.begin();
+                        ca.Transaction.setDisableActions(true);
                         if (ls_ptr) |ls| ls.applyOpaque();
                         d.present();
+                        ca.Transaction.commit();
                         ca.Transaction.flush();
                         d.release();
                     }
@@ -3060,6 +3355,7 @@ pub const Backend = struct {
 test {
     _ = buffers;
     _ = pipeline;
+    _ = mtl;
 }
 
 test "intermediate submits and readbacks stay bounded without a frame boundary (real Metal)" {
@@ -3115,9 +3411,7 @@ test "intermediate submits and readbacks stay bounded without a frame boundary (
         if (i == 0) readback_id = be.readback_buf.id;
         try std.testing.expectEqual(readback_id, be.readback_buf.id);
 
-        var retained: usize = 0;
-        for (be.ring.in_flight.items) |r| retained += r.cbs.items.len;
-        max_retained = @max(max_retained, retained);
+        max_retained = @max(max_retained, be.ring.retainedCommandBuffers());
     }
     try std.testing.expectEqual(@as(u64, 0), be.ring.frame);
     // The readback waited for everything, so the next submit's gc recycles every earlier
@@ -3170,11 +3464,7 @@ test "large uploads and readbacks use buffers of their own (real Metal)" {
     try std.testing.expect(be.ring.upload_buffer.isNull());
     try std.testing.expect(be.cb.id != full_cb.id);
     try std.testing.expectEqual(@as(u32, 1), be.encoders);
-    const open = be.ring.in_flight.items[be.ring.in_flight.items.len - 1];
-    try std.testing.expectEqual(be.ring.epoch, open.epoch);
-    var staged = false;
-    for (open.buffers.items) |b| staged = staged or b.length == buffers.allocationLength(payload.len);
-    try std.testing.expect(staged);
+    try std.testing.expect(be.ring.openRecordHasBufferLen(buffers.allocationLength(payload.len)));
     var res: abi.SubmitResult = undefined;
     try be.endBatch(.intermediate, &res, &diag);
 
@@ -3388,4 +3678,665 @@ test "a frame commits once as it takes its drawable and once at its end (real Me
         try be.disposeImage(2);
     }
     try std.testing.expect(!be.isDeviceLost());
+}
+
+test "endBatch seals dead end-of-frame buffers and housekeeping reclaims them while idle (B4/B8, real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    // Case 1 (B4 + B8): Submit a frame with vertices, large quads, writePixels, and a disposed
+    // image, then go completely idle without calling finishForcedFrame or another beginBatch.
+    {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+
+        try be.beginBatch(&diag);
+        try be.newImage(1, 32, 32, 0, 0, .rgba8, false, &diag);
+        const verts: [24]f32 = @splat(0);
+        const idxs = [_]u32{ 0, 1, 2 };
+        try be.setVertices(&verts, &idxs, &diag);
+        var quads: [metal_max_inline_quads + 4]abi.QuadInstance = @splat(std.mem.zeroes(abi.QuadInstance));
+        try be.setQuads(&quads, &diag);
+        var payload: [32 * 32 * 4]u8 = @splat(0x7F);
+        const regions = [_]abi.PixelsRegion{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 },
+            .payload_offset = 0,
+            .payload_len = payload.len,
+        }};
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        try be.disposeImage(1);
+
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.end_frame, &res, &diag);
+    }
+
+    // Wait up to 1s for housekeepingMain to asynchronously reclaim the final frame's sealed
+    // submission and released_image_bytes while completely idle.
+    var st: abi.MemoryStats = undefined;
+    var waited_ms: u64 = 0;
+    while (waited_ms < 1000) : (waited_ms += 10) {
+        be.memoryStats(&st);
+        if (st.in_flight_submissions == 0 and st.in_flight_buffer_count == 0 and st.released_image_bytes == 0) {
+            break;
+        }
+        time.sleepNs(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_count);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.released_image_bytes);
+    try std.testing.expect(st.pooled_buffer_count >= 1);
+
+    // Case 2 (B4): Intermediate flush carries vb/ib/upload_buffer into an open record, followed by
+    // an empty end_frame batch with no new CB -> open record must still be sealed & reclaimed.
+    {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+
+        try be.beginBatch(&diag);
+        const verts: [24]f32 = @splat(0);
+        const idxs = [_]u32{ 0, 1, 2 };
+        try be.setVertices(&verts, &idxs, &diag);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.intermediate, &res, &diag);
+
+        try be.beginBatch(&diag);
+        try be.endBatch(.end_frame, &res, &diag);
+        try be.finishForcedFrame(&diag);
+    }
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_count);
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "Backend mid-frame hide drops SwapChain at endBatch, LayerSurface sync_present, disposeSurface cache/RPD clear, and off-thread autorelease (B3/B6/B9/B10, real Metal)" {
+    const gpa = std.testing.allocator;
+    const rt = objc.ensureLoaded() orelse return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+    var appkit = dynlib.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    defer appkit.close();
+    const view_class = rt.objc_getClass("NSView") orelse return error.SkipZigTest;
+
+    const outer_pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(outer_pool);
+
+    // --- Part A (B3 + B9 + B10): SwapChain backend ---
+    {
+        const view = objc.send(*const fn (objc.Class, objc.Sel) callconv(.c) objc.Id)(view_class, rt.sels.new);
+        if (view == null) return error.SkipZigTest;
+        defer objc.release(view);
+
+        var err_buf: [256]u8 = undefined;
+        var diag = Diag.init(&err_buf, err_buf.len);
+        const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+        var caps: abi.DriverCaps = undefined;
+        const be = try Backend.init(gpa, &opts, &caps, &diag);
+        defer be.deinit();
+
+        const desc = std.mem.zeroInit(abi.SurfaceDesc, .{
+            .struct_size = @sizeOf(abi.SurfaceDesc),
+            .kind = @backingInt(abi.SurfaceKind.nsview),
+            .handle1 = @as(u64, @intFromPtr(view)),
+        });
+        var surf_caps: abi.SurfaceCaps = undefined;
+        const surface = try be.createSurface(&desc, &surf_caps, &diag);
+
+        // B3: Hide mid-frame, then present -> endBatch runs deferred SwapChain drop.
+        try be.beginBatch(&diag);
+        try be.newScreenImage(1, surface, 32, 24, &diag);
+        const screen = try be.images.get(1);
+        const tex = try be.imageTexture(screen, &diag);
+        try std.testing.expect(!tex.isNull());
+        be.setWindowState(surface, abi.window_hidden);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.present, &res, &diag);
+
+        const surf_ptr = be.getSurfacePtr(surface).?;
+        try std.testing.expect(surf_ptr.swap_chain.?.dropped);
+        try std.testing.expectEqual(@as(i32, -1), surf_ptr.swap_chain.?.front);
+        try std.testing.expect(surf_ptr.swap_chain.?.bufs[0].surface == null);
+        try std.testing.expect(surf_ptr.swap_chain.?.bufs[1].surface == null);
+        try std.testing.expect(!be.surfaceKept(surface));
+
+        // B10: Calling setWindowState(hidden) and surfaceResetKept off the main thread (no outer pool).
+        be.setWindowState(surface, 0);
+        try be.beginBatch(&diag);
+        _ = try be.imageTexture(screen, &diag);
+        try be.endBatch(.present, &res, &diag);
+        try std.testing.expect(be.surfaceKept(surface));
+
+        const OffThread = struct {
+            fn run(b: *Backend, h: u64) void {
+                b.surfaceResetKept(h);
+                b.setWindowState(h, abi.window_hidden);
+            }
+        };
+        const t = try std.Thread.spawn(.{}, OffThread.run, .{ be, surface });
+        t.join();
+        try std.testing.expect(!be.surfaceKept(surface));
+        try std.testing.expect(surf_ptr.swap_chain.?.dropped);
+
+        // B9: disposeSurface must clear ReusableRenderPass and BindCache for surf.drawable_tex
+        // even when last_dst_surface_handle == 0 (e.g., offscreen pass sampled drawable_tex).
+        be.setWindowState(surface, 0);
+        try be.beginBatch(&diag);
+        const live_tex = try be.imageTexture(screen, &diag);
+        try std.testing.expect(!live_tex.isNull());
+        // Simulate reusable_rpd and BindCache holding surf.drawable_tex while offscreen is target.
+        const cb = try be.encoderCommandBuffer(&diag);
+        const tmp_rce = be.reusable_rpd.beginEncoder(cb, live_tex, .load, .{});
+        try std.testing.expect(!tmp_rce.isNull());
+        tmp_rce.endEncoding();
+        be.cache.textures[0] = @intFromPtr(live_tex.id);
+        be.last_dst_surface_handle = 0;
+
+        try be.disposeSurface(surface);
+        try std.testing.expect(be.reusable_rpd.last_tex == null);
+        try std.testing.expectEqual(@as(usize, 0), be.cache.textures[0]);
+        try be.endBatch(.end_frame, &res, &diag);
+    }
+
+    // --- Part B (B6): LayerSurface (no_iosurface) fullscreen late sync_present in deferred mode ---
+    {
+        const view = objc.send(*const fn (objc.Class, objc.Sel) callconv(.c) objc.Id)(view_class, rt.sels.new);
+        if (view == null) return error.SkipZigTest;
+        defer objc.release(view);
+
+        var err_buf: [256]u8 = undefined;
+        var diag = Diag.init(&err_buf, err_buf.len);
+        const opts = std.mem.zeroInit(abi.DeviceOptions, .{
+            .struct_size = @sizeOf(abi.DeviceOptions),
+            .flags = abi.device_metal_no_iosurface,
+            .main_thread_mode = @backingInt(abi.MainThreadMode.deferred),
+        });
+        var caps: abi.DriverCaps = undefined;
+        const be = try Backend.init(gpa, &opts, &caps, &diag);
+        defer be.deinit();
+
+        const desc = std.mem.zeroInit(abi.SurfaceDesc, .{
+            .struct_size = @sizeOf(abi.SurfaceDesc),
+            .kind = @backingInt(abi.SurfaceKind.nsview),
+            .handle1 = @as(u64, @intFromPtr(view)),
+        });
+        var surf_caps: abi.SurfaceCaps = undefined;
+        const surface = try be.createSurface(&desc, &surf_caps, &diag);
+        defer be.disposeSurface(surface) catch {};
+
+        // Fullscreen opaque -> presentsWithTransaction = false, supportsUnderlay = false.
+        be.setWindowState(surface, abi.window_fullscreen);
+        try be.beginBatch(&diag);
+        try std.testing.expect(!be.surfaceSupportsUnderlay(surface));
+        try be.newScreenImage(1, surface, 32, 24, &diag);
+        const screen = try be.images.get(1);
+        const tex = try be.imageTexture(screen, &diag);
+        // Late setOpaque(false) after beginBatch must NOT silently drop sync_present!
+        be.surfaceSetOpaque(surface, false);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.present, &res, &diag);
+        if (!tex.isNull()) {
+            try std.testing.expect((res.flags & abi.result_needs_main_thread_present) != 0);
+            const presented_h = try be.presentNextOnMainThread(true, &diag);
+            try std.testing.expectEqual(surface, presented_h);
+            const surf_ptr = be.getSurfacePtr(surface).?;
+            try std.testing.expect(!surf_ptr.layer_surf.?.hasPendingOpaqueChange());
+        }
+        try be.disposeImage(1);
+        try std.testing.expect(!be.isDeviceLost());
+    }
+}
+
+test "render-pass linear readback handles RGBA8, A8, non-aligned widths, partial sub-rects, and gcBuffers (O1, real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    // 1. RGBA8 non-aligned 17x13 texture: full write + multi-region partial sub-rect reads (including 1x1 and 3x5).
+    const rw = 17;
+    const rh = 13;
+    try be.newImage(1, rw, rh, 0, 0, .rgba8, false, &diag);
+    var rgba_src: [rw * rh * 4]u8 = undefined;
+    for (0..rh) |y| {
+        for (0..rw) |x| {
+            const idx = (y * rw + x) * 4;
+            rgba_src[idx + 0] = @truncate(x * 13 + y * 3 + 1);
+            rgba_src[idx + 1] = @truncate(y * 19 + x * 5 + 7);
+            rgba_src[idx + 2] = @truncate(x * 7 ^ y * 11);
+            rgba_src[idx + 3] = @truncate((x + y * rw) & 0xFF);
+        }
+    }
+    try be.beginBatch(&diag);
+    const rgba_write = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = rw, .y1 = rh },
+        .payload_offset = 0,
+        .payload_len = rgba_src.len,
+    }};
+    try be.writePixels(1, &rgba_write, &rgba_src, 0, &diag);
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.end_frame, &res, &diag);
+
+    var r_full: [rw * rh * 4]u8 = @splat(0);
+    var r_1x1: [4]u8 = @splat(0);
+    var r_3x5: [3 * 5 * 4]u8 = @splat(0);
+    const rgba_reads = [_]abi.ReadRegion{
+        .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = rw, .y1 = rh }, .dst = &r_full, .dst_len = r_full.len },
+        .{ .rect = .{ .x0 = 11, .y0 = 7, .x1 = 12, .y1 = 8 }, .dst = &r_1x1, .dst_len = r_1x1.len },
+        .{ .rect = .{ .x0 = 5, .y0 = 3, .x1 = 8, .y1 = 8 }, .dst = &r_3x5, .dst_len = r_3x5.len },
+    };
+    try be.readPixels(1, &rgba_reads, &diag);
+    try std.testing.expectEqualSlices(u8, &rgba_src, &r_full);
+    const off_1x1 = (7 * rw + 11) * 4;
+    try std.testing.expectEqualSlices(u8, rgba_src[off_1x1 .. off_1x1 + 4], &r_1x1);
+    for (0..5) |y| {
+        const s_off = ((3 + y) * rw + 5) * 4;
+        const d_off = y * 3 * 4;
+        try std.testing.expectEqualSlices(u8, rgba_src[s_off .. s_off + 12], r_3x5[d_off .. d_off + 12]);
+    }
+
+    // readPixels must call gcBuffers() after GPU completion so the completed frame is reclaimed immediately.
+    var st: abi.MemoryStats = undefined;
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_count);
+
+    // 2. A8 (r8_unorm) non-aligned 19x15 texture covering all 256 alpha values 0..255 + 1x1 & 7x9 sub-rects.
+    if (be.supports_a8) {
+        const aw = 19;
+        const ah = 15;
+        try be.newImage(2, aw, ah, 0, 0, .a8, false, &diag);
+        var a8_src: [aw * ah]u8 = undefined;
+        for (&a8_src, 0..) |*p, i| p.* = @truncate(i);
+
+        try be.beginBatch(&diag);
+        const a8_write = [_]abi.PixelsRegion{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = aw, .y1 = ah },
+            .payload_offset = 0,
+            .payload_len = a8_src.len,
+        }};
+        try be.writePixels(2, &a8_write, &a8_src, 0, &diag);
+        try be.endBatch(.end_frame, &res, &diag);
+
+        var a_full: [aw * ah]u8 = @splat(0);
+        var a_1x1: [1]u8 = @splat(0);
+        var a_7x9: [7 * 9]u8 = @splat(0);
+        const a8_reads = [_]abi.ReadRegion{
+            .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = aw, .y1 = ah }, .dst = &a_full, .dst_len = a_full.len },
+            .{ .rect = .{ .x0 = 13, .y0 = 11, .x1 = 14, .y1 = 12 }, .dst = &a_1x1, .dst_len = a_1x1.len },
+            .{ .rect = .{ .x0 = 3, .y0 = 2, .x1 = 10, .y1 = 11 }, .dst = &a_7x9, .dst_len = a_7x9.len },
+        };
+        try be.readPixels(2, &a8_reads, &diag);
+        try std.testing.expectEqualSlices(u8, &a8_src, &a_full);
+        try std.testing.expectEqual(a8_src[11 * aw + 13], a_1x1[0]);
+        for (0..9) |y| {
+            const s_off = (2 + y) * aw + 3;
+            const d_off = y * 7;
+            try std.testing.expectEqualSlices(u8, a8_src[s_off .. s_off + 7], a_7x9[d_off .. d_off + 7]);
+        }
+
+        if (be.device.has_unified_memory) {
+            try std.testing.expect(!be.tex_copy_pipelines[0].isNull()); // .rgba8_unorm
+            try std.testing.expect(!be.tex_copy_pipelines[1].isNull()); // .r8_unorm
+        }
+    }
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "instanced multi-region writePixels with uchar4, non-PoT bounds, >128 regions, and out-of-order shared offsets (O2/O5, real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    // 1. Non-PoT 17x13 RGBA8 texture: fill with sentinel 0xAA, then upload 3 disjoint regions
+    //    (with row_pitch_align = 64) in one instanced draw; verify zero stray pixels outside regions.
+    const nw = 17;
+    const nh = 13;
+    try be.newImage(1, nw, nh, 0, 0, .rgba8, false, &diag);
+    var expected_npot: [nw * nh * 4]u8 = @splat(0xAA);
+    try be.beginBatch(&diag);
+    const init_reg = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = nw, .y1 = nh },
+        .payload_offset = 0,
+        .payload_len = expected_npot.len,
+    }};
+    try be.writePixels(1, &init_reg, &expected_npot, 0, &diag);
+
+    // Build 3 pitched regions (row_pitch_align = 64): (1,1)-(4,3), (7,5)-(12,8), (14,10)-(17,13).
+    const specs = [_]abi.Rect{
+        .{ .x0 = 1, .y0 = 1, .x1 = 4, .y1 = 3 },
+        .{ .x0 = 7, .y0 = 5, .x1 = 12, .y1 = 8 },
+        .{ .x0 = 14, .y0 = 10, .x1 = 17, .y1 = 13 },
+    };
+    var pitched_payload = std.ArrayList(u8).empty;
+    defer pitched_payload.deinit(gpa);
+    var pitched_regs: [specs.len]abi.PixelsRegion = undefined;
+    for (specs, 0..) |rect, si| {
+        const dx: usize = @intCast(rect.x1 - rect.x0);
+        const dy: usize = @intCast(rect.y1 - rect.y0);
+        const pitch: usize = @intCast(pixel_regions.rowPitch(@intCast(dx), 4, 64));
+        const len: usize = @intCast(pixel_regions.expectedPayloadLen(@intCast(dx), @intCast(dy), 4, 64));
+        const off = buffers.alignUploadOffset(pitched_payload.items.len);
+        try pitched_payload.resize(gpa, off + len);
+        @memset(pitched_payload.items[off .. off + len], 0x55);
+        for (0..dy) |y| {
+            for (0..dx) |x| {
+                const px = [4]u8{
+                    @truncate(si * 70 + x * 11 + 3),
+                    @truncate(si * 50 + y * 17 + 9),
+                    @truncate((x ^ y) * 23 + si),
+                    0xFE,
+                };
+                const p_off = off + y * pitch + x * 4;
+                @memcpy(pitched_payload.items[p_off .. p_off + 4], &px);
+                const e_off = ((@as(usize, @intCast(rect.y0)) + y) * nw + (@as(usize, @intCast(rect.x0)) + x)) * 4;
+                @memcpy(expected_npot[e_off .. e_off + 4], &px);
+            }
+        }
+        pitched_regs[si] = .{
+            .rect = rect,
+            .payload_offset = @intCast(off),
+            .payload_len = @intCast(len),
+        };
+    }
+    try be.writePixels(1, &pitched_regs, pitched_payload.items, 64, &diag);
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.end_frame, &res, &diag);
+
+    var got_npot: [nw * nh * 4]u8 = @splat(0);
+    const read_npot = [_]abi.ReadRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = nw, .y1 = nh },
+        .dst = &got_npot,
+        .dst_len = got_npot.len,
+    }};
+    try be.readPixels(1, &read_npot, &diag);
+    try std.testing.expectEqualSlices(u8, &expected_npot, &got_npot);
+
+    // 2. >128 regions (160 disjoint 2x2 regions on 64x32 RGBA8 -> 2 instanced chunks: 128 + 32).
+    const gw = 64;
+    const gh = 32;
+    try be.newImage(2, gw, gh, 0, 0, .rgba8, false, &diag);
+    var expected_grid: [gw * gh * 4]u8 = @splat(0x11);
+    const n_regs = 160;
+    var grid_regs: [n_regs]abi.PixelsRegion = undefined;
+    var grid_payload: [n_regs * 16]u8 = undefined; // 2x2 * 4B = 16B per region (already 16B aligned)
+
+    for (0..n_regs) |ri| {
+        const gx = (ri % 32) * 2;
+        const gy = (ri / 32) * 2;
+        const off = ri * 16;
+        for (0..2) |dy| {
+            for (0..2) |dx| {
+                const px = [4]u8{
+                    @truncate(ri),
+                    @truncate(ri *% 3 +% dx),
+                    @truncate(ri *% 7 +% dy),
+                    @truncate(255 - ri),
+                };
+                const p_off = off + (dy * 2 + dx) * 4;
+                @memcpy(grid_payload[p_off .. p_off + 4], &px);
+                const e_off = ((gy + dy) * gw + (gx + dx)) * 4;
+                @memcpy(expected_grid[e_off .. e_off + 4], &px);
+            }
+        }
+        grid_regs[ri] = .{
+            .rect = .{ .x0 = @intCast(gx), .y0 = @intCast(gy), .x1 = @intCast(gx + 2), .y1 = @intCast(gy + 2) },
+            .payload_offset = @intCast(off),
+            .payload_len = 16,
+        };
+    }
+
+    try be.beginBatch(&diag);
+    const fill_grid = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = gw, .y1 = gh },
+        .payload_offset = 0,
+        .payload_len = gw * gh * 4,
+    }};
+    var init_grid: [gw * gh * 4]u8 = @splat(0x11);
+    try be.writePixels(2, &fill_grid, &init_grid, 0, &diag);
+    try be.writePixels(2, &grid_regs, &grid_payload, 0, &diag);
+    try be.endBatch(.end_frame, &res, &diag);
+
+    var got_grid: [gw * gh * 4]u8 = @splat(0);
+    const read_grid = [_]abi.ReadRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = gw, .y1 = gh },
+        .dst = &got_grid,
+        .dst_len = got_grid.len,
+    }};
+    try be.readPixels(2, &read_grid, &diag);
+    try std.testing.expectEqualSlices(u8, &expected_grid, &got_grid);
+
+    // 3. Out-of-order payload_offset in shared upload arena (descending offsets force chunk split without underflow).
+    var arena: abi.UploadArena = undefined;
+    try be.acquireUploadArena(4096, &arena, &diag);
+    const shared_slice = arena.ptr.?[0..256];
+    const color_a = [4]u8{ 0x10, 0x20, 0x30, 0x40 };
+    const color_b = [4]u8{ 0x90, 0xA0, 0xB0, 0xC0 };
+    for (0..4) |p| {
+        @memcpy(shared_slice[p * 4 .. p * 4 + 4], &color_b); // offset 0
+        @memcpy(shared_slice[64 + p * 4 .. 64 + p * 4 + 4], &color_a); // offset 64
+    }
+    try be.newImage(3, 8, 4, 0, 0, .rgba8, false, &diag);
+    try be.beginBatch(&diag);
+    const ooo_regs = [_]abi.PixelsRegion{
+        .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 }, .payload_offset = 64, .payload_len = 16 },
+        .{ .rect = .{ .x0 = 4, .y0 = 0, .x1 = 6, .y1 = 2 }, .payload_offset = 0, .payload_len = 16 },
+    };
+    try be.writePixels(3, &ooo_regs, shared_slice, 0, &diag);
+    try be.endBatch(.end_frame, &res, &diag);
+
+    var got_a: [16]u8 = @splat(0);
+    var got_b: [16]u8 = @splat(0);
+    const ooo_reads = [_]abi.ReadRegion{
+        .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 }, .dst = &got_a, .dst_len = got_a.len },
+        .{ .rect = .{ .x0 = 4, .y0 = 0, .x1 = 6, .y1 = 2 }, .dst = &got_b, .dst_len = got_b.len },
+    };
+    try be.readPixels(3, &ooo_reads, &diag);
+    try std.testing.expectEqualSlices(u8, shared_slice[64..80], &got_a);
+    try std.testing.expectEqualSlices(u8, shared_slice[0..16], &got_b);
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "BlendCopy pipeline disables blending and overwrites destination bit-identically (O3, real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    const vs_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct VIn {
+        \\    float2 pos   [[attribute(0)]];
+        \\    float2 uv    [[attribute(1)]];
+        \\    float4 color [[attribute(2)]];
+        \\    float4 cust  [[attribute(3)]];
+        \\};
+        \\struct VOut {
+        \\    float4 pos   [[position]];
+        \\    float4 color [[user(loc0)]];
+        \\};
+        \\vertex VOut test_vs(VIn in [[stage_in]]) {
+        \\    VOut out;
+        \\    out.pos = float4(in.pos, 0.0f, 1.0f);
+        \\    out.color = in.color;
+        \\    return out;
+        \\}
+    ;
+    const fs_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct VOut {
+        \\    float4 pos   [[position]];
+        \\    float4 color [[user(loc0)]];
+        \\};
+        \\fragment float4 test_fs(VOut in [[stage_in]]) {
+        \\    return in.color;
+        \\}
+    ;
+
+    const sh_desc = std.mem.zeroInit(abi.ShaderDesc, .{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.msl),
+        .flags = 0,
+        .texture_count = 0,
+        .user_uniform_dwords = 0,
+        .vertex = std.mem.zeroInit(abi.ShaderStage, .{
+            .code = vs_src.ptr,
+            .code_len = vs_src.len,
+            .entry = "test_vs",
+            .entry_len = "test_vs".len,
+        }),
+        .fragment = std.mem.zeroInit(abi.ShaderStage, .{
+            .code = fs_src.ptr,
+            .code_len = fs_src.len,
+            .entry = "test_fs",
+            .entry_len = "test_fs".len,
+        }),
+    });
+    try be.createShader(1, &sh_desc, &diag);
+    try be.newImage(1, 4, 4, 0, 0, .rgba8, false, &diag);
+
+    // Pre-fill dst with opaque (200, 150, 100, 255).
+    var init_px: [4 * 4 * 4]u8 = undefined;
+    for (0..16) |p| {
+        init_px[p * 4 + 0] = 200;
+        init_px[p * 4 + 1] = 150;
+        init_px[p * 4 + 2] = 100;
+        init_px[p * 4 + 3] = 255;
+    }
+
+    // Fullscreen quad with zero-alpha color (10/255, 20/255, 30/255, 0) drawn with BlendCopy.
+    const r: f32 = 10.0 / 255.0;
+    const g: f32 = 20.0 / 255.0;
+    const b: f32 = 30.0 / 255.0;
+    const a: f32 = 0.0;
+    const verts = [_]f32{
+        -1, -1, 0, 0, r, g, b, a, 0, 0, 0, 0,
+        1,  -1, 0, 0, r, g, b, a, 0, 0, 0, 0,
+        -1, 1,  0, 0, r, g, b, a, 0, 0, 0, 0,
+        1,  1,  0, 0, r, g, b, a, 0, 0, 0, 0,
+    };
+    const idxs = [_]u32{ 0, 1, 2, 2, 1, 3 };
+    const internal: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const draw_regs = [_]abi.DrawRegion{std.mem.zeroInit(abi.DrawRegion, .{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 },
+        .index_count = 6,
+    })};
+    const dc = replayer.DrawCall{
+        .dst = 1,
+        .srcs = .{ 0, 0, 0, 0 },
+        .shader = 1,
+        .blend = .{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 },
+        .render_state = std.mem.zeroes(abi.RenderState),
+        .index_offset = 0,
+        .internal = &internal,
+        .user = &.{},
+        .internal_version = 1,
+        .user_version = 0,
+        .regions = &draw_regs,
+    };
+
+    try be.beginBatch(&diag);
+    const fill_reg = [_]abi.PixelsRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 },
+        .payload_offset = 0,
+        .payload_len = init_px.len,
+    }};
+    try be.writePixels(1, &fill_reg, &init_px, 0, &diag);
+    try be.setVertices(&verts, &idxs, &diag);
+    try be.drawTriangles(&dc, &diag);
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.end_frame, &res, &diag);
+
+    var got: [4 * 4 * 4]u8 = @splat(0xFF);
+    const read_reg = [_]abi.ReadRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = 4, .y1 = 4 },
+        .dst = &got,
+        .dst_len = got.len,
+    }};
+    try be.readPixels(1, &read_reg, &diag);
+    for (0..16) |p| {
+        try std.testing.expectEqual(@as(u8, 10), got[p * 4 + 0]);
+        try std.testing.expectEqual(@as(u8, 20), got[p * 4 + 1]);
+        try std.testing.expectEqual(@as(u8, 30), got[p * 4 + 2]);
+        try std.testing.expectEqual(@as(u8, 0), got[p * 4 + 3]);
+    }
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "NoFlush methods report need_flush so Backend flushes outside surfaces_lock (O6, real Metal)" {
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    const dynlib_mod = @import("../dynlib.zig");
+    _ = dynlib_mod.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const dev = mtl.createSystemDefaultDevice() orelse return error.SkipZigTest;
+    defer dev.release();
+
+    var surf = Surface{ .handle = 99 };
+    defer surf.deinit(std.testing.allocator);
+    surf.swap_chain = swapchain.SwapChain.create(dev, 1, false) orelse return error.SkipZigTest;
+
+    // Quiescent hide returns need_flush = true; repeated hide returns false.
+    const flushed1 = surf.setWindowStateNoFlush(abi.window_hidden);
+    try std.testing.expect(flushed1);
+    ca.Transaction.flush();
+    try std.testing.expect(!surf.setWindowStateNoFlush(abi.window_hidden));
+
+    // Mid-frame hide returns need_flush = false (deferred), then endFrameAndDropIfHiddenNoFlush returns true.
+    try std.testing.expect(!surf.setWindowStateNoFlush(0));
+    surf.beginFrame();
+    try std.testing.expect(!surf.setWindowStateNoFlush(abi.window_hidden));
+    const flushed2 = surf.endFrameAndDropIfHiddenNoFlush(true);
+    try std.testing.expect(flushed2);
+    ca.Transaction.flush();
+
+    // SwapChain.setMotionLayersNoFlush returns false when not on screen, true when on screen + now=true.
+    const sc = &(surf.swap_chain.?);
+    try std.testing.expect(!try sc.setMotionLayersNoFlush(std.testing.allocator, &.{}, true));
+    const acq = sc.acquire(8, 8);
+    try std.testing.expect(!acq.tex.isNull());
+    const tok = sc.beginPresent() orelse return error.TestUnexpectedResult;
+    sc.finishShow(tok);
+    try std.testing.expect(!try sc.setMotionLayersNoFlush(std.testing.allocator, &.{}, false));
+    const motion_flushed = try sc.setMotionLayersNoFlush(std.testing.allocator, &.{}, true);
+    try std.testing.expect(motion_flushed);
+    ca.Transaction.flush();
 }

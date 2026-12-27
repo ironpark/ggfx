@@ -1,3 +1,5 @@
+//go:build ((darwin && !ios) || windows || (linux && !android)) && (amd64 || arm64)
+
 package zigdriver
 
 import (
@@ -6,6 +8,8 @@ import (
 	"image"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -366,5 +370,319 @@ func TestDX12ReportsFailedCompositionCommit(t *testing.T) {
 	f.finishSt, f.commitErr = StatusOK, ""
 	if err := f.present(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Regression test for [cluster_zig_core_metal-X1]: presentOnMainThread must not hold g.mainErrMu
+// while invoking SyncNextPresent hooks, so a hook can safely call NewSurface on the main thread.
+func TestPresentOnMainThreadUnlocksMainErrMuBeforeHooks(t *testing.T) {
+	var presented bool
+	fnPresentNext := purego.NewCallback(func(dev, flush uintptr, outSID *uint64, errBuf *byte, errCap uintptr) uintptr {
+		if !presented {
+			presented = true
+			*outSID = 7
+		} else {
+			*outSID = 0
+		}
+		return uintptr(StatusOK)
+	})
+	fnSurfaceCreate := purego.NewCallback(func(dev, desc uintptr, outHandle *uint64, outCaps *SurfaceCaps, errBuf *byte, errCap uintptr) uintptr {
+		*outHandle = 99
+		*outCaps = SurfaceCaps{StructSize: uint32(unsafe.Sizeof(SurfaceCaps{}))}
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		dev: 1,
+		caps: DriverCaps{
+			Backend: BackendMetal,
+		},
+		lib: &library{
+			fnPresentNextOnMainThread: fnPresentNext,
+			fnSurfaceCreate:           fnSurfaceCreate,
+		},
+	}
+
+	hookRan := false
+	var hookErr error
+	g.appendSyncPresentHook(7, func() {
+		hookRan = true
+		_, hookErr = g.NewSurface(graphicsdriver.SurfaceDescriptor{
+			Kind:   graphicsdriver.SurfaceKindNSView,
+			NSView: graphicsdriver.NSView(0x1234),
+		})
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		g.presentOnMainThread(true)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("deadlock: presentOnMainThread held g.mainErrMu while invoking SyncNextPresent hook")
+	}
+	if g.presentErr != nil {
+		t.Fatalf("presentErr = %v, want nil", g.presentErr)
+	}
+	if !hookRan {
+		t.Fatal("SyncNextPresent hook did not run")
+	}
+	if hookErr != nil {
+		t.Fatalf("NewSurface inside SyncNextPresent hook failed: %v", hookErr)
+	}
+}
+
+// Regression test for [zig_bridge_core-B2]: SetMainThreadRunner(nil) clears hooks, inline
+// presentOnMainThread(false) never runs hooks on the render thread, and withCATransaction
+// unwinds cleanly if a hook panics.
+func TestRunnerTeardownAndInlinePresentNeverRunHooks(t *testing.T) {
+	var presentAllCalls int
+	var presentNextCalls int
+	fnPresentAll := purego.NewCallback(func(dev uintptr, errBuf *byte, errCap uintptr) uintptr {
+		presentAllCalls++
+		return uintptr(StatusOK)
+	})
+	fnPresentNext := purego.NewCallback(func(dev, flush uintptr, outSID *uint64, errBuf *byte, errCap uintptr) uintptr {
+		presentNextCalls++
+		*outSID = 0
+		return uintptr(StatusOK)
+	})
+	fnSetMode := purego.NewCallback(func(dev, mode uintptr) uintptr { return 0 })
+
+	g := &Graphics{
+		dev: 1,
+		lib: &library{
+			fnPresentOnMainThread:     fnPresentAll,
+			fnPresentNextOnMainThread: fnPresentNext,
+			fnSetMainThreadMode:       fnSetMode,
+		},
+	}
+
+	// SetMainThreadRunner(nil) clears any pending hooks.
+	g.appendSyncPresentHook(1, func() { t.Error("hook survived SetMainThreadRunner(nil)") })
+	g.SetMainThreadRunner(nil)
+	if rem := g.takeAllSyncHooksOrdered(); len(rem) != 0 {
+		t.Fatalf("SetMainThreadRunner(nil) left %d hooks, want 0", len(rem))
+	}
+
+	// Inline presentOnMainThread(false) clears rather than invokes hooks.
+	hookRan := false
+	g.appendSyncPresentHook(7, func() { hookRan = true })
+	g.presentOnMainThread(false)
+	if hookRan {
+		t.Fatal("presentOnMainThread(false) executed SyncNextPresent hook inline")
+	}
+	if rem := g.takeAllSyncHooksOrdered(); len(rem) != 0 {
+		t.Fatalf("presentOnMainThread(false) left %d hooks, want 0", len(rem))
+	}
+	if presentAllCalls != 1 || presentNextCalls != 0 {
+		t.Fatalf("present calls: all=%d next=%d, want 1, 0", presentAllCalls, presentNextCalls)
+	}
+
+	// withCATransaction commits without leaking an open transaction when fn panics.
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		withCATransaction(func() {
+			panic("expected test panic")
+		})
+	}()
+	if recovered != "expected test panic" {
+		t.Fatalf("recovered = %v, want expected test panic", recovered)
+	}
+	// A subsequent transaction still runs normally.
+	ran := false
+	withCATransaction(func() { ran = true })
+	if !ran {
+		t.Fatal("withCATransaction did not execute after panic recovery")
+	}
+}
+
+// Regression test for [zig_bridge_core-B3]: concurrent Surface.SyncNextPresent and Surface.Dispose
+// must never leave orphaned hooks in g.syncHooks after Dispose returns.
+func TestSyncNextPresentDisposeRaceLeavesNoOrphanedHooks(t *testing.T) {
+	fnSupports := purego.NewCallback(func(dev, surface uintptr) uintptr { return 1 })
+	fnReq := purego.NewCallback(func(dev, surface uintptr) uintptr { return 0 })
+	fnTry := purego.NewCallback(func(dev, surface uintptr) uintptr { return 1 })
+
+	for _, backend := range []uint32{BackendMetal, BackendDX12} {
+		name := "metal"
+		if backend == BackendDX12 {
+			name = "dx12"
+		}
+		t.Run(name, func(t *testing.T) {
+			g := &Graphics{
+				dev:  1,
+				caps: DriverCaps{Backend: backend},
+				lib: &library{
+					fnSurfaceSupportsUnderlay:         fnSupports,
+					fnSurfaceRequestMainThreadPresent: fnReq,
+					fnSurfaceTrySyncPresent:           fnTry,
+					fnPresentNextOnMainThread:         1,
+					fnFinishSyncPresent:               1,
+				},
+				runOnMainThread: func(fn func()) { fn() },
+			}
+			g.ring.init(2)
+
+			// Disposed surface is immediately rejected under syncHooksMu.
+			dead := &Surface{g: g, id: 1}
+			dead.disposed.Store(true)
+			if g.appendSyncPresentHookIfLive(dead, func() {}) {
+				t.Fatal("appendSyncPresentHookIfLive succeeded on disposed surface")
+			}
+			if g.tryAppendSyncPresentHook(dead, func() {}) {
+				t.Fatal("tryAppendSyncPresentHook succeeded on disposed surface")
+			}
+
+			// Concurrent stress: SyncNextPresent racing against Dispose across many iterations.
+			var orphanCount atomic.Int64
+			for iter := range 300 {
+				s := &Surface{g: g, id: uint64(iter + 10)}
+				g.surfacesMu.Lock()
+				g.surfaces = append(g.surfaces, s)
+				g.surfacesMu.Unlock()
+
+				var wg sync.WaitGroup
+				start := make(chan struct{})
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					<-start
+					s.SyncNextPresent(func() { orphanCount.Add(1) })
+				}()
+				go func() {
+					defer wg.Done()
+					<-start
+					s.Dispose()
+				}()
+				close(start)
+				wg.Wait()
+
+				// Reset pending surface disposal slot between iterations so cmds don't grow unbounded.
+				g.ring.cur().reset()
+				g.pendingDisposeSurfaces = g.pendingDisposeSurfaces[:0]
+
+				if rem := g.takeSurfaceSyncHooks(s.id); len(rem) != 0 {
+					t.Fatalf("iter %d: %d orphaned hook(s) left after Surface.Dispose", iter, len(rem))
+				}
+			}
+			if orphanCount.Load() != 0 {
+				t.Fatalf("orphaned hooks executed: %d", orphanCount.Load())
+			}
+		})
+	}
+}
+
+// Verification for [zig_bridge_core-O2]: when no sync hooks are pending, presentOnMainThread
+// fast-paths directly to ggfx_present_on_main_thread with zero Go allocations and no
+// presentNextOnMainThread loop. When hooks are active, draining the last hook exits cleanly
+// without a trailing empty CATransaction.flush.
+func TestPresentOnMainThreadFastPathAndHookDrain(t *testing.T) {
+	var presentAllCalls int
+	var presentNextCalls int
+	var queue []uint64
+
+	fnPresentAll := purego.NewCallback(func(dev uintptr, errBuf *byte, errCap uintptr) uintptr {
+		presentAllCalls++
+		queue = queue[:0]
+		return uintptr(StatusOK)
+	})
+	fnPresentNext := purego.NewCallback(func(dev, flush uintptr, outSID *uint64, errBuf *byte, errCap uintptr) uintptr {
+		presentNextCalls++
+		if len(queue) == 0 {
+			*outSID = 0
+		} else {
+			*outSID = queue[0]
+			queue = queue[1:]
+		}
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		dev: 1,
+		lib: &library{
+			fnPresentOnMainThread:     fnPresentAll,
+			fnPresentNextOnMainThread: fnPresentNext,
+		},
+	}
+
+	// Fast path: 0 sync hooks -> calls presentOnMainThread directly, never presentNextOnMainThread.
+	g.presentOnMainThread(true)
+	if presentAllCalls != 1 || presentNextCalls != 0 {
+		t.Fatalf("fast path: all=%d next=%d, want 1, 0", presentAllCalls, presentNextCalls)
+	}
+
+	// Hook-active path: 1 hooked surface drains via presentNextOnMainThread, syncHooksCount hits 0,
+	// and presentOnMainThread drains remaining queue without a second presentNextOnMainThread call.
+	presentAllCalls, presentNextCalls = 0, 0
+	queue = []uint64{7}
+	ran := 0
+	g.appendSyncPresentHook(7, func() { ran++ })
+	if g.syncHooksCount.Load() != 1 {
+		t.Fatalf("syncHooksCount = %d, want 1", g.syncHooksCount.Load())
+	}
+	g.presentOnMainThread(true)
+	if ran != 1 || presentNextCalls != 1 || presentAllCalls != 1 {
+		t.Fatalf("hook path: ran=%d next=%d all=%d, want 1, 1, 1", ran, presentNextCalls, presentAllCalls)
+	}
+	if g.syncHooksCount.Load() != 0 {
+		t.Fatalf("syncHooksCount after drain = %d, want 0", g.syncHooksCount.Load())
+	}
+
+	// Hook registering a next-frame hook: second presentNextOnMainThread returns sid=0 and exits
+	// without calling presentOnMainThread or flushing an empty CATransaction.
+	presentAllCalls, presentNextCalls = 0, 0
+	queue = []uint64{7}
+	g.appendSyncPresentHook(7, func() {
+		g.appendSyncPresentHook(7, func() {})
+	})
+	g.presentOnMainThread(true)
+	if presentNextCalls != 2 || presentAllCalls != 0 {
+		t.Fatalf("re-registered hook path: next=%d all=%d, want 2, 0", presentNextCalls, presentAllCalls)
+	}
+	if g.syncHooksCount.Load() != 1 {
+		t.Fatalf("re-registered syncHooksCount = %d, want 1", g.syncHooksCount.Load())
+	}
+	g.clearSyncPresentHooks()
+}
+
+// Verification for [zig_bridge_core-O2]: zero Go heap allocations on both the hook-free
+// presentOnMainThread fast path and the CATransaction-wrapped presentNextInCATransaction path
+// against the real native driver library.
+func TestPresentOnMainThreadZeroAllocsNative(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	// Warm up syscallArgsPool and CATransaction lazy init.
+	for range 4 {
+		g.presentOnMainThread(true)
+		if g.lib.fnPresentNextOnMainThread != 0 {
+			_, _ = g.presentNextInCATransaction()
+		}
+	}
+
+	// Under -race, sync.Pool.Put inside purego.SyscallN intentionally drops ~25% of pooled
+	// syscallArgs blocks, so enforce strict 0 allocs/run when -race is disabled.
+	if allocs := testing.AllocsPerRun(50, func() {
+		g.presentOnMainThread(true)
+	}); !raceEnabled && allocs != 0 {
+		t.Fatalf("native presentOnMainThread fast path allocs/run = %.2f, want 0", allocs)
+	}
+	if g.lib.fnPresentNextOnMainThread != 0 {
+		if allocs := testing.AllocsPerRun(50, func() {
+			sid, err := g.presentNextInCATransaction()
+			if err != nil || sid != 0 {
+				t.Fatalf("presentNextInCATransaction = (%d, %v), want (0, nil)", sid, err)
+			}
+		}); !raceEnabled && allocs != 0 {
+			t.Fatalf("native presentNextInCATransaction allocs/run = %.2f, want 0", allocs)
+		}
 	}
 }

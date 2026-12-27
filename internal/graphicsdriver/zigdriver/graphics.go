@@ -37,7 +37,13 @@ import (
 	"github.com/ironpark/ggfx/internal/recent"
 )
 
-const defaultMaxUploadArenaBytes uint64 = 256 << 20
+const (
+	defaultMaxUploadArenaBytes uint64 = 256 << 20
+	// sharedGeometryUniformHeadroom is added when rotating the shared upload arena for
+	// large SetVertices/SetQuadInstances calls so the immediately following draw's
+	// uniform payloads fit in the same arena and batch without a 0-draw flush.
+	sharedGeometryUniformHeadroom uint64 = 64 << 10
+)
 
 // Options configures a native Zig graphics driver device. NewGraphics also
 // reads the environment variables listed in the package documentation: their
@@ -103,12 +109,16 @@ type Graphics struct {
 	mainErrBuf [1024]byte
 
 	// presentOnMainThread bound once, so handing it to the main-thread runner
-	// does not allocate a closure per frame. presentErr is its result.
+	// does not allocate a closure per frame. presentErr is its result, and
+	// presentSID holds the output surface handle across FFI without escaping a
+	// loop-local variable to the heap.
 	runPresent func()
 	presentErr error
+	presentSID uint64
 
-	syncHooksMu sync.Mutex
-	syncHooks   map[uint64][]func()
+	syncHooksMu    sync.Mutex
+	syncHooks      map[uint64][]func()
+	syncHooksCount atomic.Int32 // len(syncHooks), updated under syncHooksMu for lock-free empty checks
 
 	// Release callbacks registered for imported external DMA-BUF images, keyed
 	// by monotonic non-zero tokens retired once the GPU finishes using each image.
@@ -232,7 +242,7 @@ func NewGraphics(o Options) (*Graphics, error) {
 		lib:        lib,
 		colorSpace: o.ColorSpace,
 	}
-	g.runPresent = g.presentOnMainThread
+	g.runPresent = g.presentOnMainThreadWithHooks
 
 	devOpts := DeviceOptions{
 		StructSize:     uint32(unsafe.Sizeof(DeviceOptions{})),
@@ -315,7 +325,9 @@ func (g *Graphics) acquireSharedArena(minBytes uint64) bool {
 		return false
 	}
 	if minBytes == 0 {
-		g.sharedDefaultCap = len(g.shared.buf)
+		if g.sharedDefaultCap == 0 || len(g.shared.buf) < g.sharedDefaultCap {
+			g.sharedDefaultCap = len(g.shared.buf)
+		}
 	}
 	return true
 }
@@ -469,6 +481,9 @@ func (g *Graphics) SetMainThreadRunner(f func(func())) {
 	g.mainThreadMu.Lock()
 	g.runOnMainThread = f
 	g.mainThreadMu.Unlock()
+	if f == nil {
+		g.clearSyncPresentHooks()
+	}
 
 	g.devMu.RLock()
 	defer g.devMu.RUnlock()
@@ -564,6 +579,7 @@ func (g *Graphics) Begin() error {
 			rects = []image.Rectangle{}
 		}
 		cur.encodeSetDamage(s.id, rects)
+		cur.damageSurfaces = append(cur.damageSurfaces, s)
 	}
 	g.surfacesMu.Unlock()
 	return nil
@@ -656,6 +672,15 @@ func (g *Graphics) retireBatch(cur *slot, use batchUse, st int32) {
 				g.imageIDs.release(id)
 			}
 		}
+		if st != StatusErrDeviceLost && len(cur.damageSurfaces) > 0 {
+			g.surfacesMu.Lock()
+			for _, s := range cur.damageSurfaces {
+				if !s.disposed.Load() {
+					s.damageDirty = true
+				}
+			}
+			g.surfacesMu.Unlock()
+		}
 	}
 	cur.reset()
 	if st == StatusOK {
@@ -744,7 +769,7 @@ func (g *Graphics) submitCurrent(flushMode uint32) error {
 		if runner != nil {
 			runner(g.runPresent)
 		} else {
-			g.presentOnMainThread()
+			g.presentOnMainThread(false)
 		}
 		if g.presentErr != nil {
 			g.clearSyncPresentHooks()
@@ -773,16 +798,32 @@ func (g *Graphics) hasMainThreadRunner() bool {
 	return ok
 }
 
-// tryAppendSyncPresentHook registers fn for the next DirectX 12 present of the surface, unless the driver
-// says that its frame cannot wait for fn any more. Both are done in one step, for no submission to come
-// between them.
-func (g *Graphics) tryAppendSyncPresentHook(surfaceID uint64, fn func()) bool {
+// tryAppendSyncPresentHook registers fn for the next DirectX 12 present of the surface, unless the
+// surface is disposed or the driver says that its frame cannot wait for fn any more. All checks and
+// registration happen under syncHooksMu so Dispose cannot leave orphaned hooks and no submission can
+// come between them.
+func (g *Graphics) tryAppendSyncPresentHook(s *Surface, fn func()) bool {
 	g.syncHooksMu.Lock()
 	defer g.syncHooksMu.Unlock()
-	if !g.lib.surfaceTrySyncPresent(g.dev, surfaceID) {
+	if s.disposed.Load() {
 		return false
 	}
-	g.appendSyncPresentHookLocked(surfaceID, fn)
+	if !g.lib.surfaceTrySyncPresent(g.dev, s.id) {
+		return false
+	}
+	g.appendSyncPresentHookLocked(s.id, fn)
+	return true
+}
+
+// appendSyncPresentHookIfLive registers fn for s's next present only if s is still live under
+// syncHooksMu, making registration linearizable with Surface.Dispose clearing g.syncHooks[s.id].
+func (g *Graphics) appendSyncPresentHookIfLive(s *Surface, fn func()) bool {
+	g.syncHooksMu.Lock()
+	defer g.syncHooksMu.Unlock()
+	if s.disposed.Load() {
+		return false
+	}
+	g.appendSyncPresentHookLocked(s.id, fn)
 	return true
 }
 
@@ -808,17 +849,20 @@ func (g *Graphics) appendSyncPresentHookLocked(surfaceID uint64, fn func()) {
 		g.syncHooks = make(map[uint64][]func())
 	}
 	g.syncHooks[surfaceID] = append(g.syncHooks[surfaceID], fn)
+	g.syncHooksCount.Store(int32(len(g.syncHooks)))
 }
 
 func (g *Graphics) deleteSyncPresentHook(surfaceID uint64) {
 	g.syncHooksMu.Lock()
 	delete(g.syncHooks, surfaceID)
+	g.syncHooksCount.Store(int32(len(g.syncHooks)))
 	g.syncHooksMu.Unlock()
 }
 
 func (g *Graphics) clearSyncPresentHooks() {
 	g.syncHooksMu.Lock()
 	clear(g.syncHooks)
+	g.syncHooksCount.Store(0)
 	g.syncHooksMu.Unlock()
 }
 
@@ -827,6 +871,7 @@ func (g *Graphics) takeSurfaceSyncHooks(surfaceID uint64) []func() {
 	defer g.syncHooksMu.Unlock()
 	hooks := g.syncHooks[surfaceID]
 	delete(g.syncHooks, surfaceID)
+	g.syncHooksCount.Store(int32(len(g.syncHooks)))
 	return hooks
 }
 
@@ -846,6 +891,7 @@ func (g *Graphics) takeAllSyncHooksOrdered() []func() {
 		out = append(out, g.syncHooks[id]...)
 		delete(g.syncHooks, id)
 	}
+	g.syncHooksCount.Store(0)
 	return out
 }
 
@@ -871,17 +917,25 @@ func (g *Graphics) takeSyncHooksForPresent() []surfaceHooks {
 		g.lib.surfaceRequestMainThreadPresent(g.dev, id)
 	}
 	clear(g.syncHooks)
+	g.syncHooksCount.Store(0)
 	slices.SortFunc(hooks, func(a, b surfaceHooks) int { return cmp.Compare(a.surfaceID, b.surfaceID) })
 	return hooks
 }
 
 // putBackSyncHooks makes hooks run with the next present, before those registered since.
 func (g *Graphics) putBackSyncHooks(hooks []surfaceHooks) {
+	if len(hooks) == 0 {
+		return
+	}
 	g.syncHooksMu.Lock()
 	defer g.syncHooksMu.Unlock()
+	if g.syncHooks == nil {
+		g.syncHooks = make(map[uint64][]func(), len(hooks))
+	}
 	for _, h := range hooks {
 		g.syncHooks[h.surfaceID] = append(h.fns, g.syncHooks[h.surfaceID]...)
 	}
+	g.syncHooksCount.Store(int32(len(g.syncHooks)))
 }
 
 // finishSyncPresent ends a DirectX 12 submission: it runs hooks on the main thread, and then has the
@@ -916,6 +970,9 @@ func (g *Graphics) finishSyncPresent(hooks []surfaceHooks) error {
 }
 
 func (g *Graphics) flushRemainingSyncHooks(runner func(func())) {
+	if g.syncHooksCount.Load() == 0 {
+		return
+	}
 	if runner == nil {
 		g.clearSyncPresentHooks()
 		return
@@ -933,24 +990,74 @@ func (g *Graphics) flushRemainingSyncHooks(runner func(func())) {
 	})
 }
 
-func (g *Graphics) presentOnMainThread() {
+func (g *Graphics) presentOnMainThreadWithHooks() {
+	g.presentOnMainThread(true)
+}
+
+func runHooksAndEndCATransaction(hooks []func()) {
+	panicking := true
+	defer func() {
+		caTransactionEnd(!panicking)
+	}()
+	for _, fn := range hooks {
+		fn()
+	}
+	panicking = false
+}
+
+func (g *Graphics) presentNextInCATransaction() (uint64, error) {
+	txActive := caTransactionBegin()
+
 	g.mainErrMu.Lock()
-	defer g.mainErrMu.Unlock()
 	g.mainErrBuf[0] = 0
-	if g.lib.fnPresentNextOnMainThread != 0 {
-		for {
-			var sid uint64
-			var st int32
-			withCATransaction(func() {
-				st = g.lib.presentNextOnMainThread(g.dev, false, &sid, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
-				if st == StatusOK && sid != 0 {
-					for _, fn := range g.takeSurfaceSyncHooks(sid) {
-						fn()
-					}
-				}
-			})
-			if st != StatusOK {
-				g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
+	g.presentSID = 0
+	st := g.lib.presentNextOnMainThread(g.dev, false, &g.presentSID, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
+	sid := g.presentSID
+	var err error
+	if st != StatusOK {
+		err = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
+	}
+	g.mainErrMu.Unlock()
+
+	if err != nil {
+		if txActive {
+			caTransactionEnd(false)
+		}
+		return 0, err
+	}
+	if sid == 0 {
+		// Nothing was presented: commit without flushing an empty CATransaction.
+		if txActive {
+			caTransactionEnd(false)
+		}
+		return 0, nil
+	}
+	hooks := g.takeSurfaceSyncHooks(sid)
+	if len(hooks) > 0 {
+		if txActive {
+			runHooksAndEndCATransaction(hooks)
+			return sid, nil
+		}
+		for _, fn := range hooks {
+			fn()
+		}
+		return sid, nil
+	}
+	if txActive {
+		caTransactionEnd(true)
+	}
+	return sid, nil
+}
+
+func (g *Graphics) presentOnMainThread(runHooks bool) {
+	if !runHooks {
+		g.clearSyncPresentHooks()
+	}
+	if runHooks && g.lib.fnPresentNextOnMainThread != 0 {
+		for g.syncHooksCount.Load() > 0 || g.lib.fnPresentOnMainThread == 0 {
+			sid, err := g.presentNextInCATransaction()
+			if err != nil {
+				g.presentErr = err
 				return
 			}
 			if sid == 0 {
@@ -959,8 +1066,12 @@ func (g *Graphics) presentOnMainThread() {
 			}
 		}
 	}
+	g.mainErrMu.Lock()
+	g.mainErrBuf[0] = 0
 	st := g.lib.presentOnMainThread(g.dev, &g.mainErrBuf[0], uintptr(len(g.mainErrBuf)))
-	g.presentErr = statusToError("present_on_main_thread", st, g.mainErrBuf[:])
+	err := statusToError("present_on_main_thread", st, g.mainErrBuf[:])
+	g.mainErrMu.Unlock()
+	g.presentErr = err
 }
 
 // SetVertices implements graphicsdriver.Graphics.
@@ -988,6 +1099,17 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	return nil
 }
 
+func (g *Graphics) geometryArenaRequest(need uint64, cur *slot) uint64 {
+	capLimit := min(g.maxUploadArenaBytes(), uint64(cur.payloadLimit()))
+	if need >= capLimit {
+		return need
+	}
+	if capLimit-need < sharedGeometryUniformHeadroom {
+		return capLimit
+	}
+	return need + sharedGeometryUniformHeadroom
+}
+
 func (g *Graphics) encodeSetVertices(vertices []float32, indices []uint32) error {
 	cur := g.ring.cur()
 	vAlign := g.vertexAlignment()
@@ -1002,7 +1124,8 @@ func (g *Graphics) encodeSetVertices(vertices []float32, indices []uint32) error
 		iBytes := uint64(len(indices)) * 4
 		if vBytes <= math.MaxUint32 && iBytes <= math.MaxUint32 {
 			if need, ok := sharedVerticesNeed(vBytes, iBytes, vAlign); ok && need <= g.maxUploadArenaBytes() && need <= uint64(cur.payloadLimit()) {
-				if g.acquireSharedArena(need) && cur.encodeSetVerticesShared(vertices, indices, vAlign) {
+				req := g.geometryArenaRequest(need, cur)
+				if g.acquireSharedArena(req) && cur.encodeSetVerticesShared(vertices, indices, vAlign) {
 					return nil
 				}
 			}
@@ -1045,7 +1168,8 @@ func (g *Graphics) encodeSetQuads(quads []graphics.QuadInstance) error {
 		qBytes := uint64(len(quads)) * uint64(graphics.QuadInstanceBytes)
 		if qBytes <= math.MaxUint32 {
 			if need, ok := sharedQuadsNeed(qBytes, vAlign); ok && need <= g.maxUploadArenaBytes() && need <= uint64(cur.payloadLimit()) {
-				if g.acquireSharedArena(need) && cur.encodeSetQuadsShared(quads, vAlign) {
+				req := g.geometryArenaRequest(need, cur)
+				if g.acquireSharedArena(req) && cur.encodeSetQuadsShared(quads, vAlign) {
 					return nil
 				}
 			}
@@ -1099,11 +1223,16 @@ func (g *Graphics) DrawQuads(
 	if sh.userUniformDwords > 0 && versions.User == 0 {
 		return fmt.Errorf("%w: user uniform version must not be 0", ErrInvalidArgument)
 	}
-	if quadOffset < 0 {
-		return fmt.Errorf("%w: negative quad offset %d", ErrInvalidArgument, quadOffset)
+	if quadOffset < 0 || uint64(quadOffset) > math.MaxUint32 {
+		return fmt.Errorf("%w: quad offset %d out of range [0,%d]", ErrInvalidArgument, quadOffset, uint32(math.MaxUint32))
 	}
 	if len(dstRegions) == 0 {
 		return nil
+	}
+	for i, r := range dstRegions {
+		if r.QuadCount < 0 || uint64(r.QuadCount) > math.MaxUint32 {
+			return fmt.Errorf("%w: region %d quad count %d out of range [0,%d]", ErrInvalidArgument, i, r.QuadCount, uint32(math.MaxUint32))
+		}
 	}
 
 	var srcIDs [MaxSrcImages]uint32
@@ -1151,12 +1280,10 @@ func (g *Graphics) DrawQuads(
 	}
 
 	cur := g.ring.cur()
-	if g.shared.enabled {
+	if g.shared.enabled && !g.shared.canFitDrawUniforms(sh.userUniformDwords) {
 		need := g.shared.drawUniformsNeed(sh.userUniformDwords)
-		if !g.shared.canFit(need) {
-			if !g.acquireSharedArena(need) {
-				cur.forceHeap = true
-			}
+		if !g.acquireSharedArena(need) {
+			cur.forceHeap = true
 		}
 	}
 	if !encode(cur) {
@@ -1236,11 +1363,16 @@ func (g *Graphics) DrawTriangles(
 	if sh.userUniformDwords > 0 && versions.User == 0 {
 		return fmt.Errorf("%w: user uniform version must not be 0", ErrInvalidArgument)
 	}
-	if indexOffset < 0 {
-		return fmt.Errorf("%w: negative index offset %d", ErrInvalidArgument, indexOffset)
+	if indexOffset < 0 || uint64(indexOffset) > math.MaxUint32 {
+		return fmt.Errorf("%w: index offset %d out of range [0,%d]", ErrInvalidArgument, indexOffset, uint32(math.MaxUint32))
 	}
 	if len(dstRegions) == 0 {
 		return nil
+	}
+	for i, r := range dstRegions {
+		if r.IndexCount < 0 || uint64(r.IndexCount) > math.MaxUint32 {
+			return fmt.Errorf("%w: region %d index count %d out of range [0,%d]", ErrInvalidArgument, i, r.IndexCount, uint32(math.MaxUint32))
+		}
 	}
 
 	var srcIDs [MaxSrcImages]uint32
@@ -1289,12 +1421,10 @@ func (g *Graphics) DrawTriangles(
 	}
 
 	cur := g.ring.cur()
-	if g.shared.enabled {
+	if g.shared.enabled && !g.shared.canFitDrawUniforms(sh.userUniformDwords) {
 		need := g.shared.drawUniformsNeed(sh.userUniformDwords)
-		if !g.shared.canFit(need) {
-			if !g.acquireSharedArena(need) {
-				cur.forceHeap = true
-			}
+		if !g.acquireSharedArena(need) {
+			cur.forceHeap = true
 		}
 	}
 	if !encode(cur) {

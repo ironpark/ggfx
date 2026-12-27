@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build ((darwin && !ios) || windows || (linux && !android)) && (amd64 || arm64)
+
 package zigdriver
 
 import (
@@ -833,5 +835,85 @@ func BenchmarkSetMotionLayersManyLayers(b *testing.B) {
 		if !s.SetMotionLayers(layers, graphicsdriver.MotionNow) {
 			b.Fatal("SetMotionLayers = false")
 		}
+	}
+}
+
+// Verification for [zig_bridge_core-O5]: SetMotionLayers short-circuits before Pass 1 and
+// scratch allocations when caps == 0, or when MotionNow / tracks lack required capabilities.
+func TestSetMotionLayersCapsShortCircuit(t *testing.T) {
+	var (
+		nativeCaps uintptr
+		setCalls   int
+	)
+	fnCaps := purego.NewCallback(func(dev, surface uintptr) uintptr { return nativeCaps })
+	fnSet := purego.NewCallback(func(dev, surface, layers, count, layerSize, trackSize, flags uintptr) uintptr {
+		setCalls++
+		return uintptr(StatusOK)
+	})
+	s := &Surface{
+		g:  &Graphics{lib: &library{fnSurfaceMotionCaps: fnCaps, fnSurfaceSetMotionLayers: fnSet}, dev: 1},
+		id: 7,
+	}
+
+	// Build >16 trackless non-fade layers so Pass 1 would allocate sc.ids if not short-circuited.
+	manyRects := make([]graphicsdriver.MotionLayer, 20)
+	for i := range manyRects {
+		manyRects[i] = graphicsdriver.MotionLayer{
+			ID:      uint64(i + 1),
+			Frame:   image.Rect(0, 0, 8, 8),
+			Scale:   1,
+			Content: graphicsdriver.MotionContent{Kind: graphicsdriver.MotionRect, Color: color.NRGBA{R: 255, A: 255}},
+		}
+	}
+
+	// 1. caps == 0 short-circuits with 0 native calls and 0 scratch allocs.
+	nativeCaps = 0
+	if s.SetMotionLayers(manyRects, graphicsdriver.MotionWithFrame) {
+		t.Fatal("SetMotionLayers with caps == 0 returned true, want false")
+	}
+	if setCalls != 0 {
+		t.Fatalf("fnSet called %d times with caps == 0, want 0", setCalls)
+	}
+	if s.motionScratch.ids != nil || cap(s.motionScratch.layers) != 0 {
+		t.Fatalf("motionScratch allocated despite caps == 0: ids=%v layersCap=%d", s.motionScratch.ids != nil, cap(s.motionScratch.layers))
+	}
+
+	// 2. MotionNow requires MotionCapsCommitNow.
+	nativeCaps = uintptr(MotionCapsTracks)
+	if s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionNow) || setCalls != 0 {
+		t.Fatalf("MotionNow succeeded or called fnSet without MotionCapsCommitNow (setCalls=%d)", setCalls)
+	}
+	if !s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionWithFrame) || setCalls != 1 {
+		t.Fatalf("MotionWithFrame with MotionCapsTracks failed (setCalls=%d)", setCalls)
+	}
+
+	// 3. Layers with tracks require MotionCapsTracks; trackless layers do not.
+	setCalls = 0
+	nativeCaps = uintptr(MotionCapsCommitNow)
+	if s.SetMotionLayers(testMotionLayers(), graphicsdriver.MotionNow) || setCalls != 0 {
+		t.Fatalf("tracked layers succeeded or called fnSet without MotionCapsTracks (setCalls=%d)", setCalls)
+	}
+	if !s.SetMotionLayers(manyRects[:2], graphicsdriver.MotionNow) || setCalls != 1 {
+		t.Fatalf("trackless layers with MotionCapsCommitNow failed (setCalls=%d)", setCalls)
+	}
+
+	// 4. Native driver caps == 0 short-circuit allocates 0 bytes/op.
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+	// Surface id 0 reports motion caps 0 on every native backend.
+	unsupportedSurf := &Surface{g: g, id: 0}
+	for range 4 {
+		_ = unsupportedSurf.SetMotionLayers(manyRects, graphicsdriver.MotionWithFrame)
+	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		if unsupportedSurf.SetMotionLayers(manyRects, graphicsdriver.MotionWithFrame) {
+			t.Fatal("unexpected true on unsupported surface")
+		}
+	}); !raceEnabled && allocs != 0 {
+		t.Fatalf("native caps == 0 SetMotionLayers allocs/run = %.2f, want 0", allocs)
 	}
 }

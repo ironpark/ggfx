@@ -84,7 +84,7 @@ func (g *Graphics) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsdri
 	if desc.TextureCount < 0 || desc.TextureCount > MaxSrcImages {
 		return nil, fmt.Errorf("%w: texture count %d out of range [0,%d]", ErrInvalidArgument, desc.TextureCount, MaxSrcImages)
 	}
-	if desc.UniformDwordCount < 0 || uint32(desc.UniformDwordCount) > MaxUserUniformDwords {
+	if desc.UniformDwordCount < 0 || desc.UniformDwordCount > int(MaxUserUniformDwords) {
 		return nil, fmt.Errorf("%w: uniform dword count %d out of range [0,%d]", ErrInvalidArgument, desc.UniformDwordCount, MaxUserUniformDwords)
 	}
 

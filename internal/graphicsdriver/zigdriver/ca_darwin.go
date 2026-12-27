@@ -1,4 +1,4 @@
-//go:build darwin
+//go:build darwin && !ios && (amd64 || arm64)
 
 package zigdriver
 
@@ -11,39 +11,65 @@ import (
 
 var (
 	caInitOnce         sync.Once
-	caClassTransaction objc.Class
-	caSelBegin         objc.SEL
-	caSelSetDisable    objc.SEL
-	caSelCommit        objc.SEL
-	caSelFlush         objc.SEL
+	caObjcMsgSend      uintptr
+	caArgsBegin        [2]uintptr
+	caArgsSetDisable   [3]uintptr
+	caArgsCommit       [2]uintptr
+	caArgsFlush        [2]uintptr
 	caTransactionReady bool
 )
 
 func initCATransaction() {
 	caInitOnce.Do(func() {
-		_, _ = purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
-		caClassTransaction = objc.GetClass("CATransaction")
-		if caClassTransaction == 0 {
+		objcLib, err := purego.Dlopen("/usr/lib/libobjc.A.dylib", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
 			return
 		}
-		caSelBegin = objc.RegisterName("begin")
-		caSelSetDisable = objc.RegisterName("setDisableActions:")
-		caSelCommit = objc.RegisterName("commit")
-		caSelFlush = objc.RegisterName("flush")
+		msgSend, err := purego.Dlsym(objcLib, "objc_msgSend")
+		if err != nil || msgSend == 0 {
+			return
+		}
+		_, _ = purego.Dlopen("/System/Library/Frameworks/QuartzCore.framework/QuartzCore", purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		cls := objc.GetClass("CATransaction")
+		if cls == 0 {
+			return
+		}
+		caObjcMsgSend = msgSend
+		caArgsBegin = [2]uintptr{uintptr(cls), uintptr(objc.RegisterName("begin"))}
+		caArgsSetDisable = [3]uintptr{uintptr(cls), uintptr(objc.RegisterName("setDisableActions:")), 1}
+		caArgsCommit = [2]uintptr{uintptr(cls), uintptr(objc.RegisterName("commit"))}
+		caArgsFlush = [2]uintptr{uintptr(cls), uintptr(objc.RegisterName("flush"))}
 		caTransactionReady = true
 	})
 }
 
-func withCATransaction(fn func()) bool {
+func caTransactionBegin() bool {
 	initCATransaction()
 	if !caTransactionReady {
+		return false
+	}
+	purego.SyscallN(caObjcMsgSend, caArgsBegin[:]...)
+	purego.SyscallN(caObjcMsgSend, caArgsSetDisable[:]...)
+	return true
+}
+
+func caTransactionEnd(flush bool) {
+	purego.SyscallN(caObjcMsgSend, caArgsCommit[:]...)
+	if flush {
+		purego.SyscallN(caObjcMsgSend, caArgsFlush[:]...)
+	}
+}
+
+func withCATransaction(fn func()) bool {
+	if !caTransactionBegin() {
 		fn()
 		return false
 	}
-	objc.ID(caClassTransaction).Send(caSelBegin)
-	objc.ID(caClassTransaction).Send(caSelSetDisable, true)
+	panicking := true
+	defer func() {
+		caTransactionEnd(!panicking)
+	}()
 	fn()
-	objc.ID(caClassTransaction).Send(caSelCommit)
-	objc.ID(caClassTransaction).Send(caSelFlush)
+	panicking = false
 	return true
 }

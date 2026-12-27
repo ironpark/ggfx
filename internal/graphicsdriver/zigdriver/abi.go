@@ -520,6 +520,8 @@ type MemoryStats struct {
 }
 
 // UploadArena mirrors GgfxUploadArena (40 B).
+// Reserved carries an optional uniform-buffer offset alignment (power of 2, >= 16);
+// 0 falls back to Alignment.
 type UploadArena struct {
 	_                 structs.HostLayout
 	StructSize        uint32

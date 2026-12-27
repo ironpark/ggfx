@@ -655,7 +655,7 @@ typedef struct GgfxUploadArena {
     uint32_t alignment;
     uint32_t flags;
     uint32_t row_pitch_alignment;
-    uint32_t reserved;
+    uint32_t reserved; /* Optional uniform buffer offset alignment (power of 2, >= 16); 0 falls back to alignment. */
 } GgfxUploadArena;
 
 /* Linux Vulkan DMA-BUF import & DRM query structs (optional exports) */
