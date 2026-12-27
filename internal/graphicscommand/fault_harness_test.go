@@ -684,12 +684,58 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	return &faultHarness{driver: drv}
 }
 
-func makeFilledManagedBytes(size int, fill byte) *graphics.ManagedBytes {
+func makeFilledManagedBytes(size int, fill byte) graphics.ManagedBytes {
 	return graphics.NewManagedBytes(size, func(bs []byte) {
 		for i := range bs {
 			bs[i] = fill
 		}
 	})
+}
+
+// makeTrackedManagedBytes creates a ManagedBytes filled with fill and returns the address of its
+// first byte so tests can verify with isReturnedToBytesPool whether the exact backing slice has
+// been returned to graphics' upload byte pool.
+func makeTrackedManagedBytes(size int, fill byte) (graphics.ManagedBytes, *byte) {
+	var ptr *byte
+	mb := graphics.NewManagedBytes(size, func(bs []byte) {
+		for i := range bs {
+			bs[i] = fill
+		}
+		if len(bs) > 0 {
+			ptr = &bs[0]
+		}
+	})
+	return mb, ptr
+}
+
+// isReturnedToBytesPool reports whether the backing slice whose first byte is wantPtr is currently
+// retained in graphics' upload byte pool, restoring any popped buffers in their original LIFO order.
+func isReturnedToBytesPool(size int, wantPtr *byte) bool {
+	var popped []graphics.ManagedBytes
+	found := false
+	for range 256 {
+		before := graphics.BytesPoolBytes()
+		var gotPtr *byte
+		mb := graphics.NewManagedBytes(size, func(bs []byte) {
+			if len(bs) > 0 {
+				gotPtr = &bs[0]
+			}
+		})
+		after := graphics.BytesPoolBytes()
+		if after >= before {
+			// Cache miss: freshly allocated slice, so no further cached entries in this class.
+			break
+		}
+		popped = append(popped, mb)
+		if gotPtr == wantPtr {
+			found = true
+			break
+		}
+	}
+	for i := len(popped) - 1; i >= 0; i-- {
+		popped[i].Release()
+	}
+	return found
 }
 
 func makeSimpleQuadVertices(w, h float32) []float32 {
@@ -1590,13 +1636,13 @@ func TestProxyFailedAndDisposedStatesNoPanic(t *testing.T) {
 
 	// 4. WritePixels / ReadPixels / DrawTriangles / ClearDepth / RunExternal on non-live proxies
 	// must return ErrInvalidProxyState rather than panicking.
-	mb := makeFilledManagedBytes(4*4*4, 0x77)
+	mb, mbPtr := makeTrackedManagedBytes(4*4*4, 0x77)
 	failedImg.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
 	failedImg.flushBufferedWritePixels()
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, ErrInvalidProxyState) {
 		t.Errorf("WritePixels on failed image err = %v, want ErrInvalidProxyState", err)
 	}
-	if mb.Len() != 0 {
+	if !isReturnedToBytesPool(4*4*4, mbPtr) {
 		t.Errorf("ManagedBytes on failed WritePixels was not released")
 	}
 
@@ -1664,12 +1710,12 @@ func TestBeginFailurePreservesPendingDisposalsAndReleasesManagedBytes(t *testing
 	}
 
 	// 1. (*Image).Dispose releases bufferedWritePixelsArgs ManagedBytes.
-	bufferedMB := makeFilledManagedBytes(4*4*4, 0x33)
+	bufferedMB, bufferedPtr := makeTrackedManagedBytes(4*4*4, 0x33)
 	img.WritePixels(drv, bufferedMB, image.Rect(0, 0, 4, 4))
 
 	// 2. Unexecuted writePixelsCommand releases untaken ManagedBytes on Begin failure,
 	// while disposeImage / disposeShader / disposeSurface are preserved across consecutive failures.
-	unexecMB := makeFilledManagedBytes(4*4*4, 0x44)
+	unexecMB, unexecPtr := makeTrackedManagedBytes(4*4*4, 0x44)
 	img2 := NewImage(4, 4, nil, "img2")
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("warmup img2: %v", err)
@@ -1678,7 +1724,7 @@ func TestBeginFailurePreservesPendingDisposalsAndReleasesManagedBytes(t *testing
 	img2.flushBufferedWritePixels()
 
 	img.Dispose()
-	if bufferedMB.Len() != 0 {
+	if !isReturnedToBytesPool(4*4*4, bufferedPtr) {
 		t.Errorf("buffered ManagedBytes not released by (*Image).Dispose()")
 	}
 	sh.Dispose()
@@ -1689,7 +1735,7 @@ func TestBeginFailurePreservesPendingDisposalsAndReleasesManagedBytes(t *testing
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); !errors.Is(err, beginErr) {
 		t.Fatalf("first Begin fail err = %v, want %v", err, beginErr)
 	}
-	if unexecMB.Len() != 0 {
+	if !isReturnedToBytesPool(4*4*4, unexecPtr) {
 		t.Errorf("unexecuted writePixelsCommand ManagedBytes not released on Begin failure")
 	}
 
@@ -1827,7 +1873,7 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 
 	// Queued commands submitted after stop must return ErrThreadStopped and release ManagedBytes / callbacks.
 	unsubmittedImg := NewImage(4, 4, nil, "post-stop")
-	mb := makeFilledManagedBytes(4*4*4, 0x22)
+	mb, mbPtr := makeTrackedManagedBytes(4*4*4, 0x22)
 	img.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
 	img.flushBufferedWritePixels()
 	var cbRan atomic.Bool
@@ -1843,7 +1889,7 @@ func TestStoppedRenderThreadPropagatesError(t *testing.T) {
 	if unsubmittedImg.state != proxyFailed {
 		t.Errorf("unsubmittedImg.state after stop = %v, want proxyFailed", unsubmittedImg.state)
 	}
-	if mb.Len() != 0 {
+	if !isReturnedToBytesPool(4*4*4, mbPtr) {
 		t.Errorf("ManagedBytes not released on ErrThreadStopped flush")
 	}
 	if !cbRan.Load() || !cbAborted.Load() {
@@ -1907,7 +1953,7 @@ func TestTerminalErrPermanentLatch(t *testing.T) {
 	// Submit async Flush 2 while Flush 1 is still inside End() (before terminalErr is latched).
 	// Flush 2 blocks in CallAsync until Flush 1 finishes, then runs on the render thread.
 	var cb2Ran, cb2Aborted atomic.Bool
-	mb2 := makeFilledManagedBytes(4*4*4, 0x33)
+	mb2, mb2Ptr := makeTrackedManagedBytes(4*4*4, 0x33)
 	imgLive.WritePixels(drv, mb2, image.Rect(0, 0, 4, 4))
 	imgLive.flushBufferedWritePixels()
 	EnqueueCallback(func(aborted bool) {
@@ -1938,7 +1984,7 @@ func TestTerminalErrPermanentLatch(t *testing.T) {
 	if !cb2Ran.Load() || !cb2Aborted.Load() {
 		t.Errorf("Flush 2 callback: ran=%v aborted=%v, want true, true", cb2Ran.Load(), cb2Aborted.Load())
 	}
-	if mb2.Len() != 0 {
+	if !isReturnedToBytesPool(4*4*4, mb2Ptr) {
 		t.Errorf("Flush 2 ManagedBytes were not released")
 	}
 
@@ -2334,18 +2380,18 @@ func TestIdleFrameDropsBufferedWritesOfFailedImage(t *testing.T) {
 		return nil
 	}})
 	liveImg := NewImage(4, 4, nil, "live-img")
-	failedMB := makeFilledManagedBytes(4*4*4, 0x11)
-	liveMB := makeFilledManagedBytes(4*4*4, 0x22)
+	failedMB, failedPtr := makeTrackedManagedBytes(4*4*4, 0x11)
+	liveMB, livePtr := makeTrackedManagedBytes(4*4*4, 0x22)
 	failedImg.WritePixels(drv, failedMB, image.Rect(0, 0, 4, 4))
 	liveImg.WritePixels(drv, liveMB, image.Rect(0, 0, 4, 4))
 	if err := FlushCommands(drv, graphicsdriver.FlushModePresent); err != nil {
 		t.Fatalf("frame with a write buffered in a failed image: %v", err)
 	}
-	if failedMB.Len() != 0 {
-		t.Errorf("the failed image's pixels were not given back: %d bytes", failedMB.Len())
+	if !isReturnedToBytesPool(4*4*4, failedPtr) {
+		t.Errorf("the failed image's pixels were not given back")
 	}
-	if liveMB.Len() == 0 || written != 0 {
-		t.Errorf("the live image's write did not wait: %d bytes kept, %d writes run", liveMB.Len(), written)
+	if isReturnedToBytesPool(4*4*4, livePtr) || len(liveImg.bufferedWritePixelsArgs) != 1 || written != 0 {
+		t.Errorf("the live image's write did not wait: buffered=%d, %d writes run", len(liveImg.bufferedWritePixelsArgs), written)
 	}
 	if got, want := theCommandQueueManager.pendingUploadBytes, 4*4*4; got != want {
 		t.Errorf("pending upload bytes after the frame: got %d, want %d", got, want)
@@ -2356,8 +2402,8 @@ func TestIdleFrameDropsBufferedWritesOfFailedImage(t *testing.T) {
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatal(err)
 	}
-	if liveMB.Len() != 0 || written != 1 {
-		t.Errorf("after a flush between frames: %d bytes kept, %d writes run, want 0 and 1", liveMB.Len(), written)
+	if !isReturnedToBytesPool(4*4*4, livePtr) || written != 1 {
+		t.Errorf("after a flush between frames: live pixels returned=%t, %d writes run, want true and 1", isReturnedToBytesPool(4*4*4, livePtr), written)
 	}
 }
 
@@ -2380,15 +2426,15 @@ func TestFlushDropsBufferedWritesOfFailedImage(t *testing.T) {
 		return nil
 	}})
 	liveImg := NewImage(4, 4, nil, "live-img")
-	failedMB := makeFilledManagedBytes(4*4*4, 0x11)
-	liveMB := makeFilledManagedBytes(4*4*4, 0x22)
+	failedMB, failedPtr := makeTrackedManagedBytes(4*4*4, 0x11)
+	liveMB, livePtr := makeTrackedManagedBytes(4*4*4, 0x22)
 	failedImg.WritePixels(drv, failedMB, image.Rect(0, 0, 4, 4))
 	liveImg.WritePixels(drv, liveMB, image.Rect(0, 0, 4, 4))
 	if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); err != nil {
 		t.Fatalf("flush with a write buffered in a failed image: %v", err)
 	}
-	if failedMB.Len() != 0 || liveMB.Len() != 0 {
-		t.Errorf("pixels not given back: failed image %d bytes, live image %d bytes", failedMB.Len(), liveMB.Len())
+	if !isReturnedToBytesPool(4*4*4, failedPtr) || !isReturnedToBytesPool(4*4*4, livePtr) {
+		t.Errorf("pixels not given back: failed returned=%t, live returned=%t", isReturnedToBytesPool(4*4*4, failedPtr), isReturnedToBytesPool(4*4*4, livePtr))
 	}
 	if len(written) != 1 || written[0] == nil || written[0] != liveImg.image {
 		t.Errorf("images written: got %v, want only the live image", written)
@@ -2421,7 +2467,7 @@ func TestBufferedWriteLostWithFailedFlushInvalidatesImage(t *testing.T) {
 
 			failErr := errors.New("batch failed")
 			drv.setHooks(tc.hooks(failErr))
-			mb := makeFilledManagedBytes(4*4*4, 1)
+			mb, mbPtr := makeTrackedManagedBytes(4*4*4, 1)
 			img.WritePixels(drv, mb, image.Rect(0, 0, 4, 4))
 			if err := FlushCommands(drv, graphicsdriver.FlushModeIntermediate); !errors.Is(err, failErr) {
 				t.Fatalf("flush err = %v, want %v", err, failErr)
@@ -2430,7 +2476,7 @@ func TestBufferedWriteLostWithFailedFlushInvalidatesImage(t *testing.T) {
 			if !img.IsInvalidated() {
 				t.Error("image whose buffered write was lost with the batch is not invalidated")
 			}
-			if mb.Len() != 0 {
+			if !isReturnedToBytesPool(4*4*4, mbPtr) {
 				t.Error("pixels of the lost write were not given back")
 			}
 		})

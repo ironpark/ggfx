@@ -16,6 +16,7 @@ package graphics
 
 import (
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/recent"
 )
@@ -66,8 +67,8 @@ func TestBytesPoolLimit(t *testing.T) {
 
 func TestBytesPoolAgesOut(t *testing.T) {
 	var p bytesPool
-	bs := p.get(1 << 20)
-	bs.Release()
+	bs := p.getBytes(1 << 20)
+	p.put(bs)
 	if p.total == 0 {
 		t.Fatalf("the array was not kept")
 	}
@@ -90,7 +91,7 @@ func TestBytesPoolManySmall(t *testing.T) {
 	sizes := func(k int) int { return 100 + k%40 }
 	var bs [][]byte
 	for k := range n {
-		bs = append(bs, p.get(sizes(k)).Take())
+		bs = append(bs, p.getBytes(sizes(k)))
 	}
 	for _, b := range bs {
 		p.put(b)
@@ -111,7 +112,7 @@ func TestBytesPoolTrimsOldest(t *testing.T) {
 		p.put(make([]byte, 0, 256))
 	}
 	for range 3 * recent.Window {
-		bs := p.get(5000).Take()
+		bs := p.getBytes(5000)
 		p.put(bs)
 		advanceFrame(&p)
 	}
@@ -129,14 +130,14 @@ func TestBytesPoolMultipleAdvanceSameFrame(t *testing.T) {
 
 	// Two allocations in the same frame separated by an advanceFrame must accumulate rather than
 	// dropping the first half's peak before trimming.
-	a := p.get(1 << 20)
-	a.Release()
+	a := p.getBytes(1 << 20)
+	p.put(a)
 	p.advanceFrame()
 
-	b := p.get(1 << 20)
-	c := p.get(1 << 20)
-	b.Release()
-	c.Release()
+	b := p.getBytes(1 << 20)
+	c := p.getBytes(1 << 20)
+	p.put(b)
+	p.put(c)
 	p.advanceFrame()
 
 	if p.total < 2<<20 {
@@ -264,4 +265,49 @@ func TestBytesPoolMixedClassesAndNonPow2Stress(t *testing.T) {
 		}
 	}
 	checkBytesPoolInvariants(t, &p)
+}
+
+func TestManagedBytesValueTypeAndZeroAllocs(t *testing.T) {
+	if got, want := unsafe.Sizeof(ManagedBytes{}), unsafe.Sizeof([]byte(nil)); got != want {
+		t.Fatalf("sizeof(ManagedBytes) = %d, want %d (single slice header)", got, want)
+	}
+
+	// Double Release / Take on a zero or already-released value must be safe no-ops.
+	var zero ManagedBytes
+	if zero.Len() != 0 {
+		t.Fatalf("zero.Len() = %d, want 0", zero.Len())
+	}
+	zero.Release()
+	if bs := zero.Take(); bs != nil {
+		t.Fatalf("zero.Take() = %v, want nil", bs)
+	}
+
+	// Warm the global pool for 256-byte buffers so subsequent calls hit the pool.
+	warm := NewManagedBytes(256, func(bs []byte) { bs[0] = 42 })
+	if warm.Len() != 256 {
+		t.Fatalf("warm.Len() = %d, want 256", warm.Len())
+	}
+	warm.Release()
+	warm.Release() // idempotent
+
+	allocsRelease := testing.AllocsPerRun(100, func() {
+		mb := NewManagedBytes(256, func(bs []byte) {
+			bs[0] = 1
+		})
+		mb.Release()
+	})
+	if allocsRelease != 0 {
+		t.Errorf("NewManagedBytes+Release pool hit allocs = %v, want 0", allocsRelease)
+	}
+
+	allocsTake := testing.AllocsPerRun(100, func() {
+		mb := NewManagedBytes(256, func(bs []byte) {
+			bs[0] = 2
+		})
+		bs := mb.Take()
+		PutBytes(bs)
+	})
+	if allocsTake != 0 {
+		t.Errorf("NewManagedBytes+Take+PutBytes pool hit allocs = %v, want 0", allocsTake)
+	}
 }

@@ -238,16 +238,16 @@ func appendReplacing(args []writePixelsCommandArgs, bounds *image.Rectangle, cel
 		}
 		if needScan {
 			var cur int
-			for i, a := range args {
-				if a.region.In(arg.region) {
-					if a.pixels != nil {
-						theCommandQueueManager.pendingUploadBytes -= a.pixels.Len()
-						a.pixels.Release()
+			for i := range args {
+				if args[i].region.In(arg.region) {
+					if n := args[i].pixels.Len(); n > 0 {
+						theCommandQueueManager.pendingUploadBytes -= n
+						args[i].pixels.Release()
 					}
 					continue
 				}
 				if cur != i {
-					args[cur] = a
+					args[cur] = args[i]
 				}
 				cur++
 			}
@@ -314,10 +314,10 @@ func (i *Image) touch(region image.Rectangle) {
 
 // discardBufferedWritePixels drops the buffered writes, giving back their pixels.
 func (i *Image) discardBufferedWritePixels() {
-	for _, arg := range i.bufferedWritePixelsArgs {
-		if arg.pixels != nil && arg.pixels.Len() > 0 {
-			theCommandQueueManager.pendingUploadBytes -= arg.pixels.Len()
-			arg.pixels.Release()
+	for idx := range i.bufferedWritePixelsArgs {
+		if n := i.bufferedWritePixelsArgs[idx].pixels.Len(); n > 0 {
+			theCommandQueueManager.pendingUploadBytes -= n
+			i.bufferedWritePixelsArgs[idx].pixels.Release()
 		}
 	}
 	clear(i.bufferedWritePixelsArgs)
@@ -481,7 +481,7 @@ func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, args []graphi
 // reach maxPendingUploadBytes, WritePixels flushes the queue to graphicsDriver as an intermediate
 // flush, so that large uploads give their pixels back promptly rather than at the end of the
 // frame. A nil graphicsDriver, before the driver is made, leaves them to the next flush.
-func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pixels *graphics.ManagedBytes, region image.Rectangle) {
+func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pixels graphics.ManagedBytes, region image.Rectangle) {
 	if got, want := pixels.Len(), i.format.BytesPerPixel()*region.Dx()*region.Dy(); got != want {
 		panic(fmt.Sprintf("graphicscommand: len(pixels) must be %d but %d at WritePixels", want, got))
 	}

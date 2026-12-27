@@ -21,20 +21,19 @@ import (
 	"github.com/ironpark/ggfx/internal/recent"
 )
 
-// ManagedBytes is a managed byte slice.
-// The internal byte alice are managed in a pool.
+// ManagedBytes is a managed byte slice value (a single slice header backed by the upload byte pool).
 // ManagedBytes is useful when its lifetime is explicit, as the underlying byte slice can be reused for another ManagedBytes later.
 // This can reduce allocations and GCs.
 //
-// A ManagedBytes dropped without Release or Take is collected with its slice, which is then just
-// not reused.
+// Pass and store ManagedBytes by value to transfer ownership; do not copy a ManagedBytes and then
+// call Release or Take on more than one copy. A ManagedBytes dropped without Release or Take is
+// collected with its slice, which is then just not reused.
 type ManagedBytes struct {
 	bytes []byte
-	pool  *bytesPool
 }
 
 // Len returns the length of the slice.
-func (m *ManagedBytes) Len() int {
+func (m ManagedBytes) Len() int {
 	return len(m.bytes)
 }
 
@@ -54,21 +53,21 @@ func PutBytes(bs []byte) {
 	theBytesPool.put(bs)
 }
 
-// Release releases the underlying byte slice.
+// Release releases the underlying byte slice back to the upload byte pool.
 //
 // After Release is called, the underlying byte slice is no longer available.
 func (m *ManagedBytes) Release() {
-	m.pool.put(m.bytes)
+	theBytesPool.put(m.bytes)
 	m.bytes = nil
 }
 
 // NewManagedBytes returns a managed byte slice initialized by the given constructor f.
 //
 // The byte slice is not zero-cleared at the constructor.
-func NewManagedBytes(size int, f func([]byte)) *ManagedBytes {
-	bs := theBytesPool.get(size)
-	f(bs.bytes)
-	return bs
+func NewManagedBytes(size int, f func([]byte)) ManagedBytes {
+	bs := theBytesPool.getBytes(size)
+	f(bs)
+	return ManagedBytes{bytes: bs}
 }
 
 // The pool keeps byte arrays given back for later uploads. It keeps at most maxPooledBytes of
@@ -140,15 +139,12 @@ func AdvanceBytesPoolFrame() {
 	theBytesPool.advanceFrame()
 }
 
-func (b *bytesPool) get(size int) *ManagedBytes {
+func (b *bytesPool) getBytes(size int) []byte {
 	bs, newCap := b.getFromCache(size)
 	if bs == nil {
 		bs = make([]byte, size, newCap)
 	}
-	return &ManagedBytes{
-		bytes: bs,
-		pool:  b,
-	}
+	return bs
 }
 
 // bytesClass returns the class of an array of capacity c > 0.

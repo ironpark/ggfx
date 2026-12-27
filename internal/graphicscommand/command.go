@@ -438,7 +438,7 @@ type writePixelsCommand struct {
 }
 
 type writePixelsCommandArgs struct {
-	pixels *graphics.ManagedBytes
+	pixels graphics.ManagedBytes
 	region image.Rectangle
 }
 
@@ -453,8 +453,8 @@ func (c *writePixelsCommand) String() string {
 // releaseUntakenPixels releases any ManagedBytes still held by c that were never taken by Exec.
 func (c *writePixelsCommand) releaseUntakenPixels() {
 	for i := range c.args {
-		if p := c.args[i].pixels; p != nil && p.Len() > 0 {
-			p.Release()
+		if c.args[i].pixels.Len() > 0 {
+			c.args[i].pixels.Release()
 		}
 	}
 }
@@ -470,13 +470,13 @@ func (c *writePixelsCommand) Exec(commandQueue *commandQueue, graphicsDriver gra
 	}
 	// No driver keeps args once WritePixels returns, so the queue's scratch is reused.
 	args := commandQueue.tmpPixelsArgs[:0]
-	for _, a := range c.args {
-		pix := a.pixels.Take()
+	for i := range c.args {
+		pix := c.args[i].pixels.Take()
 		// Keep upload bytes alive until the frame's commands have been submitted.
 		commandQueue.uploadedBytes = append(commandQueue.uploadedBytes, pix)
 		args = append(args, graphicsdriver.PixelsArgs{
 			Pixels: pix,
-			Region: a.region,
+			Region: c.args[i].region,
 		})
 	}
 	err := c.dst.image.WritePixels(args)

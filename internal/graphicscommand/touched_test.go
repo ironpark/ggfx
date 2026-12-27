@@ -203,7 +203,7 @@ func TestTouchedSetAllTouched(t *testing.T) {
 
 func TestAppendReplacing(t *testing.T) {
 	arg := func(r image.Rectangle) writePixelsCommandArgs {
-		return writePixelsCommandArgs{pixels: nil, region: r}
+		return writePixelsCommandArgs{region: r}
 	}
 
 	t.Run("basic bounds and disjoint skip", func(t *testing.T) {
