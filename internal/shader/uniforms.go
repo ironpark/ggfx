@@ -17,6 +17,7 @@ package shader
 import (
 	"fmt"
 	"math"
+	"unsafe"
 
 	"github.com/gogpu/naga/ir"
 )
@@ -44,8 +45,20 @@ func (p *Program) PutUniformSlice[T UniformScalar](block []uint32, name string, 
 	if len(v) != len(u.Slots) {
 		panicUniformLen(u, len(v))
 	}
-	for j, e := range v {
-		block[u.Slots[j]] = uniformBits(u.Name, u.Kinds[j], e)
+	if len(v) == 0 {
+		return
+	}
+	switch v := any(v).(type) {
+	case []float32:
+		putFloat32Slice(block, u, v)
+	case []float64:
+		putFloat64Slice(block, u, v)
+	case []int:
+		putIntSlice(block, u, v)
+	case []int32:
+		putInt32Slice(block, u, v)
+	case []uint32:
+		putUint32Slice(block, u, v)
 	}
 }
 
@@ -128,4 +141,187 @@ func uniformFromInteger[T int64 | uint64 | uint32](kind ir.ScalarKind, v T) uint
 
 func panicUniformFloat(name string) {
 	panic(fmt.Sprintf(errUniformFloat, name))
+}
+
+func putFloat32Slice(block []uint32, u *Uniform, v []float32) {
+	if u.hasSingleKind {
+		if u.singleKind != ir.ScalarFloat {
+			panicUniformFloat(u.Name)
+		}
+		if u.contiguous {
+			slot0 := u.Slots[0]
+			dst := block[slot0 : slot0+len(v)]
+			copy(dst, unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(v))), len(v)))
+			return
+		}
+		slots := u.Slots
+		_ = slots[len(v)-1]
+		for j, e := range v {
+			block[slots[j]] = math.Float32bits(e)
+		}
+		return
+	}
+	slots := u.Slots
+	kinds := u.Kinds
+	_ = slots[len(v)-1]
+	_ = kinds[len(v)-1]
+	for j, e := range v {
+		if kinds[j] != ir.ScalarFloat {
+			panicUniformFloat(u.Name)
+		}
+		block[slots[j]] = math.Float32bits(e)
+	}
+}
+
+func putFloat64Slice(block []uint32, u *Uniform, v []float64) {
+	if u.hasSingleKind {
+		if u.singleKind != ir.ScalarFloat {
+			panicUniformFloat(u.Name)
+		}
+		if u.contiguous {
+			slot0 := u.Slots[0]
+			dst := block[slot0 : slot0+len(v)]
+			for j, e := range v {
+				dst[j] = math.Float32bits(float32(e))
+			}
+			return
+		}
+		slots := u.Slots
+		_ = slots[len(v)-1]
+		for j, e := range v {
+			block[slots[j]] = math.Float32bits(float32(e))
+		}
+		return
+	}
+	slots := u.Slots
+	kinds := u.Kinds
+	_ = slots[len(v)-1]
+	_ = kinds[len(v)-1]
+	for j, e := range v {
+		if kinds[j] != ir.ScalarFloat {
+			panicUniformFloat(u.Name)
+		}
+		block[slots[j]] = math.Float32bits(float32(e))
+	}
+}
+
+func putIntSlice(block []uint32, u *Uniform, v []int) {
+	if u.hasSingleKind {
+		if u.singleKind == ir.ScalarFloat {
+			if u.contiguous {
+				slot0 := u.Slots[0]
+				dst := block[slot0 : slot0+len(v)]
+				for j, e := range v {
+					dst[j] = math.Float32bits(float32(e))
+				}
+				return
+			}
+			slots := u.Slots
+			_ = slots[len(v)-1]
+			for j, e := range v {
+				block[slots[j]] = math.Float32bits(float32(e))
+			}
+			return
+		}
+		if u.contiguous {
+			slot0 := u.Slots[0]
+			dst := block[slot0 : slot0+len(v)]
+			for j, e := range v {
+				dst[j] = uint32(e)
+			}
+			return
+		}
+		slots := u.Slots
+		_ = slots[len(v)-1]
+		for j, e := range v {
+			block[slots[j]] = uint32(e)
+		}
+		return
+	}
+	slots := u.Slots
+	kinds := u.Kinds
+	_ = slots[len(v)-1]
+	_ = kinds[len(v)-1]
+	for j, e := range v {
+		block[slots[j]] = uniformFromInteger(kinds[j], int64(e))
+	}
+}
+
+func putInt32Slice(block []uint32, u *Uniform, v []int32) {
+	if u.hasSingleKind {
+		if u.singleKind == ir.ScalarFloat {
+			if u.contiguous {
+				slot0 := u.Slots[0]
+				dst := block[slot0 : slot0+len(v)]
+				for j, e := range v {
+					dst[j] = math.Float32bits(float32(e))
+				}
+				return
+			}
+			slots := u.Slots
+			_ = slots[len(v)-1]
+			for j, e := range v {
+				block[slots[j]] = math.Float32bits(float32(e))
+			}
+			return
+		}
+		if u.contiguous {
+			slot0 := u.Slots[0]
+			dst := block[slot0 : slot0+len(v)]
+			copy(dst, unsafe.Slice((*uint32)(unsafe.Pointer(unsafe.SliceData(v))), len(v)))
+			return
+		}
+		slots := u.Slots
+		_ = slots[len(v)-1]
+		for j, e := range v {
+			block[slots[j]] = uint32(e)
+		}
+		return
+	}
+	slots := u.Slots
+	kinds := u.Kinds
+	_ = slots[len(v)-1]
+	_ = kinds[len(v)-1]
+	for j, e := range v {
+		block[slots[j]] = uniformFromInteger(kinds[j], int64(e))
+	}
+}
+
+func putUint32Slice(block []uint32, u *Uniform, v []uint32) {
+	if u.hasSingleKind {
+		if u.singleKind == ir.ScalarFloat {
+			if u.contiguous {
+				slot0 := u.Slots[0]
+				dst := block[slot0 : slot0+len(v)]
+				for j, e := range v {
+					dst[j] = math.Float32bits(float32(e))
+				}
+				return
+			}
+			slots := u.Slots
+			_ = slots[len(v)-1]
+			for j, e := range v {
+				block[slots[j]] = math.Float32bits(float32(e))
+			}
+			return
+		}
+		if u.contiguous {
+			slot0 := u.Slots[0]
+			copy(block[slot0:slot0+len(v)], v)
+			return
+		}
+		slots := u.Slots
+		_ = slots[len(v)-1]
+		for j, e := range v {
+			block[slots[j]] = e
+		}
+		return
+	}
+	slots := u.Slots
+	kinds := u.Kinds
+	_ = slots[len(v)-1]
+	_ = kinds[len(v)-1]
+	for j, e := range v {
+		block[slots[j]] = uniformFromInteger(kinds[j], uint64(e))
+	}
 }

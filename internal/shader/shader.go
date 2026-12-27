@@ -112,6 +112,11 @@ type Uniform struct {
 	Name  string
 	Slots []int
 	Kinds []ir.ScalarKind
+
+	// Precomputed layout properties used by PutUniformSlice to avoid per-element dispatch.
+	contiguous    bool
+	hasSingleKind bool
+	singleKind    ir.ScalarKind
 }
 
 // Program is a compiled shader.
@@ -165,6 +170,9 @@ type Program struct {
 
 	descOnce sync.Once
 	desc     graphicsdriver.ShaderDescriptor
+
+	vertexStages   stageCache
+	fragmentStages stageCache
 }
 
 // CompileUser compiles a WGSL fragment shader with graphics.ShaderSrcImageCount source textures.
@@ -433,6 +441,7 @@ func (p *Program) reflectUniforms(lim compileLimits) error {
 				Kinds: make([]ir.ScalarKind, 0, ms),
 			}
 			p.collectSlots(&u, m.Type, int(m.Offset), maxBytes)
+			finalizeUniform(&u)
 			p.Uniforms = append(p.Uniforms, u)
 		}
 		return nil
@@ -443,8 +452,31 @@ func (p *Program) reflectUniforms(lim compileLimits) error {
 		Kinds: make([]ir.ScalarKind, 0, int(scalars)),
 	}
 	p.collectSlots(&u, user.Type, 0, maxBytes)
+	finalizeUniform(&u)
 	p.Uniforms = append(p.Uniforms, u)
 	return nil
+}
+
+func finalizeUniform(u *Uniform) {
+	if len(u.Slots) == 0 {
+		return
+	}
+	u.contiguous = true
+	base := u.Slots[0]
+	for i := 1; i < len(u.Slots); i++ {
+		if u.Slots[i] != base+i {
+			u.contiguous = false
+			break
+		}
+	}
+	u.hasSingleKind = true
+	u.singleKind = u.Kinds[0]
+	for i := 1; i < len(u.Kinds); i++ {
+		if u.Kinds[i] != u.singleKind {
+			u.hasSingleKind = false
+			break
+		}
+	}
 }
 
 type uniformTypeMetrics struct {

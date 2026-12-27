@@ -470,3 +470,242 @@ fn fragment(v: Fragment3D) -> vec4f { return v.color; }
 		}
 	})
 }
+
+func TestFragmentStageCaching(t *testing.T) {
+	p1, err := shader.CompileUser([]byte(codegenFullShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := shader.CompileUser([]byte(codegenSimpleShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	targets := []graphicsdriver.ShaderTarget{
+		{Language: graphicsdriver.ShaderLanguageMSL},
+		{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50},
+		{Language: graphicsdriver.ShaderLanguageGLSL, Version: 330},
+		{Language: graphicsdriver.ShaderLanguageGLSLES, Version: 300},
+		{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10},
+	}
+
+	// First target populates the fast slot; subsequent targets populate the overflow map.
+	firstResults := make([]graphicsdriver.ShaderStageCode, len(targets))
+	for i, target := range targets {
+		fs1, err := p1.FragmentStage(target)
+		if err != nil {
+			t.Fatalf("FragmentStage(%v) #1: %v", target, err)
+		}
+		fs2, err := p1.FragmentStage(target)
+		if err != nil {
+			t.Fatalf("FragmentStage(%v) #2: %v", target, err)
+		}
+		if !bytes.Equal(fs1.Code, fs2.Code) || fs1.EntryPoint != fs2.EntryPoint {
+			t.Fatalf("FragmentStage(%v) results differ across cached calls", target)
+		}
+		if &fs1.Code[0] != &fs2.Code[0] {
+			t.Errorf("FragmentStage(%v) did not reuse cached Code backing slice", target)
+		}
+		if len(fs1.UniformBlocks) > 0 && &fs1.UniformBlocks[0] != &fs2.UniformBlocks[0] {
+			t.Errorf("FragmentStage(%v) did not reuse cached UniformBlocks slice", target)
+		}
+		if len(fs1.TextureNames) > 0 && &fs1.TextureNames[0] != &fs2.TextureNames[0] {
+			t.Errorf("FragmentStage(%v) did not reuse cached TextureNames slice", target)
+		}
+		firstResults[i] = fs1
+	}
+
+	// Distinct programs must not share each other's fragment cache.
+	otherFS, err := p2.FragmentStage(targets[0])
+	if err != nil {
+		t.Fatalf("p2.FragmentStage: %v", err)
+	}
+	if bytes.Equal(otherFS.Code, firstResults[0].Code) {
+		t.Error("distinct programs unexpectedly returned identical fragment code")
+	}
+
+	// Zero-value Program must handle cache safely without panicking on invalid language.
+	var zeroProg shader.Program
+	if _, err := zeroProg.FragmentStage(graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguage(255)}); err == nil {
+		t.Error("zero Program FragmentStage with invalid language must fail")
+	}
+
+	// Concurrent FragmentStage calls across all targets on a fresh program must be race-free
+	// and share the same cached backing buffer per target.
+	fresh, err := shader.CompileUser([]byte(codegenFullShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workersPerTarget = 6
+	results := make([][]graphicsdriver.ShaderStageCode, len(targets))
+	for i := range targets {
+		results[i] = make([]graphicsdriver.ShaderStageCode, workersPerTarget)
+	}
+	var wg sync.WaitGroup
+	for ti, target := range targets {
+		for wi := range workersPerTarget {
+			wg.Add(1)
+			go func(ti, wi int, target graphicsdriver.ShaderTarget) {
+				defer wg.Done()
+				got, err := fresh.FragmentStage(target)
+				if err != nil {
+					t.Errorf("concurrent FragmentStage(%v): %v", target, err)
+					return
+				}
+				results[ti][wi] = got
+			}(ti, wi, target)
+		}
+	}
+	wg.Wait()
+
+	for ti, target := range targets {
+		base := results[ti][0]
+		if len(base.Code) == 0 {
+			t.Fatalf("concurrent FragmentStage(%v) returned empty code", target)
+		}
+		for wi := 1; wi < workersPerTarget; wi++ {
+			got := results[ti][wi]
+			if len(got.Code) == 0 || &got.Code[0] != &base.Code[0] {
+				t.Errorf("concurrent FragmentStage(%v) worker %d did not share cached buffer", target, wi)
+			}
+		}
+	}
+}
+
+func TestVertexStage3DCaching(t *testing.T) {
+	p1, err := shader.CompileUser3D([]byte(codegen3DShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := shader.CompileUser3D([]byte(`
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	return VertexOut3D(vec4f(v.position * 2.0, 1.0), v.position, v.normal, v.uv, v.color, vec4f(0.0));
+}
+fn fragment(v: Fragment3D) -> vec4f { return v.color; }
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	targets := []graphicsdriver.ShaderTarget{
+		{Language: graphicsdriver.ShaderLanguageMSL},
+		{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50},
+		{Language: graphicsdriver.ShaderLanguageGLSL, Version: 330},
+		{Language: graphicsdriver.ShaderLanguageGLSLES, Version: 300},
+		{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10},
+	}
+
+	for _, target := range targets {
+		vs1, err := p1.VertexStage(target)
+		if err != nil {
+			t.Fatalf("p1.VertexStage(%v) #1: %v", target, err)
+		}
+		vs2, err := p1.VertexStage(target)
+		if err != nil {
+			t.Fatalf("p1.VertexStage(%v) #2: %v", target, err)
+		}
+		if &vs1.Code[0] != &vs2.Code[0] {
+			t.Errorf("3D VertexStage(%v) did not reuse cached Code backing slice", target)
+		}
+		if len(vs1.UniformBlocks) > 0 && &vs1.UniformBlocks[0] != &vs2.UniformBlocks[0] {
+			t.Errorf("3D VertexStage(%v) did not reuse cached UniformBlocks slice", target)
+		}
+		otherVS, err := p2.VertexStage(target)
+		if err != nil {
+			t.Fatalf("p2.VertexStage(%v): %v", target, err)
+		}
+		if bytes.Equal(otherVS.Code, vs1.Code) {
+			t.Errorf("distinct 3D programs unexpectedly shared VertexStage(%v) code", target)
+		}
+	}
+
+	// Concurrent 3D VertexStage + FragmentStage calls across all targets on a fresh 3D program.
+	fresh, err := shader.CompileUser3D([]byte(codegen3DShader))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const workersPerTarget = 6
+	vsResults := make([][]graphicsdriver.ShaderStageCode, len(targets))
+	fsResults := make([][]graphicsdriver.ShaderStageCode, len(targets))
+	for i := range targets {
+		vsResults[i] = make([]graphicsdriver.ShaderStageCode, workersPerTarget)
+		fsResults[i] = make([]graphicsdriver.ShaderStageCode, workersPerTarget)
+	}
+	var wg sync.WaitGroup
+	for ti, target := range targets {
+		for wi := range workersPerTarget {
+			wg.Add(2)
+			go func(ti, wi int, target graphicsdriver.ShaderTarget) {
+				defer wg.Done()
+				got, err := fresh.VertexStage(target)
+				if err != nil {
+					t.Errorf("concurrent 3D VertexStage(%v): %v", target, err)
+					return
+				}
+				vsResults[ti][wi] = got
+			}(ti, wi, target)
+			go func(ti, wi int, target graphicsdriver.ShaderTarget) {
+				defer wg.Done()
+				got, err := fresh.FragmentStage(target)
+				if err != nil {
+					t.Errorf("concurrent 3D FragmentStage(%v): %v", target, err)
+					return
+				}
+				fsResults[ti][wi] = got
+			}(ti, wi, target)
+		}
+	}
+	wg.Wait()
+
+	for ti, target := range targets {
+		vsBase := vsResults[ti][0]
+		fsBase := fsResults[ti][0]
+		if len(vsBase.Code) == 0 || len(fsBase.Code) == 0 {
+			t.Fatalf("concurrent 3D stage(%v) returned empty code", target)
+		}
+		for wi := 1; wi < workersPerTarget; wi++ {
+			if &vsResults[ti][wi].Code[0] != &vsBase.Code[0] {
+				t.Errorf("concurrent 3D VertexStage(%v) worker %d did not share cached buffer", target, wi)
+			}
+			if &fsResults[ti][wi].Code[0] != &fsBase.Code[0] {
+				t.Errorf("concurrent 3D FragmentStage(%v) worker %d did not share cached buffer", target, wi)
+			}
+		}
+	}
+}
+
+func BenchmarkFragmentStageCached(b *testing.B) {
+	prog, err := shader.CompileUser([]byte(codegenFullShader))
+	if err != nil {
+		b.Fatal(err)
+	}
+	target := graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10}
+	if _, err := prog.FragmentStage(target); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := prog.FragmentStage(target); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkVertexStage3DCached(b *testing.B) {
+	prog, err := shader.CompileUser3D([]byte(codegen3DShader))
+	if err != nil {
+		b.Fatal(err)
+	}
+	target := graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguageMSL}
+	if _, err := prog.VertexStage(target); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := prog.VertexStage(target); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

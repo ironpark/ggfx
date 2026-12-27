@@ -45,6 +45,47 @@ func (p *Program) Descriptor() *graphicsdriver.ShaderDescriptor {
 	return &p.desc
 }
 
+// stageCache caches translated ShaderStageCode per ShaderTarget on a Program.
+// The zero value is ready for use. The single-target fast slot avoids a map
+// allocation in the common case where only one backend translates a program.
+type stageCache struct {
+	mu      sync.Mutex
+	hasOne  bool
+	oneKey  graphicsdriver.ShaderTarget
+	oneFunc func() (graphicsdriver.ShaderStageCode, error)
+	more    map[graphicsdriver.ShaderTarget]func() (graphicsdriver.ShaderStageCode, error)
+}
+
+func (p *Program) cachedStage(c *stageCache, stage ir.ShaderStage, entryPoint string, target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
+	c.mu.Lock()
+	var once func() (graphicsdriver.ShaderStageCode, error)
+	switch {
+	case !c.hasOne:
+		c.hasOne = true
+		c.oneKey = target
+		once = sync.OnceValues(func() (graphicsdriver.ShaderStageCode, error) {
+			return translate(p.Module, p.TextureCount, stage, entryPoint, target, p.untrusted)
+		})
+		c.oneFunc = once
+	case c.oneKey == target:
+		once = c.oneFunc
+	default:
+		if c.more == nil {
+			c.more = make(map[graphicsdriver.ShaderTarget]func() (graphicsdriver.ShaderStageCode, error))
+		}
+		if f, ok := c.more[target]; ok {
+			once = f
+		} else {
+			once = sync.OnceValues(func() (graphicsdriver.ShaderStageCode, error) {
+				return translate(p.Module, p.TextureCount, stage, entryPoint, target, p.untrusted)
+			})
+			c.more[target] = once
+		}
+	}
+	c.mu.Unlock()
+	return once()
+}
+
 type vertexStageKey struct {
 	textureCount int
 	target       graphicsdriver.ShaderTarget
@@ -58,10 +99,11 @@ var (
 // VertexStage translates the vertex stage for p to target. For 2D shaders, results are cached
 // per (TextureCount, target) and shared by every program with the same TextureCount: the 2D
 // vertex stage is the prelude's own, trusted code, whatever compiled p. For 3D shaders, p's own
-// vertex stage is translated directly, bounds-checked if p is untrusted.
+// vertex stage is translated once per target and cached on p, bounds-checked if p is untrusted.
+// Callers must treat the returned ShaderStageCode slices as immutable.
 func (p *Program) VertexStage(target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
 	if p.Is3D {
-		return translate(p.Module, p.TextureCount, ir.StageVertex, VertexEntryPoint, target, p.untrusted)
+		return p.cachedStage(&p.vertexStages, ir.StageVertex, VertexEntryPoint, target)
 	}
 	return vertexStage(p.TextureCount, target)
 }
@@ -85,9 +127,10 @@ func vertexStage(textureCount int, target graphicsdriver.ShaderTarget) (graphics
 }
 
 // FragmentStage translates p's fragment stage to target, bounds-checking its image loads if p is
-// untrusted.
+// untrusted. Results are cached per target on p; callers must treat the returned ShaderStageCode
+// slices as immutable.
 func (p *Program) FragmentStage(target graphicsdriver.ShaderTarget) (graphicsdriver.ShaderStageCode, error) {
-	return translate(p.Module, p.TextureCount, ir.StageFragment, FragmentEntryPoint, target, p.untrusted)
+	return p.cachedStage(&p.fragmentStages, ir.StageFragment, FragmentEntryPoint, target)
 }
 
 // translate writes entryPoint of module for target. untrusted selects bounds-checked image loads
