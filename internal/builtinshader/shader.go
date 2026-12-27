@@ -61,6 +61,7 @@ const sampling = `
 {{if eq .Filter .FilterLinear}}
 	var p0 = v.src_pos - 0.5;
 	var p1 = v.src_pos + 0.5;
+	let rate = fract(p1);
 {{else if eq .Filter .FilterPixelated}}
 	// inversed_scale is the size of the region on the source image.
 	// The size is the inverse of the geometry-matrix scale.
@@ -69,6 +70,7 @@ const sampling = `
 	inversed_scale = min(inversed_scale, vec2f(1.0));
 	var p0 = v.src_pos - inversed_scale / 2.0;
 	var p1 = v.src_pos + inversed_scale / 2.0;
+	let rate = select(clamp(fract(p1) / inversed_scale, vec2f(0.0), vec2f(1.0)), vec2f(0.0), inversed_scale == vec2f(0.0));
 {{end}}
 
 {{if eq .Address .AddressRepeat}}
@@ -87,12 +89,6 @@ const sampling = `
 	let c2 = src0_at(vec2f(p0.x, p1.y));
 	let c3 = src0_at(p1);
 {{end}}
-
-{{if eq .Filter .FilterLinear}}
-	let rate = fract(p1);
-{{else if eq .Filter .FilterPixelated}}
-	let rate = select(clamp(fract(p1) / inversed_scale, vec2f(0.0), vec2f(1.0)), vec2f(0.0), inversed_scale == vec2f(0.0));
-{{end}}
 	var clr = mix(mix(c0, c1, rate.x), mix(c2, c3, rate.x), rate.y);
 {{end}}
 `
@@ -104,7 +100,11 @@ fn adjust_src_pos_for_address_repeat(p: vec2f) -> vec2f {
 	let origin = src0_origin();
 	let size = src0_size();
 	let d = p - origin;
-	return d - size * floor(d / size) + origin;
+	let upper = max(origin, origin + size - vec2f(1.0));
+	var r = d - size * floor(d / size) + origin;
+	r = select(r, upper, r >= origin + size);
+	r = select(r, upper, r < origin);
+	return r;
 }
 {{end}}
 `

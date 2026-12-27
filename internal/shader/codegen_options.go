@@ -84,14 +84,13 @@ func hlslOptions(textureCount int, stage ir.ShaderStage, entryPoint string, vers
 	o := hlsl.DefaultOptions()
 	o.ShaderModel = sm
 	o.BindingMap = map[ir.ResourceBinding]hlsl.BindTarget{
-		InternalUniformBinding: {Register: graphicsdriver.HLSLInternalConstantBufferRegister},
-		UserUniformBinding:     {Register: graphicsdriver.HLSLUserConstantBufferRegister},
+		InternalUniformBinding: {Register: graphicsdriver.HLSLInternalConstantBufferRegister, RestrictIndexing: true},
+		UserUniformBinding:     {Register: graphicsdriver.HLSLUserConstantBufferRegister, RestrictIndexing: true},
 	}
 	for i := range textureCount {
 		o.BindingMap[TextureBinding(i)] = hlsl.BindTarget{Register: uint32(i)}
 	}
-	// A resource the map leaves out goes where its @group and @binding say, as before naga 0.21.
-	o.FakeMissingBindings = true
+	o.FakeMissingBindings = false
 	o.EntryPoint = &backend.EntryPointSelector{Stage: stage, Name: entryPoint}
 	return o, nil
 }

@@ -23,6 +23,7 @@ import (
 
 	"github.com/gogpu/naga/ir"
 
+	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/shader"
 )
 
@@ -620,5 +621,393 @@ fn fragment(v: Vertex) -> vec4f {
 				}
 			})
 		}
+	}
+}
+
+func TestOverrideDeclarationsRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		is3D bool
+	}{
+		{
+			name: "defaulted_override_used",
+			src: `
+override scale: f32 = 2.0;
+fn fragment(v: Vertex) -> vec4f { return v.color * scale; }`,
+		},
+		{
+			name: "non_defaulted_override",
+			src: `
+override scale: f32;
+fn fragment(v: Vertex) -> vec4f { return v.color * scale; }`,
+		},
+		{
+			name: "unused_override",
+			src: `
+override unused_k: f32 = 1.0;
+fn fragment(v: Vertex) -> vec4f { return v.color; }`,
+		},
+		{
+			name: "id_override",
+			src: `
+@id(0) override factor: u32 = 1u;
+fn fragment(v: Vertex) -> vec4f { return v.color * f32(factor); }`,
+		},
+		{
+			name: "override_3d",
+			is3D: true,
+			src: `
+override gain: f32 = 1.0;
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	return VertexOut3D(vec4f(v.position, 1.0), v.position, v.normal, v.uv, v.color, vec4f(0.0));
+}
+fn fragment(v: Fragment3D) -> vec4f { return v.color * gain; }`,
+		},
+	}
+
+	const want = "override declarations are not supported"
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var errLocal, errUntrusted error
+			if tc.is3D {
+				_, errLocal = shader.Compile3D([]byte(tc.src), 4)
+				_, errUntrusted = shader.CompileUntrusted3D([]byte(tc.src), 4)
+			} else {
+				_, errLocal = shader.Compile([]byte(tc.src), 4)
+				_, errUntrusted = shader.CompileUntrusted([]byte(tc.src), 4)
+			}
+			if errLocal == nil || !strings.Contains(errLocal.Error(), want) {
+				t.Errorf("Compile = %v, want error mentioning %q", errLocal, want)
+			}
+			if errUntrusted == nil || !strings.Contains(errUntrusted.Error(), want) {
+				t.Errorf("CompileUntrusted = %v, want error mentioning %q", errUntrusted, want)
+			}
+		})
+	}
+}
+
+func TestUniformAddressSpaceLayoutRejected(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "top_level_array_f32",
+			src: `
+@group(1) @binding(0) var<uniform> arr: array<f32, 4>;
+fn fragment(v: Vertex) -> vec4f { return vec4f(arr[0]); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "struct_member_array_f32",
+			src: `
+struct U { arr: array<f32, 4> }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.arr[0]); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "top_level_array_vec2f",
+			src: `
+@group(1) @binding(0) var<uniform> arr: array<vec2f, 4>;
+fn fragment(v: Vertex) -> vec4f { return vec4f(arr[0], 0.0, 1.0); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "struct_member_array_mat3x2f",
+			src: `
+struct U { arr: array<mat3x2f, 2> }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.arr[0][0], 0.0, 1.0); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "array_of_24byte_struct",
+			src: `
+struct Small { a: f32, b: vec2f, c: f32 }
+struct U { arr: array<Small, 2> }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.arr[0].a); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "nested_struct_misaligned_offset",
+			src: `
+struct Inner { a: f32, b: f32 }
+struct U { prefix: f32, inner: Inner }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.prefix + u.inner.a); }`,
+			want: "16-byte aligned",
+		},
+		{
+			name: "nested_struct_insufficient_spacing_next_member",
+			src: `
+struct Inner { a: f32, b: f32 }
+struct U { inner: Inner, after: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.inner.a + u.after); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "nested_struct_insufficient_spacing_span",
+			src: `
+struct Inner { a: f32, b: f32 }
+struct U { inner: Inner }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.inner.a); }`,
+			want: "at least 16 bytes",
+		},
+		{
+			name: "non_final_nested_struct_span_not_16_even_with_align",
+			src: `
+struct Inner { a: f32, b: f32 }
+struct U { inner: Inner, @align(16) after: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.inner.a + u.after); }`,
+			want: "multiple of 16",
+		},
+		{
+			name: "array_mat2x2f_at_offset_8",
+			src: `
+struct U { prefix: f32, arr: array<mat2x2f, 2> }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.arr[0][0], u.prefix, 1.0); }`,
+			want: "16-byte aligned",
+		},
+		{
+			name: "array_align8_struct_at_offset_8",
+			src: `
+struct Pair { a: vec2f, b: vec2f }
+struct U { prefix: f32, arr: array<Pair, 2> }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.arr[0].a, u.prefix, 1.0); }`,
+			want: "16-byte aligned",
+		},
+		{
+			name: "explicit_align_gap_before_scalar",
+			src: `
+struct U { a: f32, @align(16) b: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.a, u.b, 0.0, 1.0); }`,
+			want: "natural std140 offset",
+		},
+		{
+			name: "explicit_size_gap_after_scalar",
+			src: `
+struct U { @size(16) a: f32, b: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.a, u.b, 0.0, 1.0); }`,
+			want: "natural std140 offset",
+		},
+		{
+			name: "trailing_size_exceeds_natural_std140_span",
+			src: `
+struct U { a: f32, @size(16) b: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.a, u.b, 0.0, 1.0); }`,
+			want: "exceeds natural std140 padded size",
+		},
+		{
+			name: "trailing_size_after_vec4_exceeds_std140_span",
+			src: `
+struct U { a: vec4f, @size(20) b: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return u.a * u.b; }`,
+			want: "exceeds natural std140 padded size",
+		},
+		{
+			name: "explicit_align32_exceeds_natural_std140_span",
+			src: `
+struct U { @align(32) a: vec4f }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return u.a; }`,
+			want: "exceeds natural std140 padded size",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, errLocal := shader.Compile([]byte(tc.src), 4)
+			if errLocal == nil || !strings.Contains(errLocal.Error(), tc.want) {
+				t.Errorf("Compile = %v, want error mentioning %q", errLocal, tc.want)
+			}
+			_, errUntrusted := shader.CompileUntrusted([]byte(tc.src), 4)
+			if errUntrusted == nil || !strings.Contains(errUntrusted.Error(), tc.want) {
+				t.Errorf("CompileUntrusted = %v, want error mentioning %q", errUntrusted, tc.want)
+			}
+		})
+	}
+}
+
+func TestUniformAddressSpaceLayoutAcceptedCrossBackend(t *testing.T) {
+	targets := []graphicsdriver.ShaderTarget{
+		{Language: graphicsdriver.ShaderLanguageMSL},
+		{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50},
+		{Language: graphicsdriver.ShaderLanguageGLSL, Version: 330},
+		{Language: graphicsdriver.ShaderLanguageGLSLES, Version: 300},
+		{Language: graphicsdriver.ShaderLanguageSPIRV, Version: 10},
+	}
+
+	cases := []struct {
+		name       string
+		src        string
+		wantDwords int
+		wantSlots  map[string][]int
+	}{
+		{
+			name: "vec3_packed_with_scalar",
+			src: `
+struct U { v: vec3f, s: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return vec4f(u.v, u.s); }`,
+			wantDwords: 4,
+			wantSlots: map[string][]int{
+				"v": {0, 1, 2},
+				"s": {3},
+			},
+		},
+		{
+			name: "matrices_2row_3row_4row",
+			src: `
+struct U {
+	a: f32,
+	m32: mat3x2f,
+	b: f32,
+	m23: mat2x3f,
+	m42: mat4x2f,
+	m44: mat4x4f,
+}
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f {
+	let p = u.m32 * vec3f(u.a, u.b, 1.0);
+	let q = u.m23 * p;
+	let r = u.m42 * vec4f(q, 1.0);
+	return u.m44 * vec4f(r, 0.0, 1.0);
+}`,
+			// a:0 (4B), m32:8..32 (24B, slots 2..7), b:32..36 (slot 8),
+			// m23:48..80 (32B, cols at 12..14, 16..18), m42:80..112 (32B, slots 20..27),
+			// m44:112..176 (64B, slots 28..43) -> 176 bytes = 44 dwords.
+			wantDwords: 44,
+			wantSlots: map[string][]int{
+				"a":   {0},
+				"m32": {2, 3, 4, 5, 6, 7},
+				"b":   {8},
+				"m23": {12, 13, 14, 16, 17, 18},
+				"m42": {20, 21, 22, 23, 24, 25, 26, 27},
+			},
+		},
+		{
+			name: "arrays_stride_multiple_of_16",
+			src: `
+struct U {
+	v3: array<vec3f, 2>,
+	m22: array<mat2x2f, 2>,
+	m42: array<mat4x2f, 2>,
+}
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f {
+	return vec4f(u.v3[1], 1.0) + vec4f(u.m22[1][0], u.m42[1][3]);
+}`,
+			// v3: 0..32 (2*16), m22: 32..64 (2*16), m42: 64..128 (2*32) -> 32 dwords.
+			wantDwords: 32,
+			wantSlots: map[string][]int{
+				"v3": {0, 1, 2, 4, 5, 6},
+			},
+		},
+		{
+			name: "padded_scalar_struct_array",
+			src: `
+struct Elem { @align(16) x: f32 }
+@group(1) @binding(0) var<uniform> arr: array<Elem, 4>;
+fn fragment(v: Vertex) -> vec4f { return vec4f(arr[0].x, arr[1].x, arr[2].x, arr[3].x); }`,
+			wantDwords: 16,
+			wantSlots: map[string][]int{
+				"arr": {0, 4, 8, 12},
+			},
+		},
+		{
+			name: "nested_struct_16byte_span_with_following_member",
+			src: `
+struct Inner { a: vec4f, b: f32 }
+struct U { inner: Inner, after: f32 }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return u.inner.a * (u.inner.b + u.after); }`,
+			// Inner: Span=32 (a@0..16, b@16..20), after@32..36 -> U.Span=48 (12 dwords).
+			wantDwords: 12,
+			wantSlots: map[string][]int{
+				"inner": {0, 1, 2, 3, 4},
+				"after": {8},
+			},
+		},
+		{
+			name: "nested_struct_non16_span_as_final_member",
+			src: `
+struct Inner { gain: f32, offset: vec2f, flags: u32 }
+struct U { head: vec4f, inner: Inner }
+@group(1) @binding(0) var<uniform> u: U;
+fn fragment(v: Vertex) -> vec4f { return u.head * u.inner.gain + vec4f(u.inner.offset, f32(u.inner.flags), 1.0); }`,
+			// head@0..16, inner@16..40 (Span=24), U.Span=48 (48-16=32 >= roundUp(16,24)=32) -> 12 dwords.
+			wantDwords: 12,
+			wantSlots: map[string][]int{
+				"head":  {0, 1, 2, 3},
+				"inner": {4, 6, 7, 8},
+			},
+		},
+		{
+			name: "local_and_private_small_stride_arrays_still_allowed",
+			src: `
+var<private> priv_arr: array<f32, 4>;
+fn fragment(v: Vertex) -> vec4f {
+	var loc_arr: array<vec2f, 3>;
+	priv_arr[0] = 1.0;
+	loc_arr[0] = vec2f(priv_arr[0], 0.5);
+	return vec4f(loc_arr[0], 0.0, 1.0);
+}`,
+			wantDwords: 0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			prog, err := shader.Compile([]byte(tc.src), 4)
+			if err != nil {
+				t.Fatalf("Compile failed: %v", err)
+			}
+			if prog.UniformDwordCount != tc.wantDwords {
+				t.Errorf("UniformDwordCount = %d, want %d", prog.UniformDwordCount, tc.wantDwords)
+			}
+			for name, want := range tc.wantSlots {
+				var found bool
+				for _, u := range prog.Uniforms {
+					if u.Name == name {
+						found = true
+						if !slices.Equal(u.Slots, want) {
+							t.Errorf("uniform %q slots = %v, want %v", name, u.Slots, want)
+						}
+					}
+				}
+				if !found {
+					t.Errorf("uniform %q not found in %+v", name, prog.Uniforms)
+				}
+			}
+			for _, target := range targets {
+				fs, err := prog.FragmentStage(target)
+				if err != nil {
+					t.Errorf("FragmentStage(%v): %v", target, err)
+					continue
+				}
+				if len(fs.Code) == 0 {
+					t.Errorf("FragmentStage(%v) returned empty code", target)
+				}
+				// Verify HLSL does not emit bogus inter-member _pad between 32-byte Inner and after.
+				if tc.name == "nested_struct_16byte_span_with_following_member" && target.Language == graphicsdriver.ShaderLanguageHLSL {
+					if strings.Contains(string(fs.Code), "_pad1_") {
+						t.Errorf("HLSL unexpectedly emitted inter-member _pad after 32-byte nested struct:\n%s", fs.Code)
+					}
+				}
+			}
+		})
 	}
 }

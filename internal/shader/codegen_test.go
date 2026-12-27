@@ -403,3 +403,70 @@ func TestCodegen3DAllTargets(t *testing.T) {
 		})
 	}
 }
+
+func TestHLSLConstantBufferRestrictIndexing(t *testing.T) {
+	hlslTarget := graphicsdriver.ShaderTarget{Language: graphicsdriver.ShaderLanguageHLSL, Version: 50}
+
+	t.Run("2d_user_and_internal_uniform_arrays", func(t *testing.T) {
+		prog, err := shader.CompileUser([]byte(`
+struct Uniforms {
+	colors: array<vec4f, 4>,
+	idx: i32,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+
+fn fragment(v: Vertex) -> vec4f {
+	let k = u.idx;
+	let c = u.colors[k];
+	let o = ggfx_internal.src_origins[k].xy;
+	return c + vec4f(o, 0.0, 1.0);
+}
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fs, err := prog.FragmentStage(hlslTarget)
+		if err != nil {
+			t.Fatalf("FragmentStage(HLSL): %v", err)
+		}
+		src := string(fs.Code)
+		// Both u.colors[k] (len 4 -> max index 3u) and ggfx_internal.src_origins[k] (len 4 -> max index 3u)
+		// must emit min(...) index clamping in HLSL because D3D12 Root CBVs are not hardware bounds-checked.
+		if got := strings.Count(src, "min(uint("); got < 2 {
+			t.Errorf("expected at least 2 min(uint(...)) constant-buffer index clamps in HLSL (got %d):\n%s", got, src)
+		}
+		if !strings.Contains(src, "colors[min(") {
+			t.Errorf("HLSL missing min() clamp on user uniform array indexing:\n%s", src)
+		}
+		if !strings.Contains(src, "src_origins[min(") {
+			t.Errorf("HLSL missing min() clamp on internal uniform array indexing:\n%s", src)
+		}
+	})
+
+	t.Run("3d_vertex_user_uniform_array", func(t *testing.T) {
+		prog, err := shader.CompileUser3D([]byte(`
+struct Uniforms {
+	offsets: array<vec4f, 6>,
+	idx: u32,
+}
+@group(1) @binding(0) var<uniform> u: Uniforms;
+
+fn vertex(v: Vertex3D) -> VertexOut3D {
+	let off = u.offsets[u.idx];
+	return VertexOut3D(vec4f(v.position, 1.0) + off, v.position, v.normal, v.uv, v.color, vec4f(0.0));
+}
+fn fragment(v: Fragment3D) -> vec4f { return v.color; }
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		vs, err := prog.VertexStage(hlslTarget)
+		if err != nil {
+			t.Fatalf("VertexStage(HLSL): %v", err)
+		}
+		src := string(vs.Code)
+		if !strings.Contains(src, "offsets[min(") {
+			t.Errorf("HLSL 3D vertex missing min() clamp on user uniform array indexing:\n%s", src)
+		}
+	})
+}
