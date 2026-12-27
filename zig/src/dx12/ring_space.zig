@@ -168,6 +168,10 @@ pub const Space = struct {
 
 const testing = std.testing;
 
+test {
+    _ = @import("policy.zig");
+}
+
 test "Space allocates linearly within the owned chunk and claims free chunks" {
     var s = Space.init(16 * 1024);
     const cs = s.chunkSize();

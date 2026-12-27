@@ -6,6 +6,7 @@ const win32 = @import("win32.zig");
 const d3d12 = @import("d3d12.zig");
 const dxgi = @import("dxgi.zig");
 const d3dcompiler = @import("d3dcompiler.zig");
+const policy = @import("policy.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = errors.Error;
@@ -112,6 +113,7 @@ pub const PsoKey = struct {
 
 pub const Shader = struct {
     texture_count: u32,
+    user_uniform_dwords: u32 = 0,
     user_cb_size: u32,
     flags: u32,
     /// For 2D shaders, borrowed from PipelineCache.vs_cache; for 3D shaders (`abi.shader_is_3d`),
@@ -254,6 +256,13 @@ pub const PipelineCache = struct {
             diag.print("directx: shader texture_count {d} > {d}", .{ desc.texture_count, abi.max_src_images });
             return error.InvalidArgument;
         }
+        const user_cb_size = policy.validateUserUniformDwords(desc.user_uniform_dwords) catch {
+            diag.print("directx: shader user_uniform_dwords {d} > {d}", .{
+                desc.user_uniform_dwords,
+                abi.max_user_uniform_dwords,
+            });
+            return error.InvalidArgument;
+        };
         if (desc.vertex.code == null or desc.vertex.code_len == 0) {
             diag.set("directx: vertex shader code is empty");
             return error.InvalidArgument;
@@ -325,12 +334,9 @@ pub const PipelineCache = struct {
         };
         errdefer ps_bytecode.deinit(gpa);
 
-        // Align user CB size up to 16 bytes (consistent with Go shader_windows.go).
-        const raw_user_bytes = std.math.mul(u32, desc.user_uniform_dwords, 4) catch return error.InvalidArgument;
-        const user_cb_size = if (raw_user_bytes == 0) 0 else ((raw_user_bytes + 15) & ~@as(u32, 15));
-
         return .{
             .texture_count = desc.texture_count,
+            .user_uniform_dwords = desc.user_uniform_dwords,
             .user_cb_size = user_cb_size,
             .flags = desc.flags,
             .vs_bytecode = vs_bytecode,
@@ -639,4 +645,36 @@ test "3D Shader owns and releases compiled VS bytecode on deinit" {
     try std.testing.expect(sh.is3D());
     sh.deinit(gpa, &live_pipelines);
     try std.testing.expect(sh.owned_vs == null);
+}
+
+test "B3: PipelineCache.compileShader rejects overflowing user_uniform_dwords before touching compiler" {
+    const gpa = std.testing.allocator;
+    const fake_rs: *d3d12.ID3D12RootSignature = @ptrFromInt(0x1000);
+    var cache = PipelineCache{
+        .root_signature = fake_rs,
+        .allow_dxil = false,
+    };
+    const fake_compiler: d3dcompiler.CompilerLib = undefined;
+    var diag_buf: [128]u8 = undefined;
+    var diag = Diag.init(&diag_buf, diag_buf.len);
+    const dummy = "code";
+
+    for ([_]u32{
+        abi.max_user_uniform_dwords + 1,
+        0x3FFF_FFC1,
+        0x3FFF_FFFD,
+        0x3FFF_FFFF,
+    }) |bad_dwords| {
+        const desc = abi.ShaderDesc{
+            .struct_size = @sizeOf(abi.ShaderDesc),
+            .format = @backingInt(abi.ShaderFormat.dxbc),
+            .texture_count = 1,
+            .user_uniform_dwords = bad_dwords,
+            .flags = 0,
+            .reserved = 0,
+            .vertex = .{ .code = dummy.ptr, .code_len = dummy.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+            .fragment = .{ .code = dummy.ptr, .code_len = dummy.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+        };
+        try std.testing.expectError(error.InvalidArgument, cache.compileShader(gpa, &fake_compiler, &desc, &diag));
+    }
 }
