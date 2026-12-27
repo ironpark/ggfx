@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"runtime"
 	"slices"
 	"time"
@@ -31,7 +32,10 @@ import (
 	"github.com/ironpark/ggfx/internal/recent"
 )
 
-var inputElementDescsForDX11 []_D3D11_INPUT_ELEMENT_DESC
+var (
+	inputElementDescsForDX11     []_D3D11_INPUT_ELEMENT_DESC
+	quadInputElementDescsForDX11 []_D3D11_INPUT_ELEMENT_DESC
+)
 
 func init() {
 	for i, f := range vertexAttributeFormats() {
@@ -43,6 +47,17 @@ func init() {
 			AlignedByteOffset:    _D3D11_APPEND_ALIGNED_ELEMENT,
 			InputSlotClass:       _D3D11_INPUT_PER_VERTEX_DATA,
 			InstanceDataStepRate: 0,
+		})
+	}
+	for i, f := range quadAttributeFormats() {
+		quadInputElementDescsForDX11 = append(quadInputElementDescsForDX11, _D3D11_INPUT_ELEMENT_DESC{
+			SemanticName:         vertexAttributeSemanticName,
+			SemanticIndex:        uint32(i),
+			Format:               f,
+			InputSlot:            0,
+			AlignedByteOffset:    _D3D11_APPEND_ALIGNED_ELEMENT,
+			InputSlotClass:       _D3D11_INPUT_PER_INSTANCE_DATA,
+			InstanceDataStepRate: 1,
 		})
 	}
 }
@@ -79,6 +94,10 @@ type graphics11 struct {
 	// vertexStages are the vertex shaders and input layouts the shaders share, by texture count.
 	vertexStages map[int]*vertexStage11
 
+	// quadVertexStages are the instanced-quad vertex shaders and input layouts 2D shaders share,
+	// by texture count.
+	quadVertexStages map[int]*vertexStage11
+
 	// internalConstantBuffer is the constant buffer for the internal uniform block, which every
 	// shader declares the same. internalVersion is the version of the block it holds, or 0 when
 	// unknown.
@@ -94,10 +113,20 @@ type graphics11 struct {
 	indexBuffer            *_ID3D11Buffer
 	indexBufferSizeInBytes uint32
 
-	// vertexBufferUse and indexBufferUse track the bytes the batches of recent frames sent, so that
-	// the buffers give back the room a large batch took.
-	vertexBufferUse recent.Peak
-	indexBufferUse  recent.Peak
+	quadInstanceBuffer            *_ID3D11Buffer
+	quadInstanceBufferSizeInBytes uint32
+
+	// vertexBufferUse, indexBufferUse, and quadInstanceBufferUse track the bytes recent frames
+	// sent, so that dynamic buffers give back room after a large batch.
+	vertexBufferUse       recent.Peak
+	indexBufferUse        recent.Peak
+	quadInstanceBufferUse recent.Peak
+
+	// stagingTexture is a bounded, pooled D3D11_USAGE_STAGING texture reused across ReadPixels.
+	stagingTexture  *_ID3D11Texture2D
+	stagingW        int
+	stagingH        int
+	stagingBytesUse recent.Peak
 
 	rasterizerState    *_ID3D11RasterizerState
 	rasterizerStates   map[rasterizerStateKey11]*_ID3D11RasterizerState
@@ -113,14 +142,15 @@ type graphics11 struct {
 }
 
 var (
-	_ graphicsdriver.Graphics         = (*graphics11)(nil)
-	_ graphicsdriver.MainThreadRunner = (*graphics11)(nil)
+	_ graphicsdriver.Graphics            = (*graphics11)(nil)
+	_ graphicsdriver.MainThreadRunner    = (*graphics11)(nil)
+	_ graphicsdriver.InstancedQuadDrawer = (*graphics11)(nil)
 )
 
 // drawState11 is the pipeline state the last draw bound, so that a draw sets only what changed, as
 // the Metal driver's rceState does. The device context holds a reference to each bound object, so a
 // pointer here cannot be reused by a new object while it is bound. The zero value means nothing is
-// known; a path that binds or unbinds state behind DrawTriangles' back must reset it.
+// known; a path that binds or unbinds state behind DrawTriangles/DrawQuads' back must reset it.
 type drawState11 struct {
 	bound bool
 
@@ -130,10 +160,15 @@ type drawState11 struct {
 	dsv            *_ID3D11DepthStencilView
 	srvs           [graphics.ShaderSrcImageCount]*_ID3D11ShaderResourceView
 
+	vertexBuffer      *_ID3D11Buffer
+	vertexStride      uint32
+	indexBuffer       *_ID3D11Buffer
 	vertexShader      *_ID3D11VertexShader
 	inputLayout       *_ID3D11InputLayout
 	pixelShader       *_ID3D11PixelShader
-	constantBuffers   [2]*_ID3D11Buffer
+	internalCB        *_ID3D11Buffer
+	psUserCB          *_ID3D11Buffer
+	vsUserCB          *_ID3D11Buffer
 	blendState        *_ID3D11BlendState
 	rasterizerState   *_ID3D11RasterizerState
 	depthStencilState *_ID3D11DepthStencilState
@@ -277,6 +312,7 @@ func (g *graphics11) Capabilities() graphicsdriver.DriverCapabilities {
 		NeedsClearingScreen:     g.NeedsClearingScreen(),
 		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
 		Supports3D:              true,
+		SupportsInstancedQuads:  true,
 	}
 }
 
@@ -349,8 +385,15 @@ func (g *graphics11) Trim() error {
 		g.indexBuffer = nil
 		g.indexBufferSizeInBytes = 0
 	}
+	if g.quadInstanceBuffer != nil {
+		g.quadInstanceBuffer.Release()
+		g.quadInstanceBuffer = nil
+		g.quadInstanceBufferSizeInBytes = 0
+	}
+	g.releaseStagingTexture()
 	g.vertexBufferUse = recent.Peak{}
 	g.indexBufferUse = recent.Peak{}
+	g.quadInstanceBufferUse = recent.Peak{}
 	g.state = drawState11{}
 	if g.deviceContext != nil {
 		g.deviceContext.Flush()
@@ -397,6 +440,12 @@ func (g *graphics11) Close() error {
 		g.indexBuffer = nil
 		g.indexBufferSizeInBytes = 0
 	}
+	if g.quadInstanceBuffer != nil {
+		g.quadInstanceBuffer.Release()
+		g.quadInstanceBuffer = nil
+		g.quadInstanceBufferSizeInBytes = 0
+	}
+	g.releaseStagingTexture()
 	if g.internalConstantBuffer != nil {
 		g.internalConstantBuffer.Release()
 		g.internalConstantBuffer = nil
@@ -422,6 +471,18 @@ func (g *graphics11) Close() error {
 		delete(g.vertexStages, k)
 	}
 	g.vertexStages = nil
+	for k, vs := range g.quadVertexStages {
+		if vs != nil {
+			if vs.vertexShader != nil {
+				vs.vertexShader.Release()
+			}
+			if vs.inputLayout != nil {
+				vs.inputLayout.Release()
+			}
+		}
+		delete(g.quadVertexStages, k)
+	}
+	g.quadVertexStages = nil
 	if g.rasterizerState != nil {
 		g.rasterizerState.Release()
 		g.rasterizerState = nil
@@ -539,6 +600,9 @@ func (g *graphics11) SetMainThreadRunner(f func(func())) {
 }
 
 func (g *graphics11) End(mode graphicsdriver.FlushMode) (ferr error) {
+	if mode != graphicsdriver.FlushModeIntermediate {
+		g.trimStagingTexture()
+	}
 	if mode != graphicsdriver.FlushModePresent {
 		return nil
 	}
@@ -642,8 +706,13 @@ func (g *graphics11) SetVertices(vertices []float32, indices []uint32) error {
 	// The buffers are mapped with WRITE_DISCARD, so replacing one does not wait for the GPU.
 	if size := uint32(g.vertexBufferUse.Capacity(int(g.vertexBufferSizeInBytes), len(vertices)*int(unsafe.Sizeof(float32(0))), graphicsdriver.MinVertexBufferBytes)); g.vertexBuffer == nil || g.vertexBufferSizeInBytes != size {
 		if g.vertexBuffer != nil {
+			if g.state.vertexBuffer == g.vertexBuffer {
+				g.state.vertexBuffer = nil
+				g.state.vertexStride = 0
+			}
 			g.vertexBuffer.Release()
 			g.vertexBuffer = nil
+			g.vertexBufferSizeInBytes = 0
 		}
 		b, err := g.device.CreateBuffer(&_D3D11_BUFFER_DESC{
 			ByteWidth:      size,
@@ -656,13 +725,15 @@ func (g *graphics11) SetVertices(vertices []float32, indices []uint32) error {
 		}
 		g.vertexBuffer = b
 		g.vertexBufferSizeInBytes = size
-		g.deviceContext.IASetVertexBuffers(0, []*_ID3D11Buffer{g.vertexBuffer},
-			[]uint32{graphics.VertexFloatCount * uint32(unsafe.Sizeof(float32(0)))}, []uint32{0})
 	}
 	if size := uint32(g.indexBufferUse.Capacity(int(g.indexBufferSizeInBytes), len(indices)*int(unsafe.Sizeof(uint32(0))), graphicsdriver.MinVertexBufferBytes)); g.indexBuffer == nil || g.indexBufferSizeInBytes != size {
 		if g.indexBuffer != nil {
+			if g.state.indexBuffer == g.indexBuffer {
+				g.state.indexBuffer = nil
+			}
 			g.indexBuffer.Release()
 			g.indexBuffer = nil
+			g.indexBufferSizeInBytes = 0
 		}
 		b, err := g.device.CreateBuffer(&_D3D11_BUFFER_DESC{
 			ByteWidth:      size,
@@ -675,7 +746,6 @@ func (g *graphics11) SetVertices(vertices []float32, indices []uint32) error {
 		}
 		g.indexBuffer = b
 		g.indexBufferSizeInBytes = size
-		g.deviceContext.IASetIndexBuffer(g.indexBuffer, _DXGI_FORMAT_R32_UINT, 0)
 	}
 
 	// Copy the vertices data.
@@ -699,6 +769,122 @@ func (g *graphics11) SetVertices(vertices []float32, indices []uint32) error {
 	}
 
 	return nil
+}
+
+// SetQuadInstances implements graphicsdriver.InstancedQuadDrawer.
+func (g *graphics11) SetQuadInstances(quads []graphics.QuadInstance) error {
+	if len(quads) == 0 {
+		return nil
+	}
+	byteLen := uint64(len(quads)) * graphics.QuadInstanceBytes
+	if byteLen > math.MaxUint32 || byteLen > uint64(math.MaxInt) {
+		return fmt.Errorf("directx: SetQuadInstances byte length %d exceeds limit", byteLen)
+	}
+	capBytes := g.quadInstanceBufferUse.Capacity(int(g.quadInstanceBufferSizeInBytes), int(byteLen), graphicsdriver.MinVertexBufferBytes)
+	var size uint32
+	if uint64(capBytes) > math.MaxUint32 {
+		size = math.MaxUint32
+	} else {
+		size = uint32(capBytes)
+	}
+	if g.quadInstanceBuffer == nil || g.quadInstanceBufferSizeInBytes != size {
+		if g.quadInstanceBuffer != nil {
+			if g.state.vertexBuffer == g.quadInstanceBuffer {
+				g.state.vertexBuffer = nil
+				g.state.vertexStride = 0
+			}
+			g.quadInstanceBuffer.Release()
+			g.quadInstanceBuffer = nil
+			g.quadInstanceBufferSizeInBytes = 0
+		}
+		b, err := g.device.CreateBuffer(&_D3D11_BUFFER_DESC{
+			ByteWidth:      size,
+			Usage:          _D3D11_USAGE_DYNAMIC,
+			BindFlags:      uint32(_D3D11_BIND_VERTEX_BUFFER),
+			CPUAccessFlags: uint32(_D3D11_CPU_ACCESS_WRITE),
+		}, nil)
+		if err != nil {
+			return err
+		}
+		g.quadInstanceBuffer = b
+		g.quadInstanceBufferSizeInBytes = size
+	}
+
+	var mapped _D3D11_MAPPED_SUBRESOURCE
+	if err := g.deviceContext.Map(unsafe.Pointer(g.quadInstanceBuffer), 0, _D3D11_MAP_WRITE_DISCARD, 0, &mapped); err != nil {
+		return err
+	}
+	copy(unsafe.Slice((*graphics.QuadInstance)(mapped.pData), len(quads)), quads)
+	g.deviceContext.Unmap(unsafe.Pointer(g.quadInstanceBuffer), 0)
+	return nil
+}
+
+func (g *graphics11) createStagingTexture(w, h int) (*_ID3D11Texture2D, error) {
+	return g.device.CreateTexture2D(&_D3D11_TEXTURE2D_DESC{
+		Width:     uint32(w),
+		Height:    uint32(h),
+		MipLevels: 1,
+		ArraySize: 1,
+		Format:    _DXGI_FORMAT_R8G8B8A8_UNORM,
+		SampleDesc: _DXGI_SAMPLE_DESC{
+			Count:   1,
+			Quality: 0,
+		},
+		Usage:          _D3D11_USAGE_STAGING,
+		BindFlags:      0,
+		CPUAccessFlags: uint32(_D3D11_CPU_ACCESS_READ),
+		MiscFlags:      0,
+	}, nil)
+}
+
+// acquireStagingTexture returns a D3D11_USAGE_STAGING texture of at least w x h RGBA8 pixels for
+// ReadPixels. When oneOff is true, the caller owns the returned texture and must Release it.
+func (g *graphics11) acquireStagingTexture(w, h int) (tex *_ID3D11Texture2D, oneOff bool, err error) {
+	targetW, targetH, poolable := stagingDimensions(g.stagingW, g.stagingH, w, h)
+	if !poolable {
+		tex, err = g.createStagingTexture(w, h)
+		if err != nil {
+			return nil, false, err
+		}
+		return tex, true, nil
+	}
+	g.stagingBytesUse.ObserveNow(w * h * 4)
+	if g.stagingTexture != nil && g.stagingW == targetW && g.stagingH == targetH {
+		return g.stagingTexture, false, nil
+	}
+	if g.stagingTexture != nil {
+		g.stagingTexture.Release()
+		g.stagingTexture = nil
+		g.stagingW = 0
+		g.stagingH = 0
+	}
+	tex, err = g.createStagingTexture(targetW, targetH)
+	if err != nil {
+		return nil, false, err
+	}
+	g.stagingTexture = tex
+	g.stagingW = targetW
+	g.stagingH = targetH
+	return tex, false, nil
+}
+
+func (g *graphics11) releaseStagingTexture() {
+	if g.stagingTexture != nil {
+		g.stagingTexture.Release()
+		g.stagingTexture = nil
+	}
+	g.stagingW = 0
+	g.stagingH = 0
+	g.stagingBytesUse = recent.Peak{}
+}
+
+func (g *graphics11) trimStagingTexture() {
+	if g.stagingTexture == nil {
+		return
+	}
+	if shouldTrimStaging(g.stagingW, g.stagingH, &g.stagingBytesUse) {
+		g.releaseStagingTexture()
+	}
 }
 
 // SupportsPixelFormat reports only PixelFormatRGBA8: Direct3D 11 cannot swizzle a texture's
@@ -862,6 +1048,7 @@ func (g *graphics11) NewShader(desc *graphicsdriver.ShaderDescriptor) (_ graphic
 
 	s := &shader11{
 		graphics:               g,
+		textureCount:           desc.TextureCount,
 		userConstantBufferSize: userConstantBufferSize(desc),
 		pixelShaderBlob:        psh,
 		is3D:                   desc.Is3D,
@@ -881,8 +1068,21 @@ func (g *graphics11) ClipSpaceDepthZeroToOne() bool {
 	return true
 }
 
-func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
-	dst := dstImage.(*image11)
+// prepareDraw binds all pipeline state, render targets, shader resources, constant buffers, and IA
+// buffers for a DrawTriangles or DrawQuads call, uploading changed uniform blocks.
+func (g *graphics11) prepareDraw(
+	dst *image11,
+	srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image,
+	shader *shader11,
+	vs *vertexStage11,
+	vb *_ID3D11Buffer,
+	vbStride uint32,
+	ib *_ID3D11Buffer,
+	blend graphicsdriver.Blend,
+	renderState graphicsdriver.RenderState,
+	uniforms []uint32,
+	versions graphicsdriver.UniformVersions,
+) error {
 	if dst.surface != nil {
 		if err := g.beginSurfaceDraw(dst.surface); err != nil {
 			return err
@@ -907,7 +1107,6 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 		return err
 	}
 
-	shader := shaderImpl.(*shader11)
 	ps, err := shader.ensurePixelShader()
 	if err != nil {
 		return err
@@ -979,7 +1178,17 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 		st.viewportWidth, st.viewportHeight = w, h
 	}
 
-	if vs := shader.vertexStage; !known || st.vertexShader != vs.vertexShader || st.inputLayout != vs.inputLayout {
+	if vb != nil && (!known || st.vertexBuffer != vb || st.vertexStride != vbStride) {
+		ctx.IASetVertexBuffers(0, []*_ID3D11Buffer{vb}, []uint32{vbStride}, []uint32{0})
+		st.vertexBuffer = vb
+		st.vertexStride = vbStride
+	}
+	if ib != nil && (!known || st.indexBuffer != ib) {
+		ctx.IASetIndexBuffer(ib, _DXGI_FORMAT_R32_UINT, 0)
+		st.indexBuffer = ib
+	}
+
+	if !known || st.vertexShader != vs.vertexShader || st.inputLayout != vs.inputLayout {
 		ctx.VSSetShader(vs.vertexShader, nil)
 		ctx.IASetInputLayout(vs.inputLayout)
 		st.vertexShader = vs.vertexShader
@@ -990,15 +1199,25 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 		st.pixelShader = ps
 	}
 
-	// A shader without a user uniform block leaves slot 1 as it was; it does not read it.
-	if cbs := [2]*_ID3D11Buffer{g.internalConstantBuffer, userCB}; !known || st.constantBuffers != cbs {
-		n := 1
-		if userCB != nil {
-			n = 2
+	// Track slot 0 (internal CB) and slot 1 (user CB for PS and 3D VS) independently so alternating
+	// between built-in shaders (userCB == nil) and custom shaders does not rebind unchanged slots.
+	if !known || st.internalCB != g.internalConstantBuffer {
+		cbs := [1]*_ID3D11Buffer{g.internalConstantBuffer}
+		ctx.VSSetConstantBuffers(0, cbs[:])
+		ctx.PSSetConstantBuffers(0, cbs[:])
+		st.internalCB = g.internalConstantBuffer
+	}
+	if userCB != nil {
+		if !known || st.psUserCB != userCB {
+			cbs := [1]*_ID3D11Buffer{userCB}
+			ctx.PSSetConstantBuffers(1, cbs[:])
+			st.psUserCB = userCB
 		}
-		ctx.VSSetConstantBuffers(0, cbs[:n])
-		ctx.PSSetConstantBuffers(0, cbs[:n])
-		st.constantBuffers = cbs
+		if shader.is3D && (!known || st.vsUserCB != userCB) {
+			cbs := [1]*_ID3D11Buffer{userCB}
+			ctx.VSSetConstantBuffers(1, cbs[:])
+			st.vsUserCB = userCB
+		}
 	}
 
 	if !known || st.blendState != bs {
@@ -1029,6 +1248,19 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 		}
 	}
 
+	return nil
+}
+
+func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	dst := dstImage.(*image11)
+	shader := shaderImpl.(*shader11)
+	const vertexStride = graphics.VertexFloatCount * uint32(unsafe.Sizeof(float32(0)))
+	if err := g.prepareDraw(dst, srcImages, shader, shader.vertexStage, g.vertexBuffer, vertexStride, g.indexBuffer, blend, renderState, uniforms, versions); err != nil {
+		return err
+	}
+
+	st := &g.state
+	ctx := g.deviceContext
 	for _, dstRegion := range dstRegions {
 		r := _D3D11_RECT{
 			left:   int32(dstRegion.Region.Min.X),
@@ -1041,8 +1273,64 @@ func (g *graphics11) DrawTriangles(dstImage graphicsdriver.Image, srcImages [gra
 			st.scissor = r
 			st.scissorValid = true
 		}
-		g.deviceContext.DrawIndexed(uint32(dstRegion.IndexCount), uint32(indexOffset), 0)
+		ctx.DrawIndexed(uint32(dstRegion.IndexCount), uint32(indexOffset), 0)
 		indexOffset += dstRegion.IndexCount
+	}
+
+	return nil
+}
+
+// DrawQuads implements graphicsdriver.InstancedQuadDrawer.
+func (g *graphics11) DrawQuads(dstImage graphicsdriver.Image, srcImages [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.QuadDstRegion, quadOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	shader := shaderImpl.(*shader11)
+	if shader.is3D {
+		return errors.New("directx: DrawQuads does not support 3D shaders")
+	}
+	if quadOffset < 0 {
+		return fmt.Errorf("directx: negative quad offset %d", quadOffset)
+	}
+	hasQuads := false
+	for _, r := range dstRegions {
+		if r.QuadCount > 0 {
+			hasQuads = true
+			break
+		}
+	}
+	if !hasQuads {
+		return nil
+	}
+	if g.quadInstanceBuffer == nil {
+		return errors.New("directx: DrawQuads called without quad instance buffer")
+	}
+	vs, err := g.quadVertexStage(shader.textureCount)
+	if err != nil {
+		return err
+	}
+
+	dst := dstImage.(*image11)
+	if err := g.prepareDraw(dst, srcImages, shader, vs, g.quadInstanceBuffer, graphics.QuadInstanceBytes, nil, blend, graphicsdriver.RenderState{}, uniforms, versions); err != nil {
+		return err
+	}
+
+	st := &g.state
+	ctx := g.deviceContext
+	for _, dstRegion := range dstRegions {
+		if dstRegion.QuadCount <= 0 {
+			continue
+		}
+		r := _D3D11_RECT{
+			left:   int32(dstRegion.Region.Min.X),
+			top:    int32(dstRegion.Region.Min.Y),
+			right:  int32(dstRegion.Region.Max.X),
+			bottom: int32(dstRegion.Region.Max.Y),
+		}
+		if !st.scissorValid || st.scissor != r {
+			ctx.RSSetScissorRects([]_D3D11_RECT{r})
+			st.scissor = r
+			st.scissorValid = true
+		}
+		ctx.DrawInstanced(6, uint32(dstRegion.QuadCount), 0, uint32(quadOffset))
+		quadOffset += dstRegion.QuadCount
 	}
 
 	return nil

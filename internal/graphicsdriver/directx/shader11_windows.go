@@ -29,6 +29,7 @@ type vertexStage11 struct {
 
 type shader11 struct {
 	graphics               *graphics11
+	textureCount           int
 	userConstantBufferSize uint32
 	pixelShaderBlob        *_ID3DBlob
 	is3D                   bool
@@ -166,6 +167,42 @@ func (g *graphics11) vertexStage(desc *graphicsdriver.ShaderDescriptor) (_ *vert
 		g.vertexStages = map[int]*vertexStage11{}
 	}
 	g.vertexStages[desc.TextureCount] = v
+	return v, nil
+}
+
+// quadVertexStage returns the instanced-quad vertex shader and input layout shared by 2D shaders
+// with textureCount source textures.
+func (g *graphics11) quadVertexStage(textureCount int) (_ *vertexStage11, ferr error) {
+	if v, ok := g.quadVertexStages[textureCount]; ok {
+		return v, nil
+	}
+
+	blob, err := quadVertexShaderBlob(textureCount)
+	if err != nil {
+		return nil, err
+	}
+	vs, err := g.device.CreateVertexShader(blob.GetBufferPointer(), blob.GetBufferSize(), nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if ferr != nil {
+			vs.Release()
+		}
+	}()
+	il, err := g.device.CreateInputLayout(quadInputElementDescsForDX11, blob.GetBufferPointer(), blob.GetBufferSize())
+	if err != nil {
+		return nil, err
+	}
+
+	v := &vertexStage11{
+		vertexShader: vs,
+		inputLayout:  il,
+	}
+	if g.quadVertexStages == nil {
+		g.quadVertexStages = map[int]*vertexStage11{}
+	}
+	g.quadVertexStages[textureCount] = v
 	return v, nil
 }
 
