@@ -47,6 +47,8 @@ type atlas struct {
 
 	// allocations counts the atlas images allocated, for testing.
 	allocations int
+	// skipClear skips GPU clears on reused images for layout-only tests (NewStencilAtlas).
+	skipClear bool
 	// bytes is the size in bytes of the kept atlas images.
 	bytes atomic.Int64
 }
@@ -278,12 +280,14 @@ func (a *atlas) ensureImages(now int64, count int, limit int) {
 			case cur.X*cur.Y > recent.ShrinkFactor*want.X*want.Y:
 				// Far larger than the recent fills needed.
 			default:
-				// Clear only what this batch's buffers take: no draw reads past them, and an
-				// image kept large after a large fill would otherwise be cleared whole for
-				// every small one.
-				sub := img.RecyclableSubImage(image.Rectangle{Max: s})
-				clearStencilImage(sub)
-				sub.Recycle()
+				if !a.skipClear {
+					// Clear only what this batch's buffers take: no draw reads past them, and an
+					// image kept large after a large fill would otherwise be cleared whole for
+					// every small one.
+					sub := img.RecyclableSubImage(image.Rectangle{Max: s})
+					clearStencilImage(sub)
+					sub.Recycle()
+				}
 				continue
 			}
 			img.Deallocate()

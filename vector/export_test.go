@@ -263,7 +263,7 @@ type StencilAtlas struct {
 }
 
 func NewStencilAtlas() *StencilAtlas {
-	return &StencilAtlas{}
+	return &StencilAtlas{a: atlas{skipClear: true}}
 }
 
 // Advance makes n frames go by.

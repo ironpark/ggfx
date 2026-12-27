@@ -15,7 +15,10 @@
 package atlas
 
 import (
+	"runtime"
+	"runtime/debug"
 	"slices"
+	"time"
 
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
@@ -282,13 +285,26 @@ func QuadIndicesStatsForTesting() (capLen, maxCount int) {
 // exercise atlas.Trim / compactPages deterministically without interference from backends left
 // behind by earlier tests. Call the returned restore function after deallocating test images.
 func IsolateBackendsForTesting() (restore func()) {
+	// Drain due GC cleanups and flush any already-queued deferred deallocations while their
+	// backends are still in theBackends, and pause automatic GC until theBackends is restored so
+	// no cleanup for a set-aside backend can fire mid-test.
+	gcPercent := debug.SetGCPercent(-1)
+	collected := make(chan struct{})
+	runtime.AddCleanup(new([]byte), func(ch chan struct{}) { close(ch) }, collected)
+	runtime.GC()
+	<-collected
+	time.Sleep(time.Millisecond)
+
 	backendsM.Lock()
+	flushDeferred()
 	saved := theBackends
 	theBackends = nil
 	backendsM.Unlock()
 	return func() {
 		backendsM.Lock()
+		flushDeferred()
 		theBackends = append(saved, theBackends...)
 		backendsM.Unlock()
+		debug.SetGCPercent(gcPercent)
 	}
 }
