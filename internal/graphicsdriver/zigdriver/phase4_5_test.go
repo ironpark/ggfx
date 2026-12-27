@@ -536,20 +536,34 @@ func TestSubmitWouldWaitRealDriver(t *testing.T) {
 		if err := g.Begin(); err != nil {
 			t.Fatal(err)
 		}
-		for range writes {
-			if err := img.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: pix, Region: image.Rect(0, 0, size, size)}}); err != nil {
+		// Batch up to 3 writes (192 MiB < 256 MiB max shared arena) per WritePixels call so
+		// End(FlushModeEndFrame) submits the entire upload in one vkQueueSubmit rather than
+		// flushing 64 MiB chunks one at a time via intermediate submits.
+		for rem := writes; rem > 0; {
+			n := min(rem, 3)
+			args := make([]graphicsdriver.PixelsArgs, n)
+			for i := range args {
+				args[i] = graphicsdriver.PixelsArgs{Pixels: pix, Region: image.Rect(0, 0, size, size)}
+			}
+			if err := img.WritePixels(args); err != nil {
 				t.Fatal(err)
 			}
+			rem -= n
 		}
 		if err := g.End(graphicsdriver.FlushModeEndFrame); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	// The GPU may finish the first frame while the second, empty one is made: try several times.
+	// The GPU may finish the first frame while the second, empty one is made: try several times,
+	// scaling up upload volume on Vulkan if early attempts finish before SubmitWouldWait polls.
 	waited := false
-	for range 10 {
-		frame(4)
+	for attempt := range 10 {
+		writes := 3
+		if g.Caps().Backend == BackendVulkan && attempt >= 3 {
+			writes = 6
+		}
+		frame(writes)
 		frame(0)
 		waited = waited || g.SubmitWouldWait()
 		for deadline := time.Now().Add(10 * time.Second); g.SubmitWouldWait(); time.Sleep(time.Millisecond) {
