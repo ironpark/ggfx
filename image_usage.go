@@ -49,12 +49,22 @@ func (i *Image) clearPending() {
 	i.setPending(nil)
 }
 
+// flushSkipper lets a pending work implementation bypass flushing for its own internal draw target
+// (for example, a private recyclable sub-image used while flushing cover draws) while keeping the
+// pending slot occupied so concurrent uses on other goroutines wait for the flush to finish.
+type flushSkipper interface {
+	SkipFlushPending(img *Image) bool
+}
+
 // flushPending runs the image's pending work, if any, before a use. The work empties the slot
 // itself, under its own lock, so that a use racing with it on another goroutine waits for it
 // rather than skipping it.
 func (i *Image) flushPending() {
-	i = originalImage(i)
-	if p := i.pendingWork(); p != nil {
-		p.FlushPending(i)
+	orig := originalImage(i)
+	if p := orig.pendingWork(); p != nil {
+		if s, ok := p.(flushSkipper); ok && s.SkipFlushPending(i) {
+			return
+		}
+		p.FlushPending(orig)
 	}
 }

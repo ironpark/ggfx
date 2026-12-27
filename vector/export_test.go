@@ -169,6 +169,20 @@ func DrawCallCount() int {
 	return theDrawCallCountForTesting
 }
 
+// StrokeTessellationCount returns the number of AddStroke tessellations fillPaths has executed.
+func StrokeTessellationCount() int {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return theStrokeTessellationCountForTesting
+}
+
+// StencilAtlasRegionsCap returns the current backing capacity of theAtlas.atlasRegions.
+func StencilAtlasRegionsCap() int {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return cap(theAtlas.atlasRegions)
+}
+
 // AtlasRegion is a path's region in the stencil atlas.
 type AtlasRegion struct {
 	ImageIndex int
@@ -182,7 +196,7 @@ type AtlasRegion struct {
 // setPaths lays out paths in the atlas at time now, in frames, and returns whether each path lies
 // in its rendering bounds, and the bounds.
 func (a *atlas) setPaths(now int64, dstBounds image.Rectangle, paths []*Path, bounds []image.Rectangle, antialias bool) (rbs []image.Rectangle, contained []bool) {
-	rbs, contained = setRenderingBounds(nil, nil, dstBounds, paths, bounds)
+	_, rbs, contained = setRenderingBounds(nil, nil, nil, dstBounds, paths, bounds)
 	var aa []bool
 	if antialias {
 		aa = make([]bool, len(paths))
@@ -201,11 +215,11 @@ func AtlasRegions(dstBounds image.Rectangle, paths []*Path, bounds []image.Recta
 	_, contained := a.setPaths(0, dstBounds, paths, bounds, antialias)
 	defer a.dispose()
 	regions := make([]AtlasRegion, len(paths))
-	for i := range paths {
-		ar := a.atlasRegions[a.pathIndexToAtlasRegionIndex[i]]
+	for _, ar := range a.atlasRegions {
 		if ar.imageBounds.Empty() {
 			continue
 		}
+		i := ar.pathIndex
 		r := AtlasRegion{
 			ImageIndex: ar.imageIndex,
 			Region:     ar.imageBounds,
@@ -356,6 +370,14 @@ func ScratchCapsForTesting() (vertices, indices, renderingBounds, contained, uti
 	utilIndices = cap(theCachedIndicesForUtil)
 	theCacheForUtilM.Unlock()
 	return
+}
+
+// StrokeScratchCapsForTesting returns the retained capacities of the deferred stroke scratch paths.
+func StrokeScratchCapsForTesting() (scratchSubPaths, scratchOpsBuf, normSubPaths, normOpsBuf int) {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return cap(theStrokeScratchPath.subPaths), cap(theStrokeScratchPath.opsBuf),
+		cap(theStrokeNormScratchPath.subPaths), cap(theStrokeNormScratchPath.opsBuf)
 }
 
 // StencilCacheKeyCap returns the current capacity of the stencil cache's scratch key buffer.

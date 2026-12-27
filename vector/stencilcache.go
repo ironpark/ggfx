@@ -80,11 +80,19 @@ var disableStencilCacheForTesting bool
 // are, which must change no texel.
 var redrawStencilCacheForTesting bool
 
+const (
+	stencilKeyKindFill   uint32 = 0
+	stencilKeyKindStroke uint32 = 1
+)
+
 type stencilEntry struct {
 	key    []uint32
 	hash   uint64
 	page   *stencilPage
 	region image.Rectangle
+	// relBounds is the unclipped stroked path bounds relative to the source path's Bounds().Min,
+	// populated for deferred stroke cache entries.
+	relBounds image.Rectangle
 	// next is the next entry with the same hash.
 	next *stencilEntry
 }
@@ -175,75 +183,87 @@ func stencilBuffer(region image.Rectangle, antialias bool, k int) image.Rectangl
 	return region
 }
 
-// place places the paths of a flush at time now, in frames, whose rendering bounds are rbs. A path
-// already cached gets its buffers, a new one a region to draw them in, and a path the cache cannot
-// hold is marked transient.
-func (c *stencilCache) place(now int64, paths []*Path, rbs []image.Rectangle, antialias []bool, slots []stencilSlot) {
+func (c *stencilCache) beginPlace(now int64) {
 	c.flush++
 	c.pinnedBytes = 0
 	c.removeLost()
 	c.expire(now)
-	limit := maxStencilImageSize()
-	maxRegionSize := min(stencilMaxRegionSize, limit)
-	var maxKeyLen int
-	for i, p := range paths {
-		if slots[i].tiled {
-			continue
-		}
-		rb := rbs[i]
-		if rb.Empty() {
-			continue
-		}
-		aa := antialias[i]
-		s := rb.Size()
-		if aa {
-			s.X *= 2
-		}
-		slot := &slots[i]
-		if s.X > maxRegionSize || s.Y > maxRegionSize || pageBytes(s) > stencilMaxRegionBytes {
-			slot.transient = true
-			continue
-		}
-		var h uint64
-		c.key, h = appendStencilKey(c.key[:0], p, rb, aa)
-		if len(c.key) > maxKeyLen {
-			maxKeyLen = len(c.key)
-		}
-		e := c.lookup(h, c.key)
-		if e == nil {
-			if !c.admit(h, now) {
-				slot.transient = true
-				continue
-			}
-			if e = c.alloc(now, s); e == nil {
-				slot.transient = true
-				continue
-			}
-			e.key = append(e.key[:0], c.key...)
-			e.hash = h
-			if c.entries == nil {
-				c.entries = map[uint64]*stencilEntry{}
-			}
-			e.next = c.entries[h]
-			c.entries[h] = e
-			slot.draw = true
-		} else if redrawStencilCacheForTesting && !slices.ContainsFunc(slots[:i], func(s stencilSlot) bool {
-			// A path placed before in this flush has the buffers drawn or kept already.
-			return s.img == e.page.img && s.region == e.region
-		}) {
-			sub := e.page.img.RecyclableSubImage(e.region)
-			clearStencilImage(sub)
-			sub.Recycle()
-			slot.draw = true
-		}
-		// A page used by this flush is never evicted by it.
-		c.pinPage(e.page, now)
-		slot.img, slot.region = e.page.img, e.region
-	}
+}
+
+func (c *stencilCache) endPlace(maxKeyLen int) {
 	if maxKeyLen > 0 {
 		c.keyPeak.Observe(maxKeyLen)
 	}
 	c.oversizedKey.Store(cap(c.key) > maxRetainedStencilKeyCap)
+}
+
+func (c *stencilCache) insert(e *stencilEntry) {
+	if c.entries == nil {
+		c.entries = map[uint64]*stencilEntry{}
+	}
+	e.next = c.entries[e.hash]
+	c.entries[e.hash] = e
+}
+
+func (c *stencilCache) placeOne(now int64, i int, p *Path, rb image.Rectangle, aa bool, maxRegionSize int, slots []stencilSlot) int {
+	if slots[i].tiled || rb.Empty() {
+		return 0
+	}
+	s := rb.Size()
+	if aa {
+		s.X *= 2
+	}
+	slot := &slots[i]
+	if s.X > maxRegionSize || s.Y > maxRegionSize || pageBytes(s) > stencilMaxRegionBytes {
+		slot.transient = true
+		return 0
+	}
+	var h uint64
+	c.key, h = appendStencilKey(c.key[:0], p, rb, aa)
+	keyLen := len(c.key)
+	e := c.lookup(h, c.key)
+	if e == nil {
+		if !c.admit(h, now) {
+			slot.transient = true
+			return keyLen
+		}
+		if e = c.alloc(now, s); e == nil {
+			slot.transient = true
+			return keyLen
+		}
+		e.key = append(e.key[:0], c.key...)
+		e.hash = h
+		c.insert(e)
+		slot.draw = true
+	} else if redrawStencilCacheForTesting && !slices.ContainsFunc(slots[:i], func(s stencilSlot) bool {
+		// A path placed before in this flush has the buffers drawn or kept already.
+		return s.img == e.page.img && s.region == e.region
+	}) {
+		sub := e.page.img.RecyclableSubImage(e.region)
+		clearStencilImage(sub)
+		sub.Recycle()
+		slot.draw = true
+	}
+	// A page used by this flush is never evicted by it.
+	c.pinPage(e.page, now)
+	slot.img, slot.region = e.page.img, e.region
+	return keyLen
+}
+
+// place places the paths of a flush at time now, in frames, whose rendering bounds are rbs. A path
+// already cached gets its buffers, a new one a region to draw them in, and a path the cache cannot
+// hold is marked transient.
+func (c *stencilCache) place(now int64, paths []*Path, rbs []image.Rectangle, antialias []bool, slots []stencilSlot) {
+	c.beginPlace(now)
+	limit := maxStencilImageSize()
+	maxRegionSize := min(stencilMaxRegionSize, limit)
+	var maxKeyLen int
+	for i, p := range paths {
+		if keyLen := c.placeOne(now, i, p, rbs[i], antialias[i], maxRegionSize, slots); keyLen > maxKeyLen {
+			maxKeyLen = keyLen
+		}
+	}
+	c.endPlace(maxKeyLen)
 }
 
 func (c *stencilCache) pinPage(pg *stencilPage, now int64) {
@@ -309,6 +329,9 @@ func minNewPageSize(s image.Point, limit int) image.Point {
 // only the pages this flush uses could make room.
 func (c *stencilCache) alloc(now int64, s image.Point) *stencilEntry {
 	for _, pg := range c.pages {
+		if pg.size.X > stencilPageMaxSize || pg.size.Y > stencilPageMaxSize {
+			continue
+		}
 		if r, ok := pg.alloc(s); ok {
 			return c.newEntry(pg, r)
 		}
@@ -432,6 +455,7 @@ func (c *stencilCache) evict(pg *stencilPage) {
 		c.unlink(e)
 		e.page = nil
 		e.next = nil
+		e.relBounds = image.Rectangle{}
 		if cap(e.key) > maxRetainedStencilKeyCap {
 			e.key = nil
 		} else {
@@ -593,13 +617,13 @@ func appendStencilKey(key []uint32, p *Path, rb image.Rectangle, antialias bool)
 	if antialias {
 		aa = 1
 	}
-	key = append(key, uint32(rb.Dx()), uint32(rb.Dy()), aa)
-	h := (uint64(rb.Dx())<<32 | uint64(rb.Dy())) * prime
-	h = (h ^ uint64(aa)) * prime
+	key = append(key, stencilKeyKindFill, uint32(rb.Dx()), uint32(rb.Dy()), aa)
+	h := (uint64(stencilKeyKindFill)<<32 | uint64(aa)) * prime
+	h = (h ^ (uint64(rb.Dx())<<32 | uint64(rb.Dy()))) * prime
 	ox, oy := float32(rb.Min.X), float32(rb.Min.Y)
 	for i := range p.subPaths {
 		subPath := &p.subPaths[i]
-		if !subPath.isValid() {
+		if !subPath.isValid() || len(subPath.ops) == 0 {
 			continue
 		}
 		x, y := math.Float32bits(subPath.start.x-ox), math.Float32bits(subPath.start.y-oy)
@@ -620,6 +644,60 @@ func appendStencilKey(key []uint32, p *Path, rb image.Rectangle, antialias bool)
 	}
 	// The finalizer of MurmurHash3, as the steps above leave the low bits of a point's word in few
 	// bits of h, and admit indexes by the top bits.
+	h ^= h >> 33
+	h *= 0xff51afd7ed558ccd
+	h ^= h >> 33
+	h *= 0xc4ceb9fe1a85ec53
+	h ^= h >> 33
+	return key, h
+}
+
+// appendStrokeStencilKey appends the key of a deferred unclipped stroke of src relative to origin,
+// tagged with stencilKeyKindStroke so it can never collide with a fill key. It includes canonical
+// StrokeOptions and every valid non-empty sub-path's closed flag and origin-relative points.
+func appendStrokeStencilKey(key []uint32, src *Path, origin image.Point, so StrokeOptions, antialias bool) ([]uint32, uint64) {
+	const prime = 0x9e3779b97f4a7c15
+	var aa uint32
+	if antialias {
+		aa = 1
+	}
+	widthBits := math.Float32bits(so.Width)
+	var miterBits uint32
+	if so.LineJoin == LineJoinMiter && isRegularF32(so.MiterLimit) && so.MiterLimit >= 1 {
+		miterBits = math.Float32bits(so.MiterLimit)
+	}
+	capWord := uint32(so.LineCap)
+	joinWord := uint32(so.LineJoin)
+	key = append(key, stencilKeyKindStroke, aa, widthBits, capWord, joinWord, miterBits)
+	h := (uint64(stencilKeyKindStroke)<<32 | uint64(aa)) * prime
+	h = (h ^ (uint64(widthBits)<<32 | uint64(miterBits))) * prime
+	h = (h ^ (uint64(capWord)<<32 | uint64(joinWord))) * prime
+	ox, oy := float32(origin.X), float32(origin.Y)
+	for i := range src.subPaths {
+		subPath := &src.subPaths[i]
+		if !subPath.isValid() || len(subPath.ops) == 0 {
+			continue
+		}
+		var closed uint32
+		if subPath.closed {
+			closed = 1
+		}
+		x, y := math.Float32bits(subPath.start.x-ox), math.Float32bits(subPath.start.y-oy)
+		key = append(key, uint32(len(subPath.ops)), closed, x, y)
+		h = (h ^ (uint64(len(subPath.ops))<<1 | uint64(closed))) * prime
+		h = (h ^ (uint64(x)<<32 | uint64(y))) * prime
+		for _, op := range subPath.ops {
+			x, y := math.Float32bits(op.p1.x-ox), math.Float32bits(op.p1.y-oy)
+			key = append(key, uint32(op.typ), x, y)
+			h += uint64(op.typ)
+			h = (h ^ (uint64(x)<<32 | uint64(y))) * prime
+			if op.typ == opTypeQuadTo {
+				x, y := math.Float32bits(op.p2.x-ox), math.Float32bits(op.p2.y-oy)
+				key = append(key, x, y)
+				h = (h ^ (uint64(x)<<32 | uint64(y))) * prime
+			}
+		}
+	}
 	h ^= h >> 33
 	h *= 0xff51afd7ed558ccd
 	h ^= h >> 33

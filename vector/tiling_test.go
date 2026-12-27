@@ -855,3 +855,253 @@ func FuzzVectorGeometryAndTiling(f *testing.F) {
 		compareTiledWithRefAndOracle(t, tiled, ref, bounds, clip, &o, aa, rule, false)
 	})
 }
+
+// TestCoverQuadClippedToUnroundedVisibleBounds verifies that cover quads for non-16-aligned paths
+// are clipped to exact unrounded path visible bounds rather than 16px-rounded rendering bounds,
+// preventing up to 15px corruption outside path.Bounds() under destination-modifying blends and
+// keeping untiled and tiled rendering identical.
+func TestCoverQuadClippedToUnroundedVisibleBounds(t *testing.T) {
+	const w, h = 100, 100
+	bg := color.RGBA{0x20, 0x40, 0x80, 0xff}
+	fg := color.RGBA{0xc0, 0x30, 0x10, 0xff}
+
+	// 20x20 rect at (10,10)-(30,30): 16px-rounded rendering bounds would be 32x32 extending to (42,42).
+	var p vector.Path
+	p.MoveTo(10, 10)
+	p.LineTo(30, 10)
+	p.LineTo(30, 30)
+	p.LineTo(10, 30)
+	p.Close()
+
+	blends := []struct {
+		name  string
+		blend ggfx.Blend
+	}{
+		{"BlendCopy", ggfx.BlendCopy},
+		{"BlendClear", ggfx.BlendClear},
+		{"BlendSourceIn", ggfx.BlendSourceIn},
+		{"BlendDestinationIn", ggfx.BlendDestinationIn},
+		{"BlendDestinationAtop", ggfx.BlendDestinationAtop},
+	}
+
+	render := func(blend ggfx.Blend, aa bool, limit int, clip image.Rectangle) []byte {
+		vector.ResetStencilCache()
+		vector.ResetStencilAtlas()
+		vector.SetMaxStencilImageSizeForTesting(limit)
+		defer vector.SetMaxStencilImageSizeForTesting(0)
+
+		dst := ggfx.NewImage(w, h)
+		defer dst.Deallocate()
+		dst.Fill(bg)
+		target := dst
+		if !clip.Empty() {
+			target = dst.SubImage(clip).(*ggfx.Image)
+		}
+		fillPath(target, &p, fg, aa, vector.FillRuleNonZero, blend)
+		pix := make([]byte, 4*w*h)
+		dst.ReadPixels(pix)
+		return pix
+	}
+
+	outsidePts := [][2]int{
+		{9, 15}, {15, 9},
+		{30, 15}, {31, 15}, {41, 15},
+		{15, 30}, {15, 31}, {15, 41},
+		{30, 30}, {35, 35}, {41, 41},
+	}
+
+	for _, tc := range blends {
+		for _, aa := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/aa=%t", tc.name, aa), func(t *testing.T) {
+				// limit=16 forces tiling for both AA (40x20 > 16) and non-AA (20x20 > 16).
+				untiled := render(tc.blend, aa, 0, image.Rectangle{})
+				tiled := render(tc.blend, aa, 16, image.Rectangle{})
+
+				if diffs := diffPixels(untiled, tiled, w, 5); len(diffs) > 0 {
+					t.Errorf("untiled and tiled pixels differ: %v", diffs)
+				}
+				for _, pt := range outsidePts {
+					off := 4 * (pt[1]*w + pt[0])
+					got := color.RGBA{untiled[off], untiled[off+1], untiled[off+2], untiled[off+3]}
+					if got != bg {
+						t.Errorf("untiled pixel (%d,%d) outside path.Bounds() = %v, want background %v", pt[0], pt[1], got, bg)
+					}
+					gotT := color.RGBA{tiled[off], tiled[off+1], tiled[off+2], tiled[off+3]}
+					if gotT != bg {
+						t.Errorf("tiled pixel (%d,%d) outside path.Bounds() = %v, want background %v", pt[0], pt[1], gotT, bg)
+					}
+				}
+			})
+		}
+	}
+
+	// Also verify sub-image clipping with non-16-aligned clipped bounds under BlendCopy.
+	subClip := image.Rect(15, 15, 28, 28) // visible bounds = 13x13
+	untiledSub := render(ggfx.BlendCopy, true, 0, subClip)
+	tiledSub := render(ggfx.BlendCopy, true, 8, subClip)
+	if diffs := diffPixels(untiledSub, tiledSub, w, 5); len(diffs) > 0 {
+		t.Errorf("sub-image untiled and tiled pixels differ: %v", diffs)
+	}
+	for _, pt := range [][2]int{{14, 20}, {20, 14}, {28, 20}, {20, 28}, {29, 29}} {
+		off := 4 * (pt[1]*w + pt[0])
+		got := color.RGBA{untiledSub[off], untiledSub[off+1], untiledSub[off+2], untiledSub[off+3]}
+		if got != bg {
+			t.Errorf("sub-image pixel (%d,%d) outside clip = %v, want background %v", pt[0], pt[1], got, bg)
+		}
+	}
+}
+
+// TestTilingEmptyTileSkippingAndBlends verifies that sparse large tiled paths skip empty tiles
+// cleanly (avoiding stencil clears, stencil draws, and zero-preserving cover draws), handle
+// bezier-only overlapping tiles accurately, and match untiled rendering across destination-
+// preserving and destination-modifying blends.
+func TestTilingEmptyTileSkippingAndBlends(t *testing.T) {
+	const w, h = 384, 384
+	const limit = 64
+	bg := color.RGBA{0x18, 0x32, 0x64, 0xff}
+	fg := color.RGBA{0xe0, 0x40, 0x20, 0xff}
+
+	// Sparse path spanning (8,8)-(376,376) across 6x6=36 (non-AA) or 12x6=72 (AA) tiles:
+	// - Small triangle at top-left corner (8,8)-(36,36)
+	// - Small curved arc at bottom-right corner (340,340)-(376,376) whose quad control point
+	//   bulges into an adjacent tile missed by the fan triangle
+	var sparse vector.Path
+	sparse.MoveTo(8, 8)
+	sparse.LineTo(36, 8)
+	sparse.LineTo(22, 36)
+	sparse.Close()
+	sparse.MoveTo(340, 368)
+	sparse.QuadTo(324, 316, 376, 368)
+	sparse.LineTo(376, 376)
+	sparse.LineTo(340, 376)
+	sparse.Close()
+
+	render := func(blend ggfx.Blend, aa bool, lim int) ([]byte, int, int) {
+		vector.ResetStencilCache()
+		vector.ResetStencilAtlas()
+		vector.SetMaxStencilImageSizeForTesting(lim)
+		defer vector.SetMaxStencilImageSizeForTesting(0)
+
+		dst := ggfx.NewImage(w, h)
+		defer dst.Deallocate()
+		dst.Fill(bg)
+		d0, s0 := vector.DrawCallCount(), vector.RenderTargetSwitchCount()
+		fillPath(dst, &sparse, fg, aa, vector.FillRuleNonZero, blend)
+		pix := make([]byte, 4*w*h)
+		dst.ReadPixels(pix)
+		return pix, vector.DrawCallCount() - d0, vector.RenderTargetSwitchCount() - s0
+	}
+
+	// Under BlendSourceOver with limit=64 (AA tile=32x64 -> 12x6=72 tiles), almost all tiles are
+	// empty and skipped completely; draw calls must be far below 72.
+	_, drawsAA, _ := render(ggfx.BlendSourceOver, true, limit)
+	if drawsAA >= 30 {
+		t.Errorf("sparse tiled AA BlendSourceOver draw calls = %d, want < 30 (72 total tiles, most empty)", drawsAA)
+	}
+	_, drawsNoAA, _ := render(ggfx.BlendSourceOver, false, limit)
+	if drawsNoAA >= 18 {
+		t.Errorf("sparse tiled non-AA BlendSourceOver draw calls = %d, want < 18 (36 total tiles, most empty)", drawsNoAA)
+	}
+
+	blends := []struct {
+		name  string
+		blend ggfx.Blend
+	}{
+		{"BlendSourceOver", ggfx.BlendSourceOver},
+		{"BlendLighter", ggfx.BlendLighter},
+		{"BlendCopy", ggfx.BlendCopy},
+		{"BlendClear", ggfx.BlendClear},
+		{"BlendDestinationIn", ggfx.BlendDestinationIn},
+		{"BlendSourceIn", ggfx.BlendSourceIn},
+		{"BlendDestinationAtop", ggfx.BlendDestinationAtop},
+	}
+
+	for _, tc := range blends {
+		for _, aa := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/aa=%t", tc.name, aa), func(t *testing.T) {
+				ref, _, _ := render(tc.blend, aa, 0)
+				tiled, _, _ := render(tc.blend, aa, limit)
+				// Interior of both shapes and all empty tiles must match exactly; allow at most
+				// a handful of 1-AA-sample boundary differences on the curved/diagonal edges.
+				var diffCount int
+				for i := 0; i < len(ref); i += 4 {
+					if [4]byte(tiled[i:i+4]) == [4]byte(ref[i:i+4]) {
+						continue
+					}
+					diffCount++
+					x, y := (i/4)%w, (i/4)/w
+					// Empty middle tiles must be bit-exact (zero diffs).
+					if x >= 64 && x < 300 && y >= 64 && y < 300 {
+						t.Fatalf("empty tile pixel (%d,%d) differs: tiled=%v ref=%v", x, y, tiled[i:i+4], ref[i:i+4])
+					}
+					if !aa {
+						t.Fatalf("non-AA pixel (%d,%d) differs: tiled=%v ref=%v", x, y, tiled[i:i+4], ref[i:i+4])
+					}
+				}
+				if diffCount > 8 {
+					t.Errorf("too many boundary diffs (%d) between tiled and untiled", diffCount)
+				}
+			})
+		}
+	}
+}
+
+// TestTileStencilReusedAcrossVaryingSizesAndShrinks verifies that theTileStencil tracks recent
+// peak dimensions with roundUpAtlasSize so tiled paths of varying sizes reuse one stencil image
+// without reallocating, and shrinks once large tiled paths age out.
+func TestTileStencilReusedAcrossVaryingSizesAndShrinks(t *testing.T) {
+	const limit = 256
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+	vector.SetMaxStencilImageSizeForTesting(limit)
+	defer vector.SetMaxStencilImageSizeForTesting(0)
+
+	dst := ggfx.NewImage(600, 400)
+	defer dst.Deallocate()
+
+	drawTiledRect := func(rw, rh float32) {
+		var p vector.Path
+		p.MoveTo(0, 0)
+		p.LineTo(rw, 0)
+		p.LineTo(rw, rh)
+		p.LineTo(0, rh)
+		p.Close()
+		dst.Clear()
+		fillPath(dst, &p, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		if got, want := dst.At(int(rw/2), int(rh/2)), (color.RGBA{0xff, 0xff, 0xff, 0xff}); got != want {
+			t.Fatalf("tiled rect (%vx%v) center pixel = %v, want %v", rw, rh, got, want)
+		}
+	}
+
+	_, allocs0 := vector.TileStencilForTesting()
+	// Start with a tall tiled path (500x200 AA -> needs tile stencil 256x200 -> rounded up to 256x256).
+	drawTiledRect(500, 200)
+	// Subsequent tiled paths with varying smaller heights (180, 140, 160, 120) must reuse the
+	// same tile stencil image with zero extra allocations.
+	for _, h := range []float32{180, 140, 160, 120, 195, 110} {
+		drawTiledRect(500, h)
+	}
+	sizeLarge, allocs1 := vector.TileStencilForTesting()
+	if got := allocs1 - allocs0; got != 1 {
+		t.Fatalf("allocations across 7 varying tiled path sizes = %d, want 1", got)
+	}
+	if sizeLarge.X != limit || sizeLarge.Y < 200 {
+		t.Fatalf("tile stencil size = %v, want width=%d height>=200", sizeLarge, limit)
+	}
+
+	// After 3*AtlasRecentWindow frames of short tiled paths (500x32 -> needs 256x32, area 8x
+	// smaller than 256x256 > ShrinkFactor), theTileStencil must shrink down.
+	for range 3 * vector.AtlasRecentWindow {
+		if err := vector.NextFrame(); err != nil {
+			t.Fatal(err)
+		}
+		drawTiledRect(500, 32)
+	}
+	sizeSmall, allocs2 := vector.TileStencilForTesting()
+	if got := allocs2 - allocs1; got != 1 {
+		t.Errorf("allocations to shrink tile stencil = %d, want 1", got)
+	}
+	if sizeSmall.Y >= sizeLarge.Y/2 {
+		t.Errorf("tile stencil after small tiled paths = %v, expected height < %d", sizeSmall, sizeLarge.Y/2)
+	}
+}

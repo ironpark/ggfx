@@ -244,3 +244,60 @@ func TestStencilAtlasRowHeightResetsOnNewRow(t *testing.T) {
 		t.Errorf("ActiveImageCount = %d, want 1 (rows should not keep previous tall row height)", got)
 	}
 }
+
+// TestStencilAtlasRegionsNotGrownWhenAllCached verifies that once transient atlas images expire,
+// steady-state flushes where all paths hit the stencil cache do not grow or allocate atlasRegions.
+func TestStencilAtlasRegionsNotGrownWhenAllCached(t *testing.T) {
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+
+	dst := ggfx.NewImage(256, 256)
+	defer dst.Deallocate()
+
+	paths := make([]*vector.Path, 30)
+	for i := range paths {
+		var p vector.Path
+		x := float32(8 + (i%6)*36)
+		y := float32(8 + (i/6)*40)
+		p.MoveTo(x, y)
+		p.LineTo(x+24, y)
+		p.LineTo(x+12, y+24)
+		p.Close()
+		paths[i] = &p
+	}
+
+	drawAll := func() {
+		for _, p := range paths {
+			fillPath(dst, p, color.White, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+		}
+		dst.At(0, 0)
+	}
+
+	// Warm twice so all 30 paths are admitted into the stencil cache.
+	drawAll()
+	drawAll()
+
+	// Advance past AtlasRecentWindow while keeping cached paths alive so the transient atlas
+	// expires and releases its atlasRegions backing slice.
+	for i := range 2*vector.AtlasRecentWindow + 10 {
+		if err := vector.NextFrame(); err != nil {
+			t.Fatal(err)
+		}
+		if i%10 == 0 {
+			drawAll()
+		}
+	}
+	if got := vector.StencilAtlasRegionsCap(); got != 0 {
+		t.Fatalf("StencilAtlasRegionsCap after atlas expiry = %d, want 0", got)
+	}
+
+	// Steady-state cached flush must leave atlasRegions capacity at 0 with 1 draw call and 0 switches.
+	d0, s0 := vector.DrawCallCount(), vector.RenderTargetSwitchCount()
+	drawAll()
+	if got := vector.StencilAtlasRegionsCap(); got != 0 {
+		t.Errorf("StencilAtlasRegionsCap after steady-state cached flush = %d, want 0", got)
+	}
+	if d, s := vector.DrawCallCount()-d0, vector.RenderTargetSwitchCount()-s0; d != 1 || s != 0 {
+		t.Errorf("steady-state cached flush: got %d draws and %d switches, want 1 and 0", d, s)
+	}
+}

@@ -724,3 +724,76 @@ func TestFillPathAtlasRegions(t *testing.T) {
 		}
 	}
 }
+
+// TestBlendNormalizationSharesBatch verifies that interleaving zero-value ggfx.Blend{},
+// FillRect(..., true), partially-defaulted Blend, and explicit ggfx.BlendSourceOver shares a
+// single batch (1 cover draw call, 0 render target switches in steady state) and renders the
+// exact same pixels as flushing each path individually.
+func TestBlendNormalizationSharesBatch(t *testing.T) {
+	const w, h = 160, 120
+	var tri vector.Path
+	tri.MoveTo(20, 20)
+	tri.LineTo(60, 20)
+	tri.LineTo(40, 60)
+	tri.Close()
+
+	var quad vector.Path
+	quad.MoveTo(80, 20)
+	quad.QuadTo(130, 20, 130, 70)
+	quad.LineTo(80, 70)
+	quad.Close()
+
+	partialDefault := ggfx.Blend{
+		BlendFactorSourceRGB: ggfx.BlendFactorOne,
+	}
+
+	drawInterleaved := func(dst *ggfx.Image, flushEach bool) {
+		for i := range 12 {
+			clr := color.NRGBA{R: uint8(40 + i*15), G: uint8(200 - i*10), B: 0x80, A: 0xa0}
+			switch i % 4 {
+			case 0:
+				fillPath(dst, &tri, clr, true, vector.FillRuleNonZero, ggfx.Blend{})
+			case 1:
+				fillPath(dst, &quad, clr, true, vector.FillRuleNonZero, ggfx.BlendSourceOver)
+			case 2:
+				vector.FillRect(dst, 30, 50, 40, 40, clr, true)
+			case 3:
+				fillPath(dst, &tri, clr, true, vector.FillRuleNonZero, partialDefault)
+			}
+			if flushEach {
+				dst.At(0, 0)
+			}
+		}
+	}
+
+	vector.ResetStencilCache()
+	vector.ResetStencilAtlas()
+	dstBatched := ggfx.NewImage(w, h)
+	defer dstBatched.Deallocate()
+	// Warm the stencil cache twice so every path is cached.
+	for range 2 {
+		drawInterleaved(dstBatched, false)
+		dstBatched.At(0, 0)
+	}
+	dstBatched.Clear()
+
+	d0, s0 := vector.DrawCallCount(), vector.RenderTargetSwitchCount()
+	drawInterleaved(dstBatched, false)
+	pixBatched := make([]byte, 4*w*h)
+	dstBatched.ReadPixels(pixBatched)
+	draws := vector.DrawCallCount() - d0
+	switches := vector.RenderTargetSwitchCount() - s0
+	if draws != 1 || switches != 0 {
+		t.Errorf("steady state interleaved default/BlendSourceOver: got %d draw calls and %d switches, want 1 and 0", draws, switches)
+	}
+
+	vector.ResetStencilCache()
+	dstRef := ggfx.NewImage(w, h)
+	defer dstRef.Deallocate()
+	drawInterleaved(dstRef, true)
+	pixRef := make([]byte, 4*w*h)
+	dstRef.ReadPixels(pixRef)
+	if diffs := diffPixels(pixBatched, pixRef, w, 5); len(diffs) > 0 {
+		t.Errorf("interleaved default/BlendSourceOver pixels differ from per-path flush: %v", diffs)
+	}
+}

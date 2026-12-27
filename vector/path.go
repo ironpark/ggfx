@@ -293,84 +293,70 @@ func (p *Path) CubicTo(x1, y1, x2, y2, x3, y3 float32) {
 	maxX := max(cur.x, x1, x2, x3)
 	minY := min(cur.y, y1, y2, y3)
 	maxY := max(cur.y, y1, y2, y3)
-	allowance := max(maxX-minX, maxY-minY) / 1024
-	p.cubicTo(x1, y1, x2, y2, x3, y3, 0, allowance)
+	allowance := max(float64(maxX)-float64(minX), float64(maxY)-float64(minY)) / 1024
+	p.cubicTo(cur, point{x: x1, y: y1}, point{x: x2, y: y2}, point{x: x3, y: y3}, 0, allowance)
 }
 
-func (p *Path) cubicTo(x1, y1, x2, y2, x3, y3 float32, level int, allowance float32) {
-	cur, ok := p.currentPosition()
-	if !ok {
-		cur = point{x: x1, y: y1}
-	}
-
+func (p *Path) cubicTo(p0, p1, p2, p3 point, level int, allowance float64) {
 	// Approximate a cubic Bézier curve to a quadratic Bézier curve.
 	// Assume that P0, P1, P2, and P3 are the control points of the cubic Bézier curve C.
 	// mid is the middle control point of the quadratic Bézier curve Q.
 	// mid equals to 2 * Q(0.5) - (1/2)*(P0 + P3).
-	// If Q(0.5) = C(0.5) = (1/8)*(P0 + 3*P1 + 3*P2 + P3), mid will be (1/4)*(-P0 + 3*P1 + 3*P2 + -P3).
-	p0 := cur
-	p1 := point{x: x1, y: y1}
-	p2 := point{x: x2, y: y2}
-	p3 := point{x: x3, y: y3}
+	// If Q(0.5) = C(0.5) = (1/8)*(P0 + 3*P1 + 3*P2 + P3), mid will be (1/4)*(-P0 + 3*P1 + 3*P2 - P3).
 	m := point{
-		x: -0.25*p0.x + 0.75*p1.x + 0.75*p2.x - 0.25*p3.x,
-		y: -0.25*p0.y + 0.75*p1.y + 0.75*p2.y - 0.25*p3.y,
+		x: float32(-0.25*float64(p0.x) + 0.75*float64(p1.x) + 0.75*float64(p2.x) - 0.25*float64(p3.x)),
+		y: float32(-0.25*float64(p0.y) + 0.75*float64(p1.y) + 0.75*float64(p2.y) - 0.25*float64(p3.y)),
 	}
-	if level > 5 || isQuadraticCloseEnoughToCubic(p0, p3, m, p1, p2, allowance) {
+
+	// If any of the points is not a regular float32, do not call this function recursively.
+	if !isRegularPoint(p0) || !isRegularPoint(p1) || !isRegularPoint(p2) || !isRegularPoint(p3) {
 		p.QuadTo(m.x, m.y, p3.x, p3.y)
 		return
 	}
 
-	// If any of the points is not a regular float32, do not call this function recursively.
-	if !isRegularF32(cur.x) || !isRegularF32(cur.y) || !isRegularF32(x1) || !isRegularF32(y1) || !isRegularF32(x2) || !isRegularF32(y2) || !isRegularF32(x3) || !isRegularF32(y3) {
+	if level > 5 {
+		p.QuadTo(m.x, m.y, p3.x, p3.y)
+		return
+	}
+
+	// For Q(0.5) = C(0.5), the error at t = 0.25 and t = 0.75 is exactly
+	// |C(t) - Q(t)| = (3/64) * |P3 - 3*P2 + 3*P1 - P0|.
+	dx := float64(p3.x) - 3*float64(p2.x) + 3*float64(p1.x) - float64(p0.x)
+	dy := float64(p3.y) - 3*float64(p2.y) + 3*float64(p1.y) - float64(p0.y)
+	limit := (64.0 / 3.0) * allowance
+	if isRegularPoint(m) && dx*dx+dy*dy <= limit*limit {
 		p.QuadTo(m.x, m.y, p3.x, p3.y)
 		return
 	}
 
 	// Split the cubic Bézier curve into two by De Casteljau's algorithm.
+	// Divide by 2 before adding so that midpoint computation cannot overflow float32.
 	p01 := point{
-		x: (p0.x + p1.x) / 2,
-		y: (p0.y + p1.y) / 2,
+		x: p0.x/2 + p1.x/2,
+		y: p0.y/2 + p1.y/2,
 	}
 	p12 := point{
-		x: (p1.x + p2.x) / 2,
-		y: (p1.y + p2.y) / 2,
+		x: p1.x/2 + p2.x/2,
+		y: p1.y/2 + p2.y/2,
 	}
 	p23 := point{
-		x: (p2.x + p3.x) / 2,
-		y: (p2.y + p3.y) / 2,
+		x: p2.x/2 + p3.x/2,
+		y: p2.y/2 + p3.y/2,
 	}
 	p012 := point{
-		x: (p01.x + p12.x) / 2,
-		y: (p01.y + p12.y) / 2,
+		x: p01.x/2 + p12.x/2,
+		y: p01.y/2 + p12.y/2,
 	}
 	p123 := point{
-		x: (p12.x + p23.x) / 2,
-		y: (p12.y + p23.y) / 2,
+		x: p12.x/2 + p23.x/2,
+		y: p12.y/2 + p23.y/2,
 	}
 	p0123 := point{
-		x: (p012.x + p123.x) / 2,
-		y: (p012.y + p123.y) / 2,
+		x: p012.x/2 + p123.x/2,
+		y: p012.y/2 + p123.y/2,
 	}
-	p.cubicTo(p01.x, p01.y, p012.x, p012.y, p0123.x, p0123.y, level+1, allowance)
-	p.cubicTo(p123.x, p123.y, p23.x, p23.y, p3.x, p3.y, level+1, allowance)
-}
-
-func isQuadraticCloseEnoughToCubic(start, end, qc1, cc1, cc2 point, allowance float32) bool {
-	for _, t := range []float32{0.25, 0.75} {
-		q := point{
-			x: (1-t)*(1-t)*start.x + 2*(1-t)*t*qc1.x + t*t*end.x,
-			y: (1-t)*(1-t)*start.y + 2*(1-t)*t*qc1.y + t*t*end.y,
-		}
-		c := point{
-			x: (1-t)*(1-t)*(1-t)*start.x + 3*(1-t)*(1-t)*t*cc1.x + 3*(1-t)*t*t*cc2.x + t*t*t*end.x,
-			y: (1-t)*(1-t)*(1-t)*start.y + 3*(1-t)*(1-t)*t*cc1.y + 3*(1-t)*t*t*cc2.y + t*t*t*end.y,
-		}
-		if !arePointsInRange(q, c, 0, allowance) {
-			return false
-		}
-	}
-	return true
+	p.cubicTo(p0, p01, p012, p0123, level+1, allowance)
+	p.cubicTo(p0123, p123, p23, p3, level+1, allowance)
 }
 
 func arePointsInRange(p0, p1 point, allowanceMin, allowanceMax float32) bool {
@@ -382,7 +368,7 @@ func arePointsInRange(p0, p1 point, allowanceMin, allowanceMax float32) bool {
 // and marks the current sub-path closed.
 // Following operations for this path will start with a new sub-path.
 func (p *Path) Close() {
-	if len(p.subPaths) == 0 {
+	if len(p.subPaths) == 0 || p.subPaths[len(p.subPaths)-1].closed {
 		return
 	}
 	if len(p.subPaths[len(p.subPaths)-1].ops) > 0 {
@@ -500,20 +486,25 @@ func (p *Path) Arc(x, y, radius, startAngle, endAngle float32, dir Direction) {
 	if dir == CounterClockwise {
 		diff = s - e
 	}
-	da := math.Mod(diff, twoPi)
-	if da < 0 {
-		da += twoPi
-	}
-	// A float32 caller passing 2*math.Pi passes float32(2*math.Pi) ≈ 6.2831855, which is
-	// slightly larger than float64(2*math.Pi). Treat a full-turn difference within float32
-	// precision of a multiple of 2*pi as a full circle rather than wrapping to ~1.9e-7 rad.
-	if startAngle != endAngle && (da == 0 || (diff >= twoPi && da < 1e-5)) {
+	var da float64
+	if diff >= twoPi {
 		da = twoPi
+	} else if diff >= 0 {
+		da = diff
+	} else {
+		// diff < 0: wrap negative sweep into (0, twoPi].
+		da = math.Mod(diff, twoPi)
+		if da < 0 {
+			da += twoPi
+		}
+		if da == 0 {
+			da = twoPi
+		}
 	}
 
 	// Reduce large base angles modulo 2*pi so step additions never lose precision.
-	if math.Abs(s) > 2*math.Pi {
-		s = math.Mod(s, 2*math.Pi)
+	if math.Abs(s) > twoPi {
+		s = math.Mod(s, twoPi)
 	}
 
 	p.arcSweep(x, y, radius, s, da, dir)
@@ -793,6 +784,30 @@ func ceil(x float32) int {
 	return clampInt(math.Ceil(float64(x)))
 }
 
+func quadAxisBounds(p0, p1, p2 float32) (minVal, maxVal int) {
+	a, b, c := float64(p0), float64(p1), float64(p2)
+	minVal = min(clampInt(math.Floor(a)), clampInt(math.Floor(c)))
+	maxVal = max(clampInt(math.Ceil(a)), clampInt(math.Ceil(c)))
+	// The candidates are the two endpoints (a and c) and any interior extremum.
+	// B(t) = (1-t)*(1-t)*p0 + 2*(1-t)*t*p1 + t*t*p2
+	// B'(t) = 2*(1-t)*(p1-p0) + 2*t*(p2-p1)
+	// B'(t) = 0 <=> t = (p0-p1) / (p0-2*p1+p2)
+	// Avoid an extreme denominator for precision.
+	if denom := a - 2*b + c; math.Abs(denom) >= 1.0/16.0 {
+		if t := (a - b) / denom; t > 0 && t < 1 {
+			mt := 1 - t
+			ex := mt*mt*a + 2*t*mt*b + t*t*c
+			minVal = min(minVal, clampInt(math.Floor(ex)))
+			maxVal = max(maxVal, clampInt(math.Ceil(ex)))
+		}
+	} else {
+		// The curve is almost linear. Include the control point for safety.
+		minVal = min(minVal, clampInt(math.Floor(b)))
+		maxVal = max(maxVal, clampInt(math.Ceil(b)))
+	}
+	return minVal, maxVal
+}
+
 // Bounds returns the minimum bounding rectangle of the path.
 // The rectangle can have a zero width or height when the path is degenerate in an axis, like a horizontal line.
 // Bounds returns the zero rectangle when the path has no drawing operations.
@@ -825,38 +840,12 @@ func (p *Path) Bounds() image.Rectangle {
 				maxY = max(maxY, ceil(cur.y), ceil(op.p1.y))
 				cur = op.p1
 			case opTypeQuadTo:
-				// The candidates are the two control points on the edges (cur and op.p2), and an extremum point.
-				// B(t) = (1-t)*(1-t)*p0 + 2*(1-t)*t*p1 + t*t*p2
-				// B'(t) = 2*(1-t)*(p1-p0) + 2*t*(p2-p1)
-				// B'(t) = 0 <=> t = (p0-p1) / (p0-2*p1+p2)
-				// Avoid an extreme denominator for precision.
-				if denom := cur.x - 2*op.p1.x + op.p2.x; abs(denom) >= 1.0/16.0 {
-					if t := (cur.x - op.p1.x) / denom; t > 0 && t < 1 {
-						ex := (1-t)*(1-t)*cur.x + 2*t*(1-t)*op.p1.x + t*t*op.p2.x
-						minX = min(minX, floor(cur.x), floor(ex), floor(op.p2.x))
-						maxX = max(maxX, ceil(cur.x), ceil(ex), ceil(op.p2.x))
-					} else {
-						minX = min(minX, floor(cur.x), floor(op.p2.x))
-						maxX = max(maxX, ceil(cur.x), ceil(op.p2.x))
-					}
-				} else {
-					// The curve is almost linear. Include all the points for safety.
-					minX = min(minX, floor(cur.x), floor(op.p1.x), floor(op.p2.x))
-					maxX = max(maxX, ceil(cur.x), ceil(op.p1.x), ceil(op.p2.x))
-				}
-				if denom := cur.y - 2*op.p1.y + op.p2.y; abs(denom) >= 1.0/16.0 {
-					if t := (cur.y - op.p1.y) / denom; t > 0 && t < 1 {
-						ex := (1-t)*(1-t)*cur.y + 2*t*(1-t)*op.p1.y + t*t*op.p2.y
-						minY = min(minY, floor(cur.y), floor(ex), floor(op.p2.y))
-						maxY = max(maxY, ceil(cur.y), ceil(ex), ceil(op.p2.y))
-					} else {
-						minY = min(minY, floor(cur.y), floor(op.p2.y))
-						maxY = max(maxY, ceil(cur.y), ceil(op.p2.y))
-					}
-				} else {
-					minY = min(minY, floor(cur.y), floor(op.p1.y), floor(op.p2.y))
-					maxY = max(maxY, ceil(cur.y), ceil(op.p1.y), ceil(op.p2.y))
-				}
+				qMinX, qMaxX := quadAxisBounds(cur.x, op.p1.x, op.p2.x)
+				minX = min(minX, qMinX)
+				maxX = max(maxX, qMaxX)
+				qMinY, qMaxY := quadAxisBounds(cur.y, op.p1.y, op.p2.y)
+				minY = min(minY, qMinY)
+				maxY = max(maxY, qMaxY)
 				cur = op.p2
 			}
 		}
