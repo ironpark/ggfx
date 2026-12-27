@@ -876,3 +876,167 @@ func TestDeferredStrokeStencilCache(t *testing.T) {
 		}
 	}
 }
+
+// TestDeferredStrokeExtremeBoundsOverflow verifies that origin-normalized deferred stroking does
+// not wrap signed int bounds when relB is clamped to math.MinInt/math.MaxInt (e.g., huge Width or
+// acute huge-MiterLimit joins at non-zero positive or negative srcB.Min).
+func TestDeferredStrokeExtremeBoundsOverflow(t *testing.T) {
+	white := color.RGBA{0xff, 0xff, 0xff, 0xff}
+
+	// Sub-path 1 has an acute miter join whose miter vertex reaches ±1.6e22 (clamping relB.Max.X
+	// to math.MaxInt or relB.Min.X to math.MinInt), while sub-path 2 is an ordinary 8px-wide stroke
+	// inside the destination. Before saturating addition, relB.Add(srcB.Min) wrapped around and
+	// caused the entire path (including sub-path 2) to vanish with 0 draw calls.
+	t.Run("positive non-zero origin clamped to MaxInt preserves valid stroke", func(t *testing.T) {
+		var p vector.Path
+		// Acute miter pointing +X at y=0 (srcB.Min.X = 10 > 0).
+		p.MoveTo(10, 0)
+		p.LineTo(30, 0)
+		p.LineTo(10, -1e-20)
+		// Normal visible horizontal stroke inside dst.
+		p.MoveTo(10, 32)
+		p.LineTo(50, 32)
+
+		so := &vector.StrokeOptions{Width: 8, LineJoin: vector.LineJoinMiter, MiterLimit: 1e25}
+		var sp vector.Path
+		sp.AddStroke(&p, &vector.AddStrokeOptions{StrokeOptions: *so})
+		if got := sp.Bounds().Max.X; got != math.MaxInt {
+			t.Fatalf("precondition failed: AddStroke Max.X = %d, want math.MaxInt", got)
+		}
+		for _, aa := range []bool{false, true} {
+			vector.ResetStencilCache()
+			dst := ggfx.NewImage(64, 64)
+			op := &vector.DrawPathOptions{AntiAlias: aa}
+			op.ColorScale.ScaleWithColor(white)
+			vector.StrokePath(dst, &p, so, op)
+			got := dst.At(30, 32).(color.RGBA)
+			dst.Deallocate()
+			if got != white {
+				t.Errorf("aa=%t: dst.At(30,32) = %v, want %v (stroke vanished due to MaxInt wraparound)", aa, got, white)
+			}
+		}
+	})
+
+	t.Run("negative non-zero origin clamped to MinInt preserves valid stroke", func(t *testing.T) {
+		var p vector.Path
+		// Acute miter pointing -X at y=0 (srcB.Min.X = -30 < 0).
+		p.MoveTo(-10, 0)
+		p.LineTo(-30, 0)
+		p.LineTo(-10, 1e-20)
+		// Normal visible horizontal stroke inside dst.
+		p.MoveTo(-25, 16)
+		p.LineTo(15, 16)
+
+		so := &vector.StrokeOptions{Width: 8, LineJoin: vector.LineJoinMiter, MiterLimit: 1e25}
+		var sp vector.Path
+		sp.AddStroke(&p, &vector.AddStrokeOptions{StrokeOptions: *so})
+		if got := sp.Bounds().Min.X; got != math.MinInt {
+			t.Fatalf("precondition failed: AddStroke Min.X = %d, want math.MinInt", got)
+		}
+		for _, aa := range []bool{false, true} {
+			vector.ResetStencilCache()
+			dst := ggfx.NewImage(64, 64)
+			dst.SetOrigin(image.Pt(-32, -16))
+			op := &vector.DrawPathOptions{AntiAlias: aa}
+			op.ColorScale.ScaleWithColor(white)
+			vector.StrokePath(dst, &p, so, op)
+			got := dst.At(-5, 16).(color.RGBA)
+			dst.Deallocate()
+			if got != white {
+				t.Errorf("aa=%t: dst.At(-5,16) = %v, want %v (stroke vanished due to MinInt wraparound)", aa, got, white)
+			}
+		}
+	})
+
+	t.Run("huge Width=1e20 at positive and negative non-zero origin is not dropped", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			origin image.Point
+			x0, y0 float32
+			x1, y1 float32
+		}{
+			{"positive origin", image.Pt(0, 0), 10, 10, 50, 10},
+			{"negative origin", image.Pt(-32, -32), -20, -20, -10, -20},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var p vector.Path
+				p.MoveTo(tc.x0, tc.y0)
+				p.LineTo(tc.x1, tc.y1)
+				for _, aa := range []bool{false, true} {
+					vector.ResetStencilCache()
+					dst := ggfx.NewImage(64, 64)
+					if tc.origin != (image.Point{}) {
+						dst.SetOrigin(tc.origin)
+					}
+					op := &vector.DrawPathOptions{AntiAlias: aa}
+					op.ColorScale.ScaleWithColor(white)
+					drawsBefore := vector.DrawCallCount()
+					vector.StrokePath(dst, &p, &vector.StrokeOptions{Width: 1e20, LineCap: vector.LineCapSquare}, op)
+					_ = dst.At(tc.origin.X+16, tc.origin.Y+16)
+					draws := vector.DrawCallCount() - drawsBefore
+					dst.Deallocate()
+					if draws == 0 {
+						t.Errorf("aa=%t: DrawCallCount delta = 0, want > 0 (visB wrapped to empty)", aa)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("extreme clipBounds near math.MaxInt falls back safely", func(t *testing.T) {
+		var p vector.Path
+		p.MoveTo(10, 10)
+		p.LineTo(50, 10)
+		dst := ggfx.NewImage(64, 64)
+		defer dst.Deallocate()
+		dst.SetOrigin(image.Pt(math.MaxInt-100, 0))
+		op := &vector.DrawPathOptions{AntiAlias: true}
+		op.ColorScale.ScaleWithColor(white)
+		// Must not panic or wrap around when clipBounds is near math.MaxInt.
+		vector.StrokePath(dst, &p, &vector.StrokeOptions{Width: 1e20, LineCap: vector.LineCapSquare}, op)
+		_ = dst.At(math.MaxInt-80, 32)
+	})
+}
+
+// TestStrokeScratchShrinksWhileFillsActive verifies that global deferred-stroke scratch paths
+// shrink/release after a burst stroke even when regular fills keep pathPeak > 0.
+func TestStrokeScratchShrinksWhileFillsActive(t *testing.T) {
+	dst := ggfx.NewImage(64, 64)
+	defer dst.Deallocate()
+
+	var huge vector.Path
+	huge.MoveTo(4, 4)
+	for i := range 2000 {
+		x := float32(4 + (i % 50))
+		y := float32(4 + (i/50)%50)
+		huge.LineTo(x, y)
+	}
+	vector.StrokePath(dst, &huge, &vector.StrokeOptions{Width: 2}, &vector.DrawPathOptions{AntiAlias: true})
+	_ = dst.At(4, 4)
+
+	sSP, sOps, nSP, _ := vector.StrokeScratchCapsForTesting()
+	if sSP == 0 && sOps == 0 && nSP == 0 {
+		t.Fatalf("expected non-zero stroke scratch caps after huge stroke")
+	}
+
+	// Keep filling a small rect every frame so pathPeak remains > 0 while stroke usage ages out.
+	var rect vector.Path
+	rect.MoveTo(10, 10)
+	rect.LineTo(20, 10)
+	rect.LineTo(20, 20)
+	rect.LineTo(10, 20)
+	rect.Close()
+	for range 3 * vector.AtlasRecentWindow {
+		vector.FillPath(dst, &rect, nil, &vector.DrawPathOptions{AntiAlias: true})
+		_ = dst.At(15, 15)
+		if err := vector.NextFrame(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	sSP, sOps, nSP, nOps := vector.StrokeScratchCapsForTesting()
+	if sSP != 0 || sOps != 0 || nSP != 0 || nOps != 0 {
+		t.Errorf("stroke scratch caps after fills-only frames = (%d, %d, %d, %d), want all 0", sSP, sOps, nSP, nOps)
+	}
+}

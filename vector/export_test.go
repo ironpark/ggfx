@@ -372,6 +372,14 @@ func ScratchCapsForTesting() (vertices, indices, renderingBounds, contained, uti
 	return
 }
 
+// StrokeScratchCapsForTesting returns the retained capacities of the deferred stroke scratch paths.
+func StrokeScratchCapsForTesting() (scratchSubPaths, scratchOpsBuf, normSubPaths, normOpsBuf int) {
+	theFillPathM.Lock()
+	defer theFillPathM.Unlock()
+	return cap(theStrokeScratchPath.subPaths), cap(theStrokeScratchPath.opsBuf),
+		cap(theStrokeNormScratchPath.subPaths), cap(theStrokeNormScratchPath.opsBuf)
+}
+
 // StencilCacheKeyCap returns the current capacity of the stencil cache's scratch key buffer.
 func StencilCacheKeyCap() int {
 	theFillPathM.Lock()

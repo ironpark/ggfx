@@ -17,6 +17,7 @@ package vector
 import (
 	"fmt"
 	"image"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -721,6 +722,8 @@ func (f *fillPathsState) materializeStrokeWorld(i int) {
 	theStrokeScratchPath.Reset()
 	theStrokeScratchPath.AddStroke(f.paths[i], &f.strokes[i])
 	theStrokeTessellationCountForTesting++
+	observeStrokeScratch(f.paths[i])
+	observeStrokeScratch(&theStrokeScratchPath)
 	*f.paths[i], theStrokeScratchPath = theStrokeScratchPath, *f.paths[i]
 	theStrokeScratchPath.Reset()
 }
@@ -763,19 +766,54 @@ func (f *fillPathsState) materializeStrokeRel(i int, origin image.Point) {
 	theStrokeScratchPath.Reset()
 	theStrokeScratchPath.AddStroke(&theStrokeNormScratchPath, &f.strokes[i])
 	theStrokeTessellationCountForTesting++
+	observeStrokeScratch(&theStrokeNormScratchPath)
+	observeStrokeScratch(&theStrokeScratchPath)
 	*f.paths[i], theStrokeScratchPath = theStrokeScratchPath, *f.paths[i]
 	theStrokeScratchPath.Reset()
 	theStrokeNormScratchPath.Reset()
 }
 
+// maxExactStrokeOrigin is the largest magnitude for which every integer is exact in float32.
+const maxExactStrokeOrigin = 1 << 24
+
 func isSafeStrokeOriginBounds(b image.Rectangle) bool {
-	// Every integer in [-1<<24, 1<<24] is exact in float32, and far from int overflow when adding
-	// stroke bounds.
-	const maxExactOrigin = 1 << 24
-	return b.Min.X >= -maxExactOrigin && b.Min.X <= maxExactOrigin &&
-		b.Min.Y >= -maxExactOrigin && b.Min.Y <= maxExactOrigin &&
-		b.Max.X >= -maxExactOrigin && b.Max.X <= maxExactOrigin &&
-		b.Max.Y >= -maxExactOrigin && b.Max.Y <= maxExactOrigin
+	return b.Min.X >= -maxExactStrokeOrigin && b.Min.X <= maxExactStrokeOrigin &&
+		b.Min.Y >= -maxExactStrokeOrigin && b.Min.Y <= maxExactStrokeOrigin &&
+		b.Max.X >= -maxExactStrokeOrigin && b.Max.X <= maxExactStrokeOrigin &&
+		b.Max.Y >= -maxExactStrokeOrigin && b.Max.Y <= maxExactStrokeOrigin
+}
+
+func isSafeStrokeClipBounds(b image.Rectangle) bool {
+	// Reserve maxExactStrokeOrigin + 16 so subtracting srcB.Min from visB and 16px-rounded rb
+	// cannot overflow signed int.
+	const margin = maxExactStrokeOrigin + 16
+	const minClip = math.MinInt + margin
+	const maxClip = math.MaxInt - margin
+	return b.Min.X >= minClip && b.Min.X <= maxClip &&
+		b.Min.Y >= minClip && b.Min.Y <= maxClip &&
+		b.Max.X >= minClip && b.Max.X <= maxClip &&
+		b.Max.Y >= minClip && b.Max.Y <= maxClip
+}
+
+func addIntSaturating(a, b int) (int, bool) {
+	if b > 0 && a > math.MaxInt-b {
+		return math.MaxInt, true
+	}
+	if b < 0 && a < math.MinInt-b {
+		return math.MinInt, true
+	}
+	return a + b, false
+}
+
+func addRectPointSaturating(r image.Rectangle, p image.Point) (image.Rectangle, bool) {
+	minX, s0 := addIntSaturating(r.Min.X, p.X)
+	minY, s1 := addIntSaturating(r.Min.Y, p.Y)
+	maxX, s2 := addIntSaturating(r.Max.X, p.X)
+	maxY, s3 := addIntSaturating(r.Max.Y, p.Y)
+	return image.Rectangle{
+		Min: image.Point{X: minX, Y: minY},
+		Max: image.Point{X: maxX, Y: maxY},
+	}, s0 || s1 || s2 || s3
 }
 
 // placeStencilBuffers places the stencil buffers of the paths: in the stencil cache, and on
@@ -809,7 +847,7 @@ func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 		if f.hasStroke[i] {
 			so := f.strokes[i]
 			src := f.paths[i]
-			if !clipBounds.Empty() && so.GeoM == (ggfx.GeoM{}) &&
+			if !clipBounds.Empty() && isSafeStrokeClipBounds(clipBounds) && so.GeoM == (ggfx.GeoM{}) &&
 				(so.LineJoin != LineJoinMiter || isRegularF32(so.MiterLimit)) &&
 				pathHasValidOps(src) {
 				if srcB := src.Bounds(); isSafeStrokeOriginBounds(srcB) {
@@ -820,26 +858,28 @@ func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 							maxKeyLen = len(theStencilCache.key)
 						}
 						if e := theStencilCache.lookup(h, theStencilCache.key); e != nil {
-							visB := e.relBounds.Add(srcB.Min)
-							rb := renderingBoundsForVisible(visB)
-							if visB.In(clipBounds) && !needsTiling(rb, aa, limit) {
-								theVisibleBounds[i] = visB
-								theRenderingBounds[i] = rb
-								theStencilOrigins[i] = e.relBounds.Min
-								theContained[i] = true
-								slot := &f.slots[i]
-								if redrawStencilCacheForTesting && !slices.ContainsFunc(f.slots[:i], func(s stencilSlot) bool {
-									return s.img == e.page.img && s.region == e.region
-								}) {
-									f.materializeStrokeRel(i, srcB.Min)
-									sub := e.page.img.RecyclableSubImage(e.region)
-									clearStencilImage(sub)
-									sub.Recycle()
-									slot.draw = true
+							visB, saturated := addRectPointSaturating(e.relBounds, srcB.Min)
+							if !saturated && visB.In(clipBounds) {
+								rb := renderingBoundsForVisible(visB)
+								if !needsTiling(rb, aa, limit) {
+									theVisibleBounds[i] = visB
+									theRenderingBounds[i] = rb
+									theStencilOrigins[i] = e.relBounds.Min
+									theContained[i] = true
+									slot := &f.slots[i]
+									if redrawStencilCacheForTesting && !slices.ContainsFunc(f.slots[:i], func(s stencilSlot) bool {
+										return s.img == e.page.img && s.region == e.region
+									}) {
+										f.materializeStrokeRel(i, srcB.Min)
+										sub := e.page.img.RecyclableSubImage(e.region)
+										clearStencilImage(sub)
+										sub.Recycle()
+										slot.draw = true
+									}
+									theStencilCache.pinPage(e.page, now)
+									slot.img, slot.region = e.page.img, e.region
+									continue
 								}
-								theStencilCache.pinPage(e.page, now)
-								slot.img, slot.region = e.page.img, e.region
-								continue
 							}
 						}
 					}
@@ -855,9 +895,9 @@ func (f *fillPathsState) placeStencilBuffers(dstBounds image.Rectangle) {
 						theContained[i] = false
 						continue
 					}
-					strokedB := relB.Add(srcB.Min)
+					strokedB, saturated := addRectPointSaturating(relB, srcB.Min)
 					visB := strokedB.Intersect(clipBounds)
-					contained := !visB.Empty() && visB == strokedB
+					contained := !visB.Empty() && visB == strokedB && !saturated
 					rb := renderingBoundsForVisible(visB)
 					theVisibleBounds[i] = visB
 					theRenderingBounds[i] = rb
@@ -1237,6 +1277,8 @@ const (
 	minRetainedVectorVertices = 4096
 	minRetainedVectorIndices  = 8192
 	minRetainedPathScratch    = 256
+	minRetainedStrokeSubPaths = 16
+	minRetainedStrokeOps      = 256
 )
 
 type stencilImageGroup struct {
@@ -1272,6 +1314,8 @@ var (
 	// Scratch paths reused during deferred stroke tessellation, protected by theFillPathM.
 	theStrokeScratchPath     Path
 	theStrokeNormScratchPath Path
+	theStrokeSubPathsUse     recent.Peak
+	theStrokeOpsUse          recent.Peak
 
 	// theFillScratchRetained reports whether any fillPaths global scratch slice currently holds
 	// backing capacity, readable without theFillPathM so sweepStencils can shrink CPU scratch on
@@ -1305,6 +1349,36 @@ func shrinkIdleVectorBuf[T any](s []T, now int64, use *recent.Peak, minRetained 
 	return s[:0]
 }
 
+func observeStrokeScratch(p *Path) {
+	subPaths := len(p.subPaths)
+	var ops int
+	for i := range p.subPaths {
+		ops += len(p.subPaths[i].ops)
+	}
+	theStrokeSubPathsUse.ObserveNow(subPaths)
+	theStrokeOpsUse.ObserveNow(ops)
+}
+
+func shrinkStrokeScratchPath(p *Path, spLimit, opsLimit int) {
+	if cap(p.opsBuf) > opsLimit {
+		p.opsBuf = nil
+	}
+	if cap(p.subPaths) > spLimit {
+		p.subPaths = nil
+		return
+	}
+	if cap(p.subPaths) > 0 {
+		all := p.subPaths[:cap(p.subPaths)]
+		var totalOpsCap int
+		for i := range all {
+			totalOpsCap += cap(all[i].ops)
+		}
+		if totalOpsCap > opsLimit {
+			p.subPaths = nil
+		}
+	}
+}
+
 // shrinkFillScratchLocked shrinks or releases global fillPaths CPU scratch slices whose recent
 // usage peak has aged out. Caller must hold theFillPathM.
 func shrinkFillScratchLocked(now int64) {
@@ -1320,8 +1394,6 @@ func shrinkFillScratchLocked(now int64) {
 		theContained = nil
 		theStencilGroups = nil
 		thePathNext = nil
-		theStrokeScratchPath = Path{}
-		theStrokeNormScratchPath = Path{}
 	} else {
 		limit := recent.ShrinkFactor * max(pathPeak, minRetainedPathScratch)
 		if cap(theVisibleBounds) > limit {
@@ -1342,6 +1414,20 @@ func shrinkFillScratchLocked(now int64) {
 		if cap(thePathNext) > limit {
 			thePathNext = nil
 		}
+	}
+
+	theStrokeSubPathsUse.AdvanceTo(now)
+	theStrokeOpsUse.AdvanceTo(now)
+	spPeak := theStrokeSubPathsUse.Max()
+	opsPeak := theStrokeOpsUse.Max()
+	if pathPeak == 0 || (spPeak == 0 && opsPeak == 0) {
+		theStrokeScratchPath = Path{}
+		theStrokeNormScratchPath = Path{}
+	} else {
+		spLimit := recent.ShrinkFactor * max(spPeak, minRetainedStrokeSubPaths)
+		opsLimit := recent.ShrinkFactor * max(opsPeak, minRetainedStrokeOps)
+		shrinkStrokeScratchPath(&theStrokeScratchPath, spLimit, opsLimit)
+		shrinkStrokeScratchPath(&theStrokeNormScratchPath, spLimit, opsLimit)
 	}
 	updateFillScratchRetainedLocked()
 }
