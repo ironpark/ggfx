@@ -93,8 +93,15 @@ func (s *openGLState) reset(context *context) error {
 	context.ctx.ActiveTexture(gl.TEXTURE0)
 	s.resetLastUniforms()
 
-	// reset runs at the initialization, when there are no vertex shaders, and after a context loss,
-	// when their names are stale and must not be deleted.
+	// Delete cached shared vertex shaders before dropping the map. On live contexts
+	// glDeleteShader defers freeing shaders still attached to live programs; on WebGL context loss
+	// deleteShader is a no-op while DeleteShader reclaims the JS object-map entry.
+	for _, vs := range s.vertexShaders {
+		if vs != nil && vs.shader != 0 {
+			context.ctx.DeleteShader(uint32(vs.shader))
+			vs.shader = 0
+		}
+	}
 	s.vertexShaders = nil
 
 	if s.arrayBuffer != 0 {

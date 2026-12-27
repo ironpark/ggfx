@@ -112,6 +112,9 @@ type values struct {
 }
 
 func (v *values) create(value js.Value) uint32 {
+	if value.IsNull() || value.IsUndefined() {
+		return 0
+	}
 	v.lastID++
 	id := v.lastID
 	if v.idToValue == nil {
@@ -126,6 +129,9 @@ func (v *values) get(id uint32) js.Value {
 }
 
 func (v *values) getID(value js.Value) (uint32, bool) {
+	if value.IsNull() || value.IsUndefined() {
+		return 0, false
+	}
 	for id, v := range v.idToValue {
 		if v.Equal(value) {
 			return id, true
@@ -463,6 +469,9 @@ func (c *defaultContext) GetInteger(pname uint32) int {
 		}
 		return int(id)
 	case MAX_TEXTURE_SIZE:
+		if ret.Type() != js.TypeNumber {
+			return 0
+		}
 		return ret.Int()
 	default:
 		panic(fmt.Sprintf("gl: unexpected pname at GetInteger: %d", pname))

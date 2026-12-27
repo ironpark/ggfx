@@ -109,6 +109,7 @@ type context struct {
 	ctx gl.Context
 
 	screenFramebuffer         framebufferNative // This might not be the default frame buffer '0' (e.g. iOS).
+	screenFramebufferCaptured bool
 	lastFramebuffer           framebufferNative
 	lastTexture               textureNative
 	lastViewportWidth         int
@@ -214,7 +215,11 @@ func (c *context) reset() error {
 	c.ctx.DepthMask(false)
 	c.ctx.Disable(gl.CULL_FACE)
 	c.blend(graphicsdriver.BlendSourceOver)
-	c.screenFramebuffer = framebufferNative(c.ctx.GetInteger(gl.FRAMEBUFFER_BINDING))
+	if !c.screenFramebufferCaptured {
+		c.screenFramebuffer = framebufferNative(c.ctx.GetInteger(gl.FRAMEBUFFER_BINDING))
+		c.screenFramebufferCaptured = true
+	}
+	c.bindFramebuffer(c.screenFramebuffer)
 	// TODO: Need to update screenFramebufferWidth/Height?
 	return nil
 }

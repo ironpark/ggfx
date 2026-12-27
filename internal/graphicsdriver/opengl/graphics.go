@@ -161,7 +161,7 @@ func (g *Graphics) present() (retErr error) {
 			continue
 		}
 		s.drawn = false
-		if s.presenter == nil || s.hidden.Load() {
+		if s.presenter == nil || s.screen == nil || s.hidden.Load() {
 			continue
 		}
 		if !switched {
@@ -232,6 +232,8 @@ func (g *Graphics) SetDrawingContext(context interface{ MakeContextCurrent() err
 	g.drawingContext = context
 	g.context.loaded = false
 	g.context.loadErr = nil
+	g.context.screenFramebuffer = 0
+	g.context.screenFramebufferCaptured = false
 	g.initialized = false
 	ctx := g.context.ctx
 	if d, ok := ctx.(*gl.DebugContext); ok {
@@ -383,6 +385,7 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	}
 	i.surface = s
 	s.screen = i
+	s.drawn = false
 	return i, nil
 }
 
@@ -400,7 +403,11 @@ func (s *Surface) copyScreen() {
 	}
 	ctx := s.graphics.context.ctx
 	if s.readFramebuffer == 0 {
-		s.readFramebuffer = framebufferNative(ctx.CreateFramebuffer())
+		f := ctx.CreateFramebuffer()
+		if f == 0 {
+			return
+		}
+		s.readFramebuffer = framebufferNative(f)
 	}
 	// Attaching the texture again each time is what makes the drawing context's changes to it
 	// visible here.
@@ -410,6 +417,9 @@ func (s *Surface) copyScreen() {
 	// the window's bottom: flip the rows.
 	w, h := int32(s.screen.width), int32(s.screen.height)
 	ctx.BlitFramebuffer(0, 0, w, h, 0, h, w, 0, gl.COLOR_BUFFER_BIT, gl.NEAREST)
+	// Detach the screen texture so glDeleteTextures in the drawing context does not leave its
+	// storage pinned by this shared presenter context's framebuffer across resizes.
+	ctx.FramebufferTexture2D(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, 0, 0)
 }
 
 // Dispose forgets the surface. The objects in its context go with the context, which the window
@@ -526,11 +536,6 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 	}
 
 	destination := dst.(*Image)
-	if destination.surface != nil {
-		destination.surface.drawn = true
-	}
-
-	g.drawCalled = true
 
 	if err := destination.setViewport(); err != nil {
 		return err
@@ -556,6 +561,14 @@ func (g *Graphics) DrawTriangles(dst graphicsdriver.Image, srcs [graphics.Shader
 	if err := g.useProgram(shader.(*Shader), uniforms, versions, imgs); err != nil {
 		return err
 	}
+
+	if len(dstRegions) == 0 {
+		return nil
+	}
+	if destination.surface != nil {
+		destination.surface.drawn = true
+	}
+	g.drawCalled = true
 
 	for _, dstRegion := range dstRegions {
 		// The scissor box is in window coordinates, whose Y is upward too, so

@@ -46,3 +46,71 @@ func (p *procAddressGetter) get(name string) uintptr {
 func (p *procAddressGetter) error() error {
 	return p.err
 }
+
+// isWGLInvalidProcAddress reports whether r is one of the documented wglGetProcAddress failure
+// sentinel return values (0, 1, 2, 3, or -1).
+func isWGLInvalidProcAddress(r uintptr) bool {
+	return r == 0 || r == 1 || r == 2 || r == 3 || r == ^uintptr(0)
+}
+
+// resolveWGLProcAddress resolves a GL symbol via wglGetProcAddress, falling back unconditionally
+// to opengl32.dll lookup whenever wglGetProcAddress returns a failure sentinel (regardless of
+// whatever Win32 thread error GetLastError returned).
+func resolveWGLProcAddress(
+	findWGL func() error,
+	callWGL func() (uintptr, error),
+	fallback func() (uintptr, error),
+) (uintptr, error) {
+	if err := findWGL(); err != nil {
+		return 0, err
+	}
+	r, _ := callWGL()
+	if !isWGLInvalidProcAddress(r) {
+		return r, nil
+	}
+	return fallback()
+}
+
+// resolveDesktopGLProcAddress resolves a desktop GL symbol on Linux/BSD with fallbacks across
+// GLX, libGL dlsym, and EGL in the order appropriate for Wayland vs non-Wayland environments.
+func resolveDesktopGLProcAddress(
+	name string,
+	preferEGL bool,
+	glxGet func(string) uintptr,
+	dlsymLibGL func(string) (uintptr, error),
+	loadEGL func() func(string) uintptr,
+) (uintptr, error) {
+	if preferEGL || glxGet == nil {
+		if eglGet := loadEGL(); eglGet != nil {
+			if proc := eglGet(name); proc != 0 {
+				return proc, nil
+			}
+		}
+		if dlsymLibGL != nil {
+			if proc, err := dlsymLibGL(name); err == nil && proc != 0 {
+				return proc, nil
+			}
+		}
+		if glxGet != nil {
+			if proc := glxGet(name); proc != 0 {
+				return proc, nil
+			}
+		}
+		return 0, fmt.Errorf("gl: failed to find %s via eglGetProcAddress, libGL, or glXGetProcAddress", name)
+	}
+
+	if proc := glxGet(name); proc != 0 {
+		return proc, nil
+	}
+	if dlsymLibGL != nil {
+		if proc, err := dlsymLibGL(name); err == nil && proc != 0 {
+			return proc, nil
+		}
+	}
+	if eglGet := loadEGL(); eglGet != nil {
+		if proc := eglGet(name); proc != 0 {
+			return proc, nil
+		}
+	}
+	return 0, fmt.Errorf("gl: failed to find %s via glXGetProcAddress, libGL, or eglGetProcAddress", name)
+}

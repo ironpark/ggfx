@@ -117,27 +117,19 @@ func preferEGLForDesktopGL() bool {
 }
 
 func getProcAddressGL(name string) (uintptr, error) {
-	glxGet := loadGLXGetProcAddress()
-	if preferEGLForDesktopGL() || glxGet == nil {
-		if eglGet := loadEGLGetProcAddress(); eglGet != nil {
-			if proc := eglGet(name); proc != 0 {
-				return proc, nil
-			}
+	var dlsymLibGL func(string) (uintptr, error)
+	if libGL != 0 {
+		dlsymLibGL = func(sym string) (uintptr, error) {
+			return purego.Dlsym(libGL, sym)
 		}
-		if libGL != 0 {
-			if proc, err := purego.Dlsym(libGL, name); err == nil && proc != 0 {
-				return proc, nil
-			}
-		}
-		if glxGet != nil {
-			if proc := glxGet(name); proc != 0 {
-				return proc, nil
-			}
-		}
-		return 0, fmt.Errorf("gl: failed to find %s via eglGetProcAddress, libGL, or glXGetProcAddress", name)
 	}
-
-	return glxGet(name), nil
+	return resolveDesktopGLProcAddress(
+		name,
+		preferEGLForDesktopGL(),
+		loadGLXGetProcAddress(),
+		dlsymLibGL,
+		loadEGLGetProcAddress,
+	)
 }
 
 func getProcAddressGLES(name string) (uintptr, error) {

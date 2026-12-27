@@ -46,6 +46,11 @@ type recordingGLContext struct {
 	loadCalls     int
 	enableCalls   int
 	maxTexSizeVal int
+
+	boundFramebuffer uint32
+	nextFramebuffer  uint32
+	createFBOZero    bool
+	linkStatusFail   bool
 }
 
 func (r *recordingGLContext) LoadFunctions() error {
@@ -61,11 +66,73 @@ func (r *recordingGLContext) DepthMask(bool)                                   {
 func (r *recordingGLContext) BlendFuncSeparate(uint32, uint32, uint32, uint32) {}
 func (r *recordingGLContext) BlendEquationSeparate(uint32, uint32)             {}
 func (r *recordingGLContext) GetInteger(pname uint32) int {
-	if pname == gl.MAX_TEXTURE_SIZE {
+	switch pname {
+	case gl.MAX_TEXTURE_SIZE:
 		return r.maxTexSizeVal
+	case gl.FRAMEBUFFER_BINDING:
+		return int(r.boundFramebuffer)
+	default:
+		return 0
 	}
-	return 0
 }
+
+func (r *recordingGLContext) CreateFramebuffer() uint32 {
+	if r.createFBOZero {
+		return 0
+	}
+	r.nextFramebuffer++
+	r.calls = append(r.calls, glCall{op: "CreateFramebuffer", u0: r.nextFramebuffer})
+	return r.nextFramebuffer
+}
+
+func (r *recordingGLContext) BindFramebuffer(target uint32, f uint32) {
+	if target == gl.FRAMEBUFFER {
+		r.boundFramebuffer = f
+	}
+	r.calls = append(r.calls, glCall{op: "BindFramebuffer", u0: target, i0: int(f)})
+}
+
+func (r *recordingGLContext) FramebufferTexture2D(target, attachment, textarget, texture uint32, level int32) {
+	r.calls = append(r.calls, glCall{op: "FramebufferTexture2D", u0: target, i0: int(attachment), i1: int(texture)})
+}
+
+func (r *recordingGLContext) CheckFramebufferStatus(uint32) uint32 {
+	return gl.FRAMEBUFFER_COMPLETE
+}
+
+func (r *recordingGLContext) Viewport(x, y, width, height int32) {
+	r.calls = append(r.calls, glCall{op: "Viewport", i0: int(width), i1: int(height)})
+}
+
+func (r *recordingGLContext) Scissor(x, y, width, height int32) {
+	r.calls = append(r.calls, glCall{op: "Scissor", i0: int(x), i1: int(y)})
+}
+
+func (r *recordingGLContext) DrawElements(mode uint32, count int32, xtype uint32, offset int) {
+	r.calls = append(r.calls, glCall{op: "DrawElements", u0: mode, i0: int(count), i1: offset})
+}
+
+func (r *recordingGLContext) FrontFace(mode uint32) {
+	r.calls = append(r.calls, glCall{op: "FrontFace", u0: mode})
+}
+
+func (r *recordingGLContext) CullFace(mode uint32) {
+	r.calls = append(r.calls, glCall{op: "CullFace", u0: mode})
+}
+
+func (r *recordingGLContext) DepthFunc(fn uint32) {
+	r.calls = append(r.calls, glCall{op: "DepthFunc", u0: fn})
+}
+
+func (r *recordingGLContext) GetProgrami(p uint32, pname uint32) int {
+	if pname == gl.LINK_STATUS && r.linkStatusFail {
+		return gl.FALSE
+	}
+	return gl.TRUE
+}
+
+func (r *recordingGLContext) GetProgramInfoLog(uint32) string { return "link failed" }
+func (r *recordingGLContext) GetShaderInfoLog(uint32) string  { return "" }
 
 func (r *recordingGLContext) DeleteFramebuffer(f uint32) {
 	r.calls = append(r.calls, glCall{op: "DeleteFramebuffer", u0: f})
@@ -439,5 +506,100 @@ func TestImageAndShaderDisposeIdempotent(t *testing.T) {
 	}
 	if !slices.Equal(rec.calls, wantSh) {
 		t.Fatalf("double Shader.Dispose() calls = %v, want %v", rec.calls, wantSh)
+	}
+}
+
+// TestContextResetPreservesScreenFramebuffer verifies go_opengl-B3: screenFramebuffer is captured
+// once per drawing context (reset on SetDrawingContext), rebound on context.reset(), and never
+// overwritten by a currently bound offscreen FBO during Reset().
+func TestContextResetPreservesScreenFramebuffer(t *testing.T) {
+	rec := &recordingGLContext{boundFramebuffer: 7}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	if g.context.screenFramebuffer != 7 {
+		t.Fatalf("initial screenFramebuffer = %d, want 7", g.context.screenFramebuffer)
+	}
+	if g.context.lastFramebuffer != 7 {
+		t.Fatalf("initial lastFramebuffer = %d, want 7", g.context.lastFramebuffer)
+	}
+
+	// Simulate an offscreen FBO (42) remaining bound when Reset() runs on a live context.
+	rec.nextFramebuffer = 41
+	offscreenFB, err := g.context.newFramebuffer(100, 0, 64, 64)
+	if err != nil {
+		t.Fatalf("newFramebuffer: %v", err)
+	}
+	if offscreenFB.native != 42 || rec.boundFramebuffer != 42 {
+		t.Fatalf("offscreenFB=%d bound=%d, want 42, 42", offscreenFB.native, rec.boundFramebuffer)
+	}
+
+	rec.resetCalls()
+	if err := g.Reset(); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if g.context.screenFramebuffer != 7 {
+		t.Fatalf("screenFramebuffer after Reset = %d, want 7 (must not be overwritten by offscreen FBO 42)", g.context.screenFramebuffer)
+	}
+	if g.context.lastFramebuffer != 7 || rec.boundFramebuffer != 7 {
+		t.Fatalf("lastFramebuffer=%d boundFramebuffer=%d after Reset, want 7, 7", g.context.lastFramebuffer, rec.boundFramebuffer)
+	}
+
+	// Screen framebuffer helper must target 7, not 42.
+	if sfb := g.context.newScreenFramebuffer(320, 240); sfb.native != 7 {
+		t.Fatalf("newScreenFramebuffer().native = %d, want 7", sfb.native)
+	}
+
+	// Deleting the offscreen FBO must not be skipped (no leak).
+	rec.resetCalls()
+	g.context.deleteFramebuffer(offscreenFB.native)
+	wantDel := []glCall{{op: "DeleteFramebuffer", u0: 42}}
+	if !slices.Equal(rec.calls, wantDel) {
+		t.Fatalf("deleteFramebuffer(42) calls = %v, want %v", rec.calls, wantDel)
+	}
+
+	// Switching the drawing context via SetDrawingContext resets capture for the new context.
+	rec.boundFramebuffer = 9
+	g.SetDrawingContext(&fakeDrawingContext{})
+	if err := g.Initialize(); err != nil {
+		t.Fatalf("Initialize on new drawing context: %v", err)
+	}
+	if g.context.screenFramebuffer != 9 || g.context.lastFramebuffer != 9 {
+		t.Fatalf("after SetDrawingContext+Initialize: screenFramebuffer=%d lastFramebuffer=%d, want 9, 9",
+			g.context.screenFramebuffer, g.context.lastFramebuffer)
+	}
+}
+
+// TestStateResetDeletesSharedVertexShaders verifies go_opengl-B7: openGLState.reset deletes cached
+// shared vertex shader objects before dropping the map.
+func TestStateResetDeletesSharedVertexShaders(t *testing.T) {
+	rec := &recordingGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	g.state.vertexShaders = map[int]*vertexShader{
+		0: {shader: 31},
+		1: {shader: 32},
+		2: {shader: 0},
+	}
+
+	rec.resetCalls()
+	if err := g.state.reset(&g.context); err != nil {
+		t.Fatal(err)
+	}
+	if g.state.vertexShaders != nil {
+		t.Fatalf("vertexShaders = %v, want nil", g.state.vertexShaders)
+	}
+	var deleted []uint32
+	for _, c := range rec.calls {
+		if c.op == "DeleteShader" {
+			deleted = append(deleted, c.u0)
+		}
+	}
+	slices.Sort(deleted)
+	if !slices.Equal(deleted, []uint32{31, 32}) {
+		t.Fatalf("deleted shared vertex shaders = %v, want [31 32]", deleted)
 	}
 }

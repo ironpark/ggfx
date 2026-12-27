@@ -72,6 +72,7 @@ func (i *Image) Dispose() {
 	}
 	if i.surface != nil && i.surface.screen == i {
 		i.surface.screen = nil
+		i.surface.drawn = false
 	}
 	i.surface = nil
 	i.hasDepth = false
@@ -112,6 +113,9 @@ func (i *Image) setViewport() error {
 }
 
 func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
+	if i.surface != nil {
+		return errors.New("opengl: ReadPixels cannot be called on the screen")
+	}
 	if err := i.ensureFramebuffer(); err != nil {
 		return err
 	}

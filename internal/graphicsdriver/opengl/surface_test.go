@@ -17,10 +17,12 @@
 package opengl
 
 import (
+	"image"
 	"slices"
 	"testing"
 
 	"github.com/ironpark/ggfx/internal/color"
+	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/opengl/gl"
 )
@@ -30,13 +32,16 @@ type surfaceTestGLContext struct {
 
 	flushCalls      int
 	blitCalls       int
+	readPixelsCalls int
 	nextTexture     uint32
 	nextFramebuffer uint32
+	createFBOZero   bool
 	nextSync        uintptr
 	procAddrFn      func(string) uintptr
 	procAddrSet     int
 	currentCtx      string
 	events          []string
+	fboAttachments  []uint32
 }
 
 func (c *surfaceTestGLContext) Flush() {
@@ -82,15 +87,26 @@ func (c *surfaceTestGLContext) TexImage2D(uint32, int32, int32, int32, int32, ui
 }
 
 func (c *surfaceTestGLContext) CreateFramebuffer() uint32 {
+	if c.createFBOZero {
+		return 0
+	}
 	c.nextFramebuffer++
 	return c.nextFramebuffer
 }
 
-func (c *surfaceTestGLContext) BindFramebuffer(uint32, uint32)                             {}
-func (c *surfaceTestGLContext) FramebufferTexture2D(uint32, uint32, uint32, uint32, int32) {}
+func (c *surfaceTestGLContext) BindFramebuffer(target, fb uint32) {
+	c.events = append(c.events, c.currentCtx+":BindFramebuffer")
+}
+func (c *surfaceTestGLContext) FramebufferTexture2D(target, attachment, textarget, texture uint32, level int32) {
+	c.fboAttachments = append(c.fboAttachments, texture)
+	c.events = append(c.events, c.currentCtx+":FramebufferTexture2D")
+}
 func (c *surfaceTestGLContext) BlitFramebuffer(int32, int32, int32, int32, int32, int32, int32, int32, uint32, uint32) {
 	c.blitCalls++
 	c.events = append(c.events, c.currentCtx+":BlitFramebuffer")
+}
+func (c *surfaceTestGLContext) ReadPixels([]byte, int32, int32, int32, int32, uint32, uint32) {
+	c.readPixelsCalls++
 }
 
 func (c *surfaceTestGLContext) SetProcAddressFunc(fn func(string) uintptr) {
@@ -319,7 +335,10 @@ func TestPresentSynchronizesAcrossContexts(t *testing.T) {
 		"draw:FenceSync",
 		"draw:Flush",
 		"p1:WaitSync",
+		"p1:BindFramebuffer",
+		"p1:FramebufferTexture2D",
 		"p1:BlitFramebuffer",
+		"p1:FramebufferTexture2D",
 		"p1:FenceSync",
 		"p1:Flush",
 		"p1:SwapBuffers",
@@ -329,5 +348,151 @@ func TestPresentSynchronizesAcrossContexts(t *testing.T) {
 	}
 	if !slices.Equal(rec.events, want) {
 		t.Fatalf("present sync events:\n got: %v\nwant: %v", rec.events, want)
+	}
+	// Verify go_opengl-B9: copyScreen attaches the screen texture, blits, and detaches (texture 0).
+	if len(rec.fboAttachments) < 2 || rec.fboAttachments[len(rec.fboAttachments)-1] != 0 {
+		t.Fatalf("copyScreen FBO attachments = %v, want trailing 0 detach", rec.fboAttachments)
+	}
+}
+
+// TestPresentSkipsDisposedReplacedAndFailedDraws verifies go_opengl-B5.
+func TestPresentSkipsDisposedReplacedAndFailedDraws(t *testing.T) {
+	rec := &surfaceTestGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	g.SetDrawingContext(&fakeDrawingContext{})
+	if err := g.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	p1 := &fakePresenter{}
+	p2 := &fakePresenter{}
+	s1 := &Surface{graphics: g, presenter: p1}
+	s2 := &Surface{graphics: g, presenter: p2}
+	g.surfaces = []*Surface{s1, s2}
+
+	scr1, err := s1.NewScreenImage(64, 64)
+	if err != nil {
+		t.Fatalf("s1.NewScreenImage: %v", err)
+	}
+	scr2, err := s2.NewScreenImage(64, 64)
+	if err != nil {
+		t.Fatalf("s2.NewScreenImage: %v", err)
+	}
+
+	// 1. Disposing a drawn screen image clears s1.drawn and s1.screen.
+	s1.drawn = true
+	scr1.Dispose()
+	if s1.screen != nil || s1.drawn {
+		t.Fatalf("after Dispose: s1.screen=%v s1.drawn=%v, want nil, false", s1.screen, s1.drawn)
+	}
+
+	// 2. Even if s1.drawn is somehow true while s1.screen == nil, present() skips s1 and still
+	// gives s2 SwapInterval(1) (first actually presented surface).
+	s1.drawn = true
+	s2.drawn = true
+	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
+		t.Fatalf("End(FlushModePresent): %v", err)
+	}
+	if p1.makeCurrentCalls != 0 || p1.swapBuffersCalls != 0 {
+		t.Fatalf("disposed s1 presented: makeCurrent=%d swap=%d, want 0, 0", p1.makeCurrentCalls, p1.swapBuffersCalls)
+	}
+	if len(p2.swapIntervals) != 1 || p2.swapIntervals[0] != 1 {
+		t.Fatalf("s2 SwapIntervals = %v, want [1]", p2.swapIntervals)
+	}
+
+	// 3. Replacing a surface's screen image clears s2.drawn.
+	s2.drawn = true
+	scr2, err = s2.NewScreenImage(128, 128)
+	if err != nil {
+		t.Fatalf("s2.NewScreenImage resize: %v", err)
+	}
+	if s2.drawn {
+		t.Fatal("s2.drawn = true after NewScreenImage, want false")
+	}
+
+	// 4. DrawTriangles does not set drawn when len(dstRegions)==0, setViewport fails, or link fails.
+	uniforms := make([]uint32, graphics.PreservedUniformDwordCount)
+	okShader := makeLinkedShader(g, 1, [graphics.ShaderSrcImageCount]int32{-1, -1, -1, -1})
+	okShader.desc = &graphicsdriver.ShaderDescriptor{}
+	var noSrcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+
+	// 4a. setViewport failure (CreateFramebuffer returns 0).
+	rec.createFBOZero = true
+	if err := g.DrawTriangles(scr2, noSrcs, okShader, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 6}}, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err == nil {
+		t.Fatal("expected DrawTriangles error when CreateFramebuffer returns 0")
+	}
+	if s2.drawn {
+		t.Fatal("s2.drawn = true after failed setViewport, want false")
+	}
+	rec.createFBOZero = false
+
+	// 4b. useProgram / shader link failure.
+	rec.linkStatusFail = true
+	badShader := &Shader{graphics: g, p: 2, vertex: &vertexShader{shader: 1}, fs: 2, desc: &graphicsdriver.ShaderDescriptor{}}
+	if err := g.DrawTriangles(scr2, noSrcs, badShader, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 6}}, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err == nil {
+		t.Fatal("expected DrawTriangles error when shader link fails")
+	}
+	if s2.drawn {
+		t.Fatal("s2.drawn = true after failed useProgram, want false")
+	}
+	rec.linkStatusFail = false
+
+	// 4c. Empty dstRegions does not mark surface drawn.
+	if err := g.DrawTriangles(scr2, noSrcs, okShader, nil, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatalf("DrawTriangles empty dstRegions: %v", err)
+	}
+	if s2.drawn {
+		t.Fatal("s2.drawn = true after empty dstRegions draw, want false")
+	}
+
+	// 4d. Non-empty successful DrawTriangles marks surface drawn.
+	if err := g.DrawTriangles(scr2, noSrcs, okShader, []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 6}}, 0, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1}); err != nil {
+		t.Fatalf("DrawTriangles valid: %v", err)
+	}
+	if !s2.drawn {
+		t.Fatal("s2.drawn = false after valid non-empty DrawTriangles, want true")
+	}
+
+	// 5. copyScreen returns early if CreateFramebuffer returns 0.
+	s3 := &Surface{graphics: g, presenter: &fakePresenter{}}
+	if _, err := s3.NewScreenImage(32, 32); err != nil {
+		t.Fatalf("s3.NewScreenImage: %v", err)
+	}
+	rec.createFBOZero = true
+	blitsBefore := rec.blitCalls
+	attachBefore := len(rec.fboAttachments)
+	s3.copyScreen()
+	if rec.blitCalls != blitsBefore || len(rec.fboAttachments) != attachBefore || s3.readFramebuffer != 0 {
+		t.Fatalf("copyScreen with failed CreateFramebuffer: blits=%d->%d attachments=%d->%d readFBO=%d",
+			blitsBefore, rec.blitCalls, attachBefore, len(rec.fboAttachments), s3.readFramebuffer)
+	}
+}
+
+// TestReadPixelsRejectsScreenImage verifies go_opengl-B6.
+func TestReadPixelsRejectsScreenImage(t *testing.T) {
+	rec := &surfaceTestGLContext{}
+	g := newGraphics(rec, color.ColorSpaceSRGB)
+	if err := g.Initialize(); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+
+	for _, withPresenter := range []bool{false, true} {
+		var p Presenter
+		if withPresenter {
+			p = &fakePresenter{}
+		}
+		s := &Surface{graphics: g, presenter: p}
+		img, err := s.NewScreenImage(16, 16)
+		if err != nil {
+			t.Fatalf("NewScreenImage(presenter=%v): %v", withPresenter, err)
+		}
+		buf := make([]byte, 4*4*4)
+		err = img.ReadPixels([]graphicsdriver.PixelsArgs{{Pixels: buf, Region: image.Rect(0, 0, 4, 4)}})
+		if err == nil {
+			t.Fatalf("ReadPixels on screen (presenter=%v) succeeded, want error", withPresenter)
+		}
+	}
+	if rec.readPixelsCalls != 0 {
+		t.Fatalf("glReadPixels called %d times on screen images, want 0", rec.readPixelsCalls)
 	}
 }

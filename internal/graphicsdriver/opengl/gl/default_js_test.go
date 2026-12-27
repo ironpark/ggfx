@@ -165,3 +165,87 @@ func TestTmpArrayBufferTrimAndClose(t *testing.T) {
 		t.Fatalf("TmpArrayBufferByteLength after Close = %d, want 0", got)
 	}
 }
+
+func TestCreateReturnsZeroOnNullOrUndefined(t *testing.T) {
+	for _, retExpr := range []string{"null", "undefined"} {
+		t.Run(retExpr, func(t *testing.T) {
+			src := fmt.Sprintf(`(() => {
+  const nop = function () { return %s; };
+  const ctx = {
+    getParameter: function (pname) { return null; },
+  };
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop in target) { return target[prop]; }
+      return nop;
+    },
+  });
+})()`, retExpr)
+			v := js.Global().Call("eval", src)
+			c, err := gl.NewDefaultContext(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if id := c.CreateBuffer(); id != 0 {
+				t.Errorf("CreateBuffer() = %d, want 0", id)
+			}
+			if id := c.CreateFramebuffer(); id != 0 {
+				t.Errorf("CreateFramebuffer() = %d, want 0", id)
+			}
+			if id := c.CreateProgram(); id != 0 {
+				t.Errorf("CreateProgram() = %d, want 0", id)
+			}
+			if id := c.CreateShader(gl.VERTEX_SHADER); id != 0 {
+				t.Errorf("CreateShader() = %d, want 0", id)
+			}
+			if id := c.CreateTexture(); id != 0 {
+				t.Errorf("CreateTexture() = %d, want 0", id)
+			}
+			if id := c.CreateVertexArray(); id != 0 {
+				t.Errorf("CreateVertexArray() = %d, want 0", id)
+			}
+			if got := gl.TrackedObjectCount(c); got != 0 {
+				t.Errorf("TrackedObjectCount = %d, want 0", got)
+			}
+			if fb := c.GetInteger(gl.FRAMEBUFFER_BINDING); fb != 0 {
+				t.Errorf("GetInteger(FRAMEBUFFER_BINDING) = %d, want 0", fb)
+			}
+		})
+	}
+}
+
+func TestGetIntegerMaxTextureSizeContextLoss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		retExpr string
+		want    int
+	}{
+		{name: "null", retExpr: "null", want: 0},
+		{name: "undefined", retExpr: "undefined", want: 0},
+		{name: "number", retExpr: "4096", want: 4096},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf(`(() => {
+  const nop = function () { return null; };
+  const ctx = {
+    getParameter: function (pname) { return %s; },
+  };
+  return new Proxy(ctx, {
+    get(target, prop) {
+      if (prop in target) { return target[prop]; }
+      return nop;
+    },
+  });
+})()`, tc.retExpr)
+			v := js.Global().Call("eval", src)
+			c, err := gl.NewDefaultContext(v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.GetInteger(gl.MAX_TEXTURE_SIZE); got != tc.want {
+				t.Fatalf("GetInteger(MAX_TEXTURE_SIZE) = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
