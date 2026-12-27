@@ -288,18 +288,18 @@ func TestResourceCreateDescriptors(t *testing.T) {
 		for _, b := range binds {
 			t.Run(fmt.Sprintf("format %d bind %d", c.format, b.bind), func(t *testing.T) {
 				tbl, dev := newTestTable(t)
-				a := texArgs(1, c.format, 3, 5)
+				a := texArgs(1, c.format, 300, 129) // 3 x 2 tiles
 				a.Bind = b.bind
 				mustCreate(t, tbl, a)
 				wantCalls(t, dev, fmt.Sprintf("new-texture %+v", gpu3d.TextureDesc{
-					Width: 3, Height: 5, Format: c.want, Usage: b.usage,
+					Width: 300, Height: 129, Format: c.want, Usage: b.usage,
 				}))
 				r := tbl.items[1]
 				if r.kind != kindTexture || r.tex == nil {
 					t.Fatalf("record kind %d, texture %v; want a texture with a GPU object", r.kind, r.tex)
 				}
-				if tbl.total != 3*5*c.texel {
-					t.Fatalf("total %d, want %d", tbl.total, 3*5*c.texel)
+				if tbl.total != 384*256*c.texel {
+					t.Fatalf("total %d, want %d", tbl.total, 384*256*c.texel)
 				}
 			})
 		}
@@ -336,8 +336,8 @@ func TestResourceCreateRecorded(t *testing.T) {
 	if got := mustGet(t, tbl, vtest.Transfer{Handle: 2, Stride: 60, W: 60, H: 1, D: 1, Size: 60}); !slices.Equal(got, data) {
 		t.Fatalf("buffer read back %v, want %v", got, data)
 	}
-	if tbl.total != 64*64*4+60 {
-		t.Fatalf("total %d, want %d", tbl.total, 64*64*4+60)
+	if tbl.total != 128*128*4+60 {
+		t.Fatalf("total %d, want %d", tbl.total, 128*128*4+60)
 	}
 }
 
@@ -395,8 +395,8 @@ func TestResourceCreateDuplicate(t *testing.T) {
 	if tbl.items[1] != first || first.kind != kindTexture || first.args.Width != 4 {
 		t.Fatal("a refused duplicate replaced the record of handle 1")
 	}
-	if tbl.total != 4*4*4 {
-		t.Fatalf("total %d, want %d", tbl.total, 4*4*4)
+	if tbl.total != gpu3d.MinResourceBytes {
+		t.Fatalf("total %d, want %d", tbl.total, gpu3d.MinResourceBytes)
 	}
 	wantCalls(t, dev, rgbaTexture(4, 4))
 }
@@ -415,8 +415,8 @@ func TestResourceCreateDeviceFailure(t *testing.T) {
 	// A later create with the same handle works when the device works.
 	delete(dev.fail, "new-texture")
 	mustCreate(t, tbl, texArgs(1, 67, 4, 4))
-	if tbl.total != 4*4*4 {
-		t.Fatalf("total %d, want %d", tbl.total, 4*4*4)
+	if tbl.total != gpu3d.MinResourceBytes {
+		t.Fatalf("total %d, want %d", tbl.total, gpu3d.MinResourceBytes)
 	}
 	wantCalls(t, dev, rgbaTexture(4, 4), rgbaTexture(4, 4))
 }
@@ -448,6 +448,48 @@ func TestResourceLimitBytes(t *testing.T) {
 		t.Fatalf("total %d, want %d", tbl.total, 1<<30)
 	}
 	wantCalls(t, dev)
+}
+
+// TestResourceLimitTiled fills the table with textures that take much more memory on a GPU than their texels.
+// The device made each of them, so the table counts the memory of whole tiles and at least 64 KiB for each one.
+func TestResourceLimitTiled(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		args func(handle uint32) vtest.ResourceArgs
+		each int64 // bytes that one texture counts
+	}{
+		{"1 x 1 R8", func(h uint32) vtest.ResourceArgs { return texArgs(h, proto.FormatR8Unorm, 1, 1) }, 64 << 10},
+		{"1 x 8192 R8", func(h uint32) vtest.ResourceArgs { return texArgs(h, proto.FormatR8Unorm, 1, 8192) }, 128 * 8192},
+		{"1 x 8192 RGBA8", func(h uint32) vtest.ResourceArgs { return texArgs(h, proto.FormatR8G8B8A8Unorm, 1, 8192) }, 128 * 8192 * 4},
+		{"8192 x 1 RGBA8", func(h uint32) vtest.ResourceArgs { return texArgs(h, proto.FormatR8G8B8A8Unorm, 8192, 1) }, 128 * 8192 * 4},
+		{"129 x 129 RGBA8", func(h uint32) vtest.ResourceArgs { return texArgs(h, proto.FormatR8G8B8A8Unorm, 129, 129) }, 256 * 256 * 4},
+		{"1 x 8192 depth", func(h uint32) vtest.ResourceArgs { return depthTexArgs(h, 1, 8192, proto.BindDepthStencil) }, 128 * 8192 * 4},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tbl, _ := newTestTable(t)
+			want := int(maxTotalBytes / c.each)
+			var err error
+			for err == nil && len(tbl.items) <= want {
+				err = tbl.create(c.args(uint32(len(tbl.items) + 1)))
+			}
+			if err == nil || len(tbl.items) != want {
+				t.Fatalf("the table holds %d textures and total %d, want the limit after %d", len(tbl.items), tbl.total, want)
+			}
+			wantErr(t, err, "the limit is 1073741824")
+			if err := tbl.unref(1); err != nil {
+				t.Fatal(err)
+			}
+			mustCreate(t, tbl, c.args(uint32(want+1)))
+			for h := uint32(2); h <= uint32(want+1); h++ {
+				if err := tbl.unref(h); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tbl.total != 0 {
+				t.Fatalf("total %d after the last unref, want 0", tbl.total)
+			}
+		})
+	}
 }
 
 func TestResourceLimitCount(t *testing.T) {
@@ -832,15 +874,15 @@ func TestResourceDepth(t *testing.T) {
 
 func TestResourceUnrefClose(t *testing.T) {
 	tbl, dev := newTestTable(t)
-	mustCreate(t, tbl, texArgs(1, proto.FormatR8G8B8A8Unorm, 4, 4)) // 64 bytes
+	mustCreate(t, tbl, texArgs(1, proto.FormatR8G8B8A8Unorm, 4, 4)) // 64 KiB, the smallest count of a texture
 	mustCreate(t, tbl, bufArgs(2, 8))                               // 8 bytes
 	mustCreate(t, tbl, depthArgs(3, 2, 2))                          // 16 bytes
 	mustCreate(t, tbl, bufArgs(4, 4))                               // 4 bytes, no GPU object
 	if _, err := tbl.gpuBuffer(2); err != nil {
 		t.Fatal(err)
 	}
-	if tbl.total != 92 {
-		t.Fatalf("total %d, want 92", tbl.total)
+	if tbl.total != 64<<10+28 {
+		t.Fatalf("total %d, want %d", tbl.total, 64<<10+28)
 	}
 
 	if err := tbl.unref(1); err != nil {
@@ -866,8 +908,8 @@ func TestResourceUnrefClose(t *testing.T) {
 
 	// Handle 1 is free again.
 	mustCreate(t, tbl, texArgs(1, proto.FormatR8G8B8A8Unorm, 4, 4))
-	if tbl.total != 68 {
-		t.Fatalf("total %d after create, want 68", tbl.total)
+	if tbl.total != 64<<10+4 {
+		t.Fatalf("total %d after create, want %d", tbl.total, 64<<10+4)
 	}
 	calls := []string{
 		rgbaTexture(4, 4),

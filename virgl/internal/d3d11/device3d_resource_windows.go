@@ -34,12 +34,6 @@ const (
 	// maxPendingBytes is the number of bytes of closed resources and of updates at which the device waits for
 	// the GPU.
 	maxPendingBytes = 64 << 20
-	// minClosedBytes is the smallest number of bytes that a closed buffer or texture counts, so the device
-	// waits after 1024 small ones.
-	minClosedBytes = 64 << 10
-	// tileSide is the approximate side of a GPU tile, in texels. A GPU stores a texture in tiles, so a texture
-	// or an update of 1 by 8192 texels takes much more memory than its texels.
-	tileSide = 128
 )
 
 var (
@@ -201,7 +195,7 @@ func (b *buffer3D) Close() {
 	if b.buf != nil {
 		b.buf.Release()
 		b.buf = nil
-		b.dev.countPending(max(b.desc.Size, minClosedBytes))
+		b.dev.countPending(max(b.desc.Size, gpu3d.MinResourceBytes))
 	}
 }
 
@@ -405,7 +399,7 @@ func (t *texture3D) Update(r image.Rectangle, p []byte, stride int) error {
 
 	box := rectBox(r)
 	t.dev.context.UpdateSubresource(unsafe.Pointer(t.tex), 0, &box, unsafe.Pointer(&p[0]), uint32(stride), 0)
-	t.dev.countPending(tiledBytes(w, h, t.desc.Format))
+	t.dev.countPending(gpu3d.TiledBytes(w, h, t.desc.Format))
 	return nil
 }
 
@@ -519,12 +513,6 @@ func (t *texture3D) Close() {
 	if t.tex != nil {
 		t.tex.Release()
 		t.tex = nil
-		t.dev.countPending(max(tiledBytes(t.desc.Width, t.desc.Height, t.desc.Format), minClosedBytes))
+		t.dev.countPending(t.desc.MemoryBytes())
 	}
-}
-
-// tiledBytes returns the bytes of w by h texels of the format f, with both sides rounded up to tileSide.
-func tiledBytes(w, h int, f gpu3d.Format) int {
-	up := func(side int) int { return (side + tileSide - 1) / tileSide * tileSide }
-	return up(w) * up(h) * f.Size()
 }

@@ -27,7 +27,7 @@ import (
 // Limits of the resource table. Each value is an inclusive bound.
 const (
 	maxResources    = 65536     // resources of one family
-	maxTotalBytes   = 1 << 30   // bytes of all resources of one family
+	maxTotalBytes   = 1 << 30   // bytes that all resources of one family count, see resource.charge
 	maxBufferBytes  = 256 << 20 // largest buffer, in bytes
 	maxTextureSide  = 8192      // largest texture width and height
 	maxTextureBytes = 256 << 20 // largest texture, in bytes
@@ -59,7 +59,7 @@ type resource struct {
 type resourceTable struct {
 	dev   gpu3d.Device
 	items map[uint32]*resource
-	total int64 // bytes of all resources
+	total int64 // bytes that all resources count
 }
 
 // newResourceTable returns an empty table that creates GPU objects on dev.
@@ -86,7 +86,7 @@ func (t *resourceTable) create(a vtest.ResourceArgs) error {
 		return err
 	}
 	r := &resource{args: a, kind: kind}
-	size := r.size()
+	size := r.charge()
 	if t.total+size > maxTotalBytes {
 		return fmt.Errorf("virgl: resource %d: the total would be %d bytes, the limit is %d", a.Handle, t.total+size, maxTotalBytes)
 	}
@@ -94,24 +94,13 @@ func (t *resourceTable) create(a vtest.ResourceArgs) error {
 	case kindBuffer:
 		r.data = make([]byte, a.Width)
 	case kindTexture:
-		format, _ := textureFormat(a.Format) // validateArgs accepted the format
-		tex, err := t.dev.NewTexture(gpu3d.TextureDesc{
-			Width:  int(a.Width),
-			Height: int(a.Height),
-			Format: format,
-			Usage:  textureUsage(a.Bind),
-		})
+		tex, err := t.dev.NewTexture(r.textureDesc())
 		if err != nil {
 			return fmt.Errorf("virgl: resource %d: new texture: %w", a.Handle, err)
 		}
 		r.tex = tex
 	case kindDepthTexture:
-		tex, err := t.dev.NewTexture(gpu3d.TextureDesc{
-			Width:  int(a.Width),
-			Height: int(a.Height),
-			Format: gpu3d.FormatD24S8,
-			Usage:  depthUsage(a.Bind),
-		})
+		tex, err := t.dev.NewTexture(r.textureDesc())
 		if err != nil {
 			return fmt.Errorf("virgl: resource %d: new depth texture: %w", a.Handle, err)
 		}
@@ -129,7 +118,7 @@ func (t *resourceTable) unref(handle uint32) error {
 		return err
 	}
 	r.closeGPU()
-	t.total -= r.size()
+	t.total -= r.charge()
 	delete(t.items, handle)
 	return nil
 }
@@ -306,8 +295,8 @@ func texelSize(kind resourceKind, format uint32) uint32 {
 	return depthTexelBytes
 }
 
-// sizeOf returns the bytes of a resource of the given kind, format, and size. The table counts these
-// bytes against its total, and the layout of the resource reports them as the layer stride.
+// sizeOf returns the linear bytes of a resource of the given kind, format, and size, without padding. The
+// layout of the resource reports them as the layer stride.
 func sizeOf(kind resourceKind, format, width, height uint32) int64 {
 	if kind == kindBuffer {
 		return int64(width)
@@ -315,8 +304,25 @@ func sizeOf(kind resourceKind, format, width, height uint32) int64 {
 	return int64(width) * int64(height) * int64(texelSize(kind, format))
 }
 
-// size returns the bytes that the record counts against the total of its family.
-func (r *resource) size() int64 {
+// textureDesc returns the descriptor of the GPU texture of a color texture or a depth texture.
+func (r *resource) textureDesc() gpu3d.TextureDesc {
+	d := gpu3d.TextureDesc{Width: int(r.args.Width), Height: int(r.args.Height)}
+	if r.kind == kindDepthTexture {
+		d.Format, d.Usage = gpu3d.FormatD24S8, depthUsage(r.args.Bind)
+		return d
+	}
+	d.Format, _ = textureFormat(r.args.Format) // validateArgs accepted the format
+	d.Usage = textureUsage(r.args.Bind)
+	return d
+}
+
+// charge returns the bytes that the record counts against the total of its family. A texture with a GPU object
+// counts an estimate of its GPU memory, which is at least its linear size. A buffer and a depth record count
+// their linear size.
+func (r *resource) charge() int64 {
+	if r.kind == kindTexture || r.kind == kindDepthTexture {
+		return int64(r.textureDesc().MemoryBytes())
+	}
 	return sizeOf(r.kind, r.args.Format, r.args.Width, r.args.Height)
 }
 

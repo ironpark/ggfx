@@ -36,7 +36,8 @@ const bufferBlockBytes = 1
 // It runs the validation of CreateResource for the arguments.
 // It accepts exactly the shapes that CreateResource accepts, and it gives the same error for any other shape.
 // A buffer of height 0 has the layout of a buffer of height 1.
-// The layer stride is the size that the resource table counts for the resource.
+// The layer stride is the linear size of the resource. A texture can count more against the total bytes of its
+// family, because a GPU stores it in tiles.
 // LayoutOf does not read the table, so it does not apply the limits that depend on other resources.
 // Those limits are the handle in use, the count of resources, and the total bytes.
 func LayoutOf(a vtest.ResourceArgs) (FormatLayout, error) {

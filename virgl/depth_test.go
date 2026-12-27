@@ -709,8 +709,8 @@ func TestResourceDepthTexture(t *testing.T) {
 	mustCreate(t, tbl, depthTexArgs(3, 4, 4, proto.BindSamplerView))
 	sampled := gpu3d.UsageDepthStencil | gpu3d.UsageSampled
 	wantCalls(t, dev, depthTextureCall(4, 4, gpu3d.UsageDepthStencil), depthTextureCall(4, 4, sampled), depthTextureCall(4, 4, sampled))
-	if tbl.total != 3*64 {
-		t.Fatalf("total %d, want 192", tbl.total)
+	if tbl.total != 3*gpu3d.MinResourceBytes {
+		t.Fatalf("total %d, want %d", tbl.total, 3*gpu3d.MinResourceBytes)
 	}
 
 	box := vtest.Transfer{Handle: 1, W: 1, H: 1, D: 1, Size: 4}
@@ -731,8 +731,8 @@ func TestResourceDepthTexture(t *testing.T) {
 	if err := tbl.unref(1); err != nil {
 		t.Fatal(err)
 	}
-	if tbl.total != 2*64 {
-		t.Fatalf("total %d after unref, want 128", tbl.total)
+	if tbl.total != 2*gpu3d.MinResourceBytes {
+		t.Fatalf("total %d after unref, want %d", tbl.total, 2*gpu3d.MinResourceBytes)
 	}
 	wantCalls(t, dev, depthTextureCall(4, 4, gpu3d.UsageDepthStencil), depthTextureCall(4, 4, sampled),
 		depthTextureCall(4, 4, sampled), "texture1 close")

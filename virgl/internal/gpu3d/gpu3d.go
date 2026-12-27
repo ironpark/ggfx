@@ -115,6 +115,28 @@ func (f Format) Size() int {
 	return 0
 }
 
+// The memory of a GPU that a texture takes. A GPU stores a texture in tiles, so a texture of 1 by 8192 texels
+// takes much more memory than its texels. Both values are estimates. The driver of an NVIDIA GTX 1660 Ti took
+// 512 KiB for 1 by 8192 texels of FormatR8, and 64 KiB for a render target of one texel.
+const (
+	tileSide = 128 // side of a tile, in texels
+
+	// MinResourceBytes is the smallest number of bytes that counts for one texture or one closed buffer.
+	MinResourceBytes = 64 << 10
+)
+
+// TiledBytes returns the bytes of w by h texels of the format f, with both sides rounded up to whole tiles.
+func TiledBytes(w, h int, f Format) int {
+	up := func(side int) int { return (side + tileSide - 1) / tileSide * tileSide }
+	return up(w) * up(h) * f.Size()
+}
+
+// MemoryBytes returns an estimate of the GPU memory of a texture: its whole tiles, and at least
+// MinResourceBytes. A limit on GPU memory counts it.
+func (d TextureDesc) MemoryBytes() int {
+	return max(TiledBytes(d.Width, d.Height, d.Format), MinResourceBytes)
+}
+
 // Color reports whether f is a color format that a texture can use. A shader that samples
 // FormatRGBX8 or FormatBGRX8 reads the stored alpha byte, so the caller replaces that alpha.
 func (f Format) Color() bool {

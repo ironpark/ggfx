@@ -106,6 +106,12 @@ func TestLayoutErrors(t *testing.T) {
 	}
 }
 
+// recordBytes returns the linear bytes of a resource of the table of dec.
+func recordBytes(dec *Decoder, handle uint32) int64 {
+	r := dec.fam.table.items[handle]
+	return sizeOf(r.kind, r.args.Format, r.args.Width, r.args.Height)
+}
+
 // TestLayoutOfBufferHeight verifies that a buffer of height 0 and a buffer of height 1 have the same
 // layout, as CreateResource accepts both.
 func TestLayoutOfBufferHeight(t *testing.T) {
@@ -119,7 +125,7 @@ func TestLayoutOfBufferHeight(t *testing.T) {
 			t.Fatalf("LayoutOf of a buffer with height %d = %+v, %v; want %+v", height, got, err, want)
 		}
 		mustCreateResource(t, dec, a)
-		if size := dec.fam.table.items[a.Handle].size(); size != int64(got.LayerStride) {
+		if size := recordBytes(dec, a.Handle); size != int64(got.LayerStride) {
 			t.Fatalf("height %d: layer stride %d, resource size %d", height, got.LayerStride, size)
 		}
 	}
@@ -207,7 +213,7 @@ func TestLayoutMatchesCreateResource(t *testing.T) {
 				if c.ok != nil {
 					*c.ok = append(*c.ok, f)
 				}
-				if size := dec.fam.table.items[c.a.Handle].size(); size != int64(got.LayerStride) {
+				if size := recordBytes(dec, c.a.Handle); size != int64(got.LayerStride) {
 					t.Errorf("format %d, %s: layer stride %d, resource size %d", f, c.shape, got.LayerStride, size)
 				}
 			}
