@@ -784,15 +784,19 @@ type drawScratch struct {
 	quadSources   []*render.Image
 	quadRegions   []image.Rectangle
 
-	verticesUse recent.Peak
-	indicesUse  recent.Peak
+	verticesUse      recent.Peak
+	indicesUse       recent.Peak
+	quadInstancesUse recent.Peak
+	quadSourcesUse   recent.Peak
+	quadRegionsUse   recent.Peak
 }
 
 const (
 	minPooledScratch  = 4096
+	minPooledQuads    = 2048
 	maxPooledVertices = 1 << 22 // 4,194,304 floats (16 MiB)
 	maxPooledIndices  = 1 << 21 // 2,097,152 uint32s (8 MiB)
-	maxPooledQuads    = 2048
+	maxPooledQuads    = 1 << 18 // 262,144 quads (~22 MiB across instances, sources, and regions)
 )
 
 var theDrawScratchPool = pool.Pool[*drawScratch]{
@@ -804,29 +808,22 @@ func getDrawScratch() *drawScratch {
 }
 
 func putDrawScratch(s *drawScratch) {
-	s.vertices = trimScratchRecent(s.vertices, &s.verticesUse, maxPooledVertices)
-	s.indices = trimScratchRecent(s.indices, &s.indicesUse, maxPooledIndices)
+	s.vertices = trimScratchRecent(s.vertices, &s.verticesUse, minPooledScratch, maxPooledVertices)
+	s.indices = trimScratchRecent(s.indices, &s.indicesUse, minPooledScratch, maxPooledIndices)
 	clear(s.quadSources)
-	s.quadInstances = trimScratch(s.quadInstances, maxPooledQuads)
-	s.quadSources = trimScratch(s.quadSources, maxPooledQuads)
-	s.quadRegions = trimScratch(s.quadRegions, maxPooledQuads)
+	s.quadInstances = trimScratchRecent(s.quadInstances, &s.quadInstancesUse, minPooledQuads, maxPooledQuads)
+	s.quadSources = trimScratchRecent(s.quadSources, &s.quadSourcesUse, minPooledQuads, maxPooledQuads)
+	s.quadRegions = trimScratchRecent(s.quadRegions, &s.quadRegionsUse, minPooledQuads, maxPooledQuads)
 	theDrawScratchPool.Put(s)
 }
 
-func trimScratchRecent[T any](s []T, use *recent.Peak, hardLimit int) []T {
+func trimScratchRecent[T any](s []T, use *recent.Peak, minLimit, hardLimit int) []T {
 	if cap(s) > hardLimit {
 		return nil
 	}
 	use.ObserveNow(len(s))
-	limit := max(use.Max(), minPooledScratch)
+	limit := max(use.Max(), minLimit)
 	if cap(s) > recent.ShrinkFactor*limit {
-		return nil
-	}
-	return s[:0]
-}
-
-func trimScratch[T any](s []T, limit int) []T {
-	if cap(s) > limit {
 		return nil
 	}
 	return s[:0]

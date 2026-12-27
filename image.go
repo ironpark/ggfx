@@ -56,7 +56,11 @@ type Image struct {
 	// subImageGCLastTick is the last tick when old sub images are removed from the cache.
 	subImageGCLastTick int64
 
-	// subImageCacheM is a mutex for subImageCache.
+	// inSubImageCacheRegistry reports whether the image is registered in theSubImageCacheRegistry.
+	// Protected by subImageCacheM.
+	inSubImageCacheRegistry bool
+
+	// subImageCacheM is a mutex for subImageCache, subImageGCLastTick, and inSubImageCacheRegistry.
 	// subImageCache can be accessed from the image and its sub-images at the same time,
 	// so the map must be protected by a mutex.
 	subImageCacheM sync.Mutex
@@ -197,7 +201,7 @@ func (i *Image) SetOrigin(origin image.Point) {
 	if b.Min == origin {
 		return
 	}
-	clear(i.subImageCache)
+	i.clearSubImageCacheLocked()
 	i.geom.Store(newImageGeometry(b.Sub(b.Min).Add(origin)))
 }
 
@@ -239,6 +243,7 @@ func (i *Image) Deallocate() {
 	if i.isSubImage() {
 		return
 	}
+	i.clearSubImageCache()
 	i.discardPending()
 	i.image.Deallocate()
 }
