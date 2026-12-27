@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"runtime"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -118,7 +119,8 @@ type Graphics struct {
 	// passes so encoder creation does not allocate a new ObjC descriptor per pass.
 	reusableRenderPass mtl.ReusableRenderPassDescriptor
 
-	pool cocoa.NSAutoreleasePool
+	pool       cocoa.NSAutoreleasePool
+	poolLocked bool
 
 	// cbErr latches command buffer execution errors observed during internal flushes or buffer GC
 	// until the next error-returning entry point (End, Trim, ReadPixels, or Close) reports them.
@@ -247,13 +249,34 @@ type Surface struct {
 	pendingState drawableState
 
 	// damage is what the frame being drawn changes, in pixels, as SetDamage told it, and
-	// damaged whether it did: a frame that does not says nothing of what it changes. lastDamage
-	// is what the frame on the screen changed of the one before it, nil for all of it. A frame
-	// that changes all draws over all, and copies nothing of the last; one drawn into the
+	// damaged whether it did: a frame that does not says nothing of what it changes. damageGen
+	// increments on every SetDamage call.
+	//
+	// At Begin(), beginBatch() snapshots (damage, damaged, damageGen) into batchDamage /
+	// batchDamaged / batchDamageGen (with batchActive = true) and records whether multiple
+	// producer Kept() calls overlapped (batchMultiKept) while an async FlushModeEndFrame was
+	// queued. This prevents a subsequent frame's SetDamage from making startFrom() skip copying
+	// s.last, and prevents endFrameWithoutPresent() from wiping the newer frame's damage.
+	//
+	// Note: if an offscreen-only frame (which never called Kept()) is queued asynchronously via
+	// FlushModeEndFrame and Frame N+1 calls SetDamage before Frame N's Begin() starts, Frame N's
+	// End(FlushModeEndFrame) conservatively clears damage (safe fallback to a full copy, never
+	// visual corruption) because SetDamage is invoked directly rather than via the command queue.
+	//
+	// lastDamage is what the frame on the screen changed of the one before it, nil for all of it.
+	// A frame that changes all draws over all, and copies nothing of the last; one drawn into the
 	// buffer that holds the frame before the last copies only what the last changed.
-	damage     []image.Rectangle
-	damaged    bool
-	lastDamage []image.Rectangle
+	damage           []image.Rectangle
+	damaged          bool
+	damageGen        uint64
+	batchDamage      []image.Rectangle
+	batchDamaged     bool
+	batchDamageGen   uint64
+	batchActive      bool
+	pendingKeptCalls int
+	batchHasKept     bool
+	batchMultiKept   bool
+	lastDamage       []image.Rectangle
 
 	syncPresent   bool
 	syncHooks     []func()
@@ -265,6 +288,7 @@ type Surface struct {
 func (s *Surface) SetDamage(rects []image.Rectangle) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.damageGen++
 	if rects == nil {
 		s.damage = s.damage[:0]
 		s.damaged = false
@@ -274,18 +298,42 @@ func (s *Surface) SetDamage(rects []image.Rectangle) {
 	s.damaged = true
 }
 
-// coversLocked reports whether the frame being drawn changes all of a w by h frame.
-func (s *Surface) coversLocked(w, h int) bool {
-	if !s.damaged {
+func coversRects(rects []image.Rectangle, damaged bool, w, h int) bool {
+	if !damaged {
 		return false
 	}
 	all := image.Rect(0, 0, w, h)
-	for _, r := range s.damage {
+	for _, r := range rects {
 		if all.In(r) {
 			return true
 		}
 	}
 	return false
+}
+
+// beginBatch snapshots producer damage and overlapping Kept() state at the start of a render
+// batch on the render thread.
+func (s *Surface) beginBatch() {
+	s.mu.Lock()
+	s.batchDamage = append(s.batchDamage[:0], s.damage...)
+	s.batchDamaged = s.damaged
+	s.batchDamageGen = s.damageGen
+	s.batchActive = true
+	s.batchHasKept = s.pendingKeptCalls > 0
+	s.batchMultiKept = s.pendingKeptCalls > 1
+	s.mu.Unlock()
+}
+
+// endIntermediateBatch ends the render-batch damage snapshot for FlushModeIntermediate without
+// retiring logical-frame damage or pendingKeptCalls.
+func (s *Surface) endIntermediateBatch() {
+	s.mu.Lock()
+	s.batchDamage = s.batchDamage[:0]
+	s.batchDamaged = false
+	s.batchActive = false
+	s.batchHasKept = false
+	s.batchMultiKept = false
+	s.mu.Unlock()
 }
 
 // Kept reports whether the next frame starts from the last presented: when there is one, the
@@ -295,6 +343,9 @@ func (s *Surface) Kept() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.keep = s.last != (mtl.Texture{})
+	if s.keep {
+		s.pendingKeptCalls++
+	}
 	return s.keep
 }
 
@@ -304,6 +355,7 @@ func (s *Surface) Kept() bool {
 func (s *Surface) ResetKept() {
 	s.mu.Lock()
 	s.keep = false
+	s.pendingKeptCalls = 0
 	s.mu.Unlock()
 }
 
@@ -332,7 +384,17 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 		s.pendingState = drawableIncomplete
 		return false
 	}
-	if s.coversLocked(w, h) {
+	covers := false
+	if s.batchActive {
+		// When multiple Kept() calls overlapped before Begin(), batchDamage may already belong
+		// to a newer frame; fall through to a conservative copy of s.last.
+		if !s.batchMultiKept {
+			covers = coversRects(s.batchDamage, s.batchDamaged, w, h)
+		}
+	} else {
+		covers = coversRects(s.damage, s.damaged, w, h)
+	}
+	if covers {
 		// It draws over all of it; what it starts from never shows.
 		s.pendingState = drawableFromLast
 		return true
@@ -354,18 +416,27 @@ func (s *Surface) startFrom(tex mtl.Texture, previous bool) bool {
 }
 
 // presented keeps tex, the texture of the drawable just presented, as the frame the next one
-// may start from. It runs on the rendering thread.
+// may start from. It runs on the rendering thread during synchronous FlushModePresent.
 func (s *Surface) presented(tex mtl.Texture) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	state := s.pendingState
 	s.pendingState = drawableFresh
 	s.keep = false
+	s.pendingKeptCalls = 0
+	clearBatch := func() {
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+		s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+		s.batchActive = false
+		s.batchHasKept = false
+		s.batchMultiKept = false
+	}
 	if state == drawableIncomplete {
 		// The drawable was told it started from last but could not copy it, so tex may hold only
 		// partial damage over a cleared buffer. Drop last so the next frame redraws whole.
 		s.forgetLastLocked()
-		s.damage, s.damaged = s.damage[:0], false
+		clearBatch()
 		return
 	}
 	// Only record partial lastDamage if this drawable started from last and last was not
@@ -378,12 +449,12 @@ func (s *Surface) presented(tex mtl.Texture) {
 	}
 	s.last = tex
 	// What this frame changed is what the next, drawn into the buffer before it, copies.
-	if validDiff && s.damaged && len(s.damage) > 0 && !s.coversLocked(tex.Width(), tex.Height()) {
+	if validDiff && s.damaged && len(s.damage) > 0 && !coversRects(s.damage, s.damaged, tex.Width(), tex.Height()) {
 		s.lastDamage = append(s.lastDamage[:0], s.damage...)
 	} else {
 		s.lastDamage = nil
 	}
-	s.damage, s.damaged = s.damage[:0], false
+	clearBatch()
 }
 
 // endFrameWithoutPresent retires damage for any surface that did not present at a final End
@@ -393,13 +464,27 @@ func (s *Surface) presented(tex mtl.Texture) {
 // lastDamage = nil on present. Note: s.keep is owned by producer-side Kept()/ResetKept() calls
 // and must not be cleared here because End(FlushModeEndFrame) executes asynchronously on the
 // render thread while the next frame's Screen() may have already latched s.keep = true.
-func (s *Surface) endFrameWithoutPresent() {
+// Likewise, on async FlushModeEndFrame (present == false), s.damage is retired only when no
+// newer SetDamage or overlapping Kept() call arrived for the next frame.
+func (s *Surface) endFrameWithoutPresent(present bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if (s.chained || s.drawable != (ca.MetalDrawable{})) && s.pendingState == drawableFromLast {
 		s.pendingState = drawableFresh
 	}
-	s.damage, s.damaged = s.damage[:0], false
+	if present || !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+	}
+	if present {
+		s.pendingKeptCalls = 0
+	} else if s.batchHasKept && s.pendingKeptCalls > 0 {
+		s.pendingKeptCalls--
+	}
+	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+	s.batchActive = false
+	s.batchHasKept = false
+	s.batchMultiKept = false
 }
 
 // discardPendingResources releases any acquired-but-unpresented drawable or swap-chain slot
@@ -449,10 +534,13 @@ func (s *Surface) resetKeptAndDamage() {
 	s.mu.Lock()
 	s.forgetLastLocked()
 	s.keep = false
+	s.pendingKeptCalls = 0
 	s.pendingState = drawableFresh
-	s.damage, s.damaged = s.damage[:0], false
-	s.syncPresent = false
-	s.syncHooks = nil
+	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+	if !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
+		s.damage, s.damaged = s.damage[:0], false
+		s.damageGen++
+	}
 	s.mu.Unlock()
 }
 
@@ -482,7 +570,7 @@ func (g *Graphics) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphicsdr
 		return nil, err
 	}
 	if s.view.chain != nil {
-		s.view.chain.setOpaque(!transparent)
+		s.view.chain.setOpaqueInitial(!transparent)
 	} else {
 		s.view.ml.SetOpaque(!transparent)
 	}
@@ -508,7 +596,12 @@ func (s *Surface) NewScreenImage(width, height int) (graphicsdriver.Image, error
 	if resized {
 		s.forgetLastLocked()
 		s.pendingState = drawableFresh
-		s.damage, s.damaged = s.damage[:0], false
+		s.pendingKeptCalls = 0
+		s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+		if !s.batchActive || (s.damageGen == s.batchDamageGen && !s.batchMultiKept) {
+			s.damage, s.damaged = s.damage[:0], false
+			s.damageGen++
+		}
 	}
 	s.keep = false
 	s.mu.Unlock()
@@ -543,23 +636,27 @@ func (s *Surface) SupportsUnderlay() bool {
 		return false
 	}
 	if s.view.chain != nil {
-		return true
+		return s.view.chain.alive()
 	}
-	return s.view.ml != (ca.MetalLayer{}) && s.view.shouldPresentWithTransaction()
+	s.view.stateMu.Lock()
+	alive := !s.view.released && s.view.ml != (ca.MetalLayer{})
+	s.view.stateMu.Unlock()
+	return alive && s.view.shouldPresentWithTransaction()
 }
 
 // SetOpaque implements graphicsdriver.UnderlaySurface.
 func (s *Surface) SetOpaque(opaque bool) {
+	var chainChanged bool
+	if s.view.chain != nil {
+		chainChanged = s.view.chain.setOpaque(opaque)
+	}
 	s.mu.Lock()
-	changed := s.opaqueFlag != opaque
+	changed := s.opaqueFlag != opaque || chainChanged
 	s.opaqueFlag = opaque
 	if changed {
 		s.syncPresent = true
 	}
 	s.mu.Unlock()
-	if s.view.chain != nil {
-		s.view.chain.setOpaque(opaque)
-	}
 }
 
 // SyncNextPresent implements graphicsdriver.UnderlaySurface.
@@ -584,7 +681,27 @@ func (s *Surface) takeSyncPresent() (bool, []func()) {
 	return sync, hooks
 }
 
-func (s *Surface) applyMLOpaqueIfChanged() {
+func (s *Surface) hasPendingMLOpaque() bool {
+	s.view.stateMu.Lock()
+	alive := !s.view.released && s.view.ml != (ca.MetalLayer{})
+	s.view.stateMu.Unlock()
+	if !alive {
+		return false
+	}
+	s.mu.Lock()
+	changed := s.appliedOpaque != s.opaqueFlag
+	s.mu.Unlock()
+	return changed
+}
+
+func (s *Surface) applyMLOpaqueIfChanged() bool {
+	s.view.stateMu.Lock()
+	ml := s.view.ml
+	released := s.view.released
+	s.view.stateMu.Unlock()
+	if released || ml == (ca.MetalLayer{}) {
+		return false
+	}
 	s.mu.Lock()
 	want := s.opaqueFlag
 	changed := s.appliedOpaque != want
@@ -592,8 +709,42 @@ func (s *Surface) applyMLOpaqueIfChanged() {
 		s.appliedOpaque = want
 	}
 	s.mu.Unlock()
-	if changed && s.view.ml != (ca.MetalLayer{}) {
-		s.view.ml.SetOpaque(want)
+	if !changed {
+		return false
+	}
+	ml.SetOpaque(want)
+	return true
+}
+
+func (s *Surface) hasPendingOpaque() bool {
+	if s.view.chain != nil {
+		return s.view.chain.hasPendingOpaque()
+	}
+	return s.hasPendingMLOpaque()
+}
+
+func (s *Surface) applyOpaqueInTransaction() bool {
+	if s.view.chain != nil {
+		return s.view.chain.applyOpaqueInTransaction()
+	}
+	return s.applyMLOpaqueIfChanged()
+}
+
+// runInCATransaction runs fn inside a Core Animation transaction with implicit actions disabled,
+// pinning the OS thread and wrapping in a local NSAutoreleasePool. If fn returns true, it flushes
+// the transaction immediately after commit.
+func runInCATransaction(fn func() bool) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
+	objc.ID(class_CATransaction).Send(sel_begin)
+	objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+	shouldFlush := fn()
+	objc.ID(class_CATransaction).Send(sel_commit)
+	if shouldFlush {
+		ca.FlushTransaction()
 	}
 }
 
@@ -610,8 +761,14 @@ func (s *Surface) Dispose() {
 	s.mu.Lock()
 	s.forgetLastLocked()
 	s.keep = false
+	s.pendingKeptCalls = 0
 	s.pendingState = drawableFresh
 	s.damage, s.damaged = s.damage[:0], false
+	s.damageGen++
+	s.batchDamage, s.batchDamaged = s.batchDamage[:0], false
+	s.batchActive = false
+	s.batchHasKept = false
+	s.batchMultiKept = false
 	s.syncPresent = false
 	s.syncHooks = nil
 	s.mu.Unlock()
@@ -706,14 +863,44 @@ func (g *Graphics) snapshotSurfaces() []*Surface {
 	return append([]*Surface(nil), g.surfaces...)
 }
 
-func (g *Graphics) Begin() error {
-	// NSAutoreleasePool is required to release drawable correctly (#847).
-	// https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/Drawables.html
+func (g *Graphics) acquirePool() {
+	if g.pool.ID != 0 {
+		return
+	}
+	runtime.LockOSThread()
 	g.pool = cocoa.NSAutoreleasePool_new()
+	g.poolLocked = true
+}
+
+func (g *Graphics) releasePool() {
+	if g.pool.ID != 0 {
+		g.pool.Release()
+		g.pool.ID = 0
+	}
+	if g.poolLocked {
+		g.poolLocked = false
+		runtime.UnlockOSThread()
+	}
+}
+
+func (g *Graphics) Begin() error {
+	// NSAutoreleasePool is OS-thread-local and required to release drawable correctly (#847).
+	// Pin the OS thread for g.pool's lifetime so SingleThread/unlocked callers cannot migrate
+	// threads before End()/Close() drains the pool.
+	// https://developer.apple.com/library/archive/documentation/3DDrawing/Conceptual/MTLBestPracticesGuide/Drawables.html
+	g.acquirePool()
+	ok := false
+	defer func() {
+		if !ok {
+			g.releasePool()
+		}
+	}()
 	for _, s := range g.snapshotSurfaces() {
+		s.beginBatch()
 		s.view.beginFrame()
 		s.view.updatePresentationState()
 	}
+	ok = true
 	return nil
 }
 
@@ -751,6 +938,8 @@ func (g *Graphics) commandBufferError(cb mtl.CommandBuffer) error {
 }
 
 func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
+	defer g.releasePool()
+
 	surfaces := g.snapshotSurfaces()
 	priorErr := g.cbErr
 	g.cbErr = nil
@@ -761,14 +950,16 @@ func (g *Graphics) End(mode graphicsdriver.FlushMode) error {
 			if s.view.windowHidden.Load() && (s.chained || s.drawable != (ca.MetalDrawable{})) {
 				s.discardPending()
 			}
-			s.endFrameWithoutPresent()
+			s.endFrameWithoutPresent(mode == graphicsdriver.FlushModePresent)
+		}
+	} else {
+		for _, s := range surfaces {
+			s.endIntermediateBatch()
 		}
 	}
 	for _, s := range surfaces {
 		s.view.endFrameAndDropIfHidden(endOfFrame, s.discardPendingResources, s.resetKeptAndDamage)
 	}
-	g.pool.Release()
-	g.pool.ID = 0
 	g.vb = mtl.Buffer{}
 	g.ib = mtl.Buffer{}
 	g.uploadBuffer = mtl.Buffer{}
@@ -943,6 +1134,33 @@ func (g *Graphics) SetVertices(vertices []float32, indices []uint32) error {
 	return nil
 }
 
+// drainSkippedUnderlay applies pending underlay opacity changes and drains SyncNextPresent
+// hooks for surfaces that did not present a drawable on a FlushModePresent frame.
+func (g *Graphics) drainSkippedUnderlay(surfaces []*Surface) {
+	for _, s := range surfaces {
+		syncP, hooks := s.takeSyncPresent()
+		pendingOpaque := s.hasPendingOpaque()
+		if !syncP && !pendingOpaque && len(hooks) == 0 {
+			continue
+		}
+		if s.view.runOnMainThread != nil {
+			s.view.runOnMainThread(func() {
+				runInCATransaction(func() bool {
+					applied := s.applyOpaqueInTransaction()
+					for _, fn := range hooks {
+						fn()
+					}
+					return applied || len(hooks) > 0
+				})
+			})
+		} else if pendingOpaque {
+			runInCATransaction(func() bool {
+				return s.applyOpaqueInTransaction()
+			})
+		}
+	}
+}
+
 func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	surfaces := g.snapshotSurfaces()
 	if g.cb == (mtl.CommandBuffer{}) {
@@ -960,6 +1178,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 			}
 		}
 		if !hasPending {
+			g.drainSkippedUnderlay(surfaces)
 			return nil
 		}
 		// An intermediate flush (e.g. ReadPixels) already committed the draws to the screen;
@@ -970,9 +1189,10 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 	g.flushRenderCommandEncoderIfNeeded()
 
 	cb := g.cb
-	var presented []*Surface
 	var withTransaction []*Surface
+	var nonTransaction []*Surface
 	var chained []*Surface
+	var skipped []*Surface
 	if present {
 		for _, s := range surfaces {
 			if s.chained {
@@ -980,6 +1200,7 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 				continue
 			}
 			if s.drawable == (ca.MetalDrawable{}) {
+				skipped = append(skipped, s)
 				continue
 			}
 			if s.view.shouldPresentWithTransaction() {
@@ -987,8 +1208,8 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 				withTransaction = append(withTransaction, s)
 			} else {
 				s.view.presentDrawable(cb, s.drawable)
+				nonTransaction = append(nonTransaction, s)
 			}
-			presented = append(presented, s)
 		}
 	}
 
@@ -996,18 +1217,17 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 
 	for _, s := range withTransaction {
 		syncP, hooks := s.takeSyncPresent()
-		if (syncP || len(hooks) > 0) && s.view.runOnMainThread != nil {
+		if (syncP || len(hooks) > 0 || s.view.liveResizing.Load() || s.hasPendingMLOpaque()) && s.view.runOnMainThread != nil {
 			s.view.runOnMainThread(func() {
 				cb.WaitUntilCompleted()
-				objc.ID(class_CATransaction).Send(sel_begin)
-				objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-				s.applyMLOpaqueIfChanged()
-				s.drawable.Present()
-				for _, fn := range hooks {
-					fn()
-				}
-				objc.ID(class_CATransaction).Send(sel_commit)
-				ca.FlushTransaction()
+				runInCATransaction(func() bool {
+					s.applyMLOpaqueIfChanged()
+					s.drawable.Present()
+					for _, fn := range hooks {
+						fn()
+					}
+					return true
+				})
 			})
 		} else {
 			s.applyMLOpaqueIfChanged()
@@ -1032,21 +1252,33 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 
 	g.cb = mtl.CommandBuffer{}
 
-	for _, s := range presented {
-		// Non-transaction CAMetalLayer fallback: apply opacity changes and flush any hooks on main thread.
-		if !s.view.shouldPresentWithTransaction() {
-			s.applyMLOpaqueIfChanged()
-			if _, hooks := s.takeSyncPresent(); len(hooks) > 0 && s.view.runOnMainThread != nil {
-				s.view.runOnMainThread(func() {
-					objc.ID(class_CATransaction).Send(sel_begin)
-					objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+	for _, s := range withTransaction {
+		s.presented(s.drawableTex)
+		s.drawable.Release()
+		s.drawable, s.drawableTex = ca.MetalDrawable{}, mtl.Texture{}
+		s.view.clearPendingDrawable()
+	}
+
+	for _, s := range nonTransaction {
+		// Non-transaction CAMetalLayer fallback: apply opacity changes and flush any hooks on
+		// the main thread (or flush an explicit CATransaction on the render thread when no
+		// main-thread runner is installed).
+		syncP, hooks := s.takeSyncPresent()
+		pendingOpaque := s.hasPendingMLOpaque()
+		if s.view.runOnMainThread != nil && (syncP || pendingOpaque || len(hooks) > 0) {
+			s.view.runOnMainThread(func() {
+				runInCATransaction(func() bool {
+					applied := s.applyMLOpaqueIfChanged()
 					for _, fn := range hooks {
 						fn()
 					}
-					objc.ID(class_CATransaction).Send(sel_commit)
-					ca.FlushTransaction()
+					return applied || len(hooks) > 0
 				})
-			}
+			})
+		} else if pendingOpaque {
+			runInCATransaction(func() bool {
+				return s.applyMLOpaqueIfChanged()
+			})
 		}
 		s.presented(s.drawableTex)
 		s.drawable.Release()
@@ -1054,21 +1286,10 @@ func (g *Graphics) flushCommandBufferIfNeeded(present bool) error {
 		s.view.clearPendingDrawable()
 	}
 
-	// Drain any hooks queued for surfaces that skipped drawing on this present frame.
-	if present {
-		for _, s := range surfaces {
-			if _, hooks := s.takeSyncPresent(); len(hooks) > 0 && s.view.runOnMainThread != nil {
-				s.view.runOnMainThread(func() {
-					objc.ID(class_CATransaction).Send(sel_begin)
-					objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-					for _, fn := range hooks {
-						fn()
-					}
-					objc.ID(class_CATransaction).Send(sel_commit)
-					ca.FlushTransaction()
-				})
-			}
-		}
+	// Drain pending opacity/hooks ONLY for surfaces that skipped presenting on this frame so
+	// re-entrant hooks queued during present are preserved for the next frame.
+	if present && len(skipped) > 0 {
+		g.drainSkippedUnderlay(skipped)
 	}
 
 	return g.commandBufferError(cb)
@@ -1474,6 +1695,8 @@ func (g *Graphics) Trim() error {
 	if g.closed {
 		return nil
 	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if g.pool.ID == 0 {
 		pool := cocoa.NSAutoreleasePool_new()
 		defer pool.Release()
@@ -1491,14 +1714,13 @@ func (g *Graphics) Close() error {
 		return nil
 	}
 	g.closed = true
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	if g.pool.ID == 0 {
 		pool := cocoa.NSAutoreleasePool_new()
 		defer pool.Release()
 	} else {
-		defer func() {
-			g.pool.Release()
-			g.pool.ID = 0
-		}()
+		defer g.releasePool()
 	}
 
 	drainErr := g.waitAndDrainInFlight()

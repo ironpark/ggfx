@@ -27,6 +27,7 @@ import (
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
 
+	"github.com/ironpark/ggfx/internal/cocoa"
 	"github.com/ironpark/ggfx/internal/color"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/graphicsdriver/metal/ca"
@@ -66,16 +67,18 @@ type swapChain struct {
 	device     mtl.Device
 	colorSpace uintptr // the CFString naming the IOSurfaces' color space
 
-	mu            sync.Mutex
-	width, height int
-	bufs          [2]swapBuffer
-	front         int // the buffer on the screen, or -1
-	drawing       int // the buffer the frame draws into, or -1
-	dropped       bool
-	released      bool
-	opaqueFlag    bool
-	idleTimer     *time.Timer
-	motion        motionManager
+	mu               sync.Mutex
+	width, height    int
+	bufs             [2]swapBuffer
+	front            int // the buffer on the screen, or -1
+	drawing          int // the buffer the frame draws into, or -1
+	dropped          bool
+	released         bool
+	opaqueFlag       bool
+	appliedOpaque    bool
+	appliedOpaqueSet bool
+	idleTimer        *time.Timer
+	motion           motionManager
 	// onScreen is whether the layer shows a frame of the chain: from the first present shown
 	// until the chain is dropped.
 	onScreen bool
@@ -92,9 +95,12 @@ func (c *swapChain) setMotion(layers []graphicsdriver.MotionLayer, commit graphi
 	}
 	hostNow := caCurrentMediaTime()
 	if commit == graphicsdriver.MotionNow {
-		// A transaction belongs to the thread it began on, and any goroutine may be here.
+		// A transaction and autorelease pool belong to the thread they began on, and any
+		// goroutine may be here.
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		pool := cocoa.NSAutoreleasePool_new()
+		defer pool.Release()
 	}
 	ok, applied := c.setMotionLocked(layers, commit, hostNow, now)
 	if applied {
@@ -245,7 +251,7 @@ func newSwapChain(device mtl.Device, colorSpace color.ColorSpace) (*swapChain, e
 	if err := loadIOSurface(); err != nil {
 		return nil, err
 	}
-	c := &swapChain{device: device, front: -1, drawing: -1, opaqueFlag: true}
+	c := &swapChain{device: device, front: -1, drawing: -1, opaqueFlag: true, appliedOpaque: true, appliedOpaqueSet: true}
 	switch colorSpace {
 	case color.ColorSpaceDisplayP3:
 		c.colorSpace = ioSurface.kDisplayP3
@@ -254,23 +260,57 @@ func newSwapChain(device mtl.Device, colorSpace color.ColorSpace) (*swapChain, e
 	}
 	c.layer = objc.ID(class_CALayer).Send(sel_layer)
 	c.layer.Send(sel_retain)
+	c.layer.Send(sel_setOpaque, true)
 	// The contents fill the layer, as a CAMetalLayer's drawable does: a frame is drawn at the
 	// layer's size in pixels, and a frame of another, while the window is being resized, is
 	// shown stretched until the next.
 	return c, nil
 }
 
-// setOpaque tells the layer whether its contents cover it, applied immediately on init or
-// atomically in the next present's CATransaction. Reports whether the target opacity changed.
+// setOpaqueInitial sets the initial layer opacity during NewSurface on the main thread.
+func (c *swapChain) setOpaqueInitial(opaque bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.opaqueFlag = opaque
+	c.appliedOpaque = opaque
+	c.appliedOpaqueSet = true
+	if c.layer != 0 {
+		c.layer.Send(sel_setOpaque, opaque)
+	}
+}
+
+// setOpaque records the target layer opacity, applied atomically in the next present's (or
+// skipped-frame drain's) CATransaction. Reports whether the target opacity changed.
 func (c *swapChain) setOpaque(opaque bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	changed := c.opaqueFlag != opaque
 	c.opaqueFlag = opaque
-	if !c.onScreen && c.layer != 0 {
-		c.layer.Send(sel_setOpaque, opaque)
-	}
 	return changed
+}
+
+// hasPendingOpaque reports whether c's layer has an unapplied opacity change.
+func (c *swapChain) hasPendingOpaque() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.released && c.layer != 0 && (!c.appliedOpaqueSet || c.appliedOpaque != c.opaqueFlag)
+}
+
+// applyOpaqueInTransaction applies c.opaqueFlag to c.layer inside an active CATransaction if it
+// differs from the last applied value. Reports whether the layer was mutated.
+func (c *swapChain) applyOpaqueInTransaction() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.released || c.layer == 0 {
+		return false
+	}
+	if c.appliedOpaqueSet && c.appliedOpaque == c.opaqueFlag {
+		return false
+	}
+	c.layer.Send(sel_setOpaque, c.opaqueFlag)
+	c.appliedOpaque = c.opaqueFlag
+	c.appliedOpaqueSet = true
+	return true
 }
 
 // newBGRASurface makes an IOSurface of width by height BGRA pixels, whose colors are of the color
@@ -427,13 +467,12 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 		c.mu.Unlock()
 		if len(hooks) > 0 && onMainThread != nil {
 			onMainThread(func() {
-				objc.ID(class_CATransaction).Send(sel_begin)
-				objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-				for _, fn := range hooks {
-					fn()
-				}
-				objc.ID(class_CATransaction).Send(sel_commit)
-				ca.FlushTransaction()
+				runInCATransaction(func() bool {
+					for _, fn := range hooks {
+						fn()
+					}
+					return true
+				})
 			})
 		}
 		return
@@ -452,6 +491,10 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 	c.mu.Unlock()
 
 	show := func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		pool := cocoa.NSAutoreleasePool_new()
+		defer pool.Release()
 		defer func() {
 			purego.SyscallN(ioSurface.cfRelease, surface)
 			layer.Send(sel_release)
@@ -463,6 +506,8 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 		valid := !c.released && !c.dropped && c.layer == layer && c.front == i && c.bufs[i].surface == surface
 		if valid {
 			layer.Send(sel_setOpaque, c.opaqueFlag)
+			c.appliedOpaque = c.opaqueFlag
+			c.appliedOpaqueSet = true
 			layer.Send(sel_setContents, surface)
 			c.onScreen = true
 			c.motion.applyLocked(layer, c.width, c.height, c.colorSpace)
@@ -509,7 +554,7 @@ func (c *swapChain) idle() {
 }
 
 // drop lets go of both buffers and what the layer shows, for a window no longer shown. It runs
-// between frames on either the main thread or the rendering thread.
+// between frames on either the main thread, caller goroutine, or the rendering thread.
 func (c *swapChain) drop() {
 	c.mu.Lock()
 	if c.released || c.drawing >= 0 {
@@ -518,6 +563,13 @@ func (c *swapChain) drop() {
 		return
 	}
 	c.dropped = true
+	// CATransaction and NSAutoreleasePool are OS-thread-local; pin the thread and create a
+	// local pool spanning begin, dropLayersLocked, commit, Metal texture releases, and flush.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
 	flushedLayer := false
 	if c.layer != 0 {
 		objc.ID(class_CATransaction).Send(sel_begin)
@@ -535,14 +587,21 @@ func (c *swapChain) drop() {
 	c.onScreen = false
 	c.mu.Unlock()
 	if flushedLayer {
-		// drop may run on the rendering thread, which has no NSRunLoop to commit implicit transactions.
+		// drop may run on a thread with no NSRunLoop to commit implicit transactions.
 		ca.FlushTransaction()
 	}
 }
 
-// release lets go of everything the swap chain holds. It runs on the rendering thread (Dispose)
-// or the main thread (a failed NewSurface).
+// release lets go of everything the swap chain holds. It runs on the rendering thread (Dispose),
+// the caller goroutine (Graphics.Close), or the main thread (a failed NewSurface).
 func (c *swapChain) release() {
+	// CATransaction and NSAutoreleasePool are OS-thread-local; pin the thread and create a
+	// local pool spanning begin, clearLocked, commit, layer release, and flush.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
 	c.mu.Lock()
 	c.released = true
 	if c.idleTimer != nil {
@@ -565,7 +624,7 @@ func (c *swapChain) release() {
 	}
 	c.mu.Unlock()
 	if flushedLayer {
-		// The rendering thread has no NSRunLoop to commit implicit transactions.
+		// The calling thread may have no NSRunLoop to commit implicit transactions.
 		ca.FlushTransaction()
 	}
 }

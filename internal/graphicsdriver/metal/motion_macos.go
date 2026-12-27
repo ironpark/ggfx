@@ -1502,9 +1502,28 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 		want[l.tracks[j].prop] = &l.tracks[j]
 	}
 	m.applyFrame(slot, l, want[graphicsdriver.MotionFrame])
-	for p := range want {
+	// Pass 1: remove animations and restore rest values for properties no longer present.
+	// Removals must run before active tracks so removing MotionScaleX/Y does not overwrite
+	// a newly applied MotionScale (which precedes them in enum order) on CALayer.transform.
+	for p, t := range want {
 		prop := graphicsdriver.MotionProperty(p)
-		if prop == graphicsdriver.MotionFrame {
+		if prop == graphicsdriver.MotionFrame || t != nil {
+			continue
+		}
+		cur := &slot.tracks[p]
+		if cur.state == trackAtRest {
+			continue
+		}
+		if cur.state == trackAnimated {
+			slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
+		}
+		setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
+		*cur = appliedTrack{}
+	}
+	// Pass 2: apply all active constant and animated tracks.
+	for p, t := range want {
+		prop := graphicsdriver.MotionProperty(p)
+		if prop == graphicsdriver.MotionFrame || t == nil {
 			continue
 		}
 		// A translation is in pixels, the layer's in points.
@@ -1516,18 +1535,7 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 			unit = sy
 		}
 		cur := &slot.tracks[p]
-		t := want[p]
-		switch {
-		case t == nil:
-			if cur.state == trackAtRest {
-				continue
-			}
-			if cur.state == trackAnimated {
-				slot.contentLayer.Send(sel_removeAnimationForKey, nsMotionAnimKeys[p])
-			}
-			setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
-			*cur = appliedTrack{}
-		case t.constant():
+		if t.constant() {
 			v := float64(t.values[0]) * unit
 			if cur.state == trackConstant && cur.value == v {
 				continue
@@ -1538,18 +1546,18 @@ func (m *motionManager) applyTracks(slot *motionSlot, l *motionLayer, sx, sy flo
 			setLayerProperty(slot.contentLayer, prop, v)
 			*cur = appliedTrack{state: trackConstant, value: v}
 			m.constantsSet++
-		default:
-			if cur.state == trackAnimated && cur.unit == unit && cur.track.begin == t.begin && cur.track.sameShape(t) {
-				continue
-			}
-			if cur.state == trackConstant {
-				setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
-			}
-			// Adding under the same key replaces the animation that was there.
-			slot.contentLayer.Send(sel_addAnimationForKey, buildMotionAnimation(t, unit), nsMotionAnimKeys[p])
-			*cur = appliedTrack{state: trackAnimated, track: *t, unit: unit}
-			m.animationsSet++
+			continue
 		}
+		if cur.state == trackAnimated && cur.unit == unit && cur.track.begin == t.begin && cur.track.sameShape(t) {
+			continue
+		}
+		if cur.state == trackConstant {
+			setLayerProperty(slot.contentLayer, prop, float64(prop.Rest()))
+		}
+		// Adding under the same key replaces the animation that was there.
+		slot.contentLayer.Send(sel_addAnimationForKey, buildMotionAnimation(t, unit), nsMotionAnimKeys[p])
+		*cur = appliedTrack{state: trackAnimated, track: *t, unit: unit}
+		m.animationsSet++
 	}
 }
 

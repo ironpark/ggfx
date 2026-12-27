@@ -17,6 +17,7 @@
 package metal
 
 import (
+	"runtime"
 	"time"
 
 	"github.com/ebitengine/purego/objc"
@@ -50,6 +51,21 @@ const (
 )
 
 func (v *view) initializeOS() error {
+	if v.chain == nil {
+		v.stateMu.Lock()
+		ml := v.ml
+		v.stateMu.Unlock()
+		if ml != (ca.MetalLayer{}) {
+			// Match updatePresentationState from initialization so windowed CAMetalLayer
+			// surfaces report SupportsUnderlay() == true before frame 1 and avoid toggling
+			// presentsWithTransaction on frame 1.
+			presentsWithTransaction := !v.windowFullscreen.Load()
+			if presentsWithTransaction {
+				ml.SetPresentsWithTransaction(true)
+				v.presentsWithTransaction.Store(true)
+			}
+		}
+	}
 	if err := v.initDisplayLink(); err != nil {
 		return err
 	}
@@ -80,9 +96,12 @@ func (v *view) releaseResources() {
 		v.presentedHandler.Release()
 		v.presentedHandler = 0
 	}
-	if v.ml != (ca.MetalLayer{}) {
-		v.ml.Release()
-		v.ml = ca.MetalLayer{}
+	v.stateMu.Lock()
+	ml := v.ml
+	v.ml = ca.MetalLayer{}
+	v.stateMu.Unlock()
+	if ml != (ca.MetalLayer{}) {
+		ml.Release()
 	}
 }
 
@@ -106,12 +125,22 @@ func (v *view) dropDrawables() {
 		v.chain.drop()
 		return
 	}
-	if v.ml != (ca.MetalLayer{}) {
+	v.stateMu.Lock()
+	ml := v.ml
+	v.stateMu.Unlock()
+	if ml != (ca.MetalLayer{}) {
+		// CATransaction and NSAutoreleasePool are OS-thread-local; dropDrawables may run on
+		// arbitrary caller goroutines via SetWindowState(hidden=true) or on the render thread.
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		pool := cocoa.NSAutoreleasePool_new()
+		defer pool.Release()
+
 		objc.ID(class_CATransaction).Send(sel_begin)
 		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-		v.ml.SetDrawableSize(1, 1)
+		ml.SetDrawableSize(1, 1)
 		objc.ID(class_CATransaction).Send(sel_commit)
-		// dropDrawables may run on the rendering thread, which has no NSRunLoop to commit implicit transactions.
+		// dropDrawables may run on a thread with no NSRunLoop to commit implicit transactions.
 		ca.FlushTransaction()
 
 		// The layer no longer has the size recorded at setDrawableSize: mark it dirty so the next
@@ -148,12 +177,13 @@ func (v *view) setDrawableSize(width, height int) {
 func (v *view) applyDrawableSizeIfNeeded() {
 	v.stateMu.Lock()
 	v.waitNotDroppingLocked()
-	if !v.drawableSizeDirty || v.released {
+	if !v.drawableSizeDirty || v.released || v.ml == (ca.MetalLayer{}) {
 		v.stateMu.Unlock()
 		return
 	}
 	v.drawableSizeDirty = false
 	w, h := v.drawableWidth, v.drawableHeight
+	ml := v.ml
 	v.stateMu.Unlock()
 
 	// While the window is being resized by the user, update the property on the main thread, so
@@ -162,7 +192,7 @@ func (v *view) applyDrawableSizeIfNeeded() {
 	// on the rendering thread belongs to that thread's implicit transaction, which is committed
 	// at an undefined time and can blank the layer for a moment (#3478).
 	set := func() {
-		v.ml.SetDrawableSize(w, h)
+		ml.SetDrawableSize(w, h)
 	}
 	if v.runOnMainThread != nil && v.liveResizing.Load() {
 		v.runOnMainThread(set)
@@ -172,9 +202,10 @@ func (v *view) applyDrawableSizeIfNeeded() {
 }
 
 // shouldPresentWithTransaction reports whether a drawable must be presented in sync with
-// Core Animation transactions. The state is updated at updatePresentationState.
+// Core Animation transactions. The state is initialized at initializeOS and updated at
+// updatePresentationState.
 func (v *view) shouldPresentWithTransaction() bool {
-	return v.presentsWithTransaction
+	return v.presentsWithTransaction.Load()
 }
 
 // presentDrawableWithTransaction presents the drawable in sync with Core Animation transactions.
@@ -187,6 +218,11 @@ func (v *view) presentDrawableWithTransaction(cb mtl.CommandBuffer, d ca.MetalDr
 	// blocked until the frame rendering for the resizing ends.
 	if v.liveResizing.Load() && v.runOnMainThread != nil {
 		v.runOnMainThread(func() {
+			runtime.LockOSThread()
+			defer runtime.UnlockOSThread()
+			pool := cocoa.NSAutoreleasePool_new()
+			defer pool.Release()
+
 			// Wait until the rendering finishes, not just until the command buffer is scheduled.
 			// The transaction can be committed before the GPU finishes rendering to the drawable,
 			// and then a not-fully-rendered content would be shown for a moment.

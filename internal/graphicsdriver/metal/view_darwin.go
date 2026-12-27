@@ -94,8 +94,8 @@ type view struct {
 	presentedHandlerOnce sync.Once
 
 	// presentsWithTransaction is the last value set for the layer's presentsWithTransaction property.
-	// This is true only while the window is being resized by the user on macOS, and always false on iOS.
-	presentsWithTransaction bool
+	// On macOS this is true while windowed (false in fullscreen), and always false on iOS.
+	presentsWithTransaction atomic.Bool
 
 	// drawableWidth and drawableHeight are the last drawable size set at setDrawableSize.
 	// These are used only on the rendering thread, and only on macOS.
@@ -289,7 +289,9 @@ func (v *view) initialize(device mtl.Device, colorSpace color.ColorSpace) error 
 		if err != nil {
 			return fmt.Errorf("metal: ca.NewMetalLayer failed: %w", err)
 		}
+		v.stateMu.Lock()
 		v.ml = ml
+		v.stateMu.Unlock()
 		v.ml.SetDevice(v.device)
 		// https://developer.apple.com/documentation/quartzcore/cametallayer/1478155-pixelformat
 		//
@@ -303,9 +305,11 @@ func (v *view) initialize(device mtl.Device, colorSpace color.ColorSpace) error 
 		// Not framebuffer only: the next frame copies the drawable presented last (see Kept).
 		v.ml.SetFramebufferOnly(false)
 
-		// presentsWithTransaction is disabled at first, and updated at every frame on macOS
-		// (see updatePresentationState). This is always disabled on iOS.
+		// presentsWithTransaction starts disabled (always disabled on iOS); initializeOS enables
+		// it on macOS for windowed surfaces before frame 1, and updatePresentationState tracks
+		// fullscreen transitions thereafter.
 		v.ml.SetPresentsWithTransaction(false)
+		v.presentsWithTransaction.Store(false)
 
 		v.ml.SetMaximumDrawableCount(maximumDrawableCount)
 	}
