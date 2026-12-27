@@ -575,3 +575,114 @@ func TestSyncNextPresentDisposeRaceLeavesNoOrphanedHooks(t *testing.T) {
 		})
 	}
 }
+
+// Verification for [zig_bridge_core-O2]: when no sync hooks are pending, presentOnMainThread
+// fast-paths directly to ggfx_present_on_main_thread with zero Go allocations and no
+// presentNextOnMainThread loop. When hooks are active, draining the last hook exits cleanly
+// without a trailing empty CATransaction.flush.
+func TestPresentOnMainThreadFastPathAndHookDrain(t *testing.T) {
+	var presentAllCalls int
+	var presentNextCalls int
+	var queue []uint64
+
+	fnPresentAll := purego.NewCallback(func(dev uintptr, errBuf *byte, errCap uintptr) uintptr {
+		presentAllCalls++
+		queue = queue[:0]
+		return uintptr(StatusOK)
+	})
+	fnPresentNext := purego.NewCallback(func(dev, flush uintptr, outSID *uint64, errBuf *byte, errCap uintptr) uintptr {
+		presentNextCalls++
+		if len(queue) == 0 {
+			*outSID = 0
+		} else {
+			*outSID = queue[0]
+			queue = queue[1:]
+		}
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		dev: 1,
+		lib: &library{
+			fnPresentOnMainThread:     fnPresentAll,
+			fnPresentNextOnMainThread: fnPresentNext,
+		},
+	}
+
+	// Fast path: 0 sync hooks -> calls presentOnMainThread directly, never presentNextOnMainThread.
+	g.presentOnMainThread(true)
+	if presentAllCalls != 1 || presentNextCalls != 0 {
+		t.Fatalf("fast path: all=%d next=%d, want 1, 0", presentAllCalls, presentNextCalls)
+	}
+
+	// Hook-active path: 1 hooked surface drains via presentNextOnMainThread, syncHooksCount hits 0,
+	// and presentOnMainThread drains remaining queue without a second presentNextOnMainThread call.
+	presentAllCalls, presentNextCalls = 0, 0
+	queue = []uint64{7}
+	ran := 0
+	g.appendSyncPresentHook(7, func() { ran++ })
+	if g.syncHooksCount.Load() != 1 {
+		t.Fatalf("syncHooksCount = %d, want 1", g.syncHooksCount.Load())
+	}
+	g.presentOnMainThread(true)
+	if ran != 1 || presentNextCalls != 1 || presentAllCalls != 1 {
+		t.Fatalf("hook path: ran=%d next=%d all=%d, want 1, 1, 1", ran, presentNextCalls, presentAllCalls)
+	}
+	if g.syncHooksCount.Load() != 0 {
+		t.Fatalf("syncHooksCount after drain = %d, want 0", g.syncHooksCount.Load())
+	}
+
+	// Hook registering a next-frame hook: second presentNextOnMainThread returns sid=0 and exits
+	// without calling presentOnMainThread or flushing an empty CATransaction.
+	presentAllCalls, presentNextCalls = 0, 0
+	queue = []uint64{7}
+	g.appendSyncPresentHook(7, func() {
+		g.appendSyncPresentHook(7, func() {})
+	})
+	g.presentOnMainThread(true)
+	if presentNextCalls != 2 || presentAllCalls != 0 {
+		t.Fatalf("re-registered hook path: next=%d all=%d, want 2, 0", presentNextCalls, presentAllCalls)
+	}
+	if g.syncHooksCount.Load() != 1 {
+		t.Fatalf("re-registered syncHooksCount = %d, want 1", g.syncHooksCount.Load())
+	}
+	g.clearSyncPresentHooks()
+}
+
+// Verification for [zig_bridge_core-O2]: zero Go heap allocations on both the hook-free
+// presentOnMainThread fast path and the CATransaction-wrapped presentNextInCATransaction path
+// against the real native driver library.
+func TestPresentOnMainThreadZeroAllocsNative(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		if err := g.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}()
+
+	// Warm up syscallArgsPool and CATransaction lazy init.
+	for range 4 {
+		g.presentOnMainThread(true)
+		if g.lib.fnPresentNextOnMainThread != 0 {
+			_, _ = g.presentNextInCATransaction()
+		}
+	}
+
+	// Under -race, sync.Pool.Put inside purego.SyscallN intentionally drops ~25% of pooled
+	// syscallArgs blocks, so enforce strict 0 allocs/run when -race is disabled.
+	if allocs := testing.AllocsPerRun(50, func() {
+		g.presentOnMainThread(true)
+	}); !raceEnabled && allocs != 0 {
+		t.Fatalf("native presentOnMainThread fast path allocs/run = %.2f, want 0", allocs)
+	}
+	if g.lib.fnPresentNextOnMainThread != 0 {
+		if allocs := testing.AllocsPerRun(50, func() {
+			sid, err := g.presentNextInCATransaction()
+			if err != nil || sid != 0 {
+				t.Fatalf("presentNextInCATransaction = (%d, %v), want (0, nil)", sid, err)
+			}
+		}); !raceEnabled && allocs != 0 {
+			t.Fatalf("native presentNextInCATransaction allocs/run = %.2f, want 0", allocs)
+		}
+	}
+}

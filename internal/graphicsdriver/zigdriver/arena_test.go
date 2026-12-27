@@ -948,3 +948,302 @@ func TestNarrowingUint32Validation(t *testing.T) {
 		}
 	}
 }
+
+// Verification for [zig_bridge_core-O3]: shared WC alignment gaps are NOT zero-filled (while heap
+// payload gaps stay zero-filled for deterministic golden serialization), UploadArena.Reserved
+// controls uniform alignment separately from texture alignment, and >4 KiB shared user uniforms
+// align to 256 B on Metal-style 16 B arenas.
+func TestSharedArenaWCNoGapClearAndUniformAlignment(t *testing.T) {
+	// 1. Shared arena skips zero-filling alignment padding gaps across all shared writers.
+	_, backing := allocAligned16(8192)
+	for i := range backing {
+		backing[i] = 0xCC
+	}
+	var sh sharedUploadArena
+	if !sh.set(UploadArena{
+		StructSize:        uint32(unsafe.Sizeof(UploadArena{})),
+		ArenaID:           1,
+		Ptr:               uintptr(unsafe.Pointer(&backing[0])),
+		Capacity:          uint64(len(backing)),
+		Alignment:         512,
+		Flags:             ArenaFlagGPUMapped | ArenaFlagCoherent,
+		RowPitchAlignment: 256,
+		Reserved:          256, // uniform alignment decoupled from 512 B texture alignment
+	}) {
+		t.Fatal("sharedUploadArena.set failed")
+	}
+
+	var s slot
+	s.init()
+	s.shared = &sh
+
+	// Odd cursor (4) -> appendPayload aligns to 512; gap [4:512) must remain 0xCC.
+	sh.cursor = 4
+	if off, ok := s.appendPayload([]byte{1, 2, 3, 4}); !ok || off != 512 {
+		t.Fatalf("appendPayload = (%d, %v), want (512, true)", off, ok)
+	}
+	for i := 4; i < 512; i++ {
+		if sh.buf[i] != 0xCC {
+			t.Fatalf("WC gap byte at %d was overwritten with %#x, want 0xCC", i, sh.buf[i])
+		}
+	}
+
+	// SetVerticesShared: gap between cursor (516) and vOff (528) and between vEnd and iOff must stay 0xCC.
+	vs := []float32{1, 2, 3} // 12 B
+	is := []uint32{0, 1, 2}  // 12 B
+	if !s.encodeSetVerticesShared(vs, is, 64) {
+		t.Fatal("encodeSetVerticesShared failed")
+	}
+	// vOff = alignUp(516, 64) = 576, vEnd = 588, iOff = alignUp(588, 64) = 640.
+	for i := 516; i < 576; i++ {
+		if sh.buf[i] != 0xCC {
+			t.Fatalf("SetVertices vOff gap byte at %d = %#x, want 0xCC", i, sh.buf[i])
+		}
+	}
+	for i := 588; i < 640; i++ {
+		if sh.buf[i] != 0xCC {
+			t.Fatalf("SetVertices iOff gap byte at %d = %#x, want 0xCC", i, sh.buf[i])
+		}
+	}
+
+	// SetQuadsShared: gap between cursor (652) and qOff (704) must stay 0xCC.
+	quads := []graphics.QuadInstance{{DstX0: 1, DstY0: 2}}
+	if !s.encodeSetQuadsShared(quads, 64) {
+		t.Fatal("encodeSetQuadsShared failed")
+	}
+	for i := 652; i < 704; i++ {
+		if sh.buf[i] != 0xCC {
+			t.Fatalf("SetQuads qOff gap byte at %d = %#x, want 0xCC", i, sh.buf[i])
+		}
+	}
+
+	// Pitched WritePixels: gap before aligned pixel offset must stay 0xCC.
+	sh.cursor = 756
+	pix := bytes.Repeat([]byte{0x55}, 5*2*4)
+	if off, _, ok := s.appendPitchedPixels(pix, image.Rect(0, 0, 5, 2), 4, 256); !ok || off != 1024 {
+		t.Fatalf("appendPitchedPixels = (%d, %v), want (1024, true)", off, ok)
+	}
+	for i := 756; i < 1024; i++ {
+		if sh.buf[i] != 0xCC {
+			t.Fatalf("appendPitchedPixels gap byte at %d = %#x, want 0xCC", i, sh.buf[i])
+		}
+	}
+
+	// 2. Heap payload MUST still zero-fill alignment gaps (golden serialization determinism).
+	var heapSlot slot
+	heapSlot.init()
+	if _, ok := heapSlot.appendPayload([]byte{0xAA}); !ok {
+		t.Fatal("heap appendPayload 1 failed")
+	}
+	for i := 1; i < 16; i++ {
+		heapSlot.payload[i] = 0xDD
+	}
+	if off, ok := heapSlot.appendPayload([]byte{0xBB}); !ok || off != 16 {
+		t.Fatalf("heap appendPayload 2 = (%d, %v), want (16, true)", off, ok)
+	}
+	for i := 1; i < 16; i++ {
+		if heapSlot.payload[i] != 0 {
+			t.Fatalf("heap payload gap byte at %d = %#x, want 0x00", i, heapSlot.payload[i])
+		}
+	}
+
+	// 3. Decoupled UniformAlignment (Alignment=512, Reserved=256): uniforms pack at 256 B while pixels stay 512 B.
+	sh.batchStart = 0
+	sh.cursor = 0
+	s.reset()
+	uniforms := make([]uint32, InternalUniformDwords+4)
+	regions := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 4, 4), IndexCount: 3}}
+	if !s.encodeDrawTriangles(1, 1, [MaxSrcImages]uint32{}, 0, Blend{}, RenderState{}, regions, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 1}, 4) {
+		t.Fatal("first decoupled uniform draw failed")
+	}
+	// Internal [0:288), user aligned to 256 -> [512:528).
+	// Next draw with new user version aligns user to 256 -> [768:784), NOT 1024!
+	if !s.encodeDrawTriangles(1, 1, [MaxSrcImages]uint32{}, 0, Blend{}, RenderState{}, regions, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2}, 4) {
+		t.Fatal("second decoupled uniform draw failed")
+	}
+	const recSz = int(unsafe.Sizeof(CmdDrawTriangles{}) + unsafe.Sizeof(DrawRegion{}))
+	c1 := (*CmdDrawTriangles)(unsafe.Pointer(&s.cmdBytes()[recSz]))
+	if c1.UserOffset != 768 {
+		t.Fatalf("decoupled 256B uniform offset = %d, want 768", c1.UserOffset)
+	}
+	// Following pixel payload must still align to Alignment=512 -> 1024!
+	if off, ok := s.appendPayload([]byte{1, 2, 3, 4}); !ok || off != 1024 {
+		t.Fatalf("pixel offset after 256B uniforms = (%d, %v), want (1024, true)", off, ok)
+	}
+
+	// 4. Metal-style Alignment=16, Reserved=0: <=4 KiB user uniforms pack at 16 B, >4 KiB align to 256 B.
+	_, metalBacking := allocAligned16(16384)
+	var msh sharedUploadArena
+	if !msh.set(UploadArena{
+		StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+		ArenaID:    2,
+		Ptr:        uintptr(unsafe.Pointer(&metalBacking[0])),
+		Capacity:   uint64(len(metalBacking)),
+		Alignment:  16,
+		Flags:      ArenaFlagGPUMapped | ArenaFlagCoherent,
+		Reserved:   0,
+	}) {
+		t.Fatal("metal sharedUploadArena.set failed")
+	}
+	var ms slot
+	ms.init()
+	ms.shared = &msh
+
+	// Small user uniform (16 B <= 4096 B): immediately after 288 B internal at offset 288 (16 B aligned, NOT 256 B).
+	if !ms.encodeDrawTriangles(1, 1, [MaxSrcImages]uint32{}, 0, Blend{}, RenderState{}, regions, uniforms, graphicsdriver.UniformVersions{Internal: 1, User: 1}, 4) {
+		t.Fatal("small user uniform draw failed")
+	}
+	mc0 := (*CmdDrawTriangles)(unsafe.Pointer(&ms.cmdBytes()[0]))
+	if mc0.InternalOffset != 0 || mc0.UserOffset != 288 {
+		t.Fatalf("small uniform offsets = (%d, %d), want (0, 288)", mc0.InternalOffset, mc0.UserOffset)
+	}
+
+	// Large user uniform (1025 dwords = 4100 B > 4096 B): must align absolute offset to 256 B!
+	const bigDwords = 1025
+	bigUniforms := make([]uint32, InternalUniformDwords+bigDwords)
+	if !ms.encodeDrawTriangles(1, 1, [MaxSrcImages]uint32{}, 0, Blend{}, RenderState{}, regions, bigUniforms, graphicsdriver.UniformVersions{Internal: 1, User: 2}, bigDwords) {
+		t.Fatal("large user uniform draw failed")
+	}
+	mc1 := (*CmdDrawTriangles)(unsafe.Pointer(&ms.cmdBytes()[recSz]))
+	// Cursor was 304 -> aligned to 256 = 512.
+	if mc1.UserOffset != 512 || (msh.batchStart+int(mc1.UserOffset))%256 != 0 {
+		t.Fatalf("large uniform UserOffset = %d (abs=%d), want 512 (256B aligned)", mc1.UserOffset, msh.batchStart+int(mc1.UserOffset))
+	}
+
+	// Verify drawUniformsNeed and canFitDrawUniforms account for 256 B alignment of >4 KiB user uniforms.
+	wantNeed := uint64(512 + bigDwords*4) // Internal [0:288), user aligned to 256 -> [512:512+4100)
+	if got := msh.drawUniformsNeed(bigDwords); got != wantNeed {
+		t.Fatalf("drawUniformsNeed(%d) = %d, want %d", bigDwords, got, wantNeed)
+	}
+	msh.batchStart = len(msh.buf) - int(wantNeed)
+	msh.cursor = msh.batchStart
+	// Aligning batchStart to 256 makes exact capacity fit.
+	msh.batchStart = alignUp(len(msh.buf)-int(wantNeed)-256, 256)
+	msh.cursor = msh.batchStart
+	if !msh.canFitDrawUniforms(bigDwords) {
+		t.Fatal("canFitDrawUniforms returned false when exact aligned space is available")
+	}
+	msh.cursor = len(msh.buf) - int(wantNeed) + 1
+	if msh.canFitDrawUniforms(bigDwords) {
+		t.Fatal("canFitDrawUniforms returned true when space is insufficient")
+	}
+}
+
+// Verification for [zig_bridge_core-O4]: rotating the shared arena in encodeSetVertices and
+// encodeSetQuads reserves 64 KiB of uniform headroom (clamped to maxUploadArenaBytes / payloadLimit)
+// so the immediately following DrawTriangles/DrawQuads fits in the same arena and batch without
+// triggering a 0-draw FlushIntermediate or second rotation.
+func TestGeometryRotationReservesUniformHeadroom(t *testing.T) {
+	var (
+		nextID        uint32
+		acquiredSizes []uint64
+		submitCalls   int
+		backing       []byte
+	)
+	fnAcquire := purego.NewCallback(func(dev uintptr, minBytes uint64, out *UploadArena, errBuf *byte, errLen uintptr) uintptr {
+		acquiredSizes = append(acquiredSizes, minBytes)
+		nextID++
+		capBytes := max(minBytes, uint64(4096))
+		_, backing = allocAligned16(int(capBytes))
+		*out = UploadArena{
+			StructSize: uint32(unsafe.Sizeof(UploadArena{})),
+			ArenaID:    nextID,
+			Ptr:        uintptr(unsafe.Pointer(&backing[0])),
+			Capacity:   capBytes,
+			Alignment:  512,
+			Flags:      ArenaFlagGPUMapped | ArenaFlagCoherent,
+		}
+		return uintptr(StatusOK)
+	})
+	fnSubmit := purego.NewCallback(func(dev, batch, mode uintptr, res *SubmitResult, errBuf *byte, errCap uintptr) uintptr {
+		submitCalls++
+		return uintptr(StatusOK)
+	})
+
+	g := &Graphics{
+		dev: 1,
+		caps: DriverCaps{
+			Flags:               CapFlagSharedUploadArena | CapFlagInstancedQuads,
+			MaxUploadArenaBytes: 1 << 20, // 1 MiB
+			VertexAlignment:     16,
+		},
+		lib: &library{
+			fnAcquireUploadArena: fnAcquire,
+			fnSubmit:             fnSubmit,
+		},
+	}
+	g.ring.init(2)
+	g.ring.setShared(&g.shared)
+	if !g.acquireSharedArena(0) {
+		t.Fatal("initial acquireSharedArena failed")
+	}
+
+	dst := &Image{g: g, id: 1}
+	sh := &Shader{g: g, id: 1}
+	uniforms := make([]uint32, InternalUniformDwords)
+	var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+
+	// 1. SetVertices exceeding initial 4096 B arena requests need + 64 KiB, and DrawTriangles fits with 0 flushes.
+	verts := make([]float32, 2048) // 8192 B
+	idxs := make([]uint32, 512)    // 2048 B
+	wantNeed, ok := sharedVerticesNeed(uint64(len(verts))*4, uint64(len(idxs))*4, 16)
+	if !ok {
+		t.Fatal("sharedVerticesNeed failed")
+	}
+	acquiredSizes = nil
+	if err := g.SetVertices(verts, idxs); err != nil {
+		t.Fatalf("SetVertices: %v", err)
+	}
+	if len(acquiredSizes) != 1 || acquiredSizes[0] != wantNeed+sharedGeometryUniformHeadroom {
+		t.Fatalf("SetVertices acquiredSizes = %v, want [%d]", acquiredSizes, wantNeed+sharedGeometryUniformHeadroom)
+	}
+	if err := g.DrawTriangles(
+		dst, srcs, sh,
+		[]graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: 3}},
+		0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, uniforms, graphicsdriver.UniformVersions{Internal: 1},
+	); err != nil {
+		t.Fatalf("DrawTriangles after rotated SetVertices: %v", err)
+	}
+	if submitCalls != 0 || len(acquiredSizes) != 1 {
+		t.Fatalf("DrawTriangles triggered spurious flush/rotation: submits=%d acquires=%d", submitCalls, len(acquiredSizes))
+	}
+
+	// 2. SetQuadInstances exceeding arena requests need + 64 KiB, and DrawQuads fits with 0 flushes.
+	g.ring.cur().reset()
+	if !g.acquireSharedArena(0) {
+		t.Fatal("reset acquireSharedArena failed")
+	}
+	acquiredSizes = nil
+	quads := make([]graphics.QuadInstance, 200) // 9600 B > 4096 B
+	wantQuadNeed, ok := sharedQuadsNeed(uint64(len(quads))*uint64(graphics.QuadInstanceBytes), 16)
+	if !ok {
+		t.Fatal("sharedQuadsNeed failed")
+	}
+	if err := g.SetQuadInstances(quads); err != nil {
+		t.Fatalf("SetQuadInstances: %v", err)
+	}
+	if len(acquiredSizes) != 1 || acquiredSizes[0] != wantQuadNeed+sharedGeometryUniformHeadroom {
+		t.Fatalf("SetQuadInstances acquiredSizes = %v, want [%d]", acquiredSizes, wantQuadNeed+sharedGeometryUniformHeadroom)
+	}
+	if err := g.DrawQuads(
+		dst, srcs, sh,
+		[]graphicsdriver.QuadDstRegion{{Region: image.Rect(0, 0, 8, 8), QuadCount: 1}},
+		0, graphicsdriver.BlendCopy, uniforms, graphicsdriver.UniformVersions{Internal: 1},
+	); err != nil {
+		t.Fatalf("DrawQuads after rotated SetQuadInstances: %v", err)
+	}
+	if submitCalls != 0 || len(acquiredSizes) != 1 {
+		t.Fatalf("DrawQuads triggered spurious flush/rotation: submits=%d acquires=%d", submitCalls, len(acquiredSizes))
+	}
+
+	// 3. Headroom clamps cleanly to min(maxUploadArenaBytes, cur.payloadLimit()).
+	cur := g.ring.cur()
+	cur.maxPayload = 100 << 10 // 100 KiB
+	if got := g.geometryArenaRequest(80<<10, cur); got != 100<<10 {
+		t.Fatalf("geometryArenaRequest clamped to payloadLimit = %d, want %d", got, 100<<10)
+	}
+	cur.maxPayload = maxPayloadBytes
+	if got := g.geometryArenaRequest((1<<20)-(16<<10), cur); got != 1<<20 {
+		t.Fatalf("geometryArenaRequest clamped to maxUploadArenaBytes = %d, want %d", got, 1<<20)
+	}
+}

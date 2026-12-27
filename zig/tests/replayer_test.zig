@@ -3457,3 +3457,124 @@ test "Pass 1 rejects writing pixels and drawing into an external image, but not 
     }
     try fix.destroyExpectClean();
 }
+
+test "Pass 1 validateBatchEx caches live surfaces and merges imageMeta lookups (O1)" {
+    const CountingBackend = struct {
+        has_surface_calls: usize = 0,
+        has_image_calls: usize = 0,
+        image_meta_calls: usize = 0,
+        live_surfaces: [3]u64 = .{ 0x101, 0x202, 0x303 },
+
+        pub fn hasSurface(self: *@This(), handle: u64) bool {
+            self.has_surface_calls += 1;
+            for (self.live_surfaces) |h| {
+                if (h == handle) return true;
+            }
+            return false;
+        }
+
+        pub fn hasImage(self: *@This(), id: u32) bool {
+            self.has_image_calls += 1;
+            return id >= 1 and id <= 4;
+        }
+
+        pub fn hasShader(self: *const @This(), id: u32) bool {
+            _ = self;
+            return id == 7;
+        }
+
+        pub fn imageMeta(self: *@This(), id: u32) ?replayer.ImageMeta {
+            self.image_meta_calls += 1;
+            return switch (id) {
+                1 => .{ .internal_width = 64, .internal_height = 64, .format = .rgba8, .is_screen = true, .surface_handle = 0x101 },
+                2 => .{ .internal_width = 64, .internal_height = 64, .format = .rgba8, .is_screen = true, .surface_handle = 0x202 },
+                3 => .{ .internal_width = 64, .internal_height = 64, .format = .rgba8, .is_screen = true, .surface_handle = 0x303 },
+                4 => .{ .internal_width = 64, .internal_height = 64, .format = .rgba8, .is_screen = false, .surface_handle = 0 },
+                else => null,
+            };
+        }
+    };
+
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var internal_u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const verts: [3 * abi.vertex_floats]f32 = @splat(0);
+    const indices = [_]u32{ 0, 1, 2 };
+    const quads: [1]abi.QuadInstance = @splat(std.mem.zeroes(abi.QuadInstance));
+    const pixels: [16]u8 = @splat(0xaa);
+    const rect = abi.Rect{ .x0 = 0, .y0 = 0, .x1 = 2, .y1 = 2 };
+
+    // 1. 100 screen-targeting draws to a single surface + write_pixels + draw_quads:
+    //    hasSurface must be called ONCE, hasImage ZERO times, imageMeta ONCE per image lookup.
+    {
+        var bb = BatchBuilder.init(gpa);
+        defer bb.deinit();
+        const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+        const poff = try bb.appendPayload(&pixels);
+        try bb.appendSetVertices(&verts, &indices);
+        try bb.appendSetQuads(&quads);
+        try bb.appendWritePixels(4, 0, &.{
+            .{ .rect = rect, .payload_offset = poff, .payload_len = pixels.len },
+        });
+        for (0..50) |_| {
+            try bb.appendDrawTriangles(
+                defaultDrawCmd(1, 7, .{ 4, 0, 0, 0 }, ioff),
+                &.{.{ .rect = rect, .index_count = 3, .reserved = 0 }},
+            );
+            try bb.appendDrawQuads(
+                defaultDrawCmd(1, 7, .{ 4, 0, 0, 0 }, ioff),
+                &.{.{ .rect = rect, .index_count = 1, .reserved = 0 }},
+            );
+        }
+        const batch = bb.asBatch(1);
+        var be = CountingBackend{};
+        _ = try replayer.validateBatchEx(gpa, &be, &batch, 0, 0, &diag);
+
+        try std.testing.expectEqual(@as(usize, 1), be.has_surface_calls);
+        try std.testing.expectEqual(@as(usize, 0), be.has_image_calls);
+        // 1 write_pixels + 100 draws * (1 dst + 1 src) = 201 single imageMeta lookups.
+        try std.testing.expectEqual(@as(usize, 201), be.image_meta_calls);
+    }
+
+    // 2. Interleaved draws across 3 distinct surfaces call hasSurface at most once per surface.
+    {
+        var bb = BatchBuilder.init(gpa);
+        defer bb.deinit();
+        const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+        try bb.appendSetVertices(&verts, &indices);
+        for (0..12) |i| {
+            const dst_id: u32 = @intCast((i % 3) + 1);
+            try bb.appendDrawTriangles(
+                defaultDrawCmd(dst_id, 7, .{ 4, 0, 0, 0 }, ioff),
+                &.{.{ .rect = rect, .index_count = 3, .reserved = 0 }},
+            );
+        }
+        const batch = bb.asBatch(2);
+        var be = CountingBackend{};
+        _ = try replayer.validateBatchEx(gpa, &be, &batch, 0, 0, &diag);
+        try std.testing.expectEqual(@as(usize, 3), be.has_surface_calls);
+    }
+
+    // 3. OP_DISPOSE_SURFACE invalidates both last_live and the surface cache map mid-batch.
+    {
+        var bb = BatchBuilder.init(gpa);
+        defer bb.deinit();
+        const ioff = try bb.appendPayload(std.mem.sliceAsBytes(&internal_u));
+        try bb.appendSetVertices(&verts, &indices);
+        // First draw caches surface 0x101 as live (and last_live = 0x101).
+        try bb.appendDrawTriangles(
+            defaultDrawCmd(1, 7, .{ 4, 0, 0, 0 }, ioff),
+            &.{.{ .rect = rect, .index_count = 3, .reserved = 0 }},
+        );
+        try bb.appendDisposeSurface(0x101);
+        // Subsequent draw targeting surface 0x101 must fail with UnknownHandle.
+        try bb.appendDrawTriangles(
+            defaultDrawCmd(1, 7, .{ 4, 0, 0, 0 }, ioff),
+            &.{.{ .rect = rect, .index_count = 3, .reserved = 0 }},
+        );
+        const batch = bb.asBatch(3);
+        var be = CountingBackend{};
+        try std.testing.expectError(error.UnknownHandle, replayer.validateBatchEx(gpa, &be, &batch, 0, 0, &diag));
+        try std.testing.expectEqual(@as(usize, 1), be.has_surface_calls);
+    }
+}

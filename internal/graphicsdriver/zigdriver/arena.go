@@ -29,9 +29,11 @@ import (
 )
 
 const (
-	minCmdBytes     = 16 << 10             // 16 KiB
-	minPayloadBytes = 256 << 10            // 256 KiB
-	maxPayloadBytes = math.MaxUint32 &^ 15 // 16B-aligned uint32 payload upper bound
+	minCmdBytes           = 16 << 10             // 16 KiB
+	minPayloadBytes       = 256 << 10            // 256 KiB
+	maxPayloadBytes       = math.MaxUint32 &^ 15 // 16B-aligned uint32 payload upper bound
+	inlineUniformMaxBytes = 4096                 // Metal setVertexBytes/setFragmentBytes inline limit
+	largeUniformAlign     = 256                  // Constant-buffer offset alignment for >4 KiB shared user uniforms
 )
 
 func alignUp(n, align int) int {
@@ -90,7 +92,8 @@ type sharedUploadArena struct {
 	enabled       bool
 	arenaID       uint32
 	buf           []byte
-	align         int // >= 16, power of 2
+	align         int // >= 16, power of 2 (pixel/general payload offset alignment)
+	uniformAlign  int // >= 16, power of 2 (uniform offset alignment; defaults to align when UploadArena.Reserved == 0)
 	rowPitchAlign int // 0 (tightly packed) or power of 2 (e.g. 256 on DX12)
 	batchStart    int
 	cursor        int
@@ -108,6 +111,20 @@ func (a *sharedUploadArena) set(ua UploadArena) bool {
 	if align&(align-1) != 0 {
 		align = recent.NextPowerOf2(align)
 	}
+	uniformAlign := align
+	if ua.Reserved > 0 {
+		if ua.Reserved > math.MaxUint16 {
+			return false
+		}
+		uaAlign := int(ua.Reserved)
+		if uaAlign < 16 {
+			uaAlign = 16
+		}
+		if uaAlign&(uaAlign-1) != 0 {
+			uaAlign = recent.NextPowerOf2(uaAlign)
+		}
+		uniformAlign = uaAlign
+	}
 	rowPitchAlign := int(ua.RowPitchAlignment)
 	if rowPitchAlign <= 1 {
 		rowPitchAlign = 0
@@ -121,6 +138,7 @@ func (a *sharedUploadArena) set(ua UploadArena) bool {
 	a.buf = nativeBytes(ua.Ptr, int(capBytes))
 	a.arenaID = ua.ArenaID
 	a.align = align
+	a.uniformAlign = uniformAlign
 	a.rowPitchAlign = rowPitchAlign
 	a.batchStart = 0
 	a.cursor = 0
@@ -134,6 +152,7 @@ func (a *sharedUploadArena) clear() {
 	a.arenaID = 0
 	a.buf = nil
 	a.align = 0
+	a.uniformAlign = 0
 	a.rowPitchAlign = 0
 	a.batchStart = 0
 	a.cursor = 0
@@ -160,6 +179,24 @@ func (a *sharedUploadArena) alignment() int {
 	return 16
 }
 
+func (a *sharedUploadArena) uniformAlignment() int {
+	if a.uniformAlign >= 16 {
+		return a.uniformAlign
+	}
+	return a.alignment()
+}
+
+// userUniformAlignment returns the offset alignment for user uniforms in the shared arena.
+// User uniforms larger than 4 KiB align to at least 256 B so Metal's zero-copy bindUserUniforms
+// path hits 100% without wasting alignment padding on <=4 KiB inline uniforms.
+func (a *sharedUploadArena) userUniformAlignment(userBytes int) int {
+	align := a.uniformAlignment()
+	if userBytes > inlineUniformMaxBytes && align < largeUniformAlign {
+		return largeUniformAlign
+	}
+	return align
+}
+
 func (a *sharedUploadArena) advanceBatch() {
 	if !a.enabled {
 		return
@@ -183,10 +220,13 @@ type payloadCursor struct {
 	limit int // most payload bytes one batch may span
 }
 
-// reserve claims n bytes at the next aligned position and reports whether
-// they fit. The cursor is left unchanged when they do not.
-func (c *payloadCursor) reserve(n int) bool {
-	off := alignUp(c.pos, c.align)
+// reserveAligned claims n bytes at the next position aligned to align and
+// reports whether they fit. The cursor is left unchanged when they do not.
+func (c *payloadCursor) reserveAligned(n, align int) bool {
+	if align < 16 {
+		align = 16
+	}
+	off := alignUp(c.pos, align)
 	if n < 0 || off < c.pos || off > c.cap || n > c.cap-off {
 		return false
 	}
@@ -196,6 +236,12 @@ func (c *payloadCursor) reserve(n int) bool {
 	}
 	c.pos = off + n
 	return true
+}
+
+// reserve claims n bytes at the next aligned position and reports whether
+// they fit. The cursor is left unchanged when they do not.
+func (c *payloadCursor) reserve(n int) bool {
+	return c.reserveAligned(n, c.align)
 }
 
 // arenaCursor simulates reservations against the bytes left in the arena
@@ -250,12 +296,30 @@ func (a *sharedUploadArena) writePixelsNeed(args []graphicsdriver.PixelsArgs, bp
 	return total, true
 }
 
+func (a *sharedUploadArena) canFitDrawUniforms(userDwords uint32) bool {
+	if !a.enabled {
+		return false
+	}
+	c := a.arenaCursor()
+	if !c.reserveAligned(int(InternalUniformBytes), a.uniformAlignment()) {
+		return false
+	}
+	if userDwords > 0 {
+		userBytes := int(userDwords) * 4
+		if !c.reserveAligned(userBytes, a.userUniformAlignment(userBytes)) {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *sharedUploadArena) drawUniformsNeed(userDwords uint32) uint64 {
 	total := uint64(InternalUniformBytes)
 	if userDwords > 0 {
-		align := uint64(a.alignment())
+		userBytes := uint64(userDwords) * 4
+		align := uint64(a.userUniformAlignment(int(userBytes)))
 		off := (total + align - 1) &^ (align - 1)
-		total = off + uint64(userDwords)*4
+		total = off + userBytes
 	}
 	return total
 }
@@ -370,17 +434,44 @@ func (s *slot) canAppendPayload(n int) bool {
 	return c.reserve(n)
 }
 
+func (s *slot) canAppendPayloadAligned(n, align int) bool {
+	c := s.payloadCursor()
+	return c.reserveAligned(n, align)
+}
+
+func (s *slot) internalUniformAlign() int {
+	if s.useShared() {
+		return s.shared.uniformAlignment()
+	}
+	return 16
+}
+
+func (s *slot) userUniformAlign(userBytes int) int {
+	if s.useShared() {
+		return s.shared.userUniformAlignment(userBytes)
+	}
+	return 16
+}
+
 func (s *slot) appendPayload(b []byte) (uint32, bool) {
-	if !s.canAppendPayload(len(b)) {
+	align := 16
+	if s.useShared() {
+		align = s.shared.alignment()
+	}
+	return s.appendPayloadAligned(b, align)
+}
+
+func (s *slot) appendPayloadAligned(b []byte, align int) (uint32, bool) {
+	if !s.canAppendPayloadAligned(len(b), align) {
 		return 0, false
 	}
 	if s.useShared() {
 		sh := s.shared
-		absOff := alignUp(sh.cursor, sh.alignment())
-		end := absOff + len(b)
-		if absOff > sh.cursor {
-			clear(sh.buf[sh.cursor:absOff])
+		if align < 16 {
+			align = 16
 		}
+		absOff := alignUp(sh.cursor, align)
+		end := absOff + len(b)
 		copy(sh.buf[absOff:end], b)
 		sh.cursor = end
 		s.usingShared = true
@@ -407,12 +498,12 @@ func (s *slot) appendPayload(b []byte) (uint32, bool) {
 	return uint32(off), true
 }
 
-func (s *slot) appendPayloadUint32s(u []uint32) (uint32, bool) {
+func (s *slot) appendPayloadUint32sAligned(u []uint32, align int) (uint32, bool) {
 	if len(u) == 0 {
-		return s.appendPayload(nil)
+		return s.appendPayloadAligned(nil, align)
 	}
 	b := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(u))), len(u)*4)
-	return s.appendPayload(b)
+	return s.appendPayloadAligned(b, align)
 }
 
 // appendPitchedPixels writes a pixel rectangle into the shared upload arena
@@ -436,9 +527,6 @@ func (s *slot) appendPitchedPixels(src []byte, r image.Rectangle, bpp, pitchAlig
 	sh := s.shared
 	absOff := alignUp(sh.cursor, sh.alignment())
 	end := absOff + totalLen
-	if absOff > sh.cursor {
-		clear(sh.buf[sh.cursor:absOff])
-	}
 	dst := sh.buf[absOff:end]
 	for row := range dy {
 		dstOff := row * pitch
@@ -563,14 +651,8 @@ func (s *slot) encodeSetVerticesShared(vertices []float32, indices []uint32, vAl
 		return false
 	}
 
-	if vOff > sh.cursor {
-		clear(sh.buf[sh.cursor:vOff])
-	}
 	vSrc := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(vertices))), vBytes)
 	copy(sh.buf[vOff:vEnd], vSrc)
-	if iOff > vEnd {
-		clear(sh.buf[vEnd:iOff])
-	}
 	iSrc := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(indices))), iBytes)
 	copy(sh.buf[iOff:iEnd], iSrc)
 
@@ -687,9 +769,6 @@ func (s *slot) encodeSetQuadsShared(quads []graphics.QuadInstance, vAlign int) b
 		return false
 	}
 
-	if qOff > sh.cursor {
-		clear(sh.buf[sh.cursor:qOff])
-	}
 	qSrc := unsafe.Slice((*byte)(unsafe.Pointer(unsafe.SliceData(quads))), qBytes)
 	copy(sh.buf[qOff:qEnd], qSrc)
 
@@ -890,19 +969,22 @@ func (s *slot) encodeDrawTriangles(
 ) bool {
 	needInternal := s.lastInternalVer != versions.Internal
 	needUser := userDwords > 0 && s.lastUserVer != versions.User
+	internalAlign := s.internalUniformAlign()
+	userBytes := int(userDwords) * 4
+	userAlign := s.userUniformAlign(userBytes)
 
 	// Pre-flight payload fit check.
 	fit := s.payloadCursor()
-	if needInternal && !fit.reserve(int(InternalUniformBytes)) {
+	if needInternal && !fit.reserveAligned(int(InternalUniformBytes), internalAlign) {
 		return false
 	}
-	if needUser && !fit.reserve(int(userDwords)*4) {
+	if needUser && !fit.reserveAligned(userBytes, userAlign) {
 		return false
 	}
 
 	internalOff := s.lastInternalOff
 	if needInternal {
-		off, ok := s.appendPayloadUint32s(uniforms[:InternalUniformDwords])
+		off, ok := s.appendPayloadUint32sAligned(uniforms[:InternalUniformDwords], internalAlign)
 		if !ok {
 			panic("zigdriver: internal uniform payload pre-flight check failed")
 		}
@@ -916,7 +998,7 @@ func (s *slot) encodeDrawTriangles(
 	if userDwords > 0 {
 		userVer = versions.User
 		if needUser {
-			off, ok := s.appendPayloadUint32s(uniforms[InternalUniformDwords : InternalUniformDwords+userDwords])
+			off, ok := s.appendPayloadUint32sAligned(uniforms[InternalUniformDwords:InternalUniformDwords+userDwords], userAlign)
 			if !ok {
 				panic("zigdriver: user uniform payload pre-flight check failed")
 			}
@@ -979,18 +1061,21 @@ func (s *slot) encodeDrawQuads(
 ) bool {
 	needInternal := s.lastInternalVer != versions.Internal
 	needUser := userDwords > 0 && s.lastUserVer != versions.User
+	internalAlign := s.internalUniformAlign()
+	userBytes := int(userDwords) * 4
+	userAlign := s.userUniformAlign(userBytes)
 
 	fit := s.payloadCursor()
-	if needInternal && !fit.reserve(int(InternalUniformBytes)) {
+	if needInternal && !fit.reserveAligned(int(InternalUniformBytes), internalAlign) {
 		return false
 	}
-	if needUser && !fit.reserve(int(userDwords)*4) {
+	if needUser && !fit.reserveAligned(userBytes, userAlign) {
 		return false
 	}
 
 	internalOff := s.lastInternalOff
 	if needInternal {
-		off, ok := s.appendPayloadUint32s(uniforms[:InternalUniformDwords])
+		off, ok := s.appendPayloadUint32sAligned(uniforms[:InternalUniformDwords], internalAlign)
 		if !ok {
 			panic("zigdriver: internal uniform payload pre-flight check failed")
 		}
@@ -1004,7 +1089,7 @@ func (s *slot) encodeDrawQuads(
 	if userDwords > 0 {
 		userVer = versions.User
 		if needUser {
-			off, ok := s.appendPayloadUint32s(uniforms[InternalUniformDwords : InternalUniformDwords+userDwords])
+			off, ok := s.appendPayloadUint32sAligned(uniforms[InternalUniformDwords:InternalUniformDwords+userDwords], userAlign)
 			if !ok {
 				panic("zigdriver: user uniform payload pre-flight check failed")
 			}

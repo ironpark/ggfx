@@ -278,6 +278,50 @@ fn hasMaxImageSize(comptime BePtr: type) bool {
     return @hasDecl(info.pointer.child, "maxImageSize");
 }
 
+const SurfaceState = enum { live, disposed };
+
+/// Caches live and disposed surface handles across a single Pass 1 validation so
+/// `be.hasSurface` (which acquires `surfaces_lock`) is called at most once per distinct
+/// surface per batch. Sound because `OP_DISPOSE_SURFACE` is strictly render-serialized
+/// and surfaces are never created inside a batch.
+const SurfaceCache = struct {
+    last_live: u64 = 0,
+    map: SmallDeltaMap(u64, SurfaceState, 8) = .{},
+
+    fn isLive(self: *SurfaceCache, gpa: Allocator, be: anytype, handle: u64) Error!bool {
+        if (handle == 0) return false;
+        if (handle == self.last_live) return true;
+        if (self.map.get(handle)) |st| {
+            if (st == .live) {
+                self.last_live = handle;
+                return true;
+            }
+            return false;
+        }
+        if (!be.hasSurface(handle)) return false;
+        try self.map.put(gpa, handle, .live);
+        self.last_live = handle;
+        return true;
+    }
+
+    fn markDisposed(self: *SurfaceCache, gpa: Allocator, handle: u64) Error!void {
+        if (handle == 0) return;
+        if (self.last_live == handle) self.last_live = 0;
+        try self.map.put(gpa, handle, .disposed);
+    }
+
+    fn deinit(self: *SurfaceCache, gpa: Allocator) void {
+        self.map.deinit(gpa);
+        self.last_live = 0;
+    }
+};
+
+const LiveImage = union(enum) {
+    missing,
+    live_no_meta,
+    live: ImageMeta,
+};
+
 fn isImageLive(be: anytype, delta: *const SmallDeltaMap(u32, ImageDelta, 16), id: u32) bool {
     if (id == 0) return false;
     if (delta.get(id)) |st| {
@@ -286,30 +330,25 @@ fn isImageLive(be: anytype, delta: *const SmallDeltaMap(u32, ImageDelta, 16), id
     return be.hasImage(id);
 }
 
-fn getLiveImageMeta(be: anytype, delta: *const SmallDeltaMap(u32, ImageDelta, 16), id: u32) ?ImageMeta {
-    if (id == 0) return null;
+fn lookupLiveImage(be: anytype, delta: *const SmallDeltaMap(u32, ImageDelta, 16), id: u32) LiveImage {
+    if (id == 0) return .missing;
     if (delta.get(id)) |st| {
         return switch (st) {
-            .created => |meta| meta,
-            .disposed => null,
+            .created => |meta| .{ .live = meta },
+            .disposed => .missing,
         };
     }
     if (comptime hasImageMeta(@TypeOf(be))) {
-        return be.imageMeta(id);
+        if (be.imageMeta(id)) |meta| return .{ .live = meta };
+        return .missing;
     }
-    return null;
+    return if (be.hasImage(id)) .live_no_meta else .missing;
 }
 
 fn isShaderLive(be: anytype, disposed: *const SmallDeltaMap(u32, void, 8), id: u32) bool {
     if (id == 0) return false;
     if (disposed.get(id) != null) return false;
     return be.hasShader(id);
-}
-
-fn isSurfaceLive(be: anytype, disposed: *const SmallDeltaMap(u64, void, 8), handle: u64) bool {
-    if (handle == 0) return false;
-    if (disposed.get(handle) != null) return false;
-    return be.hasSurface(handle);
 }
 
 fn isNonNegativeOrderedRect(r: abi.Rect) bool {
@@ -438,8 +477,8 @@ pub fn validateBatchEx(
     defer image_delta.deinit(gpa);
     var shader_disposed: SmallDeltaMap(u32, void, 8) = .{};
     defer shader_disposed.deinit(gpa);
-    var surface_disposed: SmallDeltaMap(u64, void, 8) = .{};
-    defer surface_disposed.deinit(gpa);
+    var surface_cache: SurfaceCache = .{};
+    defer surface_cache.deinit(gpa);
 
     var sim_index_count = active_index_count_in;
     var sim_quad_count = active_quad_count_in;
@@ -652,7 +691,7 @@ pub fn validateBatchEx(
                     }
                 }
                 if (check_handles) {
-                    if (!isSurfaceLive(be, &surface_disposed, cmd.surface_handle)) {
+                    if (!try surface_cache.isLive(gpa, be, cmd.surface_handle)) {
                         diag.print("NEW_SCREEN_IMAGE: unknown surface handle 0x{x}", .{cmd.surface_handle});
                         return error.UnknownHandle;
                     }
@@ -703,7 +742,7 @@ pub fn validateBatchEx(
                 }
                 const cmd: *const abi.CmdDisposeSurface = @ptrCast(rec_ptr);
                 if (check_handles and cmd.surface_handle != 0) {
-                    try surface_disposed.put(gpa, cmd.surface_handle, {});
+                    try surface_cache.markDisposed(gpa, cmd.surface_handle);
                 }
             },
             .write_pixels => {
@@ -742,28 +781,31 @@ pub fn validateBatchEx(
                     }
                 }
                 if (check_handles) {
-                    if (!isImageLive(be, &image_delta, cmd.image_id)) {
-                        diag.print("WRITE_PIXELS: unknown image id {d}", .{cmd.image_id});
-                        return error.UnknownHandle;
-                    }
-                    if (getLiveImageMeta(be, &image_delta, cmd.image_id)) |meta| {
-                        if (meta.is_screen) {
-                            diag.set("WRITE_PIXELS: cannot write pixels to a screen image");
-                            return error.InvalidArgument;
-                        }
-                        if (meta.is_external) {
-                            diag.set("WRITE_PIXELS: cannot write pixels to a read-only external image");
-                            return error.InvalidArgument;
-                        }
-                        _ = try pixel_regions.validateWriteRegions(
-                            regions,
-                            meta.internal_width,
-                            meta.internal_height,
-                            meta.format.bytesPerPixel(),
-                            hdr.aux,
-                            "replayer",
-                            diag,
-                        );
+                    switch (lookupLiveImage(be, &image_delta, cmd.image_id)) {
+                        .missing => {
+                            diag.print("WRITE_PIXELS: unknown image id {d}", .{cmd.image_id});
+                            return error.UnknownHandle;
+                        },
+                        .live_no_meta => {},
+                        .live => |meta| {
+                            if (meta.is_screen) {
+                                diag.set("WRITE_PIXELS: cannot write pixels to a screen image");
+                                return error.InvalidArgument;
+                            }
+                            if (meta.is_external) {
+                                diag.set("WRITE_PIXELS: cannot write pixels to a read-only external image");
+                                return error.InvalidArgument;
+                            }
+                            _ = try pixel_regions.validateWriteRegions(
+                                regions,
+                                meta.internal_width,
+                                meta.internal_height,
+                                meta.format.bytesPerPixel(),
+                                hdr.aux,
+                                "replayer",
+                                diag,
+                            );
+                        },
                     }
                 }
             },
@@ -868,22 +910,25 @@ pub fn validateBatchEx(
                     }
                 }
                 if (check_handles) {
-                    if (!isImageLive(be, &image_delta, cmd.dst_id)) {
-                        diag.print("draw: unknown dst image {d}", .{cmd.dst_id});
-                        return error.UnknownHandle;
-                    }
-                    if (getLiveImageMeta(be, &image_delta, cmd.dst_id)) |dst_meta| {
-                        if (dst_meta.is_external) {
-                            diag.print("draw: dst image {d} is a read-only external image", .{cmd.dst_id});
-                            return error.InvalidArgument;
-                        }
-                        if (dst_meta.is_screen and !isSurfaceLive(be, &surface_disposed, dst_meta.surface_handle)) {
-                            diag.print("draw: dst screen image {d} references disposed surface 0x{x}", .{
-                                cmd.dst_id,
-                                dst_meta.surface_handle,
-                            });
+                    switch (lookupLiveImage(be, &image_delta, cmd.dst_id)) {
+                        .missing => {
+                            diag.print("draw: unknown dst image {d}", .{cmd.dst_id});
                             return error.UnknownHandle;
-                        }
+                        },
+                        .live_no_meta => {},
+                        .live => |dst_meta| {
+                            if (dst_meta.is_external) {
+                                diag.print("draw: dst image {d} is a read-only external image", .{cmd.dst_id});
+                                return error.InvalidArgument;
+                            }
+                            if (dst_meta.is_screen and !try surface_cache.isLive(gpa, be, dst_meta.surface_handle)) {
+                                diag.print("draw: dst screen image {d} references disposed surface 0x{x}", .{
+                                    cmd.dst_id,
+                                    dst_meta.surface_handle,
+                                });
+                                return error.UnknownHandle;
+                            }
+                        },
                     }
                     if (!isShaderLive(be, &shader_disposed, cmd.shader_id)) {
                         diag.print("draw: unknown shader {d}", .{cmd.shader_id});
@@ -891,18 +936,21 @@ pub fn validateBatchEx(
                     }
                     for (cmd.src_ids) |src_id| {
                         if (src_id == 0) continue;
-                        if (!isImageLive(be, &image_delta, src_id)) {
-                            diag.print("draw: unknown src image {d}", .{src_id});
-                            return error.UnknownHandle;
-                        }
-                        if (getLiveImageMeta(be, &image_delta, src_id)) |src_meta| {
-                            if (src_meta.is_screen and !isSurfaceLive(be, &surface_disposed, src_meta.surface_handle)) {
-                                diag.print("draw: src screen image {d} references disposed surface 0x{x}", .{
-                                    src_id,
-                                    src_meta.surface_handle,
-                                });
+                        switch (lookupLiveImage(be, &image_delta, src_id)) {
+                            .missing => {
+                                diag.print("draw: unknown src image {d}", .{src_id});
                                 return error.UnknownHandle;
-                            }
+                            },
+                            .live_no_meta => {},
+                            .live => |src_meta| {
+                                if (src_meta.is_screen and !try surface_cache.isLive(gpa, be, src_meta.surface_handle)) {
+                                    diag.print("draw: src screen image {d} references disposed surface 0x{x}", .{
+                                        src_id,
+                                        src_meta.surface_handle,
+                                    });
+                                    return error.UnknownHandle;
+                                }
+                            },
                         }
                     }
                 }
@@ -991,7 +1039,7 @@ pub fn validateBatchEx(
                     }
                 }
                 if (check_handles) {
-                    if (!isSurfaceLive(be, &surface_disposed, cmd.surface_handle)) {
+                    if (!try surface_cache.isLive(gpa, be, cmd.surface_handle)) {
                         diag.print("SET_DAMAGE: unknown surface handle 0x{x}", .{cmd.surface_handle});
                         return error.UnknownHandle;
                     }
