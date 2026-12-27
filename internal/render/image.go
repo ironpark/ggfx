@@ -78,8 +78,6 @@ type Image struct {
 	// lastBlend is the lastly-used blend for a draw to the image.
 	lastBlend graphicsdriver.Blend
 
-	tmpVerticesForFill []float32
-
 	// inLevelsRegistry reports whether the image is in theLevelsRegistry.
 	inLevelsRegistry bool
 
@@ -614,25 +612,23 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	}
 
 	white := whiteImage.Load()
-	srcs := [graphics.ShaderSrcImageCount]*Image{white}
-
-	if len(i.tmpVerticesForFill) < 4*graphics.VertexFloatCount {
-		i.tmpVerticesForFill = make([]float32, 4*graphics.VertexFloatCount)
-	}
-	// i.tmpVerticesForFill can be reused as this is sent to drawTriangles immediately.
-	graphics.QuadVerticesFromSrcAndMatrix(
-		i.tmpVerticesForFill,
+	q := graphics.QuadInstanceFromSrcAndScale(
 		1, 1, float32(white.width-1), float32(white.height-1),
-		float32(i.width), 0, 0, float32(i.height), 0, 0,
-		r, g, b, a)
-	is := graphics.QuadIndices()
+		float32(i.width), float32(i.height), 0, 0,
+		r, g, b, a,
+	)
 
 	blend := graphicsdriver.BlendCopy
 	// If possible, use BlendSourceOver to encourage batching (#2817).
 	if a == 1 && i.lastBlend == graphicsdriver.BlendSourceOver {
 		blend = graphicsdriver.BlendSourceOver
 	}
+	i.lastBlend = blend
+
 	sr := image.Rect(0, 0, white.width, white.height)
-	// i.lastBlend is updated in drawTriangles.
-	i.drawTriangles(srcs, i.tmpVerticesForFill, is, blend, graphicsdriver.RenderState{}, region, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, atlas.NearestFilterShader(), nil, true)
+	i.cache.writeBackPixelsBeforeReset(i.img)
+	i.hasScreenWritePixels = false
+	i.img.DrawQuad(white.img, q, blend, region, sr, atlas.NearestFilterShader())
+	i.cache.reset()
+	i.markLevelsDirty()
 }

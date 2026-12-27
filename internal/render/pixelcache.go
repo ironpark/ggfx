@@ -242,6 +242,10 @@ func (c *pixelCache) writePixel(img *atlas.Image, x, y int, clr [4]byte) {
 
 // writePixels updates the cache for a write to region, and writes the pixels to the GPU if necessary.
 func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rectangle) {
+	if region.Empty() {
+		return
+	}
+
 	// Writing one pixel is a special case.
 	// Do not write pixels in GPU, as (image/draw).Image's functions might call WritePixels with pixels one by one.
 	if region.Dx() == 1 && region.Dy() == 1 {
@@ -255,11 +259,12 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 	// Keep and update the cached pixels in this case.
 	if len(c.tiles) > 0 {
 		now := recent.Now()
-		for idx, t := range c.tiles {
+		var becameClean bool
+		updateTile := func(idx image.Point, t *tile) {
 			r := c.tileRegion(idx)
 			ir := r.Intersect(region)
 			if ir.Empty() {
-				continue
+				return
 			}
 			lineWidth := c.bpp * ir.Dx()
 			for y := ir.Min.Y; y < ir.Max.Y; y++ {
@@ -268,8 +273,34 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 				copy(t.pixels[dstX:dstX+lineWidth], pix[srcX:srcX+lineWidth])
 			}
 			t.used = now
-			// needsWriteBack can NOT be set false as the outside pixels of the region are not written by writePixels here.
-			// See the test TestUnsyncedPixels.
+			// If region completely covers this tile, all pixels in the tile are being uploaded to
+			// the GPU below so no further write-back is needed. Otherwise, pixels outside region
+			// remain unsynced (see TestUnsyncedPixels).
+			if r.In(region) && t.needsWriteBack {
+				t.needsWriteBack = false
+				becameClean = true
+			}
+		}
+
+		minTile := c.tileIndex(region.Min)
+		maxTile := c.tileIndex(region.Max.Sub(image.Point{X: 1, Y: 1}))
+		regionTiles := (maxTile.X - minTile.X + 1) * (maxTile.Y - minTile.Y + 1)
+		if regionTiles < len(c.tiles) {
+			for ty := minTile.Y; ty <= maxTile.Y; ty++ {
+				for tx := minTile.X; tx <= maxTile.X; tx++ {
+					idx := image.Point{X: tx, Y: ty}
+					if t, ok := c.tiles[idx]; ok {
+						updateTile(idx, t)
+					}
+				}
+			}
+		} else {
+			for idx, t := range c.tiles {
+				updateTile(idx, t)
+			}
+		}
+		if becameClean && c.owner != nil {
+			c.owner.registerPixelCache()
 		}
 	}
 
@@ -278,9 +309,11 @@ func (c *pixelCache) writePixels(img *atlas.Image, pix []byte, region image.Rect
 	// Avoid this unless ReadPixels is called.
 
 	// Remove entries in the dots buffer that are overwritten by this writePixels call.
-	maps.DeleteFunc(c.dots, func(pos image.Point, _ [4]byte) bool {
-		return pos.In(region)
-	})
+	if len(c.dots) > 0 {
+		maps.DeleteFunc(c.dots, func(pos image.Point, _ [4]byte) bool {
+			return pos.In(region)
+		})
+	}
 
 	img.WritePixels(uploadDriver(), pix, region)
 }

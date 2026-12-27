@@ -17,6 +17,7 @@ package render
 import (
 	"image"
 	"math"
+	"math/rand/v2"
 	"testing"
 
 	"github.com/ironpark/ggfx/internal/atlas"
@@ -106,7 +107,135 @@ func TestQuadUsesMipmap(t *testing.T) {
 			if got := QuadUsesMipmap(vs[:]); got != tc.want {
 				t.Errorf("QuadUsesMipmap(%s) = %v, want %v", tc.name, got, tc.want)
 			}
+			if tc.b == 0 && tc.c == 0 {
+				q := graphics.QuadInstanceFromSrcAndScale(0, 0, tc.w, tc.h, tc.a, tc.d, tc.tx, tc.ty, 1, 1, 1, 1)
+				if got := QuadInstanceUsesMipmap(q); got != tc.want {
+					t.Errorf("QuadInstanceUsesMipmap(%s) = %v, want %v", tc.name, got, tc.want)
+				}
+			}
 		})
+	}
+}
+
+// TestQuadInstanceUsesMipmapCrossCheck verifies [core_api_render-O3]: QuadInstanceUsesMipmap
+// matches ExpandQuadInstances + QuadUsesMipmap bit for bit across regular scales, [0.5, 1.0),
+// flipped/negative axes, tiny/fractional/subnormal/overflow/underflow spans, NaN/Inf/zero edges,
+// and a randomized sweep.
+func TestQuadInstanceUsesMipmapCrossCheck(t *testing.T) {
+	check := func(name string, q graphics.QuadInstance) {
+		t.Helper()
+		var vs [4 * graphics.VertexFloatCount]float32
+		graphics.ExpandQuadInstances(vs[:], []graphics.QuadInstance{q})
+		want := QuadUsesMipmap(vs[:])
+		got := QuadInstanceUsesMipmap(q)
+		if got != want {
+			t.Errorf("%s: QuadInstanceUsesMipmap(%+v) = %v, want %v", name, q, got, want)
+		}
+	}
+
+	// 1. Regular scales, [0.5, 1.0) boundary, and snapped QuadInstanceFromSrcAndScale cases.
+	scales := []float32{
+		2.0, 1.0, 0.999, 0.9, 0.75, math.Nextafter32(0.5, 1), 0.5, math.Nextafter32(0.5, 0),
+		0.499, 0.49, 0.25, 0.24, 0.1, 0.01, -0.6, -0.5, -0.49, -0.25, 0,
+	}
+	sizes := []float32{1, 2, 3, 4, 7, 15, 16, 64, 103}
+	offsets := []float32{0, 0.25, 0.5, -10.25}
+	for _, w := range sizes {
+		for _, h := range sizes {
+			for _, sx := range scales {
+				for _, sy := range []float32{sx, 1.0, 0.49, -0.49} {
+					for _, tx := range offsets {
+						q := graphics.QuadInstanceFromSrcAndScale(0, 0, w, h, sx, sy, tx, tx, 1, 1, 1, 1)
+						check("scale-grid", q)
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Explicit edge cases: flips, tiny/fractional/subnormal, underflow, overflow, NaN, Inf, zero.
+	posInf := float32(math.Inf(1))
+	negInf := float32(math.Inf(-1))
+	nan := float32(math.NaN())
+	negZero := float32(math.Copysign(0, -1))
+
+	edgeCases := []struct {
+		name string
+		q    graphics.QuadInstance
+	}{
+		{"zero dst and src", graphics.QuadInstance{}},
+		{"negZero dst and src", graphics.QuadInstance{DstX0: negZero, DstY0: negZero, DstX1: negZero, DstY1: negZero, SrcX0: negZero, SrcY0: negZero, SrcX1: negZero, SrcY1: negZero}},
+		{"zero src X", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: 5, SrcY0: 0, SrcX1: 5, SrcY1: 10}},
+		{"zero src Y", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: 0, SrcY0: 5, SrcX1: 10, SrcY1: 5}},
+		{"zero dst X", graphics.QuadInstance{DstX0: 2, DstY0: 0, DstX1: 2, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"zero dst Y", graphics.QuadInstance{DstX0: 0, DstY0: 2, DstX1: 1, DstY1: 2, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"flipped src X and Y", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 10, DstY1: 10, SrcX0: 40, SrcY0: 40, SrcX1: 0, SrcY1: 0}},
+		{"flipped dst X and Y", graphics.QuadInstance{DstX0: 10, DstY0: 10, DstX1: 0, DstY1: 0, SrcX0: 0, SrcY0: 0, SrcX1: 40, SrcY1: 40}},
+		{"fractional src < 1 (w=0)", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 0.1, DstY1: 0.1, SrcX0: 0, SrcY0: 0, SrcX1: 0.5, SrcY1: 0.5}},
+		{"fractional src just below 1", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 0.1, DstY1: 0.1, SrcX0: 0, SrcY0: 0, SrcX1: math.Nextafter32(1, 0), SrcY1: math.Nextafter32(1, 0)}},
+		{"src span 1.0 (w=1)", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 0.1, DstY1: 0.1, SrcX0: 0, SrcY0: 0, SrcX1: 1.0, SrcY1: 1.0}},
+		{"src span 1.9999999 (w=1)", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 0.1, DstY1: 0.1, SrcX0: 0, SrcY0: 0, SrcX1: math.Nextafter32(2, 0), SrcY1: math.Nextafter32(2, 0)}},
+		{"src span 2.0 (w=2)", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 0.5, DstY1: 0.5, SrcX0: 0, SrcY0: 0, SrcX1: 2.0, SrcY1: 2.0}},
+		{"src span 1x10", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 0.1, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 1.5, SrcY1: 10}},
+		{"src span 10x1", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 0.1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 1.5}},
+		{"exact 0.25 squared scale", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 5, DstY1: 5, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"just below 0.25 squared scale", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: math.Nextafter32(5, 0), DstY1: math.Nextafter32(5, 0), SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"tiny sx2 underflows to 0", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1e-26, DstY1: 1e-26, SrcX0: 0, SrcY0: 0, SrcX1: 1e-25, SrcY1: 1e-25}},
+		{"tiny dx2 underflows to 0, sx2 subnormal", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1e-23, DstY1: 1e-23, SrcX0: 0, SrcY0: 0, SrcX1: 1e-22, SrcY1: 1e-22}},
+		{"subnormal dx2, normal sx2", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1e-20, DstY1: 1e-20, SrcX0: 0, SrcY0: 0, SrcX1: 1e-19, SrcY1: 1e-19}},
+		{"sx2 overflows to +Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1e19, DstY1: 1e19, SrcX0: 0, SrcY0: 0, SrcX1: 1e20, SrcY1: 1e20}},
+		{"both dx2 and sx2 overflow to +Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 2e19, DstY1: 2e19, SrcX0: 0, SrcY0: 0, SrcX1: 1e20, SrcY1: 1e20}},
+		{"diagonal sx2+sy2 overflows to +Inf while X/Y finite", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 3e18, DstY1: 3e18, SrcX0: 0, SrcY0: 0, SrcX1: 1.5e19, SrcY1: 1.5e19}},
+		{"diagonal dx2+dy2 overflows to +Inf while X/Y finite", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1.5e19, DstY1: 1.5e19, SrcX0: 0, SrcY0: 0, SrcX1: 1.8e19, SrcY1: 1.8e19}},
+		{"dst span overflows to +Inf", graphics.QuadInstance{DstX0: -3e38, DstY0: 0, DstX1: 3e38, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 100, SrcY1: 100}},
+		{"src span overflows to +Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: -3e38, SrcY0: 0, SrcX1: 3e38, SrcY1: 100}},
+		{"DstX0=+Inf", graphics.QuadInstance{DstX0: posInf, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"DstY0=-Inf", graphics.QuadInstance{DstX0: 0, DstY0: negInf, DstX1: 1, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"DstX1=+Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: posInf, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"DstY1=NaN", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: nan, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"SrcX0=+Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: posInf, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"SrcY0=NaN", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: 0, SrcY0: nan, SrcX1: 10, SrcY1: 10}},
+		{"SrcX1=-Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: negInf, SrcY1: 10}},
+		{"SrcY1=+Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: posInf}},
+		{"DstX0=DstX1=+Inf", graphics.QuadInstance{DstX0: posInf, DstY0: 0, DstX1: posInf, DstY1: 1, SrcX0: 0, SrcY0: 0, SrcX1: 10, SrcY1: 10}},
+		{"SrcX0=SrcX1=+Inf", graphics.QuadInstance{DstX0: 0, DstY0: 0, DstX1: 1, DstY1: 1, SrcX0: posInf, SrcY0: 0, SrcX1: posInf, SrcY1: 10}},
+	}
+	for _, tc := range edgeCases {
+		t.Run(tc.name, func(t *testing.T) {
+			check(tc.name, tc.q)
+		})
+	}
+
+	// 3. Deterministic randomized sweep across diverse scales, signs, magnitudes, and special floats.
+	rng := rand.New(rand.NewPCG(0x14c0de, 0x9e3779b97f4a7c15))
+	special := []float32{0, negZero, 1, -1, 0.5, -0.5, 1e-22, 1e-19, 1e19, 1.5e19, 3e38, posInf, negInf, nan}
+	randCoord := func() float32 {
+		switch rng.IntN(6) {
+		case 0:
+			return special[rng.IntN(len(special))]
+		case 1:
+			return float32((rng.Float64()*2 - 1) * 1024)
+		case 2:
+			return float32(rng.Float64() * 3)
+		case 3:
+			exp := rng.IntN(70) - 35
+			return float32((rng.Float64()*2 - 1) * math.Pow10(exp))
+		default:
+			return float32(rng.IntN(513) - 256)
+		}
+	}
+	for range 5000 {
+		q := graphics.QuadInstance{
+			DstX0: randCoord(),
+			DstY0: randCoord(),
+			DstX1: randCoord(),
+			DstY1: randCoord(),
+			SrcX0: randCoord(),
+			SrcY0: randCoord(),
+			SrcX1: randCoord(),
+			SrcY1: randCoord(),
+		}
+		check("random", q)
 	}
 }
 
