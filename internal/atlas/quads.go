@@ -120,27 +120,53 @@ func (i *Image) drawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 				n++
 			}
 		}
-		for j := k; j < n; j++ {
-			sr := srcs[j].regionWithPadding()
-			graphics.TranslateVertices(vertices[j*quad:(j+1)*quad], dx, dy, float32(sr.Min.X), float32(sr.Min.Y))
+		var firstSRMin image.Point
+		for j := k; j < n; {
 			src := srcs[j]
+			m := j + 1
+			for m < n && srcs[m] == src {
+				m++
+			}
+			sr := src.regionWithPadding()
+			if j == k {
+				firstSRMin = sr.Min
+			}
+			if r.Min.X|r.Min.Y|sr.Min.X|sr.Min.Y != 0 {
+				graphics.TranslateVertices(vertices[j*quad:m*quad], dx, dy, float32(sr.Min.X), float32(sr.Min.Y))
+			}
 			if !src.isOnSourceBackend() && src.canBePutOnAtlas() {
 				imagesToPutOnSourceBackend.add(src)
 			}
+			j = m
 		}
 		var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
 		imgs[0] = srcs[k].backend.backendImage
 		var regions [graphics.ShaderSrcImageCount]image.Rectangle
 		if sr := srcRegions[k]; !sr.Empty() {
-			regions[0] = sr.Add(srcs[k].regionWithPadding().Min)
+			regions[0] = sr.Add(firstSRMin)
 		}
 		i.backend.backendImage.DrawTriangles(imgs, vertices[k*quad:n*quad], indicesForQuads(n-k), blend, graphicsdriver.RenderState{}, dstRegion, regions, gs, nil)
-		for j := k + 1; j < n; j++ {
-			var sr image.Rectangle
-			if !srcRegions[j].Empty() {
-				sr = srcRegions[j].Add(srcs[j].regionWithPadding().Min)
+		if !srcRegions[k].Empty() {
+			prevSrc := srcs[k]
+			prevSR := srcRegions[k]
+			prevMin := firstSRMin
+			for j := k + 1; j < n; j++ {
+				src := srcs[j]
+				sr := srcRegions[j]
+				if src == prevSrc && sr == prevSR {
+					continue
+				}
+				if sr.Empty() {
+					imgs[0].Touch(image.Rectangle{})
+					break
+				}
+				if src != prevSrc {
+					prevMin = src.regionWithPadding().Min
+					prevSrc = src
+				}
+				prevSR = sr
+				imgs[0].Touch(sr.Add(prevMin))
 			}
-			imgs[0].Touch(sr)
 		}
 		k = n
 	}
@@ -262,37 +288,108 @@ func (i *Image) drawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 				n++
 			}
 		}
-		for j := k; j < n; j++ {
-			sr := srcs[j].regionWithPadding()
-			q := &quads[j]
-			sx, sy := float32(sr.Min.X), float32(sr.Min.Y)
-			q.DstX0 += dx
-			q.DstY0 += dy
-			q.DstX1 += dx
-			q.DstY1 += dy
-			q.SrcX0 += sx
-			q.SrcY0 += sy
-			q.SrcX1 += sx
-			q.SrcY1 += sy
+		var firstSRMin image.Point
+		for j := k; j < n; {
 			src := srcs[j]
+			m := j + 1
+			for m < n && srcs[m] == src {
+				m++
+			}
+			sr := src.regionWithPadding()
+			if j == k {
+				firstSRMin = sr.Min
+			}
+			if r.Min.X|r.Min.Y|sr.Min.X|sr.Min.Y != 0 {
+				graphics.TranslateQuadInstances(quads[j:m], dx, dy, float32(sr.Min.X), float32(sr.Min.Y))
+			}
 			if !src.isOnSourceBackend() && src.canBePutOnAtlas() {
 				imagesToPutOnSourceBackend.add(src)
 			}
+			j = m
 		}
 		var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
 		imgs[0] = srcs[k].backend.backendImage
 		var regions [graphics.ShaderSrcImageCount]image.Rectangle
 		if sr := srcRegions[k]; !sr.Empty() {
-			regions[0] = sr.Add(srcs[k].regionWithPadding().Min)
+			regions[0] = sr.Add(firstSRMin)
 		}
 		i.backend.backendImage.DrawQuads(imgs, quads[k:n], blend, dstRegion, regions, gs, nil)
-		for j := k + 1; j < n; j++ {
-			var sr image.Rectangle
-			if !srcRegions[j].Empty() {
-				sr = srcRegions[j].Add(srcs[j].regionWithPadding().Min)
+		if !srcRegions[k].Empty() {
+			prevSrc := srcs[k]
+			prevSR := srcRegions[k]
+			prevMin := firstSRMin
+			for j := k + 1; j < n; j++ {
+				src := srcs[j]
+				sr := srcRegions[j]
+				if src == prevSrc && sr == prevSR {
+					continue
+				}
+				if sr.Empty() {
+					imgs[0].Touch(image.Rectangle{})
+					break
+				}
+				if src != prevSrc {
+					prevMin = src.regionWithPadding().Min
+					prevSrc = src
+				}
+				prevSR = sr
+				imgs[0].Touch(sr.Add(prevMin))
 			}
-			imgs[0].Touch(sr)
 		}
 		k = n
 	}
+}
+
+// DrawSameSourceQuadInstances draws axis-aligned quads all sampling src within srcRegion via
+// index-free instanced rendering in a single command.
+func (i *Image) DrawSameSourceQuadInstances(src *Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *Shader) {
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if len(quads) == 0 || src == nil {
+		return
+	}
+	if !inFrame {
+		deferDrawSameSourceQuadInstances(i, src, quads, blend, dstRegion, srcRegion, shader)
+		return
+	}
+
+	i.drawSameSourceQuadInstances(src, quads, blend, dstRegion, srcRegion, shader)
+}
+
+func (i *Image) drawSameSourceQuadInstances(src *Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *Shader) {
+	if len(quads) == 0 || src == nil {
+		return
+	}
+	if src.backend == nil {
+		src.allocate(nil, src.imageType == ImageTypeRegular)
+	}
+	src.backend.sourceInThisFrame = true
+
+	backends := [1]*backend{src.backend}
+	i.ensureIsolatedFromSource(backends[:])
+
+	if sharesLiveTexture(i, src) {
+		panic("atlas: Image.DrawSameSourceQuadInstances: source must be different from the receiver")
+	}
+
+	r := i.regionWithPadding()
+	dstRegion = dstRegion.Add(r.Min)
+	sr := src.regionWithPadding()
+	if r.Min.X|r.Min.Y|sr.Min.X|sr.Min.Y != 0 {
+		graphics.TranslateQuadInstances(quads, float32(r.Min.X), float32(r.Min.Y), float32(sr.Min.X), float32(sr.Min.Y))
+	}
+
+	if !src.isOnSourceBackend() && src.canBePutOnAtlas() {
+		imagesToPutOnSourceBackend.add(src)
+	}
+
+	var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
+	imgs[0] = src.backend.backendImage
+	var regions [graphics.ShaderSrcImageCount]image.Rectangle
+	if !srcRegion.Empty() {
+		regions[0] = srcRegion.Add(sr.Min)
+	}
+	gs := shader.ensureShader()
+	i.backend.backendImage.DrawQuads(imgs, quads, blend, dstRegion, regions, gs, nil)
 }

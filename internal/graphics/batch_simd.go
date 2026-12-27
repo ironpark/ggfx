@@ -29,6 +29,9 @@ func convertVerticesSIMD(dst, src *float32, n int, offset *[4]float32, flags Con
 func translateVerticesSIMD(vertices *float32, n int, offset *[4]float32)
 
 //go:noescape
+func translateQuadInstancesSIMD(quads *QuadInstance, n int, offset *[8]float32)
+
+//go:noescape
 func widenIndicesSIMD(dst *uint32, src *uint16, n int)
 
 //go:noescape

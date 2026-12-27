@@ -106,6 +106,242 @@ func TestTranslateVertices(t *testing.T) {
 	}
 }
 
+var specialFloat32s = []float32{
+	0,
+	negZero,
+	1,
+	-1,
+	0.5,
+	-0.25,
+	math.Float32frombits(0x00000001), // smallest positive subnormal
+	math.Float32frombits(0x007fffff), // largest positive subnormal
+	math.Float32frombits(0x80000001), // smallest negative subnormal
+	math.Float32frombits(0x807fffff), // largest negative subnormal
+	math.SmallestNonzeroFloat32,
+	math.MaxFloat32,
+	-math.MaxFloat32,
+	float32(math.Inf(1)),
+	float32(math.Inf(-1)),
+	float32(math.NaN()),
+	math.Float32frombits(0x7f800001), // signaling NaN
+}
+
+func fillSpecialFloat32s(r *rand.Rand, n int) []float32 {
+	s := make([]float32, n)
+	for i := range s {
+		if i < len(specialFloat32s) {
+			s[i] = specialFloat32s[i]
+		} else if r.IntN(4) == 0 {
+			s[i] = specialFloat32s[r.IntN(len(specialFloat32s))]
+		} else {
+			s[i] = randomFloat32(r)
+		}
+	}
+	return s
+}
+
+func TestConvertVerticesDifferentialAllLengths(t *testing.T) {
+	r := rand.New(rand.NewPCG(11, 22))
+	offsets := [][4]float32{
+		{0, 0, 0, 0},
+		{negZero, negZero, negZero, negZero},
+		{0, negZero, -3.5, float32(math.Inf(1))},
+		{float32(math.NaN()), float32(math.Inf(-1)), math.SmallestNonzeroFloat32, -0.5},
+		{-17.25, 42.5, 100, -200},
+	}
+	allFlags := []ConvertVerticesFlags{
+		0,
+		ConvertVerticesPremultiplyAlpha,
+		ConvertVerticesCopyCustom,
+		ConvertVerticesPremultiplyAlpha | ConvertVerticesCopyCustom,
+	}
+
+	for n := 0; n <= 257; n++ {
+		src := fillSpecialFloat32s(r, n*VertexFloatCount)
+		init := fillSpecialFloat32s(r, n*VertexFloatCount+4)
+		for _, flags := range allFlags {
+			o := offsets[(n+int(flags))%len(offsets)]
+
+			// Out-of-place via public API.
+			got := slices.Clone(init)
+			ConvertVertices(got, src, o[0], o[1], o[2], o[3], flags)
+			want := slices.Clone(init)
+			convertVerticesGeneric(want, src, o[0], o[1], o[2], o[3], flags)
+			if !sameFloat32Bits(got, want) {
+				t.Fatalf("ConvertVertices out-of-place mismatch at n=%d flags=%d offset=%v", n, flags, o)
+			}
+
+			// Direct SIMD kernel test for all n >= 1 (including below simdMinCount) and in-place dst == src.
+			if useSIMD && n > 0 {
+				gotSIMD := slices.Clone(init)
+				off := o
+				convertVerticesSIMD(&gotSIMD[0], &src[0], n, &off, flags)
+				if !sameFloat32Bits(gotSIMD, want) {
+					t.Fatalf("convertVerticesSIMD mismatch at n=%d flags=%d offset=%v", n, flags, o)
+				}
+
+				inPlaceGot := slices.Clone(src)
+				inPlaceWant := slices.Clone(src)
+				convertVerticesSIMD(&inPlaceGot[0], &inPlaceGot[0], n, &off, flags)
+				convertVerticesGeneric(inPlaceWant, inPlaceWant, o[0], o[1], o[2], o[3], flags)
+				if !sameFloat32Bits(inPlaceGot, inPlaceWant) {
+					t.Fatalf("convertVerticesSIMD in-place mismatch at n=%d flags=%d offset=%v", n, flags, o)
+				}
+			}
+		}
+	}
+}
+
+func TestTranslateVerticesDifferentialAllLengths(t *testing.T) {
+	r := rand.New(rand.NewPCG(33, 44))
+	offsets := [][4]float32{
+		{0, 0, 0, 0},
+		{negZero, negZero, negZero, negZero},
+		{0, negZero, 0, negZero},
+		{negZero, 0, negZero, 0},
+		{-13.5, 27.25, 128, -64},
+		{float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), math.SmallestNonzeroFloat32},
+	}
+
+	for n := 0; n <= 257; n++ {
+		base := fillSpecialFloat32s(r, n*VertexFloatCount+4)
+		for _, o := range offsets {
+			got := slices.Clone(base)
+			TranslateVertices(got[:n*VertexFloatCount], o[0], o[1], o[2], o[3])
+			want := slices.Clone(base)
+			translateVerticesGeneric(want[:n*VertexFloatCount], o[0], o[1], o[2], o[3])
+			if !sameFloat32Bits(got, want) {
+				t.Fatalf("TranslateVertices mismatch at n=%d offset=%v", n, o)
+			}
+
+			if useSIMD && n > 0 {
+				gotSIMD := slices.Clone(base)
+				off := o
+				translateVerticesSIMD(&gotSIMD[0], n, &off)
+				if !sameFloat32Bits(gotSIMD, want) {
+					t.Fatalf("translateVerticesSIMD mismatch at n=%d offset=%v", n, o)
+				}
+			}
+		}
+	}
+
+	// Explicitly verify -0.0 fast-path preserves -0.0 while +0.0 converts -0.0 to +0.0.
+	vsNeg := make([]float32, 32*VertexFloatCount)
+	for i := range vsNeg {
+		vsNeg[i] = negZero
+	}
+	TranslateVertices(vsNeg, negZero, negZero, negZero, negZero)
+	for i := 0; i < len(vsNeg); i += VertexFloatCount {
+		for k := range 4 {
+			if math.Float32bits(vsNeg[i+k]) != negZeroBits {
+				t.Fatalf("TranslateVertices(-0) altered -0 at vertex %d lane %d: got %#x", i/VertexFloatCount, k, math.Float32bits(vsNeg[i+k]))
+			}
+		}
+	}
+	TranslateVertices(vsNeg, 0, 0, 0, 0)
+	for i := 0; i < len(vsNeg); i += VertexFloatCount {
+		for k := range 4 {
+			if math.Float32bits(vsNeg[i+k]) != 0 {
+				t.Fatalf("TranslateVertices(+0) did not normalize -0 at vertex %d lane %d: got %#x", i/VertexFloatCount, k, math.Float32bits(vsNeg[i+k]))
+			}
+		}
+	}
+}
+
+func quadInstancesToFloats(qs []QuadInstance) []float32 {
+	out := make([]float32, 0, len(qs)*QuadInstanceFloatCount)
+	for _, q := range qs {
+		out = append(out,
+			q.DstX0, q.DstY0, q.DstX1, q.DstY1,
+			q.SrcX0, q.SrcY0, q.SrcX1, q.SrcY1,
+			q.ColorR, q.ColorG, q.ColorB, q.ColorA,
+		)
+	}
+	return out
+}
+
+func randomQuadInstances(r *rand.Rand, n int) []QuadInstance {
+	fs := fillSpecialFloat32s(r, n*QuadInstanceFloatCount)
+	qs := make([]QuadInstance, n)
+	for i := range qs {
+		b := fs[i*QuadInstanceFloatCount : (i+1)*QuadInstanceFloatCount]
+		qs[i] = QuadInstance{
+			DstX0: b[0], DstY0: b[1], DstX1: b[2], DstY1: b[3],
+			SrcX0: b[4], SrcY0: b[5], SrcX1: b[6], SrcY1: b[7],
+			ColorR: b[8], ColorG: b[9], ColorB: b[10], ColorA: b[11],
+		}
+	}
+	return qs
+}
+
+func TestTranslateQuadInstancesDifferentialAllLengths(t *testing.T) {
+	r := rand.New(rand.NewPCG(55, 66))
+	offsets := [][4]float32{
+		{0, 0, 0, 0},
+		{negZero, negZero, negZero, negZero},
+		{1, 0, 0, 0},
+		{0, 0, 5, -7},
+		{-13.5, 27.25, 128, -64},
+		{float32(math.Inf(1)), float32(math.Inf(-1)), float32(math.NaN()), math.SmallestNonzeroFloat32},
+	}
+
+	for n := 0; n <= 257; n++ {
+		// Allocate 1 extra sentinel quad past n to detect out-of-bounds writes.
+		base := randomQuadInstances(r, n+1)
+		for _, o := range offsets {
+			got := slices.Clone(base)
+			TranslateQuadInstances(got[:n], o[0], o[1], o[2], o[3])
+			want := slices.Clone(base)
+			if !(o[0] == 0 && o[1] == 0 && o[2] == 0 && o[3] == 0) {
+				translateQuadInstancesGeneric(want[:n], o[0], o[1], o[2], o[3])
+			}
+			if !sameFloat32Bits(quadInstancesToFloats(got), quadInstancesToFloats(want)) {
+				t.Fatalf("TranslateQuadInstances mismatch at n=%d offset=%v", n, o)
+			}
+
+			// Verify ColorR..ColorA are never modified bit-for-bit.
+			for i := range n {
+				if math.Float32bits(got[i].ColorR) != math.Float32bits(base[i].ColorR) ||
+					math.Float32bits(got[i].ColorG) != math.Float32bits(base[i].ColorG) ||
+					math.Float32bits(got[i].ColorB) != math.Float32bits(base[i].ColorB) ||
+					math.Float32bits(got[i].ColorA) != math.Float32bits(base[i].ColorA) {
+					t.Fatalf("TranslateQuadInstances altered color at n=%d quad=%d", n, i)
+				}
+			}
+
+			// Direct SIMD kernel differential check against raw generic loop for all n >= 1.
+			if useSIMD && n > 0 {
+				gotSIMD := slices.Clone(base)
+				off := [8]float32{o[0], o[1], o[0], o[1], o[2], o[3], o[2], o[3]}
+				translateQuadInstancesSIMD(&gotSIMD[0], n, &off)
+				wantRaw := slices.Clone(base)
+				translateQuadInstancesGeneric(wantRaw[:n], o[0], o[1], o[2], o[3])
+				if !sameFloat32Bits(quadInstancesToFloats(gotSIMD), quadInstancesToFloats(wantRaw)) {
+					t.Fatalf("translateQuadInstancesSIMD mismatch at n=%d offset=%v", n, o)
+				}
+			}
+		}
+	}
+}
+
+func BenchmarkTranslateQuadInstances(b *testing.B) {
+	for _, n := range []int{4, 16, 64, 4096} {
+		for _, simd := range []bool{false, true} {
+			b.Run(fmt.Sprintf("n=%d/simd=%t", n, simd), func(b *testing.B) {
+				qs := make([]QuadInstance, n)
+				b.SetBytes(int64(QuadInstanceBytes * len(qs)))
+				for b.Loop() {
+					if simd {
+						TranslateQuadInstances(qs, 1, 2, 3, 4)
+					} else {
+						translateQuadInstancesGeneric(qs, 1, 2, 3, 4)
+					}
+				}
+			})
+		}
+	}
+}
+
 func TestWidenIndices(t *testing.T) {
 	r := rand.New(rand.NewPCG(5, 6))
 	for _, n := range batchCounts {

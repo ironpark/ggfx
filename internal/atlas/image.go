@@ -601,15 +601,20 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	dstRegion = dstRegion.Add(r.Min)
 
 	if !shader.Is3D() {
-		dx, dy := float32(r.Min.X), float32(r.Min.Y)
-
-		// Without a source, leave the source positions untouched with -0.
-		oxf, oyf := float32(math.Copysign(0, -1)), float32(math.Copysign(0, -1))
+		var srMin image.Point
 		if srcs[0] != nil {
-			r := srcs[0].regionWithPadding()
-			oxf, oyf = float32(r.Min.X), float32(r.Min.Y)
+			srMin = srcs[0].regionWithPadding().Min
 		}
-		graphics.TranslateVertices(vertices, dx, dy, oxf, oyf)
+		if r.Min.X|r.Min.Y|srMin.X|srMin.Y != 0 {
+			dx, dy := float32(r.Min.X), float32(r.Min.Y)
+
+			// Without a source, leave the source positions untouched with -0.
+			oxf, oyf := float32(math.Copysign(0, -1)), float32(math.Copysign(0, -1))
+			if srcs[0] != nil {
+				oxf, oyf = float32(srMin.X), float32(srMin.Y)
+			}
+			graphics.TranslateVertices(vertices, dx, dy, oxf, oyf)
+		}
 	}
 
 	var imgs [graphics.ShaderSrcImageCount]*graphicscommand.Image
@@ -716,53 +721,19 @@ func (i *Image) writePixels(graphicsDriver graphicsdriver.Graphics, pix []byte, 
 	expand := i.format == graphicsdriver.PixelFormatA8 && i.backend.format == graphicsdriver.PixelFormatRGBA8
 	bpp := i.backend.format.BytesPerPixel()
 
-	if !region.Eq(image.Rect(0, 0, i.width, i.height)) || i.paddingSize() == 0 {
-		region = region.Add(r.Min)
+	// The atlas keeps every image's padding transparent across page creation, extension,
+	// compaction, consolidation, relocation, and node free, so upload only region itself.
+	region = region.Add(r.Min)
 
-		// Copy pixels in the case when pix is modified before the graphics command is executed.
-		pix2 := graphics.NewManagedBytes(bpp*region.Dx()*region.Dy(), func(bs []byte) {
-			if expand {
-				graphics.ExpandAlpha(bs, pix)
-				return
-			}
-			copy(bs, pix)
-		})
-		i.backend.backendImage.WritePixels(graphicsDriver, pix2, region)
-		return
-	}
-
-	// TODO: These loops assume that paddingSize is 1.
-	// TODO: Is clearing edges explicitly really needed?
-	const paddingSize = 1
-	if paddingSize != i.paddingSize() {
-		panic(fmt.Sprintf("atlas: writePixels assumes the padding is always 1 but the actual padding was %d", i.paddingSize()))
-	}
-
-	pixb := graphics.NewManagedBytes(bpp*r.Dx()*r.Dy(), func(bs []byte) {
-		// Clear the edges. bs might not be zero-cleared.
-		rowBytes := bpp * r.Dx()
-		if r.Dy() > region.Dy() {
-			clear(bs[rowBytes*(r.Dy()-1) : rowBytes*r.Dy()])
+	// Copy pixels in the case when pix is modified before the graphics command is executed.
+	pix2 := graphics.NewManagedBytes(bpp*region.Dx()*region.Dy(), func(bs []byte) {
+		if expand {
+			graphics.ExpandAlpha(bs, pix)
+			return
 		}
-		if r.Dx() > region.Dx() {
-			for j := 1; j <= region.Dy(); j++ {
-				clear(bs[rowBytes*j-bpp : rowBytes*j])
-			}
-		}
-
-		// Copy the content.
-		srcBpp := i.format.BytesPerPixel()
-		for j := 0; j < region.Dy(); j++ {
-			src := pix[srcBpp*j*region.Dx() : srcBpp*(j+1)*region.Dx()]
-			dst := bs[bpp*j*r.Dx() : bpp*(j*r.Dx()+region.Dx())]
-			if expand {
-				graphics.ExpandAlpha(dst, src)
-				continue
-			}
-			copy(dst, src)
-		}
+		copy(bs, pix)
 	})
-	i.backend.backendImage.WritePixels(graphicsDriver, pixb, r)
+	i.backend.backendImage.WritePixels(graphicsDriver, pix2, region)
 }
 
 func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, pixels []byte, region image.Rectangle) (ok bool, err error) {
@@ -810,6 +781,84 @@ func (i *Image) ReadPixels(graphicsDriver graphicsdriver.Graphics, pixels []byte
 	}
 	if extract {
 		graphics.ExtractChannel(pixels, dst, 0)
+	}
+	return true, nil
+}
+
+// ReadPixelsMulti reads multiple regions of the image in a single driver ReadPixels call.
+func (i *Image) ReadPixelsMulti(graphicsDriver graphicsdriver.Graphics, regions []image.Rectangle, dsts [][]byte) (ok bool, err error) {
+	if len(regions) != len(dsts) {
+		panic(fmt.Sprintf("atlas: len(regions) (%d) must equal len(dsts) (%d) at ReadPixelsMulti", len(regions), len(dsts)))
+	}
+	if len(regions) == 0 {
+		return true, nil
+	}
+
+	backendsM.Lock()
+	defer backendsM.Unlock()
+
+	if !inFrame {
+		if graphicsDriver == nil || !inited.Load() {
+			return false, errors.New("atlas: graphics driver is not initialized")
+		}
+		defer func() {
+			for _, b := range theBackends {
+				b.sourceInThisFrame = false
+			}
+		}()
+	}
+
+	// In the tests, BeginFrame might not be called often and then images might not be disposed (#2292).
+	// To prevent memory leaks, flush the deferred functions here.
+	flushDeferred()
+
+	bpp := i.format.BytesPerPixel()
+	totalBytes := 0
+	for k, region := range regions {
+		if l := bpp * region.Dx() * region.Dy(); len(dsts[k]) != l {
+			panic(fmt.Sprintf("atlas: len(dsts[%d]) must be %d but %d at ReadPixelsMulti", k, l, len(dsts[k])))
+		}
+		totalBytes += len(dsts[k])
+	}
+
+	if i.backend == nil || i.backend.backendImage == nil {
+		for _, dst := range dsts {
+			clear(dst)
+		}
+		return true, nil
+	}
+
+	origin := i.regionWithPadding().Min
+	// An A8 image on an RGBA8 backend keeps the red channel, as a draw into an A8 image would.
+	extract := i.format == graphicsdriver.PixelFormatA8 && i.backend.format == graphicsdriver.PixelFormatRGBA8
+	args := make([]graphicsdriver.PixelsArgs, len(regions))
+	if extract {
+		staging := make([]byte, 4*totalBytes)
+		off := 0
+		for k, region := range regions {
+			n := 4 * len(dsts[k])
+			args[k] = graphicsdriver.PixelsArgs{
+				Pixels: staging[off : off+n : off+n],
+				Region: region.Add(origin),
+			}
+			off += n
+		}
+	} else {
+		for k, region := range regions {
+			args[k] = graphicsdriver.PixelsArgs{
+				Pixels: dsts[k],
+				Region: region.Add(origin),
+			}
+		}
+	}
+
+	if err := i.backend.backendImage.ReadPixels(graphicsDriver, args); err != nil {
+		return false, err
+	}
+	if extract {
+		for k, dst := range dsts {
+			graphics.ExtractChannel(dst, args[k].Pixels, 0)
+		}
 	}
 	return true, nil
 }

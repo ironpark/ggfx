@@ -455,6 +455,7 @@ func TestDeferredSteadyZeroAllocs(t *testing.T) {
 			dst.DrawTriangles([graphics.ShaderSrcImageCount]*atlas.Image{src}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, shader, nil)
 			dst.DrawTriangles([graphics.ShaderSrcImageCount]*atlas.Image{src}, vs, is, graphicsdriver.BlendSourceOver, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{sr}, shader, uniforms)
 			dst.DrawQuadInstances(srcs, quads, graphicsdriver.BlendSourceOver, dr, regs, shader)
+			dst.DrawSameSourceQuadInstances(src, quads, graphicsdriver.BlendSourceOver, dr, sr, shader)
 			dst.DrawQuads(srcs, qVerts, graphicsdriver.BlendSourceOver, dr, regs, shader)
 			dst.DrawQuad(src, quads[0], graphicsdriver.BlendSourceOver, dr, sr, shader)
 			depthDst.ClearDepth(1.0, image.Rect(0, 0, 16, 16))

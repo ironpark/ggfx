@@ -28,6 +28,10 @@ func translateVerticesSIMD(vertices *float32, n int, offset *[4]float32) {
 	panic("graphics: translateVerticesSIMD is not implemented")
 }
 
+func translateQuadInstancesSIMD(quads *QuadInstance, n int, offset *[8]float32) {
+	panic("graphics: translateQuadInstancesSIMD is not implemented")
+}
+
 func widenIndicesSIMD(dst *uint32, src *uint16, n int) {
 	panic("graphics: widenIndicesSIMD is not implemented")
 }

@@ -100,9 +100,17 @@ type pooledBytes struct {
 	seq   uint64
 }
 
+// bytesBucket is a lazy-head FIFO/LIFO queue of pooled arrays for one size class:
+// getFromCache pops LIFO from the tail in O(1), and trim drops FIFO from head in O(n),
+// compacting back to index 0 only when head reaches half of capacity (amortized O(1)).
+type bytesBucket struct {
+	buf  []pooledBytes
+	head int
+}
+
 type bytesPool struct {
 	// classes hold the arrays by the power of two of their capacity, the last given back last.
-	classes [numBytesClasses][]pooledBytes
+	classes [numBytesClasses]bytesBucket
 	// nonPow2Mask has bit c set if class c has ever received an array whose capacity is not 2^c.
 	nonPow2Mask uint32
 	// seq counts the puts.
@@ -162,15 +170,19 @@ func (b *bytesPool) getFromCache(size int) (bs []byte, newCap int) {
 			startClass++
 		}
 		for c := startClass; c < numBytesClasses && 1<<c <= limit; c++ {
-			bucket := b.classes[c]
-			for i := len(bucket) - 1; i >= 0; i-- {
-				bs := bucket[i].bytes
+			bk := &b.classes[c]
+			for i := len(bk.buf) - 1; i >= bk.head; i-- {
+				bs := bk.buf[i].bytes
 				if n := cap(bs); n < size || n > limit {
 					continue
 				}
-				copy(bucket[i:], bucket[i+1:])
-				bucket[len(bucket)-1] = pooledBytes{}
-				b.classes[c] = bucket[:len(bucket)-1]
+				copy(bk.buf[i:], bk.buf[i+1:])
+				bk.buf[len(bk.buf)-1] = pooledBytes{}
+				bk.buf = bk.buf[:len(bk.buf)-1]
+				if bk.head == len(bk.buf) {
+					bk.buf = bk.buf[:0]
+					bk.head = 0
+				}
 				b.total -= cap(bs)
 				b.count--
 				b.taken += cap(bs)
@@ -202,7 +214,14 @@ func (b *bytesPool) put(bs []byte) {
 		b.nonPow2Mask |= 1 << c
 	}
 	b.seq++
-	b.classes[c] = append(b.classes[c], pooledBytes{bytes: bs[:0], seq: b.seq})
+	bk := &b.classes[c]
+	if len(bk.buf) == cap(bk.buf) && bk.head >= cap(bk.buf)/2 && bk.head > 0 {
+		m := copy(bk.buf, bk.buf[bk.head:])
+		clear(bk.buf[m:])
+		bk.buf = bk.buf[:m]
+		bk.head = 0
+	}
+	bk.buf = append(bk.buf, pooledBytes{bytes: bs[:0], seq: b.seq})
 	b.total += cap(bs)
 	b.count++
 	b.trim(maxPooledBytes)
@@ -214,19 +233,22 @@ func (b *bytesPool) trim(limit int) {
 	if b.total <= limit && b.count <= maxPooledArrays {
 		return
 	}
-	// dropped[c] is how many of the oldest arrays, the first, of class c are dropped.
+	// dropped[c] is how many of the oldest arrays, from head, of class c are dropped.
 	var dropped [numBytesClasses]int
 	for b.count > 0 && (b.total > limit || b.count > maxPooledArrays) {
 		oldest := -1
 		for c := range b.classes {
-			if dropped[c] == len(b.classes[c]) {
+			bk := &b.classes[c]
+			idx := bk.head + dropped[c]
+			if idx == len(bk.buf) {
 				continue
 			}
-			if oldest < 0 || b.classes[c][dropped[c]].seq < b.classes[oldest][dropped[oldest]].seq {
+			if oldest < 0 || bk.buf[idx].seq < b.classes[oldest].buf[b.classes[oldest].head+dropped[oldest]].seq {
 				oldest = c
 			}
 		}
-		b.total -= cap(b.classes[oldest][dropped[oldest]].bytes)
+		obk := &b.classes[oldest]
+		b.total -= cap(obk.buf[obk.head+dropped[oldest]].bytes)
 		b.count--
 		dropped[oldest]++
 	}
@@ -234,10 +256,18 @@ func (b *bytesPool) trim(limit int) {
 		if n == 0 {
 			continue
 		}
-		bucket := b.classes[c]
-		m := copy(bucket, bucket[n:])
-		clear(bucket[m:])
-		b.classes[c] = bucket[:m]
+		bk := &b.classes[c]
+		clear(bk.buf[bk.head : bk.head+n])
+		bk.head += n
+		if bk.head == len(bk.buf) {
+			bk.buf = bk.buf[:0]
+			bk.head = 0
+		} else if bk.head >= cap(bk.buf)/2 {
+			m := copy(bk.buf, bk.buf[bk.head:])
+			clear(bk.buf[m:])
+			bk.buf = bk.buf[:m]
+			bk.head = 0
+		}
 	}
 }
 

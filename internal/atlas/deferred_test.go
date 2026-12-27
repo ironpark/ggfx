@@ -106,6 +106,17 @@ func countRetainedBatchPointers(b *deferredBatch) int {
 			n++
 		}
 	}
+	for _, c := range b.drawSameSourceQuadInstances[:cap(b.drawSameSourceQuadInstances)] {
+		if c.dst != nil {
+			n++
+		}
+		if c.src != nil {
+			n++
+		}
+		if c.shader != nil {
+			n++
+		}
+	}
 	for _, c := range b.drawQuad[:cap(b.drawQuad)] {
 		if c.dst != nil {
 			n++
@@ -173,6 +184,7 @@ func TestDeferredResetClearsAllPointersAndAllowsGC(t *testing.T) {
 	deferDrawTriangles(dst, [graphics.ShaderSrcImageCount]*Image{src}, make([]float32, 48), []uint32{0, 1, 2, 1, 2, 3}, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{dr}, sh, []uint32{7, 8})
 	deferDrawQuads(dst, []*Image{src}, make([]float32, 48), graphicsdriver.BlendCopy, dr, []image.Rectangle{dr}, sh)
 	deferDrawQuadInstances(dst, []*Image{src}, make([]graphics.QuadInstance, 2), graphicsdriver.BlendCopy, dr, []image.Rectangle{dr, dr}, sh)
+	deferDrawSameSourceQuadInstances(dst, src, make([]graphics.QuadInstance, 2), graphicsdriver.BlendCopy, dr, dr, sh)
 	deferDrawQuad(dst, src, graphics.QuadInstance{}, graphicsdriver.BlendCopy, dr, dr, sh)
 	deferClearDepth(dst, 1.0, dr)
 	deferWritePixels(dst, nil, make([]byte, 16), dr)
@@ -312,6 +324,7 @@ func TestDeferredTerminateDropsAndIgnoresAllOps(t *testing.T) {
 	deferDrawTriangles(dst, [graphics.ShaderSrcImageCount]*Image{}, make([]float32, 48), []uint32{0, 1, 2}, graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, dr, [graphics.ShaderSrcImageCount]image.Rectangle{}, nil, nil)
 	deferDrawQuads(dst, []*Image{dst}, make([]float32, 48), graphicsdriver.BlendCopy, dr, []image.Rectangle{dr}, nil)
 	deferDrawQuadInstances(dst, []*Image{dst}, make([]graphics.QuadInstance, 1), graphicsdriver.BlendCopy, dr, []image.Rectangle{dr}, nil)
+	deferDrawSameSourceQuadInstances(dst, dst, make([]graphics.QuadInstance, 1), graphicsdriver.BlendCopy, dr, dr, nil)
 	deferDrawQuad(dst, dst, graphics.QuadInstance{}, graphicsdriver.BlendCopy, dr, dr, nil)
 	deferClearDepth(dst, 1.0, dr)
 	deferWritePixels(dst, nil, make([]byte, 64), dr)
