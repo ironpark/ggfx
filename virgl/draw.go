@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"weak"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/internal/tgsi"
@@ -74,18 +75,13 @@ type indexBufferBinding struct{ resource, size, offset uint32 }
 
 // pipelineKey holds the fields of a pipeline descriptor that the cache compares.
 type pipelineKey struct {
-	vs, fs    *tgsi.Shader
+	pairKey   // the shaders and the state that their text depends on
 	attrs     [maxAttributeSlots]gpu3d.Attribute
 	attrCount int
-	// input type of each element. The vertex shader text depends on it, so the key holds it beside
-	// the formats of attrs.
-	inputs   [maxAttributeSlots]tgsi.InputType
-	blend    gpu3d.Blend
-	cull     uint8
-	frontCCW bool
-	scissor  bool
-	// swizzle of the view of each sampler unit, zero for a unit that the shader does not declare
-	vsViews, fsViews [maxSamplerSlots]tgsi.Swizzle
+	blend     gpu3d.Blend
+	cull      uint8
+	frontCCW  bool
+	scissor   bool
 }
 
 // pipelineEntry is a cached pipeline with the constant counts of its shaders. The shader text is not kept.
@@ -366,7 +362,7 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
-	entry, err := d.pipelineFor(key)
+	entry, err := d.pipelineFor(key, st.vs, st.fs)
 	if err != nil {
 		return gpu3d.DrawCall{}, false, err
 	}
@@ -659,12 +655,12 @@ func floatBytes(v [4]float32) []byte {
 }
 
 // pipelineKeyOf returns the cache key of a draw. Each vertex element becomes an attribute with its
-// offset, format, and divisor, and its input type goes to the vertex shader. An element needs a vertex
-// buffer index that has a binding, and each IN register of the vertex shader needs an element.
+// offset, format, and divisor. The input type of an element that the vertex shader reads is a part of the
+// shader text. An element needs a vertex buffer index that has a binding, and each IN register of the vertex
+// shader needs an element.
 func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 	key := pipelineKey{
-		vs:        st.vs,
-		fs:        st.fs,
+		pairKey:   pairKey{vs: weak.Make(st.vs), fs: weak.Make(st.fs)},
 		blend:     normalizeBlend(st.blend.targets[0]),
 		cull:      st.rs.cullFace,
 		frontCCW:  st.rs.frontCCW,
@@ -682,10 +678,17 @@ func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 			Format:  e.format,
 			Divisor: attributeDivisor(e.divisor),
 		}
-		key.inputs[i] = e.input
 	}
 	if err := verifyInputs(st.vs, len(st.elems)); err != nil {
 		return pipelineKey{}, err
+	}
+	for _, d := range st.vs.Decls {
+		if d.File != tgsi.FileIn {
+			continue
+		}
+		for r := d.First; r <= d.Last; r++ {
+			key.inputs[r] = st.elems[r].input
+		}
 	}
 	return key, nil
 }
@@ -724,10 +727,10 @@ func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 	}
 }
 
-// pipelineFor returns the cached pipeline of key. A new key translates the shader pair and creates
-// a pipeline. A full cache closes all of its pipelines before it stores the new one. When the family
+// pipelineFor returns the cached pipeline of key, which names vs and fs. A new key creates a pipeline from
+// the translated shader pair. A full cache closes all of its pipelines before it stores the new one. When the family
 // is full, the decoder first closes its own pipelines, and it fails if the family is still full.
-func (d *Decoder) pipelineFor(key pipelineKey) (pipelineEntry, error) {
+func (d *Decoder) pipelineFor(key pipelineKey, vs, fs *tgsi.Shader) (pipelineEntry, error) {
 	if e, ok := d.pipelines[key]; ok {
 		return e, nil
 	}
@@ -747,7 +750,7 @@ func (d *Decoder) pipelineFor(key pipelineKey) (pipelineEntry, error) {
 		return pipelineEntry{}, fmt.Errorf("virgl: pipeline: the family holds %d pipelines, the limit is %d",
 			d.fam.pipelines, maxFamilyPipelines)
 	}
-	pair, err := translatePair(key.vs, key.fs, key.inputs[:key.attrCount], key.vsViews[:], key.fsViews[:])
+	pair, err := d.pairFor(key.pairKey, vs, fs)
 	if err != nil {
 		return pipelineEntry{}, err
 	}

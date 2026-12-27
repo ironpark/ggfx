@@ -79,8 +79,8 @@ var (
 // resource by another context. A command, Put, Get, and UnrefResource give the error for an unknown
 // handle when the resource is not attached. UnrefResource removes the resource for the whole family.
 //
-// Limits: the limits of resources hold for the whole family. The limits of objects, shader text, and
-// pipelines hold for each decoder and for the whole family.
+// Limits: the limits of resources and of translated shaders hold for the whole family. The limits of objects,
+// shader text, and pipelines hold for each decoder and for the whole family.
 //
 // Concurrency rule: one goroutine serves the whole family. The methods of every decoder of a family,
 // and the methods of their device, must run one at a time on that goroutine. Lock the goroutine to its
@@ -93,9 +93,9 @@ type Decoder struct {
 	ctx       *contextTable
 	v1, v2    []byte
 	pipelines map[pipelineKey]pipelineEntry // cached pipelines, closed by Close
-	// draws and vertices of the current submit, reset by each Submit
-	submitDraws, submitVerts int
-	closed                   bool
+	// draws, vertices, and translated shader pairs of the current submit, reset by each Submit
+	submitDraws, submitVerts, submitPairs int
+	closed                                bool
 }
 
 // family is the state that a root decoder shares with its siblings.
@@ -106,6 +106,7 @@ type family struct {
 	closeDev    func()                     // closes the device after the resources, or nil when the caller owns the device
 	counts      objectCounts               // objects, shaders, and shader text of all decoders
 	pipelines   int                        // cached pipelines of all decoders
+	pairs       pairCache                  // translated shaders of all decoders
 	decoders    map[*Decoder]struct{}      // the open decoders, for the eviction of pipeline caches
 }
 
@@ -132,6 +133,7 @@ func newRoot(dev gpu3d.Device, closeDev func(), maxDecoders int) *Decoder {
 		table:       newResourceTable(dev),
 		views:       make(map[*resourceView]struct{}),
 		decoders:    make(map[*Decoder]struct{}),
+		pairs:       newPairCache(),
 		maxDecoders: maxDecoders,
 		closeDev:    closeDev,
 	}
@@ -272,7 +274,7 @@ func (d *Decoder) Submit(words []uint32) error {
 	if d.closed {
 		return errClosed
 	}
-	d.submitDraws, d.submitVerts = 0, 0
+	d.submitDraws, d.submitVerts, d.submitPairs = 0, 0, 0
 	for index := 0; len(words) > 0; index++ {
 		cmd, obj, args, rest, err := proto.Next(words)
 		if err != nil {

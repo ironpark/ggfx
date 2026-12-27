@@ -18,7 +18,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"weak"
 
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
 )
 
@@ -78,5 +80,32 @@ func TestShaderReleasesText(t *testing.T) {
 		t.Fatalf("%d bytes of text count after the last part, want 0", n)
 	}
 	wantSmallGrowth(t, start, "32 complete shaders")
+	runtime.KeepAlive(dec)
+}
+
+// TestPipelineReleasesShader draws with shaders and destroys them. The cached pipelines stay, and they keep
+// neither the text nor the parsed shader.
+func TestPipelineReleasesShader(t *testing.T) {
+	dec, dev := newDrawFixture(t, "")
+	text := paddedText(drawVS)
+	start := heapBytes()
+	var refs []weak.Pointer[tgsi.Shader]
+	for i := range uint32(32) {
+		h := 100 + i
+		mustSubmit(t, dec, flat(shaderPartsCmd(h, proto.StageVertex, text), bindStageCmd(h, proto.StageVertex), plainDraw(3)))
+		refs = append(refs, weak.Make(shaderAt(t, dec.ctx, h).shader))
+		mustSubmit(t, dec, cmdWords(proto.CmdDestroyObject, proto.ObjectShader, h))
+	}
+	wantCounts(t, dev, 32, 32)
+	wantSmallGrowth(t, start, "32 destroyed shaders")
+	alive := 0
+	for _, r := range refs {
+		if r.Value() != nil {
+			alive++
+		}
+	}
+	if alive != 0 {
+		t.Errorf("%d of %d destroyed shaders are alive, want 0", alive, len(refs))
+	}
 	runtime.KeepAlive(dec)
 }

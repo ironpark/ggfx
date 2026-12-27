@@ -24,6 +24,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gogpu/naga/ir"
+
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 	"github.com/ironpark/ggfx/virgl/vtest"
@@ -1211,6 +1213,94 @@ func TestDrawPipelineLimit(t *testing.T) {
 	dec.Close()
 	if n := countCalls(dev.calls, "pipeline257 close"); n != 1 {
 		t.Fatalf("pipeline 257 closed %d times by Close, want 1", n)
+	}
+}
+
+// countStages returns the count of the shader stages that naga translates until the test ends.
+func countStages(t *testing.T) *int {
+	t.Helper()
+	stages := new(int)
+	saved := nagaTranslate
+	t.Cleanup(func() { nagaTranslate = saved })
+	nagaTranslate = func(src string, stage ir.ShaderStage, entry string) (string, map[string]string, error) {
+		*stages++
+		return saved(src, stage, entry)
+	}
+	return stages
+}
+
+// TestDrawTranslatesPairOnce draws two times with each of 300 blend objects, which is more than the pipeline
+// cache holds. Each draw needs a new pipeline, but all of them use one shader pair.
+func TestDrawTranslatesPairOnce(t *testing.T) {
+	stages := countStages(t)
+	const blends = maxPipelines + 44
+	dec, dev := newDrawFixture(t, "")
+	for i := range uint32(blends) {
+		// The factors and the mask differ, so each blend object is another pipeline key.
+		mustSubmit(t, dec, blendCmd(100+i, 0, blendTarget(true, 1+i%5, 0x11+i/5%5, 1+i/25)))
+	}
+	for range 2 {
+		for i := range uint32(blends) {
+			mustSubmit(t, dec, flat(bindObjCmd(proto.ObjectBlend, 100+i), plainDraw(3)))
+		}
+	}
+	wantCounts(t, dev, 2*blends, 2*blends)
+	if *stages != 2 {
+		t.Errorf("%d stages translated, want 2", *stages)
+	}
+	first := dev.descs[0]
+	for i, d := range dev.descs {
+		if d.VertexHLSL != first.VertexHLSL || d.FragmentHLSL != first.FragmentHLSL ||
+			d.VertexEntry != first.VertexEntry || d.FragmentEntry != first.FragmentEntry {
+			t.Fatalf("pipeline %d has another text than the first one", i)
+		}
+	}
+}
+
+// TestDrawUnreadElements draws with elements that the vertex shader does not read. Their input types are not a
+// part of the shader text, so all draws use one shader pair.
+func TestDrawUnreadElements(t *testing.T) {
+	stages := countStages(t)
+	dec, dev := newDrawFixture(t, "")
+	for i := range uint32(4) {
+		list := [][4]uint32{{0, 0, 0, proto.FormatR32G32Float}, {8, 0, 0, proto.FormatR32G32B32A32Float}}
+		for b := range 2 {
+			format := uint32(proto.FormatR32Float)
+			if i>>b&1 != 0 {
+				format = proto.FormatR16G16Uscaled
+			}
+			list = append(list, [4]uint32{0, 0, 0, format})
+		}
+		mustSubmit(t, dec, flat(vertexElementsCmd(200+i, list...), bindObjCmd(proto.ObjectVertexElements, 200+i), plainDraw(3)))
+	}
+	wantCounts(t, dev, 4, 4)
+	if *stages != 2 {
+		t.Errorf("%d stages translated, want 2", *stages)
+	}
+}
+
+// TestDrawLargePairs draws in one submit with 10 large shader pairs and 27 blend objects. Each draw needs a new
+// pipeline, and the shader changes with each draw.
+func TestDrawLargePairs(t *testing.T) {
+	stages := countStages(t)
+	dec, dev := newDrawFixture(t, "")
+	const shaders, blends = 10, 27
+	for s := range uint32(shaders) {
+		mustSubmit(t, dec, shaderCmd(200+s, proto.StageVertex, bigVertexText()))
+	}
+	for i := range uint32(blends) {
+		mustSubmit(t, dec, blendCmd(100+i, 0, blendTarget(true, 1+i%5, 0x11+i/5%5, 1+i/25)))
+	}
+	var words []uint32
+	for i := range uint32(blends) {
+		for s := range uint32(shaders) {
+			words = append(words, flat(bindObjCmd(proto.ObjectBlend, 100+i), bindStageCmd(200+s, proto.StageVertex), plainDraw(3))...)
+		}
+	}
+	mustSubmit(t, dec, words)
+	wantCounts(t, dev, shaders*blends, shaders*blends)
+	if *stages != 2*shaders {
+		t.Errorf("%d stages translated, want %d", *stages, 2*shaders)
 	}
 }
 

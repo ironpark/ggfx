@@ -620,6 +620,13 @@ func TestSamplerDrawVertexStage(t *testing.T) {
 	if !strings.Contains(dev.descs[0].VertexHLSL, "SamplerState samp0_ : register(s0);") {
 		t.Errorf("vertex HLSL lacks the sampler register:\n%s", dev.descs[0].VertexHLSL)
 	}
+
+	// Another swizzle of the view gives another shader text.
+	mustSubmit(t, dec, flat(samplerViewCmd(12, 8, proto.FormatR8G8B8A8Unorm, 0x724), setViewsCmd(0, 0, 12), plainDraw(3)))
+	wantCounts(t, dev, 2, 2)
+	if dev.descs[1].VertexHLSL == dev.descs[0].VertexHLSL {
+		t.Error("the vertex HLSL ignores the swizzle of the view")
+	}
 }
 
 // TestSamplerDrawSwizzle draws with views of other swizzles and formats. The swizzle of each view is
