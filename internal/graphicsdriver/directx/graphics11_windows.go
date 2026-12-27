@@ -107,6 +107,8 @@ type graphics11 struct {
 	clearDepthVS *_ID3D11VertexShader
 	clearDepthCB *_ID3D11Buffer
 
+	supportsDirectComposition bool
+
 	closed bool
 }
 
@@ -229,6 +231,7 @@ func newGraphics11(useWARP bool, useDebugLayer bool) (gr11 *graphics11, ferr err
 			g.graphicsInfra = nil
 		}
 	}()
+	g.supportsDirectComposition = g.graphicsInfra.supportsComposition(unsafe.Pointer(g.device))
 
 	g.deviceContext.IASetPrimitiveTopology(_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
 
@@ -300,12 +303,21 @@ func (g *graphics11) waitForGPUIdle() error {
 		if err != nil {
 			return err
 		}
-		if ready && done != 0 {
-			return nil
+		if ready {
+			if done != 0 {
+				return nil
+			}
+			if reason := g.device.GetDeviceRemovedReason(); reason != nil {
+				return reason
+			}
+			return errors.New("directx: ID3D11DeviceContext::GetData returned FALSE for event query")
 		}
 		if spin < 8 {
 			runtime.Gosched()
 		} else {
+			if reason := g.device.GetDeviceRemovedReason(); reason != nil {
+				return reason
+			}
 			time.Sleep(time.Millisecond)
 		}
 	}
@@ -321,6 +333,12 @@ func (g *graphics11) Trim() error {
 	if err := g.waitForGPUIdle(); err != nil {
 		return err
 	}
+	if g.deviceContext != nil {
+		// Unbind dynamic buffers and pipeline state before releasing them so the immediate context
+		// drops its internal COM references, then restore the fixed triangle-list topology.
+		g.deviceContext.ClearState()
+		g.deviceContext.IASetPrimitiveTopology(_D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+	}
 	if g.vertexBuffer != nil {
 		g.vertexBuffer.Release()
 		g.vertexBuffer = nil
@@ -334,6 +352,9 @@ func (g *graphics11) Trim() error {
 	g.vertexBufferUse = recent.Peak{}
 	g.indexBufferUse = recent.Peak{}
 	g.state = drawState11{}
+	if g.deviceContext != nil {
+		g.deviceContext.Flush()
+	}
 
 	for _, s := range g.surfaces {
 		if s.swapChain != nil {
@@ -361,7 +382,7 @@ func (g *graphics11) Close() error {
 	g.tmpPresentSurfaces = nil
 
 	if g.deviceContext != nil {
-		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+		g.deviceContext.ClearState()
 		g.deviceContext.Flush()
 	}
 	g.state = drawState11{}
@@ -471,9 +492,10 @@ func (g *graphics11) beginSurfaceDraw(s *surface11) error {
 	if s.swapChain.reallocRequested() || s.screenImage.texture == nil {
 		w, h := s.screenImage.width, s.screenImage.height
 		// Release every reference to the back buffer, including the render target binding,
-		// before ResizeBuffers.
+		// before ResizeBuffers. D3D11 releases objects lazily until Flush.
 		s.screenImage.disposeBuffers()
 		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+		g.deviceContext.Flush()
 		g.state = drawState11{}
 		if err := s.swapChain.resize(w, h); err != nil {
 			return err
@@ -533,7 +555,7 @@ func (g *graphics11) End(mode graphicsdriver.FlushMode) (ferr error) {
 	swapChains := g.tmpSwapChains[:0]
 	surfaces := g.tmpPresentSurfaces[:0]
 	for _, s := range g.surfaces {
-		if !s.drawn {
+		if !s.drawn || s.screenImage == nil || s.screenImage.texture == nil {
 			continue
 		}
 		swapChains = append(swapChains, s.swapChain)
@@ -610,7 +632,7 @@ func (s *surface11) Dispose() {
 // It must be called before the window is created, as it decides whether the window can be created
 // without a redirection surface.
 func (g *graphics11) SupportsDirectComposition() bool {
-	return g.graphicsInfra.supportsComposition(unsafe.Pointer(g.device))
+	return g.supportsDirectComposition
 }
 
 func (g *graphics11) SetVertices(vertices []float32, indices []uint32) error {
@@ -763,6 +785,7 @@ func (g *graphics11) newScreenImage(s *surface11, width, height int) (graphicsdr
 		s.screenImage.Dispose()
 		s.screenImage = nil
 	}
+	s.drawn = false
 
 	if s.swapChain == nil {
 		sc, err := g.graphicsInfra.newSwapChain(width, height, unsafe.Pointer(g.device), s.window, s.tree)
@@ -776,8 +799,10 @@ func (g *graphics11) newScreenImage(s *surface11, width, height int) (graphicsdr
 		// and presents at the new size. Presenting a stale-size buffer while the window is already at
 		// the new size makes the compositor scale it for a moment (#3477).
 		//
-		// The render target might still be the old screen image's buffer.
+		// The render target might still be the old screen image's buffer, and D3D11 releases
+		// references lazily until Flush.
 		g.deviceContext.OMSetRenderTargets([]*_ID3D11RenderTargetView{nil}, nil)
+		g.deviceContext.Flush()
 		g.state = drawState11{}
 		if err := s.swapChain.resize(width, height); err != nil {
 			return nil, err
