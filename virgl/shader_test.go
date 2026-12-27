@@ -20,6 +20,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unsafe"
 
 	"github.com/gogpu/naga/ir"
 
@@ -461,5 +462,32 @@ func TestSelectHasADefinition(t *testing.T) {
 	}
 	if strings.Contains(text, "select(") {
 		t.Fatalf("a text without a select has one:\n%s", text)
+	}
+}
+
+// TestShaderKeepsNoSource verifies that no string of a translated pair points into the WGSL text of naga. The
+// caches of pipelines keep the names of the entry points, and they do not count the WGSL text.
+func TestShaderKeepsNoSource(t *testing.T) {
+	var sources []string
+	saved := nagaTranslate
+	t.Cleanup(func() { nagaTranslate = saved })
+	nagaTranslate = func(src string, stage ir.ShaderStage, entry string) (string, map[string]string, error) {
+		sources = append(sources, src)
+		return saved(src, stage, entry)
+	}
+	pair, err := translatePair(mustParseShader(t, drawVS), mustParseShader(t, drawFS), nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sources) != 2 {
+		t.Fatalf("%d WGSL texts, want 2", len(sources))
+	}
+	for _, s := range []string{pair.vertexHLSL, pair.fragmentHLSL, pair.vertexEntry, pair.fragmentEntry} {
+		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
+		for _, src := range sources {
+			if first := uintptr(unsafe.Pointer(unsafe.StringData(src))); p >= first && p < first+uintptr(len(src)) {
+				t.Errorf("a string of %d bytes points into a WGSL text of %d bytes", len(s), len(src))
+			}
+		}
 	}
 }

@@ -95,7 +95,7 @@ func compileHLSL(src string, stage ir.ShaderStage, entry string) (text, name str
 	if len(text) > maxHLSLBytes {
 		return "", "", fmt.Errorf("virgl: shader: HLSL text is %d bytes, the limit is %d", len(text), maxHLSLBytes)
 	}
-	name = names[entry]
+	name = strings.Clone(names[entry]) // naga returns a part of src, and a cache keeps the name
 	if name == "" {
 		return "", "", fmt.Errorf("virgl: shader: entry point %s has no HLSL name", entry)
 	}

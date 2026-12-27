@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/ggfx/virgl/proto"
 )
@@ -132,6 +133,56 @@ func wantError(t *testing.T, err error, line int, want string) {
 // fbits returns the bit pattern of a float32 value.
 func fbits(f float32) uint32 {
 	return math.Float32bits(f)
+}
+
+// verifyStrings fails the test when a string below v shares its bytes with text. It walks every field, so it
+// also covers a string field that a later change adds.
+func verifyStrings(t *testing.T, path string, v reflect.Value, text string) {
+	t.Helper()
+	switch v.Kind() {
+	case reflect.String:
+		first := uintptr(unsafe.Pointer(unsafe.StringData(text)))
+		if p := uintptr(unsafe.Pointer(unsafe.StringData(v.String()))); v.Len() > 0 && p >= first && p < first+uintptr(len(text)) {
+			t.Errorf("%s = %q points into the text of the shader", path, v.String())
+		}
+	case reflect.Pointer:
+		verifyStrings(t, path, v.Elem(), text)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			verifyStrings(t, path+"."+v.Type().Field(i).Name, v.Field(i), text)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			verifyStrings(t, fmt.Sprintf("%s[%d]", path, i), v.Index(i), text)
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			verifyStrings(t, path+" key", it.Key(), text)
+			verifyStrings(t, path+" value", it.Value(), text)
+		}
+	}
+}
+
+// TestParseKeepsNoText verifies that a parsed shader does not keep the memory of its text. The decoder stops
+// to count the text when the shader is complete.
+func TestParseKeepsNoText(t *testing.T) {
+	const text = `FRAG
+PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1
+DCL IN[0], GENERIC[0], PERSPECTIVE
+DCL IN[1], COLOR[0], COLOR
+DCL OUT[0], COLOR
+DCL SAMP[0]
+DCL SVIEW[0], 2D, FLOAT
+DCL TEMP[0], LOCAL
+  0: TEX TEMP[0], IN[0], SAMP[0], 2D
+  1: MOV_SAT OUT[0], TEMP[0]
+  2: END
+`
+	sh, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyStrings(t, "Shader", reflect.ValueOf(sh), text)
 }
 
 func TestParseRecorded(t *testing.T) {
@@ -1070,6 +1121,13 @@ func TestParseLimits(t *testing.T) {
 		text = countedText(65, func(i int) string { return fmt.Sprintf("PROPERTY P%d 0", i) })
 		_, err := Parse(text)
 		wantError(t, err, 66, "more than 64 properties")
+	})
+	t.Run("property name", func(t *testing.T) {
+		if _, err := Parse("VERT\nPROPERTY " + strings.Repeat("P", 64) + " 0\n0: END"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Parse("VERT\nPROPERTY " + strings.Repeat("P", 65) + " 0\n0: END")
+		wantError(t, err, 2, "property name has 65 bytes, the limit is 64")
 	})
 	t.Run("register index", func(t *testing.T) {
 		if _, err := Parse("VERT\nDCL TEMP[4095]\n0: END"); err != nil {

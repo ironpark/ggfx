@@ -32,6 +32,7 @@ const (
 	maxDecls = 256     // DCL lines
 	maxImms  = 256     // IMM lines
 	maxProps = 64      // PROPERTY lines
+	maxName  = 64      // bytes of the name of a property
 	maxIndex = 4095    // largest register index
 	maxShown = 80      // bytes of a line that an error text shows
 )
@@ -190,7 +191,8 @@ var interpolations = map[string]bool{"CONSTANT": true, "LINEAR": true, "PERSPECT
 var propWords = map[string]int{"UPPER_LEFT": 0, "LOWER_LEFT": 1, "HALF_INTEGER": 0, "INTEGER": 1}
 
 // Parse reads the TGSI text of one shader. The error names the line of the first
-// problem and shows the start of that line.
+// problem and shows the start of that line. The shader keeps copies of its words, so it does not keep
+// the memory of text alive.
 func Parse(text string) (*Shader, error) {
 	if len(text) > maxText {
 		first, _, _ := strings.Cut(text, "\n")
@@ -314,6 +316,9 @@ func (p *parser) property(text string) error {
 		return errors.New("PROPERTY needs a name and a value")
 	}
 	name, value := f[1], f[2]
+	if len(name) > maxName {
+		return fmt.Errorf("property name has %d bytes, the limit is %d", len(name), maxName)
+	}
 	if !validPropName(name) {
 		return fmt.Errorf("property name %q is not [A-Z0-9_]+", name)
 	}
@@ -327,7 +332,7 @@ func (p *parser) property(text string) error {
 	if len(p.sh.Properties) >= maxProps {
 		return fmt.Errorf("more than %d properties", maxProps)
 	}
-	p.sh.Properties[name] = v
+	p.sh.Properties[strings.Clone(name)] = v
 	return nil
 }
 
@@ -409,7 +414,7 @@ func parseViewParts(d *Decl, parts []string) error {
 	if !returnTypes[parts[1]] {
 		return fmt.Errorf("unknown return type %q", parts[1])
 	}
-	d.Target, d.Return = parts[0], parts[1]
+	d.Target, d.Return = strings.Clone(parts[0]), strings.Clone(parts[1])
 	return nil
 }
 
@@ -472,7 +477,7 @@ func parseDeclParts(d *Decl, parts []string) error {
 			if d.Interp != "" {
 				return errors.New("duplicate interpolation")
 			}
-			d.Interp = part
+			d.Interp = strings.Clone(part)
 		default:
 			name, index, err := parseSemantic(part)
 			if err != nil {
@@ -481,7 +486,7 @@ func parseDeclParts(d *Decl, parts []string) error {
 			if d.Semantic != "" {
 				return errors.New("duplicate semantic")
 			}
-			d.Semantic, d.SemIndex = name, index
+			d.Semantic, d.SemIndex = strings.Clone(name), index
 		}
 	}
 	return nil
@@ -722,7 +727,7 @@ func (p *parser) inst(text string) error {
 	if len(ops) != want {
 		return fmt.Errorf("%s needs %d operands, got %d", op, want, len(ops))
 	}
-	in := Inst{Op: op, Sat: sat}
+	in := Inst{Op: strings.Clone(op), Sat: sat}
 	if first == 1 {
 		if in.Dst, err = p.dst(ops[0]); err != nil {
 			return err
@@ -778,7 +783,7 @@ func (p *parser) texOperands(op, samp, target string) (int, string, error) {
 	if !textureTargets[target] {
 		return 0, "", fmt.Errorf("unknown texture target %q", target)
 	}
-	return unit, target, nil
+	return unit, strings.Clone(target), nil
 }
 
 // end reads the END instruction. It must be the last line, and it must close no block.
