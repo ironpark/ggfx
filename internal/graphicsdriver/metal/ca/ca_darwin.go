@@ -162,7 +162,11 @@ func (ml MetalLayer) SetDevice(device mtl.Device) {
 
 // SetOpaque a Boolean value indicating whether the layer contains completely opaque content.
 func (ml MetalLayer) SetOpaque(opaque bool) {
-	ml.metalLayer.Send(sel_setOpaque, opaque)
+	var v uintptr
+	if opaque {
+		v = 1
+	}
+	cocoa.MsgSend1(ml.metalLayer, sel_setOpaque, v)
 }
 
 // SetPixelFormat controls the pixel format of textures for rendering layer content.

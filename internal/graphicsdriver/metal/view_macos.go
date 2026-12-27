@@ -136,10 +136,10 @@ func (v *view) dropDrawables() {
 		pool := cocoa.NSAutoreleasePool_new()
 		defer pool.Release()
 
-		objc.ID(class_CATransaction).Send(sel_begin)
-		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+		cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
 		ml.SetDrawableSize(1, 1)
-		objc.ID(class_CATransaction).Send(sel_commit)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
 		// dropDrawables may run on a thread with no NSRunLoop to commit implicit transactions.
 		ca.FlushTransaction()
 
@@ -217,16 +217,16 @@ func (v *view) presentDrawableWithTransaction(cb mtl.CommandBuffer, d ca.MetalDr
 	// applied atomically. This works since the main thread executes posted functions while it is
 	// blocked until the frame rendering for the resizing ends.
 	if v.liveResizing.Load() && v.runOnMainThread != nil {
+		// Wait on the render thread until GPU rendering completes before dispatching to the
+		// main thread, so AppKit's main thread is never stalled on GPU execution while the
+		// transaction still presents only fully rendered content.
+		cb.WaitUntilCompleted()
 		v.runOnMainThread(func() {
 			runtime.LockOSThread()
 			defer runtime.UnlockOSThread()
 			pool := cocoa.NSAutoreleasePool_new()
 			defer pool.Release()
 
-			// Wait until the rendering finishes, not just until the command buffer is scheduled.
-			// The transaction can be committed before the GPU finishes rendering to the drawable,
-			// and then a not-fully-rendered content would be shown for a moment.
-			cb.WaitUntilCompleted()
 			d.Present()
 			// Commit the transaction immediately so that the presented drawable is on the screen
 			// before the next frame starts. Otherwise, presenting a drawable frees the previously

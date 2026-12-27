@@ -1610,3 +1610,316 @@ func TestMotionResidentSpritesAndBookCache(t *testing.T) {
 		t.Error("retained 32 MiB books 2002/2003 missing from cache")
 	}
 }
+
+// referenceTintPixel computes the original integer-division premultiplied RGBA->BGRA tint formula.
+func referenceTintPixel(sr, sg, sb, sa byte, col color.NRGBA) [4]byte {
+	if sa == 0 || col.A == 0 {
+		return [4]byte{0, 0, 0, 0}
+	}
+	cr, cg, cb, ca := uint32(col.R), uint32(col.G), uint32(col.B), uint32(col.A)
+	return [4]byte{
+		byte((uint32(sb)*cb*ca + 32512) / 65025),
+		byte((uint32(sg)*cg*ca + 32512) / 65025),
+		byte((uint32(sr)*cr*ca + 32512) / 65025),
+		byte((uint32(sa)*ca + 127) / 255),
+	}
+}
+
+// TestTintRGBAtoBGRABitExact checks that tintRGBAtoBGRA matches the reference division formula
+// bit-for-bit across ca==0, untinted white, arbitrary tints, all 256 channel values, sa==0 with
+// non-zero RGB, and non-tight strides.
+func TestTintRGBAtoBGRABitExact(t *testing.T) {
+	tints := []color.NRGBA{
+		{R: 0, G: 0, B: 0, A: 0},
+		{R: 255, G: 128, B: 64, A: 0},
+		{R: 255, G: 255, B: 255, A: 255},
+		{R: 0, G: 0, B: 0, A: 1},
+		{R: 1, G: 2, B: 3, A: 4},
+		{R: 255, G: 128, B: 64, A: 128},
+		{R: 127, G: 255, B: 0, A: 254},
+		{R: 37, G: 193, B: 89, A: 211},
+	}
+
+	// Build a 256x3 source with non-tight stride:
+	//   row 0: all 256 values across R,G,B,A with sa == 0..255
+	//   row 1: sa == 0 with non-zero R,G,B (tests sa==0 -> zero pixel semantics)
+	//   row 2: sa == 255 with reversed channels
+	const w, h = 256, 3
+	const srcStride = w*4 + 12
+	const dstStride = w*4 + 20
+	src := make([]byte, (h-1)*srcStride+w*4)
+	for x := range w {
+		o0 := 0*srcStride + x*4
+		src[o0+0], src[o0+1], src[o0+2], src[o0+3] = byte(x), byte(255-x), byte((x*73)&0xff), byte(x)
+
+		o1 := 1*srcStride + x*4
+		src[o1+0], src[o1+1], src[o1+2], src[o1+3] = byte(x^0xaa), byte(x^0x55), byte(255-x), 0
+
+		o2 := 2*srcStride + x*4
+		src[o2+0], src[o2+1], src[o2+2], src[o2+3] = byte(255-x), byte(x), byte((x*37)&0xff), 255
+	}
+
+	dst := make([]byte, (h-1)*dstStride+w*4)
+	for _, col := range tints {
+		// Pre-fill dst with sentinel bytes to verify every output pixel (and clear on ca==0) is written.
+		for i := range dst {
+			dst[i] = 0xa5
+		}
+		tintRGBAtoBGRA(dst, src, w, h, dstStride, srcStride, col)
+		for y := range h {
+			for x := range w {
+				so := y*srcStride + x*4
+				do := y*dstStride + x*4
+				want := referenceTintPixel(src[so+0], src[so+1], src[so+2], src[so+3], col)
+				got := [4]byte(dst[do : do+4])
+				if got != want {
+					t.Fatalf("tint=%+v pixel(%d,%d) src=%v: got %v, want %v",
+						col, x, y, src[so:so+4], got, want)
+				}
+			}
+		}
+	}
+}
+
+// TestDirectFlipBookPackingParity checks that direct flip-book packing into an IOSurface matches
+// newTintedSurface(PackMotionFrames(frames, grid), tint, space) byte-for-byte across borders,
+// corners, trailing unused grid cells, SubImage inputs, 1x1 frames, and all tint fast paths.
+func TestDirectFlipBookPackingParity(t *testing.T) {
+	if err := loadIOSurface(); err != nil {
+		t.Fatalf("loadIOSurface: %v", err)
+	}
+
+	readSurface := func(surface uintptr, aw, ah int) ([]byte, int) {
+		t.Helper()
+		if r, _, _ := purego.SyscallN(ioSurface.lock, surface, 1, 0); int32(r) != 0 {
+			t.Fatalf("IOSurfaceLock = %d", int32(r))
+		}
+		defer purego.SyscallN(ioSurface.unlock, surface, 1, 0)
+		base, _, _ := purego.SyscallN(ioSurface.baseAddress, surface)
+		stride, _, _ := purego.SyscallN(ioSurface.bytesPerRow, surface)
+		raw := unsafe.Slice(*(**byte)(unsafe.Pointer(&base)), (ah-1)*int(stride)+aw*4)
+		out := make([]byte, aw*ah*4)
+		for y := range ah {
+			copy(out[y*aw*4:(y+1)*aw*4], raw[y*int(stride):y*int(stride)+aw*4])
+		}
+		return out, int(stride)
+	}
+
+	makeSubFrames := func(w, h, n int) []*image.RGBA {
+		frames := make([]*image.RGBA, n)
+		for i := range n {
+			// Embed inside a larger image to exercise SubImage non-zero origin & padded Stride.
+			parent := image.NewRGBA(image.Rect(0, 0, w+5, h+4))
+			for j := range parent.Pix {
+				parent.Pix[j] = 0xee
+			}
+			sub := parent.SubImage(image.Rect(2, 1, 2+w, 1+h)).(*image.RGBA)
+			for y := range h {
+				for x := range w {
+					c := color.RGBA{
+						R: byte((37*(i+1) + 19*x + 7*y) & 0xff),
+						G: byte((53*(i+1) + 11*x + 29*y) & 0xff),
+						B: byte((71*(i+1) + 23*x + 13*y) & 0xff),
+						A: byte(0x40 + ((i*31 + x*17 + y*43) % 0xc0)),
+					}
+					// Exercise sa == 0 with non-zero RGB on an edge/corner pixel too.
+					if (x == 0 && y == 0 && i%2 == 1) || (x == w-1 && y == h-1 && i == 0) {
+						c = color.RGBA{R: 99, G: 88, B: 77, A: 0}
+					}
+					sub.SetRGBA(2+x, 1+y, c)
+				}
+			}
+			frames[i] = sub
+		}
+		return frames
+	}
+
+	shapes := []struct {
+		name    string
+		w, h, n int
+	}{
+		{"1x1_single", 1, 1, 1},
+		{"1x1_five_with_trailing_cell", 1, 1, 5},
+		{"3x2_five_with_trailing_cell", 3, 2, 5},
+		{"7x1_three", 7, 1, 3},
+		{"1x5_four", 1, 5, 4},
+	}
+	tints := []color.NRGBA{
+		{R: 255, G: 128, B: 64, A: 0},
+		{R: 255, G: 255, B: 255, A: 255},
+		{R: 255, G: 128, B: 64, A: 128},
+		{R: 13, G: 217, B: 91, A: 200},
+	}
+
+	for _, sh := range shapes {
+		frames := makeSubFrames(sh.w, sh.h, sh.n)
+		grid, ok := graphicsdriver.MotionFramesGrid(sh.w, sh.h, sh.n)
+		if !ok {
+			t.Fatalf("%s: MotionFramesGrid failed", sh.name)
+		}
+		aw, ah := grid.Size()
+		for _, tint := range tints {
+			refAtlas := graphicsdriver.PackMotionFrames(frames, grid)
+			refSurf := newTintedSurface(refAtlas, tint, ioSurface.kSRGB)
+			if refSurf == 0 {
+				t.Fatalf("%s tint=%+v: reference newTintedSurface returned 0", sh.name, tint)
+			}
+			gotSurf := newTintedFramesSurface(frames, grid, tint, ioSurface.kSRGB)
+			if gotSurf == 0 {
+				purego.SyscallN(ioSurface.cfRelease, refSurf)
+				t.Fatalf("%s tint=%+v: newTintedFramesSurface returned 0", sh.name, tint)
+			}
+			refPix, _ := readSurface(refSurf, aw, ah)
+			gotPix, _ := readSurface(gotSurf, aw, ah)
+			purego.SyscallN(ioSurface.cfRelease, refSurf)
+			purego.SyscallN(ioSurface.cfRelease, gotSurf)
+
+			for y := range ah {
+				for x := range aw {
+					o := (y*aw + x) * 4
+					if [4]byte(gotPix[o:o+4]) != [4]byte(refPix[o:o+4]) {
+						t.Fatalf("%s tint=%+v pixel(%d,%d): got %v, want %v",
+							sh.name, tint, x, y, gotPix[o:o+4], refPix[o:o+4])
+					}
+				}
+			}
+
+			// Also verify packTintedFramesBGRA zeroes trailing cells on a non-zeroed buffer.
+			bufStride := aw*4 + 16
+			dirty := make([]byte, (ah-1)*bufStride+aw*4)
+			for i := range dirty {
+				dirty[i] = 0xcd
+			}
+			packTintedFramesBGRA(dirty, bufStride, frames, grid, tint)
+			for y := range ah {
+				for x := range aw {
+					o := y*bufStride + x*4
+					ro := (y*aw + x) * 4
+					if [4]byte(dirty[o:o+4]) != [4]byte(refPix[ro:ro+4]) {
+						t.Fatalf("%s tint=%+v dirty-buf pixel(%d,%d): got %v, want %v",
+							sh.name, tint, x, y, dirty[o:o+4], refPix[ro:ro+4])
+					}
+				}
+			}
+		}
+	}
+}
+
+// TestMotionGeometryCaching verifies that applyLocked skips redundant ObjC geometry sends for
+// unchanged layers/root bounds, applies incremental single-property changes accurately, and
+// properly reapplies root frame after dropLayersLocked recreates m.root.
+func TestMotionGeometryCaching(t *testing.T) {
+	host := newTestHostLayer(t)
+	pool := cocoa.NSAutoreleasePool_new()
+	defer pool.Release()
+
+	sel_frame := objc.RegisterName("frame")
+	sel_cornerRadius := objc.RegisterName("cornerRadius")
+	sel_contentsScale := objc.RegisterName("contentsScale")
+	sel_anchorPoint := objc.RegisterName("anchorPoint")
+
+	rect := graphicsdriver.MotionContent{Kind: graphicsdriver.MotionRect, Color: color.NRGBA{R: 0x80, G: 0x40, B: 0x20, A: 0xff}}
+	layers := []graphicsdriver.MotionLayer{
+		{
+			ID: 1, Frame: image.Rect(10, 20, 90, 60), Clip: image.Rect(0, 0, 200, 200),
+			ClipRadius: 6, Scale: 2, AnchorX: 40, AnchorY: 20, Content: rect,
+			Tracks: []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionOpacity, Values: []float32{0.8}}},
+		},
+		{
+			ID: 2, Frame: image.Rect(100, 40, 140, 80),
+			Scale: 2, AnchorX: 20, AnchorY: 20, Content: rect,
+		},
+	}
+
+	var m motionManager
+	defer m.clearLocked()
+	m.setLayers(t, layers)
+	m.applyTo(host)
+
+	// First apply sets root frame once and all 8 cached geometry properties on both slots.
+	if m.rootFramesSet != 1 || m.geomPropsSet != 16 {
+		t.Fatalf("first apply: rootFramesSet=%d geomPropsSet=%d, want 1 and 16", m.rootFramesSet, m.geomPropsSet)
+	}
+
+	// Changing only track value and content color must skip all root and slot geometry sends.
+	updated := append([]graphicsdriver.MotionLayer(nil), layers...)
+	updated[0].Tracks = []graphicsdriver.MotionTrack{{Property: graphicsdriver.MotionOpacity, Values: []float32{0.5}}}
+	updated[1].Content.Color = color.NRGBA{R: 0x10, G: 0x90, B: 0xe0, A: 0xff}
+	m.setLayers(t, updated)
+	m.applyTo(host)
+	if m.rootFramesSet != 1 || m.geomPropsSet != 16 {
+		t.Fatalf("unchanged geometry apply: rootFramesSet=%d geomPropsSet=%d, want 1 and 16", m.rootFramesSet, m.geomPropsSet)
+	}
+
+	// Changing only ClipRadius on layer 0 must send only 1 geometry property.
+	updated[0].ClipRadius = 12
+	m.setLayers(t, updated)
+	m.applyTo(host)
+	if m.rootFramesSet != 1 || m.geomPropsSet != 17 {
+		t.Fatalf("clipRadius-only change: rootFramesSet=%d geomPropsSet=%d, want 1 and 17", m.rootFramesSet, m.geomPropsSet)
+	}
+	if got := objc.Send[float64](m.slots[0].clipLayer, sel_cornerRadius); !closeTo(got, 6) {
+		t.Errorf("clipLayer cornerRadius = %g, want 6", got)
+	}
+
+	// Translating layer 1 (no clip, same size/anchor) must send only 1 geometry property (position).
+	updated[1].Frame = updated[1].Frame.Add(image.Pt(20, 10))
+	m.setLayers(t, updated)
+	m.applyTo(host)
+	if m.rootFramesSet != 1 || m.geomPropsSet != 18 {
+		t.Fatalf("position-only change: rootFramesSet=%d geomPropsSet=%d, want 1 and 18", m.rootFramesSet, m.geomPropsSet)
+	}
+	if got := objc.Send[cgPoint](m.slots[1].contentLayer, sel_position); !closeTo(got.X, 70) || !closeTo(got.Y, 35) {
+		t.Errorf("layer 1 position = %+v, want (70, 35)", got)
+	}
+
+	// Reordering layers updates only zPosition on both slots (+2).
+	reordered := []graphicsdriver.MotionLayer{updated[1], updated[0]}
+	m.setLayers(t, reordered)
+	m.applyTo(host)
+	if m.rootFramesSet != 1 || m.geomPropsSet != 20 {
+		t.Fatalf("reorder: rootFramesSet=%d geomPropsSet=%d, want 1 and 20", m.rootFramesSet, m.geomPropsSet)
+	}
+	if got := objc.Send[float64](m.slots[0].clipLayer, sel_zPosition); got != 0 {
+		t.Errorf("reordered slot 0 zPosition = %g, want 0", got)
+	}
+	if got := objc.Send[float64](m.slots[1].clipLayer, sel_zPosition); got != 1 {
+		t.Errorf("reordered slot 1 zPosition = %g, want 1", got)
+	}
+
+	// Verify cached anchorPoint and contentsScale reflect actual ObjC layer state.
+	if got := objc.Send[cgPoint](m.slots[0].contentLayer, sel_anchorPoint); !closeTo(got.X, 0.5) || !closeTo(got.Y, 0.5) {
+		t.Errorf("slot 0 anchorPoint = %+v, want (0.5, 0.5)", got)
+	}
+	if got := objc.Send[float64](m.slots[0].contentLayer, sel_contentsScale); !closeTo(got, 2) {
+		t.Errorf("slot 0 contentsScale = %g, want 2", got)
+	}
+
+	// Changing hostLayer bounds must update root.frame (+1).
+	newBounds := cgRect{Size: cocoa.CGSize{Width: 500, Height: 300}}
+	host.Send(sel_setFrame, newBounds)
+	objc.ID(class_CATransaction).Send(sel_begin)
+	objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+	m.applyLocked(host, 1000, 600, 0)
+	objc.ID(class_CATransaction).Send(sel_commit)
+	if m.rootFramesSet != 2 {
+		t.Fatalf("after host resize: rootFramesSet=%d, want 2", m.rootFramesSet)
+	}
+	if got := objc.Send[cgRect](m.root, sel_frame); got != newBounds {
+		t.Errorf("m.root frame after resize = %+v, want %+v", got, newBounds)
+	}
+
+	// Dropping layers (tearing down m.root) and re-applying with the same host bounds must
+	// still set m.root's frame on the recreated root layer!
+	m.dropLayersLocked()
+	objc.ID(class_CATransaction).Send(sel_begin)
+	objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+	m.applyLocked(host, 1000, 600, 0)
+	objc.ID(class_CATransaction).Send(sel_commit)
+	if m.rootFramesSet != 3 {
+		t.Fatalf("after drop+reapply: rootFramesSet=%d, want 3", m.rootFramesSet)
+	}
+	if got := objc.Send[cgRect](m.root, sel_frame); got != newBounds {
+		t.Errorf("recreated m.root frame = %+v, want %+v", got, newBounds)
+	}
+}

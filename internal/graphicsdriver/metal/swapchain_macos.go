@@ -77,6 +77,7 @@ type swapChain struct {
 	opaqueFlag       bool
 	appliedOpaque    bool
 	appliedOpaqueSet bool
+	opaqueSets       int // test counter for setOpaque: sends
 	idleTimer        *time.Timer
 	motion           motionManager
 	// onScreen is whether the layer shows a frame of the chain: from the first present shown
@@ -123,10 +124,10 @@ func (c *swapChain) setMotionLocked(layers []graphicsdriver.MotionLayer, commit 
 	}
 	// A chain whose frame is not on the layer yet, or no more, has nothing to show layers over.
 	if commit == graphicsdriver.MotionNow && !c.dropped && c.onScreen && c.front >= 0 && c.layer != 0 {
-		objc.ID(class_CATransaction).Send(sel_begin)
-		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+		cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
 		c.motion.applyLocked(c.layer, c.width, c.height, c.colorSpace)
-		objc.ID(class_CATransaction).Send(sel_commit)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
 		applied = true
 	}
 	return true, applied
@@ -258,9 +259,10 @@ func newSwapChain(device mtl.Device, colorSpace color.ColorSpace) (*swapChain, e
 	default:
 		c.colorSpace = ioSurface.kSRGB
 	}
-	c.layer = objc.ID(class_CALayer).Send(sel_layer)
-	c.layer.Send(sel_retain)
-	c.layer.Send(sel_setOpaque, true)
+	c.layer = objc.ID(cocoa.MsgSend0(objc.ID(class_CALayer), sel_layer))
+	cocoa.MsgSend0(c.layer, sel_retain)
+	cocoa.MsgSend1(c.layer, sel_setOpaque, 1)
+	c.opaqueSets++
 	// The contents fill the layer, as a CAMetalLayer's drawable does: a frame is drawn at the
 	// layer's size in pixels, and a frame of another, while the window is being resized, is
 	// shown stretched until the next.
@@ -272,11 +274,12 @@ func (c *swapChain) setOpaqueInitial(opaque bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.opaqueFlag = opaque
+	if c.layer != 0 && (!c.appliedOpaqueSet || c.appliedOpaque != opaque) {
+		cocoa.MsgSend1(c.layer, sel_setOpaque, boolToUintptr(opaque))
+		c.opaqueSets++
+	}
 	c.appliedOpaque = opaque
 	c.appliedOpaqueSet = true
-	if c.layer != 0 {
-		c.layer.Send(sel_setOpaque, opaque)
-	}
 }
 
 // setOpaque records the target layer opacity, applied atomically in the next present's (or
@@ -307,9 +310,10 @@ func (c *swapChain) applyOpaqueInTransaction() bool {
 	if c.appliedOpaqueSet && c.appliedOpaque == c.opaqueFlag {
 		return false
 	}
-	c.layer.Send(sel_setOpaque, c.opaqueFlag)
+	cocoa.MsgSend1(c.layer, sel_setOpaque, boolToUintptr(c.opaqueFlag))
 	c.appliedOpaque = c.opaqueFlag
 	c.appliedOpaqueSet = true
+	c.opaqueSets++
 	return true
 }
 
@@ -480,7 +484,7 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 	surface := c.bufs[i].surface
 	layer := c.layer
 	purego.SyscallN(ioSurface.cfRetain, surface)
-	layer.Send(sel_retain)
+	cocoa.MsgSend0(layer, sel_retain)
 	c.bufs[i].shown = true
 	c.front = i
 	if c.idleTimer == nil {
@@ -497,18 +501,21 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 		defer pool.Release()
 		defer func() {
 			purego.SyscallN(ioSurface.cfRelease, surface)
-			layer.Send(sel_release)
+			cocoa.MsgSend0(layer, sel_release)
 		}()
-		objc.ID(class_CATransaction).Send(sel_begin)
-		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+		cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
 
 		c.mu.Lock()
 		valid := !c.released && !c.dropped && c.layer == layer && c.front == i && c.bufs[i].surface == surface
 		if valid {
-			layer.Send(sel_setOpaque, c.opaqueFlag)
-			c.appliedOpaque = c.opaqueFlag
-			c.appliedOpaqueSet = true
-			layer.Send(sel_setContents, surface)
+			if !c.appliedOpaqueSet || c.appliedOpaque != c.opaqueFlag {
+				cocoa.MsgSend1(layer, sel_setOpaque, boolToUintptr(c.opaqueFlag))
+				c.appliedOpaque = c.opaqueFlag
+				c.appliedOpaqueSet = true
+				c.opaqueSets++
+			}
+			cocoa.MsgSend1(layer, sel_setContents, surface)
 			c.onScreen = true
 			c.motion.applyLocked(layer, c.width, c.height, c.colorSpace)
 		}
@@ -520,17 +527,17 @@ func (c *swapChain) presentWithHooks(cb mtl.CommandBuffer, onMainThread func(fun
 			fn()
 		}
 
-		objc.ID(class_CATransaction).Send(sel_commit)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
 		if valid || len(hooks) > 0 {
 			// The rendering thread has no run loop to commit its implicit transaction.
 			ca.FlushTransaction()
 		}
 	}
 	if onMainThread != nil {
-		onMainThread(func() {
-			cb.WaitUntilCompleted()
-			show()
-		})
+		// Wait on the render thread for GPU completion before dispatching to AppKit's main
+		// thread so the main thread is never stalled on GPU execution.
+		cb.WaitUntilCompleted()
+		onMainThread(show)
 		return
 	}
 	cb.WaitUntilScheduled()
@@ -572,13 +579,13 @@ func (c *swapChain) drop() {
 
 	flushedLayer := false
 	if c.layer != 0 {
-		objc.ID(class_CATransaction).Send(sel_begin)
-		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
-		c.layer.Send(sel_setContents, uintptr(0))
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+		cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
+		cocoa.MsgSend1(c.layer, sel_setContents, 0)
 		// The motion layers stay pending: the first present after the window returns shows them
 		// again.
 		c.motion.dropLayersLocked()
-		objc.ID(class_CATransaction).Send(sel_commit)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
 		flushedLayer = true
 	}
 	c.freeLocked(0)
@@ -614,13 +621,14 @@ func (c *swapChain) release() {
 	if c.layer != 0 {
 		// The motion sublayers leave the layer, which the view may still show, in one transaction
 		// without implicit animations, as drop and present change it.
-		objc.ID(class_CATransaction).Send(sel_begin)
-		objc.ID(class_CATransaction).Send(sel_setDisableActions, true)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_begin)
+		cocoa.MsgSend1(objc.ID(class_CATransaction), sel_setDisableActions, 1)
 		c.motion.clearLocked()
-		objc.ID(class_CATransaction).Send(sel_commit)
+		cocoa.MsgSend0(objc.ID(class_CATransaction), sel_commit)
 		flushedLayer = true
-		c.layer.Send(sel_release)
+		cocoa.MsgSend0(c.layer, sel_release)
 		c.layer = 0
+		c.appliedOpaqueSet = false
 	}
 	c.mu.Unlock()
 	if flushedLayer {

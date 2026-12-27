@@ -690,6 +690,7 @@ var (
 	sel_setCullMode                                                              = objc.RegisterName("setCullMode:")
 	sel_setFrontFacingWinding                                                    = objc.RegisterName("setFrontFacingWinding:")
 	sel_drawPrimitives_vertexStart_vertexCount                                   = objc.RegisterName("drawPrimitives:vertexStart:vertexCount:")
+	sel_drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance        = objc.RegisterName("drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:")
 	sel_drawIndexedPrimitives_indexCount_indexType_indexBuffer_indexBufferOffset = objc.RegisterName("drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:")
 	sel_synchronizeResource                                                      = objc.RegisterName("synchronizeResource:")
 	sel_synchronizeTexture_slice_level                                           = objc.RegisterName("synchronizeTexture:slice:level:")
@@ -1097,6 +1098,8 @@ type ReusableRenderPassDescriptor struct {
 	lastClearColor ClearColor
 	clearDepthSet  bool
 	lastClearDepth float64
+	depthDirty     bool
+	stencilDirty   bool
 }
 
 // NewReusableRenderPassDescriptor allocates a reusable MTLRenderPassDescriptor.
@@ -1148,34 +1151,56 @@ func (cb CommandBuffer) RenderCommandEncoderWithReusableDescriptor(reusable *Reu
 	send1(reusable.colorAttachment0, sel_setLoadAction, uintptr(rpd.ColorAttachments[0].LoadAction))
 	send1(reusable.colorAttachment0, sel_setStoreAction, uintptr(rpd.ColorAttachments[0].StoreAction))
 	send1(reusable.colorAttachment0, sel_setTexture, uintptr(rpd.ColorAttachments[0].Texture.texture))
-	if !reusable.clearColorSet || reusable.lastClearColor != rpd.ColorAttachments[0].ClearColor {
+	if rpd.ColorAttachments[0].LoadAction == LoadActionClear &&
+		(!reusable.clearColorSet || reusable.lastClearColor != rpd.ColorAttachments[0].ClearColor) {
 		reusable.colorAttachment0.Send(sel_setClearColor, rpd.ColorAttachments[0].ClearColor)
 		reusable.lastClearColor = rpd.ColorAttachments[0].ClearColor
 		reusable.clearColorSet = true
 	}
 
-	// Depth attachment: always overwrite load/store/texture/clear to avoid inheriting stale state.
-	send1(reusable.depthAttachment, sel_setLoadAction, uintptr(rpd.DepthAttachment.LoadAction))
-	send1(reusable.depthAttachment, sel_setStoreAction, uintptr(rpd.DepthAttachment.StoreAction))
-	send1(reusable.depthAttachment, sel_setTexture, uintptr(rpd.DepthAttachment.Texture.texture))
-	if !reusable.clearDepthSet || reusable.lastClearDepth != rpd.DepthAttachment.ClearDepth {
-		reusable.depthAttachment.Send(sel_setClearDepth, rpd.DepthAttachment.ClearDepth)
-		reusable.lastClearDepth = rpd.DepthAttachment.ClearDepth
-		reusable.clearDepthSet = true
+	// Depth attachment: only populate when attached; reset load/store once on attached->detached.
+	hasDepth := rpd.DepthAttachment.Texture.texture != 0
+	if hasDepth {
+		send1(reusable.depthAttachment, sel_setLoadAction, uintptr(rpd.DepthAttachment.LoadAction))
+		send1(reusable.depthAttachment, sel_setStoreAction, uintptr(rpd.DepthAttachment.StoreAction))
+		send1(reusable.depthAttachment, sel_setTexture, uintptr(rpd.DepthAttachment.Texture.texture))
+		if rpd.DepthAttachment.LoadAction == LoadActionClear &&
+			(!reusable.clearDepthSet || reusable.lastClearDepth != rpd.DepthAttachment.ClearDepth) {
+			reusable.depthAttachment.Send(sel_setClearDepth, rpd.DepthAttachment.ClearDepth)
+			reusable.lastClearDepth = rpd.DepthAttachment.ClearDepth
+			reusable.clearDepthSet = true
+		}
+		reusable.depthDirty = true
+	} else if reusable.depthDirty {
+		send1(reusable.depthAttachment, sel_setLoadAction, 0)
+		send1(reusable.depthAttachment, sel_setStoreAction, 0)
+		reusable.depthDirty = false
 	}
 
-	// Stencil attachment: always overwrite load/store/texture/clear to avoid inheriting stale state.
-	send1(reusable.stencilAttachment, sel_setLoadAction, uintptr(rpd.StencilAttachment.LoadAction))
-	send1(reusable.stencilAttachment, sel_setStoreAction, uintptr(rpd.StencilAttachment.StoreAction))
-	send1(reusable.stencilAttachment, sel_setTexture, uintptr(rpd.StencilAttachment.Texture.texture))
-	send1(reusable.stencilAttachment, sel_setClearStencil, 0)
+	// Stencil attachment: only populate when attached; reset load/store once on attached->detached.
+	hasStencil := rpd.StencilAttachment.Texture.texture != 0
+	if hasStencil {
+		send1(reusable.stencilAttachment, sel_setLoadAction, uintptr(rpd.StencilAttachment.LoadAction))
+		send1(reusable.stencilAttachment, sel_setStoreAction, uintptr(rpd.StencilAttachment.StoreAction))
+		send1(reusable.stencilAttachment, sel_setTexture, uintptr(rpd.StencilAttachment.Texture.texture))
+		send1(reusable.stencilAttachment, sel_setClearStencil, 0)
+		reusable.stencilDirty = true
+	} else if reusable.stencilDirty {
+		send1(reusable.stencilAttachment, sel_setLoadAction, 0)
+		send1(reusable.stencilAttachment, sel_setStoreAction, 0)
+		reusable.stencilDirty = false
+	}
 
 	rce := objc.ID(cocoa.MsgSend1(cb.commandBuffer, sel_renderCommandEncoderWithDescriptor, uintptr(reusable.descriptor)))
 
 	// Clear texture references immediately so reusable never extends texture/drawable lifetime.
 	send1(reusable.colorAttachment0, sel_setTexture, 0)
-	send1(reusable.depthAttachment, sel_setTexture, 0)
-	send1(reusable.stencilAttachment, sel_setTexture, 0)
+	if hasDepth {
+		send1(reusable.depthAttachment, sel_setTexture, 0)
+	}
+	if hasStencil {
+		send1(reusable.stencilAttachment, sel_setTexture, 0)
+	}
 
 	return RenderCommandEncoder{CommandEncoder{rce}}
 }
@@ -1321,6 +1346,16 @@ func (rce RenderCommandEncoder) SetFrontFacingWinding(winding Winding) {
 // Reference: https://developer.apple.com/documentation/metal/mtlrendercommandencoder/1516326-drawprimitives?language=objc.
 func (rce RenderCommandEncoder) DrawPrimitives(typ PrimitiveType, vertexStart, vertexCount int) {
 	cocoa.MsgSend3(rce.commandEncoder, sel_drawPrimitives_vertexStart_vertexCount, uintptr(typ), uintptr(vertexStart), uintptr(vertexCount))
+}
+
+// DrawPrimitivesInstanced renders multiple instances of primitives using vertex data
+// in contiguous array elements starting at baseInstance.
+//
+// Reference: https://developer.apple.com/documentation/metal/mtlrendercommandencoder/1515327-drawprimitives?language=objc.
+func (rce RenderCommandEncoder) DrawPrimitivesInstanced(typ PrimitiveType, vertexStart, vertexCount, instanceCount, baseInstance int) {
+	cocoa.MsgSend5(rce.commandEncoder,
+		sel_drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance,
+		uintptr(typ), uintptr(vertexStart), uintptr(vertexCount), uintptr(instanceCount), uintptr(baseInstance))
 }
 
 // DrawIndexedPrimitives encodes a command to render one instance of primitives using an index list specified in a buffer.

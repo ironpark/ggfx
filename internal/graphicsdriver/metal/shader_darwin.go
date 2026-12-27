@@ -23,9 +23,10 @@ import (
 )
 
 type shaderRpsKey struct {
-	blend    graphicsdriver.Blend
-	pix      mtl.PixelFormat
-	depthPix mtl.PixelFormat
+	blend     graphicsdriver.Blend
+	pix       mtl.PixelFormat
+	depthPix  mtl.PixelFormat
+	instanced bool
 }
 
 type Shader struct {
@@ -116,6 +117,87 @@ func (s *Shader) Dispose() {
 type vertexStage struct {
 	lib mtl.Library
 	fn  mtl.Function
+}
+
+// quadVertexStageKey is the sentinel key under which Graphics.vertexStages stores the shared
+// instanced-quad vertex stage, keeping it separate from positive texture-count keys and ensuring
+// Graphics.Close releases it automatically.
+const quadVertexStageKey = -1
+
+// Compile-time assertions keeping quadVertexMSL in lockstep with the shared uniform/buffer layout.
+var (
+	_ [0]struct{} = [graphics.ProjectionMatrixUniformDwordIndex - 56]struct{}{}
+	_ [0]struct{} = [graphics.PreservedUniformDwordCount - 72]struct{}{}
+	_ [0]struct{} = [graphicsdriver.MetalVertexBufferIndex - 0]struct{}{}
+	_ [0]struct{} = [graphicsdriver.MetalInternalUniformBufferIndex - 1]struct{}{}
+)
+
+// quadVertexMSL expands each 48-byte QuadInstance in buffer(0) into a 4-vertex triangle strip
+// matching naga's 2D GgfxVertexOut stage_in layout (user(loc0..loc2)) and GgfxInternal projection
+// offset (56 dwords = 14 float4s).
+const quadVertexMSL = `#include <metal_stdlib>
+using namespace metal;
+struct GgfxQuadInstance {
+	float4 dst_rect;
+	float4 src_rect;
+	float4 color;
+};
+struct GgfxQuadInternal {
+	float4 _pad[14];
+	float4x4 projection;
+};
+struct GgfxQuadOut {
+	float4 position [[position]];
+	float2 src_pos  [[user(loc0)]];
+	float4 color    [[user(loc1)]];
+	float4 custom   [[user(loc2)]];
+};
+vertex GgfxQuadOut ggfx_quad_vertex(
+	uint vid [[vertex_id]],
+	uint iid [[instance_id]],
+	const device GgfxQuadInstance* quads [[buffer(0)]],
+	constant GgfxQuadInternal& internal [[buffer(1)]]
+) {
+	const GgfxQuadInstance q = quads[iid];
+	const bool right = (vid & 1u) != 0u;
+	const bool bottom = (vid & 2u) != 0u;
+	const float2 dst_pos = float2(
+		right ? q.dst_rect.z : q.dst_rect.x,
+		bottom ? q.dst_rect.w : q.dst_rect.y
+	);
+	const float2 src_pos = float2(
+		right ? q.src_rect.z : q.src_rect.x,
+		bottom ? q.src_rect.w : q.src_rect.y
+	);
+	GgfxQuadOut out;
+	out.position = internal.projection * float4(dst_pos, 0.0, 1.0);
+	out.src_pos = src_pos;
+	out.color = q.color;
+	out.custom = float4(0.0);
+	return out;
+}
+`
+
+// quadVertexFunction returns the shared instanced-quad vertex function, compiling it on first use.
+// It lives as long as g and is released via g.vertexStages in Graphics.Close.
+func (g *Graphics) quadVertexFunction() (mtl.Function, error) {
+	if vs, ok := g.vertexStages[quadVertexStageKey]; ok {
+		return vs.fn, nil
+	}
+	lib, err := g.device.NewLibraryWithSource(quadVertexMSL, mtl.CompileOptions{})
+	if err != nil {
+		return mtl.Function{}, fmt.Errorf("metal: device.MakeLibrary for instanced quad vertex failed: %w", err)
+	}
+	fn, err := lib.NewFunctionWithName("ggfx_quad_vertex")
+	if err != nil {
+		lib.Release()
+		return mtl.Function{}, fmt.Errorf("metal: lib.MakeFunction for instanced quad vertex failed: %w", err)
+	}
+	if g.vertexStages == nil {
+		g.vertexStages = map[int]vertexStage{}
+	}
+	g.vertexStages[quadVertexStageKey] = vertexStage{lib: lib, fn: fn}
+	return fn, nil
 }
 
 // vertexFunction returns the shared vertex function for textureCount, building it on the first
@@ -244,18 +326,41 @@ func newVertexDescriptor() *mtl.VertexDescriptor {
 }
 
 func (s *Shader) RenderPipelineState(pix, depthPix mtl.PixelFormat, blend graphicsdriver.Blend) (mtl.RenderPipelineState, error) {
+	return s.renderPipelineState(pix, depthPix, blend, false)
+}
+
+func (s *Shader) QuadRenderPipelineState(pix, depthPix mtl.PixelFormat, blend graphicsdriver.Blend) (mtl.RenderPipelineState, error) {
+	if s.desc.Is3D {
+		return mtl.RenderPipelineState{}, fmt.Errorf("metal: 3D shader does not support instanced quads")
+	}
+	return s.renderPipelineState(pix, depthPix, blend, true)
+}
+
+func (s *Shader) renderPipelineState(pix, depthPix mtl.PixelFormat, blend graphicsdriver.Blend, instanced bool) (mtl.RenderPipelineState, error) {
 	key := shaderRpsKey{
-		blend:    blend,
-		pix:      pix,
-		depthPix: depthPix,
+		blend:     blend,
+		pix:       pix,
+		depthPix:  depthPix,
+		instanced: instanced,
 	}
 	if rps, ok := s.rpss[key]; ok {
 		return rps, nil
 	}
 
+	vs := s.vs
+	vd := vertexDescriptor
+	if instanced {
+		var err error
+		vs, err = s.graphics.quadVertexFunction()
+		if err != nil {
+			return mtl.RenderPipelineState{}, err
+		}
+		vd = nil
+	}
+
 	rpld := mtl.RenderPipelineDescriptor{
-		VertexFunction:             s.vs,
-		VertexDescriptor:           vertexDescriptor,
+		VertexFunction:             vs,
+		VertexDescriptor:           vd,
 		FragmentFunction:           s.fs,
 		DepthAttachmentPixelFormat: depthPix,
 	}
