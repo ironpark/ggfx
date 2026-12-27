@@ -494,3 +494,239 @@ func TestEndFrameIfInFrameBeforeDrainDisposals(t *testing.T) {
 		t.Fatalf("DrainDisposals after EndFrameIfInFrame: %v", err)
 	}
 }
+
+// Regression test for B1: drainPageInto must not reset dst.lowSince so atlas.Trim compacts
+// an oversized surviving dst page immediately after absorbing a sparse src page when dst
+// remains below 25% utilization.
+func TestTrimCompactsOversizedDstAfterDrain(t *testing.T) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+	defer atlas.IsolateBackendsForTesting()()
+
+	drv := render.GraphicsDriver()
+	const dstW, dstH = 270, 100
+	const srcW, srcH = 260, 100
+	const format = graphicsdriver.PixelFormatRGBA8
+	bpp := format.BytesPerPixel()
+
+	// Build an oversized (>=1024x1024) destination page keeping one 270x100 image.
+	dstKeep := atlas.NewImageWithFormat(dstW, dstH, atlas.ImageTypeRegular, format)
+	defer dstKeep.Deallocate()
+	dstKeep.AllocateOnNewSourcePageForTesting()
+	dstPix := make([]byte, bpp*dstW*dstH)
+	for i := range dstPix {
+		dstPix[i] = compactTestPixel(11, i)
+	}
+	dstKeep.WritePixels(drv, dstPix, image.Rect(0, 0, dstW, dstH))
+
+	fillers := make([]*atlas.Image, 12)
+	for k := range fillers {
+		img := atlas.NewImageWithFormat(250, 250, atlas.ImageTypeRegular, format)
+		img.AllocateOnBackendOfForTesting(dstKeep)
+		fillers[k] = img
+	}
+	oldW, oldH := dstKeep.BackendSizeForTesting()
+	if oldW*oldH < 1024*1024 {
+		t.Fatalf("dst page size = %dx%d, want >= 1024x1024", oldW, oldH)
+	}
+	for _, img := range fillers {
+		img.Deallocate()
+	}
+
+	// Build a sparse 512x256 source page holding one 260x100 image (too wide for any 256x256
+	// leftover page, and smaller usedArea than dstKeep so consolidatePages drains src into dst).
+	srcKeep := atlas.NewImageWithFormat(srcW, srcH, atlas.ImageTypeRegular, format)
+	defer srcKeep.Deallocate()
+	srcKeep.AllocateOnNewSourcePageForTesting()
+	srcPix := make([]byte, bpp*srcW*srcH)
+	for i := range srcPix {
+		srcPix[i] = compactTestPixel(23, i)
+	}
+	srcKeep.WritePixels(drv, srcPix, image.Rect(0, 0, srcW, srcH))
+	if srcKeep.SharesBackendForTesting(dstKeep) {
+		t.Fatal("srcKeep and dstKeep unexpectedly share a backend before Trim")
+	}
+
+	// Run Trim outside a frame, advancing the frame clock past recent.Window as render.Trim does.
+	if err := atlas.EndFrameIfInFrame(drv); err != nil {
+		t.Fatalf("EndFrameIfInFrame: %v", err)
+	}
+	reopened := false
+	defer func() {
+		if !reopened {
+			if err := atlas.BeginFrame(drv); err != nil {
+				t.Errorf("BeginFrame cleanup: %v", err)
+			}
+		}
+	}()
+
+	now := recent.AdvanceBy(2 * recent.Window)
+	if err := atlas.Trim(drv, now); err != nil {
+		t.Fatalf("atlas.Trim: %v", err)
+	}
+
+	if err := atlas.BeginFrame(drv); err != nil {
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	reopened = true
+
+	if !srcKeep.SharesBackendForTesting(dstKeep) {
+		t.Fatalf("srcKeep did not drain into dstKeep during Trim")
+	}
+	newW, newH := dstKeep.BackendSizeForTesting()
+	if newW*newH*2 > oldW*oldH {
+		t.Fatalf("surviving dst page was not compacted by Trim after absorbing src: got %dx%d, want at most half of %dx%d", newW, newH, oldW, oldH)
+	}
+	checkCompactTestImage(t, dstKeep, format, 11, dstW, dstH)
+	checkCompactTestImage(t, srcKeep, format, 23, srcW, srcH)
+}
+
+// Unit test for B4: extending a page in backend.tryAlloc must reset lowSince and sparseSince so
+// a freshly grown page is not compacted or drained on the immediately following frame.
+func TestExtendPageResetsLowAndSparseSince(t *testing.T) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+	defer atlas.IsolateBackendsForTesting()()
+
+	// Create a 512x512 page with low utilization (< 25%) and a sibling page so both lowSince and
+	// sparseSince get armed.
+	anchor := atlas.NewImage(30, 30, atlas.ImageTypeRegular)
+	defer anchor.Deallocate()
+	anchor.AllocateOnNewSourcePageForTesting()
+
+	fillers := make([]*atlas.Image, 4)
+	for k := range fillers {
+		img := atlas.NewImage(200, 200, atlas.ImageTypeRegular)
+		img.AllocateOnBackendOfForTesting(anchor)
+		fillers[k] = img
+	}
+	wBefore, hBefore := anchor.BackendSizeForTesting()
+	if wBefore*hBefore < 512*512 {
+		t.Fatalf("anchor page size = %dx%d, want >= 512x512", wBefore, hBefore)
+	}
+	for _, img := range fillers {
+		img.Deallocate()
+	}
+
+	sibling := atlas.NewImage(30, 30, atlas.ImageTypeRegular)
+	defer sibling.Deallocate()
+	sibling.AllocateOnNewSourcePageForTesting()
+
+	start := compactTestFrames()
+	atlas.CompactPagesForTesting(start)
+
+	lowBefore, sparseBefore := anchor.BackendLowAndSparseSinceForTesting()
+	if lowBefore == 0 || sparseBefore == 0 {
+		t.Fatalf("expected non-zero timers before extension: lowSince=%d sparseSince=%d", lowBefore, sparseBefore)
+	}
+
+	// Force tryAlloc to extend anchor's page to a larger texture by allocating an image wider
+	// than the current page (or filling until it grows).
+	growers := make([]*atlas.Image, 0, 8)
+	defer func() {
+		for _, img := range growers {
+			img.Deallocate()
+		}
+	}()
+	for {
+		img := atlas.NewImage(wBefore, 64, atlas.ImageTypeRegular)
+		img.AllocateOnBackendOfForTesting(anchor)
+		growers = append(growers, img)
+		gw, gh := anchor.BackendSizeForTesting()
+		if gw > wBefore || gh > hBefore {
+			break
+		}
+		if len(growers) >= 16 {
+			t.Fatalf("failed to grow anchor page beyond %dx%d", wBefore, hBefore)
+		}
+	}
+
+	lowAfter, sparseAfter := anchor.BackendLowAndSparseSinceForTesting()
+	if lowAfter != 0 || sparseAfter != 0 {
+		t.Fatalf("timers not reset after page extension: lowSince=%d sparseSince=%d, want 0, 0", lowAfter, sparseAfter)
+	}
+
+	// Advancing to start+recent.Window must NOT compact the just-extended page.
+	gw, gh := anchor.BackendSizeForTesting()
+	anchor.CompactPageForTesting(start + recent.Window)
+	if gotW, gotH := anchor.BackendSizeForTesting(); gotW != gw || gotH != gh {
+		t.Fatalf("just-extended page compacted immediately: got %dx%d, want %dx%d", gotW, gotH, gw, gh)
+	}
+}
+
+// Unit test for B5: atlas.Trim must shrink quadIndices AFTER compactPages so compaction-grown
+// quadIndices are released and quadIndicesMax is reset to 0.
+func TestTrimShrinksCompactionQuadIndices(t *testing.T) {
+	atlas.SetImageSizeForTesting(256, minDestinationImageSizeForTesting, maxImageSizeForTesting)
+	defer atlas.ResetImageSizeForTesting()
+	defer atlas.IsolateBackendsForTesting()()
+
+	drv := render.GraphicsDriver()
+
+	// Create 550 small 16x16 images (> 512 = recent.ShrinkFactor * minRetainedQuads) on one page,
+	// then grow the page to >= 1024x1024 with temporary fillers so compaction packs all 550 into
+	// 512x512 via a 550-quad enqueueBlitRegions call.
+	const keepCount = 550
+	kept := make([]*atlas.Image, keepCount)
+	for k := range kept {
+		img := atlas.NewImage(16, 16, atlas.ImageTypeRegular)
+		if k == 0 {
+			img.AllocateOnNewSourcePageForTesting()
+		} else {
+			img.AllocateOnBackendOfForTesting(kept[0])
+		}
+		kept[k] = img
+	}
+	defer func() {
+		for _, img := range kept {
+			img.Deallocate()
+		}
+	}()
+
+	var fillers []*atlas.Image
+	for {
+		w, h := kept[0].BackendSizeForTesting()
+		if w*h >= 1024*1024 {
+			break
+		}
+		img := atlas.NewImage(250, 250, atlas.ImageTypeRegular)
+		img.AllocateOnBackendOfForTesting(kept[0])
+		fillers = append(fillers, img)
+	}
+	oldW, oldH := kept[0].BackendSizeForTesting()
+	for _, img := range fillers {
+		img.Deallocate()
+	}
+
+	if err := atlas.EndFrameIfInFrame(drv); err != nil {
+		t.Fatalf("EndFrameIfInFrame: %v", err)
+	}
+	reopened := false
+	defer func() {
+		if !reopened {
+			if err := atlas.BeginFrame(drv); err != nil {
+				t.Errorf("BeginFrame cleanup: %v", err)
+			}
+		}
+	}()
+
+	now := recent.AdvanceBy(3 * recent.Window)
+	if err := atlas.Trim(drv, now); err != nil {
+		t.Fatalf("atlas.Trim: %v", err)
+	}
+
+	capLen, maxCount := atlas.QuadIndicesStatsForTesting()
+
+	if err := atlas.BeginFrame(drv); err != nil {
+		t.Fatalf("BeginFrame: %v", err)
+	}
+	reopened = true
+
+	newW, newH := kept[0].BackendSizeForTesting()
+	if newW*newH*2 > oldW*oldH {
+		t.Fatalf("page did not compact during Trim: got %dx%d, want at most half of %dx%d", newW, newH, oldW, oldH)
+	}
+	if capLen != 0 || maxCount != 0 {
+		t.Fatalf("quadIndices not released after Trim compaction: cap=%d quadIndicesMax=%d, want 0, 0", capLen, maxCount)
+	}
+}

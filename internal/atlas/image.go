@@ -182,6 +182,8 @@ func (b *backend) tryAlloc(width, height int) (*packing.Node, bool) {
 	b.backendImage = newImg
 	b.width = pageW
 	b.height = pageH
+	b.lowSince = 0
+	b.sparseSince = 0
 
 	return n, true
 }
@@ -818,17 +820,35 @@ func (i *Image) Deallocate() {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 
-	// i.cleanup is registered under backendsM in allocate.
-	i.cleanup.Stop()
-
 	if !inFrame {
-		i.deferDeallocation()
+		if i.release == nil {
+			appendDeferred(func() {
+				i.deallocate()
+			})
+			return
+		}
+		// The request comes last, for whoever it tells to find the function. By then another
+		// goroutine may have run it, and the driver may have released the image.
+		appendDeferredRelease(func() {
+			i.deallocate()
+			i.release.queued()
+		})
+		i.release.request()
 		return
 	}
 
-	i.deallocateImpl()
+	i.deallocate()
 	i.release.queued()
 	i.release.request()
+}
+
+func (i *Image) deallocate() {
+	// i.cleanup is registered under backendsM in allocate.
+	i.cleanup.Stop()
+	imagesToPutOnSourceBackend.remove(i)
+	imagesUsedAsDestination.remove(i)
+	i.backendCreatedInThisFrame = false
+	i.deallocateImpl()
 }
 
 // deferDeallocation deallocates i when the deferred functions run.
@@ -1437,11 +1457,12 @@ func Trim(graphicsDriver graphicsdriver.Graphics, now int64) error {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 
-	shrinkQuadIndices()
 	if inFrame {
+		shrinkQuadIndices()
 		return nil
 	}
 	if graphicsDriver == nil || !inited.Load() {
+		shrinkQuadIndices()
 		trimDeferred()
 		err := graphicscommand.Trim(nil)
 		graphics.AdvanceBytesPoolFrame()
@@ -1454,6 +1475,10 @@ func Trim(graphicsDriver graphicsdriver.Graphics, now int64) error {
 	}
 	compactPages(now - recent.Window)
 	compactPages(now)
+	// enqueueBlitRegions synchronously copies indices into the command queue, so reset
+	// quadIndicesMax before shrinking to release any quadIndices grown by compaction.
+	quadIndicesMax = 0
+	shrinkQuadIndices()
 	err := graphicscommand.FlushCommands(graphicsDriver, graphicsdriver.FlushModeIntermediate)
 	graphicscommand.Sync()
 	err = errors.Join(err, graphicscommand.DrainAsyncErr())
@@ -1471,7 +1496,7 @@ func TotalGPUImageMemoryUsageInBytes() int64 {
 
 	var sum int64
 	for _, b := range theBackends {
-		if b.backendImage == nil {
+		if b.backendImage == nil || b.failed() {
 			continue
 		}
 		w, h := b.backendImage.InternalSize()
@@ -1505,7 +1530,7 @@ func ReadBackendStats(dst []BackendStats) []BackendStats {
 	backendsM.Lock()
 	defer backendsM.Unlock()
 	for _, b := range theBackends {
-		if b.backendImage == nil {
+		if b.backendImage == nil || b.failed() {
 			continue
 		}
 		s := BackendStats{Width: b.width, Height: b.height, Source: b.source, Screen: b.screen, HasDepth: b.hasDepth, Format: b.format}

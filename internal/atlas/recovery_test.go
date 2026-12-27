@@ -160,3 +160,41 @@ func TestFailedPageTakesNoImages(t *testing.T) {
 		t.Errorf("flush after deallocating the lost image: %v", err)
 	}
 }
+
+// Unit test for B6: failed backends hold no GPU texture and must be excluded from
+// TotalGPUImageMemoryUsageInBytes and ReadBackendStats.
+func TestFailedPageExcludedFromMemoryAndStats(t *testing.T) {
+	g := render.GraphicsDriver()
+	d := &rejectingDriver{Graphics: g}
+
+	flushed := atlas.NewImage(1, 1, atlas.ImageTypeRegular)
+	defer flushed.Deallocate()
+	flushed.WritePixels(g, []byte{0, 0, 0, 0}, image.Rect(0, 0, 1, 1))
+	if _, err := readPixel(t, flushed, g); err != nil {
+		t.Fatal(err)
+	}
+
+	beforeMem := atlas.TotalGPUImageMemoryUsageInBytes()
+	beforeStats := len(atlas.ReadBackendStats(nil))
+
+	lost := atlas.NewImage(16, 16, atlas.ImageTypeRegular)
+	defer lost.Deallocate()
+	lost.AllocateOnNewSourcePageForTesting()
+
+	d.rejectImages.Store(true)
+	_, err := readPixel(t, lost, d)
+	d.rejectImages.Store(false)
+	if !errors.Is(err, errRejected) {
+		t.Fatalf("flush creating failed page: err = %v, want %v", err, errRejected)
+	}
+	if !lost.IsInvalidated() {
+		t.Fatal("lost image is not invalidated")
+	}
+
+	if gotMem := atlas.TotalGPUImageMemoryUsageInBytes(); gotMem != beforeMem {
+		t.Errorf("TotalGPUImageMemoryUsageInBytes() = %d, want %d (failed backend counted)", gotMem, beforeMem)
+	}
+	if gotStats := len(atlas.ReadBackendStats(nil)); gotStats != beforeStats {
+		t.Errorf("len(ReadBackendStats) = %d, want %d (failed backend counted)", gotStats, beforeStats)
+	}
+}

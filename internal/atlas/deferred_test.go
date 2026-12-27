@@ -367,3 +367,207 @@ func TestDeferredFlushConcurrentAppendExercisesDoubleBuffer(t *testing.T) {
 		t.Fatalf("retained pointers after double-buffer flush: active=%d spare=%d, want 0", activePtrs, sparePtrs)
 	}
 }
+
+// Unit test for B3: !inFrame WritePixels + Deallocate must stop the runtime.Cleanup registered
+// during flushDeferred so reusing and deallocating the image does not leak an unstoppable cleanup.
+func TestDeallocateOutOfFrameWritePixelsStopsCleanup(t *testing.T) {
+	isolateDeferredForTest(t)
+
+	backendsM.Lock()
+	origInFrame := inFrame
+	inFrame = false
+	backendsM.Unlock()
+	defer func() {
+		backendsM.Lock()
+		inFrame = origInFrame
+		backendsM.Unlock()
+	}()
+
+	var wImg weak.Pointer[Image]
+	func() {
+		img := NewImage(16, 16, ImageTypeRegular)
+		wImg = weak.Make(img)
+		pix := make([]byte, 4*16*16)
+		r := image.Rect(0, 0, 16, 16)
+
+		// Queue WritePixels then Deallocate while !inFrame.
+		img.WritePixels(nil, pix, r)
+		img.Deallocate()
+
+		// Flush deferred ops: WritePixels allocates (arming cleanup #1) and Deallocate runs
+		// deallocate() (which must stop cleanup #1).
+		backendsM.Lock()
+		inFrame = true
+		flushDeferred()
+		backendsM.Unlock()
+
+		// Reuse img in-frame (arming cleanup #2) and explicitly Deallocate (stopping cleanup #2).
+		img.WritePixels(nil, pix, r)
+		img.Deallocate()
+	}()
+
+	// Force GC and wait for a sentinel cleanup to ensure any leaked cleanup would have fired.
+	for range 30 {
+		runtime.GC()
+		if wImg.Value() == nil {
+			break
+		}
+	}
+	if wImg.Value() != nil {
+		t.Fatal("img was not garbage collected")
+	}
+	sentinel := make(chan struct{})
+	runtime.AddCleanup(new([]byte), func(ch chan struct{}) { close(ch) }, sentinel)
+	runtime.GC()
+	<-sentinel
+	time.Sleep(time.Millisecond)
+
+	if n := DeferredFuncCountForTesting(); n != 0 {
+		t.Fatalf("leaked runtime.Cleanup queued %d deferred ops after explicit Deallocate, want 0", n)
+	}
+}
+
+// Unit test for B3: calling Deallocate while !inFrame on an already-allocated image followed by
+// DiscardDeferred must leave the image's GC cleanup armed so collecting it still frees its backend.
+func TestDeallocateOutOfFrameDiscardDeferredKeepsCleanupArmed(t *testing.T) {
+	isolateDeferredForTest(t)
+
+	backendsM.Lock()
+	origInFrame := inFrame
+	inFrame = true
+	backendsM.Unlock()
+	defer func() {
+		backendsM.Lock()
+		inFrame = origInFrame
+		backendsM.Unlock()
+	}()
+
+	var wImg weak.Pointer[Image]
+	func() {
+		img := NewImage(16, 16, ImageTypeUnmanaged)
+		wImg = weak.Make(img)
+		img.WritePixels(nil, make([]byte, 4*16*16), image.Rect(0, 0, 16, 16))
+
+		backendsM.Lock()
+		inFrame = false
+		backendsM.Unlock()
+
+		img.Deallocate()
+		DiscardDeferred()
+	}()
+
+	for range 30 {
+		runtime.GC()
+		if wImg.Value() == nil {
+			break
+		}
+	}
+	if wImg.Value() != nil {
+		t.Fatal("img was not garbage collected")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for DeferredFuncCountForTesting() == 0 && time.Now().Before(deadline) {
+		runtime.GC()
+		time.Sleep(time.Millisecond)
+	}
+	if n := DeferredFuncCountForTesting(); n == 0 {
+		t.Fatal("GC cleanup was prematurely disarmed by !inFrame Deallocate + DiscardDeferred")
+	}
+
+	// Drain the queued GC cleanup so the backend is freed cleanly.
+	backendsM.Lock()
+	inFrame = true
+	flushDeferred()
+	backendsM.Unlock()
+}
+
+// Unit test for B3: deallocating an image in-frame must remove it from imagesUsedAsDestination
+// and imagesToPutOnSourceBackend and reset backendCreatedInThisFrame so same-frame reuse starts
+// with clean counters.
+func TestDeallocateCleansSetsAndBackendCreatedFlag(t *testing.T) {
+	backendsM.Lock()
+	origInFrame := inFrame
+	inFrame = true
+	backendsM.Unlock()
+	defer func() {
+		backendsM.Lock()
+		inFrame = origInFrame
+		backendsM.Unlock()
+	}()
+
+	src := NewImage(8, 8, ImageTypeRegular)
+	defer src.Deallocate()
+	dst := NewImage(8, 8, ImageTypeRegular)
+	defer dst.Deallocate()
+
+	r := image.Rect(0, 0, 8, 8)
+	pix := make([]byte, 4*8*8)
+	src.WritePixels(nil, pix, r)
+
+	vs := make([]float32, 4*graphics.VertexFloatCount)
+	graphics.QuadVerticesFromDstAndSrc(vs, 0, 0, 8, 8, 0, 0, 8, 8, 1, 1, 1, 1)
+
+	// Frame 1: allocate dst as a destination, then simulate frame transition so
+	// dst.backendCreatedInThisFrame becomes false.
+	dst.DrawTriangles([graphics.ShaderSrcImageCount]*Image{src}, vs, graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, r, [graphics.ShaderSrcImageCount]image.Rectangle{r}, NearestFilterShader(), nil)
+	backendsM.Lock()
+	putImagesOnSourceBackend()
+	backendsM.Unlock()
+
+	// Frame 2: use dst both as destination and as source (puts dst in both sets), then deallocate
+	// and rewrite it in the same frame.
+	other := NewImage(8, 8, ImageTypeRegular)
+	defer other.Deallocate()
+	dst.DrawTriangles([graphics.ShaderSrcImageCount]*Image{src}, vs, graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, r, [graphics.ShaderSrcImageCount]image.Rectangle{r}, NearestFilterShader(), nil)
+	other.DrawTriangles([graphics.ShaderSrcImageCount]*Image{dst}, vs, graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, r, [graphics.ShaderSrcImageCount]image.Rectangle{r}, NearestFilterShader(), nil)
+
+	backendsM.Lock()
+	inSrcSet := dst.setPos[0] != 0
+	inDstSet := dst.setPos[1] != 0
+	backendsM.Unlock()
+	if !inSrcSet || !inDstSet {
+		t.Fatalf("expected dst in both sets before Deallocate: inSrcSet=%v inDstSet=%v", inSrcSet, inDstSet)
+	}
+
+	dst.Deallocate()
+
+	backendsM.Lock()
+	if dst.setPos[0] != 0 || dst.setPos[1] != 0 {
+		backendsM.Unlock()
+		t.Fatalf("Deallocate left dst in tracking sets: setPos=%v", dst.setPos)
+	}
+	if dst.backendCreatedInThisFrame {
+		backendsM.Unlock()
+		t.Fatal("Deallocate left backendCreatedInThisFrame=true")
+	}
+	backendsM.Unlock()
+
+	// Rewrite dst in the same frame and simulate BeginFrame's putImagesOnSourceBackend.
+	dst.WritePixels(nil, pix, r)
+	backendsM.Lock()
+	putImagesOnSourceBackend()
+	gotDstCount := dst.usedAsDestinationCount
+	gotSrcCount := dst.usedAsSourceCount
+	backendsM.Unlock()
+	if gotDstCount != 0 || gotSrcCount != 0 {
+		t.Fatalf("after same-frame Deallocate+WritePixels+BeginFrame: usedAsDestinationCount=%d usedAsSourceCount=%d, want 0, 0", gotDstCount, gotSrcCount)
+	}
+
+	// Also verify backendCreatedInThisFrame is cleared when deallocating an image created in-frame.
+	fresh := NewImage(8, 8, ImageTypeRegular)
+	fresh.DrawTriangles([graphics.ShaderSrcImageCount]*Image{src}, vs, graphics.QuadIndices(), graphicsdriver.BlendCopy, graphicsdriver.RenderState{}, r, [graphics.ShaderSrcImageCount]image.Rectangle{r}, NearestFilterShader(), nil)
+	backendsM.Lock()
+	if !fresh.backendCreatedInThisFrame {
+		backendsM.Unlock()
+		t.Fatal("expected fresh.backendCreatedInThisFrame=true after first draw")
+	}
+	backendsM.Unlock()
+	fresh.Deallocate()
+	backendsM.Lock()
+	if fresh.backendCreatedInThisFrame || fresh.setPos[1] != 0 {
+		backendsM.Unlock()
+		t.Fatalf("fresh after Deallocate: backendCreatedInThisFrame=%v setPos=%v, want false, [0 0]", fresh.backendCreatedInThisFrame, fresh.setPos)
+	}
+	backendsM.Unlock()
+}

@@ -301,7 +301,6 @@ func drainPageInto(src *backend, targets []*backend) bool {
 		pl.img.backend = pl.dst
 		pl.img.node = pl.node
 		pl.dst.addImage(pl.img)
-		pl.dst.lowSince = 0
 		pl.dst.sparseSince = 0
 	}
 	src.images = nil
