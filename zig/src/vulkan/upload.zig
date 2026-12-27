@@ -26,6 +26,10 @@ pub const Chunk = struct {
     alloc: memory_mod.Allocation,
     capacity: u64,
     offset: u64,
+    /// True when commands recorded in the currently open (unsubmitted) CB reference this chunk.
+    dirty_in_cb: bool = false,
+    /// Highest device `submission_serial` of any submitted CB that may still read this chunk.
+    last_used_serial: u64 = 0,
 };
 
 /// Per-frame growing HOST_VISIBLE | HOST_COHERENT upload ring for VB/IB, UBO, and staging data.
@@ -92,6 +96,90 @@ pub const UploadRing = struct {
         };
     }
 
+    /// Marks the chunk owning `buf` as referenced by commands in the currently open CB.
+    pub fn markBufferUsedInCb(self: *UploadRing, buf: vk.Buffer) void {
+        if (buf == .null_handle) return;
+        if (self.active) |*chunk| {
+            if (chunk.buffer == buf) {
+                chunk.dirty_in_cb = true;
+                return;
+            }
+        }
+        for (self.retired.items) |*chunk| {
+            if (chunk.buffer == buf) {
+                chunk.dirty_in_cb = true;
+                return;
+            }
+        }
+    }
+
+    /// Stamps `submission_serial` onto every upload chunk referenced by the just-submitted CB.
+    pub fn onSubmit(self: *UploadRing, submission_serial: u64) void {
+        if (self.active) |*chunk| {
+            if (chunk.dirty_in_cb) {
+                chunk.last_used_serial = @max(chunk.last_used_serial, submission_serial);
+                chunk.dirty_in_cb = false;
+            }
+        }
+        for (self.retired.items) |*chunk| {
+            if (chunk.dirty_in_cb) {
+                chunk.last_used_serial = @max(chunk.last_used_serial, submission_serial);
+                chunk.dirty_in_cb = false;
+            }
+        }
+    }
+
+    /// Clears uncommitted CB-dirty markers when a command buffer is aborted without submission.
+    /// Previously committed `last_used_serial` values remain intact.
+    pub fn onAbort(self: *UploadRing) void {
+        if (self.active) |*chunk| {
+            chunk.dirty_in_cb = false;
+        }
+        for (self.retired.items) |*chunk| {
+            chunk.dirty_in_cb = false;
+        }
+    }
+
+    /// Destroys retired chunks whose GPU work has completed and that are no longer referenced
+    /// by an open CB or active bindings (`bound_buffers`). Also resets `active.offset = 0` in
+    /// place when `active` is completely idle and unbound, preventing unbounded chunk growth in
+    /// intermediate-only workloads.
+    pub fn reclaimCompleted(
+        self: *UploadRing,
+        last_completed_serial: u64,
+        bound_buffers: []const vk.Buffer,
+        dev: *const device_mod.Device,
+        mem: *memory_mod.MemoryAllocator,
+    ) ReclaimReport {
+        var report: ReclaimReport = .{};
+        var i: usize = 0;
+        while (i < self.retired.items.len) {
+            const chunk = self.retired.items[i];
+            if (chunk.dirty_in_cb or
+                isBufferIn(chunk.buffer, bound_buffers) or
+                last_completed_serial < chunk.last_used_serial)
+            {
+                i += 1;
+                continue;
+            }
+            _ = self.retired.swapRemove(i);
+            report.recordDestroyed(chunk.buffer);
+            destroyChunk(dev, mem, chunk);
+            report.reclaimed += 1;
+        }
+        if (self.active) |*chunk| {
+            if (chunk.offset > 0 and
+                !chunk.dirty_in_cb and
+                !isBufferIn(chunk.buffer, bound_buffers) and
+                last_completed_serial >= chunk.last_used_serial)
+            {
+                chunk.offset = 0;
+                chunk.last_used_serial = 0;
+            }
+        }
+        return report;
+    }
+
     /// Whether `reset` has retired chunks to destroy (their descriptor sets must be reset).
     pub fn hasRetired(self: *const UploadRing) bool {
         return self.retired.items.len > 0;
@@ -109,6 +197,8 @@ pub const UploadRing = struct {
         self.retired.clearRetainingCapacity();
         if (self.active) |*chunk| {
             chunk.offset = 0;
+            chunk.dirty_in_cb = false;
+            chunk.last_used_serial = 0;
         }
     }
 

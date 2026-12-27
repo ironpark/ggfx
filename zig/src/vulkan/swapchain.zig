@@ -225,7 +225,7 @@ pub const Surface = struct {
 
         out_caps.* = .{
             .struct_size = @sizeOf(abi.SurfaceCaps),
-            .flags = 0, // No FLIPS_Y, no Readable, no Kept, no Damage.
+            .flags = abi.surface_cap_window_state, // No FLIPS_Y, no Readable, no Kept, no Damage.
             .native_format = if (chosen_fmt == .b8g8r8a8_unorm)
                 @backingInt(abi.NativeFormat.bgra8)
             else
@@ -467,6 +467,20 @@ pub const Surface = struct {
         self.needs_recreate = false;
         self.suboptimal = false;
         return true;
+    }
+
+    /// Records a newly requested size when `newScreenImage` skips rebuilding the swapchain.
+    /// When the live swapchain's actual `extent` already equals `(width, height)` (e.g. after
+    /// an X11 `OUT_OF_DATE` rebuild adopted `currentExtent`), sync `built_width`/`built_height`
+    /// to `(width, height)` so a subsequent resize back to the prior size does not match a
+    /// stale `built_width`/`built_height` and skip rebuilding.
+    pub fn noteRequestedSize(self: *Surface, width: u32, height: u32) void {
+        self.requested_width = width;
+        self.requested_height = height;
+        if (self.swapchain != .null_handle and self.extent.width == width and self.extent.height == height) {
+            self.built_width = width;
+            self.built_height = height;
+        }
     }
 
     /// Whether the live swapchain already serves a `width` x `height` request: the request it
@@ -740,6 +754,99 @@ pub const Surface = struct {
         gpa.destroy(self);
     }
 };
+
+pub const PresentOutcome = struct {
+    presented: u32 = 0,
+    err: ?Error = null,
+    device_lost: bool = false,
+};
+
+/// Presents each swapchain with its own `vkQueuePresentKHR` call (`waitSemaphoreCount = 1`,
+/// `swapchainCount = 1`, `pResults = null`) so surface S2 never waits on surface S1's render
+/// semaphore (`VUID-vkQueueSubmit-pSignalSemaphores-00067`) and per-surface present errors
+/// remain isolated.
+pub fn presentSurfaces(
+    dev: *const device_mod.Device,
+    surfs: []*Surface,
+    swapchains: []const vk.SwapchainKHR,
+    img_indices: []const u32,
+    signal_sems: []const vk.Semaphore,
+    diag: *Diag,
+) PresentOutcome {
+    std.debug.assert(surfs.len == swapchains.len and surfs.len == img_indices.len and surfs.len == signal_sems.len);
+    var outcome: PresentOutcome = .{};
+    if (surfs.len == 0) return outcome;
+
+    const present_fn = dev.disp.vkQueuePresentKHR orelse {
+        for (surfs) |surf| surf.abandonAfterFailedPresent();
+        outcome.err = error.Unsupported;
+        return outcome;
+    };
+
+    for (surfs, 0..) |surf, i| {
+        const pi = vk.PresentInfoKHR{
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = @ptrCast(&signal_sems[i]),
+            .swapchainCount = 1,
+            .pSwapchains = @ptrCast(&swapchains[i]),
+            .pImageIndices = @ptrCast(&img_indices[i]),
+            .pResults = null,
+        };
+        const r = present_fn(dev.graphics_queue, &pi);
+        switch (r) {
+            .success => {
+                surf.acquired_index = null;
+                surf.drawn = false;
+                surf.cleared = false;
+                outcome.presented += 1;
+            },
+            .suboptimal_khr => {
+                surf.acquired_index = null;
+                surf.drawn = false;
+                surf.cleared = false;
+                surf.suboptimal = true;
+                outcome.presented += 1;
+            },
+            .error_out_of_date_khr => {
+                surf.acquired_index = null;
+                surf.drawn = false;
+                surf.cleared = false;
+                surf.needs_recreate = true;
+            },
+            .error_surface_lost_khr => {
+                surf.acquired_index = null;
+                surf.drawn = false;
+                surf.cleared = false;
+                surf.needs_recreate = true;
+                var scratch_diag = Diag.none();
+                const target_diag = if (outcome.err == null) diag else &scratch_diag;
+                if (loader_mod.check(r, target_diag, "vkQueuePresentKHR")) |_| {} else |err| {
+                    if (outcome.err == null) outcome.err = err;
+                }
+            },
+            .error_device_lost => {
+                outcome.device_lost = true;
+                for (surfs[i..]) |rem| rem.abandonAfterFailedPresent();
+                if (loader_mod.check(r, diag, "vkQueuePresentKHR")) |_| {} else |err| {
+                    outcome.err = err;
+                }
+                break;
+            },
+            else => {
+                // Includes VK_ERROR_OUT_OF_HOST_MEMORY / VK_ERROR_OUT_OF_DEVICE_MEMORY and
+                // other non-queued errors: only this surface's semaphore/image state is unknown,
+                // so abandon it and continue presenting the remaining surfaces.
+                surf.abandonAfterFailedPresent();
+                var scratch_diag = Diag.none();
+                const target_diag = if (outcome.err == null) diag else &scratch_diag;
+                if (loader_mod.check(r, target_diag, "vkQueuePresentKHR")) |_| {} else |err| {
+                    if (outcome.err == null) outcome.err = err;
+                }
+            },
+        }
+    }
+    return outcome;
+}
 
 fn pickPresentMode(
     gpa: Allocator,

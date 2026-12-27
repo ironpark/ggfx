@@ -190,6 +190,25 @@ const required_a8_features: vk.Flags =
     vk.FormatFeature.transfer_src_bit |
     vk.FormatFeature.transfer_dst_bit;
 
+/// Computes `max_image_size` bounded by 2D texture, framebuffer, and viewport limits
+/// (capped at 16384; falls back to 4096 only when every reported limit is 0).
+pub fn computeMaxImageSize(limits: *const vk.PhysicalDeviceLimits) u32 {
+    const candidates = [_]u32{
+        limits.maxImageDimension2D,
+        limits.maxFramebufferWidth,
+        limits.maxFramebufferHeight,
+        limits.maxViewportDimensions[0],
+        limits.maxViewportDimensions[1],
+    };
+    var min_nonzero: u32 = 0;
+    for (candidates) |val| {
+        if (val == 0) continue;
+        min_nonzero = if (min_nonzero == 0) val else @min(min_nonzero, val);
+    }
+    if (min_nonzero == 0) return 4096;
+    return @min(min_nonzero, 16384);
+}
+
 fn scoreDeviceType(dev_type: vk.PhysicalDeviceType, low_power: bool) u32 {
     if (low_power) {
         return switch (dev_type) {
@@ -553,8 +572,7 @@ pub const Device = struct {
             }
         }
 
-        const raw_max = best_props.limits.maxImageDimension2D;
-        const max_image_size: u32 = if (raw_max == 0) 4096 else @min(raw_max, 16384);
+        const max_image_size: u32 = computeMaxImageSize(&best_props.limits);
         const frames_in_flight: u32 = if (opts.frames_in_flight == 3) 3 else 2;
 
         // Populate DriverCaps (note: NO FLIPS_Y for Vulkan!).

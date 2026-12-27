@@ -27,9 +27,15 @@ pub const DescriptorKey = struct {
     views: [abi.max_src_images]vk.ImageView,
 };
 
+pub const PoolEntry = struct {
+    pool: vk.DescriptorPool,
+    used: u32 = 0,
+    cap: u32,
+};
+
 /// Per-frame growing descriptor pool with within-frame DescriptorKey -> DescriptorSet cache.
 pub const DescriptorPoolRing = struct {
-    pools: std.ArrayList(vk.DescriptorPool) = .empty,
+    pools: std.ArrayList(PoolEntry) = .empty,
     active_idx: usize = 0,
     next_max_sets: u32 = 256,
     cache: std.AutoHashMapUnmanaged(DescriptorKey, vk.DescriptorSet) = .empty,
@@ -135,17 +141,34 @@ pub const DescriptorPoolRing = struct {
         }
 
         while (true) {
-            const pool = self.pools.items[self.active_idx];
+            // Track fixed-size pool capacity proactively so Vulkan 1.0 drivers (which lack
+            // VK_ERROR_OUT_OF_POOL_MEMORY without VK_KHR_maintenance1) grow pools cleanly
+            // instead of failing with VK_ERROR_OUT_OF_DEVICE_MEMORY.
+            while (self.pools.items[self.active_idx].used >= self.pools.items[self.active_idx].cap) {
+                if (self.active_idx + 1 < self.pools.items.len) {
+                    self.active_idx += 1;
+                } else {
+                    try self.addPool(gpa, dev, diag);
+                    self.active_idx = self.pools.items.len - 1;
+                    break;
+                }
+            }
+
+            const entry = &self.pools.items[self.active_idx];
             const ai = vk.DescriptorSetAllocateInfo{
-                .descriptorPool = pool,
+                .descriptorPool = entry.pool,
                 .descriptorSetCount = 1,
                 .pSetLayouts = @ptrCast(&set_layout),
             };
             var set: vk.DescriptorSet = .null_handle;
             const res = dev.disp.vkAllocateDescriptorSets(dev.handle, &ai, @ptrCast(&set));
-            if (res == .success) return set;
+            if (res == .success) {
+                entry.used += 1;
+                return set;
+            }
 
             if (res == .error_out_of_pool_memory or res == .error_fragmented_pool) {
+                entry.used = entry.cap;
                 if (self.active_idx + 1 < self.pools.items.len) {
                     self.active_idx += 1;
                 } else {
@@ -178,13 +201,38 @@ pub const DescriptorPoolRing = struct {
         );
         errdefer dev.disp.vkDestroyDescriptorPool(dev.handle, pool, null);
 
-        self.pools.append(gpa, pool) catch return error.OutOfMemory;
+        self.pools.append(gpa, .{
+            .pool = pool,
+            .used = 0,
+            .cap = max_sets,
+        }) catch return error.OutOfMemory;
         self.next_max_sets = @min(max_sets * 2, 8192);
     }
 
     pub fn reset(self: *DescriptorPoolRing, dev: *const device_mod.Device) void {
-        for (self.pools.items) |pool| {
-            _ = dev.disp.vkResetDescriptorPool(dev.handle, pool, 0);
+        for (self.pools.items) |*entry| {
+            _ = dev.disp.vkResetDescriptorPool(dev.handle, entry.pool, 0);
+            entry.used = 0;
+        }
+        self.active_idx = 0;
+        self.cache.clearRetainingCapacity();
+    }
+
+    /// Resets the primary descriptor pool, destroys excess overflow pools `pools[1..]`, and
+    /// restores `next_max_sets` so temporary spikes are reclaimed during idle `trim()`.
+    pub fn trim(self: *DescriptorPoolRing, dev: *const device_mod.Device) void {
+        if (self.pools.items.len > 0) {
+            _ = dev.disp.vkResetDescriptorPool(dev.handle, self.pools.items[0].pool, 0);
+            self.pools.items[0].used = 0;
+            for (self.pools.items[1..]) |entry| {
+                if (entry.pool != .null_handle) {
+                    dev.disp.vkDestroyDescriptorPool(dev.handle, entry.pool, null);
+                }
+            }
+            self.pools.shrinkRetainingCapacity(1);
+            self.next_max_sets = @min(self.pools.items[0].cap * 2, 8192);
+        } else {
+            self.next_max_sets = 256;
         }
         self.active_idx = 0;
         self.cache.clearRetainingCapacity();
@@ -218,9 +266,9 @@ pub const DescriptorPoolRing = struct {
     }
 
     pub fn deinit(self: *DescriptorPoolRing, gpa: Allocator, dev: *const device_mod.Device) void {
-        for (self.pools.items) |pool| {
-            if (pool != .null_handle) {
-                dev.disp.vkDestroyDescriptorPool(dev.handle, pool, null);
+        for (self.pools.items) |entry| {
+            if (entry.pool != .null_handle) {
+                dev.disp.vkDestroyDescriptorPool(dev.handle, entry.pool, null);
             }
         }
         self.pools.deinit(gpa);
@@ -327,13 +375,15 @@ pub const DescriptorManager = struct {
 
         var img_req: vk.MemoryRequirements = undefined;
         dev.disp.vkGetImageMemoryRequirements(dev.handle, dummy_image, &img_req);
+        // Dedicated allocation: avoids permanently pinning an entire 64 MiB DEVICE_LOCAL
+        // suballocation block for this persistent 1x1 dummy texture.
         const dummy_alloc = try mem.alloc(
             img_req,
             vk.MemoryProperty.device_local_bit,
             0,
             false,
             false,
-            false,
+            true,
             diag,
         );
         errdefer mem.free(dummy_alloc);

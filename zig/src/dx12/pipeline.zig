@@ -6,6 +6,7 @@ const win32 = @import("win32.zig");
 const d3d12 = @import("d3d12.zig");
 const dxgi = @import("dxgi.zig");
 const d3dcompiler = @import("d3dcompiler.zig");
+const policy = @import("policy.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = errors.Error;
@@ -73,45 +74,11 @@ pub const OwnedBytecode = union(enum) {
     }
 };
 
-pub const PsoKey = struct {
-    rtv_format: dxgi.DXGI_FORMAT,
-    src_rgb: u8,
-    src_a: u8,
-    dst_rgb: u8,
-    dst_a: u8,
-    op_rgb: u8,
-    op_a: u8,
-    has_depth: bool,
-    depth_func: u8,
-    depth_write: bool,
-    cull_mode: u8,
-
-    pub fn init(
-        blend: abi.Blend,
-        rtv_format: dxgi.DXGI_FORMAT,
-        has_depth: bool,
-        render_state: abi.RenderState,
-    ) PsoKey {
-        const eff_depth_func: u8 = if (has_depth) render_state.depth_func else @backingInt(abi.DepthFunc.none);
-        const eff_depth_write: bool = has_depth and (render_state.depth_write != 0);
-        return .{
-            .rtv_format = rtv_format,
-            .src_rgb = blend.src_rgb,
-            .src_a = blend.src_a,
-            .dst_rgb = blend.dst_rgb,
-            .dst_a = blend.dst_a,
-            .op_rgb = blend.op_rgb,
-            .op_a = blend.op_a,
-            .has_depth = has_depth,
-            .depth_func = eff_depth_func,
-            .depth_write = eff_depth_write,
-            .cull_mode = render_state.cull_mode,
-        };
-    }
-};
+pub const PsoKey = policy.PsoKey;
 
 pub const Shader = struct {
     texture_count: u32,
+    user_uniform_dwords: u32 = 0,
     user_cb_size: u32,
     flags: u32,
     /// For 2D shaders, borrowed from PipelineCache.vs_cache; for 3D shaders (`abi.shader_is_3d`),
@@ -119,7 +86,7 @@ pub const Shader = struct {
     vs_bytecode: []const u8,
     owned_vs: ?OwnedBytecode = null,
     ps_bytecode: OwnedBytecode,
-    psos: std.AutoHashMapUnmanaged(PsoKey, *d3d12.ID3D12PipelineState) = .empty,
+    psos: std.AutoHashMapUnmanaged(u64, *d3d12.ID3D12PipelineState) = .empty,
 
     pub inline fn is3D(self: *const Shader) bool {
         return (self.flags & abi.shader_is_3d) != 0;
@@ -254,6 +221,13 @@ pub const PipelineCache = struct {
             diag.print("directx: shader texture_count {d} > {d}", .{ desc.texture_count, abi.max_src_images });
             return error.InvalidArgument;
         }
+        const user_cb_size = policy.validateUserUniformDwords(desc.user_uniform_dwords) catch {
+            diag.print("directx: shader user_uniform_dwords {d} > {d}", .{
+                desc.user_uniform_dwords,
+                abi.max_user_uniform_dwords,
+            });
+            return error.InvalidArgument;
+        };
         if (desc.vertex.code == null or desc.vertex.code_len == 0) {
             diag.set("directx: vertex shader code is empty");
             return error.InvalidArgument;
@@ -325,12 +299,9 @@ pub const PipelineCache = struct {
         };
         errdefer ps_bytecode.deinit(gpa);
 
-        // Align user CB size up to 16 bytes (consistent with Go shader_windows.go).
-        const raw_user_bytes = std.math.mul(u32, desc.user_uniform_dwords, 4) catch return error.InvalidArgument;
-        const user_cb_size = if (raw_user_bytes == 0) 0 else ((raw_user_bytes + 15) & ~@as(u32, 15));
-
         return .{
             .texture_count = desc.texture_count,
+            .user_uniform_dwords = desc.user_uniform_dwords,
             .user_cb_size = user_cb_size,
             .flags = desc.flags,
             .vs_bytecode = vs_bytecode,
@@ -339,20 +310,17 @@ pub const PipelineCache = struct {
         };
     }
 
-    pub fn getOrCreatePso(
+    pub fn getOrCreatePsoByKey(
         self: *PipelineCache,
         gpa: Allocator,
         device: *d3d12.ID3D12Device,
         shader: *Shader,
-        blend: abi.Blend,
-        rtv_format: dxgi.DXGI_FORMAT,
-        has_depth: bool,
-        render_state: abi.RenderState,
+        key: PsoKey,
         live_pipelines: *u64,
         diag: *Diag,
     ) Error!*d3d12.ID3D12PipelineState {
-        const key = PsoKey.init(blend, rtv_format, has_depth, render_state);
-        if (shader.psos.get(key)) |existing| {
+        const raw_key = key.asU64();
+        if (shader.psos.get(raw_key)) |existing| {
             return existing;
         }
 
@@ -372,12 +340,31 @@ pub const PipelineCache = struct {
             return win32.hrToError(hr);
         }
         const created = pso.?;
-        shader.psos.put(gpa, key, created) catch {
+        shader.psos.put(gpa, raw_key, created) catch {
             _ = created.release();
             return error.OutOfMemory;
         };
         live_pipelines.* += 1;
         return created;
+    }
+
+    pub fn getOrCreatePso(
+        self: *PipelineCache,
+        gpa: Allocator,
+        device: *d3d12.ID3D12Device,
+        shader: *Shader,
+        blend: abi.Blend,
+        rtv_format: dxgi.DXGI_FORMAT,
+        has_depth: bool,
+        render_state: abi.RenderState,
+        live_pipelines: *u64,
+        diag: *Diag,
+    ) Error!*d3d12.ID3D12PipelineState {
+        const key = PsoKey.init(blend, rtv_format, has_depth, render_state) catch |err| {
+            diag.set("directx: invalid blend or render state");
+            return err;
+        };
+        return self.getOrCreatePsoByKey(gpa, device, shader, key, live_pipelines, diag);
     }
 };
 
@@ -465,7 +452,7 @@ pub fn buildPsoDesc(
         .Flags = d3d12.D3D12_PIPELINE_STATE_FLAG_NONE,
     };
     pso_desc.BlendState.RenderTarget[0] = .{
-        .BlendEnable = 1,
+        .BlendEnable = if (key.isOpaqueBlendCopy()) 0 else 1,
         .LogicOpEnable = 0,
         .SrcBlend = src_rgb,
         .DestBlend = dst_rgb,
@@ -555,7 +542,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     const dummy_ps = "ps";
 
     // 2D without depth: depth disabled, CCW off, depth clip off, DSVFormat UNKNOWN.
-    const k2d = PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, false, .{
+    const k2d = try PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, false, .{
         .depth_func = @backingInt(abi.DepthFunc.less),
         .depth_write = 1,
         .cull_mode = @backingInt(abi.CullMode.none),
@@ -564,6 +551,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(@as(u8, @backingInt(abi.DepthFunc.none)), k2d.depth_func);
     try std.testing.expect(!k2d.depth_write);
     const d2d = try buildPsoDesc(null, dummy_vs, dummy_ps, false, k2d, &diag);
+    try std.testing.expectEqual(@as(win32.BOOL, 1), d2d.BlendState.RenderTarget[0].BlendEnable);
     try std.testing.expectEqual(@as(win32.BOOL, 0), d2d.DepthStencilState.DepthEnable);
     try std.testing.expectEqual(d3d12.D3D12_DEPTH_WRITE_MASK_ZERO, d2d.DepthStencilState.DepthWriteMask);
     try std.testing.expectEqual(d3d12.D3D12_COMPARISON_FUNC_ALWAYS, d2d.DepthStencilState.DepthFunc);
@@ -573,7 +561,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(dxgi.DXGI_FORMAT_UNKNOWN, d2d.DSVFormat);
 
     // 3D with depth + DepthLess + DepthWrite + CullBack.
-    const k3d = PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
+    const k3d = try PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
         .depth_func = @backingInt(abi.DepthFunc.less),
         .depth_write = 1,
         .cull_mode = @backingInt(abi.CullMode.back),
@@ -588,7 +576,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(dxgi.DXGI_FORMAT_D32_FLOAT, d3d.DSVFormat);
 
     // 3D without depth + CullFront still sets FrontCounterClockwise=1 and DepthClipEnable=1.
-    const k3d_nodepth = PsoKey.init(blend, dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, false, .{
+    const k3d_nodepth = try PsoKey.init(blend, dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, false, .{
         .depth_func = @backingInt(abi.DepthFunc.none),
         .depth_write = 0,
         .cull_mode = @backingInt(abi.CullMode.front),
@@ -601,7 +589,7 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(dxgi.DXGI_FORMAT_UNKNOWN, d3d_nd.DSVFormat);
 
     // DepthWrite=1 with DepthFunc=none on depth target enables depth with ALWAYS func.
-    const k_write_only = PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
+    const k_write_only = try PsoKey.init(blend, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, true, .{
         .depth_func = @backingInt(abi.DepthFunc.none),
         .depth_write = 1,
         .cull_mode = @backingInt(abi.CullMode.none),
@@ -612,6 +600,12 @@ test "PsoKey and buildPsoDesc match Go DX12 3D/Depth/Cull conventions" {
     try std.testing.expectEqual(d3d12.D3D12_COMPARISON_FUNC_ALWAYS, d_wo.DepthStencilState.DepthFunc);
     try std.testing.expectEqual(@as(win32.BOOL, 1), d_wo.RasterizerState.DepthClipEnable);
     try std.testing.expectEqual(@as(win32.BOOL, 0), d_wo.RasterizerState.FrontCounterClockwise);
+
+    // O6: Opaque BlendCopy disables ROP blending (BlendEnable = 0).
+    const blend_copy = abi.Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 };
+    const k_copy = try PsoKey.init(blend_copy, dxgi.DXGI_FORMAT_R8G8B8A8_UNORM, false, .{});
+    const d_copy = try buildPsoDesc(null, dummy_vs, dummy_ps, false, k_copy, &diag);
+    try std.testing.expectEqual(@as(win32.BOOL, 0), d_copy.BlendState.RenderTarget[0].BlendEnable);
 
     // Verify all DepthFunc & CullMode mappings.
     try std.testing.expectEqual(d3d12.D3D12_COMPARISON_FUNC_LESS_EQUAL, try depthFuncToD3D12(@backingInt(abi.DepthFunc.less_equal), &diag));
@@ -639,4 +633,36 @@ test "3D Shader owns and releases compiled VS bytecode on deinit" {
     try std.testing.expect(sh.is3D());
     sh.deinit(gpa, &live_pipelines);
     try std.testing.expect(sh.owned_vs == null);
+}
+
+test "B3: PipelineCache.compileShader rejects overflowing user_uniform_dwords before touching compiler" {
+    const gpa = std.testing.allocator;
+    const fake_rs: *d3d12.ID3D12RootSignature = @ptrFromInt(0x1000);
+    var cache = PipelineCache{
+        .root_signature = fake_rs,
+        .allow_dxil = false,
+    };
+    const fake_compiler: d3dcompiler.CompilerLib = undefined;
+    var diag_buf: [128]u8 = undefined;
+    var diag = Diag.init(&diag_buf, diag_buf.len);
+    const dummy = "code";
+
+    for ([_]u32{
+        abi.max_user_uniform_dwords + 1,
+        0x3FFF_FFC1,
+        0x3FFF_FFFD,
+        0x3FFF_FFFF,
+    }) |bad_dwords| {
+        const desc = abi.ShaderDesc{
+            .struct_size = @sizeOf(abi.ShaderDesc),
+            .format = @backingInt(abi.ShaderFormat.dxbc),
+            .texture_count = 1,
+            .user_uniform_dwords = bad_dwords,
+            .flags = 0,
+            .reserved = 0,
+            .vertex = .{ .code = dummy.ptr, .code_len = dummy.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+            .fragment = .{ .code = dummy.ptr, .code_len = dummy.len, .entry = "main", .entry_len = 4, .reserved = 0 },
+        };
+        try std.testing.expectError(error.InvalidArgument, cache.compileShader(gpa, &fake_compiler, &desc, &diag));
+    }
 }

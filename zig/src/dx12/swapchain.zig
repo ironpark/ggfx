@@ -9,6 +9,7 @@ const dxgi = @import("dxgi.zig");
 const d3d12 = @import("d3d12.zig");
 const dcomp = @import("dcomp.zig");
 const descriptors = @import("descriptors.zig");
+const policy = @import("policy.zig");
 
 const Allocator = std.mem.Allocator;
 const Error = errors.Error;
@@ -16,6 +17,9 @@ const Diag = errors.Diag;
 const max_buffers = descriptors.max_frames_in_flight;
 
 pub const dcomp_buffer_align: u32 = 1024;
+/// Flip-discard swap effect for all D3D12 swapchains (`O6`): the driver advertises
+/// `cap_needs_clearing_screen`, returns `false` from `surfaceKept()`, and ignores damage rects.
+pub const swap_effect: dxgi.DXGI_SWAP_EFFECT = dxgi.DXGI_SWAP_EFFECT_FLIP_DISCARD;
 
 pub inline fn alignSwapChainBufferSize(size: u32) u32 {
     return ((size + dcomp_buffer_align - 1) / dcomp_buffer_align) * dcomp_buffer_align;
@@ -420,7 +424,7 @@ pub fn probeDirectComposition(
         .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
         .BufferCount = buffer_count,
         .Scaling = dxgi.DXGI_SCALING_STRETCH,
-        .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+        .SwapEffect = swap_effect,
         .AlphaMode = dxgi.DXGI_ALPHA_MODE_IGNORE,
         .Flags = if (allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0,
     };
@@ -511,7 +515,7 @@ pub const SwapChain = struct {
                 .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 .BufferCount = buffer_count,
                 .Scaling = dxgi.DXGI_SCALING_STRETCH,
-                .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                .SwapEffect = swap_effect,
                 .AlphaMode = alphaModeForOpaque(is_opaque),
                 .Flags = sc_flags,
             };
@@ -530,7 +534,7 @@ pub const SwapChain = struct {
                 .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 .BufferCount = buffer_count,
                 .Scaling = dxgi.DXGI_SCALING_STRETCH,
-                .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                .SwapEffect = swap_effect,
                 .AlphaMode = dxgi.DXGI_ALPHA_MODE_UNSPECIFIED,
                 .Flags = sc_flags,
             };
@@ -690,7 +694,7 @@ pub const SwapChain = struct {
             .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
             .BufferCount = self.buffer_count,
             .Scaling = dxgi.DXGI_SCALING_STRETCH,
-            .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            .SwapEffect = swap_effect,
             .AlphaMode = alphaModeForOpaque(is_opaque),
             .Flags = if (self.allow_tearing) dxgi.DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING else 0,
         };
@@ -930,33 +934,44 @@ pub const SwapChain = struct {
             diag.set("directx: IDXGISwapChain::Present called without valid back buffers");
             return error.SurfaceLost;
         }
-        var sync_interval: u32 = 0;
-        var flags: u32 = 0;
-        if (self.occluded) {
-            flags |= dxgi.DXGI_PRESENT_TEST;
-        } else if (wait_for_vsync) {
-            sync_interval = 1;
-        }
+        const Driver = struct {
+            sc: *SwapChain,
+            diag: *Diag,
 
-        const is_test = self.occluded;
-        const hr = self.swapchain.present(sync_interval, flags);
-        // Re-read the back buffer index after every Present, whatever it returned: a flip-model
-        // swap chain may have rotated its buffers even when Present reports occlusion or failure,
-        // and a stale index would make the next frame record into (and track the state of) the
-        // wrong buffer. GetCurrentBackBufferIndex is a plain query valid on any live swap chain.
-        self.back_buffer_index = self.swapchain.getCurrentBackBufferIndex();
-        if (win32.failed(hr)) {
-            diag.print("directx: IDXGISwapChain::Present failed (0x{x:0>8})", .{win32.hrHex(hr)});
-            return win32.hrToError(hr);
-        }
-        // A test puts no frame into the swapchain.
-        self.attach_ready = self.attach_pending and !is_test;
-        if (hr == win32.DXGI_STATUS_OCCLUDED) {
-            self.occluded = true;
-            return false;
-        }
-        self.occluded = false;
-        return true;
+            fn presentCall(d: @This(), sync_interval: u32, flags: u32) Error!policy.PresentStatus {
+                const hr = d.sc.swapchain.present(sync_interval, flags);
+                // Re-read the back buffer index after every Present, whatever it returned: a flip-model
+                // swap chain may have rotated its buffers even when Present reports occlusion or failure,
+                // and a stale index would make the next frame record into (and track the state of) the
+                // wrong buffer. GetCurrentBackBufferIndex is a plain query valid on any live swap chain.
+                d.sc.back_buffer_index = d.sc.swapchain.getCurrentBackBufferIndex();
+                if (win32.failed(hr)) {
+                    d.diag.print("directx: IDXGISwapChain::Present failed (0x{x:0>8})", .{win32.hrHex(hr)});
+                    return win32.hrToError(hr);
+                }
+                return if (hr == win32.DXGI_STATUS_OCCLUDED) .occluded else .visible;
+            }
+
+            pub fn presentTest(d: @This()) Error!policy.PresentStatus {
+                return d.presentCall(0, dxgi.DXGI_PRESENT_TEST);
+            }
+
+            pub fn presentReal(d: @This(), sync_interval: u32) Error!policy.PresentStatus {
+                return d.presentCall(sync_interval, 0);
+            }
+        };
+        return policy.executePresent(
+            &self.occluded,
+            self.attach_pending,
+            &self.attach_ready,
+            wait_for_vsync,
+            Driver{ .sc = self, .diag = diag },
+        );
+    }
+
+    /// Reports whether this swapchain's back buffers can still serve a screen image of `width x height`.
+    pub inline fn isCompatibleWithSize(self: *const SwapChain, width: u32, height: u32) bool {
+        return !policy.swapChainIncompatibleWithSize(self.is_dcomp, self.buffer_width, self.buffer_height, width, height);
     }
 
     /// Latches a non-device-lost Present failure on this swap chain: its back buffers are no longer
@@ -1123,6 +1138,8 @@ const FakeComposition = struct {
     var chains: [4]dxgi.IDXGISwapChain3 = undefined;
     var releases: [4]u32 = undefined;
     var present_hr: win32.HRESULT = win32.S_OK;
+    var test_present_hr: ?win32.HRESULT = null;
+    var last_sync_interval: win32.UINT = 0;
     var commit_hr: win32.HRESULT = win32.S_OK;
 
     var chain_vtbl: dxgi.IDXGISwapChain3.Vtbl = undefined;
@@ -1151,10 +1168,11 @@ const FakeComposition = struct {
         return 0;
     }
 
-    fn present(sc: *dxgi.IDXGISwapChain3, _: win32.UINT, flags: win32.UINT) callconv(.winapi) win32.HRESULT {
+    fn present(sc: *dxgi.IDXGISwapChain3, sync_interval: win32.UINT, flags: win32.UINT) callconv(.winapi) win32.HRESULT {
         const is_test = flags & dxgi.DXGI_PRESENT_TEST != 0;
+        if (!is_test) last_sync_interval = sync_interval;
         record(if (is_test) ([_][]const u8{ "test 0", "test 1", "test 2", "test 3" })[indexOf(sc)] else ([_][]const u8{ "present 0", "present 1", "present 2", "present 3" })[indexOf(sc)]);
-        return present_hr;
+        return if (is_test) (test_present_hr orelse present_hr) else present_hr;
     }
 
     fn currentIndex(_: *dxgi.IDXGISwapChain3) callconv(.winapi) win32.UINT {
@@ -1234,6 +1252,8 @@ const FakeComposition = struct {
         event_count = 0;
         releases = @splat(0);
         present_hr = win32.S_OK;
+        test_present_hr = null;
+        last_sync_interval = 0;
         commit_hr = win32.S_OK;
         chain_vtbl.Release = release;
         chain_vtbl.Present = present;
@@ -1588,4 +1608,69 @@ test "SwapChain resize is committed after the Present" {
     try f.frame(&sc, &tree);
     try f.frame(&sc, &tree);
     try f.expectEvents(&.{ "present 0", "commit", "present 0" });
+}
+
+test "B2: SwapChain.present presents recovery frame immediately after DXGI_PRESENT_TEST un-occlusion" {
+    const f = FakeComposition;
+    var tree = f.tree();
+    var sc = f.swapChain();
+    var diag = Diag.none();
+
+    // First present binds the swapchain and transitions to occluded.
+    f.present_hr = win32.DXGI_STATUS_OCCLUDED;
+    try f.frame(&sc, &tree);
+    try std.testing.expect(sc.occluded);
+    try f.expectEvents(&.{ "present 0", "content 0", "commit" });
+
+    // While still occluded, only DXGI_PRESENT_TEST runs.
+    try std.testing.expect(!try sc.present(true, &diag));
+    try std.testing.expect(sc.occluded);
+    try f.expectEvents(&.{"test 0"});
+
+    // On un-occlusion, DXGI_PRESENT_TEST returns S_OK and present() immediately issues
+    // the real Present(1, 0) so the recovery frame is not swallowed.
+    f.present_hr = win32.S_OK;
+    try std.testing.expect(try sc.present(true, &diag));
+    try std.testing.expect(!sc.occluded);
+    try std.testing.expectEqual(@as(win32.UINT, 1), f.last_sync_interval);
+    try f.expectEvents(&.{ "test 0", "present 0" });
+
+    // If the real Present races back to occluded after DXGI_PRESENT_TEST succeeded,
+    // occluded is latched again and false is returned.
+    sc.occluded = true;
+    f.test_present_hr = win32.S_OK;
+    f.present_hr = win32.DXGI_STATUS_OCCLUDED;
+    try std.testing.expect(!try sc.present(false, &diag));
+    try std.testing.expect(sc.occluded);
+    try std.testing.expectEqual(@as(win32.UINT, 0), f.last_sync_interval);
+    try f.expectEvents(&.{ "test 0", "present 0" });
+}
+
+test "B4: SwapChain.isCompatibleWithSize distinguishes HWND exact size from DComp high-water mark" {
+    var dummy_sc: dxgi.IDXGISwapChain3 = undefined;
+    var dummy_heap: d3d12.ID3D12DescriptorHeap = undefined;
+
+    var sc = SwapChain{
+        .swapchain = &dummy_sc,
+        .is_dcomp = false,
+        .rtv_heap = &dummy_heap,
+        .rtv_start = .{ .ptr = 0 },
+        .rtv_stride = 32,
+        .buffer_count = 2,
+        .buffer_width = 1280,
+        .buffer_height = 720,
+        .allow_tearing = false,
+        .buffers_valid = true,
+    };
+    try std.testing.expect(sc.isCompatibleWithSize(1280, 720));
+    try std.testing.expect(!sc.isCompatibleWithSize(800, 600));
+
+    sc.is_dcomp = true;
+    try std.testing.expect(sc.isCompatibleWithSize(800, 600));
+    try std.testing.expect(!sc.isCompatibleWithSize(1281, 720));
+    try std.testing.expect(!sc.isCompatibleWithSize(800, 721));
+}
+
+test "O6: swapchain uses DXGI_SWAP_EFFECT_FLIP_DISCARD" {
+    try std.testing.expectEqual(dxgi.DXGI_SWAP_EFFECT_FLIP_DISCARD, swap_effect);
 }
