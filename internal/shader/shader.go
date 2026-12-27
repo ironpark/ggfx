@@ -112,6 +112,11 @@ type Uniform struct {
 	Name  string
 	Slots []int
 	Kinds []ir.ScalarKind
+
+	// Precomputed layout properties used by PutUniformSlice to avoid per-element dispatch.
+	contiguous    bool
+	hasSingleKind bool
+	singleKind    ir.ScalarKind
 }
 
 // Program is a compiled shader.
@@ -165,6 +170,9 @@ type Program struct {
 
 	descOnce sync.Once
 	desc     graphicsdriver.ShaderDescriptor
+
+	vertexStages   stageCache
+	fragmentStages stageCache
 }
 
 // CompileUser compiles a WGSL fragment shader with graphics.ShaderSrcImageCount source textures.
@@ -231,6 +239,9 @@ func compile(src []byte, textureCount int, is3D bool, lim compileLimits) (*Progr
 			return nil, fmt.Errorf("shader: validation failed: %s", strings.Join(msgs, "; "))
 		}
 		return nil, fmt.Errorf("shader: validation failed: %w", err)
+	}
+	if len(module.Overrides) > 0 {
+		return nil, errors.New("shader: override declarations are not supported")
 	}
 
 	var hasVertex, hasFragment bool
@@ -405,10 +416,11 @@ func (p *Program) reflectUniforms(lim compileLimits) error {
 		maxElements: lim.maxUserUniformDwords,
 		uniformOnly: true,
 	}
-	size, scalars, _, err := checker.measure(user.Type, 0)
+	rootMetrics, err := checker.measure(user.Type, 0)
 	if err != nil {
 		return err
 	}
+	size, scalars := rootMetrics.size, rootMetrics.scalars
 	if ls := uint64(layouter.Layout(user.Type).Size); ls > size {
 		size = ls
 	}
@@ -429,6 +441,7 @@ func (p *Program) reflectUniforms(lim compileLimits) error {
 				Kinds: make([]ir.ScalarKind, 0, ms),
 			}
 			p.collectSlots(&u, m.Type, int(m.Offset), maxBytes)
+			finalizeUniform(&u)
 			p.Uniforms = append(p.Uniforms, u)
 		}
 		return nil
@@ -439,15 +452,40 @@ func (p *Program) reflectUniforms(lim compileLimits) error {
 		Kinds: make([]ir.ScalarKind, 0, int(scalars)),
 	}
 	p.collectSlots(&u, user.Type, 0, maxBytes)
+	finalizeUniform(&u)
 	p.Uniforms = append(p.Uniforms, u)
 	return nil
 }
 
+func finalizeUniform(u *Uniform) {
+	if len(u.Slots) == 0 {
+		return
+	}
+	u.contiguous = true
+	base := u.Slots[0]
+	for i := 1; i < len(u.Slots); i++ {
+		if u.Slots[i] != base+i {
+			u.contiguous = false
+			break
+		}
+	}
+	u.hasSingleKind = true
+	u.singleKind = u.Kinds[0]
+	for i := 1; i < len(u.Kinds); i++ {
+		if u.Kinds[i] != u.singleKind {
+			u.hasSingleKind = false
+			break
+		}
+	}
+}
+
 type uniformTypeMetrics struct {
-	state   uint8 // 0 = unseen, 1 = visiting, 2 = measured
-	height  uint8
-	size    uint64
-	scalars uint64
+	state       uint8 // 0 = unseen, 1 = visiting, 2 = measured
+	height      uint8
+	size        uint64
+	scalars     uint64
+	std140Align uint64
+	std140Size  uint64
 }
 
 type uniformTypeChecker struct {
@@ -458,45 +496,65 @@ type uniformTypeChecker struct {
 	uniformOnly bool
 }
 
-// measure computes the byte size, leaf element count, and composite nesting height of t using
-// overflow-checked arithmetic, memoized per type handle so checking is O(|Types|) even for
-// exponential struct DAGs or giant fixed-size arrays.
-func (c *uniformTypeChecker) measure(t ir.TypeHandle, depth int) (size, scalars uint64, height uint8, err error) {
+// roundUpChecked rounds val up to the next multiple of align (align > 0).
+// It returns (0, false) if rounding would overflow uint64.
+func roundUpChecked(align, val uint64) (uint64, bool) {
+	rem := val % align
+	if rem == 0 {
+		return val, true
+	}
+	res, carry := bits.Add64(val, align-rem, 0)
+	return res, carry == 0
+}
+
+// measure computes the byte size, leaf element count, composite nesting height, and (when
+// uniformOnly is true) std140 layout metrics of t using overflow-checked arithmetic, memoized per
+// type handle so checking is O(|Types|) even for exponential struct DAGs or giant fixed-size arrays.
+func (c *uniformTypeChecker) measure(t ir.TypeHandle, depth int) (uniformTypeMetrics, error) {
 	if depth > maxUniformTypeDepth {
-		return 0, 0, 0, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
+		return uniformTypeMetrics{}, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
 	}
 	if int(t) >= len(c.types) {
-		return 0, 0, 0, fmt.Errorf("shader: invalid type handle %d", t)
+		return uniformTypeMetrics{}, fmt.Errorf("shader: invalid type handle %d", t)
 	}
 	m := &c.metrics[t]
 	switch m.state {
 	case 1:
-		return 0, 0, 0, errors.New("shader: cyclic type")
+		return uniformTypeMetrics{}, errors.New("shader: cyclic type")
 	case 2:
 		if depth+int(m.height) > maxUniformTypeDepth {
-			return 0, 0, 0, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
 		}
-		return m.size, m.scalars, m.height, nil
+		return *m, nil
 	}
 	m.state = 1
 
+	var size, scalars, std140Align, std140Size uint64
+	var height uint8
 	switch inner := c.types[t].Inner.(type) {
 	case ir.ScalarType:
 		if c.uniformOnly && inner.Width != 4 {
-			return 0, 0, 0, fmt.Errorf("shader: unsupported scalar width %d in uniform block", inner.Width)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: unsupported scalar width %d in uniform block", inner.Width)
 		}
 		w := max(uint64(inner.Width), 1)
 		size, scalars, height = w, 1, 0
+		std140Align, std140Size = w, w
 	case ir.VectorType:
 		if c.uniformOnly && inner.Scalar.Width != 4 {
-			return 0, 0, 0, fmt.Errorf("shader: unsupported vector scalar width %d in uniform block", inner.Scalar.Width)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: unsupported vector scalar width %d in uniform block", inner.Scalar.Width)
 		}
 		w := max(uint64(inner.Scalar.Width), 1)
 		count := uint64(inner.Size)
 		size, scalars, height = w*count, count, 0
+		if inner.Size == ir.Vec2 {
+			std140Align = 2 * w
+		} else {
+			std140Align = 4 * w
+		}
+		std140Size = size
 	case ir.MatrixType:
 		if c.uniformOnly && inner.Scalar.Width != 4 {
-			return 0, 0, 0, fmt.Errorf("shader: unsupported matrix scalar width %d in uniform block", inner.Scalar.Width)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: unsupported matrix scalar width %d in uniform block", inner.Scalar.Width)
 		}
 		w := max(uint64(inner.Scalar.Width), 1)
 		colStride := 2 * w
@@ -505,135 +563,219 @@ func (c *uniformTypeChecker) measure(t ir.TypeHandle, depth int) (size, scalars 
 		}
 		cols, rows := uint64(inner.Columns), uint64(inner.Rows)
 		size, scalars, height = cols*colStride, cols*rows, 0
+		// Naga's GLSL and HLSL writers decompose matCx2 struct members into C vec2 columns
+		// (8-byte aligned, 8*C bytes), matching WGSL/MSL; matCx3 and matCx4 have 16-byte columns.
+		std140Align, std140Size = colStride, size
 	case ir.AtomicType:
 		if c.uniformOnly {
-			return 0, 0, 0, errors.New("shader: atomic type is not allowed in uniform block")
+			return uniformTypeMetrics{}, errors.New("shader: atomic type is not allowed in uniform block")
 		}
 		w := max(uint64(inner.Scalar.Width), 1)
 		size, scalars, height = w, 1, 0
 	case ir.ImageType, ir.SamplerType:
 		if c.uniformOnly {
-			return 0, 0, 0, fmt.Errorf("shader: unsupported type %T in uniform block", inner)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: unsupported type %T in uniform block", inner)
 		}
 		size, scalars, height = 0, 0, 0
 	case ir.PointerType:
 		if c.uniformOnly {
-			return 0, 0, 0, errors.New("shader: pointer type is not allowed in uniform block")
+			return uniformTypeMetrics{}, errors.New("shader: pointer type is not allowed in uniform block")
 		}
 		// Measuring the pointee validates its size and cycle-freeness without charging pointer
 		// indirection against composite struct/array nesting depth.
-		if _, _, _, err := c.measure(inner.Base, depth); err != nil {
-			return 0, 0, 0, err
+		if _, err := c.measure(inner.Base, depth); err != nil {
+			return uniformTypeMetrics{}, err
 		}
 		size, scalars, height = 8, 1, 0
 	case ir.ValuePointerType:
 		if c.uniformOnly {
-			return 0, 0, 0, errors.New("shader: pointer type is not allowed in uniform block")
+			return uniformTypeMetrics{}, errors.New("shader: pointer type is not allowed in uniform block")
 		}
 		size, scalars, height = 8, 1, 0
 	case ir.ArrayType:
 		if inner.Size.Constant == nil {
-			return 0, 0, 0, errors.New("shader: runtime-sized array is not supported")
+			return uniformTypeMetrics{}, errors.New("shader: runtime-sized array is not supported")
 		}
 		n := uint64(*inner.Size.Constant)
 		if n == 0 {
 			if c.uniformOnly {
-				return 0, 0, 0, errors.New("shader: zero-length array is not allowed in uniform block")
+				return uniformTypeMetrics{}, errors.New("shader: zero-length array is not allowed in uniform block")
 			}
 			size, scalars, height = 0, 0, 1
 			break
 		}
-		elemSize, elemScalars, elemHeight, err := c.measure(inner.Base, depth+1)
+		elem, err := c.measure(inner.Base, depth+1)
 		if err != nil {
-			return 0, 0, 0, err
+			return uniformTypeMetrics{}, err
 		}
-		if int(elemHeight)+1 > maxUniformTypeDepth {
-			return 0, 0, 0, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
+		if int(elem.height)+1 > maxUniformTypeDepth {
+			return uniformTypeMetrics{}, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
 		}
 		stride := uint64(inner.Stride)
 		if c.uniformOnly {
-			if stride == 0 || stride < elemSize {
-				return 0, 0, 0, fmt.Errorf("shader: invalid array stride %d for element size %d in uniform block", stride, elemSize)
+			if stride == 0 || stride < elem.size {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: invalid array stride %d for element size %d in uniform block", stride, elem.size)
 			}
-		} else if stride < elemSize {
-			stride = elemSize
+			if stride%16 != 0 {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: array stride %d in uniform block must be a multiple of 16 bytes", stride)
+			}
+			minStride, ok := roundUpChecked(16, elem.std140Size)
+			if !ok || stride != minStride {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: array stride %d in uniform block does not match std140 stride %d", stride, minStride)
+			}
+		} else if stride < elem.size {
+			stride = elem.size
 		}
 		hi, lo := bits.Mul64(n, stride)
 		if hi != 0 || lo > c.maxBytes {
-			return 0, 0, 0, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
 		}
-		sHi, sLo := bits.Mul64(n, elemScalars)
+		sHi, sLo := bits.Mul64(n, elem.scalars)
 		if sHi != 0 || sLo > c.maxElements {
-			return 0, 0, 0, fmt.Errorf("shader: type element count exceeds maximum %d elements", c.maxElements)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: type element count exceeds maximum %d elements", c.maxElements)
 		}
-		size, scalars, height = lo, sLo, elemHeight+1
+		size, scalars, height = lo, sLo, elem.height+1
+		if c.uniformOnly {
+			var ok bool
+			std140Align, ok = roundUpChecked(16, elem.std140Align)
+			if !ok {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+			}
+			std140Size = lo
+		}
 	case ir.StructType:
 		if len(inner.Members) == 0 {
 			if c.uniformOnly {
-				return 0, 0, 0, errors.New("shader: empty struct is not allowed in uniform block")
+				return uniformTypeMetrics{}, errors.New("shader: empty struct is not allowed in uniform block")
 			}
 			size, scalars, height = 0, 0, 1
 			break
 		}
 		var maxEnd, sumSize, totalScalars uint64
 		var maxChildHeight uint8
-		for _, mem := range inner.Members {
-			mSize, mScalars, mHeight, err := c.measure(mem.Type, depth+1)
+		var std140Cursor uint64
+		var maxStd140Align uint64 = 1
+		for i, mem := range inner.Members {
+			child, err := c.measure(mem.Type, depth+1)
 			if err != nil {
-				return 0, 0, 0, err
+				return uniformTypeMetrics{}, err
 			}
-			if mHeight > maxChildHeight {
-				maxChildHeight = mHeight
+			if child.height > maxChildHeight {
+				maxChildHeight = child.height
 			}
-			end, carry := bits.Add64(uint64(mem.Offset), mSize, 0)
+			end, carry := bits.Add64(uint64(mem.Offset), child.size, 0)
 			if carry != 0 || end > c.maxBytes {
-				return 0, 0, 0, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
 			}
-			sumSize, carry = bits.Add64(sumSize, mSize, 0)
+			sumSize, carry = bits.Add64(sumSize, child.size, 0)
 			if carry != 0 || sumSize > c.maxBytes {
-				return 0, 0, 0, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
 			}
-			totalScalars, carry = bits.Add64(totalScalars, mScalars, 0)
+			totalScalars, carry = bits.Add64(totalScalars, child.scalars, 0)
 			if carry != 0 || totalScalars > c.maxElements {
-				return 0, 0, 0, fmt.Errorf("shader: type element count exceeds maximum %d elements", c.maxElements)
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type element count exceeds maximum %d elements", c.maxElements)
 			}
 			if end > maxEnd {
 				maxEnd = end
 			}
+			if c.uniformOnly {
+				// Enforce WGSL §14.4.1 uniform-space rules and cross-backend std140/HLSL parity.
+				switch c.types[mem.Type].Inner.(type) {
+				case ir.StructType:
+					if mem.Offset%16 != 0 {
+						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q at offset %d must be 16-byte aligned", mem.Name, mem.Offset)
+					}
+					// Naga's HLSL writer sizes struct members by inner.Span and emits int _pad /
+					// _end_pad fields when spacing or enclosing Span exceeds offset + inner.Span;
+					// in HLSL cbuffers a nested struct already ends on a 16-byte register
+					// boundary, so a non-16-byte-multiple Span causes _pad / _end_pad to inflate
+					// the enclosing struct in HLSL compared to WGSL/GLSL/MSL/SPIR-V.
+					if child.size%16 != 0 {
+						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q has size %d; must be a multiple of 16 bytes", mem.Name, child.size)
+					}
+					minSpacing, ok := roundUpChecked(16, child.size)
+					if !ok {
+						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q size exceeds maximum size of %d bytes", mem.Name, c.maxBytes)
+					}
+					var nextOffset uint64
+					if i+1 < len(inner.Members) {
+						nextOffset = uint64(inner.Members[i+1].Offset)
+					} else {
+						nextOffset = uint64(inner.Span)
+					}
+					if nextOffset < uint64(mem.Offset) || nextOffset-uint64(mem.Offset) < minSpacing {
+						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q requires at least %d bytes before next member or end of struct", mem.Name, minSpacing)
+					}
+				case ir.ArrayType:
+					if mem.Offset%16 != 0 {
+						return uniformTypeMetrics{}, fmt.Errorf("shader: uniform array member %q at offset %d must be 16-byte aligned", mem.Name, mem.Offset)
+					}
+				}
+				expectedOffset, ok := roundUpChecked(child.std140Align, std140Cursor)
+				if !ok || uint64(mem.Offset) != expectedOffset {
+					return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct member %q has offset %d, want natural std140 offset %d", mem.Name, mem.Offset, expectedOffset)
+				}
+				nextCursor, carry := bits.Add64(expectedOffset, child.std140Size, 0)
+				if carry != 0 {
+					return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+				}
+				std140Cursor = nextCursor
+				if child.std140Align > maxStd140Align {
+					maxStd140Align = child.std140Align
+				}
+			}
 		}
 		if int(maxChildHeight)+1 > maxUniformTypeDepth {
-			return 0, 0, 0, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
+			return uniformTypeMetrics{}, fmt.Errorf("shader: composite type nesting exceeds maximum depth %d", maxUniformTypeDepth)
 		}
 		if sumSize > maxEnd {
 			maxEnd = sumSize
 		}
 		if span := uint64(inner.Span); span > maxEnd {
 			if span > c.maxBytes {
-				return 0, 0, 0, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
 			}
 			maxEnd = span
 		}
+		if c.uniformOnly {
+			var ok bool
+			std140Align, ok = roundUpChecked(16, maxStd140Align)
+			if !ok {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+			}
+			std140Size, ok = roundUpChecked(std140Align, std140Cursor)
+			if !ok {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+			}
+			if uint64(inner.Span) > std140Size {
+				return uniformTypeMetrics{}, fmt.Errorf("shader: uniform struct span %d exceeds natural std140 padded size %d", inner.Span, std140Size)
+			}
+		}
 		size, scalars, height = maxEnd, totalScalars, maxChildHeight+1
 	default:
-		return 0, 0, 0, fmt.Errorf("shader: unsupported type %T", inner)
+		return uniformTypeMetrics{}, fmt.Errorf("shader: unsupported type %T", inner)
 	}
 
 	if size > c.maxBytes {
-		return 0, 0, 0, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
+		return uniformTypeMetrics{}, fmt.Errorf("shader: type size exceeds maximum size of %d bytes", c.maxBytes)
 	}
 	if scalars > c.maxElements {
-		return 0, 0, 0, fmt.Errorf("shader: type element count exceeds maximum %d elements", c.maxElements)
+		return uniformTypeMetrics{}, fmt.Errorf("shader: type element count exceeds maximum %d elements", c.maxElements)
 	}
-	m.state = 2
-	m.height = height
-	m.size = size
-	m.scalars = scalars
-	return size, scalars, height, nil
+	*m = uniformTypeMetrics{
+		state:       2,
+		height:      height,
+		size:        size,
+		scalars:     scalars,
+		std140Align: std140Align,
+		std140Size:  std140Size,
+	}
+	return *m, nil
 }
 
 // validateModuleTypes bounds every constant-sized aggregate in the compacted module (private
-// globals, function locals, arguments, return values, constants, overrides, and zero/composite
-// expressions) against lim.maxAggregateBytes / lim.maxAggregateElements individually and
+// globals, function locals, arguments, return values, constants, and zero/composite expressions)
+// against lim.maxAggregateBytes / lim.maxAggregateElements individually and
 // lim.maxModuleAggregateBytes / lim.maxModuleAggregateElements in total.
 func (p *Program) validateModuleTypes(lim compileLimits) error {
 	checker := uniformTypeChecker{
@@ -645,23 +787,23 @@ func (p *Program) validateModuleTypes(lim compileLimits) error {
 
 	// Bound every reachable type in the compacted type arena individually first.
 	for i := range p.Module.Types {
-		if _, _, _, err := checker.measure(ir.TypeHandle(i), 0); err != nil {
+		if _, err := checker.measure(ir.TypeHandle(i), 0); err != nil {
 			return err
 		}
 	}
 
 	var totalBytes, totalElements uint64
 	account := func(t ir.TypeHandle) error {
-		sz, el, _, err := checker.measure(t, 0)
+		m, err := checker.measure(t, 0)
 		if err != nil {
 			return err
 		}
 		var carry uint64
-		totalBytes, carry = bits.Add64(totalBytes, sz, 0)
+		totalBytes, carry = bits.Add64(totalBytes, m.size, 0)
 		if carry != 0 || totalBytes > lim.maxModuleAggregateBytes {
 			return fmt.Errorf("shader: total module aggregate size exceeds maximum size of %d bytes", lim.maxModuleAggregateBytes)
 		}
-		totalElements, carry = bits.Add64(totalElements, el, 0)
+		totalElements, carry = bits.Add64(totalElements, m.scalars, 0)
 		if carry != 0 || totalElements > lim.maxModuleAggregateElements {
 			return fmt.Errorf("shader: total module aggregate element count exceeds maximum %d elements", lim.maxModuleAggregateElements)
 		}
@@ -694,11 +836,6 @@ func (p *Program) validateModuleTypes(lim compileLimits) error {
 	}
 	for i := range p.Module.Constants {
 		if err := account(p.Module.Constants[i].Type); err != nil {
-			return err
-		}
-	}
-	for i := range p.Module.Overrides {
-		if err := account(p.Module.Overrides[i].Ty); err != nil {
 			return err
 		}
 	}

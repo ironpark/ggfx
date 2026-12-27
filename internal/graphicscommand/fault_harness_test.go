@@ -562,8 +562,16 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 	theCommandQueueManager.peakM.Lock()
 	savedVerticesUse := theCommandQueueManager.verticesUse
 	savedIndicesUse := theCommandQueueManager.indicesUse
+	savedQuadsUse := theCommandQueueManager.quadsUse
+	savedFBVerticesUse := theCommandQueueManager.fbVerticesUse
+	savedFBIndicesUse := theCommandQueueManager.fbIndicesUse
+	savedFBStaticIndicesUse := theCommandQueueManager.fbStaticIndicesUse
 	theCommandQueueManager.verticesUse = recent.Peak{}
 	theCommandQueueManager.indicesUse = recent.Peak{}
+	theCommandQueueManager.quadsUse = recent.Peak{}
+	theCommandQueueManager.fbVerticesUse = recent.Peak{}
+	theCommandQueueManager.fbIndicesUse = recent.Peak{}
+	theCommandQueueManager.fbStaticIndicesUse = recent.Peak{}
 	theCommandQueueManager.peakM.Unlock()
 
 	theCommandQueueManager.pool.m.Lock()
@@ -656,6 +664,10 @@ func newFaultHarness(t *testing.T, async bool) *faultHarness {
 		theCommandQueueManager.peakM.Lock()
 		theCommandQueueManager.verticesUse = savedVerticesUse
 		theCommandQueueManager.indicesUse = savedIndicesUse
+		theCommandQueueManager.quadsUse = savedQuadsUse
+		theCommandQueueManager.fbVerticesUse = savedFBVerticesUse
+		theCommandQueueManager.fbIndicesUse = savedFBIndicesUse
+		theCommandQueueManager.fbStaticIndicesUse = savedFBStaticIndicesUse
 		theCommandQueueManager.peakM.Unlock()
 		theCommandQueueManager.pool.m.Lock()
 		theCommandQueueManager.pool.cache = savedPool

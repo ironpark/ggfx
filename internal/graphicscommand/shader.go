@@ -61,11 +61,20 @@ func (s *Shader) IsFailed() bool {
 	return s.failed.Load()
 }
 
+// internalUniformMask returns the conservative 7-bit bitmask of internal uniform members reachable
+// by s, defaulting to InternalUniformAll when s or its IR is nil.
+func (s *Shader) internalUniformMask() shader.InternalUniformMask {
+	if s == nil || s.ir == nil {
+		return shader.InternalUniformAll
+	}
+	return s.ir.InternalUniformMask()
+}
+
 // readsRegions reports whether the shader reads the destination region and the source regions of
 // the internal uniform block. Draws that differ in a region it does not read have the same
 // uniforms once FilterInternalUniforms has zeroed it. A shader without an IR is taken to read both.
 func (s *Shader) readsRegions() (dst, src bool) {
-	if s.ir == nil {
+	if s == nil || s.ir == nil {
 		return true, true
 	}
 	return s.ir.ReadsDstRegion, s.ir.ReadsSrcRegions

@@ -90,8 +90,8 @@ var positiveCompile2DSeeds = []struct {
 		name: "rich_user_uniform_struct",
 		src: `struct Inner {
 	gain: f32,
-	offset: vec2f,
 	flags: u32,
+	offset: vec2f,
 }
 struct Uniforms {
 	scalar_f: f32,

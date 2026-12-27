@@ -431,8 +431,10 @@ func (c *clearDepthCommand) NeedsSync() bool {
 type writePixelsCommand struct {
 	dst  *Image
 	args []writePixelsCommandArgs
-	// bounds is the union of the regions of args, or more (see appendReplacing).
+	// bounds is the union of the regions of args, or more, and cells is a lazily-allocated
+	// cell occupancy bitmask (see appendReplacing).
 	bounds image.Rectangle
+	cells  writeCells
 }
 
 type writePixelsCommandArgs struct {
@@ -518,6 +520,11 @@ func (p *writePixelsCommandPool) put(c *writePixelsCommand) {
 	c.bounds = image.Rectangle{}
 	clear(c.args)
 	c.args = keepSmall(c.args, maxKeptWrites)
+	if c.args == nil {
+		c.cells.drop()
+	} else {
+		c.cells.reset()
+	}
 	p.pool = append(p.pool, c)
 }
 

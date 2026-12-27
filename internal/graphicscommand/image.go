@@ -58,11 +58,13 @@ type Image struct {
 	// id is an identifier for the image. This is used only when dumping the information.
 	id int
 
-	// bufferedWritePixelsArgs are the writes not enqueued yet, and bufferedBounds the union of their
-	// regions, or more. No write stays buffered past the next flush that gives the GPU work (see
-	// commandQueueManager.detach).
+	// bufferedWritePixelsArgs are the writes not enqueued yet, bufferedBounds the union of their
+	// regions, or more, and bufferedCells a lazily-allocated cell occupancy bitmask for O(1)
+	// disjoint checks once len(bufferedWritePixelsArgs) > writeCellsThreshold. No write stays
+	// buffered past the next flush that gives the GPU work (see commandQueueManager.detach).
 	bufferedWritePixelsArgs []writePixelsCommandArgs
 	bufferedBounds          image.Rectangle
+	bufferedCells           writeCells
 
 	// listedForFlush reports whether the image is in the queue manager's bufferedImages.
 	listedForFlush bool
@@ -182,50 +184,86 @@ func (i *Image) flushBufferedWritePixels() {
 		return
 	}
 
+	w, h := i.InternalSize()
 	if i.canJoinPendingWrite() {
 		c := i.pendingWrite
 		for _, arg := range i.bufferedWritePixelsArgs {
-			c.args = appendReplacing(c.args, &c.bounds, arg)
+			c.args = appendReplacing(c.args, &c.bounds, &c.cells, w, h, arg)
 		}
 	} else {
 		c := theCommandQueueManager.newWritePixelsCommand()
 		c.dst = i
 		c.args = append(c.args, i.bufferedWritePixelsArgs...)
 		c.bounds = i.bufferedBounds
+		if i.bufferedCells.active {
+			// Transfer the populated cell mask in O(1) so subsequent joins avoid rebuilding it.
+			c.cells, i.bufferedCells = i.bufferedCells, c.cells
+			i.bufferedCells.reset()
+		} else {
+			c.cells.reset()
+		}
 		theCommandQueueManager.enqueueCommand(c)
 
 		i.pendingWrite = c
 		i.pendingWriteGeneration = theCommandQueueManager.generation
-		w, h := i.InternalSize()
 		i.touched.reset(w, h)
 	}
 
 	clear(i.bufferedWritePixelsArgs)
 	i.bufferedWritePixelsArgs = keepSmall(i.bufferedWritePixelsArgs, maxKeptWrites)
 	i.bufferedBounds = image.Rectangle{}
+	if i.bufferedWritePixelsArgs == nil {
+		i.bufferedCells.drop()
+	} else {
+		i.bufferedCells.reset()
+	}
 }
 
 // appendReplacing appends arg to args, the writes of one image in order, and releases and removes
 // the writes before it whose regions arg's covers. bounds is the union of the regions of args, or
 // more, and is kept so: when arg's region misses it, no write is covered, and none is looked at.
-// The writes of args are not run yet: the pixels released are taken off the pending upload bytes.
-func appendReplacing(args []writePixelsCommandArgs, bounds *image.Rectangle, arg writePixelsCommandArgs) []writePixelsCommandArgs {
+// When cells is non-nil and len(args) > writeCellsThreshold, a 64x64 cell occupancy bitmask skips
+// the linear scan in O(1) for disjoint uploads. The writes of args are not run yet: the pixels
+// released are taken off the pending upload bytes.
+func appendReplacing(args []writePixelsCommandArgs, bounds *image.Rectangle, cells *writeCells, width, height int, arg writePixelsCommandArgs) []writePixelsCommandArgs {
 	if len(args) > 0 && arg.region.Overlaps(*bounds) {
-		var cur int
-		for _, a := range args {
-			if a.region.In(arg.region) {
-				theCommandQueueManager.pendingUploadBytes -= a.pixels.Len()
-				a.pixels.Release()
-				continue
+		needScan := true
+		if cells != nil {
+			if !cells.active && len(args) > writeCellsThreshold {
+				cells.activate(width, height, args)
 			}
-			args[cur] = a
-			cur++
+			if cells.active {
+				needScan = cells.overlapsAndMark(arg.region)
+			}
 		}
-		clear(args[cur:])
-		args = args[:cur]
+		if needScan {
+			var cur int
+			for i, a := range args {
+				if a.region.In(arg.region) {
+					if a.pixels != nil {
+						theCommandQueueManager.pendingUploadBytes -= a.pixels.Len()
+						a.pixels.Release()
+					}
+					continue
+				}
+				if cur != i {
+					args[cur] = a
+				}
+				cur++
+			}
+			if cur != len(args) {
+				clear(args[cur:])
+				args = args[:cur]
+			}
+		}
+	} else if cells != nil && cells.active {
+		cells.mark(arg.region)
 	}
 	if len(args) == 0 {
 		*bounds = arg.region
+		if cells != nil && cells.active {
+			cells.reset()
+		}
 	} else {
 		*bounds = bounds.Union(arg.region)
 	}
@@ -267,13 +305,11 @@ func (i *Image) touch(region image.Rectangle) {
 		return
 	}
 	if region.Empty() {
-		w, h := i.InternalSize()
-		region = image.Rect(0, 0, w, h)
-	} else {
-		// Filtering may read a pixel past the region's edges.
-		region = region.Inset(-1)
+		i.touched.addAll()
+		return
 	}
-	i.touched.add(region)
+	// Filtering may read a pixel past the region's edges.
+	i.touched.add(region.Inset(-1))
 }
 
 // discardBufferedWritePixels drops the buffered writes, giving back their pixels.
@@ -287,10 +323,12 @@ func (i *Image) discardBufferedWritePixels() {
 	clear(i.bufferedWritePixelsArgs)
 	i.bufferedWritePixelsArgs = nil
 	i.bufferedBounds = image.Rectangle{}
+	i.bufferedCells.reset()
 }
 
 func (i *Image) Dispose() {
 	i.discardBufferedWritePixels()
+	i.bufferedCells.drop()
 	i.pendingWrite = nil
 	i.touched = touchedSet{}
 	c := &disposeImageCommand{
@@ -452,7 +490,8 @@ func (i *Image) WritePixels(graphicsDriver graphicsdriver.Graphics, pixels *grap
 	// Release the previous pixels if the region is included by the new region.
 	// Successive WritePixels calls might accumulate the pixels and never release,
 	// especially when the image is unmanaged (#3036).
-	i.bufferedWritePixelsArgs = appendReplacing(i.bufferedWritePixelsArgs, &i.bufferedBounds, writePixelsCommandArgs{
+	w, h := i.InternalSize()
+	i.bufferedWritePixelsArgs = appendReplacing(i.bufferedWritePixelsArgs, &i.bufferedBounds, &i.bufferedCells, w, h, writePixelsCommandArgs{
 		pixels: pixels,
 		region: region,
 	})

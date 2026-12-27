@@ -70,16 +70,28 @@ type commandQueue struct {
 	quads    []graphics.QuadInstance
 
 	// Fallback expansion scratch used only when flushing drawQuadsCommand to drivers that do
-	// not implement graphicsdriver.InstancedQuadDrawer.
-	fbVertices   []float32
-	fbIndices    []uint32
-	fbDstRegions []graphicsdriver.DstRegion
+	// not implement graphicsdriver.InstancedQuadDrawer. fbStaticIndices is monotonically populated
+	// with [0,1,2,1,2,3, 4,5,6,5,6,7, ...] and reused without regeneration when nv == 0.
+	fbVertices      []float32
+	fbIndices       []uint32
+	fbStaticIndices []uint32
+	fbDstRegions    []graphicsdriver.DstRegion
 
-	// verticesUse, indicesUse and quadsUse track how many elements the flushes of recent frames
-	// held for standalone queues without a manager. Managed queues share peaks in mgr.
-	verticesUse recent.Peak
-	indicesUse  recent.Peak
-	quadsUse    recent.Peak
+	// fbMaxV, fbMaxI and fbMaxStatic record the largest fallback slice lengths used during the
+	// flush in progress so resetCommands observes them into recent.Peak.
+	fbMaxV      int
+	fbMaxI      int
+	fbMaxStatic int
+
+	// verticesUse, indicesUse, quadsUse and fallback peak trackers hold how many elements the
+	// flushes of recent frames held for standalone queues without a manager. Managed queues share
+	// peaks in mgr.
+	verticesUse        recent.Peak
+	indicesUse         recent.Peak
+	quadsUse           recent.Peak
+	fbVerticesUse      recent.Peak
+	fbIndicesUse       recent.Peak
+	fbStaticIndicesUse recent.Peak
 
 	tmpNumVertexFloats int
 	tmpNumQuads        int
@@ -127,8 +139,8 @@ type commandQueue struct {
 	runFlushFunc  func()
 
 	// flushBatchFailed reports whether the last flushWithBorrowed failed as a whole: its Begin or
-	// End failed, or a terminal error stopped it. Errors of single commands, which the batch runs
-	// without, do not count.
+	// End failed, a transactional driver rolled back a submission mid-flush, or a terminal error
+	// stopped it. Errors of single commands that do not roll back the batch do not count.
 	flushBatchFailed bool
 }
 
@@ -165,11 +177,33 @@ func (q *commandQueue) quadSeed() int {
 	return 0
 }
 
+func (q *commandQueue) fbVertexSeed() int {
+	if q.mgr != nil {
+		return q.mgr.fbVertexSeed()
+	}
+	return 0
+}
+
+func (q *commandQueue) fbIndexSeed() int {
+	if q.mgr != nil {
+		return q.mgr.fbIndexSeed()
+	}
+	return 0
+}
+
+func (q *commandQueue) fbStaticIndexSeed() int {
+	if q.mgr != nil {
+		return q.mgr.fbStaticIndexSeed()
+	}
+	return 0
+}
+
 func (q *commandQueue) updateBufferBytes() {
 	if q.mgr != &theCommandQueueManager {
 		return
 	}
-	cur := int64(cap(q.vertices))*4 + int64(cap(q.indices))*4 + int64(cap(q.quads))*graphics.QuadInstanceBytes
+	cur := int64(cap(q.vertices))*4 + int64(cap(q.indices))*4 + int64(cap(q.quads))*graphics.QuadInstanceBytes +
+		int64(cap(q.fbVertices))*4 + int64(cap(q.fbIndices))*4 + int64(cap(q.fbStaticIndices))*4
 	if diff := cur - q.reportedBufferBytes; diff != 0 {
 		bufferBytes.Add(diff)
 		q.reportedBufferBytes = cur
@@ -221,9 +255,17 @@ func (q *commandQueue) appendIndices(indices []uint32, offset uint32) {
 	q.indices = q.indices[:n+len(indices)]
 }
 
+// maxVertexFloatCountLimit and maxQuadCountLimit default to the architectural buffer limits and
+// may be lowered temporarily by tests in this package to exercise chunk splitting without
+// allocating gigabytes of memory.
+var (
+	maxVertexFloatCountLimit = maxVertexFloatCount
+	maxQuadCountLimit        = maxQuadCount
+)
+
 // mustUseDifferentVertexBuffer reports whether a different vertex buffer must be used.
 func mustUseDifferentVertexBuffer(nextNumVertexFloats int) bool {
-	return nextNumVertexFloats < 0 || nextNumVertexFloats > maxVertexFloatCount
+	return nextNumVertexFloats < 0 || nextNumVertexFloats > maxVertexFloatCountLimit
 }
 
 // EnqueueDrawTrianglesCommand enqueues a drawing-image command.
@@ -234,12 +276,12 @@ func (q *commandQueue) EnqueueDrawTrianglesCommand(dst *Image, srcs [graphics.Sh
 // enqueueDrawTriangles enqueues a drawing-image command. invalidateOnLoss makes dst invalidated if
 // the draw does not take effect (see Image.DrawTrianglesOrInvalidate).
 func (q *commandQueue) enqueueDrawTriangles(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32, invalidateOnLoss bool) {
-	if len(vertices) > maxVertexFloatCount {
-		panic(fmt.Sprintf("graphicscommand: len(vertices) must equal to or less than %d but was %d", maxVertexFloatCount, len(vertices)))
+	if len(vertices) > maxVertexFloatCountLimit {
+		panic(fmt.Sprintf("graphicscommand: len(vertices) must equal to or less than %d but was %d", maxVertexFloatCountLimit, len(vertices)))
 	}
 
 	var split bool
-	if mustUseDifferentVertexBuffer(q.tmpNumVertexFloats + len(vertices)) {
+	if len(vertices) > maxVertexFloatCountLimit-q.tmpNumVertexFloats {
 		q.tmpNumVertexFloats = 0
 		split = true
 	}
@@ -279,10 +321,7 @@ func (q *commandQueue) enqueueDrawTriangles(dst *Image, srcs [graphics.ShaderSrc
 	// Allocating a new slice is necessary to make EnqueueDrawTrianglesCommand safe so far.
 	// Only internal uniform members reachable by shader are populated; unread dwords are left zero
 	// so draws that differ only in regions the shader cannot see compare equal and merge.
-	mask := shaderir.InternalUniformAll
-	if shader != nil {
-		mask = shader.ir.InternalUniformMask()
-	}
+	mask := shader.internalUniformMask()
 	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, shader.is3D(), mask)
 
 	sameInternal := prevUniforms != nil && slices.Equal(prevUniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
@@ -322,10 +361,13 @@ func (q *commandQueue) enqueueDrawTriangles(dst *Image, srcs [graphics.ShaderSrc
 	q.lastDrawUniforms = c.uniforms
 }
 
-const maxQuadCount = math.MaxUint32 / graphics.QuadInstanceBytes
+// maxQuadCount is capped by both the 32-bit instanced quad buffer byte limit and the fallback
+// expanded vertex float limit so a single drawQuadsCommand always fits in a fallback chunk
+// without overflowing int on 32-bit targets.
+const maxQuadCount = min(math.MaxUint32/graphics.QuadInstanceBytes, maxVertexFloatCount/(4*graphics.VertexFloatCount))
 
 func mustUseDifferentQuadBuffer(nextNumQuads int) bool {
-	return nextNumQuads < 0 || nextNumQuads > maxQuadCount
+	return nextNumQuads < 0 || nextNumQuads > maxQuadCountLimit
 }
 
 // EnqueueDrawQuadsCommand enqueues an index-free instanced quad drawing command.
@@ -333,12 +375,12 @@ func (q *commandQueue) EnqueueDrawQuadsCommand(dst *Image, srcs [graphics.Shader
 	if len(quads) == 0 {
 		return
 	}
-	if len(quads) > maxQuadCount {
-		panic(fmt.Sprintf("graphicscommand: len(quads) must be <= %d but was %d", maxQuadCount, len(quads)))
+	if len(quads) > maxQuadCountLimit {
+		panic(fmt.Sprintf("graphicscommand: len(quads) must be <= %d but was %d", maxQuadCountLimit, len(quads)))
 	}
 
 	var split bool
-	if mustUseDifferentQuadBuffer(q.tmpNumQuads + len(quads)) {
+	if len(quads) > maxQuadCountLimit-q.tmpNumQuads {
 		q.tmpNumQuads = 0
 		split = true
 	}
@@ -367,10 +409,7 @@ func (q *commandQueue) EnqueueDrawQuadsCommand(dst *Image, srcs [graphics.Shader
 	q.lastDstRegion = dstRegion
 	q.lastSrcRegions = srcRegions
 
-	mask := shaderir.InternalUniformAll
-	if shader != nil {
-		mask = shader.ir.InternalUniformMask()
-	}
+	mask := shader.internalUniformMask()
 	uniforms = q.prependPreservedUniforms(uniforms, dst, srcs, dstRegion, srcRegions, false, mask)
 
 	sameInternal := prevUniforms != nil && slices.Equal(prevUniforms[:graphics.PreservedUniformDwordCount], uniforms[:graphics.PreservedUniformDwordCount])
@@ -422,12 +461,24 @@ func (q *commandQueue) mergeIntoLastQuads(last *drawQuadsCommand, quads int, dst
 // with shader: it does when the draw enqueued last, whose block is the last command's, had the
 // same regions, as far as shader reads them. It may report false for equal blocks.
 func (q *commandQueue) sameRegionsAsLast(shader *Shader, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle) bool {
-	readsDst, readsSrc := shader.readsRegions()
-	if readsDst && q.lastDstRegion != dstRegion {
+	mask := shader.internalUniformMask()
+	if mask&shaderir.InternalUniformDstOrigin != 0 && q.lastDstRegion.Min != dstRegion.Min {
 		return false
 	}
-	if readsSrc && q.lastSrcRegions != srcRegions {
+	if mask&shaderir.InternalUniformDstSize != 0 && q.lastDstRegion.Size() != dstRegion.Size() {
 		return false
+	}
+	if mask&(shaderir.InternalUniformSrcOrigins|shaderir.InternalUniformSrcSizes) != 0 {
+		checkOrigin := mask&shaderir.InternalUniformSrcOrigins != 0
+		checkSize := mask&shaderir.InternalUniformSrcSizes != 0
+		for k := range srcRegions {
+			if checkOrigin && q.lastSrcRegions[k].Min != srcRegions[k].Min {
+				return false
+			}
+			if checkSize && q.lastSrcRegions[k].Size() != srcRegions[k].Size() {
+				return false
+			}
+		}
 	}
 	return true
 }
@@ -760,19 +811,31 @@ func (q *commandQueue) resetCommands(mode graphicsdriver.FlushMode, executedCoun
 	q.tmpNumVertexFloats = 0
 	q.tmpNumQuads = 0
 	// No command refers to the vertices, indices or quads any more, and the driver has copied them.
+	fbMaxV, fbMaxI, fbMaxStatic := q.fbMaxV, q.fbMaxI, q.fbMaxStatic
+	q.fbMaxV, q.fbMaxI, q.fbMaxStatic = 0, 0, 0
 	if q.mgr != nil {
-		vLimit, iLimit, qLimit := q.mgr.bufferLimits()
+		if fbMaxV > 0 || fbMaxI > 0 || fbMaxStatic > 0 {
+			q.mgr.observeFallbackBuffers(fbMaxV, fbMaxI, fbMaxStatic)
+		}
+		vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak := q.mgr.bufferLimits()
 		q.vertices = shrinkToLimit(q.vertices, vLimit)
 		q.indices = shrinkToLimit(q.indices, iLimit)
 		q.quads = shrinkToLimit(q.quads, qLimit)
+		q.fbVertices = shrinkFallbackToLimit(q.fbVertices, fbvPeak)
+		q.fbIndices = shrinkFallbackToLimit(q.fbIndices, fbiPeak)
+		q.fbStaticIndices = shrinkStaticIndicesToLimit(q.fbStaticIndices, fbsPeak)
 		q.updateBufferBytes()
 	} else {
 		q.vertices = shrinkToRecentUseWindow(q.vertices, &q.verticesUse, BufferPeakWindow)
 		q.indices = shrinkToRecentUseWindow(q.indices, &q.indicesUse, BufferPeakWindow)
 		q.quads = shrinkToRecentUseWindow(q.quads, &q.quadsUse, BufferPeakWindow)
+		q.fbVerticesUse.ObserveNowWindow(fbMaxV, BufferPeakWindow)
+		q.fbIndicesUse.ObserveNowWindow(fbMaxI, BufferPeakWindow)
+		q.fbStaticIndicesUse.ObserveNowWindow(fbMaxStatic, BufferPeakWindow)
+		q.fbVertices = shrinkFallbackToLimit(q.fbVertices, q.fbVerticesUse.Max())
+		q.fbIndices = shrinkFallbackToLimit(q.fbIndices, q.fbIndicesUse.Max())
+		q.fbStaticIndices = shrinkStaticIndicesToLimit(q.fbStaticIndices, q.fbStaticIndicesUse.Max())
 	}
-	q.fbVertices = keepSmall(q.fbVertices, 4096*graphics.VertexFloatCount)
-	q.fbIndices = keepSmall(q.fbIndices, 4096*6)
 	q.fbDstRegions = keepSmall(q.fbDstRegions, pooledDstRegions)
 
 	// Return uploaded bytes on every flush (including intermediate flushes) so headless
@@ -840,26 +903,39 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 	disposalExecIdx := 0
 	cmdExecIdx := 0
 	var pendingCallbacks []*callbackCommand
+	abortPendingCallbacks := func() {
+		for _, cb := range pendingCallbacks {
+			if !cb.done {
+				cb.done = true
+				cb.f(true)
+			}
+		}
+		clear(pendingCallbacks)
+		pendingCallbacks = pendingCallbacks[:0]
+	}
 	// cmdErrs are the recoverable errors of single commands, which the batch runs without.
 	var cmdErrs []error
-	// batchFailed reports whether Begin or End failed, or a terminal error stopped the batch, and
-	// endFailed whether End failed after every command had been given to the driver.
-	var batchFailed, endFailed bool
+	// batchFailed reports whether Begin or End failed, or a terminal error stopped the batch;
+	// batchRolledBack reports whether a transactional driver rolled back a submission mid-flush;
+	// endFailed reports whether End failed after every command had been given to the driver.
+	var batchFailed, batchRolledBack, endFailed bool
 	defer func() {
 		terminal := isTerminalError(err)
-		q.flushBatchFailed = batchFailed || terminal
+		if err != nil && !terminal {
+			if q.settleRollback(q.commands[:cmdExecIdx], endFailed, nil) {
+				batchRolledBack = true
+			}
+		}
+		q.flushBatchFailed = batchFailed || batchRolledBack || terminal
 		if !q.flushBatchFailed {
 			// The batch was submitted: commit collected callbacks in command order. Those of a
-			// failed batch are aborted by resetCommands.
+			// failed or rolled-back batch are aborted immediately on rollback or by resetCommands.
 			for _, cb := range pendingCallbacks {
 				if !cb.done {
 					cb.done = true
 					cb.f(false)
 				}
 			}
-		}
-		if err != nil && !terminal {
-			q.settleRollback(q.commands[:cmdExecIdx], endFailed, nil)
 		}
 		var unexecDisposals []command
 		if disposalExecIdx < len(pending) {
@@ -904,6 +980,9 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 				batchFailed = true
 				return joinErrs(cmdErrs)
 			}
+			if q.settleRollback(nil, false, e) {
+				batchRolledBack = true
+			}
 			continue
 		}
 		if debug.IsDebug {
@@ -918,32 +997,52 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 
 	cs := q.commands
 	baseIdx := 0
+	// triEnqV mirrors enqueueDrawTriangles's tmpNumVertexFloats across chunks so we know the
+	// enqueue-time vertex float base of every drawTrianglesCommand and can rebase indices when a
+	// quad-triggered split separates triangle draws that shared one enqueue-time vertex run.
+	triEnqV := 0
 	for len(cs) > 0 {
 		var nv int
 		var ne int
 		var nq int
 		var nc int
+		var chunkTriBase int
+		var hasChunkTri bool
 		for _, c := range cs {
 			switch c := c.(type) {
 			case *drawTrianglesCommand:
-				totalV := nv + c.numVertices()
-				if !useInstanced {
-					totalV += nq * 4 * graphics.VertexFloatCount
-				}
-				if nc > 0 && mustUseDifferentVertexBuffer(totalV) {
+				v := c.numVertices()
+				enqSplit := v > maxVertexFloatCountLimit-triEnqV
+				if enqSplit && hasChunkTri {
 					goto chunkReady
 				}
-				nv += c.numVertices()
+				usedV := nv
+				if !useInstanced {
+					usedV += nq * 4 * graphics.VertexFloatCount
+				}
+				if nc > 0 && v > maxVertexFloatCountLimit-usedV {
+					goto chunkReady
+				}
+				if enqSplit {
+					triEnqV = 0
+				}
+				if !hasChunkTri && (v > 0 || c.numIndices() > 0) {
+					chunkTriBase = triEnqV
+					hasChunkTri = true
+				}
+				triEnqV += v
+				nv += v
 				ne += c.numIndices()
 			case *drawQuadsCommand:
 				qCount := c.numQuads()
 				if useInstanced {
-					if nc > 0 && mustUseDifferentQuadBuffer(nq+qCount) {
+					if nc > 0 && qCount > maxQuadCountLimit-nq {
 						goto chunkReady
 					}
 				} else {
-					totalV := nv + (nq+qCount)*4*graphics.VertexFloatCount
-					if nc > 0 && mustUseDifferentVertexBuffer(totalV) {
+					usedV := nv + nq*4*graphics.VertexFloatCount
+					addV := qCount * 4 * graphics.VertexFloatCount
+					if nc > 0 && addV > maxVertexFloatCountLimit-usedV {
 						goto chunkReady
 					}
 				}
@@ -955,22 +1054,34 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 		// A buffer the driver does not take skips the chunk's draws that read it, as their
 		// sources would be missing; the chunk's other commands still run.
 		var trianglesErr, quadsErr error
+		var chunkVS []float32
+		var chunkES []uint32
+		var chunkQS []graphics.QuadInstance
 		quadIndexOffset := ne
 		if useInstanced {
 			if 0 < ne {
-				trianglesErr = graphicsDriver.SetVertices(vs[:nv], es[:ne])
+				chunkVS, chunkES = vs[:nv], es[:ne]
+				if chunkTriBase > 0 {
+					graphics.OffsetIndices(chunkES, -uint32(chunkTriBase/graphics.VertexFloatCount))
+				}
+				trianglesErr = graphicsDriver.SetVertices(chunkVS, chunkES)
 				es = es[ne:]
 			}
 			if 0 < nv {
 				vs = vs[nv:]
 			}
 			if 0 < nq {
-				quadsErr = iqd.SetQuadInstances(qs[:nq])
+				chunkQS = qs[:nq]
+				quadsErr = iqd.SetQuadInstances(chunkQS)
 				qs = qs[nq:]
 			}
 		} else if nq == 0 {
 			if 0 < ne {
-				trianglesErr = graphicsDriver.SetVertices(vs[:nv], es[:ne])
+				chunkVS, chunkES = vs[:nv], es[:ne]
+				if chunkTriBase > 0 {
+					graphics.OffsetIndices(chunkES, -uint32(chunkTriBase/graphics.VertexFloatCount))
+				}
+				trianglesErr = graphicsDriver.SetVertices(chunkVS, chunkES)
 				es = es[ne:]
 			}
 			if 0 < nv {
@@ -978,44 +1089,48 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 			}
 		} else {
 			// Fallback path for drivers without InstancedQuadDrawer: keep triangle vertices
-			// at [0..nv) so their indices stay valid without rebasing, and append expanded
-			// quad vertices after nv with generated quad indices appended after es[:ne).
+			// at [0..nv) (rebasing indices if a prior quad-induced split advanced vs), and
+			// append expanded quad vertices after nv with generated quad indices appended after
+			// es[:ne). When nv == 0 && ne == 0, reuse monotonically-populated static quad indices.
 			totalV := nv + nq*4*graphics.VertexFloatCount
 			totalE := ne + nq*6
 			if cap(q.fbVertices) < totalV {
-				q.fbVertices = make([]float32, totalV)
-			} else {
-				q.fbVertices = q.fbVertices[:totalV]
+				q.fbVertices = growSlice(q.fbVertices[:0], totalV, q.fbVertexSeed())
+				q.updateBufferBytes()
 			}
-			if cap(q.fbIndices) < totalE {
-				q.fbIndices = make([]uint32, totalE)
-			} else {
-				q.fbIndices = q.fbIndices[:totalE]
-			}
+			q.fbVertices = q.fbVertices[:totalV]
 			if nv > 0 {
 				copy(q.fbVertices[:nv], vs[:nv])
 				vs = vs[nv:]
 			}
-			if ne > 0 {
-				copy(q.fbIndices[:ne], es[:ne])
-				es = es[ne:]
-			}
 			graphics.ExpandQuadInstances(q.fbVertices[nv:], qs[:nq])
 			qs = qs[nq:]
-			baseV := uint32(nv / graphics.VertexFloatCount)
-			qIdxs := q.fbIndices[ne:]
-			for k := range nq {
-				b := baseV + uint32(4*k)
-				off := 6 * k
-				qIdxs[off] = b
-				qIdxs[off+1] = b + 1
-				qIdxs[off+2] = b + 2
-				qIdxs[off+3] = b + 1
-				qIdxs[off+4] = b + 2
-				qIdxs[off+5] = b + 3
+			q.fbMaxV = max(q.fbMaxV, totalV)
+			if nv == 0 && ne == 0 {
+				q.ensureStaticQuadIndices(nq)
+				chunkES = q.fbStaticIndices[:totalE]
+				q.fbMaxStatic = max(q.fbMaxStatic, totalE)
+			} else {
+				if cap(q.fbIndices) < totalE {
+					q.fbIndices = growSlice(q.fbIndices[:0], totalE, q.fbIndexSeed())
+					q.updateBufferBytes()
+				}
+				q.fbIndices = q.fbIndices[:totalE]
+				if ne > 0 {
+					copy(q.fbIndices[:ne], es[:ne])
+					if chunkTriBase > 0 {
+						graphics.OffsetIndices(q.fbIndices[:ne], -uint32(chunkTriBase/graphics.VertexFloatCount))
+					}
+					es = es[ne:]
+				}
+				baseV := uint32(nv / graphics.VertexFloatCount)
+				fillQuadIndices(q.fbIndices[ne:], baseV, nq)
+				chunkES = q.fbIndices
+				q.fbMaxI = max(q.fbMaxI, totalE)
 			}
+			chunkVS = q.fbVertices
 			// The quads' vertices are in the triangles' buffer: both fail with it.
-			trianglesErr = graphicsDriver.SetVertices(q.fbVertices, q.fbIndices)
+			trianglesErr = graphicsDriver.SetVertices(chunkVS, chunkES)
 			quadsErr = trianglesErr
 		}
 		if trianglesErr != nil {
@@ -1028,6 +1143,27 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 			cmdExecIdx = baseIdx
 			batchFailed = true
 			return joinErrs(cmdErrs)
+		}
+		if trianglesErr != nil && q.settleRollback(q.commands[:baseIdx], false, trianglesErr) {
+			batchRolledBack = true
+			abortPendingCallbacks()
+			q.execVersions = graphicsdriver.UniformVersions{}
+		}
+		if quadsErr != nil && useInstanced && q.settleRollback(q.commands[:baseIdx], false, quadsErr) {
+			batchRolledBack = true
+			abortPendingCallbacks()
+			q.execVersions = graphicsdriver.UniformVersions{}
+			if len(chunkES) > 0 && trianglesErr == nil {
+				if reErr := graphicsDriver.SetVertices(chunkVS, chunkES); reErr != nil {
+					trianglesErr = reErr
+					cmdErrs = append(cmdErrs, reErr)
+					if isTerminalError(reErr) {
+						cmdExecIdx = baseIdx
+						batchFailed = true
+						return joinErrs(cmdErrs)
+					}
+				}
+			}
 		}
 
 		var indexOffset int
@@ -1075,7 +1211,55 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 				q.commandLost(c)
 				// A command's error may also tell of a submission a transactional driver had to
 				// make early and that it rolled back, with the commands before this one.
-				q.settleRollback(q.commands[:baseIdx+i], false, e)
+				if q.settleRollback(q.commands[:baseIdx+i], false, e) {
+					batchRolledBack = true
+					abortPendingCallbacks()
+					q.execVersions = graphicsdriver.UniformVersions{}
+					if i+1 < nc {
+						var needVertices, needQuads bool
+						for _, rem := range cs[i+1 : nc] {
+							switch rem.(type) {
+							case *drawTrianglesCommand:
+								needVertices = true
+							case *drawQuadsCommand:
+								if useInstanced {
+									needQuads = true
+								} else {
+									needVertices = true
+								}
+							}
+						}
+						if needVertices && len(chunkES) > 0 && trianglesErr == nil {
+							if reErr := graphicsDriver.SetVertices(chunkVS, chunkES); reErr != nil {
+								trianglesErr = reErr
+								if !useInstanced && nq > 0 {
+									quadsErr = reErr
+								}
+								cmdErrs = append(cmdErrs, reErr)
+								if isTerminalError(reErr) {
+									batchFailed = true
+									return joinErrs(cmdErrs)
+								}
+							}
+						}
+						if needQuads && len(chunkQS) > 0 && quadsErr == nil {
+							if reErr := iqd.SetQuadInstances(chunkQS); reErr != nil {
+								quadsErr = reErr
+								cmdErrs = append(cmdErrs, reErr)
+								if isTerminalError(reErr) {
+									batchFailed = true
+									return joinErrs(cmdErrs)
+								}
+								// If SetQuadInstances triggered a transactional rollback after
+								// SetVertices succeeded, the uploaded vertices were lost with the
+								// rolled-back batch too.
+								if needVertices && trianglesErr == nil && q.settleRollback(nil, false, reErr) {
+									trianglesErr = reErr
+								}
+							}
+						}
+					}
+				}
 				continue
 			}
 			if debug.IsDebug {
@@ -1086,7 +1270,7 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 		cs = cs[nc:]
 	}
 
-	if borrowed != nil {
+	if borrowed != nil && !batchRolledBack {
 		if e := borrowed(graphicsDriver); e != nil {
 			cmdErrs = append(cmdErrs, e)
 			if isTerminalError(e) {
@@ -1094,12 +1278,48 @@ func (q *commandQueue) flushWithBorrowed(graphicsDriver graphicsdriver.Graphics,
 			} else {
 				// The borrowed body (ReadPixels) may submit first; a transactional driver that
 				// rolled that submission back took this flush's earlier commands with it.
-				q.settleRollback(q.commands[:baseIdx], false, e)
+				if q.settleRollback(q.commands[:baseIdx], false, e) {
+					batchRolledBack = true
+					abortPendingCallbacks()
+				}
 			}
 		}
 	}
 
 	return joinErrs(cmdErrs)
+}
+
+// ensureStaticQuadIndices ensures q.fbStaticIndices is populated for at least nq quads.
+func (q *commandQueue) ensureStaticQuadIndices(nq int) {
+	need := nq * 6
+	have := len(q.fbStaticIndices)
+	if need <= have {
+		return
+	}
+	if need > cap(q.fbStaticIndices) {
+		q.fbStaticIndices = growSlice(q.fbStaticIndices, need-have, q.fbStaticIndexSeed())
+		q.updateBufferBytes()
+	}
+	q.fbStaticIndices = q.fbStaticIndices[:need]
+	startQuad := have / 6
+	fillQuadIndices(q.fbStaticIndices[have:], uint32(4*startQuad), nq-startQuad)
+}
+
+func fillQuadIndices(dst []uint32, baseV uint32, nq int) {
+	if nq <= 0 {
+		return
+	}
+	_ = dst[6*nq-1]
+	for k := range nq {
+		b := baseV + uint32(4*k)
+		off := 6 * k
+		dst[off] = b
+		dst[off+1] = b + 1
+		dst[off+2] = b + 2
+		dst[off+3] = b + 1
+		dst[off+4] = b + 2
+		dst[off+5] = b + 3
+	}
 }
 
 // joinErrs returns the error of errs: nil for none, the error itself for one, or else them joined.
@@ -1172,10 +1392,10 @@ type batchRollbackReporter interface {
 // executed were submitted before, all of them are taken to be lost: an image may be invalidated
 // whose content survived, but none is left looking valid without its content. A Go driver, whose
 // images are not uncommitted, rolls nothing back, and nothing is settled for it.
-func (q *commandQueue) settleRollback(executed []command, endFailed bool, cmdErr error) {
+func (q *commandQueue) settleRollback(executed []command, endFailed bool, cmdErr error) bool {
 	if cmdErr != nil && errors.Is(cmdErr, ErrInvalidProxyState) {
 		// The command was skipped before it reached the driver.
-		return
+		return false
 	}
 	rolledBack := endFailed
 	if cmdErr != nil {
@@ -1207,7 +1427,7 @@ func (q *commandQueue) settleRollback(executed []command, endFailed bool, cmdErr
 		}
 	}
 	if !rolledBack {
-		return
+		return false
 	}
 	for _, c := range executed {
 		dst := contentDefiningDst(c)
@@ -1218,6 +1438,7 @@ func (q *commandQueue) settleRollback(executed []command, endFailed bool, cmdErr
 			dst.markContentLost()
 		}
 	}
+	return true
 }
 
 func (q *commandQueue) prependPreservedUniforms(uniforms []uint32, dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, is3D bool, mask shaderir.InternalUniformMask) []uint32 {
@@ -1343,12 +1564,15 @@ type commandQueueManager struct {
 	pool    commandQueuePool
 	current *commandQueue
 
-	// peakM guards verticesUse, indicesUse and quadsUse, which track the recent peak across all
-	// queues so new or shrunk queues seed their capacity in one allocation.
-	peakM       sync.Mutex
-	verticesUse recent.Peak
-	indicesUse  recent.Peak
-	quadsUse    recent.Peak
+	// peakM guards verticesUse, indicesUse, quadsUse and fallback peak trackers, which track the
+	// recent peak across all queues so new or shrunk queues seed their capacity in one allocation.
+	peakM              sync.Mutex
+	verticesUse        recent.Peak
+	indicesUse         recent.Peak
+	quadsUse           recent.Peak
+	fbVerticesUse      recent.Peak
+	fbIndicesUse       recent.Peak
+	fbStaticIndicesUse recent.Peak
 
 	// generation counts the flushes, so that an image can tell whether a command it enqueued is
 	// still in the current queue.
@@ -1394,17 +1618,31 @@ func (c *commandQueueManager) observeBuffers(vertices, indices, quads int) {
 	c.peakM.Unlock()
 }
 
-func (c *commandQueueManager) bufferLimits() (vLimit, iLimit, qLimit int) {
+func (c *commandQueueManager) observeFallbackBuffers(fbVertices, fbIndices, fbStaticIndices int) {
+	c.peakM.Lock()
+	c.fbVerticesUse.ObserveNowWindow(fbVertices, BufferPeakWindow)
+	c.fbIndicesUse.ObserveNowWindow(fbIndices, BufferPeakWindow)
+	c.fbStaticIndicesUse.ObserveNowWindow(fbStaticIndices, BufferPeakWindow)
+	c.peakM.Unlock()
+}
+
+func (c *commandQueueManager) bufferLimits() (vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak int) {
 	c.peakM.Lock()
 	now := recent.Now()
 	c.verticesUse.AdvanceToWindow(now, BufferPeakWindow)
 	c.indicesUse.AdvanceToWindow(now, BufferPeakWindow)
 	c.quadsUse.AdvanceToWindow(now, BufferPeakWindow)
+	c.fbVerticesUse.AdvanceToWindow(now, BufferPeakWindow)
+	c.fbIndicesUse.AdvanceToWindow(now, BufferPeakWindow)
+	c.fbStaticIndicesUse.AdvanceToWindow(now, BufferPeakWindow)
 	vLimit = max(c.verticesUse.Max(), minRetainedElements)
 	iLimit = max(c.indicesUse.Max(), minRetainedElements)
 	qLimit = max(c.quadsUse.Max(), minRetainedElements)
+	fbvPeak = c.fbVerticesUse.Max()
+	fbiPeak = c.fbIndicesUse.Max()
+	fbsPeak = c.fbStaticIndicesUse.Max()
 	c.peakM.Unlock()
-	return vLimit, iLimit, qLimit
+	return vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak
 }
 
 func (c *commandQueueManager) vertexSeed() int {
@@ -1440,13 +1678,54 @@ func (c *commandQueueManager) quadSeed() int {
 	return retainedFor(peak)
 }
 
-func (q *commandQueue) trimBuffers(vLimit, iLimit, qLimit int) {
+func (c *commandQueueManager) fbVertexSeed() int {
+	c.peakM.Lock()
+	c.fbVerticesUse.AdvanceToWindow(recent.Now(), BufferPeakWindow)
+	peak := c.fbVerticesUse.Max()
+	c.peakM.Unlock()
+	if peak == 0 {
+		return 0
+	}
+	return retainedFor(peak)
+}
+
+func (c *commandQueueManager) fbIndexSeed() int {
+	c.peakM.Lock()
+	c.fbIndicesUse.AdvanceToWindow(recent.Now(), BufferPeakWindow)
+	peak := c.fbIndicesUse.Max()
+	c.peakM.Unlock()
+	if peak == 0 {
+		return 0
+	}
+	return retainedFor(peak)
+}
+
+func (c *commandQueueManager) fbStaticIndexSeed() int {
+	c.peakM.Lock()
+	c.fbStaticIndicesUse.AdvanceToWindow(recent.Now(), BufferPeakWindow)
+	peak := c.fbStaticIndicesUse.Max()
+	c.peakM.Unlock()
+	if peak == 0 {
+		return 0
+	}
+	return retainedFor(peak)
+}
+
+func (q *commandQueue) trimBuffers(vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak int, releaseFallback bool) {
 	q.vertices = shrinkToLimit(q.vertices, vLimit)
 	q.indices = shrinkToLimit(q.indices, iLimit)
 	q.quads = shrinkToLimit(q.quads, qLimit)
-	q.fbVertices = nil
-	q.fbIndices = nil
-	q.fbDstRegions = nil
+	if releaseFallback {
+		q.fbVertices = nil
+		q.fbIndices = nil
+		q.fbStaticIndices = nil
+		q.fbDstRegions = nil
+	} else {
+		q.fbVertices = shrinkFallbackToLimit(q.fbVertices, fbvPeak)
+		q.fbIndices = shrinkFallbackToLimit(q.fbIndices, fbiPeak)
+		q.fbStaticIndices = shrinkStaticIndicesToLimit(q.fbStaticIndices, fbsPeak)
+		q.fbDstRegions = keepSmall(q.fbDstRegions, pooledDstRegions)
+	}
 	q.updateBufferBytes()
 	q.uint32sBuffer.reset()
 	q.updateUniformBufferBytes()
@@ -1535,13 +1814,13 @@ func (c *commandQueueManager) finalizeIdleUniforms() {
 }
 
 func (c *commandQueueManager) trim() {
-	vLimit, iLimit, qLimit := c.bufferLimits()
+	vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak := c.bufferLimits()
 	if c.current != nil && len(c.current.commands) == 0 {
-		c.current.trimBuffers(vLimit, iLimit, qLimit)
+		c.current.trimBuffers(vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak, true)
 	}
 	c.pool.m.Lock()
 	for _, q := range c.pool.cache {
-		q.trimBuffers(vLimit, iLimit, qLimit)
+		q.trimBuffers(vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak, true)
 	}
 	c.pool.m.Unlock()
 	c.lastPoolSweep.Store(recent.Now())
@@ -1558,10 +1837,10 @@ func (c *commandQueueManager) sweepPoolIfNeeded() {
 	if !c.lastPoolSweep.CompareAndSwap(last, now) {
 		return
 	}
-	vLimit, iLimit, qLimit := c.bufferLimits()
+	vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak := c.bufferLimits()
 	c.pool.m.Lock()
 	for _, q := range c.pool.cache {
-		q.trimBuffers(vLimit, iLimit, qLimit)
+		q.trimBuffers(vLimit, iLimit, qLimit, fbvPeak, fbiPeak, fbsPeak, false)
 	}
 	c.pool.m.Unlock()
 }
@@ -1869,6 +2148,38 @@ func shrinkToLimit[T any](s []T, limit int) []T {
 		return make([]T, 0, retainedFor(limit))
 	}
 	return s[:0]
+}
+
+// shrinkFallbackToLimit shrinks an optional fallback scratch slice according to its recent peak,
+// keeping nil slices unallocated and releasing the slice once its recent peak decays to zero.
+func shrinkFallbackToLimit[T any](s []T, peak int) []T {
+	if cap(s) == 0 {
+		return s
+	}
+	if peak == 0 {
+		return nil
+	}
+	return shrinkToLimit(s, max(peak, minRetainedElements))
+}
+
+// shrinkStaticIndicesToLimit shrinks a monotonically-populated static quad index slice without
+// discarding its populated length when capacity is still within recent.ShrinkFactor of the peak.
+func shrinkStaticIndicesToLimit(s []uint32, peak int) []uint32 {
+	if cap(s) == 0 {
+		return s
+	}
+	if peak == 0 {
+		return nil
+	}
+	limit := max(peak, minRetainedElements)
+	if cap(s) <= recent.ShrinkFactor*limit {
+		return s
+	}
+	newCap := retainedFor(limit)
+	keep := (min(len(s), newCap) / 6) * 6
+	dst := make([]uint32, keep, newCap)
+	copy(dst, s[:keep])
+	return dst
 }
 
 // shrinkToRecentUseWindow records the use of s in use with the given window, and returns s emptied.

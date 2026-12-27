@@ -76,6 +76,14 @@ func (c *commandQueueManager) EnqueueDrawTrianglesForTesting(dst *Image, vertice
 	c.enqueueDrawTrianglesCommand(dst, [graphics.ShaderSrcImageCount]*Image{}, vertices, indices, blend, graphicsdriver.RenderState{}, dstRegion, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil, false)
 }
 
+func (c *commandQueueManager) EnqueueDrawQuadsForTesting(dst *Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, shader *Shader) {
+	c.enqueueDrawQuadsCommand(dst, [graphics.ShaderSrcImageCount]*Image{}, quads, blend, dstRegion, [graphics.ShaderSrcImageCount]image.Rectangle{}, shader, nil)
+}
+
+func (c *commandQueueManager) TrimForTesting() {
+	c.trim()
+}
+
 func (c *commandQueueManager) FlushSyncForTesting(driver graphicsdriver.Graphics, mode graphicsdriver.FlushMode) error {
 	prev := c.current
 	if prev != nil {
@@ -133,6 +141,19 @@ func (c *commandQueueManager) PooledCapsForTesting() [][3]int {
 // indices and uniforms.
 func (q *commandQueue) BufferCapsForTesting() (vertices, indices, uniforms int) {
 	return cap(q.vertices), cap(q.indices), cap(q.uint32sBuffer.buf)
+}
+
+// FallbackBufferCapsForTesting reports the capacities of the fallback quad buffers and the
+// populated length of the static quad index slice.
+func (q *commandQueue) FallbackBufferCapsForTesting() (fbV, fbI, fbStaticCap, fbStaticLen int) {
+	return cap(q.fbVertices), cap(q.fbIndices), cap(q.fbStaticIndices), len(q.fbStaticIndices)
+}
+
+func (c *commandQueueManager) CurrentFallbackCapsForTesting() (fbV, fbI, fbStaticCap, fbStaticLen int) {
+	if c.current == nil {
+		return 0, 0, 0, 0
+	}
+	return c.current.FallbackBufferCapsForTesting()
 }
 
 type fakeDriverImage struct{ graphicsdriver.Image }
