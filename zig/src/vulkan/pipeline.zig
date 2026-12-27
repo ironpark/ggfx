@@ -60,6 +60,29 @@ pub const Shader = struct {
     }
 };
 
+/// Enforces exact user uniform dword count between a draw call and its bound shader so
+/// direct C-ABI callers cannot bind an undersized UBO (or the 256B dummy UBO) on devices
+/// without `robustBufferAccess`.
+pub fn validateUserUniformDwords(got_dwords: usize, expected_dwords: u32, diag: *Diag) Error!void {
+    if (got_dwords != expected_dwords) {
+        diag.print("vulkan: drawTriangles user uniform dwords mismatch: got {d}, shader expects {d}", .{
+            got_dwords,
+            expected_dwords,
+        });
+        return error.InvalidArgument;
+    }
+}
+
+/// Returns true when at least one draw region emits triangles (`index_count > 0`), matching
+/// Pass 1 (`replayer.zig`) so all-zero-`index_count` draws return early in Pass 2 before
+/// checking VB/IB bindings or acquiring swapchain images.
+pub fn hasActiveDrawRegions(regions: []align(4) const abi.DrawRegion) bool {
+    for (regions) |r| {
+        if (r.index_count > 0) return true;
+    }
+    return false;
+}
+
 pub fn mapBlendFactor(f: u8) Error!vk.BlendFactor {
     // Matches internal/graphicsdriver/blend.go BlendFactor iota order.
     return switch (f) {
@@ -223,6 +246,13 @@ pub const PipelineCache = struct {
         }
         if (desc.texture_count > abi.max_src_images) {
             diag.print("vulkan: shader texture_count {d} exceeds {d}", .{ desc.texture_count, abi.max_src_images });
+            return error.InvalidArgument;
+        }
+        if (desc.user_uniform_dwords > abi.max_user_uniform_dwords) {
+            diag.print("vulkan: shader user_uniform_dwords {d} exceeds {d}", .{
+                desc.user_uniform_dwords,
+                abi.max_user_uniform_dwords,
+            });
             return error.InvalidArgument;
         }
 
