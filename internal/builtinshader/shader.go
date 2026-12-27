@@ -70,7 +70,13 @@ const sampling = `
 	inversed_scale = min(inversed_scale, vec2f(1.0));
 	var p0 = v.src_pos - inversed_scale / 2.0;
 	var p1 = v.src_pos + inversed_scale / 2.0;
-	let rate = select(clamp(fract(p1) / inversed_scale, vec2f(0.0), vec2f(1.0)), vec2f(0.0), inversed_scale == vec2f(0.0));
+	var rate = vec2f(0.0);
+	if inversed_scale.x != 0.0 {
+		rate.x = clamp(fract(p1.x) / inversed_scale.x, 0.0, 1.0);
+	}
+	if inversed_scale.y != 0.0 {
+		rate.y = clamp(fract(p1.y) / inversed_scale.y, 0.0, 1.0);
+	}
 {{end}}
 
 {{if eq .Address .AddressRepeat}}
@@ -102,8 +108,12 @@ fn adjust_src_pos_for_address_repeat(p: vec2f) -> vec2f {
 	let d = p - origin;
 	let upper = max(origin, origin + size - vec2f(1.0));
 	var r = d - size * floor(d / size) + origin;
-	r = select(r, upper, r >= origin + size);
-	r = select(r, upper, r < origin);
+	if r.x >= origin.x + size.x || r.x < origin.x {
+		r.x = upper.x;
+	}
+	if r.y >= origin.y + size.y || r.y < origin.y {
+		r.y = upper.y;
+	}
 	return r;
 }
 {{end}}

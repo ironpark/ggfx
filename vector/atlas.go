@@ -343,5 +343,6 @@ func (a *atlas) dispose() {
 	a.images = a.images[:0]
 	a.atlasImages = a.atlasImages[:0]
 	a.sizePeaks = a.sizePeaks[:0]
+	a.countPeak = recent.Peak{}
 	a.bytes.Store(0)
 }

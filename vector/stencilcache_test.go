@@ -163,6 +163,7 @@ func TestStencilCacheIsExact(t *testing.T) {
 				t.Run(fmt.Sprintf("%s/aa=%t/rule=%d", s.name, aa, rule), func(t *testing.T) {
 					render := func(redrawn bool) []byte {
 						vector.ResetStencilCache()
+						vector.ResetStencilAtlas()
 						vector.SetStencilCacheRedrawn(redrawn)
 						defer vector.SetStencilCacheRedrawn(false)
 						dst := ggfx.NewImage(s.w, s.h)

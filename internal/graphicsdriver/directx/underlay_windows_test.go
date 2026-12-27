@@ -1182,7 +1182,11 @@ func TestGraphics11WaitsForNewSwapChainBeforeAttaching(t *testing.T) {
 	defer func() { g.deviceContext.vtbl = realVtbl }()
 
 	surfaces := g.surfaces
-	g.surfaces = append(slices.Clone(surfaces), &surface11{swapChain: sc, drawn: true})
+	g.surfaces = append(slices.Clone(surfaces), &surface11{
+		swapChain:   sc,
+		drawn:       true,
+		screenImage: &image11{texture: &_ID3D11Texture2D{}},
+	})
 	defer func() { g.surfaces = surfaces }()
 	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
 		t.Fatal(err)

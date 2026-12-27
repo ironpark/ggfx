@@ -1344,7 +1344,10 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) (ferr error) {
 		// in-flight command allocator on the next Begin.
 		if mode == graphicsdriver.FlushModePresent {
 			if err := g.moveToNextFrame(); err != nil {
-				return errors.Join(presentErr, err)
+				if presentErr != nil {
+					return errors.Join(presentErr, err)
+				}
+				return err
 			}
 		} else {
 			// The back buffer stays current, so wait before reusing its frame resources.

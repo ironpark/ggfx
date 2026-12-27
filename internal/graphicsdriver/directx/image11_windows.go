@@ -49,6 +49,10 @@ func (i *image11) internalSize() (int, int) {
 }
 
 func (i *image11) Dispose() {
+	if i.screen && i.surface != nil && i.surface.screenImage == i {
+		i.surface.drawn = false
+		i.surface.screenImage = nil
+	}
 	i.disposeBuffers()
 }
 

@@ -77,11 +77,22 @@ func TestBuiltinShadersCompileAllBackends(t *testing.T) {
 					t.Fatalf("CompileUser: %v\nsource:\n%s", err, src)
 				}
 				for _, target := range targets {
-					if _, err := prog.VertexStage(target); err != nil {
+					vs, err := prog.VertexStage(target)
+					if err != nil {
 						t.Errorf("VertexStage(%v): %v", target, err)
 					}
-					if _, err := prog.FragmentStage(target); err != nil {
+					fs, err := prog.FragmentStage(target)
+					if err != nil {
 						t.Errorf("FragmentStage(%v): %v", target, err)
+					}
+					// HLSL Shader Model 5.0 (D3DCompile) does not provide the SM 6.0 select() intrinsic.
+					if target.Language == graphicsdriver.ShaderLanguageHLSL && target.Version == 50 {
+						if strings.Contains(string(vs.Code), "select(") {
+							t.Errorf("VertexStage HLSL SM 5.0 contains unsupported select() intrinsic:\n%s", vs.Code)
+						}
+						if strings.Contains(string(fs.Code), "select(") {
+							t.Errorf("FragmentStage HLSL SM 5.0 contains unsupported select() intrinsic:\n%s", fs.Code)
+						}
 					}
 				}
 			})
@@ -93,14 +104,17 @@ func TestAddressRepeatShaderStructure(t *testing.T) {
 	for _, filter := range []builtinshader.Filter{builtinshader.FilterLinear, builtinshader.FilterPixelated} {
 		src := string(builtinshader.ShaderSource(filter, builtinshader.AddressRepeat))
 		rateIdx := strings.Index(src, "let rate =")
+		if rateIdx < 0 {
+			rateIdx = strings.Index(src, "var rate =")
+		}
 		wrapIdx := strings.Index(src, "p1 = adjust_src_pos_for_address_repeat(p1);")
 		if rateIdx < 0 || wrapIdx < 0 {
 			t.Fatalf("filter %d: missing expected rate/wrap statements:\n%s", filter, src)
 		}
 		if rateIdx >= wrapIdx {
-			t.Errorf("filter %d: let rate must be computed before repeat-wrapping p1 to avoid a 1-texel seam when p1 rounds to origin+size", filter)
+			t.Errorf("filter %d: rate must be computed before repeat-wrapping p1 to avoid a 1-texel seam when p1 rounds to origin+size", filter)
 		}
-		if !strings.Contains(src, "r >= origin + size") || !strings.Contains(src, "r < origin") {
+		if !strings.Contains(src, "r.x >= origin.x + size.x || r.x < origin.x") || !strings.Contains(src, "r.y >= origin.y + size.y || r.y < origin.y") {
 			t.Errorf("filter %d: adjust_src_pos_for_address_repeat missing upper/lower boundary guards:\n%s", filter, src)
 		}
 	}
