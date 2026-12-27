@@ -113,6 +113,8 @@ pub const Surface = struct {
     last: mtl.Texture = .{},
     keep: bool = false,
     pending_state: DrawableState = .fresh,
+    hide_gen: u64 = 0,
+    pending_hide_gen: u64 = 0,
     damage: std.ArrayList(abi.Rect) = .empty,
     damaged: bool = false,
     last_damage: std.ArrayList(abi.Rect) = .empty,
@@ -351,15 +353,17 @@ pub const Surface = struct {
         const fullscreen = (flags & abi.window_fullscreen) != 0;
         const hidden = (flags & abi.window_hidden) != 0;
 
+        self.window_live_resizing.store(live_resizing, .release);
+        self.window_fullscreen.store(fullscreen, .release);
+        const was_hidden = self.window_hidden.swap(hidden, .acq_rel);
+
         if (hidden) {
             self.mu.lock();
+            self.hide_gen +%= 1;
             self.forgetLastLocked();
             self.mu.unlock();
         }
 
-        self.window_live_resizing.store(live_resizing, .release);
-        self.window_fullscreen.store(fullscreen, .release);
-        const was_hidden = self.window_hidden.swap(hidden, .acq_rel);
         if (!was_hidden and hidden) {
             if (self.swap_chain) |*sc| {
                 sc.drop();
@@ -485,9 +489,10 @@ pub const Surface = struct {
         const state = self.pending_state;
         self.pending_state = .fresh;
         self.keep = false;
-        if (state == .incomplete) {
-            // Drawable was told it started from `last` but could not copy it, so `tex` may hold
-            // only partial damage over a cleared buffer. Forget `last` so the next frame redraws whole.
+        if (state == .incomplete or self.window_hidden.load(.acquire) or self.hide_gen != self.pending_hide_gen) {
+            // Drawable was told it started from `last` but could not copy it, or the window was
+            // hidden/dropped after the drawable was acquired. Forget `last` so a hidden or
+            // dropped texture is never installed as `last` and the next frame redraws whole.
             self.forgetLastLocked();
             self.damage.clearRetainingCapacity();
             self.damaged = false;
@@ -556,6 +561,9 @@ pub const Surface = struct {
                 self.committed_cleared = false;
                 self.encoded_cb_gen = 0;
                 self.cleared_cb_gen = 0;
+                self.mu.lock();
+                self.pending_hide_gen = self.hide_gen;
+                self.mu.unlock();
                 errdefer {
                     self.discardPending();
                     self.mu.lock();
@@ -584,6 +592,9 @@ pub const Surface = struct {
                 self.committed_cleared = false;
                 self.encoded_cb_gen = 0;
                 self.cleared_cb_gen = 0;
+                self.mu.lock();
+                self.pending_hide_gen = self.hide_gen;
+                self.mu.unlock();
                 errdefer {
                     self.discardPending();
                     self.mu.lock();
@@ -878,4 +889,68 @@ test "Surface screen image rollback reverts the resize made by the rolled-back i
     surf.rollbackScreenImage(0, 0, 0, &ctx);
     try std.testing.expectEqual(@as(u32, 0), surf.screen_image_id);
     try std.testing.expectEqual(@as(u32, 100), surf.drawable_width);
+}
+
+test "SwapChain PresentToken retains MTLTexture across concurrent drop and skips stale last on hide" {
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    // Load AppKit before creating any CALayer so later NSView tests see AppKit's CALayer category.
+    const dynlib = @import("../dynlib.zig");
+    _ = dynlib.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const dev = mtl.createSystemDefaultDevice() orelse return error.SkipZigTest;
+    defer dev.release();
+
+    var surf = Surface{ .handle = 5 };
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+
+    surf.swap_chain = swapchain.SwapChain.create(dev, 1, false) orelse return error.SkipZigTest;
+    defer {
+        surf.mu.lock();
+        surf.forgetLastLocked();
+        surf.mu.unlock();
+        if (surf.swap_chain) |*sc| sc.release();
+    }
+
+    // 1. Acquire a real SwapChain buffer, call beginPresent(), then simulate concurrent
+    //    setWindowState(window_hidden) -> sc.drop() BEFORE presented() runs.
+    const sc = &(surf.swap_chain.?);
+    const acq = sc.acquire(16, 16);
+    try std.testing.expect(!acq.tex.isNull());
+    surf.mu.lock();
+    surf.pending_hide_gen = surf.hide_gen;
+    surf.mu.unlock();
+
+    const tok = sc.beginPresent() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!tok.tex.isNull());
+
+    // Concurrent hide drops both swapchain buffers (releasing bufs[i].tex).
+    surf.setWindowState(abi.window_hidden);
+    try std.testing.expect(sc.dropped);
+    // tok.tex must still be alive (retained by PresentToken) — no UAF.
+    try std.testing.expectEqual(@as(u32, 16), tok.tex.width());
+    try std.testing.expectEqual(@as(u32, 16), tok.tex.height());
+
+    // Even if the window is immediately un-hidden before presented() runs, hide_gen advanced
+    // so presented() must not install the dropped texture into surf.last.
+    surf.setWindowState(0);
+    surf.presented(std.testing.allocator, tok.tex);
+    try std.testing.expect(surf.last.isNull());
+    try std.testing.expect(!surf.kept());
+    sc.finishShow(tok);
+
+    // 2. Normal present without hide installs surf.last and kept() reports true.
+    const acq2 = sc.acquire(16, 16);
+    try std.testing.expect(!acq2.tex.isNull());
+    surf.mu.lock();
+    surf.pending_hide_gen = surf.hide_gen;
+    surf.mu.unlock();
+    const tok2 = sc.beginPresent() orelse return error.TestUnexpectedResult;
+    surf.presented(std.testing.allocator, tok2.tex);
+    try std.testing.expect(!surf.last.isNull());
+    try std.testing.expect(surf.kept());
+    swapchain.SwapChain.cancelPresentToken(tok2);
 }

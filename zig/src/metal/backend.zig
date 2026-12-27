@@ -2943,7 +2943,10 @@ pub const Backend = struct {
                 s.cleared_cb_gen = 0;
 
                 if (sc.beginPresent()) |tok| {
-                    s.presented(self.gpa, tex);
+                    // Use `tok.tex` (retained by `beginPresent` under `sc.mu`) rather than the
+                    // borrowed `tex`, so a concurrent `setWindowState(window_hidden) -> sc.drop()`
+                    // cannot deallocate the MTLTexture before `presented` retains it.
+                    s.presented(self.gpa, if (!tok.tex.isNull()) tok.tex else tex);
                     presented_count += 1;
 
                     const sync_req = s.sync_present.swap(false, .acq_rel);

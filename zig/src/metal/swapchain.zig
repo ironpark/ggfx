@@ -30,6 +30,7 @@ pub const AcquireResult = struct {
 
 pub const PresentToken = struct {
     surface: iosurface.IOSurfaceRef,
+    tex: mtl.Texture = .{},
     layer: ca.Layer,
     buf_idx: usize,
 };
@@ -252,8 +253,10 @@ pub const SwapChain = struct {
         const i: usize = @intCast(i_signed);
         const surf = self.bufs[i].surface;
         if (surf == null) return null;
+        const tex = self.bufs[i].tex;
 
         _ = cf.retain(surf);
+        if (!tex.isNull()) tex.retain();
         self.layer.retain();
         self.bufs[i].shown = true;
         self.front = i_signed;
@@ -262,6 +265,7 @@ pub const SwapChain = struct {
 
         return .{
             .surface = surf,
+            .tex = tex,
             .layer = self.layer,
             .buf_idx = i,
         };
@@ -277,6 +281,7 @@ pub const SwapChain = struct {
     /// outer CATransaction together with sibling NSView geometry/visibility mutations.
     pub fn finishShowEx(self: *SwapChain, tok: PresentToken, flush: bool) void {
         defer {
+            if (!tok.tex.isNull()) tok.tex.release();
             cf.release(tok.surface);
             tok.layer.release();
         }
@@ -303,6 +308,7 @@ pub const SwapChain = struct {
 
     /// Releases a PresentToken without presenting (e.g., when surface is disposed before drain).
     pub fn cancelPresentToken(tok: PresentToken) void {
+        if (!tok.tex.isNull()) tok.tex.release();
         cf.release(tok.surface);
         tok.layer.release();
     }
