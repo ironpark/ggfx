@@ -16,6 +16,7 @@ package remote
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"image"
@@ -2439,6 +2440,56 @@ fn fragment(v: Fragment3D) -> vec4f { return v.color; }
 	}
 	if len(fake.Log) < 2 || !strings.HasPrefix(fake.Log[0], "NewDepthImage ") || !strings.Contains(fake.Log[1], "(0,0)-(8,8)") {
 		t.Fatalf("unexpected fakedriver log: %v", fake.Log)
+	}
+}
+
+func TestCompileClonesSourceAndSkipsRejectedCache(t *testing.T) {
+	const srcText = `// TestCompileClonesSourceAndSkipsRejectedCache unique marker
+fn fragment(v: Vertex) -> vec4f { return v.color; }
+`
+	src := []byte(srcText)
+	p, used, err := compile(src, graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatalf("compile valid shader failed: %v", err)
+	}
+	if used != 0 {
+		t.Fatalf("usedTextures = %d, want 0", used)
+	}
+	// Mutating the caller's slice (e.g., shared-memory batch buffer) must not affect the cached Program.
+	src[0] = 'X'
+	if string(p.Source) != srcText {
+		t.Fatalf("p.Source mutated after caller modified src buffer")
+	}
+
+	// Verify cache hit returns the exact same program and usedTextures for the original bytes.
+	p2, used2, err := compile([]byte(srcText), graphics.ShaderSrcImageCount)
+	if err != nil {
+		t.Fatalf("compile cache hit failed: %v", err)
+	}
+	if p2 != p || used2 != used {
+		t.Fatalf("compile cache hit mismatch: got (%p, %d), want (%p, %d)", p2, used2, p, used)
+	}
+
+	// A shader rejected during compilation or global validation must never populate the global cache.
+	badSrc := []byte(`// TestCompileClonesSourceAndSkipsRejectedCache bad globals
+@group(2) @binding(0) var<uniform> extra: vec4f;
+fn fragment(v: Vertex) -> vec4f { return v.color * extra; }
+`)
+	if _, _, err := compile(badSrc, graphics.ShaderSrcImageCount); err == nil {
+		t.Fatal("compile accepted shader with forbidden @group(2) uniform, want error")
+	}
+	h := sha256.New()
+	var n [4]byte
+	binary.LittleEndian.PutUint32(n[:], uint32(graphics.ShaderSrcImageCount))
+	h.Write(n[:])
+	h.Write(badSrc)
+	var k [32]byte
+	h.Sum(k[:0])
+	programsM.Lock()
+	_, cached := programs[k]
+	programsM.Unlock()
+	if cached {
+		t.Fatal("rejected shader was inserted into global programs cache")
 	}
 }
 

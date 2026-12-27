@@ -15,6 +15,7 @@
 package remote
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
@@ -935,11 +936,7 @@ func (r *Replayer) op(g graphicsdriver.Graphics, d *dec, op uint8, ctx *replayCt
 		if int64(len(src)) > int64(r.limits.MaxShaderSourceBytes)-r.liveShaderBytes-r.pendingShaderBytes() {
 			return fmt.Errorf("remote: shader source byte limit (%d) exceeded", r.limits.MaxShaderSourceBytes)
 		}
-		p, err := compile(src, int(textures))
-		if err != nil {
-			return err
-		}
-		usedTextures, err := validateShaderGlobals(p)
+		p, usedTextures, err := compile(src, int(textures))
 		if err != nil {
 			return err
 		}
@@ -1444,51 +1441,67 @@ func (r *Replayer) Dispose() {
 	r.vertices, r.indices = 0, 0
 }
 
+type cachedProgram struct {
+	program      *shader.Program
+	usedTextures uint8
+}
+
 // programs caches the programs compiled from the sources apps sent, so that an app's restart
 // skips the parse and the validation of its shaders. The compiled programs are immutable.
 var (
 	programsM sync.Mutex
-	programs  = map[[32]byte]*shader.Program{}
+	programs  = map[[32]byte]cachedProgram{}
 )
 
 // maxPrograms bounds the cache, which a viewer running app after app would otherwise grow.
 const maxPrograms = 512
 
-func compile(src []byte, textures int) (p *shader.Program, err error) {
+func compile(src []byte, textures int) (p *shader.Program, usedTextures uint8, err error) {
+	// Snapshot src into an owned slice before hashing or compiling: under a shared-memory
+	// transport, src aliases the mutable batch buffer, and an untrusted app could otherwise
+	// mutate it between hashing and WGSL compilation (TOCTOU cache poisoning across apps).
+	owned := bytes.Clone(src)
+
 	h := sha256.New()
 	var n [4]byte
 	binary.LittleEndian.PutUint32(n[:], uint32(textures))
 	h.Write(n[:])
-	h.Write(src)
+	h.Write(owned)
 	var k [32]byte
 	h.Sum(k[:0])
 
 	programsM.Lock()
-	if p, ok := programs[k]; ok {
+	if cp, ok := programs[k]; ok {
 		programsM.Unlock()
-		return p, nil
+		return cp.program, cp.usedTextures, nil
 	}
 	programsM.Unlock()
 
 	defer func() {
 		if e := recover(); e != nil {
-			p, err = nil, fmt.Errorf("remote: compiling a shader: %v", e)
+			p, usedTextures, err = nil, 0, fmt.Errorf("remote: compiling a shader: %v", e)
 		}
 	}()
-	p, err = shader.CompileUntrusted(src, textures)
+	p, err = shader.CompileUntrusted(owned, textures)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
+	}
+	// Validate shader globals before inserting into the process-wide cache so a rejected
+	// shader can never occupy or evict valid entries shared across apps.
+	usedTextures, err = validateShaderGlobals(p)
+	if err != nil {
+		return nil, 0, err
 	}
 
 	programsM.Lock()
 	if cached, ok := programs[k]; ok {
 		programsM.Unlock()
-		return cached, nil
+		return cached.program, cached.usedTextures, nil
 	}
 	if len(programs) >= maxPrograms {
 		clear(programs)
 	}
-	programs[k] = p
+	programs[k] = cachedProgram{program: p, usedTextures: usedTextures}
 	programsM.Unlock()
-	return p, nil
+	return p, usedTextures, nil
 }
