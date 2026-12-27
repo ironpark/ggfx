@@ -17,6 +17,7 @@ const ca = @import("ca.zig");
 const buffers = @import("buffers.zig");
 const pipeline = @import("pipeline.zig");
 const swapchain = @import("swapchain.zig");
+const layer_surface = @import("layer_surface.zig");
 const surface_mod = @import("surface.zig");
 
 const Diag = errors.Diag;
@@ -369,6 +370,7 @@ pub const Backend = struct {
 
     mem: MemoryCounters = .{},
     /// Textures of disposed images that submissions in flight may still hold.
+    released_images_mu: sync.Mutex = .{},
     released_images: buffers.ReleasedBytes = .{},
 
     /// Optional autorelease pool hooks called by `root.zig` around every exported C entry point.
@@ -477,7 +479,7 @@ pub const Backend = struct {
         self.flushBlitCommandEncoderIfNeeded();
         self.reusable_rpd.deinit();
         if (!self.cb.isNull()) {
-            _ = self.commitActiveCommandBuffer();
+            _ = self.commitActiveCommandBuffer(true);
         }
 
         // 3. Cancel/drain any pending main-thread presents before waiting/destroying surfaces.
@@ -586,6 +588,7 @@ pub const Backend = struct {
         self.surfaces_lock.deinit();
 
         self.released_images.deinit(gpa);
+        self.released_images_mu.deinit();
 
         // 8. Release command queue and device.
         self.cq.release();
@@ -635,8 +638,17 @@ pub const Backend = struct {
             }
             self.surfaces_lock.unlock();
 
-            // Pooled buffers expire by time even when nothing submits any more.
-            if (self.ring.evictIdlePooled()) {
+            // Reclaim completed sealed submissions and expire idle pooled buffers even when
+            // the app stops submitting.
+            const hk = self.ring.tickHousekeeping(self.gpa);
+            if (hk.had_error) {
+                self.markDeviceLost();
+            }
+            self.reclaimReleasedImages(hk.oldest_epoch);
+            self.mem.in_flight_buffer_bytes.store(hk.in_flight.bytes, .monotonic);
+            self.mem.in_flight_buffer_count.store(hk.in_flight.count, .monotonic);
+            self.mem.in_flight_submissions.store(hk.in_flight_submissions, .monotonic);
+            if (hk.pending) {
                 pending = true;
             }
 
@@ -663,6 +675,7 @@ pub const Backend = struct {
         const surfs = snapshot.items();
 
         for (surfs) |surf| {
+            surf.beginFrame();
             surf.updatePresentationState(mode, &self.ring);
         }
     }
@@ -687,12 +700,14 @@ pub const Backend = struct {
         if (snapshot.take(self, &no_diag)) |_| {
             for (snapshot.items()) |s| {
                 s.rollbackUncommitted();
+                s.endFrameAndDropIfHidden(false);
             }
         } else |_| {
             self.surfaces_lock.lock();
             var it = self.surfaces.iterator();
             while (it.next()) |entry| {
                 entry.value.*.rollbackUncommitted();
+                entry.value.*.endFrameAndDropIfHidden(false);
             }
             self.surfaces_lock.unlock();
         }
@@ -805,11 +820,12 @@ pub const Backend = struct {
     pub fn endBatch(self: *Backend, mode: abi.FlushMode, res: *abi.SubmitResult, diag: *Diag) Error!void {
         self.submits += 1;
         res.* = std.mem.zeroes(abi.SubmitResult);
+        const end_of_frame = mode != .intermediate;
 
-        try self.flushCommandBufferIfNeeded(mode == .present, res, diag);
+        try self.flushCommandBufferIfNeeded(mode == .present, end_of_frame, res, diag);
 
         // Everything this batch encoded is committed now, so no surface state it touched can
-        // be rolled back by a later batch's abort.
+        // be rolled back by a later batch's abort. Also run any deferred hidden-window drops.
         {
             var snapshot: SurfaceSnapshot = .{};
             defer snapshot.deinit(self.gpa);
@@ -817,20 +833,37 @@ pub const Backend = struct {
             if (snapshot.take(self, &no_diag)) |_| {
                 for (snapshot.items()) |s| {
                     s.onBatchEnded();
-                    if (mode != .intermediate) s.endFrameWithoutPresent();
+                    if (end_of_frame) {
+                        if (s.window_hidden.load(.acquire) and (s.chained or !s.drawable.isNull())) {
+                            self.onDiscardSurfaceTexture(s.handle, s.drawable_tex);
+                            s.discardPendingResources();
+                            s.clearPendingDrawable();
+                        }
+                        s.endFrameWithoutPresent();
+                    }
+                    s.endFrameAndDropIfHidden(end_of_frame);
                 }
             } else |_| {
                 self.surfaces_lock.lock();
                 var it = self.surfaces.iterator();
                 while (it.next()) |entry| {
-                    entry.value.*.onBatchEnded();
-                    if (mode != .intermediate) entry.value.*.endFrameWithoutPresent();
+                    const s = entry.value.*;
+                    s.onBatchEnded();
+                    if (end_of_frame) {
+                        if (s.window_hidden.load(.acquire) and (s.chained or !s.drawable.isNull())) {
+                            self.onDiscardSurfaceTexture(s.handle, s.drawable_tex);
+                            s.discardPendingResources();
+                            s.clearPendingDrawable();
+                        }
+                        s.endFrameWithoutPresent();
+                    }
+                    s.endFrameAndDropIfHidden(end_of_frame);
                 }
                 self.surfaces_lock.unlock();
             }
         }
 
-        if (mode != .intermediate) {
+        if (end_of_frame) {
             self.vb = .{};
             self.vb_offset = 0;
             self.ib = .{};
@@ -840,6 +873,11 @@ pub const Backend = struct {
             self.inline_quad_count = 0;
             self.using_inline_quads = false;
             self.bound_vb_offset = 0;
+            // If an earlier intermediate flush carried buffers into an open record and this
+            // final batch had no new CB to commit, seal that record now so gc/housekeeping can
+            // reclaim it once the earlier CBs complete.
+            self.ring.resetUploadBuffer();
+            self.ring.sealSubmission(self.gpa, &.{});
             self.ring.frame += 1;
             self.completed_frames += 1;
         }
@@ -1152,27 +1190,43 @@ pub const Backend = struct {
         if (!img.texture.isNull()) img.texture.release();
     }
 
+    fn reclaimReleasedImages(self: *Backend, oldest: ?u64) void {
+        self.released_images_mu.lock();
+        self.released_images.reclaim(oldest);
+        self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
+        self.released_images_mu.unlock();
+    }
+
     /// Takes an offscreen image the driver is letting go of out of the live count. A submission
     /// in flight may have drawn with its textures, which the GPU then keeps until it is done.
     fn noteImageReleased(self: *Backend, img: *const Image) void {
         const bytes = img.textureBytes();
         _ = self.mem.image_bytes.fetchSub(bytes, .monotonic);
         _ = self.mem.image_count.fetchSub(1, .monotonic);
-        if (self.ring.oldestEpoch() == null) return;
-        self.released_images.add(self.gpa, self.ring.epoch, bytes);
+        const active_epoch = self.ring.newestEpoch() orelse return;
+        self.released_images_mu.lock();
+        self.released_images.add(self.gpa, active_epoch, bytes);
         self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
+        self.released_images_mu.unlock();
+        // Re-check in case housekeeping reclaimed `active_epoch` concurrently before `add`.
+        if (self.ring.oldestEpoch()) |oldest| {
+            if (active_epoch < oldest) self.reclaimReleasedImages(oldest);
+        } else {
+            self.reclaimReleasedImages(null);
+        }
     }
 
     /// Stores what the ring and the standalone buffers hold, for `memoryStats`.
-    fn publishMemory(self: *Backend) void {
-        self.released_images.reclaim(self.ring.oldestEpoch());
-        self.mem.released_image_bytes.store(self.released_images.total, .monotonic);
-        const held = self.ring.inFlight();
-        self.mem.in_flight_buffer_bytes.store(held.bytes, .monotonic);
-        self.mem.in_flight_buffer_count.store(held.count, .monotonic);
-        self.mem.in_flight_submissions.store(self.ring.in_flight.items.len, .monotonic);
+    /// Returns whether housekeeping should be armed for pooled or sealed in-flight resources.
+    fn publishMemory(self: *Backend) bool {
+        const snap = self.ring.snapshot();
+        self.reclaimReleasedImages(snap.oldest_epoch);
+        self.mem.in_flight_buffer_bytes.store(snap.in_flight.bytes, .monotonic);
+        self.mem.in_flight_buffer_count.store(snap.in_flight.count, .monotonic);
+        self.mem.in_flight_submissions.store(snap.in_flight_submissions, .monotonic);
         self.mem.upload_arena_bytes.store(self.shared_upload_buf.length, .monotonic);
         self.mem.readback_buffer_bytes.store(self.readback_buf.length, .monotonic);
+        return snap.needs_housekeeping;
     }
 
     /// Reports what the device holds on the GPU. Safe to call from any thread.
@@ -1219,14 +1273,15 @@ pub const Backend = struct {
     }
 
     pub fn disposeSurface(self: *Backend, handle: u64) Error!void {
-        if (!self.hasSurface(handle)) return error.UnknownHandle;
+        const surf_pre = self.getSurfacePtr(handle) orelse return error.UnknownHandle;
         if (self.last_dst_surface_handle == handle) {
             // A non-present flush only commits; it cannot fail.
             var no_diag = Diag.none();
-            self.flushCommandBufferIfNeeded(false, null, &no_diag) catch {};
+            self.flushCommandBufferIfNeeded(false, false, null, &no_diag) catch {};
             self.last_dst_surface_handle = 0;
             self.last_dst_id = 0;
         }
+        self.onDiscardSurfaceTexture(handle, surf_pre.drawable_tex);
 
         // Serialize with any in-flight drainMainPresents item.execute() so `surf` cannot be freed
         // while a popped MainPresentItem is still accessing its swapchain.
@@ -1252,6 +1307,15 @@ pub const Backend = struct {
             return err;
         };
         self.surfaces_lock.unlock();
+
+        self.onDiscardSurfaceTexture(handle, surf.drawable_tex);
+        surf.mu.lock();
+        const last_tex = surf.last;
+        surf.mu.unlock();
+        if (!last_tex.isNull()) {
+            self.reusable_rpd.clearTextureIfMatches(last_tex);
+            self.cache.invalidateTexture(@intFromPtr(last_tex.id));
+        }
 
         surf.deinit(self.gpa);
         self.gpa.destroy(surf);
@@ -1325,7 +1389,7 @@ pub const Backend = struct {
         // next one like the frame's upload buffer), so the encoder that reads it must be in the
         // same command buffer.
         if (!self.cb.isNull() and self.encoders >= max_encoders_per_command_buffer) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
+            try self.flushCommandBufferIfNeeded(false, false, null, diag);
         }
         try self.ensureCommandBuffer(diag);
         const alloc = self.ring.uploadSpace(self.gpa, total_aligned) catch {
@@ -2119,7 +2183,7 @@ pub const Backend = struct {
 
         // Flush any open encoder and commit pending CB without presenting.
         self.flushBlitCommandEncoderIfNeeded();
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
 
         const read_buf = try self.ensureReadbackBuffer(total_aligned, diag);
         // A large readback's buffer is not kept for the next call.
@@ -2185,7 +2249,7 @@ pub const Backend = struct {
     }
 
     pub fn finishForcedFrame(self: *Backend, diag: *Diag) Error!void {
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
         const had_err = self.ring.waitAllInFlightChecked();
         self.gcBuffers();
         if (had_err or self.isDeviceLost()) {
@@ -2273,6 +2337,10 @@ pub const Backend = struct {
     }
 
     pub fn setWindowState(self: *Backend, handle: u64, flags: u32) void {
+        const hidden = (flags & abi.window_hidden) != 0;
+        const pool = if (hidden) objc.autoreleasePoolPush() else null;
+        defer if (pool != null) objc.autoreleasePoolPop(pool);
+
         self.surfaces_lock.lock();
         const surf_opt = self.surfaces.getOpt(handle);
         const surf: ?*Surface = if (surf_opt) |p| p.* else null;
@@ -2380,6 +2448,9 @@ pub const Backend = struct {
     }
 
     pub fn surfaceResetKept(self: *Backend, handle: u64) void {
+        const pool = objc.autoreleasePoolPush();
+        defer objc.autoreleasePoolPop(pool);
+
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
         if (self.surfaces.getOpt(handle)) |p| {
@@ -2392,7 +2463,7 @@ pub const Backend = struct {
     }
 
     pub fn trim(self: *Backend, diag: *Diag) Error!void {
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
         const had_err = self.ring.trim(self.gpa);
         if (!self.shared_upload_buf.isNull()) {
             self.shared_upload_buf.release();
@@ -2410,7 +2481,7 @@ pub const Backend = struct {
         self.inline_quad_count = 0;
         self.using_inline_quads = false;
         self.bound_vb_offset = 0;
-        self.publishMemory();
+        _ = self.publishMemory();
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
             diag.set("metal: command buffer execution failed");
@@ -2449,7 +2520,7 @@ pub const Backend = struct {
         // Flush any open command buffer so commands referencing the previous shared arena
         // are committed and tracked before we retire the buffer.
         if (!self.cb.isNull()) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
+            try self.flushCommandBufferIfNeeded(false, false, null, diag);
         }
 
         // If active VB/IB/quads still reference the previous shared buffer across an intermediate
@@ -2460,8 +2531,7 @@ pub const Backend = struct {
         const old_still_bound = !old_buf.isNull() and
             (self.vb.id == old_buf.id or self.ib.id == old_buf.id or self.qb.id == old_buf.id);
         if (old_still_bound) {
-            const cur = try self.ring.openRecord(self.gpa);
-            cur.buffers.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            try self.ring.ensureOpenRecordBufferCapacity(self.gpa, 1);
         }
 
         // Allocate and map the replacement buffer before retiring the previous one so a
@@ -2488,8 +2558,9 @@ pub const Backend = struct {
 
         if (!old_buf.isNull()) {
             self.ring.retireSharedBuffer(self.gpa, old_buf, old_still_bound);
-            // With no command buffer in flight the old arena went straight to the pool.
-            if (self.ring.hasPooledBuffers()) self.armHousekeeping();
+            // With no command buffer in flight the old arena went straight to the pool;
+            // otherwise a sealed submission owns it and housekeeping will reclaim it when idle.
+            if (self.ring.needsHousekeeping()) self.armHousekeeping();
         }
         self.shared_upload_buf = buf;
         self.shared_upload_ptr = ptr;
@@ -2724,14 +2795,14 @@ pub const Backend = struct {
     /// vertices opens one) is left open: committing it would cost a submission for no work.
     pub fn commitBeforeAcquire(self: *Backend, diag: *Diag) Error!void {
         if (self.cb.isNull() or self.encoders == 0) return;
-        try self.flushCommandBufferIfNeeded(false, null, diag);
+        try self.flushCommandBufferIfNeeded(false, false, null, diag);
     }
 
     pub fn gcBuffers(self: *Backend) void {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
-        self.publishMemory();
-        // The housekeeping thread evicts what stays idle in the pool, should no further gc come.
-        if (self.ring.hasPooledBuffers()) self.armHousekeeping();
+        // The housekeeping thread reclaims completed sealed submissions and evicts what stays
+        // idle in the pool, should no further gc come.
+        if (self.publishMemory()) self.armHousekeeping();
     }
 
     fn ensureCommandBuffer(self: *Backend, diag: *Diag) Error!void {
@@ -2758,7 +2829,7 @@ pub const Backend = struct {
     pub fn encoderCommandBuffer(self: *Backend, diag: *Diag) Error!mtl.CommandBuffer {
         std.debug.assert(self.bce.isNull());
         if (!self.cb.isNull() and self.encoders >= max_encoders_per_command_buffer) {
-            try self.flushCommandBufferIfNeeded(false, null, diag);
+            try self.flushCommandBufferIfNeeded(false, false, null, diag);
         }
         try self.ensureCommandBuffer(diag);
         self.encoders += 1;
@@ -2824,6 +2895,7 @@ pub const Backend = struct {
 
     const DispatchDrawableCtx = struct {
         cb: mtl.CommandBuffer,
+        ls: ?*layer_surface.LayerSurface,
         drawable: ca.MetalDrawable,
         failed: bool = false,
     };
@@ -2832,7 +2904,14 @@ pub const Backend = struct {
         const ctx: *DispatchDrawableCtx = @ptrCast(@alignCast(raw.?));
         ctx.cb.waitUntilCompleted();
         ctx.failed = ctx.cb.hasError();
-        ctx.drawable.present();
+        if (ctx.ls) |ls| {
+            if (ls.isDropped()) return;
+        }
+        ca.Transaction.begin();
+        ca.Transaction.setDisableActions(true);
+        if (ctx.ls) |ls| ls.applyOpaque();
+        if (!ctx.drawable.isNull()) ctx.drawable.present();
+        ca.Transaction.commit();
         ca.Transaction.flush();
     }
 
@@ -2865,7 +2944,9 @@ pub const Backend = struct {
     /// and promotes `committed_cleared` / clears `batch_acquired` on every live surface so
     /// mid-batch commits (drawable acquisition, readPixels, encoder cap, arena rotation) stay
     /// consistent with `abortBatch()` rollback.
-    fn commitActiveCommandBuffer(self: *Backend) mtl.CommandBuffer {
+    /// When `end_of_frame` is true, frame-scoped upload/geometry bindings are NOT carried into a
+    /// new open record so every dead end-of-frame buffer is reclaimed as soon as `cb` completes.
+    fn commitActiveCommandBuffer(self: *Backend, end_of_frame: bool) mtl.CommandBuffer {
         const cb = self.cb;
         const committed_gen = self.cb_gen;
         std.debug.assert(!cb.isNull());
@@ -2873,9 +2954,14 @@ pub const Backend = struct {
         _ = self.mem.committed_command_buffers.fetchAdd(1, .monotonic);
         self.cb = .{};
         self.encoders = 0;
-        // Vertex/index/quad bindings survive intermediate flushes, so later command buffers
-        // of this frame may still read them.
-        self.ring.sealSubmission(self.gpa, &.{ self.vb, self.ib, self.qb });
+        if (end_of_frame) {
+            self.ring.resetUploadBuffer();
+            self.ring.sealSubmission(self.gpa, &.{});
+        } else {
+            // Vertex/index/quad bindings survive intermediate flushes, so later command buffers
+            // of this frame may still read them.
+            self.ring.sealSubmission(self.gpa, &.{ self.vb, self.ib, self.qb });
+        }
 
         self.surfaces_lock.lock();
         var it = self.surfaces.iterator();
@@ -2886,14 +2972,14 @@ pub const Backend = struct {
         return cb;
     }
 
-    fn flushCommandBufferIfNeeded(self: *Backend, present: bool, out_res: ?*abi.SubmitResult, diag: *Diag) Error!void {
+    fn flushCommandBufferIfNeeded(self: *Backend, present: bool, end_of_frame: bool, out_res: ?*abi.SubmitResult, diag: *Diag) Error!void {
         self.flushBlitCommandEncoderIfNeeded();
         self.flushRenderCommandEncoderIfNeeded();
         self.reusable_rpd.clearTexture();
 
         if (!present) {
             if (self.cb.isNull()) return;
-            _ = self.commitActiveCommandBuffer();
+            _ = self.commitActiveCommandBuffer(end_of_frame);
             return;
         }
 
@@ -2926,7 +3012,7 @@ pub const Backend = struct {
             }
         }
 
-        const cb = self.commitActiveCommandBuffer();
+        const cb = self.commitActiveCommandBuffer(end_of_frame);
 
         var presented_count: u32 = 0;
         var cb_failed = false;
@@ -2941,6 +3027,7 @@ pub const Backend = struct {
                 s.batch_acquired = false;
                 s.encoded_cb_gen = 0;
                 s.cleared_cb_gen = 0;
+                s.clearPendingDrawable();
 
                 if (sc.beginPresent()) |tok| {
                     // Use `tok.tex` (retained by `beginPresent` under `sc.mu`) rather than the
@@ -2992,19 +3079,56 @@ pub const Backend = struct {
                 s.batch_acquired = false;
                 s.encoded_cb_gen = 0;
                 s.cleared_cb_gen = 0;
+                s.clearPendingDrawable();
                 s.presented(self.gpa, tex);
                 presented_count += 1;
 
-                const with_tx = if (s.layer_surf) |*ls| ls.shouldPresentWithTransaction() else false;
+                const ls_ptr = if (s.layer_surf) |*ls| ls else null;
+                const with_tx = if (ls_ptr) |ls| ls.shouldPresentWithTransaction() else false;
+                const sync_req = s.sync_present.swap(false, .acq_rel);
                 if (!with_tx) {
-                    _ = s.sync_present.swap(false, .acq_rel);
-                    if (s.layer_surf) |*ls| ls.applyOpaque();
                     // Already scheduled via cb.presentDrawable before commit.
                     d.release();
+                    if (sync_req and mode == @backingInt(abi.MainThreadMode.deferred)) {
+                        cb.retain();
+                        self.main_present_lock.lock();
+                        const push_err = self.main_presents.append(self.gpa, .{
+                            .surface_handle = s.handle,
+                            .cb = cb,
+                            .kind = .{ .metal_drawable = .{ .ls = ls_ptr, .drawable = .{} } },
+                        });
+                        self.main_present_lock.unlock();
+                        if (push_err) |_| {
+                            if (out_res) |r| r.flags |= abi.result_needs_main_thread_present;
+                        } else |_| {
+                            cb.waitUntilCompleted();
+                            if (cb.hasError()) cb_failed = true;
+                            cb.release();
+                            if (ls_ptr) |ls| {
+                                if (ls.hasPendingOpaqueChange()) {
+                                    ca.Transaction.begin();
+                                    ca.Transaction.setDisableActions(true);
+                                    ls.applyOpaque();
+                                    ca.Transaction.commit();
+                                    ca.Transaction.flush();
+                                }
+                            }
+                        }
+                    } else if (sync_req and mode == @backingInt(abi.MainThreadMode.dispatch)) {
+                        var ctx = DispatchDrawableCtx{ .cb = cb, .ls = ls_ptr, .drawable = .{} };
+                        objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
+                        if (ctx.failed) cb_failed = true;
+                    } else if (ls_ptr) |ls| {
+                        if (ls.hasPendingOpaqueChange()) {
+                            ca.Transaction.begin();
+                            ca.Transaction.setDisableActions(true);
+                            ls.applyOpaque();
+                            ca.Transaction.commit();
+                            ca.Transaction.flush();
+                        }
+                    }
                 } else {
-                    const sync_req = s.sync_present.swap(false, .acq_rel);
                     const need_main = s.live_resizing.load(.acquire) or sync_req;
-                    const ls_ptr = if (s.layer_surf) |*ls| ls else null;
                     if (need_main and mode == @backingInt(abi.MainThreadMode.deferred)) {
                         cb.retain();
                         self.main_present_lock.lock();
@@ -3020,22 +3144,27 @@ pub const Backend = struct {
                             cb.waitUntilCompleted();
                             if (cb.hasError()) cb_failed = true;
                             cb.release();
+                            ca.Transaction.begin();
+                            ca.Transaction.setDisableActions(true);
                             if (ls_ptr) |ls| ls.applyOpaque();
                             d.present();
+                            ca.Transaction.commit();
                             ca.Transaction.flush();
                             d.release();
                         }
                     } else if (need_main and mode == @backingInt(abi.MainThreadMode.dispatch)) {
-                        var ctx = DispatchDrawableCtx{ .cb = cb, .drawable = d };
-                        if (ls_ptr) |ls| ls.applyOpaque();
+                        var ctx = DispatchDrawableCtx{ .cb = cb, .ls = ls_ptr, .drawable = d };
                         objc.dispatchSyncMain(&ctx, dispatchDrawableShow);
                         if (ctx.failed) cb_failed = true;
                         d.release();
                     } else {
                         cb.waitUntilScheduled();
                         if (cb.hasError()) cb_failed = true;
+                        ca.Transaction.begin();
+                        ca.Transaction.setDisableActions(true);
                         if (ls_ptr) |ls| ls.applyOpaque();
                         d.present();
+                        ca.Transaction.commit();
                         ca.Transaction.flush();
                         d.release();
                     }
@@ -3115,9 +3244,7 @@ test "intermediate submits and readbacks stay bounded without a frame boundary (
         if (i == 0) readback_id = be.readback_buf.id;
         try std.testing.expectEqual(readback_id, be.readback_buf.id);
 
-        var retained: usize = 0;
-        for (be.ring.in_flight.items) |r| retained += r.cbs.items.len;
-        max_retained = @max(max_retained, retained);
+        max_retained = @max(max_retained, be.ring.retainedCommandBuffers());
     }
     try std.testing.expectEqual(@as(u64, 0), be.ring.frame);
     // The readback waited for everything, so the next submit's gc recycles every earlier
@@ -3170,11 +3297,7 @@ test "large uploads and readbacks use buffers of their own (real Metal)" {
     try std.testing.expect(be.ring.upload_buffer.isNull());
     try std.testing.expect(be.cb.id != full_cb.id);
     try std.testing.expectEqual(@as(u32, 1), be.encoders);
-    const open = be.ring.in_flight.items[be.ring.in_flight.items.len - 1];
-    try std.testing.expectEqual(be.ring.epoch, open.epoch);
-    var staged = false;
-    for (open.buffers.items) |b| staged = staged or b.length == buffers.allocationLength(payload.len);
-    try std.testing.expect(staged);
+    try std.testing.expect(be.ring.openRecordHasBufferLen(buffers.allocationLength(payload.len)));
     var res: abi.SubmitResult = undefined;
     try be.endBatch(.intermediate, &res, &diag);
 
@@ -3388,4 +3511,218 @@ test "a frame commits once as it takes its drawable and once at its end (real Me
         try be.disposeImage(2);
     }
     try std.testing.expect(!be.isDeviceLost());
+}
+
+test "endBatch seals dead end-of-frame buffers and housekeeping reclaims them while idle (B4/B8, real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    // Case 1 (B4 + B8): Submit a frame with vertices, large quads, writePixels, and a disposed
+    // image, then go completely idle without calling finishForcedFrame or another beginBatch.
+    {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+
+        try be.beginBatch(&diag);
+        try be.newImage(1, 32, 32, 0, 0, .rgba8, false, &diag);
+        const verts: [24]f32 = @splat(0);
+        const idxs = [_]u32{ 0, 1, 2 };
+        try be.setVertices(&verts, &idxs, &diag);
+        var quads: [metal_max_inline_quads + 4]abi.QuadInstance = @splat(std.mem.zeroes(abi.QuadInstance));
+        try be.setQuads(&quads, &diag);
+        var payload: [32 * 32 * 4]u8 = @splat(0x7F);
+        const regions = [_]abi.PixelsRegion{.{
+            .rect = .{ .x0 = 0, .y0 = 0, .x1 = 32, .y1 = 32 },
+            .payload_offset = 0,
+            .payload_len = payload.len,
+        }};
+        try be.writePixels(1, &regions, &payload, 0, &diag);
+        try be.disposeImage(1);
+
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.end_frame, &res, &diag);
+    }
+
+    // Wait up to 1s for housekeepingMain to asynchronously reclaim the final frame's sealed
+    // submission and released_image_bytes while completely idle.
+    var st: abi.MemoryStats = undefined;
+    var waited_ms: u64 = 0;
+    while (waited_ms < 1000) : (waited_ms += 10) {
+        be.memoryStats(&st);
+        if (st.in_flight_submissions == 0 and st.in_flight_buffer_count == 0 and st.released_image_bytes == 0) {
+            break;
+        }
+        time.sleepNs(10 * std.time.ns_per_ms);
+    }
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_count);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_bytes);
+    try std.testing.expectEqual(@as(u64, 0), st.released_image_bytes);
+    try std.testing.expect(st.pooled_buffer_count >= 1);
+
+    // Case 2 (B4): Intermediate flush carries vb/ib/upload_buffer into an open record, followed by
+    // an empty end_frame batch with no new CB -> open record must still be sealed & reclaimed.
+    {
+        const pool = Backend.enterAutoreleasePool();
+        defer Backend.leaveAutoreleasePool(pool);
+
+        try be.beginBatch(&diag);
+        const verts: [24]f32 = @splat(0);
+        const idxs = [_]u32{ 0, 1, 2 };
+        try be.setVertices(&verts, &idxs, &diag);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.intermediate, &res, &diag);
+
+        try be.beginBatch(&diag);
+        try be.endBatch(.end_frame, &res, &diag);
+        try be.finishForcedFrame(&diag);
+    }
+    be.memoryStats(&st);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 0), st.in_flight_buffer_count);
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "Backend mid-frame hide drops SwapChain at endBatch, LayerSurface sync_present, disposeSurface cache/RPD clear, and off-thread autorelease (B3/B6/B9/B10, real Metal)" {
+    const gpa = std.testing.allocator;
+    const rt = objc.ensureLoaded() orelse return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+    var appkit = dynlib.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    defer appkit.close();
+    const view_class = rt.objc_getClass("NSView") orelse return error.SkipZigTest;
+
+    const outer_pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(outer_pool);
+
+    // --- Part A (B3 + B9 + B10): SwapChain backend ---
+    {
+        const view = objc.send(*const fn (objc.Class, objc.Sel) callconv(.c) objc.Id)(view_class, rt.sels.new);
+        if (view == null) return error.SkipZigTest;
+        defer objc.release(view);
+
+        var err_buf: [256]u8 = undefined;
+        var diag = Diag.init(&err_buf, err_buf.len);
+        const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+        var caps: abi.DriverCaps = undefined;
+        const be = try Backend.init(gpa, &opts, &caps, &diag);
+        defer be.deinit();
+
+        const desc = std.mem.zeroInit(abi.SurfaceDesc, .{
+            .struct_size = @sizeOf(abi.SurfaceDesc),
+            .kind = @backingInt(abi.SurfaceKind.nsview),
+            .handle1 = @as(u64, @intFromPtr(view)),
+        });
+        var surf_caps: abi.SurfaceCaps = undefined;
+        const surface = try be.createSurface(&desc, &surf_caps, &diag);
+
+        // B3: Hide mid-frame, then present -> endBatch runs deferred SwapChain drop.
+        try be.beginBatch(&diag);
+        try be.newScreenImage(1, surface, 32, 24, &diag);
+        const screen = try be.images.get(1);
+        const tex = try be.imageTexture(screen, &diag);
+        try std.testing.expect(!tex.isNull());
+        be.setWindowState(surface, abi.window_hidden);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.present, &res, &diag);
+
+        const surf_ptr = be.getSurfacePtr(surface).?;
+        try std.testing.expect(surf_ptr.swap_chain.?.dropped);
+        try std.testing.expectEqual(@as(i32, -1), surf_ptr.swap_chain.?.front);
+        try std.testing.expect(surf_ptr.swap_chain.?.bufs[0].surface == null);
+        try std.testing.expect(surf_ptr.swap_chain.?.bufs[1].surface == null);
+        try std.testing.expect(!be.surfaceKept(surface));
+
+        // B10: Calling setWindowState(hidden) and surfaceResetKept off the main thread (no outer pool).
+        be.setWindowState(surface, 0);
+        try be.beginBatch(&diag);
+        _ = try be.imageTexture(screen, &diag);
+        try be.endBatch(.present, &res, &diag);
+        try std.testing.expect(be.surfaceKept(surface));
+
+        const OffThread = struct {
+            fn run(b: *Backend, h: u64) void {
+                b.surfaceResetKept(h);
+                b.setWindowState(h, abi.window_hidden);
+            }
+        };
+        const t = try std.Thread.spawn(.{}, OffThread.run, .{ be, surface });
+        t.join();
+        try std.testing.expect(!be.surfaceKept(surface));
+        try std.testing.expect(surf_ptr.swap_chain.?.dropped);
+
+        // B9: disposeSurface must clear ReusableRenderPass and BindCache for surf.drawable_tex
+        // even when last_dst_surface_handle == 0 (e.g., offscreen pass sampled drawable_tex).
+        be.setWindowState(surface, 0);
+        try be.beginBatch(&diag);
+        const live_tex = try be.imageTexture(screen, &diag);
+        try std.testing.expect(!live_tex.isNull());
+        // Simulate reusable_rpd and BindCache holding surf.drawable_tex while offscreen is target.
+        const cb = try be.encoderCommandBuffer(&diag);
+        const tmp_rce = be.reusable_rpd.beginEncoder(cb, live_tex, .load, .{});
+        try std.testing.expect(!tmp_rce.isNull());
+        tmp_rce.endEncoding();
+        be.cache.textures[0] = @intFromPtr(live_tex.id);
+        be.last_dst_surface_handle = 0;
+
+        try be.disposeSurface(surface);
+        try std.testing.expect(be.reusable_rpd.last_tex == null);
+        try std.testing.expectEqual(@as(usize, 0), be.cache.textures[0]);
+        try be.endBatch(.end_frame, &res, &diag);
+    }
+
+    // --- Part B (B6): LayerSurface (no_iosurface) fullscreen late sync_present in deferred mode ---
+    {
+        const view = objc.send(*const fn (objc.Class, objc.Sel) callconv(.c) objc.Id)(view_class, rt.sels.new);
+        if (view == null) return error.SkipZigTest;
+        defer objc.release(view);
+
+        var err_buf: [256]u8 = undefined;
+        var diag = Diag.init(&err_buf, err_buf.len);
+        const opts = std.mem.zeroInit(abi.DeviceOptions, .{
+            .struct_size = @sizeOf(abi.DeviceOptions),
+            .flags = abi.device_metal_no_iosurface,
+            .main_thread_mode = @backingInt(abi.MainThreadMode.deferred),
+        });
+        var caps: abi.DriverCaps = undefined;
+        const be = try Backend.init(gpa, &opts, &caps, &diag);
+        defer be.deinit();
+
+        const desc = std.mem.zeroInit(abi.SurfaceDesc, .{
+            .struct_size = @sizeOf(abi.SurfaceDesc),
+            .kind = @backingInt(abi.SurfaceKind.nsview),
+            .handle1 = @as(u64, @intFromPtr(view)),
+        });
+        var surf_caps: abi.SurfaceCaps = undefined;
+        const surface = try be.createSurface(&desc, &surf_caps, &diag);
+        defer be.disposeSurface(surface) catch {};
+
+        // Fullscreen opaque -> presentsWithTransaction = false, supportsUnderlay = false.
+        be.setWindowState(surface, abi.window_fullscreen);
+        try be.beginBatch(&diag);
+        try std.testing.expect(!be.surfaceSupportsUnderlay(surface));
+        try be.newScreenImage(1, surface, 32, 24, &diag);
+        const screen = try be.images.get(1);
+        const tex = try be.imageTexture(screen, &diag);
+        // Late setOpaque(false) after beginBatch must NOT silently drop sync_present!
+        be.surfaceSetOpaque(surface, false);
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.present, &res, &diag);
+        if (!tex.isNull()) {
+            try std.testing.expect((res.flags & abi.result_needs_main_thread_present) != 0);
+            const presented_h = try be.presentNextOnMainThread(true, &diag);
+            try std.testing.expectEqual(surface, presented_h);
+            const surf_ptr = be.getSurfacePtr(surface).?;
+            try std.testing.expect(!surf_ptr.layer_surf.?.hasPendingOpaqueChange());
+        }
+        try be.disposeImage(1);
+        try std.testing.expect(!be.isDeviceLost());
+    }
 }

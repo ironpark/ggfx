@@ -40,13 +40,19 @@ pub const MainPresentItem = struct {
         switch (self.kind) {
             .swap_chain => |s| s.sc.finishShowEx(s.tok, flush),
             .metal_drawable => |m| {
+                if (m.ls) |ls| {
+                    if (ls.isDropped()) {
+                        if (!m.drawable.isNull()) m.drawable.release();
+                        return failed;
+                    }
+                }
                 ca.Transaction.begin();
                 ca.Transaction.setDisableActions(true);
                 if (m.ls) |ls| ls.applyOpaque();
-                m.drawable.present();
+                if (!m.drawable.isNull()) m.drawable.present();
                 ca.Transaction.commit();
                 if (flush) ca.Transaction.flush();
-                m.drawable.release();
+                if (!m.drawable.isNull()) m.drawable.release();
             },
         }
         return failed;
@@ -56,7 +62,7 @@ pub const MainPresentItem = struct {
         self.cb.release();
         switch (self.kind) {
             .swap_chain => |s| swapchain.SwapChain.cancelPresentToken(s.tok),
-            .metal_drawable => |m| m.drawable.release(),
+            .metal_drawable => |m| if (!m.drawable.isNull()) m.drawable.release(),
         }
     }
 };
@@ -71,6 +77,12 @@ pub const DrawableState = enum {
     /// `Kept()` told the caller it started from `last`, but `startFrom` could not copy `last`
     /// (window hidden or size mismatch); must never be recorded as `last` on present.
     incomplete,
+};
+
+/// Optional hook invoked during `Surface.finishDrop` (used by unit tests to observe/synchronize drops).
+pub const DropHook = struct {
+    ctx: ?*anyopaque = null,
+    call: *const fn (?*anyopaque) void,
 };
 
 /// Presentation target bound to an NSView.
@@ -108,6 +120,20 @@ pub const Surface = struct {
     /// Generation of the command buffer that encoded the clear / `startFrom` blit / `coversLocked` draw.
     cleared_cb_gen: u64 = 0,
 
+    // Serializes frame activity, pending drawable ownership, hidden-window drawable reclamation,
+    // and surface release (matching Go view_darwin.go). Never held across blocking Metal waits.
+    state_mu: sync.Mutex = .{},
+    state_cond: sync.Condition = .{},
+    in_frame: bool = false,
+    has_pending: bool = false,
+    pending_after_end_frame: bool = false,
+    dropping: bool = false,
+    released: bool = false,
+    drop_hide_gen: u64 = 0,
+    dropped_gen: u64 = 0,
+    drawables_dropped: bool = false,
+    drop_hook: ?DropHook = null,
+
     // Kept / damage state protected by `mu` (accessed from frame goroutine and render thread).
     mu: sync.Mutex = .{},
     last: mtl.Texture = .{},
@@ -119,6 +145,132 @@ pub const Surface = struct {
     damaged: bool = false,
     last_damage: std.ArrayList(abi.Rect) = .empty,
     has_last_damage: bool = false,
+
+    fn waitNotDroppingLocked(self: *Surface) void {
+        while (self.dropping) {
+            self.state_cond.wait(&self.state_mu);
+        }
+    }
+
+    pub fn beginFrame(self: *Surface) void {
+        self.state_mu.lock();
+        self.waitNotDroppingLocked();
+        self.in_frame = true;
+        self.pending_after_end_frame = false;
+        self.state_mu.unlock();
+    }
+
+    pub fn beginPendingDrawable(self: *Surface) bool {
+        self.state_mu.lock();
+        self.waitNotDroppingLocked();
+        if (self.released) {
+            self.state_mu.unlock();
+            return false;
+        }
+        self.has_pending = true;
+        self.pending_after_end_frame = false;
+        self.drawables_dropped = false;
+        self.state_mu.unlock();
+        return true;
+    }
+
+    pub fn clearPendingDrawable(self: *Surface) void {
+        self.state_mu.lock();
+        self.has_pending = false;
+        self.pending_after_end_frame = false;
+        self.state_mu.unlock();
+    }
+
+    pub fn beginRelease(self: *Surface) bool {
+        self.state_mu.lock();
+        self.waitNotDroppingLocked();
+        if (self.released) {
+            self.state_mu.unlock();
+            return false;
+        }
+        self.released = true;
+        self.in_frame = false;
+        self.has_pending = false;
+        self.pending_after_end_frame = false;
+        self.state_mu.unlock();
+        return true;
+    }
+
+    /// Marks the end of a render batch on the rendering thread and, if the window is hidden
+    /// and no intermediate-flush drawable remains in flight, runs the deferred drop.
+    pub fn endFrameAndDropIfHidden(self: *Surface, end_of_frame: bool) void {
+        self.state_mu.lock();
+        self.in_frame = false;
+        if (end_of_frame and self.has_pending) {
+            self.pending_after_end_frame = true;
+        }
+        self.dropIfHiddenLocked(true, true);
+    }
+
+    /// Reclaims drawables when no render batch or unpresented drawable is active and a hide
+    /// transition or newly acquired hidden drawable needs reclamation.
+    pub fn dropIfHidden(self: *Surface) void {
+        self.state_mu.lock();
+        self.dropIfHiddenLocked(false, true);
+    }
+
+    fn dropIfHiddenLocked(self: *Surface, allow_discard_pending: bool, reset_kept: bool) void {
+        const can_drop_pending = allow_discard_pending and self.has_pending and self.pending_after_end_frame;
+        if (self.released or
+            self.in_frame or
+            (self.has_pending and !can_drop_pending) or
+            self.dropping or
+            !self.window_hidden.load(.acquire) or
+            (self.drop_hide_gen <= self.dropped_gen and self.drawables_dropped))
+        {
+            self.state_mu.unlock();
+            return;
+        }
+        const gen = self.drop_hide_gen;
+        self.dropping = true;
+        if (can_drop_pending) {
+            self.has_pending = false;
+            self.pending_after_end_frame = false;
+        }
+        self.state_mu.unlock();
+
+        self.finishDrop(gen, can_drop_pending, reset_kept);
+    }
+
+    fn finishDrop(self: *Surface, gen: u64, discard_pending: bool, reset_kept: bool) void {
+        defer {
+            self.state_mu.lock();
+            if (gen > self.dropped_gen) self.dropped_gen = gen;
+            self.drawables_dropped = true;
+            self.dropping = false;
+            self.state_cond.broadcast();
+            self.state_mu.unlock();
+        }
+        if (discard_pending) {
+            self.discardPendingResources();
+        }
+        if (reset_kept) {
+            self.resetKeptAndDamage();
+        }
+        if (self.drop_hook) |hook| {
+            hook.call(hook.ctx);
+        }
+        if (self.swap_chain) |*sc| {
+            sc.drop();
+        } else if (self.layer_surf) |*ls| {
+            ls.dropDrawables();
+        }
+    }
+
+    pub fn resetKeptAndDamage(self: *Surface) void {
+        self.mu.lock();
+        self.forgetLastLocked();
+        self.keep = false;
+        self.pending_state = .fresh;
+        self.damage.clearRetainingCapacity();
+        self.damaged = false;
+        self.mu.unlock();
+    }
 
     pub fn init(
         self: *Surface,
@@ -156,7 +308,8 @@ pub const Surface = struct {
     }
 
     pub fn deinit(self: *Surface, gpa: Allocator) void {
-        self.discardPending();
+        _ = self.beginRelease();
+        self.discardPendingResources();
 
         self.mu.lock();
         self.forgetLastLocked();
@@ -176,11 +329,13 @@ pub const Surface = struct {
             ls.release();
             self.layer_surf = null;
         }
+        self.state_cond.deinit();
+        self.state_mu.deinit();
     }
 
-    /// Drops any acquired-but-unpresented drawable or swap-chain slot (including resetting `sc.drawing`).
-    /// Must run on the rendering thread; callers flush any active render encoder targeting this surface first.
-    pub fn discardPending(self: *Surface) void {
+    /// Releases any acquired-but-unpresented drawable or swap-chain slot without updating
+    /// `state_mu` lifecycle flags. Callers must serialize via `state_mu` (`dropping` or render thread).
+    pub fn discardPendingResources(self: *Surface) void {
         if (self.chained) {
             if (self.swap_chain) |*sc| {
                 sc.discardDrawing();
@@ -198,6 +353,14 @@ pub const Surface = struct {
         self.batch_acquired = false;
         self.encoded_cb_gen = 0;
         self.cleared_cb_gen = 0;
+    }
+
+    /// Drops any acquired-but-unpresented drawable or swap-chain slot (including resetting `sc.drawing`).
+    /// Must run on the rendering thread; callers flush any active render encoder targeting this surface first.
+    pub fn discardPending(self: *Surface) void {
+        self.discardPendingResources();
+        self.clearPendingDrawable();
+        self.dropIfHidden();
     }
 
     /// Promotes uncommitted per-CB surface state once the command buffer `committed_gen`
@@ -329,7 +492,9 @@ pub const Surface = struct {
     }
 
     pub fn supportsUnderlay(self: *Surface) bool {
-        return self.swap_chain != null or self.layer_surf != null;
+        if (self.swap_chain != null) return true;
+        if (self.layer_surf) |*ls| return ls.shouldPresentWithTransaction();
+        return false;
     }
 
     pub fn setOpaque(self: *Surface, opaque_flag: bool) void {
@@ -364,13 +529,26 @@ pub const Surface = struct {
             self.mu.unlock();
         }
 
-        if (!was_hidden and hidden) {
-            if (self.swap_chain) |*sc| {
-                sc.drop();
-            } else if (self.layer_surf) |*ls| {
-                ls.dropDrawables();
-            }
+        if (!hidden or was_hidden) {
+            return;
         }
+
+        self.state_mu.lock();
+        self.drop_hide_gen +%= 1;
+        const gen = self.drop_hide_gen;
+        const can_drop_pending = self.has_pending and self.pending_after_end_frame;
+        if (self.released or self.in_frame or (self.has_pending and !can_drop_pending) or self.dropping) {
+            self.state_mu.unlock();
+            return;
+        }
+        self.dropping = true;
+        if (can_drop_pending) {
+            self.has_pending = false;
+            self.pending_after_end_frame = false;
+        }
+        self.state_mu.unlock();
+
+        self.finishDrop(gen, can_drop_pending, false);
     }
 
     pub fn kept(self: *Surface) bool {
@@ -550,11 +728,22 @@ pub const Surface = struct {
         }
         if (self.swap_chain) |*sc| {
             if (!self.chained) {
+                if (!self.beginPendingDrawable()) return .{};
+                errdefer {
+                    self.discardPending();
+                    self.mu.lock();
+                    self.pending_state = .fresh;
+                    self.mu.unlock();
+                }
                 try backend_ctx.commitBeforeAcquire(diag);
                 self.display_link.waitForRefresh();
                 backend_ctx.armHousekeeping();
                 const acq = sc.acquire(self.drawable_width, self.drawable_height);
-                if (acq.tex.isNull()) return .{};
+                if (acq.tex.isNull()) {
+                    self.clearPendingDrawable();
+                    self.dropIfHidden();
+                    return .{};
+                }
                 self.chained = true;
                 self.drawable_tex = acq.tex;
                 self.cleared = false;
@@ -564,12 +753,6 @@ pub const Surface = struct {
                 self.mu.lock();
                 self.pending_hide_gen = self.hide_gen;
                 self.mu.unlock();
-                errdefer {
-                    self.discardPending();
-                    self.mu.lock();
-                    self.pending_state = .fresh;
-                    self.mu.unlock();
-                }
                 self.cleared = try self.startFrom(acq.tex, acq.previous, backend_ctx, diag);
                 self.batch_acquired = true;
                 backend_ctx.gcBuffers();
@@ -578,16 +761,36 @@ pub const Surface = struct {
         }
         if (self.layer_surf) |*ls| {
             if (self.drawable.isNull()) {
+                if (!self.beginPendingDrawable()) return .{};
+                errdefer {
+                    self.discardPending();
+                    self.mu.lock();
+                    self.pending_state = .fresh;
+                    self.mu.unlock();
+                }
                 ls.applyDrawableSizeIfNeeded(self.live_resizing.load(.acquire), main_thread_mode);
                 try backend_ctx.commitBeforeAcquire(diag);
                 self.display_link.waitForRefresh();
                 backend_ctx.armHousekeeping();
                 const d = ls.nextDrawable();
-                if (d.isNull()) return .{};
+                if (d.isNull()) {
+                    self.clearPendingDrawable();
+                    self.dropIfHidden();
+                    return .{};
+                }
+                const tex = d.texture();
+                if (tex.isNull() or tex.width() != self.drawable_width or tex.height() != self.drawable_height) {
+                    // Reject any drawable whose texture size does not match our viewport (e.g., a
+                    // stale 1x1 drawable) so drawCommon never encodes an out-of-bounds scissor rect.
+                    ls.markDrawableSizeDirty();
+                    self.clearPendingDrawable();
+                    self.dropIfHidden();
+                    return .{};
+                }
                 // Retain across intermediate flushes that drain the autorelease pool (#3704).
                 d.retain();
                 self.drawable = d;
-                self.drawable_tex = d.texture();
+                self.drawable_tex = tex;
                 self.cleared = false;
                 self.committed_cleared = false;
                 self.encoded_cb_gen = 0;
@@ -595,12 +798,6 @@ pub const Surface = struct {
                 self.mu.lock();
                 self.pending_hide_gen = self.hide_gen;
                 self.mu.unlock();
-                errdefer {
-                    self.discardPending();
-                    self.mu.lock();
-                    self.pending_state = .fresh;
-                    self.mu.unlock();
-                }
                 self.cleared = try self.startFrom(self.drawable_tex, false, backend_ctx, diag);
                 self.batch_acquired = true;
                 backend_ctx.gcBuffers();
@@ -623,6 +820,8 @@ pub const Surface = struct {
 
 test "Surface CB commit promotion, abortBatch rollback, and DrawableState transitions" {
     var surf = Surface{ .handle = 1 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);
@@ -692,6 +891,8 @@ test "Surface CB commit promotion, abortBatch rollback, and DrawableState transi
 
 test "Surface cb_gen prevents rollover/pre-acquire commit from promoting newly acquired surface" {
     var surf = Surface{ .handle = 2 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);
@@ -794,6 +995,8 @@ test "Surface cb_gen prevents rollover/pre-acquire commit from promoting newly a
 
 test "Surface batch end closes the rollback window for a drawable acquired without encoding" {
     var surf = Surface{ .handle = 3 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);
@@ -838,10 +1041,13 @@ test "Surface batch end closes the rollback window for a drawable acquired witho
 
 test "Surface screen image rollback reverts the resize made by the rolled-back image" {
     var surf = Surface{ .handle = 4 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);
     surf.layer_surf = .{ .ml = .{} };
+    defer surf.layer_surf.?.mu.deinit();
 
     const Ctx = struct {
         discards: usize = 0,
@@ -903,6 +1109,8 @@ test "SwapChain PresentToken retains MTLTexture across concurrent drop and skips
     defer dev.release();
 
     var surf = Surface{ .handle = 5 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
     defer surf.mu.deinit();
     defer surf.damage.deinit(std.testing.allocator);
     defer surf.last_damage.deinit(std.testing.allocator);
@@ -953,4 +1161,263 @@ test "SwapChain PresentToken retains MTLTexture across concurrent drop and skips
     try std.testing.expect(!surf.last.isNull());
     try std.testing.expect(surf.kept());
     swapchain.SwapChain.cancelPresentToken(tok2);
+}
+
+test {
+    _ = cvdisplaylink;
+    _ = swapchain;
+}
+
+test "Surface serializes concurrent dropDrawables against beginFrame and acquire (B2)" {
+    var surf = Surface{ .handle = 6 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+    surf.layer_surf = .{ .ml = .{} };
+    defer surf.layer_surf.?.mu.deinit();
+    surf.setDrawableSize(100, 60);
+    surf.layer_surf.?.applyDrawableSizeIfNeeded(false, 0);
+
+    // Part 1: While a frame & pending drawable are active, setWindowState(hidden) defers drop
+    // instead of racing with acquireTexture() / nextDrawable().
+    const Counter = struct {
+        drops: std.atomic.Value(usize) = .init(0),
+        fn onDrop(raw: ?*anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            _ = self.drops.fetchAdd(1, .acq_rel);
+        }
+    };
+    var counter = Counter{};
+    surf.drop_hook = .{ .ctx = &counter, .call = Counter.onDrop };
+
+    surf.beginFrame();
+    try std.testing.expect(surf.beginPendingDrawable());
+    surf.setWindowState(abi.window_hidden);
+    try std.testing.expectEqual(@as(usize, 0), counter.drops.load(.acquire));
+    try std.testing.expect(!surf.layer_surf.?.isDropped());
+    try std.testing.expect(!surf.layer_surf.?.drawable_size_dirty);
+
+    // Clearing pending + ending the frame runs the deferred drop and marks drawable_size_dirty.
+    surf.clearPendingDrawable();
+    surf.endFrameAndDropIfHidden(true);
+    try std.testing.expectEqual(@as(usize, 1), counter.drops.load(.acquire));
+    try std.testing.expect(surf.layer_surf.?.isDropped());
+    try std.testing.expect(surf.layer_surf.?.drawable_size_dirty);
+
+    // Part 2: When dropDrawables is actively running on another thread, beginFrame() blocks
+    // until dropping finishes so applyDrawableSizeIfNeeded() always sees drawable_size_dirty.
+    surf.setWindowState(0);
+    surf.layer_surf.?.applyDrawableSizeIfNeeded(false, 0);
+    const Gate = struct {
+        mu: sync.Mutex = .{},
+        cv: sync.Condition = .{},
+        entered: bool = false,
+        release: bool = false,
+        frame_entered: std.atomic.Value(bool) = .init(false),
+        fn onDrop(raw: ?*anyopaque) void {
+            const g: *@This() = @ptrCast(@alignCast(raw.?));
+            g.mu.lock();
+            g.entered = true;
+            g.cv.broadcast();
+            while (!g.release) {
+                g.cv.wait(&g.mu);
+            }
+            g.mu.unlock();
+        }
+        fn runHide(s: *Surface) void {
+            s.setWindowState(abi.window_hidden);
+        }
+        fn runBeginFrame(s: *Surface, g: *@This()) void {
+            s.beginFrame();
+            g.frame_entered.store(true, .release);
+        }
+    };
+    var gate = Gate{};
+    defer gate.cv.deinit();
+    defer gate.mu.deinit();
+    surf.drop_hook = .{ .ctx = &gate, .call = Gate.onDrop };
+
+    const hide_thread = try std.Thread.spawn(.{}, Gate.runHide, .{&surf});
+    gate.mu.lock();
+    while (!gate.entered) gate.cv.wait(&gate.mu);
+    gate.mu.unlock();
+
+    const frame_thread = try std.Thread.spawn(.{}, Gate.runBeginFrame, .{ &surf, &gate });
+    // Give frame_thread a moment to reach waitNotDroppingLocked; it must NOT pass while dropping.
+    @import("../time.zig").sleepNs(10 * std.time.ns_per_ms);
+    try std.testing.expect(!gate.frame_entered.load(.acquire));
+
+    gate.mu.lock();
+    gate.release = true;
+    gate.cv.broadcast();
+    gate.mu.unlock();
+
+    hide_thread.join();
+    frame_thread.join();
+    try std.testing.expect(gate.frame_entered.load(.acquire));
+    try std.testing.expect(surf.layer_surf.?.drawable_size_dirty);
+    surf.drop_hook = null;
+    surf.endFrameAndDropIfHidden(true);
+}
+
+test "LayerSurface acquireTexture rejects mismatched 1x1 drawable and restores real size (B2, real Metal)" {
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    const dynlib = @import("../dynlib.zig");
+    _ = dynlib.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const dev = mtl.createSystemDefaultDevice() orelse return error.SkipZigTest;
+    defer dev.release();
+
+    var surf = Surface{ .handle = 7 };
+    defer surf.deinit(std.testing.allocator);
+    surf.layer_surf = layer_surface.LayerSurface.create(dev, 1, false) orelse return error.SkipZigTest;
+    surf.setDrawableSize(64, 48);
+    // Simulate a stale 1x1 layer size with dirty cleared so nextDrawable returns a 1x1 drawable.
+    surf.layer_surf.?.ml.setDrawableSize(1, 1);
+    surf.layer_surf.?.drawable_size_dirty = false;
+
+    const DummyCtx = struct {
+        gpa: Allocator,
+        cb_gen: u64 = 0,
+        pub fn onDiscardSurfaceTexture(_: *@This(), _: u64, _: mtl.Texture) void {}
+        pub fn commitBeforeAcquire(_: *@This(), _: *Diag) Error!void {}
+        pub fn armHousekeeping(_: *@This()) void {}
+        pub fn gcBuffers(_: *@This()) void {}
+        pub fn flushRenderCommandEncoderIfNeeded(_: *@This()) void {}
+        pub fn encoderCommandBuffer(_: *@This(), _: *Diag) Error!mtl.CommandBuffer {
+            return .{};
+        }
+        pub fn copyTextureRegions(_: *@This(), _: mtl.CommandBuffer, _: mtl.Texture, _: mtl.Texture, _: u32, _: u32, _: []const abi.Rect, _: *Diag) Error!void {}
+    };
+    var ctx = DummyCtx{ .gpa = std.testing.allocator };
+    var diag = Diag.none();
+
+    surf.beginFrame();
+    const rejected = try surf.acquireTexture(0, &ctx, &diag);
+    try std.testing.expect(rejected.isNull());
+    try std.testing.expect(surf.drawable.isNull());
+    try std.testing.expect(!surf.has_pending);
+    try std.testing.expect(surf.layer_surf.?.drawable_size_dirty);
+
+    // Next acquire restores 64x48 and yields a full-size drawable.
+    const ok_tex = try surf.acquireTexture(0, &ctx, &diag);
+    if (!ok_tex.isNull()) {
+        try std.testing.expectEqual(@as(u32, 64), ok_tex.width());
+        try std.testing.expectEqual(@as(u32, 48), ok_tex.height());
+    }
+    surf.discardPending();
+    surf.endFrameAndDropIfHidden(true);
+}
+
+test "SwapChain mid-frame hide defers drop to endFrameAndDropIfHidden and drops on quiescent hide after EndFrame (B3, real Metal)" {
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    const dynlib = @import("../dynlib.zig");
+    _ = dynlib.DynLib.openZ("/System/Library/Frameworks/AppKit.framework/AppKit") catch return error.SkipZigTest;
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const dev = mtl.createSystemDefaultDevice() orelse return error.SkipZigTest;
+    defer dev.release();
+
+    var surf = Surface{ .handle = 8 };
+    defer surf.deinit(std.testing.allocator);
+    surf.swap_chain = swapchain.SwapChain.create(dev, 1, false) orelse return error.SkipZigTest;
+    surf.setDrawableSize(32, 24);
+
+    const DummyCtx = struct {
+        gpa: Allocator,
+        cb_gen: u64 = 0,
+        pub fn onDiscardSurfaceTexture(_: *@This(), _: u64, _: mtl.Texture) void {}
+        pub fn commitBeforeAcquire(_: *@This(), _: *Diag) Error!void {}
+        pub fn armHousekeeping(_: *@This()) void {}
+        pub fn gcBuffers(_: *@This()) void {}
+        pub fn flushRenderCommandEncoderIfNeeded(_: *@This()) void {}
+        pub fn encoderCommandBuffer(_: *@This(), _: *Diag) Error!mtl.CommandBuffer {
+            return .{};
+        }
+        pub fn copyTextureRegions(_: *@This(), _: mtl.CommandBuffer, _: mtl.Texture, _: mtl.Texture, _: u32, _: u32, _: []const abi.Rect, _: *Diag) Error!void {}
+    };
+    var ctx = DummyCtx{ .gpa = std.testing.allocator };
+    var diag = Diag.none();
+    const sc = &(surf.swap_chain.?);
+
+    // Case 1: Hide mid-frame, then present + endFrameAndDropIfHidden(true) -> SwapChain MUST drop.
+    surf.beginFrame();
+    const tex1 = try surf.acquireTexture(0, &ctx, &diag);
+    try std.testing.expect(!tex1.isNull());
+    surf.setWindowState(abi.window_hidden);
+    // Deferred during active frame: drawing slot is still active and buffers still allocated.
+    try std.testing.expect(!sc.dropped);
+    try std.testing.expect(sc.drawing >= 0);
+
+    const tok = sc.beginPresent() orelse return error.TestUnexpectedResult;
+    surf.chained = false;
+    surf.drawable_tex = .{};
+    surf.clearPendingDrawable();
+    surf.presented(std.testing.allocator, tok.tex);
+    sc.finishShow(tok);
+    surf.endFrameAndDropIfHidden(true);
+
+    try std.testing.expect(sc.dropped);
+    try std.testing.expectEqual(@as(i32, -1), sc.front);
+    try std.testing.expect(!sc.on_screen);
+    try std.testing.expect(sc.bufs[0].surface == null);
+    try std.testing.expect(sc.bufs[1].surface == null);
+    try std.testing.expect(surf.last.isNull());
+
+    // Case 2: Un-hide, acquire, end frame WITHOUT present (FlushModeEndFrame), then hide while quiescent ->
+    // pending drawing slot is discarded and SwapChain drops immediately.
+    surf.setWindowState(0);
+    surf.beginFrame();
+    const tex2 = try surf.acquireTexture(0, &ctx, &diag);
+    try std.testing.expect(!tex2.isNull());
+    try std.testing.expect(surf.chained);
+    surf.endFrameWithoutPresent();
+    surf.endFrameAndDropIfHidden(true);
+    try std.testing.expect(surf.has_pending);
+    try std.testing.expect(surf.pending_after_end_frame);
+
+    surf.setWindowState(abi.window_hidden);
+    try std.testing.expect(!surf.chained);
+    try std.testing.expect(!surf.has_pending);
+    try std.testing.expect(sc.dropped);
+    try std.testing.expectEqual(@as(i32, -1), sc.drawing);
+    try std.testing.expect(sc.bufs[0].surface == null);
+    try std.testing.expect(sc.bufs[1].surface == null);
+}
+
+test "LayerSurface supportsUnderlay tracks presentsWithTransaction across fullscreen and opacity (B6)" {
+    var surf = Surface{ .handle = 9 };
+    defer surf.state_cond.deinit();
+    defer surf.state_mu.deinit();
+    defer surf.mu.deinit();
+    defer surf.damage.deinit(std.testing.allocator);
+    defer surf.last_damage.deinit(std.testing.allocator);
+    surf.layer_surf = .{ .ml = .{} };
+    defer surf.layer_surf.?.mu.deinit();
+
+    var ring = buffers.ResourceRing.init(.{});
+    defer ring.deinit(std.testing.allocator);
+
+    // Initially false until updatePresentationState runs.
+    try std.testing.expect(!surf.supportsUnderlay());
+
+    // Windowed opaque -> presents_with_transaction = true -> supportsUnderlay = true.
+    surf.setWindowState(0);
+    surf.updatePresentationState(0, &ring);
+    try std.testing.expect(surf.supportsUnderlay());
+
+    // Fullscreen opaque -> presents_with_transaction = false -> supportsUnderlay = false.
+    surf.setWindowState(abi.window_fullscreen);
+    surf.updatePresentationState(0, &ring);
+    try std.testing.expect(!surf.supportsUnderlay());
+
+    // Fullscreen non-opaque -> presents_with_transaction = true -> supportsUnderlay = true.
+    surf.setOpaque(false);
+    surf.updatePresentationState(0, &ring);
+    try std.testing.expect(surf.supportsUnderlay());
 }

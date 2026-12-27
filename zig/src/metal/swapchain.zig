@@ -356,19 +356,17 @@ pub const SwapChain = struct {
         self.dropped = true;
         var flush = false;
         if (self.layer.id != null) {
+            // Always clear contents (and any motion layers) in one transaction without implicit
+            // animations. Motion layers stay pending: the first present after the window returns
+            // shows them again.
+            ca.Transaction.begin();
+            ca.Transaction.setDisableActions(true);
+            self.layer.setContents(null);
             if (self.motion.hasLayers()) {
-                // The motion layers leave with the contents, in one transaction without implicit
-                // animations. They stay asked for: the first present after the window returns
-                // shows them again.
-                ca.Transaction.begin();
-                ca.Transaction.setDisableActions(true);
-                self.layer.setContents(null);
                 self.motion.dropLayers();
-                ca.Transaction.commit();
-                flush = true;
-            } else {
-                self.layer.setContents(null);
             }
+            ca.Transaction.commit();
+            flush = true;
         }
         self.freeLocked(0);
         self.freeLocked(1);

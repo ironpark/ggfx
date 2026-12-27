@@ -129,11 +129,23 @@ pub const DisplayLink = struct {
     pub fn init(self: *DisplayLink) void {
         self.* = .{};
         const f = ensureLoaded() orelse return;
+        self.initWith(f.create, f.set_callback, f.release);
+    }
+
+    fn initWith(
+        self: *DisplayLink,
+        create_fn: CreateWithActiveCGDisplaysFn,
+        set_callback_fn: SetOutputCallbackFn,
+        release_fn: ReleaseFn,
+    ) void {
         var dl: CVDisplayLinkRef = null;
-        if (f.create(&dl) != kCVReturnSuccess or dl == null) {
+        if (create_fn(&dl) != kCVReturnSuccess or dl == null) {
             return;
         }
-        _ = f.set_callback(dl, outputCallback, &self.fence);
+        if (set_callback_fn(dl, outputCallback, &self.fence) != kCVReturnSuccess) {
+            release_fn(dl);
+            return;
+        }
         self.mu.lock();
         self.ref = dl;
         self.stopped = true;
@@ -142,13 +154,20 @@ pub const DisplayLink = struct {
 
     pub fn waitForRefresh(self: *DisplayLink) void {
         const f = ensureLoaded() orelse return;
+        self.waitForRefreshWith(f.start);
+    }
+
+    fn waitForRefreshWith(self: *DisplayLink, start_fn: StartFn) void {
         self.mu.lock();
         if (self.ref == null) {
             self.mu.unlock();
             return;
         }
         if (self.stopped) {
-            _ = f.start(self.ref);
+            if (start_fn(self.ref) != kCVReturnSuccess) {
+                self.mu.unlock();
+                return;
+            }
             self.stopped = false;
         }
         self.last_wait_ns = time.monotonicNs();
@@ -194,3 +213,65 @@ pub const DisplayLink = struct {
         self.mu.deinit();
     }
 };
+
+test "DisplayLink.init releases handle and stays null when set_callback fails (B7)" {
+    const Mock = struct {
+        var released: usize = 0;
+        var dummy: u8 = 0;
+        fn createOk(out: *CVDisplayLinkRef) callconv(.c) CVReturn {
+            out.* = &dummy;
+            return kCVReturnSuccess;
+        }
+        fn setCallbackFail(_: CVDisplayLinkRef, _: CVDisplayLinkOutputCallbackFn, _: ?*anyopaque) callconv(.c) CVReturn {
+            return -6660; // kCVReturnError
+        }
+        fn releaseCount(ref: CVDisplayLinkRef) callconv(.c) void {
+            if (ref == @as(CVDisplayLinkRef, &dummy)) released += 1;
+        }
+    };
+    Mock.released = 0;
+
+    var dl: DisplayLink = .{};
+    defer dl.fence.deinit();
+    defer dl.mu.deinit();
+    dl.initWith(Mock.createOk, Mock.setCallbackFail, Mock.releaseCount);
+
+    try std.testing.expectEqual(@as(usize, 1), Mock.released);
+    try std.testing.expect(dl.ref == null);
+    try std.testing.expect(dl.stopped);
+}
+
+test "DisplayLink.waitForRefresh returns immediately on start error and retries next call (B7)" {
+    const Mock = struct {
+        var dummy: u8 = 0;
+        var start_calls: usize = 0;
+        var fail_start: bool = true;
+        fn startFn(_: CVDisplayLinkRef) callconv(.c) CVReturn {
+            start_calls += 1;
+            return if (fail_start) -6660 else kCVReturnSuccess;
+        }
+    };
+    Mock.start_calls = 0;
+    Mock.fail_start = true;
+
+    var dl: DisplayLink = .{};
+    defer dl.fence.deinit();
+    defer dl.mu.deinit();
+    dl.ref = &Mock.dummy;
+    dl.stopped = true;
+
+    // Failing start must NOT enter the 50ms fence.wait() and must keep stopped = true.
+    const t0 = time.monotonicNs();
+    dl.waitForRefreshWith(Mock.startFn);
+    const elapsed_ms = (time.monotonicNs() - t0) / std.time.ns_per_ms;
+    try std.testing.expectEqual(@as(usize, 1), Mock.start_calls);
+    try std.testing.expect(dl.stopped);
+    try std.testing.expect(elapsed_ms < 25);
+
+    // Subsequent call retries start; when it succeeds, stopped becomes false and fence wakes it.
+    Mock.fail_start = false;
+    dl.fence.advance();
+    dl.waitForRefreshWith(Mock.startFn);
+    try std.testing.expectEqual(@as(usize, 2), Mock.start_calls);
+    try std.testing.expect(!dl.stopped);
+}

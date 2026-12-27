@@ -217,7 +217,7 @@ pub fn GenericBufferPool(comptime Buf: type) type {
 
         /// Releases buffers, the oldest frame's first and the largest first within a frame,
         /// until the pool is within `max_pooled_buffer_bytes` and `max_pooled_buffers`.
-        fn evictOverBudget(self: *Self) void {
+        pub fn evictOverBudget(self: *Self) void {
             while (self.bytes > max_pooled_buffer_bytes or self.count > max_pooled_buffers) {
                 var victim_bucket: ?u6 = null;
                 var victim_idx: usize = 0;
@@ -370,9 +370,10 @@ pub const ReleasedBytes = struct {
 /// of the same frame may still read (the upload buffer being sub-allocated, the bound
 /// vertex/index/quad buffers) are carried forward into the next open record instead.
 ///
-/// The ring is owned by the rendering thread, except for `unused_buffers`: the backend's
-/// housekeeping thread also evicts idle pooled buffers (`evictIdlePooled`) so an app that stops
-/// submitting still gives them back. `pool_mu` guards every access to the pool.
+/// `in_flight`, `spare_frames`, `unused_buffers`, and `epoch` are guarded by `mu` so the
+/// backend's housekeeping thread can reclaim completed sealed submissions and evict idle pooled
+/// buffers while the rendering thread is idle or submitting. `upload_buffer`, `upload_frame`,
+/// `upload_offset`, and `frame` remain owned by the rendering thread.
 pub const ResourceRing = struct {
     device: mtl.Device,
     /// Frame counter: advances on every non-intermediate batch end and on trim. Ages idle
@@ -383,13 +384,28 @@ pub const ResourceRing = struct {
     in_flight: std.ArrayList(*FrameResources) = .empty,
     spare_frames: std.ArrayList(*FrameResources) = .empty,
     unused_buffers: BufferPool = .{},
-    pool_mu: sync.Mutex = .{},
+    mu: sync.Mutex = .{},
     /// Monotonic clock that ages pooled buffers; tests substitute a fake one.
     clock: *const fn () u64 = time.monotonicNs,
 
     upload_buffer: mtl.Buffer = .{},
     upload_frame: u64 = 0,
     upload_offset: usize = 0,
+
+    pub const RingSnapshot = struct {
+        in_flight: Held = .{},
+        in_flight_submissions: usize = 0,
+        oldest_epoch: ?u64 = null,
+        needs_housekeeping: bool = false,
+    };
+
+    pub const HousekeepingResult = struct {
+        had_error: bool = false,
+        pending: bool = false,
+        oldest_epoch: ?u64 = null,
+        in_flight: Held = .{},
+        in_flight_submissions: usize = 0,
+    };
 
     pub fn init(device: mtl.Device) ResourceRing {
         return .{ .device = device };
@@ -398,6 +414,7 @@ pub const ResourceRing = struct {
     pub fn deinit(self: *ResourceRing, gpa: Allocator) void {
         // Wait for all committed in-flight command buffers before releasing resources.
         self.waitAllInFlight();
+        self.mu.lock();
         for (self.in_flight.items) |r| {
             r.deinit(gpa);
             gpa.destroy(r);
@@ -411,7 +428,15 @@ pub const ResourceRing = struct {
         self.spare_frames.deinit(gpa);
 
         self.unused_buffers.deinit(gpa);
-        self.pool_mu.deinit();
+        self.mu.unlock();
+        self.mu.deinit();
+        self.upload_buffer = .{};
+        self.upload_offset = 0;
+    }
+
+    /// Clears the active frame's upload buffer reference so `sealSubmission` does not carry
+    /// it forward into a fresh open record at end of frame. Render-thread only.
+    pub fn resetUploadBuffer(self: *ResourceRing) void {
         self.upload_buffer = .{};
         self.upload_offset = 0;
     }
@@ -419,9 +444,9 @@ pub const ResourceRing = struct {
     /// Takes a pooled buffer of at least `req` bytes (see `reuseLimit`), or allocates one of
     /// `allocationLength(req)` bytes.
     fn takeOrAllocate(self: *ResourceRing, req: usize) Error!mtl.Buffer {
-        self.pool_mu.lock();
+        self.mu.lock();
         const pooled = self.unused_buffers.get(req);
-        self.pool_mu.unlock();
+        self.mu.unlock();
         if (pooled) |b| return b;
         const b = self.device.newBufferWithLength(allocationLength(req), self.device.bufferResourceOptions());
         if (b.isNull()) return error.OutOfMemory;
@@ -431,8 +456,8 @@ pub const ResourceRing = struct {
     /// Returns `buf`, whose GPU work has completed, to the pool.
     fn returnToPool(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer) void {
         const now = self.clock();
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.mu.lock();
+        defer self.mu.unlock();
         self.unused_buffers.put(gpa, buf, self.frame, now);
     }
 
@@ -441,21 +466,44 @@ pub const ResourceRing = struct {
     /// come back later.
     pub fn evictIdlePooled(self: *ResourceRing) bool {
         const now = self.clock();
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.mu.lock();
+        defer self.mu.unlock();
         self.unused_buffers.evictIdle(null, now);
         return self.unused_buffers.count > 0;
     }
 
-    /// The idle buffers kept for reuse. Safe to call from any thread.
-    pub fn inPool(self: *ResourceRing) Held {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
-        return .{ .bytes = self.unused_buffers.bytes, .count = self.unused_buffers.count };
+    /// Reclaims completed sealed submissions into `unused_buffers` and evicts idle/over-budget
+    /// pooled buffers. Safe to call from any thread (used by the backend's housekeeping thread).
+    pub fn tickHousekeeping(self: *ResourceRing, gpa: Allocator) HousekeepingResult {
+        const now = self.clock();
+        self.mu.lock();
+        defer self.mu.unlock();
+        const had_error = reclaimCompletedPrefix(
+            FrameResources,
+            BufferPool,
+            gpa,
+            self.epoch,
+            null,
+            now,
+            &self.in_flight,
+            &self.spare_frames,
+            &self.unused_buffers,
+        );
+        const has_sealed = self.hasSealedInFlightLocked();
+        return .{
+            .had_error = had_error,
+            .pending = self.unused_buffers.count > 0 or has_sealed,
+            .oldest_epoch = if (self.in_flight.items.len == 0) null else self.in_flight.items[0].epoch,
+            .in_flight = self.inFlightLocked(),
+            .in_flight_submissions = self.in_flight.items.len,
+        };
     }
 
-    /// The buffers of the submissions not yet reclaimed, the open one's among them.
-    pub fn inFlight(self: *const ResourceRing) Held {
+    fn hasSealedInFlightLocked(self: *const ResourceRing) bool {
+        return self.in_flight.items.len > 0 and self.in_flight.items[0].epoch != self.epoch;
+    }
+
+    fn inFlightLocked(self: *const ResourceRing) Held {
         var held: Held = .{};
         for (self.in_flight.items) |r| {
             for (r.buffers.items) |b| held.bytes += b.length;
@@ -464,27 +512,94 @@ pub const ResourceRing = struct {
         return held;
     }
 
+    /// The idle buffers kept for reuse. Safe to call from any thread.
+    pub fn inPool(self: *ResourceRing) Held {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return .{ .bytes = self.unused_buffers.bytes, .count = self.unused_buffers.count };
+    }
+
+    /// The buffers of the submissions not yet reclaimed, the open one's among them.
+    pub fn inFlight(self: *ResourceRing) Held {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.inFlightLocked();
+    }
+
+    /// Consistent snapshot of in-flight counts, oldest epoch, and housekeeping need.
+    pub fn snapshot(self: *ResourceRing) RingSnapshot {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return .{
+            .in_flight = self.inFlightLocked(),
+            .in_flight_submissions = self.in_flight.items.len,
+            .oldest_epoch = if (self.in_flight.items.len == 0) null else self.in_flight.items[0].epoch,
+            .needs_housekeeping = self.unused_buffers.count > 0 or self.hasSealedInFlightLocked(),
+        };
+    }
+
     /// Epoch of the oldest submission not yet reclaimed, or null when every one has been.
-    pub fn oldestEpoch(self: *const ResourceRing) ?u64 {
+    pub fn oldestEpoch(self: *ResourceRing) ?u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
         if (self.in_flight.items.len == 0) return null;
         return self.in_flight.items[0].epoch;
     }
 
+    /// Epoch of the newest submission currently tracked in `in_flight`, or null when empty.
+    pub fn newestEpoch(self: *ResourceRing) ?u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const len = self.in_flight.items.len;
+        if (len == 0) return null;
+        return self.in_flight.items[len - 1].epoch;
+    }
+
     /// Whether the pool holds any buffer. Safe to call from any thread.
     pub fn hasPooledBuffers(self: *ResourceRing) bool {
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.mu.lock();
+        defer self.mu.unlock();
         return self.unused_buffers.count > 0;
     }
 
-    fn takeSpareRecord(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
+    /// Whether the pool holds any buffer OR sealed in-flight submissions await GPU completion.
+    pub fn needsHousekeeping(self: *ResourceRing) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.unused_buffers.count > 0 or self.hasSealedInFlightLocked();
+    }
+
+    /// Total command buffers currently retained across `in_flight`. Safe to call from any thread.
+    pub fn retainedCommandBuffers(self: *ResourceRing) usize {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var n: usize = 0;
+        for (self.in_flight.items) |r| n += r.cbs.items.len;
+        return n;
+    }
+
+    /// Reports whether the open submission record holds a buffer of exact `length`.
+    pub fn openRecordHasBufferLen(self: *ResourceRing, length: usize) bool {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const len = self.in_flight.items.len;
+        if (len == 0) return false;
+        const open = self.in_flight.items[len - 1];
+        if (open.epoch != self.epoch) return false;
+        for (open.buffers.items) |b| {
+            if (b.length == length) return true;
+        }
+        return false;
+    }
+
+    fn takeSpareRecordLocked(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
         if (self.spare_frames.pop()) |r| return r;
         const r = gpa.create(FrameResources) catch return error.OutOfMemory;
         r.* = .{};
         return r;
     }
 
-    fn recycleRecord(self: *ResourceRing, gpa: Allocator, rec: *FrameResources) void {
+    fn recycleRecordLocked(self: *ResourceRing, gpa: Allocator, rec: *FrameResources) void {
         rec.clearKeepingCapacity();
         self.spare_frames.append(gpa, rec) catch {
             rec.deinit(gpa);
@@ -493,21 +608,32 @@ pub const ResourceRing = struct {
     }
 
     /// Returns the open submission record, opening one if the newest record was sealed.
-    pub fn openRecord(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
+    /// Caller must hold `self.mu`.
+    fn openRecordLocked(self: *ResourceRing, gpa: Allocator) Error!*FrameResources {
         const len = self.in_flight.items.len;
         if (len > 0 and self.in_flight.items[len - 1].epoch == self.epoch) {
             return self.in_flight.items[len - 1];
         }
         self.in_flight.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
-        const rec = try self.takeSpareRecord(gpa);
+        const rec = try self.takeSpareRecordLocked(gpa);
         rec.epoch = self.epoch;
         rec.frame = self.frame;
         self.in_flight.appendAssumeCapacity(rec);
         return rec;
     }
 
+    /// Pre-reserves space for `count` buffer handles in the open submission record.
+    pub fn ensureOpenRecordBufferCapacity(self: *ResourceRing, gpa: Allocator, count: usize) Error!void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const cur = try self.openRecordLocked(gpa);
+        cur.buffers.ensureUnusedCapacity(gpa, count) catch return error.OutOfMemory;
+    }
+
     pub fn trackCommandBuffer(self: *ResourceRing, gpa: Allocator, cb: mtl.CommandBuffer) Error!void {
-        const rec = try self.openRecord(gpa);
+        self.mu.lock();
+        defer self.mu.unlock();
+        const rec = try self.openRecordLocked(gpa);
         rec.cbs.append(gpa, cb) catch return error.OutOfMemory;
         cb.retain();
     }
@@ -529,6 +655,8 @@ pub const ResourceRing = struct {
     /// into a fresh open record. On OOM the record simply stays open (retention grows, never
     /// unsafe).
     pub fn sealSubmission(self: *ResourceRing, gpa: Allocator, live: []const mtl.Buffer) void {
+        self.mu.lock();
+        defer self.mu.unlock();
         const len = self.in_flight.items.len;
         if (len == 0) return;
         const open = self.in_flight.items[len - 1];
@@ -545,9 +673,9 @@ pub const ResourceRing = struct {
         }
 
         self.in_flight.ensureUnusedCapacity(gpa, 1) catch return;
-        const next = self.takeSpareRecord(gpa) catch return;
+        const next = self.takeSpareRecordLocked(gpa) catch return;
         next.buffers.ensureUnusedCapacity(gpa, n_live) catch {
-            self.recycleRecord(gpa, next);
+            self.recycleRecordLocked(gpa, next);
             return;
         };
         var i: usize = 0;
@@ -568,24 +696,29 @@ pub const ResourceRing = struct {
 
     pub fn untrackCommandBuffer(self: *ResourceRing, cb: mtl.CommandBuffer) void {
         if (cb.isNull()) return;
-        for (self.in_flight.items) |r| {
+        self.mu.lock();
+        var removed: mtl.CommandBuffer = .{};
+        outer: for (self.in_flight.items) |r| {
             var i: usize = r.cbs.items.len;
             while (i > 0) {
                 i -= 1;
                 if (r.cbs.items[i].id == cb.id) {
-                    const removed = r.cbs.orderedRemove(i);
-                    removed.release();
-                    return;
+                    removed = r.cbs.orderedRemove(i);
+                    break :outer;
                 }
             }
         }
+        self.mu.unlock();
+        if (!removed.isNull()) removed.release();
     }
 
     pub fn acquireBuffer(self: *ResourceRing, gpa: Allocator, length: usize) Error!mtl.Buffer {
-        const rec = try self.openRecord(gpa);
-        rec.buffers.ensureUnusedCapacity(gpa, 1) catch return error.OutOfMemory;
         const buf = try self.takeOrAllocate(if (length == 0) 16 else length);
-        rec.buffers.appendAssumeCapacity(buf);
+        errdefer buf.release();
+        self.mu.lock();
+        defer self.mu.unlock();
+        const rec = try self.openRecordLocked(gpa);
+        rec.buffers.append(gpa, buf) catch return error.OutOfMemory;
         return buf;
     }
 
@@ -605,31 +738,36 @@ pub const ResourceRing = struct {
     pub fn retireSharedBuffer(self: *ResourceRing, gpa: Allocator, buf: mtl.Buffer, pin_to_open_record: bool) void {
         if (buf.isNull()) return;
         if (pin_to_open_record) {
-            if (self.openRecord(gpa)) |cur| {
-                cur.buffers.append(gpa, buf) catch {
-                    self.waitAllInFlight();
-                    buf.release();
-                };
-                return;
-            } else |_| {
+            self.mu.lock();
+            const ok = if (self.openRecordLocked(gpa)) |cur| blk: {
+                cur.buffers.append(gpa, buf) catch break :blk false;
+                break :blk true;
+            } else |_| false;
+            self.mu.unlock();
+            if (!ok) {
                 self.waitAllInFlight();
                 buf.release();
-                return;
             }
+            return;
         }
+        const now = self.clock();
+        self.mu.lock();
         var i: usize = self.in_flight.items.len;
         while (i > 0) {
             i -= 1;
             const r = self.in_flight.items[i];
             if (r.cbs.items.len > 0) {
-                r.buffers.append(gpa, buf) catch {
+                const ok = if (r.buffers.append(gpa, buf)) |_| true else |_| false;
+                self.mu.unlock();
+                if (!ok) {
                     self.waitAllInFlight();
                     buf.release();
-                };
+                }
                 return;
             }
         }
-        self.returnToPool(gpa, buf);
+        self.unused_buffers.put(gpa, buf, self.frame, now);
+        self.mu.unlock();
     }
 
     pub const UploadAlloc = struct {
@@ -671,6 +809,7 @@ pub const ResourceRing = struct {
     /// Returns true if any in-flight command buffer completed with `.@"error"`.
     pub fn trim(self: *ResourceRing, gpa: Allocator) bool {
         const had_error = self.waitAllInFlightChecked();
+        self.mu.lock();
         for (self.in_flight.items) |r| {
             r.deinit(gpa);
             gpa.destroy(r);
@@ -681,32 +820,42 @@ pub const ResourceRing = struct {
             gpa.destroy(r);
         }
         self.spare_frames.clearAndFree(gpa);
-        self.pool_mu.lock();
         self.unused_buffers.clear(gpa);
-        self.pool_mu.unlock();
+        self.epoch += 1;
+        self.mu.unlock();
         self.upload_buffer = .{};
         self.upload_offset = 0;
         self.frame += 1;
-        self.epoch += 1;
         return had_error;
     }
 
     pub fn waitAllInFlightChecked(self: *ResourceRing) bool {
         var had_error = false;
-        for (self.in_flight.items) |r| {
-            for (r.cbs.items) |cb| {
-                const st = cb.status();
-                const raw = @backingInt(st);
-                // Only wait if committed/scheduled (not_enqueued would hang forever).
-                if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
-                    raw < @backingInt(mtl.CommandBufferStatus.completed))
-                {
-                    cb.waitUntilCompleted();
-                }
-                if (cb.hasError()) {
-                    had_error = true;
+        while (true) {
+            var pending_cb: mtl.CommandBuffer = .{};
+            self.mu.lock();
+            outer: for (self.in_flight.items) |r| {
+                for (r.cbs.items) |cb| {
+                    const st = cb.status();
+                    const raw = @backingInt(st);
+                    // Only wait if committed/scheduled (not_enqueued would hang forever).
+                    if (raw >= @backingInt(mtl.CommandBufferStatus.committed) and
+                        raw < @backingInt(mtl.CommandBufferStatus.completed))
+                    {
+                        cb.retain();
+                        pending_cb = cb;
+                        break :outer;
+                    }
+                    if (cb.hasError()) {
+                        had_error = true;
+                    }
                 }
             }
+            self.mu.unlock();
+            if (pending_cb.isNull()) break;
+            pending_cb.waitUntilCompleted();
+            if (pending_cb.hasError()) had_error = true;
+            pending_cb.release();
         }
         return had_error;
     }
@@ -721,8 +870,8 @@ pub const ResourceRing = struct {
     /// always runs to completion first.
     pub fn gc(self: *ResourceRing, gpa: Allocator) Error!void {
         const now = self.clock();
-        self.pool_mu.lock();
-        defer self.pool_mu.unlock();
+        self.mu.lock();
+        defer self.mu.unlock();
         if (reclaimCompletedPrefix(
             FrameResources,
             BufferPool,
@@ -750,7 +899,7 @@ fn reclaimCompletedPrefix(
     comptime Pool: type,
     gpa: Allocator,
     open_epoch: u64,
-    current_frame: u64,
+    current_frame: ?u64,
     now_ns: u64,
     in_flight: *std.ArrayList(*FrameRec),
     spare_frames: *std.ArrayList(*FrameRec),
@@ -790,7 +939,12 @@ fn reclaimCompletedPrefix(
         std.mem.copyForwards(*FrameRec, in_flight.items[0..rest], in_flight.items[reclaimed..]);
         in_flight.items.len = rest;
     }
-    unused_buffers.evict(current_frame, now_ns);
+    if (current_frame) |f| {
+        unused_buffers.evict(f, now_ns);
+    } else {
+        unused_buffers.evictIdle(null, now_ns);
+        unused_buffers.evictOverBudget();
+    }
     return had_error;
 }
 
@@ -1423,4 +1577,59 @@ test "ResourceRing: a large upload gets a buffer of its own that expires by time
     try std.testing.expect(!ring.evictIdlePooled());
     try std.testing.expect(!ring.hasPooledBuffers());
     try std.testing.expectEqual(@as(u64, 0), ring.frame);
+}
+
+test "ResourceRing.tickHousekeeping reclaims completed sealed submissions and expires idle pool (B4/B8, real Metal)" {
+    const objc = @import("objc.zig");
+    const gpa = std.testing.allocator;
+    const dev = try testDevice();
+    defer dev.release();
+    const cq = dev.newCommandQueue();
+    defer cq.release();
+
+    const FakeClock = struct {
+        var now: u64 = 0;
+        fn read() u64 {
+            return now;
+        }
+    };
+    FakeClock.now = 1000 * std.time.ns_per_s;
+
+    var ring = ResourceRing.init(dev);
+    ring.clock = FakeClock.read;
+    defer ring.deinit(gpa);
+
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+
+    const cb = cq.commandBuffer();
+    try ring.trackCommandBuffer(gpa, cb);
+    _ = try ring.uploadSpace(gpa, 4096);
+    cb.commit();
+    // End-of-frame seal: clear upload_buffer and pass empty live slice (B4).
+    ring.resetUploadBuffer();
+    ring.sealSubmission(gpa, &.{});
+    cb.waitUntilCompleted();
+
+    // Sealed submission is still in_flight until housekeeping runs; needsHousekeeping must be true.
+    try std.testing.expect(ring.needsHousekeeping());
+    try std.testing.expectEqual(@as(usize, 1), ring.retainedCommandBuffers());
+    try std.testing.expectEqual(@as(usize, 0), ring.inPool().count);
+
+    // Housekeeping tick reclaims the completed sealed submission into the pool (B8).
+    const hk1 = ring.tickHousekeeping(gpa);
+    try std.testing.expect(!hk1.had_error);
+    try std.testing.expect(hk1.pending);
+    try std.testing.expect(hk1.oldest_epoch == null);
+    try std.testing.expectEqual(@as(usize, 0), hk1.in_flight_submissions);
+    try std.testing.expectEqual(@as(u64, 0), hk1.in_flight.count);
+    try std.testing.expectEqual(@as(u64, 1), ring.inPool().count);
+
+    // After max_idle_buffer_ns elapses, housekeeping evicts the pooled buffer and stops pending.
+    FakeClock.now += max_idle_buffer_ns + 1;
+    const hk2 = ring.tickHousekeeping(gpa);
+    try std.testing.expect(!hk2.had_error);
+    try std.testing.expect(!hk2.pending);
+    try std.testing.expectEqual(@as(u64, 0), ring.inPool().count);
+    try std.testing.expect(!ring.needsHousekeeping());
 }
