@@ -1724,23 +1724,28 @@ pub const Manager = struct {
         var want: [prop_count]?*const Track = @splat(null);
         for (l.tracks) |*t| want[t.prop] = t;
         self.applyFrame(gpa, r, s, l, want[abi.motion_frame]);
+        // Pass 1: remove/reset properties that no longer have a track before applying any
+        // new tracks so resetting e.g. transform.scale.x/y back to 1.0 cannot clobber a
+        // newly applied uniform transform.scale (or vice versa).
+        for (&s.tracks, want, 0..) |*cur, wanted, p| {
+            if (p == abi.motion_frame or wanted != null) continue;
+            switch (cur.*) {
+                .at_rest => continue,
+                .animated => msg(void, s.content_layer, r.removeAnimationForKey, .{r.anim_keys[p]}),
+                .constant => {},
+            }
+            setProperty(r, s.content_layer, p, rest[p]);
+            cur.* = .at_rest;
+        }
+        // Pass 2: apply all active constant and animated tracks.
         for (&s.tracks, want, 0..) |*cur, wanted, p| {
             if (p == abi.motion_frame) continue;
+            const t = wanted orelse continue;
             // A translation is in pixels, the layer's in points.
             const unit: f64 = switch (p) {
                 abi.motion_translate_x => sx,
                 abi.motion_translate_y => sy,
                 else => 1,
-            };
-            const t = wanted orelse {
-                switch (cur.*) {
-                    .at_rest => continue,
-                    .animated => msg(void, s.content_layer, r.removeAnimationForKey, .{r.anim_keys[p]}),
-                    .constant => {},
-                }
-                setProperty(r, s.content_layer, p, rest[p]);
-                cur.* = .at_rest;
-                continue;
             };
             if (t.constant()) {
                 const v = @as(f64, t.values[0]) * unit;
@@ -1756,11 +1761,11 @@ pub const Manager = struct {
             }
             switch (cur.*) {
                 .animated => |have| if (have.shape == t.shape and have.begin == t.begin and have.unit == unit) continue,
-                .constant => setProperty(r, s.content_layer, p, rest[p]),
-                .at_rest => {},
+                else => {},
             }
             // Out of memory, the property is tried again when the layers are next set.
             const anim = buildAnimation(gpa, r, t, unit) orelse continue;
+            if (cur.* == .constant) setProperty(r, s.content_layer, p, rest[p]);
             // Adding under the same key replaces the animation that was there.
             msg(void, s.content_layer, r.addAnimation_forKey, .{ anim, r.anim_keys[p] });
             cur.* = .{ .animated = .{ .shape = t.shape, .begin = t.begin, .unit = unit } };
@@ -3519,4 +3524,140 @@ test "resident sprites and flip books work without CPU pixels and track LRU evic
     try std.testing.expect(!m.hasSprite(2001, 1));
     try std.testing.expect(m.hasSprite(2002, 1));
     try std.testing.expect(m.hasSprite(2003, 1));
+}
+
+test "transitioning between scale_x/scale_y and uniform scale does not clobber CALayer transform" {
+    const gpa = std.testing.allocator;
+    const host = testHost() orelse return error.SkipZigTest;
+    defer host.release();
+    const pool = objc.autoreleasePoolPush();
+    defer objc.autoreleasePoolPop(pool);
+    const r = runtime.get().?;
+
+    var m: Manager = .{};
+    defer m.clear();
+    const frame: abi.Rect = .{ .x0 = 0, .y0 = 0, .x1 = 40, .y1 = 40 };
+
+    // 1. Start with constant scale_x and scale_y, plus unrelated rotation/translation.
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale_x, &.{2.0}),
+        testTrack(abi.motion_scale_y, &.{3.0}),
+        testTrack(abi.motion_rotate, &.{0.5}),
+        testTrack(abi.motion_translate_x, &.{20.0}),
+    })});
+    testApply(&m, host);
+    const slot = m.slots.items[0];
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    // 2. Transition from scale_x + scale_y -> constant uniform motion_scale.
+    // Previously, applying transform.scale at index 3 followed by resetting transform.scale.x/y
+    // at indices 4/5 clobbered the uniform scale back to 1.0.
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale, &.{0.5}),
+        testTrack(abi.motion_rotate, &.{0.5}),
+        testTrack(abi.motion_translate_x, &.{20.0}),
+    })});
+    testApply(&m, host);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_scale), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_rotate), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), layerProperty(r, slot.content_layer, abi.motion_translate_x), 1e-6);
+
+    // Re-applying the same constant uniform scale keeps it intact without rewriting constants.
+    const constants_after = m.constants_set;
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale, &.{0.5}),
+        testTrack(abi.motion_rotate, &.{0.5}),
+        testTrack(abi.motion_translate_x, &.{20.0}),
+    })});
+    testApply(&m, host);
+    try std.testing.expectEqual(constants_after, m.constants_set);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_scale), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    // 3. Vice versa: constant uniform scale (0.5) -> constant scale_x alone (2.5); scale_y must return to 1.0.
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale_x, &.{2.5}),
+    })});
+    testApply(&m, host);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.5), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    // 4. Single-axis scale_x -> constant uniform scale (0.25).
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale, &.{0.25}),
+    })});
+    testApply(&m, host);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), layerProperty(r, slot.content_layer, abi.motion_scale), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.25), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    // 5. Constant uniform scale -> single-axis scale_y (0.4) -> constant uniform scale (1.75).
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale_y, &.{0.4}),
+    })});
+    testApply(&m, host);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.4), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale, &.{1.75}),
+    })});
+    testApply(&m, host);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.75), layerProperty(r, slot.content_layer, abi.motion_scale), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.75), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.75), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    // 6. Animated scale_x + constant scale_y -> constant uniform scale (0.6).
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale_x, &.{ 0.5, 2.0 }),
+        testTrack(abi.motion_scale_y, &.{3.0}),
+    })});
+    testApply(&m, host);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_x) != null);
+    try std.testing.expectApproxEqAbs(@as(f64, 3.0), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale, &.{0.6}),
+    })});
+    testApply(&m, host);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_x) == null);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_y) == null);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale) == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), layerProperty(r, slot.content_layer, abi.motion_scale), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.6), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    // 7. Constant scale_x + constant scale_y -> animated uniform scale -> constant scale_x + animated scale_y.
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale_x, &.{2.0}),
+        testTrack(abi.motion_scale_y, &.{3.0}),
+    })});
+    testApply(&m, host);
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale, &.{ 0.5, 1.5 }),
+    })});
+    testApply(&m, host);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale) != null);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_x) == null);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_y) == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    try m.setPending(gpa, &.{testLayer(1, 0, frame, &.{
+        testTrack(abi.motion_scale_x, &.{0.75}),
+        testTrack(abi.motion_scale_y, &.{ 1.0, 2.0 }),
+    })});
+    testApply(&m, host);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale) == null);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_x) == null);
+    try std.testing.expect(animationBegin(r, slot, abi.motion_scale_y) != null);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.75), layerProperty(r, slot.content_layer, abi.motion_scale_x), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), layerProperty(r, slot.content_layer, abi.motion_scale_y), 1e-6);
+
+    try std.testing.expectEqual(@as(u64, 1), m.slots_made);
 }
