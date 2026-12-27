@@ -17,6 +17,7 @@ package virgl
 import (
 	"bytes"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	"io"
@@ -581,6 +582,29 @@ func TestDecoderUnsupported(t *testing.T) {
 		}
 		err := dec.Submit([]uint32{uint32(cmd)})
 		wantCommandErr(t, err, 0, proto.CmdName(uint8(cmd)), "not supported")
+	}
+}
+
+// TestDecoderErrorUnwrap verifies that the error of Submit wraps the error of the device. A caller uses it to
+// tell a failure of the compiler from an error of the guest.
+func TestDecoderErrorUnwrap(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		cause error
+	}{{"device error", errFake}, {"compiler not available", ErrCompilerUnavailable}} {
+		t.Run(c.name, func(t *testing.T) {
+			dec, dev := newDrawFixture(t, "")
+			dev.pipeErr = c.cause
+			err := dec.Submit(plainDraw(3))
+			wantCommandErr(t, err, 0, "DRAW_VBO", c.cause.Error())
+			if !errors.Is(err, c.cause) {
+				t.Fatalf("error %q does not wrap %q", err, c.cause)
+			}
+		})
+	}
+	dec, _ := newFakeDecoder(t)
+	if err := dec.Submit(drawCmd(0, 3)); errors.Is(err, ErrCompilerUnavailable) {
+		t.Fatalf("the guest error %q wraps ErrCompilerUnavailable", err)
 	}
 }
 

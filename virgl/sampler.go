@@ -17,7 +17,6 @@ package virgl
 import (
 	"fmt"
 	"math"
-	"strings"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/internal/tgsi"
@@ -335,7 +334,7 @@ func (d *Decoder) unitBinding(sub *subContext, stage uint32, u int, target, dept
 func (d *Decoder) viewTexture(handle uint32, v samplerViewObject, target, depth gpu3d.Texture) (gpu3d.Texture, error) {
 	tex, res, err := d.res.sampledTexture(v.resource)
 	if err != nil {
-		return nil, fmt.Errorf("virgl: SAMPLER_VIEW handle %d: %s", handle, strings.TrimPrefix(err.Error(), "virgl: "))
+		return nil, &contextError{place: fmt.Sprintf("SAMPLER_VIEW handle %d", handle), err: err}
 	}
 	switch {
 	case v.firstLevel != 0 || v.lastLevel != 0:

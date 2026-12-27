@@ -16,6 +16,7 @@ package virgl
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -54,7 +55,11 @@ func TestDeviceDecoderCompileOption(t *testing.T) {
 	first := mustSibling(t, root)
 	mustAttach(t, first, 1, 2, 3)
 	submitSceneState(t, first)
-	wantErr(t, first.Submit(indexedDraw(6, -1)), "test compiler")
+	err = first.Submit(indexedDraw(6, -1))
+	wantErr(t, err, "test compiler")
+	if !errors.Is(err, ErrCompilerUnavailable) {
+		t.Errorf("the error of Submit %q does not wrap ErrCompilerUnavailable", err)
+	}
 	if len(calls) != 1 {
 		t.Fatalf("the failed draw compiled %v, want one stage", calls)
 	}

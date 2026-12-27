@@ -26,8 +26,12 @@ const MaxCompileTextBytes = gpu3d.MaxShaderBytes
 
 // ErrCompilerUnavailable marks a failure of the shader compiler, not of the shader text. A compiler
 // process that did not start is an example. An error of the option Compile that wraps it is not
-// recorded, so the next pipeline with the same text compiles again. Each other error of a pipeline
-// compile is recorded. A later pipeline with the same text gets a copy of it without a compile. The
+// recorded, so the next pipeline with the same text compiles again. The error of Submit wraps it, so
+// errors.Is finds it.
+//
+// The device records the text of each other error of a pipeline compile. A later pipeline with the same
+// HLSL text gets a new error with the start of that text, and it wraps no error of the option Compile. The
+// record holds a limited number of texts, so a text that was not used for a long time compiles again. The
 // device records no failure of its built-in draws.
 var ErrCompilerUnavailable = gpu3d.ErrCompilerUnavailable
 

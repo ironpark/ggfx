@@ -91,6 +91,8 @@ type drawDevice struct {
 	descs []gpu3d.PipelineDesc // descriptor of each pipeline that was created
 	draws []gpu3d.DrawCall     // each draw call that was accepted
 	pipes int                  // pipelines created so far
+
+	pipeErr error // the cause that NewPipeline wraps, nil for a device that works
 }
 
 var _ gpu3d.Device = (*drawDevice)(nil)
@@ -107,6 +109,9 @@ func (d *drawDevice) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error
 	}
 	if err := d.failure("new-pipeline"); err != nil {
 		return nil, err
+	}
+	if d.pipeErr != nil {
+		return nil, fmt.Errorf("new pipeline: %w", d.pipeErr)
 	}
 	d.pipes++
 	d.descs = append(d.descs, desc)

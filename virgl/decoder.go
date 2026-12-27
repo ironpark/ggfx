@@ -267,7 +267,7 @@ func (d *Decoder) Close() {
 }
 
 // Submit runs the commands of one SUBMIT_CMD message in order. It stops at the first error
-// and at END_TRANSFERS.
+// and at END_TRANSFERS. The error wraps ErrCompilerUnavailable when the shader compiler was not available.
 func (d *Decoder) Submit(words []uint32) error {
 	if d.closed {
 		return errClosed
@@ -353,10 +353,24 @@ func (r wordRule) verify(n int) error {
 	return fmt.Errorf("virgl: got %d words, want %d to %d", n, r.min, r.max)
 }
 
-// commandError names the failed command and its index in the submit. The result keeps one "virgl: " prefix.
+// contextError adds the place of a failure to an error of this package. Its text has one "virgl: " prefix,
+// and Unwrap returns the error, so a caller can find ErrCompilerUnavailable in it.
+type contextError struct {
+	place string
+	err   error
+}
+
+// Error returns the prefix, the place, and the text of the wrapped error without its prefix.
+func (e *contextError) Error() string {
+	return "virgl: " + e.place + ": " + strings.TrimPrefix(e.err.Error(), "virgl: ")
+}
+
+// Unwrap returns the wrapped error.
+func (e *contextError) Unwrap() error { return e.err }
+
+// commandError names the failed command and its index in the submit.
 func commandError(index int, cmd uint8, err error) error {
-	msg := strings.TrimPrefix(err.Error(), "virgl: ")
-	return fmt.Errorf("virgl: command %d %s: %s", index, proto.CmdName(cmd), msg)
+	return &contextError{place: fmt.Sprintf("command %d %s", index, proto.CmdName(cmd)), err: err}
 }
 
 // setFramebuffer stores the depth surface and color 0. args holds the color count, the depth handle,
