@@ -1153,6 +1153,19 @@ func TestGraphics12InstancedQuads(t *testing.T) {
 		t.Fatal("DrawQuads without SetQuadInstances succeeded")
 	}
 
+	// Empty or all-zero-count dstRegions must early-return cleanly without marking a surface
+	// drawn, touching uniforms, or requiring an active quad buffer.
+	undrawnSurface := newFakeSurface12(g)
+	if err := g.DrawQuads(undrawnSurface.screenImage, [graphics.ShaderSrcImageCount]graphicsdriver.Image{src}, sh2D, nil, 0, graphicsdriver.BlendSourceOver, nil, versions); err != nil {
+		t.Fatalf("DrawQuads with nil dstRegions: %v", err)
+	}
+	if err := g.DrawQuads(undrawnSurface.screenImage, [graphics.ShaderSrcImageCount]graphicsdriver.Image{src}, sh2D, []graphicsdriver.QuadDstRegion{{Region: image.Rect(0, 0, 8, 8), QuadCount: 0}}, 0, graphicsdriver.BlendSourceOver, nil, versions); err != nil {
+		t.Fatalf("DrawQuads with zero-count dstRegions: %v", err)
+	}
+	if undrawnSurface.drawn || g.needFlushDrawCommandList || len(fake.drawInstancedCalls) != 0 {
+		t.Fatalf("zero-quad DrawQuads mutated state: drawn=%v needFlush=%v draws=%d", undrawnSurface.drawn, g.needFlushDrawCommandList, len(fake.drawInstancedCalls))
+	}
+
 	quads := make([]graphics.QuadInstance, 10)
 	for i := range quads {
 		quads[i] = graphics.QuadInstance{

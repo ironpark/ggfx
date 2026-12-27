@@ -123,10 +123,11 @@ type graphics11 struct {
 	quadInstanceBufferUse recent.Peak
 
 	// stagingTexture is a bounded, pooled D3D11_USAGE_STAGING texture reused across ReadPixels.
-	stagingTexture  *_ID3D11Texture2D
-	stagingW        int
-	stagingH        int
-	stagingBytesUse recent.Peak
+	stagingTexture *_ID3D11Texture2D
+	stagingW       int
+	stagingH       int
+	stagingWUse    recent.Peak
+	stagingHUse    recent.Peak
 
 	rasterizerState    *_ID3D11RasterizerState
 	rasterizerStates   map[rasterizerStateKey11]*_ID3D11RasterizerState
@@ -848,7 +849,8 @@ func (g *graphics11) acquireStagingTexture(w, h int) (tex *_ID3D11Texture2D, one
 		}
 		return tex, true, nil
 	}
-	g.stagingBytesUse.ObserveNow(w * h * 4)
+	g.stagingWUse.ObserveNow(w)
+	g.stagingHUse.ObserveNow(h)
 	if g.stagingTexture != nil && g.stagingW == targetW && g.stagingH == targetH {
 		return g.stagingTexture, false, nil
 	}
@@ -875,14 +877,15 @@ func (g *graphics11) releaseStagingTexture() {
 	}
 	g.stagingW = 0
 	g.stagingH = 0
-	g.stagingBytesUse = recent.Peak{}
+	g.stagingWUse = recent.Peak{}
+	g.stagingHUse = recent.Peak{}
 }
 
 func (g *graphics11) trimStagingTexture() {
 	if g.stagingTexture == nil {
 		return
 	}
-	if shouldTrimStaging(g.stagingW, g.stagingH, &g.stagingBytesUse) {
+	if shouldTrimStaging(g.stagingW, g.stagingH, &g.stagingWUse, &g.stagingHUse) {
 		g.releaseStagingTexture()
 	}
 }

@@ -52,16 +52,24 @@ func stagingDimensions(curW, curH, reqW, reqH int) (w, h int, poolable bool) {
 	return reqW, reqH, true
 }
 
-// shouldTrimStaging advances use by observing 0 bytes for the ended frame and reports whether the
-// currently pooled curW x curH staging texture should be released. It returns true once ReadPixels
-// has been idle long enough for the recent peak to reach 0 (returning idle staging VRAM to 0), or
-// once the pooled texture exceeds ShrinkFactor times the recent peak (floored at
-// minStagingTextureBytes).
-func shouldTrimStaging(curW, curH int, use *recent.Peak) bool {
+// shouldTrimStaging advances wUse and hUse by observing 0 for the ended frame and reports whether
+// the currently pooled curW x curH staging texture should be released. Tracking width and height
+// peaks separately prevents a texture grown monotonically for alternating aspect ratios (e.g.
+// 512x64 and 64x512 -> 512x512) from being immediately trimmed at the end of the same frame, while
+// still releasing idle staging VRAM completely once both recent peaks decay to 0.
+func shouldTrimStaging(curW, curH int, wUse, hUse *recent.Peak) bool {
 	if curW <= 0 || curH <= 0 {
 		return false
 	}
-	curBytes := curW * curH * 4
-	capBytes := use.Capacity(curBytes, 0, minStagingTextureBytes)
-	return use.Max() == 0 || capBytes < curBytes
+	wUse.ObserveNow(0)
+	hUse.ObserveNow(0)
+	maxW := wUse.Max()
+	maxH := hUse.Max()
+	if maxW <= 0 || maxH <= 0 {
+		return true
+	}
+	curBytes := uint64(curW) * uint64(curH) * 4
+	recentBytes := uint64(maxW) * uint64(maxH) * 4
+	limit := max(min(recentBytes, maxStagingTextureBytes), minStagingTextureBytes)
+	return curBytes > uint64(recent.ShrinkFactor)*limit
 }

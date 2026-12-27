@@ -1431,14 +1431,8 @@ func (g *graphics12) moveToNextFrame() error {
 
 	completed := g.fences[g.frameIndex].GetCompletedValue()
 	if completed == math.MaxUint64 {
-		var reason error
-		if g.device != nil {
-			reason = g.device.GetDeviceRemovedReason()
-		}
-		if reason == nil {
-			reason = _DXGI_ERROR_DEVICE_REMOVED
-		}
-		return g.loseDevice(reason)
+		// loseDevice queries GetDeviceRemovedReason() (and dumps DRED if enabled) once.
+		return g.loseDevice(_DXGI_ERROR_DEVICE_REMOVED)
 	}
 	if completed < g.fenceValues[g.frameIndex] {
 		if err := g.fences[g.frameIndex].SetEventOnCompletion(g.fenceValues[g.frameIndex], g.fenceWaitEvent); err != nil {
@@ -2064,7 +2058,10 @@ func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.Sha
 			break
 		}
 	}
-	if hasDraw && g.activeQuadBuffer.SizeInBytes == 0 {
+	if !hasDraw {
+		return nil
+	}
+	if g.activeQuadBuffer.SizeInBytes == 0 {
 		return errors.New("directx: quad instance buffer is not set")
 	}
 

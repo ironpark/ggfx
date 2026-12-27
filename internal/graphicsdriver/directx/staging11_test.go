@@ -144,70 +144,90 @@ func TestStagingDimensions(t *testing.T) {
 
 func TestShouldTrimStaging(t *testing.T) {
 	t.Run("no_texture_never_trims", func(t *testing.T) {
-		var use recent.Peak
-		if shouldTrimStaging(0, 0, &use) {
+		var wUse, hUse recent.Peak
+		if shouldTrimStaging(0, 0, &wUse, &hUse) {
 			t.Fatal("shouldTrimStaging(0, 0) = true, want false")
 		}
-		if shouldTrimStaging(64, 0, &use) {
+		if shouldTrimStaging(64, 0, &wUse, &hUse) {
 			t.Fatal("shouldTrimStaging(64, 0) = true, want false")
 		}
 	})
 
 	t.Run("small_idle_texture_releases_completely_after_window", func(t *testing.T) {
-		var use recent.Peak
+		var wUse, hUse recent.Peak
 		// 64x64 RGBA8 = 16 KiB, smaller than minStagingTextureBytes (64 KiB).
-		use.ObserveNow(64 * 64 * 4)
-		if shouldTrimStaging(64, 64, &use) {
+		wUse.ObserveNow(64)
+		hUse.ObserveNow(64)
+		if shouldTrimStaging(64, 64, &wUse, &hUse) {
 			t.Fatal("freshly used small staging texture trimmed immediately")
 		}
 
 		// Stay warm within one window.
 		for range recent.Window / 2 {
 			recent.Advance()
-			if shouldTrimStaging(64, 64, &use) {
+			if shouldTrimStaging(64, 64, &wUse, &hUse) {
 				t.Fatal("small staging texture trimmed before idle window expired")
 			}
 		}
 
-		// After 2*Window frames with no ReadPixels, recent peak reaches 0 and even a tiny texture is freed.
+		// After 2*Window frames with no ReadPixels, recent peaks reach 0 and even a tiny texture is freed.
 		recent.AdvanceBy(2 * recent.Window)
-		if !shouldTrimStaging(64, 64, &use) {
+		if !shouldTrimStaging(64, 64, &wUse, &hUse) {
 			t.Fatal("idle small staging texture was not released after 2*recent.Window frames")
 		}
 	})
 
 	t.Run("oversized_texture_shrinks_when_only_small_reads_continue", func(t *testing.T) {
-		var use recent.Peak
+		var wUse, hUse recent.Peak
 		// Initial 1024x1024 read (4 MiB).
-		use.ObserveNow(1024 * 1024 * 4)
-		if shouldTrimStaging(1024, 1024, &use) {
+		wUse.ObserveNow(1024)
+		hUse.ObserveNow(1024)
+		if shouldTrimStaging(1024, 1024, &wUse, &hUse) {
 			t.Fatal("staging texture trimmed while peak matches its size")
 		}
 
 		// Follow-up small reads (64x64 = 16 KiB) keep peak non-zero, but 4 MiB stays warm within Window.
 		for range recent.Window / 2 {
 			recent.Advance()
-			use.ObserveNow(64 * 64 * 4)
-			if shouldTrimStaging(1024, 1024, &use) {
+			wUse.ObserveNow(64)
+			hUse.ObserveNow(64)
+			if shouldTrimStaging(1024, 1024, &wUse, &hUse) {
 				t.Fatal("oversized staging texture trimmed within recent.Window")
 			}
 		}
 
 		// Once the 4 MiB spike ages out, 4 MiB > ShrinkFactor * max(16 KiB, 64 KiB) triggers trim.
 		recent.AdvanceBy(2 * recent.Window)
-		use.ObserveNow(64 * 64 * 4)
-		if !shouldTrimStaging(1024, 1024, &use) {
+		wUse.ObserveNow(64)
+		hUse.ObserveNow(64)
+		if !shouldTrimStaging(1024, 1024, &wUse, &hUse) {
 			t.Fatal("oversized staging texture did not trim after spike aged out")
 		}
 	})
 
+	t.Run("alternating_aspect_ratios_do_not_thrash", func(t *testing.T) {
+		var wUse, hUse recent.Peak
+		// ReadPixels(512, 64) + ReadPixels(64, 512) grow the pooled texture monotonically to 512x512 (1 MiB).
+		for range 3 * recent.Window {
+			recent.Advance()
+			wUse.ObserveNow(512)
+			hUse.ObserveNow(64)
+			wUse.ObserveNow(64)
+			hUse.ObserveNow(512)
+			if shouldTrimStaging(512, 512, &wUse, &hUse) {
+				t.Fatal("monotonically grown 512x512 staging texture thrashed on alternating aspect ratios")
+			}
+		}
+	})
+
 	t.Run("steady_active_texture_not_trimmed", func(t *testing.T) {
-		var use recent.Peak
+		var wUse, hUse recent.Peak
 		// 256x256 = 256 KiB used every frame.
 		for range 3 * recent.Window {
 			recent.Advance()
-			use.ObserveNow(256 * 256 * 4)
-			if shouldTrimStaging(256, 256, &use) {
+			wUse.ObserveNow(256)
+			hUse.ObserveNow(256)
+			if shouldTrimStaging(256, 256, &wUse, &hUse) {
 				t.Fatal("actively used staging texture should not trim")
 			}
 		}
