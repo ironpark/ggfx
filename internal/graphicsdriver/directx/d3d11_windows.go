@@ -883,6 +883,14 @@ func (i *_ID3D11Device) CreateVertexShader(pShaderBytecode unsafe.Pointer, bytec
 	return vertexShader, nil
 }
 
+func (i *_ID3D11Device) GetDeviceRemovedReason() error {
+	r, _, _ := syscall.Syscall(i.vtbl.GetDeviceRemovedReason, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: ID3D11Device::GetDeviceRemovedReason failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
 func (i *_ID3D11Device) QueryInterface(riid *windows.GUID) (unsafe.Pointer, error) {
 	var v unsafe.Pointer
 	r, _, _ := syscall.Syscall(i.vtbl.QueryInterface, 3, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(riid)), uintptr(unsafe.Pointer(&v)))
@@ -1096,6 +1104,12 @@ func (i *_ID3D11DeviceContext) DrawIndexed(indexCount uint32, startIndexLocation
 	_, _, _ = syscall.Syscall6(i.vtbl.DrawIndexed, 4, uintptr(unsafe.Pointer(i)),
 		uintptr(indexCount), uintptr(startIndexLocation), uintptr(baseVertexLocation),
 		0, 0)
+}
+
+func (i *_ID3D11DeviceContext) DrawInstanced(vertexCountPerInstance uint32, instanceCount uint32, startVertexLocation uint32, startInstanceLocation uint32) {
+	_, _, _ = syscall.Syscall6(i.vtbl.DrawInstanced, 5, uintptr(unsafe.Pointer(i)),
+		uintptr(vertexCountPerInstance), uintptr(instanceCount), uintptr(startVertexLocation),
+		uintptr(startInstanceLocation), 0)
 }
 
 func (i *_ID3D11DeviceContext) IASetIndexBuffer(pIndexBuffer *_ID3D11Buffer, format _DXGI_FORMAT, offset uint32) {

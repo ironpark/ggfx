@@ -109,25 +109,13 @@ func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		return nil
 	}
 
-	staging, err := i.graphics.device.CreateTexture2D(&_D3D11_TEXTURE2D_DESC{
-		Width:     uint32(unionRegion.Dx()),
-		Height:    uint32(unionRegion.Dy()),
-		MipLevels: 1,
-		ArraySize: 1,
-		Format:    _DXGI_FORMAT_R8G8B8A8_UNORM,
-		SampleDesc: _DXGI_SAMPLE_DESC{
-			Count:   1,
-			Quality: 0,
-		},
-		Usage:          _D3D11_USAGE_STAGING,
-		BindFlags:      0,
-		CPUAccessFlags: uint32(_D3D11_CPU_ACCESS_READ),
-		MiscFlags:      0,
-	}, nil)
+	staging, oneOff, err := i.graphics.acquireStagingTexture(unionRegion.Dx(), unionRegion.Dy())
 	if err != nil {
 		return err
 	}
-	defer staging.Release()
+	if oneOff {
+		defer staging.Release()
+	}
 
 	i.graphics.deviceContext.CopySubresourceRegion(unsafe.Pointer(staging), 0, 0, 0, 0, unsafe.Pointer(i.texture), 0, &_D3D11_BOX{
 		left:   uint32(unionRegion.Min.X),

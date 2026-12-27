@@ -66,6 +66,11 @@ func copyFromFootprint(dst []byte, region image.Rectangle, src []byte, origin im
 func copyToFootprint(dst []byte, origin image.Point, rowPitch int, src []byte, region image.Rectangle, bytesPerPixel int) {
 	rowBytes := bytesPerPixel * region.Dx()
 	offset := bytesPerPixel*(region.Min.X-origin.X) + rowPitch*(region.Min.Y-origin.Y)
+	if offset == 0 && rowPitch == rowBytes {
+		n := rowBytes * region.Dy()
+		copy(dst[:n], src[:n])
+		return
+	}
 	for j := range region.Dy() {
 		d := offset + j*rowPitch
 		copy(dst[d:d+rowBytes], src[j*rowBytes:(j+1)*rowBytes])

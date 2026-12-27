@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"slices"
 	"unsafe"
 
@@ -28,19 +29,6 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 	"github.com/ironpark/ggfx/internal/recent"
 )
-
-type resourceWithSize struct {
-	value       *_ID3D12Resource
-	gpuAddress  _D3D12_GPU_VIRTUAL_ADDRESS
-	sizeInBytes uint32
-}
-
-func (r *resourceWithSize) release() {
-	r.value.Release()
-	r.value = nil
-	r.gpuAddress = 0
-	r.sizeInBytes = 0
-}
 
 const (
 	// minUploadArenaSize is the initial upload arena size per frame slot: enough for typical
@@ -61,22 +49,126 @@ const (
 	maxReadbackBufferSize = 16 * 1024 * 1024
 )
 
-func createMappedUploadBuffer(device *_ID3D12Device, size uint64) (*_ID3D12Resource, uintptr, error) {
+func createMappedUploadBuffer(device *_ID3D12Device, size uint64) (*_ID3D12Resource, unsafe.Pointer, error) {
 	b, err := createBuffer(device, size, _D3D12_HEAP_TYPE_UPLOAD)
 	if err != nil {
-		return nil, 0, err
+		return nil, nil, err
 	}
 	// An upload heap resource can stay mapped while the GPU reads it; the CPU only writes it.
 	m, err := b.Map(0, &_D3D12_RANGE{Begin: 0, End: 0})
 	if err != nil {
 		b.Release()
-		return nil, 0, err
+		return nil, nil, err
 	}
-	if m == 0 {
+	if m == nil {
 		b.Release()
-		return nil, 0, fmt.Errorf("directx: ID3D12Resource::Map failed")
+		return nil, nil, fmt.Errorf("directx: ID3D12Resource::Map failed")
 	}
 	return b, m, nil
+}
+
+// geometryRing12 is one frame slot's persistently mapped upload ring for vertex, index, or
+// instanced-quad data.
+//
+// Safety invariant: finishGPUWork does NOT reset geometryRing12 because mid-frame drains from
+// DrawTriangles/DrawQuads (uniform/SRV exhaustion), WritePixels (upload arena exhaustion), or
+// resizeSwapChainDesktop must preserve the activeVertexBuffer/activeIndexBuffer/activeQuadBuffer
+// slices referenced by remaining draws in the same batch. Geometry rings are reset only on
+// SetVertices/SetQuadInstances ring exhaustion (after finishGPUWork drains the GPU), on frame
+// completion in End, or on Trim/Close.
+type geometryRing12 struct {
+	buffer     *_ID3D12Resource
+	gpuAddress _D3D12_GPU_VIRTUAL_ADDRESS
+	data       unsafe.Pointer
+	size       uint64
+	offset     uint64
+	peakUse    uint64
+
+	retired      []*_ID3D12Resource
+	retiredBytes uint64
+}
+
+func (r *geometryRing12) hasRoom(needBytes uint64) bool {
+	return geometryRingHasRoom(r.size, r.offset, r.retiredBytes, needBytes)
+}
+
+func (r *geometryRing12) alloc(device *_ID3D12Device, size uint64) (_D3D12_GPU_VIRTUAL_ADDRESS, unsafe.Pointer, error) {
+	if size == 0 {
+		return 0, nil, nil
+	}
+	alignedSize := alignUpGeometryRing(size)
+	if alignedSize == math.MaxUint64 {
+		return 0, nil, fmt.Errorf("directx: geometry ring allocation size %d overflows alignment", size)
+	}
+	alignedOff := alignUpGeometryRing(r.offset)
+	if r.buffer == nil || alignedOff > r.size || alignedSize > r.size-alignedOff {
+		newSize := nextGeometryRingSize(r.size, alignedSize)
+		if newSize > uint64(math.MaxInt) {
+			return 0, nil, fmt.Errorf("directx: geometry ring allocation size %d exceeds address space limit", newSize)
+		}
+		if r.buffer != nil {
+			if r.offset == 0 {
+				r.buffer.Unmap(0, nil)
+				r.buffer.Release()
+			} else {
+				r.retired = append(r.retired, r.buffer)
+				r.retiredBytes += r.size
+			}
+		}
+		r.buffer, r.gpuAddress, r.data, r.size, r.offset = nil, 0, nil, 0, 0
+
+		b, m, err := createMappedUploadBuffer(device, newSize)
+		if err != nil {
+			return 0, nil, err
+		}
+		r.buffer = b
+		r.gpuAddress = b.GetGPUVirtualAddress()
+		r.data = m
+		r.size = newSize
+		alignedOff = 0
+	}
+	r.offset = alignedOff + alignedSize
+	totalUsed := r.retiredBytes + r.offset
+	if totalUsed < r.retiredBytes {
+		totalUsed = maxGeometryRingBytes
+	}
+	r.peakUse = max(r.peakUse, totalUsed)
+	return r.gpuAddress + _D3D12_GPU_VIRTUAL_ADDRESS(alignedOff), unsafe.Add(r.data, alignedOff), nil
+}
+
+func (r *geometryRing12) reset(use *recent.Peak) {
+	for i, b := range r.retired {
+		b.Unmap(0, nil)
+		b.Release()
+		r.retired[i] = nil
+	}
+	r.retired = r.retired[:0]
+	r.retiredBytes = 0
+	r.offset = 0
+
+	var peak uint64
+	if use != nil {
+		peak = r.peakUse
+		r.peakUse = 0
+	}
+	if r.buffer != nil {
+		if shouldReleaseGeometryRing(r.size, peak, use) {
+			r.buffer.Unmap(0, nil)
+			r.buffer.Release()
+			r.buffer, r.gpuAddress, r.data, r.size = nil, 0, nil, 0
+		}
+	} else if use != nil {
+		use.ObserveNow(int(min(peak, maxGeometryRingBytes)))
+	}
+}
+
+func (r *geometryRing12) release() {
+	r.reset(nil)
+	if r.buffer != nil {
+		r.buffer.Unmap(0, nil)
+		r.buffer.Release()
+	}
+	*r = geometryRing12{}
 }
 
 // uploadArena12 is one frame slot's bounded upload buffer pool for WritePixels copies.
@@ -109,7 +201,7 @@ func createMappedUploadBuffer(device *_ID3D12Device, size uint64) (*_ID3D12Resou
 //     frame-clock ticks with recent.ShrinkFactor hysteresis), returning temporary growth.
 type uploadArena12 struct {
 	buffer  *_ID3D12Resource
-	data    uintptr
+	data    unsafe.Pointer
 	size    uint64
 	offset  uint64
 	peakUse uint64
@@ -138,7 +230,7 @@ func (a *uploadArena12) reset(use *recent.Peak) {
 			if want < a.size {
 				a.buffer.Unmap(0, nil)
 				a.buffer.Release()
-				a.buffer, a.data, a.size = nil, 0, 0
+				a.buffer, a.data, a.size = nil, nil, 0
 			}
 		}
 	}
@@ -159,6 +251,9 @@ type graphics12 struct {
 	device            *_ID3D12Device
 	commandQueue      *_ID3D12CommandQueue
 	rtvDescriptorSize uint32
+	dsvDescriptorSize uint32
+	rtvPool           descriptorPool12
+	dsvPool           descriptorPool12
 
 	fences         [frameCount]*_ID3D12Fence
 	fenceValues    [frameCount]uint64
@@ -201,24 +296,31 @@ type graphics12 struct {
 	readbackBufferUse  recent.Peak
 	pendingReadbacks   [frameCount][]*_ID3D12Resource
 
-	vertices [frameCount][]*resourceWithSize
-	indices  [frameCount][]*resourceWithSize
+	// Persistently mapped per-frame geometry upload rings for vertices, indices, and instanced quads.
+	vertexRings        [frameCount]geometryRing12
+	vertexRingUse      recent.Peak
+	indexRings         [frameCount]geometryRing12
+	indexRingUse       recent.Peak
+	quadRings          [frameCount]geometryRing12
+	quadRingUse        recent.Peak
+	activeVertexBuffer _D3D12_VERTEX_BUFFER_VIEW
+	activeIndexBuffer  _D3D12_INDEX_BUFFER_VIEW
+	activeQuadBuffer   _D3D12_VERTEX_BUFFER_VIEW
 
-	// verticesUse and indicesUse track the bytes the batches of recent frames sent, and batchesUse
-	// how many batches recent frames sent, so that the buffers give back the room a large frame
-	// took.
-	verticesUse recent.Peak
-	indicesUse  recent.Peak
-	batchesUse  recent.Peak
-
-	graphicsInfra *graphicsInfra
+	graphicsInfra             *graphicsInfra
+	supportsDirectComposition bool
 
 	// surfaces are the surfaces that have render targets, in creation order.
 	surfaces []*surface12
 
-	// tmpSwapChains and tmpPresentSurfaces are temporary slices of the swap chains and surfaces to present.
+	// tmpSwapChains, tmpPresentSurfaces, and tmpPresentBarriers are temporary slices reused in End.
 	tmpSwapChains      []*swapChain
 	tmpPresentSurfaces []*surface12
+	tmpPresentBarriers []_D3D12_RESOURCE_BARRIER_Transition
+
+	// clearDepthRect is a scratch 1-element rect slice passed to ClearDepthStencilView (whose
+	// purego call would otherwise cause a local []_D3D12_RECT to escape to the heap).
+	clearDepthRect [1]_D3D12_RECT
 
 	// frameIndex is the index of the frame resources: the vertex buffers, the command allocators, and
 	// the fences. frameIndex cycles through frameCount frames independently of the swap chains' back
@@ -236,8 +338,9 @@ type graphics12 struct {
 }
 
 var (
-	_ graphicsdriver.Graphics         = (*graphics12)(nil)
-	_ graphicsdriver.MainThreadRunner = (*graphics12)(nil)
+	_ graphicsdriver.Graphics            = (*graphics12)(nil)
+	_ graphicsdriver.InstancedQuadDrawer = (*graphics12)(nil)
+	_ graphicsdriver.MainThreadRunner    = (*graphics12)(nil)
 )
 
 func newGraphics12(useWARP bool, useDebugLayer bool, useDRED bool, featureLevel _D3D_FEATURE_LEVEL) (*graphics12, error) {
@@ -373,6 +476,8 @@ func (g *graphics12) initializeDesktop(useWARP bool, useDebugLayer bool, useDRED
 	}
 	i.Dispose()
 
+	g.supportsDirectComposition = g.graphicsInfra.supportsComposition(unsafe.Pointer(g.commandQueue))
+
 	return nil
 }
 
@@ -431,8 +536,12 @@ func (g *graphics12) initializeMembers() (ferr error) {
 		return err
 	}
 
-	// Each surface has its own descriptor heap for RTV (see surface12).
+	// Offscreen images allocate RTV/DSV descriptors from pooled CPU-only heaps; each surface has
+	// its own swap-chain RTV heap (see surface12).
 	g.rtvDescriptorSize = g.device.GetDescriptorHandleIncrementSize(_D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+	g.dsvDescriptorSize = g.device.GetDescriptorHandleIncrementSize(_D3D12_DESCRIPTOR_HEAP_TYPE_DSV)
+	g.rtvPool.init(_D3D12_DESCRIPTOR_HEAP_TYPE_RTV, g.rtvDescriptorSize)
+	g.dsvPool.init(_D3D12_DESCRIPTOR_HEAP_TYPE_DSV, g.dsvDescriptorSize)
 
 	if err := g.pipelineStates.initialize(g.device); err != nil {
 		return err
@@ -457,7 +566,10 @@ func (g *graphics12) releaseMembers() {
 		g.releasePendingReadbacks(i)
 	}
 
+	g.rtvPool.release()
+	g.dsvPool.release()
 	g.rtvDescriptorSize = 0
+	g.dsvDescriptorSize = 0
 
 	if g.drawCommandList != nil {
 		g.drawCommandList.Release()
@@ -499,11 +611,12 @@ func (g *graphics12) Capabilities() graphicsdriver.DriverCapabilities {
 		NeedsClearingScreen:     g.NeedsClearingScreen(),
 		SupportsA8:              g.SupportsPixelFormat(graphicsdriver.PixelFormatA8),
 		Supports3D:              true,
+		SupportsInstancedQuads:  true,
 	}
 }
 
 // Trim waits for all submitted GPU work to finish, releases idle staging/readback/vertex/index/
-// uniform buffers across every frame slot, and marks oversized DirectComposition swap chains to
+// quad/uniform buffers across every frame slot, and marks oversized DirectComposition swap chains to
 // shrink before the next draw to their screens (see beginSurfaceDraw). Must be called on the
 // render thread outside a frame.
 func (g *graphics12) Trim() error {
@@ -516,14 +629,19 @@ func (g *graphics12) Trim() error {
 
 	for i := range frameCount {
 		g.releaseResources(i)
-		g.resetVerticesAndIndices(i, true)
+		g.vertexRings[i].release()
+		g.indexRings[i].release()
+		g.quadRings[i].release()
 		g.uploadArenas[i].release()
 		g.pipelineStates.frames[i].release()
 		g.releasePendingReadbacks(i)
 	}
-	g.verticesUse = recent.Peak{}
-	g.indicesUse = recent.Peak{}
-	g.batchesUse = recent.Peak{}
+	g.vertexRingUse = recent.Peak{}
+	g.indexRingUse = recent.Peak{}
+	g.quadRingUse = recent.Peak{}
+	g.activeVertexBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
+	g.activeIndexBuffer = _D3D12_INDEX_BUFFER_VIEW{}
+	g.activeQuadBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
 	g.uploadArenaUse = recent.Peak{}
 	g.pipelineStates.uniformRingUse = recent.Peak{}
 
@@ -570,8 +688,16 @@ func (g *graphics12) Close() error {
 
 	for i := range frameCount {
 		g.releaseResources(i)
-		g.resetVerticesAndIndices(i, true)
+		g.vertexRings[i].release()
+		g.indexRings[i].release()
+		g.quadRings[i].release()
 	}
+	g.vertexRingUse = recent.Peak{}
+	g.indexRingUse = recent.Peak{}
+	g.quadRingUse = recent.Peak{}
+	g.activeVertexBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
+	g.activeIndexBuffer = _D3D12_INDEX_BUFFER_VIEW{}
+	g.activeQuadBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
 	for _, s := range slices.Clone(g.surfaces) {
 		if s.screenImage != nil {
 			s.screenImage.surface = nil
@@ -581,6 +707,7 @@ func (g *graphics12) Close() error {
 		if s.rtvDescriptorHeap != nil {
 			s.rtvDescriptorHeap.Release()
 			s.rtvDescriptorHeap = nil
+			s.rtvStart = _D3D12_CPU_DESCRIPTOR_HANDLE{}
 		}
 		if s.swapChain != nil {
 			s.swapChain.release()
@@ -591,6 +718,7 @@ func (g *graphics12) Close() error {
 	g.surfaces = nil
 	g.tmpSwapChains = nil
 	g.tmpPresentSurfaces = nil
+	g.tmpPresentBarriers = nil
 
 	g.releaseMembers()
 
@@ -662,7 +790,7 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 		}
 		a.retired = append(a.retired, b)
 		a.retiredBytes += size
-		return b, 0, unsafe.Slice((*byte)(unsafe.Pointer(m)), size), nil
+		return b, 0, unsafe.Slice((*byte)(m), size), nil
 	}
 
 	// Fast path: serve from existing free room in a.buffer (even if a single oversized one-off
@@ -672,7 +800,7 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 	if a.buffer != nil && alignedOff >= a.offset && size <= a.size && alignedOff <= a.size-size {
 		a.offset = alignedOff + size
 		a.peakUse = max(a.peakUse, a.offset)
-		return a.buffer, alignedOff, unsafe.Slice((*byte)(unsafe.Pointer(a.data+uintptr(alignedOff))), size), nil
+		return a.buffer, alignedOff, unsafe.Slice((*byte)(unsafe.Add(a.data, alignedOff)), size), nil
 	}
 
 	newSize := max(a.size*2, size, minUploadArenaSize)
@@ -687,16 +815,16 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 		if size <= a.size {
 			a.offset = size
 			a.peakUse = max(a.peakUse, a.offset)
-			return a.buffer, 0, unsafe.Slice((*byte)(unsafe.Pointer(a.data)), size), nil
+			return a.buffer, 0, unsafe.Slice((*byte)(a.data), size), nil
 		}
 		// The GPU is idle for this slot, so the smaller arena buffer can be released immediately.
 		a.buffer.Unmap(0, nil)
 		a.buffer.Release()
-		a.buffer, a.data, a.size = nil, 0, 0
+		a.buffer, a.data, a.size = nil, nil, 0
 	} else if a.buffer != nil {
 		a.retired = append(a.retired, a.buffer)
 		a.retiredBytes += a.size
-		a.buffer, a.data, a.size, a.offset = nil, 0, 0, 0
+		a.buffer, a.data, a.size, a.offset = nil, nil, 0, 0
 	} else if a.retiredBytes+newSize > maxUploadArenaSize {
 		if err := g.finishGPUWork(true); err != nil {
 			return nil, 0, nil, err
@@ -712,7 +840,7 @@ func (g *graphics12) allocUpload(size uint64) (*_ID3D12Resource, uint64, []byte,
 	a.size = newSize
 	a.offset = size
 	a.peakUse = max(a.peakUse, a.offset)
-	return a.buffer, 0, unsafe.Slice((*byte)(unsafe.Pointer(a.data)), size), nil
+	return a.buffer, 0, unsafe.Slice((*byte)(a.data), size), nil
 }
 
 // acquireReadbackBuffer returns a readback buffer of at least size bytes. If oneOff is true, the
@@ -792,6 +920,7 @@ type surface12 struct {
 	swapChain *swapChain
 
 	rtvDescriptorHeap *_ID3D12DescriptorHeap
+	rtvStart          _D3D12_CPU_DESCRIPTOR_HANDLE
 	renderTargets     [frameCount]*_ID3D12Resource
 	states            [frameCount]_D3D12_RESOURCE_STATES
 
@@ -863,6 +992,7 @@ func (s *surface12) Dispose() {
 	if s.rtvDescriptorHeap != nil {
 		s.rtvDescriptorHeap.Release()
 		s.rtvDescriptorHeap = nil
+		s.rtvStart = _D3D12_CPU_DESCRIPTOR_HANDLE{}
 	}
 	if s.swapChain != nil {
 		s.swapChain.release()
@@ -886,7 +1016,13 @@ func (g *graphics12) updateSwapChain(s *surface12, width, height int) error {
 		if err != nil {
 			return err
 		}
+		start, err := h.GetCPUDescriptorHandleForHeapStart()
+		if err != nil {
+			h.Release()
+			return err
+		}
 		s.rtvDescriptorHeap = h
+		s.rtvStart = start
 	}
 
 	if err := g.updateSwapChainImpl(s, width, height); err != nil {
@@ -978,6 +1114,7 @@ func (g *graphics12) resizeSwapChainDesktop(s *surface12, width, height int) (fe
 
 	// Only this surface's render targets are released. The other surfaces' swap chains are not
 	// affected by ResizeBuffers.
+	s.drawn = false
 	s.releaseRenderTargets()
 	defer func() {
 		if ferr != nil {
@@ -1081,9 +1218,14 @@ func (s *surface12) releaseRenderTargets() {
 
 func (g *graphics12) createRenderTargetViewsDesktop(s *surface12) (ferr error) {
 	// Create frame resources.
-	h, err := s.rtvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
-	if err != nil {
-		return err
+	h := s.rtvStart
+	if h.ptr == 0 {
+		var err error
+		h, err = s.rtvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
+		if err != nil {
+			return err
+		}
+		s.rtvStart = h
 	}
 	for i := range frameCount {
 		r, err := s.swapChain.getBuffer(uint32(i), &_IID_ID3D12Resource)
@@ -1125,6 +1267,9 @@ func (g *graphics12) Begin() error {
 // IsOccluded reports whether the screen is invisible: whether none of the windows presented at the
 // last present was visible.
 func (g *graphics12) IsOccluded() bool {
+	if g.graphicsInfra == nil {
+		return false
+	}
 	return g.graphicsInfra.occluded.Load()
 }
 
@@ -1150,46 +1295,39 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) (ferr error) {
 		return g.lost
 	}
 
-	// Transition the drawn back buffers to PRESENT, and present exactly the surfaces whose barriers
-	// were recorded. The command list is open here (see drawCommandList), so this covers every
-	// drawn surface; there might be no surfaces in tests.
+	// Transition the drawn back buffers to PRESENT in a single batched ResourceBarrier call, and
+	// present exactly the surfaces whose barriers were recorded. The command list is open here
+	// (see drawCommandList), so this covers every drawn surface; there might be no surfaces in tests.
 	presentSurfaces := g.tmpPresentSurfaces[:0]
+	presentBarriers := g.tmpPresentBarriers[:0]
 	if mode == graphicsdriver.FlushModePresent && g.drawCommandListOpen {
 		for _, s := range g.surfaces {
 			if !g.shouldPresent(s) {
 				continue
 			}
 			if rb, ok := s.screenImage.transiteState(_D3D12_RESOURCE_STATE_PRESENT); ok {
-				g.drawCommandList.ResourceBarrier([]_D3D12_RESOURCE_BARRIER_Transition{rb})
+				presentBarriers = append(presentBarriers, rb)
 			}
 			presentSurfaces = append(presentSurfaces, s)
+		}
+		if len(presentBarriers) > 0 {
+			g.drawCommandList.ResourceBarrier(presentBarriers)
 		}
 	}
 	defer func() {
 		clear(presentSurfaces)
 		g.tmpPresentSurfaces = presentSurfaces[:0]
+		clear(presentBarriers)
+		g.tmpPresentBarriers = presentBarriers[:0]
 	}()
 
 	if err := g.submitDrawCommandList(); err != nil {
 		return err
 	}
 
-	// Release vertices and indices buffers when too many ones were created.
-	// The threshold is an arbitrary number.
-	// Tests can submit command batches without completing a frame.
-	if len(g.vertices[g.frameIndex]) >= 16 {
-		if err := g.waitForCommandQueue(); err != nil {
-			return err
-		}
-		g.releaseResources(g.frameIndex)
-		g.resetVerticesAndIndices(g.frameIndex, true)
-		g.pipelineStates.resetFrame(g.frameIndex, false)
-		g.uploadArenas[g.frameIndex].reset(nil)
-		g.releasePendingReadbacks(g.frameIndex)
-	}
-
-	// An intermediate flush does not wait for the GPU, so the frame's uniform ring, upload arena,
-	// and descriptors stay taken until the frame completes below or a flush waits for the GPU.
+	// An intermediate flush does not wait for the GPU, so the frame's geometry rings, uniform ring,
+	// upload arena, and descriptors stay taken until the frame completes below or a ring/arena
+	// budget exhaustion drains the GPU.
 
 	var presentErr error
 	if mode == graphicsdriver.FlushModePresent {
@@ -1218,7 +1356,12 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) (ferr error) {
 		g.prevBeginFrameIndex = -1
 
 		g.releaseResources(g.frameIndex)
-		g.resetVerticesAndIndices(g.frameIndex, false)
+		g.vertexRings[g.frameIndex].reset(&g.vertexRingUse)
+		g.indexRings[g.frameIndex].reset(&g.indexRingUse)
+		g.quadRings[g.frameIndex].reset(&g.quadRingUse)
+		g.activeVertexBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
+		g.activeIndexBuffer = _D3D12_INDEX_BUFFER_VIEW{}
+		g.activeQuadBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
 		g.pipelineStates.resetFrame(g.frameIndex, true)
 		g.uploadArenas[g.frameIndex].reset(&g.uploadArenaUse)
 		g.releasePendingReadbacks(g.frameIndex)
@@ -1286,7 +1429,12 @@ func (g *graphics12) moveToNextFrame() error {
 	// buffer, as a swap chain's back buffer is not reused until frameCount presents later.
 	g.frameIndex = (g.frameIndex + 1) % frameCount
 
-	if g.fences[g.frameIndex].GetCompletedValue() < g.fenceValues[g.frameIndex] {
+	completed := g.fences[g.frameIndex].GetCompletedValue()
+	if completed == math.MaxUint64 {
+		// loseDevice queries GetDeviceRemovedReason() (and dumps DRED if enabled) once.
+		return g.loseDevice(_DXGI_ERROR_DEVICE_REMOVED)
+	}
+	if completed < g.fenceValues[g.frameIndex] {
 		if err := g.fences[g.frameIndex].SetEventOnCompletion(g.fenceValues[g.frameIndex], g.fenceWaitEvent); err != nil {
 			return g.loseDevice(err)
 		}
@@ -1309,37 +1457,6 @@ func (g *graphics12) releaseResources(frameIndex int) {
 		g.disposedShaders[frameIndex][i] = nil
 	}
 	g.disposedShaders[frameIndex] = g.disposedShaders[frameIndex][:0]
-}
-
-func (g *graphics12) resetVerticesAndIndices(frameIndex int, release bool) {
-	if !release {
-		// Release the buffers of the slots recent frames did not use: a frame of many batches
-		// would otherwise keep its buffers for good. The GPU has completed the frame.
-		g.batchesUse.ObserveNow(len(g.vertices[frameIndex]))
-		keep := max(g.batchesUse.Max(), 1)
-		for _, bs := range [][]*resourceWithSize{g.vertices[frameIndex], g.indices[frameIndex]} {
-			bs = bs[:cap(bs)]
-			for i := keep; i < len(bs); i++ {
-				if bs[i] != nil {
-					bs[i].release()
-					bs[i] = nil
-				}
-			}
-		}
-	}
-	if release {
-		for _, bs := range [][]*resourceWithSize{g.vertices[frameIndex], g.indices[frameIndex]} {
-			bs = bs[:cap(bs)]
-			for i := range bs {
-				if bs[i] != nil {
-					bs[i].release()
-					bs[i] = nil
-				}
-			}
-		}
-	}
-	g.vertices[frameIndex] = g.vertices[frameIndex][:0]
-	g.indices[frameIndex] = g.indices[frameIndex][:0]
 }
 
 // flushDrawCommandList executes the commands recorded on drawCommandList, if any, and waits for
@@ -1383,6 +1500,7 @@ func (g *graphics12) finishGPUWork(reopen bool) error {
 	if reopen && wasOpen {
 		return g.reopenDrawCommandList(true)
 	}
+	g.prevBeginFrameIndex = -1
 	return nil
 }
 
@@ -1415,6 +1533,7 @@ func (g *graphics12) reopenDrawCommandList(resetAllocator bool) error {
 		return g.loseDevice(err)
 	}
 	g.drawCommandListOpen = true
+	g.prevBeginFrameIndex = g.frameIndex
 	g.drawListState = drawListState12{}
 	return nil
 }
@@ -1483,108 +1602,96 @@ func (g *graphics12) withDeviceRemovedReason(err error) error {
 // It must be called before the window is created, as it decides whether the window can be created
 // without a redirection surface.
 func (g *graphics12) SupportsDirectComposition() bool {
-	return g.graphicsInfra.supportsComposition(unsafe.Pointer(g.commandQueue))
+	return g.supportsDirectComposition
 }
 
-func (g *graphics12) SetVertices(vertices []float32, indices []uint32) (ferr error) {
+func (g *graphics12) SetVertices(vertices []float32, indices []uint32) error {
+	if g.lost != nil {
+		return g.lost
+	}
 	if len(vertices) == 0 || len(indices) == 0 {
 		return nil
 	}
 
-	// Create buffers if necessary.
-	vidx := len(g.vertices[g.frameIndex])
-	if cap(g.vertices[g.frameIndex]) > vidx {
-		g.vertices[g.frameIndex] = g.vertices[g.frameIndex][:vidx+1]
-	} else {
-		g.vertices[g.frameIndex] = append(g.vertices[g.frameIndex], nil)
+	vBytes := uint64(len(vertices)) * uint64(unsafe.Sizeof(float32(0)))
+	iBytes := uint64(len(indices)) * uint64(unsafe.Sizeof(uint32(0)))
+	if vBytes > math.MaxUint32 {
+		return fmt.Errorf("directx: vertex data size %d exceeds uint32 limit", vBytes)
 	}
-	defer func() {
-		if ferr != nil {
-			g.vertices[g.frameIndex] = g.vertices[g.frameIndex][:vidx]
-		}
-	}()
-	// The slot's buffer was last used by a frame the GPU has completed, so it can be replaced.
-	var curvsize int
-	if b := g.vertices[g.frameIndex][vidx]; b != nil {
-		curvsize = int(b.sizeInBytes)
-	}
-	vsize := uint32(g.verticesUse.Capacity(curvsize, len(vertices)*int(unsafe.Sizeof(float32(0))), graphicsdriver.MinVertexBufferBytes))
-	if g.vertices[g.frameIndex][vidx] != nil && g.vertices[g.frameIndex][vidx].sizeInBytes != vsize {
-		g.vertices[g.frameIndex][vidx].release()
-		g.vertices[g.frameIndex][vidx] = nil
-	}
-	if g.vertices[g.frameIndex][vidx] == nil {
-		// TODO: Use the default heap for efficiently. See the official example HelloTriangle.
-		vs, err := createBuffer(g.device, uint64(vsize), _D3D12_HEAP_TYPE_UPLOAD)
-		if err != nil {
-			return err
-		}
-		g.vertices[g.frameIndex][vidx] = &resourceWithSize{
-			value:       vs,
-			gpuAddress:  vs.GetGPUVirtualAddress(),
-			sizeInBytes: vsize,
-		}
-		defer func() {
-			if ferr != nil {
-				g.vertices[g.frameIndex][vidx].release()
-				g.vertices[g.frameIndex][vidx] = nil
-			}
-		}()
+	if iBytes > math.MaxUint32 {
+		return fmt.Errorf("directx: index data size %d exceeds uint32 limit", iBytes)
 	}
 
-	iidx := len(g.indices[g.frameIndex])
-	if cap(g.indices[g.frameIndex]) > iidx {
-		g.indices[g.frameIndex] = g.indices[g.frameIndex][:iidx+1]
-	} else {
-		g.indices[g.frameIndex] = append(g.indices[g.frameIndex], nil)
-	}
-	defer func() {
-		if ferr != nil {
-			g.indices[g.frameIndex] = g.indices[g.frameIndex][:iidx]
-		}
-	}()
-	// The slot's buffer was last used by a frame the GPU has completed, so it can be replaced.
-	var curisize int
-	if b := g.indices[g.frameIndex][iidx]; b != nil {
-		curisize = int(b.sizeInBytes)
-	}
-	isize := uint32(g.indicesUse.Capacity(curisize, len(indices)*int(unsafe.Sizeof(uint32(0))), graphicsdriver.MinVertexBufferBytes))
-	if g.indices[g.frameIndex][iidx] != nil && g.indices[g.frameIndex][iidx].sizeInBytes != isize {
-		g.indices[g.frameIndex][iidx].release()
-		g.indices[g.frameIndex][iidx] = nil
-	}
-	if g.indices[g.frameIndex][iidx] == nil {
-		is, err := createBuffer(g.device, uint64(isize), _D3D12_HEAP_TYPE_UPLOAD)
-		if err != nil {
+	fi := g.frameIndex
+	if !g.vertexRings[fi].hasRoom(vBytes) || !g.indexRings[fi].hasRoom(iBytes) {
+		if err := g.finishGPUWork(true); err != nil {
 			return err
 		}
-		g.indices[g.frameIndex][iidx] = &resourceWithSize{
-			value:       is,
-			gpuAddress:  is.GetGPUVirtualAddress(),
-			sizeInBytes: isize,
-		}
-		defer func() {
-			if ferr != nil {
-				g.indices[g.frameIndex][iidx].release()
-				g.indices[g.frameIndex][iidx] = nil
-			}
-		}()
+		g.vertexRings[fi].reset(nil)
+		g.indexRings[fi].reset(nil)
+		g.activeVertexBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
+		g.activeIndexBuffer = _D3D12_INDEX_BUFFER_VIEW{}
 	}
 
-	m, err := g.vertices[g.frameIndex][vidx].value.Map(0, &_D3D12_RANGE{Begin: 0, End: 0})
+	vGPU, vPtr, err := g.vertexRings[fi].alloc(g.device, vBytes)
 	if err != nil {
 		return err
 	}
-	copy(unsafe.Slice((*float32)(unsafe.Pointer(m)), len(vertices)), vertices)
-	g.vertices[g.frameIndex][vidx].value.Unmap(0, nil)
-
-	m, err = g.indices[g.frameIndex][iidx].value.Map(0, &_D3D12_RANGE{Begin: 0, End: 0})
+	iGPU, iPtr, err := g.indexRings[fi].alloc(g.device, iBytes)
 	if err != nil {
 		return err
 	}
-	copy(unsafe.Slice((*uint32)(unsafe.Pointer(m)), len(indices)), indices)
-	g.indices[g.frameIndex][iidx].value.Unmap(0, nil)
 
+	copy(unsafe.Slice((*float32)(vPtr), len(vertices)), vertices)
+	copy(unsafe.Slice((*uint32)(iPtr), len(indices)), indices)
+
+	g.activeVertexBuffer = _D3D12_VERTEX_BUFFER_VIEW{
+		BufferLocation: vGPU,
+		SizeInBytes:    uint32(vBytes),
+		StrideInBytes:  graphics.VertexFloatCount * uint32(unsafe.Sizeof(float32(0))),
+	}
+	g.activeIndexBuffer = _D3D12_INDEX_BUFFER_VIEW{
+		BufferLocation: iGPU,
+		SizeInBytes:    uint32(iBytes),
+		Format:         _DXGI_FORMAT_R32_UINT,
+	}
+	return nil
+}
+
+// SetQuadInstances implements graphicsdriver.InstancedQuadDrawer.
+func (g *graphics12) SetQuadInstances(quads []graphics.QuadInstance) error {
+	if g.lost != nil {
+		return g.lost
+	}
+	if len(quads) == 0 {
+		return nil
+	}
+
+	qBytes := uint64(len(quads)) * uint64(graphics.QuadInstanceBytes)
+	if qBytes > math.MaxUint32 {
+		return fmt.Errorf("directx: quad instance data size %d exceeds uint32 limit", qBytes)
+	}
+
+	fi := g.frameIndex
+	if !g.quadRings[fi].hasRoom(qBytes) {
+		if err := g.finishGPUWork(true); err != nil {
+			return err
+		}
+		g.quadRings[fi].reset(nil)
+		g.activeQuadBuffer = _D3D12_VERTEX_BUFFER_VIEW{}
+	}
+
+	qGPU, qPtr, err := g.quadRings[fi].alloc(g.device, qBytes)
+	if err != nil {
+		return err
+	}
+
+	copy(unsafe.Slice((*graphics.QuadInstance)(qPtr), len(quads)), quads)
+	g.activeQuadBuffer = _D3D12_VERTEX_BUFFER_VIEW{
+		BufferLocation: qGPU,
+		SizeInBytes:    uint32(qBytes),
+		StrideInBytes:  graphics.QuadInstanceBytes,
+	}
 	return nil
 }
 
@@ -1611,6 +1718,9 @@ func (g *graphics12) NewDepthImage(width, height int, format graphicsdriver.Pixe
 }
 
 func (g *graphics12) newImage(width, height int, format graphicsdriver.PixelFormat, withDepth bool) (graphicsdriver.Image, error) {
+	if g.lost != nil {
+		return nil, g.lost
+	}
 	if !g.SupportsPixelFormat(format) {
 		return nil, fmt.Errorf("directx: unsupported pixel format %s", format)
 	}
@@ -1684,27 +1794,17 @@ func (g *graphics12) newImage(width, height int, format graphicsdriver.PixelForm
 			t.Release()
 			return nil, err
 		}
-		dsvHeap, err := g.device.CreateDescriptorHeap(&_D3D12_DESCRIPTOR_HEAP_DESC{
-			Type:           _D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-			NumDescriptors: 1,
-			Flags:          _D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-			NodeMask:       0,
-		})
+		dsvSlot, dsvHandle, err := g.dsvPool.alloc(g.device)
 		if err != nil {
-			dt.Release()
-			t.Release()
-			return nil, err
-		}
-		dsvHandle, err := dsvHeap.GetCPUDescriptorHandleForHeapStart()
-		if err != nil {
-			dsvHeap.Release()
 			dt.Release()
 			t.Release()
 			return nil, err
 		}
 		g.device.CreateDepthStencilView(dt, nil, dsvHandle)
 		i.depthTexture = dt
-		i.dsvDescriptorHeap = dsvHeap
+		i.hasDSV = true
+		i.dsvSlot = dsvSlot
+		i.dsvHandle = dsvHandle
 		i.pendingDepthClear = true
 		i.clearDepthVal = 1.0
 	}
@@ -1712,10 +1812,14 @@ func (g *graphics12) newImage(width, height int, format graphicsdriver.PixelForm
 }
 
 func (g *graphics12) newScreenImage(s *surface12, width, height int) (graphicsdriver.Image, error) {
+	if g.lost != nil {
+		return nil, g.lost
+	}
 	if s.screenImage != nil {
 		s.screenImage.Dispose()
 		s.screenImage = nil
 	}
+	s.drawn = false
 
 	// updateSwapChain resizes the swap chain to the new size immediately, so the screen image can be
 	// created with the new size and the frame renders and presents at that size (#3477).
@@ -1775,6 +1879,7 @@ func (g *graphics12) NewShader(desc *graphicsdriver.ShaderDescriptor) (graphicsd
 	s := &shader12{
 		graphics:               g,
 		userConstantBufferSize: userConstantBufferSize(desc),
+		textureCount:           desc.TextureCount,
 		is3D:                   desc.Is3D,
 		vertexShader:           vsh,
 		ownsVertexShader:       ownsVS,
@@ -1794,35 +1899,28 @@ func (g *graphics12) ClipSpaceDepthZeroToOne() bool {
 }
 
 func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.DstRegion, indexOffset int, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	if g.lost != nil {
+		return g.lost
+	}
+	if !g.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if shaderImpl == nil {
 		return fmt.Errorf("directx: shader is nil")
 	}
 
+	hasDraw := false
+	for _, r := range dstRegions {
+		if r.IndexCount > 0 {
+			hasDraw = true
+			break
+		}
+	}
+	if hasDraw && (g.activeVertexBuffer.SizeInBytes == 0 || g.activeIndexBuffer.SizeInBytes == 0) {
+		return errors.New("directx: vertex or index buffer is not set")
+	}
+
 	dst := dstImage.(*image12)
-	// The first draw to a screen since its last present is where its swap chain is reallocated if
-	// needed. The resize waits for the GPU and recycles the frame's uniform ring and descriptors, so
-	// it comes before planning this draw's uniforms.
-	if dst.surface != nil {
-		if err := g.beginSurfaceDraw(dst.surface); err != nil {
-			return err
-		}
-	}
-
-	shader := shaderImpl.(*shader12)
-	var userLen int
-	if len(uniforms) > graphics.PreservedUniformDwordCount {
-		userLen = len(uniforms) - graphics.PreservedUniformDwordCount
-	}
-	_, _, needUniformBytes, _, _, _ := g.pipelineStates.frames[g.frameIndex].drawUniformPlan(shader.userConstantBufferSize, userLen, versions)
-
-	// When the frame's descriptors or uniform ring budget run out, wait for the GPU to finish the
-	// draws so far, which frees them.
-	if !g.pipelineStates.hasRoom(g.frameIndex, needUniformBytes) {
-		if err := g.finishGPUWork(true); err != nil {
-			return err
-		}
-	}
-
 	var srcImages [graphics.ShaderSrcImageCount]*image12
 	for i, s := range srcs {
 		if s == nil {
@@ -1835,22 +1933,49 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 		srcImages[i] = src
 	}
 
-	var resourceBarriers []_D3D12_RESOURCE_BARRIER_Transition
-	if rb, ok := dst.transiteState(_D3D12_RESOURCE_STATE_RENDER_TARGET); ok {
-		resourceBarriers = append(resourceBarriers, rb)
+	// The first draw to a screen since its last present is where its swap chain is reallocated if
+	// needed. The resize waits for the GPU and recycles the frame's uniform ring and descriptors, so
+	// it comes before planning this draw's uniforms and SRV table.
+	if dst.surface != nil {
+		if err := g.beginSurfaceDraw(dst.surface); err != nil {
+			return err
+		}
 	}
 
+	srvKey := makeSRVTableKey(srcImages)
+	shader := shaderImpl.(*shader12)
+	var userLen int
+	if len(uniforms) > graphics.PreservedUniformDwordCount {
+		userLen = len(uniforms) - graphics.PreservedUniformDwordCount
+	}
+	_, _, needUniformBytes, _, _, _ := g.pipelineStates.frames[g.frameIndex].drawUniformPlan(shader.userConstantBufferSize, userLen, versions)
+	needSRV := g.pipelineStates.needsSRVDescriptors(g.frameIndex, &g.drawListState, srvKey)
+
+	// When the frame's descriptors or uniform ring budget run out, wait for the GPU to finish the
+	// draws so far, which frees them while preserving the active geometry ring slices.
+	if !g.pipelineStates.hasRoom(g.frameIndex, needUniformBytes, needSRV) {
+		if err := g.finishGPUWork(true); err != nil {
+			return err
+		}
+	}
+
+	var resourceBarriers [1 + graphics.ShaderSrcImageCount]_D3D12_RESOURCE_BARRIER_Transition
+	numBarriers := 0
+	if rb, ok := dst.transiteState(_D3D12_RESOURCE_STATE_RENDER_TARGET); ok {
+		resourceBarriers[numBarriers] = rb
+		numBarriers++
+	}
 	for _, src := range srcImages {
 		if src == nil {
 			continue
 		}
 		if rb, ok := src.transiteState(_D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); ok {
-			resourceBarriers = append(resourceBarriers, rb)
+			resourceBarriers[numBarriers] = rb
+			numBarriers++
 		}
 	}
-
-	if len(resourceBarriers) > 0 {
-		g.drawCommandList.ResourceBarrier(resourceBarriers)
+	if numBarriers > 0 {
+		g.drawCommandList.ResourceBarrier(resourceBarriers[:numBarriers])
 	}
 
 	backIdx := -1
@@ -1874,45 +1999,166 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 	w, h := dst.internalSize()
 	g.needFlushDrawCommandList = true
 	if g.drawListState.viewportW != w || g.drawListState.viewportH != h {
-		g.drawCommandList.RSSetViewports([]_D3D12_VIEWPORT{
-			{
-				TopLeftX: 0,
-				TopLeftY: 0,
-				Width:    float32(w),
-				Height:   float32(h),
-				MinDepth: _D3D12_MIN_DEPTH,
-				MaxDepth: _D3D12_MAX_DEPTH,
-			},
-		})
+		var vpBuf [1]_D3D12_VIEWPORT
+		vpBuf[0] = _D3D12_VIEWPORT{
+			TopLeftX: 0,
+			TopLeftY: 0,
+			Width:    float32(w),
+			Height:   float32(h),
+			MinDepth: _D3D12_MIN_DEPTH,
+			MaxDepth: _D3D12_MAX_DEPTH,
+		}
+		g.drawCommandList.RSSetViewports(vpBuf[:])
 		g.drawListState.viewportW = w
 		g.drawListState.viewportH = h
 	}
-	// The buffers of a batch stay the same over its draws. Buffers are released only after the GPU
-	// completed the command lists that used them, and drawListState is cleared at every Reset, so a
-	// view here cannot stand for a released buffer.
-	vb := g.vertices[g.frameIndex][len(g.vertices[g.frameIndex])-1]
-	vbv := _D3D12_VERTEX_BUFFER_VIEW{
-		BufferLocation: vb.gpuAddress,
-		SizeInBytes:    vb.sizeInBytes,
-		StrideInBytes:  graphics.VertexFloatCount * uint32(unsafe.Sizeof(float32(0))),
+	if g.activeVertexBuffer.SizeInBytes > 0 && g.drawListState.vertexBuffer != g.activeVertexBuffer {
+		var vbvBuf [1]_D3D12_VERTEX_BUFFER_VIEW
+		vbvBuf[0] = g.activeVertexBuffer
+		g.drawCommandList.IASetVertexBuffers(0, vbvBuf[:])
+		g.drawListState.vertexBuffer = g.activeVertexBuffer
 	}
-	if g.drawListState.vertexBuffer != vbv {
-		g.drawCommandList.IASetVertexBuffers(0, []_D3D12_VERTEX_BUFFER_VIEW{vbv})
-		g.drawListState.vertexBuffer = vbv
-	}
-	ib := g.indices[g.frameIndex][len(g.indices[g.frameIndex])-1]
-	ibv := _D3D12_INDEX_BUFFER_VIEW{
-		BufferLocation: ib.gpuAddress,
-		SizeInBytes:    ib.sizeInBytes,
-		Format:         _DXGI_FORMAT_R32_UINT,
-	}
-	if g.drawListState.indexBuffer != ibv {
+	if g.activeIndexBuffer.SizeInBytes > 0 && g.drawListState.indexBuffer != g.activeIndexBuffer {
+		ibv := g.activeIndexBuffer
 		g.drawCommandList.IASetIndexBuffer(&ibv)
 		g.drawListState.indexBuffer = ibv
 	}
 
 	// The projection is already flipped for Direct3D's render targets (see FlipsY).
-	if err := g.pipelineStates.drawTriangles(g.device, g.drawCommandList, &g.drawListState, g.frameIndex, dst.renderTargetFormat(), dst.dsvFormat(), srcImages, shader, dstRegions, uniforms[:graphics.PreservedUniformDwordCount], uniforms[graphics.PreservedUniformDwordCount:], versions, blend, renderState, indexOffset); err != nil {
+	if err := g.pipelineStates.drawTriangles(g.device, g.drawCommandList, &g.drawListState, g.frameIndex, dst.renderTargetFormat(), dst.dsvFormat(), srcImages, srvKey, shader, dstRegions, uniforms[:graphics.PreservedUniformDwordCount], uniforms[graphics.PreservedUniformDwordCount:], versions, blend, renderState, indexOffset); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// DrawQuads implements graphicsdriver.InstancedQuadDrawer.
+func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image, shaderImpl graphicsdriver.Shader, dstRegions []graphicsdriver.QuadDstRegion, quadOffset int, blend graphicsdriver.Blend, uniforms []uint32, versions graphicsdriver.UniformVersions) error {
+	if g.lost != nil {
+		return g.lost
+	}
+	if !g.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
+	if shaderImpl == nil {
+		return fmt.Errorf("directx: shader is nil")
+	}
+	shader := shaderImpl.(*shader12)
+	if shader.is3D {
+		return errors.New("directx: DrawQuads cannot be used with a 3D shader")
+	}
+	if quadOffset < 0 {
+		return fmt.Errorf("directx: negative quad offset %d", quadOffset)
+	}
+
+	hasDraw := false
+	for _, r := range dstRegions {
+		if r.QuadCount > 0 {
+			hasDraw = true
+			break
+		}
+	}
+	if !hasDraw {
+		return nil
+	}
+	if g.activeQuadBuffer.SizeInBytes == 0 {
+		return errors.New("directx: quad instance buffer is not set")
+	}
+
+	dst := dstImage.(*image12)
+	var srcImages [graphics.ShaderSrcImageCount]*image12
+	for i, s := range srcs {
+		if s == nil {
+			continue
+		}
+		src := s.(*image12)
+		if src == dst {
+			return errors.New("directx: destination and source images must be different")
+		}
+		srcImages[i] = src
+	}
+
+	if dst.surface != nil {
+		if err := g.beginSurfaceDraw(dst.surface); err != nil {
+			return err
+		}
+	}
+
+	srvKey := makeSRVTableKey(srcImages)
+	var userLen int
+	if len(uniforms) > graphics.PreservedUniformDwordCount {
+		userLen = len(uniforms) - graphics.PreservedUniformDwordCount
+	}
+	_, _, needUniformBytes, _, _, _ := g.pipelineStates.frames[g.frameIndex].drawUniformPlan(shader.userConstantBufferSize, userLen, versions)
+	needSRV := g.pipelineStates.needsSRVDescriptors(g.frameIndex, &g.drawListState, srvKey)
+
+	if !g.pipelineStates.hasRoom(g.frameIndex, needUniformBytes, needSRV) {
+		if err := g.finishGPUWork(true); err != nil {
+			return err
+		}
+	}
+
+	var resourceBarriers [1 + graphics.ShaderSrcImageCount]_D3D12_RESOURCE_BARRIER_Transition
+	numBarriers := 0
+	if rb, ok := dst.transiteState(_D3D12_RESOURCE_STATE_RENDER_TARGET); ok {
+		resourceBarriers[numBarriers] = rb
+		numBarriers++
+	}
+	for _, src := range srcImages {
+		if src == nil {
+			continue
+		}
+		if rb, ok := src.transiteState(_D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); ok {
+			resourceBarriers[numBarriers] = rb
+			numBarriers++
+		}
+	}
+	if numBarriers > 0 {
+		g.drawCommandList.ResourceBarrier(resourceBarriers[:numBarriers])
+	}
+
+	backIdx := -1
+	if dst.screen {
+		backIdx = dst.surface.backBufferIndex
+	}
+	if g.drawListState.rtvImage != dst || g.drawListState.rtvBackIndex != backIdx {
+		if err := dst.setAsRenderTarget(g.drawCommandList, g.device); err != nil {
+			return err
+		}
+		g.drawListState.rtvImage = dst
+		g.drawListState.rtvBackIndex = backIdx
+	}
+	if dst.pendingDepthClear {
+		iw, ih := dst.internalSize()
+		if err := dst.ClearDepth(dst.clearDepthVal, image.Rect(0, 0, iw, ih)); err != nil {
+			return err
+		}
+	}
+
+	w, h := dst.internalSize()
+	g.needFlushDrawCommandList = true
+	if g.drawListState.viewportW != w || g.drawListState.viewportH != h {
+		var vpBuf [1]_D3D12_VIEWPORT
+		vpBuf[0] = _D3D12_VIEWPORT{
+			TopLeftX: 0,
+			TopLeftY: 0,
+			Width:    float32(w),
+			Height:   float32(h),
+			MinDepth: _D3D12_MIN_DEPTH,
+			MaxDepth: _D3D12_MAX_DEPTH,
+		}
+		g.drawCommandList.RSSetViewports(vpBuf[:])
+		g.drawListState.viewportW = w
+		g.drawListState.viewportH = h
+	}
+	if g.activeQuadBuffer.SizeInBytes > 0 && g.drawListState.vertexBuffer != g.activeQuadBuffer {
+		var vbvBuf [1]_D3D12_VERTEX_BUFFER_VIEW
+		vbvBuf[0] = g.activeQuadBuffer
+		g.drawCommandList.IASetVertexBuffers(0, vbvBuf[:])
+		g.drawListState.vertexBuffer = g.activeQuadBuffer
+	}
+
+	if err := g.pipelineStates.drawQuads(g.device, g.drawCommandList, &g.drawListState, g.frameIndex, dst.renderTargetFormat(), dst.dsvFormat(), srcImages, srvKey, shader, dstRegions, uniforms[:graphics.PreservedUniformDwordCount], uniforms[graphics.PreservedUniformDwordCount:], versions, blend, graphicsdriver.RenderState{}, quadOffset); err != nil {
 		return err
 	}
 

@@ -37,12 +37,16 @@ type image12 struct {
 	surface *surface12
 	screen  bool
 
-	resState          _D3D12_RESOURCE_STATES
-	texture           *_ID3D12Resource
-	rtvDescriptorHeap *_ID3D12DescriptorHeap
+	resState  _D3D12_RESOURCE_STATES
+	texture   *_ID3D12Resource
+	hasRTV    bool
+	rtvSlot   int
+	rtvHandle _D3D12_CPU_DESCRIPTOR_HANDLE
 
 	depthTexture      *_ID3D12Resource
-	dsvDescriptorHeap *_ID3D12DescriptorHeap
+	hasDSV            bool
+	dsvSlot           int
+	dsvHandle         _D3D12_CPU_DESCRIPTOR_HANDLE
 	pendingDepthClear bool
 	clearDepthVal     float32
 	disposed          bool
@@ -58,17 +62,21 @@ func (i *image12) Dispose() {
 }
 
 func (i *image12) disposeImpl() {
-	if i.dsvDescriptorHeap != nil {
-		i.dsvDescriptorHeap.Release()
-		i.dsvDescriptorHeap = nil
+	if i.hasDSV {
+		i.graphics.dsvPool.freeSlot(i.dsvSlot)
+		i.hasDSV = false
+		i.dsvSlot = 0
+		i.dsvHandle = _D3D12_CPU_DESCRIPTOR_HANDLE{}
 	}
 	if i.depthTexture != nil {
 		i.depthTexture.Release()
 		i.depthTexture = nil
 	}
-	if i.rtvDescriptorHeap != nil {
-		i.rtvDescriptorHeap.Release()
-		i.rtvDescriptorHeap = nil
+	if i.hasRTV {
+		i.graphics.rtvPool.freeSlot(i.rtvSlot)
+		i.hasRTV = false
+		i.rtvSlot = 0
+		i.rtvHandle = _D3D12_CPU_DESCRIPTOR_HANDLE{}
 	}
 	if i.texture != nil {
 		i.texture.Release()
@@ -77,7 +85,13 @@ func (i *image12) disposeImpl() {
 }
 
 func (i *image12) ClearDepth(depth float32, region image.Rectangle) error {
-	if i.dsvDescriptorHeap == nil {
+	if i.graphics.lost != nil {
+		return i.graphics.lost
+	}
+	if !i.graphics.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
+	if !i.hasDSV {
 		return nil
 	}
 	iw, ih := i.internalSize()
@@ -85,10 +99,7 @@ func (i *image12) ClearDepth(depth float32, region image.Rectangle) error {
 	if region.Empty() {
 		return nil
 	}
-	dsv, err := i.dsvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
-	if err != nil {
-		return err
-	}
+	dsv := i.dsvHandle
 	if image.Rect(0, 0, i.width, i.height).In(region) {
 		i.pendingDepthClear = false
 		i.graphics.needFlushDrawCommandList = true
@@ -100,25 +111,30 @@ func (i *image12) ClearDepth(depth float32, region image.Rectangle) error {
 		i.graphics.drawCommandList.ClearDepthStencilView(dsv, _D3D12_CLEAR_FLAG_DEPTH, i.clearDepthVal, 0, nil)
 	}
 	i.graphics.needFlushDrawCommandList = true
-	i.graphics.drawCommandList.ClearDepthStencilView(dsv, _D3D12_CLEAR_FLAG_DEPTH, depth, 0, []_D3D12_RECT{
-		{
-			left:   int32(region.Min.X),
-			top:    int32(region.Min.Y),
-			right:  int32(region.Max.X),
-			bottom: int32(region.Max.Y),
-		},
-	})
+	i.graphics.clearDepthRect[0] = _D3D12_RECT{
+		left:   int32(region.Min.X),
+		top:    int32(region.Min.Y),
+		right:  int32(region.Max.X),
+		bottom: int32(region.Max.Y),
+	}
+	i.graphics.drawCommandList.ClearDepthStencilView(dsv, _D3D12_CLEAR_FLAG_DEPTH, depth, 0, i.graphics.clearDepthRect[:])
 	return nil
 }
 
 func (i *image12) dsvFormat() _DXGI_FORMAT {
-	if i.dsvDescriptorHeap != nil {
+	if i.hasDSV {
 		return _DXGI_FORMAT_D32_FLOAT
 	}
 	return _DXGI_FORMAT_UNKNOWN
 }
 
 func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
+	if i.graphics.lost != nil {
+		return i.graphics.lost
+	}
+	if !i.graphics.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if i.screen {
 		return errors.New("directx: ReadPixels cannot be called on the screen")
 	}
@@ -163,7 +179,9 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	}
 
 	if rb, ok := i.transiteState(_D3D12_RESOURCE_STATE_COPY_SOURCE); ok {
-		i.graphics.drawCommandList.ResourceBarrier([]_D3D12_RESOURCE_BARRIER_Transition{rb})
+		var rbBuf [1]_D3D12_RESOURCE_BARRIER_Transition
+		rbBuf[0] = rb
+		i.graphics.drawCommandList.ResourceBarrier(rbBuf[:])
 	}
 
 	dst := _D3D12_TEXTURE_COPY_LOCATION_PlacedFootPrint{
@@ -201,9 +219,13 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if err != nil {
 		return err
 	}
+	if m == nil {
+		readingStagingBuffer.Unmap(0, &_D3D12_RANGE{Begin: 0, End: 0})
+		return errors.New("directx: ID3D12Resource::Map failed")
+	}
 	defer readingStagingBuffer.Unmap(0, &_D3D12_RANGE{Begin: 0, End: 0})
 
-	srcPix := unsafe.Slice((*byte)(unsafe.Pointer(m)), totalBytes)
+	srcPix := unsafe.Slice((*byte)(m), totalBytes)
 	for _, a := range args {
 		if a.Region.Empty() {
 			continue
@@ -215,6 +237,12 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 }
 
 func (i *image12) WritePixels(args []graphicsdriver.PixelsArgs) error {
+	if i.graphics.lost != nil {
+		return i.graphics.lost
+	}
+	if !i.graphics.drawCommandListOpen {
+		return errors.New("directx: draw command list is not open")
+	}
 	if i.screen {
 		return errors.New("directx: WritePixels cannot be called on the screen")
 	}
@@ -245,7 +273,9 @@ func (i *image12) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	}
 
 	if rb, ok := i.transiteState(_D3D12_RESOURCE_STATE_COPY_DEST); ok {
-		i.graphics.drawCommandList.ResourceBarrier([]_D3D12_RESOURCE_BARRIER_Transition{rb})
+		var rbBuf [1]_D3D12_RESOURCE_BARRIER_Transition
+		rbBuf[0] = rb
+		i.graphics.drawCommandList.ResourceBarrier(rbBuf[:])
 	}
 
 	i.graphics.needFlushDrawCommandList = true
@@ -386,59 +416,47 @@ func (i *image12) setAsRenderTarget(drawCommandList *_ID3D12GraphicsCommandList,
 		return err
 	}
 
+	var rtvBuf [1]_D3D12_CPU_DESCRIPTOR_HANDLE
 	if i.screen {
-		rtv, err := i.surface.rtvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
-		if err != nil {
-			return err
+		rtv := i.surface.rtvStart
+		if rtv.ptr == 0 {
+			var err error
+			rtv, err = i.surface.rtvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
+			if err != nil {
+				return err
+			}
+			i.surface.rtvStart = rtv
 		}
 		rtv.Offset(int32(i.surface.backBufferIndex), i.graphics.rtvDescriptorSize)
-		drawCommandList.OMSetRenderTargets([]_D3D12_CPU_DESCRIPTOR_HANDLE{rtv}, false, nil)
+		rtvBuf[0] = rtv
+		drawCommandList.OMSetRenderTargets(rtvBuf[:], false, nil)
 		return nil
 	}
 
-	rtv, err := i.rtvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
-	if err != nil {
-		return err
-	}
-
-	if i.dsvDescriptorHeap != nil {
-		dsv, err := i.dsvDescriptorHeap.GetCPUDescriptorHandleForHeapStart()
-		if err != nil {
-			return err
-		}
-		drawCommandList.OMSetRenderTargets([]_D3D12_CPU_DESCRIPTOR_HANDLE{rtv}, false, &dsv)
+	rtvBuf[0] = i.rtvHandle
+	if i.hasDSV {
+		dsv := i.dsvHandle
+		drawCommandList.OMSetRenderTargets(rtvBuf[:], false, &dsv)
 		return nil
 	}
 
-	drawCommandList.OMSetRenderTargets([]_D3D12_CPU_DESCRIPTOR_HANDLE{rtv}, false, nil)
+	drawCommandList.OMSetRenderTargets(rtvBuf[:], false, nil)
 	return nil
 }
 
 func (i *image12) ensureRenderTargetView(device *_ID3D12Device) error {
-	if i.screen {
+	if i.screen || i.hasRTV {
 		return nil
 	}
 
-	if i.rtvDescriptorHeap != nil {
-		return nil
-	}
-
-	h, err := device.CreateDescriptorHeap(&_D3D12_DESCRIPTOR_HEAP_DESC{
-		Type:           _D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-		NumDescriptors: 1,
-		Flags:          _D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-		NodeMask:       0,
-	})
+	slot, rtv, err := i.graphics.rtvPool.alloc(device)
 	if err != nil {
-		return err
-	}
-	rtv, err := h.GetCPUDescriptorHandleForHeapStart()
-	if err != nil {
-		h.Release()
 		return err
 	}
 	device.CreateRenderTargetView(i.texture, nil, rtv)
-	i.rtvDescriptorHeap = h
+	i.hasRTV = true
+	i.rtvSlot = slot
+	i.rtvHandle = rtv
 
 	return nil
 }

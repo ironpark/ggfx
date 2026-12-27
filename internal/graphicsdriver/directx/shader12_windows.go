@@ -19,17 +19,20 @@ import (
 )
 
 // pipelineStateKey identifies a pipeline state of a shader. A pipeline state is made for one
-// render target format, depth format, blend, and render state, so all are part of the key.
+// render target format, depth format, blend, render state, and vertex input mode (triangles vs.
+// instanced quads), so all are part of the key.
 type pipelineStateKey struct {
-	blend       graphicsdriver.Blend
-	renderState graphicsdriver.RenderState
-	rtvFormat   _DXGI_FORMAT
-	dsvFormat   _DXGI_FORMAT
+	blend          graphicsdriver.Blend
+	renderState    graphicsdriver.RenderState
+	rtvFormat      _DXGI_FORMAT
+	dsvFormat      _DXGI_FORMAT
+	instancedQuads bool
 }
 
 type shader12 struct {
 	graphics               *graphics12
 	userConstantBufferSize uint32
+	textureCount           int
 	is3D                   bool
 
 	// vertexShader is shared for 2D shaders (must not be released) and owned for 3D shaders.
@@ -65,22 +68,31 @@ func (s *shader12) disposeImpl() {
 	s.vertexShader = nil
 }
 
-func (s *shader12) pipelineState(blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, rtvFormat, dsvFormat _DXGI_FORMAT) (*_ID3D12PipelineState, error) {
+func (s *shader12) pipelineState(blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, rtvFormat, dsvFormat _DXGI_FORMAT, instancedQuads bool) (*_ID3D12PipelineState, error) {
 	if dsvFormat == _DXGI_FORMAT_UNKNOWN {
 		renderState.DepthTest = graphicsdriver.DepthNone
 		renderState.DepthWrite = false
 	}
 	key := pipelineStateKey{
-		blend:       blend,
-		renderState: renderState,
-		rtvFormat:   rtvFormat,
-		dsvFormat:   dsvFormat,
+		blend:          blend,
+		renderState:    renderState,
+		rtvFormat:      rtvFormat,
+		dsvFormat:      dsvFormat,
+		instancedQuads: instancedQuads,
 	}
 	if state, ok := s.pipelineStates[key]; ok {
 		return state, nil
 	}
 
-	state, err := s.graphics.pipelineStates.newPipelineState(s.graphics.device, s.vertexShader, s.pixelShader, blend, renderState, rtvFormat, dsvFormat, s.is3D)
+	vsh := s.vertexShader
+	if instancedQuads {
+		var err error
+		vsh, err = quadVertexShaderBlob(s.textureCount)
+		if err != nil {
+			return nil, err
+		}
+	}
+	state, err := s.graphics.pipelineStates.newPipelineState(s.graphics.device, vsh, s.pixelShader, blend, renderState, rtvFormat, dsvFormat, s.is3D, instancedQuads)
 	if err != nil {
 		return nil, err
 	}
