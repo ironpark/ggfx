@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !windows && !darwin
+//go:build !windows && !darwin && !(linux && (amd64 || arm64))
 
 package virgl
 
