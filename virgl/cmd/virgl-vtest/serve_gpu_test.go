@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows || darwin
+//go:build windows || darwin || (linux && (amd64 || arm64))
 
 package main
 
@@ -217,8 +217,10 @@ func (l *lineLog) wait(t *testing.T, prefix string) string {
 	}
 }
 
-// testWARP selects the device of the tests: WARP on Windows, which each Windows has, and the Metal device
-// on macOS, which has no software adapter.
+// testWARP selects the device of the tests: WARP on Windows, which each Windows has, and the default device
+// on macOS and on Linux, where the option WARP is an error. The default is the Metal device on macOS. On
+// Linux it is the Vulkan device that the environment selects: the GPU of the host, or the software device
+// of the Vulkan driver with GGFX_VIRGL_VULKAN=cpu.
 const testWARP = runtime.GOOS == "windows"
 
 // testServer is a running serve call on a loopback port. Each connection gets a device of testWARP.

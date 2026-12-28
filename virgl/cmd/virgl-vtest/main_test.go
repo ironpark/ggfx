@@ -127,8 +127,10 @@ func verifyAdapterLine(t *testing.T, out string) {
 }
 
 // TestRunPlatform tests the flag -warp on each system. Windows has the software adapter, so the command
-// starts. Each other system has none, so the command ends with one error line that holds the text of
-// errors.ErrUnsupported. The context has already ended, so a Windows run returns at once.
+// starts. On each other system the flag is not supported, so the command ends with one error line that
+// holds the text of errors.ErrUnsupported. These are macOS, 64-bit Linux, where the Vulkan device refuses
+// the option before it loads Vulkan, and each system without a device, as 32-bit Linux is. So the test
+// needs no Vulkan on Linux. The context has already ended, so a Windows run returns at once.
 func TestRunPlatform(t *testing.T) {
 	var out, errb bytes.Buffer
 	code := run(canceledContext(), []string{"-warp", "-listen", "127.0.0.1:0"}, &out, &errb)
