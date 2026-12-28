@@ -23,6 +23,7 @@ import (
 
 	"github.com/gogpu/naga/ir"
 
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
 )
@@ -40,21 +41,31 @@ func verifyPairCache(t *testing.T, c *pairCache) {
 }
 
 // TestPairCacheLimits adds more pairs than the cache can hold: small ones up to the limit of the count, and pairs
-// of the largest size up to the limit of the bytes.
+// of the largest size up to the limit of the bytes. A SPIR-V module has a higher limit than a text, so fewer
+// pairs of the largest modules fit, and one such pair fits.
 func TestPairCacheLimits(t *testing.T) {
-	saved := nagaTranslate
-	t.Cleanup(func() { nagaTranslate = saved })
+	saved, savedSPIRV := nagaTranslate, nagaTranslateSPIRV
+	t.Cleanup(func() { nagaTranslate, nagaTranslateSPIRV = saved, savedSPIRV })
 	for _, c := range []struct {
 		name string
-		text int // bytes of the shader text of one stage
+		lang gpu3d.ShaderLanguage
+		text int // bytes of the shader text or of the module of one stage
 		most int // pairs that fit
-	}{{"small texts", 10, maxPairs}, {"largest texts", maxShaderBytes, maxPairBytes / (2 * maxShaderBytes)}} {
+	}{
+		{"small texts", gpu3d.ShaderHLSL, 10, maxPairs},
+		{"largest texts", gpu3d.ShaderHLSL, maxShaderBytes, maxPairBytes / (2 * maxShaderBytes)},
+		{"largest modules", gpu3d.ShaderSPIRV, maxSPIRVBytes, 8},
+	} {
 		t.Run(c.name, func(t *testing.T) {
 			hlsl := strings.Repeat("x", c.text)
 			nagaTranslate = func(_ string, _ ir.ShaderStage, entry string) (string, map[string]string, error) {
 				return hlsl, map[string]string{entry: entry}, nil
 			}
-			dec, _ := newFakeDecoder(t)
+			nagaTranslateSPIRV = func(_ string, _ ir.ShaderStage, entry string) (string, map[string]string, error) {
+				return fakeModule(c.text), map[string]string{entry: entry}, nil
+			}
+			dec, dev := newFakeDecoder(t)
+			dev.lang = c.lang
 			cache := &dec.fam.pairs
 			fs := mustParseShader(t, drawFS)
 			var shaders []*tgsi.Shader // keeps the shaders alive, as their objects do

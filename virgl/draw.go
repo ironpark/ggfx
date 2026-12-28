@@ -39,6 +39,7 @@ const (
 	maxSubmitPipelines = 512       // pipelines that one submit creates
 	maxPipelines       = 256       // cached pipelines of one decoder
 	maxAttributeSlots  = 16        // attributes of one pipeline
+	vertexStrideAlign  = 4         // a stride is a multiple of 4 bytes, see gpu3d.VertexBuffer
 	vertexBindWords    = 3         // stride, offset, and resource of one vertex buffer
 	drawVBOWords       = 12        // words of DRAW_VBO
 	drawVBOWordsMax    = 14        // words of DRAW_VBO with two ignored words
@@ -77,7 +78,8 @@ type indexBufferBinding struct{ resource, size, offset uint32 }
 // pipelineKey holds the fields of a pipeline descriptor that the cache compares. A device can build the whole
 // state of a pipeline in NewPipeline, and that state depends on the format of the color target and on whether
 // the draw has a depth target. So both are a part of the key, and each pipeline of such a device counts toward
-// the limits of the decoder.
+// the limits of the decoder. A Vulkan device also builds the topology and the short strides into a pipeline,
+// see deviceState. Both fields are zero on each other device, so they make no new key there.
 type pipelineKey struct {
 	pairKey      // the shaders and the state that their text depends on
 	attrs        [maxAttributeSlots]gpu3d.Attribute
@@ -88,6 +90,10 @@ type pipelineKey struct {
 	scissor      bool
 	targetFormat gpu3d.Format // format of the color target, FormatRGBX8 and FormatRGBA8 differ
 	hasDepth     bool         // the draw has a depth target
+	// topology of the draw, only on a device with gpu3d.ShaderSPIRV
+	topology gpu3d.Topology
+	// stride of each vertex buffer whose stride the pipeline fixes, only on a device with gpu3d.ShaderSPIRV
+	staticStrides [maxVertexBindings]int
 }
 
 // pipelineEntry is a cached pipeline with the constant counts of its shaders. The shader text is not kept.
@@ -361,6 +367,9 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, []byte, bool, error) {
 	key.hasDepth = depthTarget != nil
 	if p.topology != gpu3d.TopologyTriangles {
 		key.cull = 0
+	}
+	if d.dev.ShaderLanguage() == gpu3d.ShaderSPIRV {
+		key.deviceState(sub, st.elems, p.topology)
 	}
 	vsTex, err := d.stageTextures(sub, st.vs, proto.StageVertex, st.target, depthTarget, &key.vsViews)
 	if err != nil {
@@ -715,6 +724,33 @@ func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 	return key, nil
 }
 
+// deviceState sets the fields of the key that only a Vulkan device builds into a pipeline: the topology of
+// the draw, and the stride of each vertex buffer with a short stride. buildDraw calls it for a device with
+// gpu3d.ShaderSPIRV only, so the pipelines of Direct3D 11 and Metal keep one key for each topology and
+// each stride.
+//
+// Vulkan takes the stride of a vertex buffer at the draw, as the other devices do, but it refuses a stride
+// above 0 that is below the end of an attribute of the buffer. A stride that is fixed in the pipeline has
+// no such rule. So a stride is static only when it is short: above 0 and below the end of an element that
+// reads the buffer. The stride 0 and each stride that holds its elements stay a value of the draw, and
+// such draws share one pipeline. A short stride is rare, and each one counts toward the limits of the
+// pipelines, as each other part of the key does. A stride that is not a multiple of 4 stays a value of the
+// draw, and the device refuses the draw.
+func (k *pipelineKey) deviceState(sub *subContext, elems []vertexElement, topology gpu3d.Topology) {
+	k.topology = topology
+	var end [maxVertexBindings]int // end of the last element of each vertex buffer, in bytes of a vertex
+	for _, e := range elems {
+		if int(e.buffer) < len(end) {
+			end[e.buffer] = max(end[e.buffer], int(e.offset)+e.format.Size())
+		}
+	}
+	for slot, b := range sub.vertexBuffers {
+		if stride := int(b.stride); slot < len(end) && stride > 0 && stride < end[slot] && stride%vertexStrideAlign == 0 {
+			k.staticStrides[slot] = stride
+		}
+	}
+}
+
 // firstVertex returns the first vertex of a draw. An indexed draw has none. Mesa sends the start of an
 // indexed draw and also the index buffer offset that holds it. The host reads the indexes from the
 // offset, so the start is ignored.
@@ -748,6 +784,8 @@ func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 		Scissor:        k.scissor,
 		TargetFormat:   k.targetFormat,
 		HasDepth:       k.hasDepth,
+		Topology:       k.topology,
+		StaticStrides:  k.staticStrides,
 	}
 }
 

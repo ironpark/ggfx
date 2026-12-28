@@ -509,7 +509,10 @@ func TestSamplerDesc(t *testing.T) {
 }
 
 // TestSamplerSwizzleOfFormat verifies the swizzle that a shader applies. A view of an X format reads
-// 1 for the alpha component, because the device stores the fourth byte.
+// 1 for the alpha component, because the device stores the fourth byte. A view of the depth format reads the
+// depth in red, 0 for the green and the blue component, and 1 for the alpha component: the shader gives
+// these three values, so a device needs no view that swizzles a depth format. Mesa sends the swizzle
+// (r, r, r, 1) for a depth view, which stays as it is.
 func TestSamplerSwizzleOfFormat(t *testing.T) {
 	cases := []struct {
 		format uint32
@@ -523,6 +526,12 @@ func TestSamplerSwizzleOfFormat(t *testing.T) {
 		{proto.FormatR8G8B8X8Unorm, tgsi.Swizzle{0, 0, 0, tgsi.SwizzleOne}, tgsi.Swizzle{0, 0, 0, tgsi.SwizzleOne}},
 		{proto.FormatR8Unorm, tgsi.Swizzle{0, 4, 4, 5}, tgsi.Swizzle{0, 4, 4, 5}},
 		{proto.FormatR16G16B16A16Float, tgsi.IdentitySwizzle, tgsi.IdentitySwizzle},
+		{proto.FormatS8UintZ24Unorm, tgsi.IdentitySwizzle, tgsi.Swizzle{0, tgsi.SwizzleZero, tgsi.SwizzleZero, tgsi.SwizzleOne}},
+		{proto.FormatS8UintZ24Unorm, tgsi.Swizzle{0, 0, 0, tgsi.SwizzleOne}, tgsi.Swizzle{0, 0, 0, tgsi.SwizzleOne}},
+		{proto.FormatS8UintZ24Unorm, tgsi.Swizzle{3, 2, 1, 0}, tgsi.Swizzle{tgsi.SwizzleOne, tgsi.SwizzleZero, tgsi.SwizzleZero, 0}},
+		{proto.FormatS8UintZ24Unorm, tgsi.Swizzle{1, tgsi.SwizzleZero, tgsi.SwizzleOne, 3},
+			tgsi.Swizzle{tgsi.SwizzleZero, tgsi.SwizzleZero, tgsi.SwizzleOne, tgsi.SwizzleOne}},
+		{proto.FormatS8UintZ24Unorm, tgsi.Swizzle{0, 0, 0, 0}, tgsi.Swizzle{0, 0, 0, 0}},
 	}
 	for _, c := range cases {
 		v := samplerViewObject{format: c.format, swizzle: c.view}
@@ -658,6 +667,36 @@ func TestSamplerDrawSwizzle(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("view %d: no pipeline key holds the swizzle %v", c.view, c.want)
+		}
+	}
+}
+
+// TestSamplerDrawDepthSwizzle draws with a view of a depth texture that keeps each component. The swizzle of
+// the pipeline key gives 0 for green and blue and 1 for alpha, for the shader language of each device, so the
+// shader of a Vulkan device reads (D, 0, 0, 1) through an image view without a swizzle. The view of Mesa,
+// (r, r, r, 1), reads the depth three times and keeps its swizzle.
+func TestSamplerDrawDepthSwizzle(t *testing.T) {
+	for _, lang := range []gpu3d.ShaderLanguage{gpu3d.ShaderHLSL, gpu3d.ShaderMSL, gpu3d.ShaderSPIRV} {
+		dec, dev := newTextureFixture(t)
+		dev.lang = lang
+		mustCreateResource(t, dec, depthTexArgs(30, 4, 4, proto.BindDepthStencil|proto.BindSamplerView))
+		for i, c := range []struct {
+			word uint32
+			want tgsi.Swizzle
+		}{
+			{identitySwizzleWord, tgsi.Swizzle{0, tgsi.SwizzleZero, tgsi.SwizzleZero, tgsi.SwizzleOne}},
+			{0xa00, tgsi.Swizzle{0, 0, 0, tgsi.SwizzleOne}},
+		} {
+			view := uint32(31 + i)
+			mustSubmit(t, dec, flat(samplerViewCmd(view, 30, proto.FormatS8UintZ24Unorm, c.word), setViewsCmd(1, 0, view), plainDraw(3)))
+			wantCounts(t, dev, i+1, i+1)
+			found := false
+			for k := range dec.pipelines {
+				found = found || k.fsViews[0] == c.want
+			}
+			if !found {
+				t.Errorf("language %d, swizzle word %#x: no pipeline key holds the swizzle %v", lang, c.word, c.want)
+			}
 		}
 	}
 }

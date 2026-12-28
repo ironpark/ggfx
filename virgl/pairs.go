@@ -22,10 +22,10 @@ import (
 )
 
 // Limits of the translated shader pairs. Each value is an inclusive bound. One pair has at most
-// 2 * maxShaderBytes bytes of text, so each pair fits.
+// 2 * maxShaderBytes bytes of text, or 2 * maxSPIRVBytes bytes of SPIR-V modules, so each pair fits.
 const (
 	maxPairs       = maxFamilyPipelines // cached pairs of one family
-	maxPairBytes   = 16 << 20           // bytes of shader text of the cached pairs of one family
+	maxPairBytes   = 16 << 20           // bytes of shader text or modules of the cached pairs of one family
 	maxSubmitPairs = 128                // pairs that one submit translates
 )
 

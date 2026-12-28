@@ -30,6 +30,8 @@ const (
 	viewTargetOfRes   = 0                    // view target 0: the target of the resource
 	viewTarget2D      = 2                    // view target of a 2D texture
 	swizzleBits       = 3                    // bits of one swizzle component
+	swizzleGreen      = 1                    // swizzle value that selects the second component
+	swizzleBlue       = 2                    // swizzle value that selects the third component
 	swizzleAlpha      = 3                    // swizzle value that selects the fourth component
 	filterLinear      = 1                    // largest min or mag filter: 0 nearest, 1 linear
 	mipFilterNone     = 2                    // largest mip filter: 0 nearest, 1 linear, 2 none
@@ -110,14 +112,29 @@ func (v samplerViewObject) validate(handle uint32) error {
 
 // sampledSwizzle returns the swizzle that the shader applies to a sampled value. The device stores the
 // fourth byte of an X format, and a shader reads it. So a component that selects it gives 1.
+//
+// A sample of the depth format is (D, 0, 0, 1). Direct3D 11 and Metal give that value. Vulkan gives it only
+// through an image view with a swizzle, which a device cannot use for each depth format, so a Vulkan device
+// samples through a view that keeps each component. The shader then gets the three components that are not
+// the depth from the swizzle and not from the device: a component that selects green or blue gives 0, and
+// one that selects alpha gives 1. The result is the same on each device.
 func (v samplerViewObject) sampledSwizzle() tgsi.Swizzle {
 	sw := v.swizzle
-	if v.format != proto.FormatR8G8B8X8Unorm && v.format != proto.FormatB8G8R8X8Unorm {
-		return sw
-	}
-	for i, c := range sw {
-		if c == swizzleAlpha {
-			sw[i] = tgsi.SwizzleOne
+	switch v.format {
+	case proto.FormatR8G8B8X8Unorm, proto.FormatB8G8R8X8Unorm:
+		for i, c := range sw {
+			if c == swizzleAlpha {
+				sw[i] = tgsi.SwizzleOne
+			}
+		}
+	case proto.FormatS8UintZ24Unorm:
+		for i, c := range sw {
+			switch c {
+			case swizzleGreen, swizzleBlue:
+				sw[i] = tgsi.SwizzleZero
+			case swizzleAlpha:
+				sw[i] = tgsi.SwizzleOne
+			}
 		}
 	}
 	return sw
