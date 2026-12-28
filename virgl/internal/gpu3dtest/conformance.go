@@ -1287,8 +1287,9 @@ func testSamplerRules(t *testing.T, f *fixture) {
 
 // testShortStride draws a quad whose colors come from a vertex buffer with a stride below the 12 bytes of
 // its attribute of the format gpu3d.FormatRGB32F, so the colors of two vertices share bytes. Vertex k reads
-// its three floats at byte k times the stride. A device that fixes such a stride in its pipeline reads it
-// from PipelineDesc.StaticStrides, and each other device reads it from the draw: both give the same picture.
+// its three floats at byte k times the stride. A device that fixes such a stride in its pipeline reads the
+// stride of each buffer from PipelineDesc.StaticStrides, which PipelineDesc.StaticStrideMode turns on, and
+// each other device reads it from the draw: both give the same picture.
 //
 // The quad has the vertices 1, 5, 9, and 13 through an index buffer, so their colors do not share a float.
 // Each float between them is 0. A device that reads a color with another stride, such as 12 or 0, finds a 0
@@ -1296,6 +1297,7 @@ func testSamplerRules(t *testing.T, f *fixture) {
 // keeps pipelines by their descriptor must keep the two strides apart.
 func testShortStride(t *testing.T, f *fixture) {
 	const colorFloats = 5*13 + 3 // floats that the last vertex reads with a stride of up to 20 bytes
+	const positionStride = 8     // bytes of one position
 	var (
 		corners = [4]int{1, 5, 9, 13} // vertex of each corner of quadCorners
 		color   = [3]float32{1, 0.6, 0.2}
@@ -1316,7 +1318,9 @@ func testShortStride(t *testing.T, f *fixture) {
 	pipelines := make([]gpu3d.Pipeline, len(strides))
 	for i, stride := range strides {
 		desc := f.desc(f.sh.plainVS, f.sh.colorFS, gpu3d.FormatRGBA8)
-		desc.StaticStrides[1] = stride
+		// The mode fixes the stride of both buffers: the 8 bytes of a position, and the short stride.
+		desc.StaticStrideMode = true
+		desc.StaticStrides[0], desc.StaticStrides[1] = positionStride, stride
 		pipelines[i] = f.pipeline(t, desc)
 	}
 	// The pipeline without a static stride has the same shaders. Its draw gives a stride that holds the color.
@@ -1331,7 +1335,7 @@ func testShortStride(t *testing.T, f *fixture) {
 		target := f.target(t, gpu3d.FormatRGBA8, baseClear)
 		c := call(target, p, positionBuffer, len(quadIndexes))
 		c.VertexBuffers = []gpu3d.VertexBuffer{
-			{Buffer: positionBuffer, Stride: 8},
+			{Buffer: positionBuffer, Stride: positionStride},
 			{Buffer: f.buffer(t, floatBytes(colors...), gpu3d.UsageVertex), Stride: stride},
 		}
 		c.IndexBuffer, c.IndexSize = indexBuffer, 2

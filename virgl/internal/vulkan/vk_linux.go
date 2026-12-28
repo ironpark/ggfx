@@ -2151,7 +2151,7 @@ const (
 	minBoundDescriptorSets        = 2     // maxBoundDescriptorSets
 	minPerStageSamplers           = 16    // maxPerStageDescriptorSamplers and SampledImages
 	minDynamicUniformBuffers      = 2     // maxDescriptorSetUniformBuffersDynamic
-	minVertexAttribDivisor        = 65535 // maxVertexAttribDivisor
+	minVertexAttribDivisor        = 65536 // maxVertexAttribDivisor, the largest divisor of the decoder
 	minVertexInputBindings        = 16    // maxVertexInputBindings and maxVertexInputAttributes
 	minVertexInputAttributeOffset = 2047  // maxVertexInputAttributeOffset
 	minVertexInputBindingStride   = 2048  // maxVertexInputBindingStride
@@ -2487,12 +2487,22 @@ func (d *device) waitIdle() error {
 	return vkResultError("vkDeviceWaitIdle", resultOf(r))
 }
 
+// created returns the handle that a function of Vulkan stored for a new object, and the error of the
+// result r of the function op. A function that failed gives its output no value that the caller can
+// use, so the handle of a failure is 0, whatever the function stored: the caller never destroys it.
+func created[H ~uint64](handle H, op string, r uintptr) (H, error) {
+	if err := vkResultError(op, resultOf(r)); err != nil {
+		return 0, err
+	}
+	return handle, nil
+}
+
 // createBuffer calls vkCreateBuffer.
 func (d *device) createBuffer(info *vkBufferCreateInfo) (vkBuffer, error) {
 	var buffer vkBuffer
 	r, _, _ := purego.SyscallN(d.fn.createBuffer, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&buffer)))
 	runtime.KeepAlive(info)
-	return buffer, vkResultError("vkCreateBuffer", resultOf(r))
+	return created(buffer, "vkCreateBuffer", r)
 }
 
 // destroyBuffer calls vkDestroyBuffer.
@@ -2523,7 +2533,7 @@ func (d *device) createImage(info *vkImageCreateInfo) (vkImage, error) {
 	var image vkImage
 	r, _, _ := purego.SyscallN(d.fn.createImage, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&image)))
 	runtime.KeepAlive(info)
-	return image, vkResultError("vkCreateImage", resultOf(r))
+	return created(image, "vkCreateImage", r)
 }
 
 // destroyImage calls vkDestroyImage.
@@ -2554,7 +2564,7 @@ func (d *device) createImageView(info *vkImageViewCreateInfo) (vkImageView, erro
 	var view vkImageView
 	r, _, _ := purego.SyscallN(d.fn.createImageView, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&view)))
 	runtime.KeepAlive(info)
-	return view, vkResultError("vkCreateImageView", resultOf(r))
+	return created(view, "vkCreateImageView", r)
 }
 
 // destroyImageView calls vkDestroyImageView.
@@ -2567,7 +2577,7 @@ func (d *device) allocateMemory(info *vkMemoryAllocateInfo) (vkDeviceMemory, err
 	var memory vkDeviceMemory
 	r, _, _ := purego.SyscallN(d.fn.allocateMemory, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&memory)))
 	runtime.KeepAlive(info)
-	return memory, vkResultError("vkAllocateMemory", resultOf(r))
+	return created(memory, "vkAllocateMemory", r)
 }
 
 // freeMemory calls vkFreeMemory. It also unmaps the memory.
@@ -2616,7 +2626,7 @@ func (d *device) createSampler(info *vkSamplerCreateInfo) (vkSampler, error) {
 	var sampler vkSampler
 	r, _, _ := purego.SyscallN(d.fn.createSampler, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&sampler)))
 	runtime.KeepAlive(info)
-	return sampler, vkResultError("vkCreateSampler", resultOf(r))
+	return created(sampler, "vkCreateSampler", r)
 }
 
 // destroySampler calls vkDestroySampler.
@@ -2634,7 +2644,7 @@ func (d *device) createShaderModule(code []uint32) (vkShaderModule, error) {
 	var module vkShaderModule
 	r, _, _ := purego.SyscallN(d.fn.createShaderModule, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&module)))
 	runtime.KeepAlive(info)
-	return module, vkResultError("vkCreateShaderModule", resultOf(r))
+	return created(module, "vkCreateShaderModule", r)
 }
 
 // destroyShaderModule calls vkDestroyShaderModule.
@@ -2647,7 +2657,7 @@ func (d *device) createDescriptorSetLayout(info *vkDescriptorSetLayoutCreateInfo
 	var layout vkDescriptorSetLayout
 	r, _, _ := purego.SyscallN(d.fn.createDescriptorSetLayout, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&layout)))
 	runtime.KeepAlive(info)
-	return layout, vkResultError("vkCreateDescriptorSetLayout", resultOf(r))
+	return created(layout, "vkCreateDescriptorSetLayout", r)
 }
 
 // destroyDescriptorSetLayout calls vkDestroyDescriptorSetLayout.
@@ -2660,7 +2670,7 @@ func (d *device) createPipelineLayout(info *vkPipelineLayoutCreateInfo) (vkPipel
 	var layout vkPipelineLayout
 	r, _, _ := purego.SyscallN(d.fn.createPipelineLayout, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&layout)))
 	runtime.KeepAlive(info)
-	return layout, vkResultError("vkCreatePipelineLayout", resultOf(r))
+	return created(layout, "vkCreatePipelineLayout", r)
 }
 
 // destroyPipelineLayout calls vkDestroyPipelineLayout.
@@ -2673,7 +2683,7 @@ func (d *device) createDescriptorPool(info *vkDescriptorPoolCreateInfo) (vkDescr
 	var pool vkDescriptorPool
 	r, _, _ := purego.SyscallN(d.fn.createDescriptorPool, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&pool)))
 	runtime.KeepAlive(info)
-	return pool, vkResultError("vkCreateDescriptorPool", resultOf(r))
+	return created(pool, "vkCreateDescriptorPool", r)
 }
 
 // resetDescriptorPool calls vkResetDescriptorPool. It frees each set of the pool.
@@ -2723,12 +2733,9 @@ func (d *device) createGraphicsPipeline(cache vkPipelineCache, info *vkGraphicsP
 	var pipeline vkPipeline
 	r, _, _ := purego.SyscallN(d.fn.createGraphicsPipelines, uintptr(d.handle), uintptr(cache), 1, uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&pipeline)))
 	runtime.KeepAlive(info)
-	if err := vkResultError("vkCreateGraphicsPipelines", resultOf(r)); err != nil {
-		// Vulkan can return a pipeline together with a failure of another one, and one call creates
-		// one pipeline here, so there is nothing to destroy.
-		return 0, err
-	}
-	return pipeline, nil
+	// Vulkan can return a pipeline together with a failure of another one, and one call creates one
+	// pipeline here, so there is nothing to destroy.
+	return created(pipeline, "vkCreateGraphicsPipelines", r)
 }
 
 // destroyPipeline calls vkDestroyPipeline.
@@ -2742,7 +2749,7 @@ func (d *device) createPipelineCache() (vkPipelineCache, error) {
 	var cache vkPipelineCache
 	r, _, _ := purego.SyscallN(d.fn.createPipelineCache, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&cache)))
 	runtime.KeepAlive(info)
-	return cache, vkResultError("vkCreatePipelineCache", resultOf(r))
+	return created(cache, "vkCreatePipelineCache", r)
 }
 
 // destroyPipelineCache calls vkDestroyPipelineCache.
@@ -2757,7 +2764,7 @@ func (d *device) createCommandPool(flags uint32) (vkCommandPool, error) {
 	var pool vkCommandPool
 	r, _, _ := purego.SyscallN(d.fn.createCommandPool, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&pool)))
 	runtime.KeepAlive(info)
-	return pool, vkResultError("vkCreateCommandPool", resultOf(r))
+	return created(pool, "vkCreateCommandPool", r)
 }
 
 // resetCommandPool calls vkResetCommandPool. Each command buffer of the pool goes back to the
@@ -2822,7 +2829,7 @@ func (d *device) createFence(signaled bool) (vkFence, error) {
 	var fence vkFence
 	r, _, _ := purego.SyscallN(d.fn.createFence, uintptr(d.handle), uintptr(unsafe.Pointer(info)), 0, uintptr(unsafe.Pointer(&fence)))
 	runtime.KeepAlive(info)
-	return fence, vkResultError("vkCreateFence", resultOf(r))
+	return created(fence, "vkCreateFence", r)
 }
 
 // destroyFence calls vkDestroyFence.

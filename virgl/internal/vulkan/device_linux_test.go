@@ -22,13 +22,16 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"maps"
 	"os"
 	"os/exec"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"unicode"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/gogpu/naga/ir"
 
@@ -1042,6 +1045,13 @@ func TestNewPipelineErrors(t *testing.T) {
 			t.Fatalf("NewPipeline with the divisor 65535: %v", err)
 		}
 		p.Close()
+		// The smallest limit of a device that the package opens takes the largest divisor of gpu3d.
+		d.dev.info.maxVertexAttribDivisor = minVertexAttribDivisor
+		desc.Attributes[1].Divisor = 65536
+		if p, err = d.NewPipeline(desc); err != nil {
+			t.Fatalf("NewPipeline with the divisor 65536 and the limit %d: %v", minVertexAttribDivisor, err)
+		}
+		p.Close()
 	})
 
 	create := d.createPipeline
@@ -1128,31 +1138,94 @@ func TestNewPipelineErrors(t *testing.T) {
 	}
 }
 
-// TestStaticStrideVariants draws with a pipeline that fixes the stride of one vertex buffer below the
-// size of its attribute. The other buffer takes its stride from each draw, so the pipeline creates a
-// Vulkan pipeline for each stride, and it keeps at most maxPipelineVariants of them.
-func TestStaticStrideVariants(t *testing.T) {
+// pipelineBuilds counts the Vulkan pipelines that a device creates, and it keeps the vertex input of each
+// one.
+type pipelineBuilds struct {
+	calls int
+	// strides holds the stride of each vertex buffer binding of each pipeline, by the number of the
+	// binding.
+	strides []map[uint32]uint32
+	// dynamic tells for each pipeline that the stride of its vertex buffers is a dynamic state.
+	dynamic []bool
+}
+
+// watchPipelines makes the device d count the Vulkan pipelines that it creates until the end of the
+// test. Each call of the function that creates a pipeline is one vkCreateGraphicsPipelines.
+func watchPipelines(t *testing.T, d *DeviceVulkan) *pipelineBuilds {
+	t.Helper()
+	create := d.createPipeline
+	w := &pipelineBuilds{}
+	d.createPipeline = func(info *vkGraphicsPipelineCreateInfo) (vkPipeline, error) {
+		w.calls++
+		input := (*vkPipelineVertexInputStateCreateInfo)(info.pVertexInputState)
+		strides := map[uint32]uint32{}
+		for _, b := range unsafe.Slice((*vkVertexInputBindingDescription)(input.pVertexBindingDescriptions), input.vertexBindingDescriptionCount) {
+			strides[b.binding] = b.stride
+		}
+		w.strides = append(w.strides, strides)
+		state := (*vkPipelineDynamicStateCreateInfo)(info.pDynamicState)
+		states := unsafe.Slice((*uint32)(state.pDynamicStates), state.dynamicStateCount)
+		w.dynamic = append(w.dynamic, slices.Contains(states, vkDynamicStateVertexInputBindingStride))
+		return create(info)
+	}
+	t.Cleanup(func() { d.createPipeline = create })
+	return w
+}
+
+// TestStaticStridePipeline draws with pipelines that fix the strides of their vertex buffers, one of
+// which is below the size of its attribute. Such a pipeline is one Vulkan pipeline with the stride of
+// each buffer, and NewPipeline creates it. A draw creates no Vulkan pipeline: it gives the strides of
+// its pipeline, or the device refuses it. So the caller, which makes one pipeline for each set of
+// strides, bounds the number of the Vulkan pipelines.
+func TestStaticStridePipeline(t *testing.T) {
 	f := newDeviceFixture(t)
 	d := f.d
+	builds := watchPipelines(t, d)
 	desc := f.desc(deviceColorFS)
 	desc.Attributes = []gpu3d.Attribute{
 		{Slot: 0, Buffer: 0, Format: gpu3d.FormatRG32F},
 		{Slot: 1, Buffer: 1, Format: gpu3d.FormatRGB32F},
 	}
 	plain := f.pipeline(desc)
-	desc.StaticStrides[1] = 4
-	fixed := f.pipeline(desc)
-	if plain.recipe != nil || fixed.recipe == nil || len(plain.variants) != 1 || len(fixed.variants) != 1 {
-		t.Fatalf("recipes: plain %t, fixed %t; variants: %d and %d", plain.recipe != nil, fixed.recipe != nil, len(plain.variants), len(fixed.variants))
+	// The color buffer has the stride 4, below the 12 bytes of its attribute, so the pipeline also fixes
+	// the stride of the position buffer.
+	fixedDesc := func(stride int) gpu3d.PipelineDesc {
+		fixed := desc
+		fixed.StaticStrideMode = true
+		fixed.StaticStrides[0], fixed.StaticStrides[1] = stride, 4
+		return fixed
 	}
+	cycle := []int{8, 12, 16, 20, 24}
+	fixed := map[int]*pipelineVulkan{}
+	for _, stride := range cycle {
+		fixed[stride] = f.pipeline(fixedDesc(stride))
+	}
+	if builds.calls != 1+len(cycle) {
+		t.Fatalf("%d Vulkan pipelines for %d pipelines", builds.calls, 1+len(cycle))
+	}
+	if !plain.dynamicStride || plain.staticStrideMode || plain.handle == 0 || !builds.dynamic[0] || !maps.Equal(builds.strides[0], map[uint32]uint32{0: 0, 1: 0}) {
+		t.Errorf("the pipeline without a static stride: dynamic stride %t and %t of Vulkan, static stride mode %t, strides %v", plain.dynamicStride, builds.dynamic[0], plain.staticStrideMode, builds.strides[0])
+	}
+	for i, stride := range cycle {
+		p := fixed[stride]
+		if want := map[uint32]uint32{0: uint32(stride), 1: 4}; p.dynamicStride || !p.staticStrideMode || p.handle == 0 || builds.dynamic[1+i] || !maps.Equal(builds.strides[1+i], want) {
+			t.Errorf("the pipeline with the strides %d and 4: dynamic stride %t and %t of Vulkan, static stride mode %t, strides %v", stride, p.dynamicStride, builds.dynamic[1+i], p.staticStrideMode, builds.strides[1+i])
+		}
+	}
+
 	// Each vertex reads three of these floats. With the stride 4, the vertex i starts at the float i.
 	colors := f.buffer(bytes.Repeat(floatBytes(1), 24), gpu3d.UsageVertex)
+	positionBuffers := map[int]*bufferVulkan{}
 	positions := func(stride int) *bufferVulkan {
+		if b, ok := positionBuffers[stride]; ok {
+			return b
+		}
 		data := make([]byte, 6*stride)
 		for i, p := range [][2]float32{{-1, -1}, {1, -1}, {-1, 1}, {-1, 1}, {1, -1}, {1, 1}} {
 			copy(data[i*stride:], floatBytes(p[0], p[1]))
 		}
-		return f.buffer(data, gpu3d.UsageVertex)
+		positionBuffers[stride] = f.buffer(data, gpu3d.UsageVertex)
+		return positionBuffers[stride]
 	}
 	target := f.target()
 	draw := func(p *pipelineVulkan, stride, colorStride int) error {
@@ -1160,20 +1233,39 @@ func TestStaticStrideVariants(t *testing.T) {
 		c.VertexBuffers = []gpu3d.VertexBuffer{{Buffer: c.VertexBuffers[0].Buffer, Stride: stride}, {Buffer: colors, Stride: colorStride}}
 		return d.Draw(c)
 	}
-	for i, stride := range []int{8, 12, 16, 8, 20, 24, 28, 8, 12} {
+	for _, stride := range cycle {
 		f.must(target.Clear(deviceBase))
-		f.must(draw(fixed, stride, 4))
-		if len(fixed.variants) > maxPipelineVariants {
-			t.Fatalf("draw %d: the pipeline has %d variants", i, len(fixed.variants))
-		}
+		f.must(draw(fixed[stride], stride, 4))
 		f.requireColor(fmt.Sprintf("stride %d", stride), target, deviceWhite)
 	}
-	if len(fixed.variants) != maxPipelineVariants {
-		t.Errorf("the pipeline has %d variants after six strides, want %d", len(fixed.variants), maxPipelineVariants)
+
+	// 513 draws that go around the five sets of strides create no Vulkan pipeline, with the pipeline of
+	// each set, and with one pipeline, which refuses the four other sets.
+	created := builds.calls
+	f.must(target.Clear(deviceBase))
+	refused := 0
+	for i := range 513 {
+		stride := cycle[i%len(cycle)]
+		f.must(draw(fixed[stride], stride, 4))
+		if err := draw(fixed[8], stride, 4); stride == 8 {
+			f.must(err)
+		} else if err == nil || !strings.Contains(err.Error(), "DrawCall.VertexBuffers[0].Stride is "+fmt.Sprint(stride)) || !strings.Contains(err.Error(), "StaticStrides[0] 8") {
+			t.Fatalf("draw %d: a draw with the stride %d and a pipeline with the stride 8: %v", i, stride, err)
+		} else {
+			refused++
+		}
 	}
-	// A draw gives the static stride, and no other one.
-	if err := draw(fixed, 8, 12); err == nil || !strings.Contains(err.Error(), "StaticStrides[1] 4") {
+	if builds.calls != created || refused != 410 {
+		t.Errorf("1026 draws created %d Vulkan pipelines and the device refused %d of them, want 0 and 410", builds.calls-created, refused)
+	}
+	f.requireColor("the 513 draws", target, deviceWhite)
+
+	// A draw gives the static stride of each buffer, and no other one.
+	if err := draw(fixed[8], 8, 12); err == nil || !strings.Contains(err.Error(), "StaticStrides[1] 4") {
 		t.Errorf("a draw with another stride than the static one: %v", err)
+	}
+	if err := draw(fixed[8], 8, 0); err == nil || !strings.Contains(err.Error(), "StaticStrides[1] 4") {
+		t.Errorf("a draw with the stride 0 and the static stride 4: %v", err)
 	}
 	// A pipeline with the dynamic stride refuses a stride below its attributes, and it takes 0, with
 	// which each vertex reads the first bytes of the buffer.
@@ -1185,11 +1277,71 @@ func TestStaticStrideVariants(t *testing.T) {
 	f.requireColor("the last draws", target, deviceWhite)
 
 	// The draws of two kinds of pipelines share one command buffer and one rendering.
-	f.must(draw(fixed, 8, 4))
+	f.must(draw(fixed[8], 8, 4))
 	f.must(draw(plain, 8, 12))
-	f.must(draw(fixed, 12, 4))
+	f.must(draw(fixed[12], 12, 4))
 	f.must(draw(plain, 12, 12))
 	f.requireColor("the mixed draws", target, deviceWhite)
+	if builds.calls != created {
+		t.Errorf("the draws created %d Vulkan pipelines", builds.calls-created)
+	}
+	f.requireIdle("at the end")
+}
+
+// TestStaticStrideZero creates the pipeline of a draw in which one vertex buffer has a short stride and
+// the other one has the stride 0 with an attribute that ends at byte 2060 of a vertex, above the largest
+// stride of 2048. The Vulkan pipeline takes the stride 0 of the descriptor for that buffer. It takes no
+// stride that the device makes up from the end of the attribute, which a device with the limit 2048
+// refuses. A pipeline without a static stride sets no stride at all.
+func TestStaticStrideZero(t *testing.T) {
+	f := newDeviceFixture(t)
+	d := f.d
+	builds := watchPipelines(t, d)
+	desc := f.desc(deviceColorFS)
+	desc.Attributes = []gpu3d.Attribute{
+		{Slot: 0, Buffer: 0, Format: gpu3d.FormatRG32F},
+		{Slot: 1, Buffer: 1, Offset: 2044, Format: gpu3d.FormatRGBA32F},
+	}
+	const end = 2044 + 16
+	plain := f.pipeline(desc)
+	fixedDesc := desc
+	fixedDesc.StaticStrideMode = true
+	fixedDesc.StaticStrides[0] = 4 // below the 8 bytes of a position; the stride of buffer 1 is 0
+	fixed := f.pipeline(fixedDesc)
+	if fixed.ends[1] != end || builds.calls != 2 {
+		t.Fatalf("the attributes of buffer 1 end at %d after %d Vulkan pipelines, want %d and 2", fixed.ends[1], builds.calls, end)
+	}
+	for i, want := range []map[uint32]uint32{{0: 0, 1: 0}, {0: 4, 1: 0}} {
+		if !maps.Equal(builds.strides[i], want) || builds.dynamic[i] != (i == 0) {
+			t.Errorf("Vulkan pipeline %d: strides %v with the dynamic stride %t, want %v", i, builds.strides[i], builds.dynamic[i], want)
+		}
+		for binding, stride := range builds.strides[i] {
+			if stride > minVertexInputBindingStride {
+				t.Errorf("Vulkan pipeline %d: the stride %d of the binding %d is above the limit %d", i, stride, binding, minVertexInputBindingStride)
+			}
+		}
+	}
+
+	// One triangle covers the target. With the stride 4, the vertex i reads the floats i and i+1.
+	color := make([]byte, end)
+	copy(color[2044:], floatBytes(1, 1, 1, 1))
+	colors := f.buffer(color, gpu3d.UsageVertex)
+	target := f.target()
+	draw := func(p *pipelineVulkan, positions []float32, stride int) error {
+		c := f.call(target, p, f.buffer(floatBytes(positions...), gpu3d.UsageVertex))
+		c.VertexBuffers = []gpu3d.VertexBuffer{{Buffer: c.VertexBuffers[0].Buffer, Stride: stride}, {Buffer: colors}}
+		c.Count = 3
+		return d.Draw(c)
+	}
+	f.must(draw(fixed, []float32{-1, -1, 3, -1}, 4))
+	f.requireColor("the stride 4 and the static stride 0", target, deviceWhite)
+	f.must(target.Clear(deviceBase))
+	f.must(draw(plain, []float32{-1, -1, -1, 3, 3, -1}, 8))
+	f.requireColor("the stride 8 and the stride 0 of the draw", target, deviceWhite)
+	// The static stride 0 is a stride as each other one.
+	if err := draw(fixed, []float32{-1, -1, -1, 3, 3, -1}, 8); err == nil || !strings.Contains(err.Error(), "StaticStrides[0] 4") {
+		t.Errorf("a draw with the stride 8 and the static stride 4: %v", err)
+	}
 	f.requireIdle("at the end")
 }
 

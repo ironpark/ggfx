@@ -676,13 +676,18 @@ func TestPipelineDescValidate(t *testing.T) {
 		{name: "topology points", edit: func(p *PipelineDesc) { p.Topology = TopologyPoints }},
 		{name: "topology above points", edit: func(p *PipelineDesc) { p.Topology = TopologyPoints + 1 }, field: "PipelineDesc.Topology"},
 		{name: "topology below triangles", edit: func(p *PipelineDesc) { p.Topology = -1 }, field: "PipelineDesc.Topology"},
-		{name: "static stride 4", edit: func(p *PipelineDesc) { p.StaticStrides[0] = 4 }},
-		{name: "static stride 2048 of the last buffer", edit: func(p *PipelineDesc) { p.StaticStrides[15] = 2048 }},
-		{name: "static stride of a buffer without an attribute", edit: func(p *PipelineDesc) { p.StaticStrides[7] = 12 }},
-		{name: "static stride 2052", edit: func(p *PipelineDesc) { p.StaticStrides[0] = 2052 }, field: "PipelineDesc.StaticStrides[0]"},
-		{name: "static stride 6", edit: func(p *PipelineDesc) { p.StaticStrides[3] = 6 }, field: "PipelineDesc.StaticStrides[3]"},
-		{name: "static stride 1", edit: func(p *PipelineDesc) { p.StaticStrides[15] = 1 }, field: "PipelineDesc.StaticStrides[15]"},
-		{name: "static stride below 0", edit: func(p *PipelineDesc) { p.StaticStrides[2] = -4 }, field: "PipelineDesc.StaticStrides[2]"},
+		{name: "static stride 4", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[0] = true, 4 }},
+		{name: "static stride 2048 of the last buffer", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[15] = true, 2048 }},
+		{name: "static stride of a buffer without an attribute", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[7] = true, 12 }},
+		{name: "static stride 2052", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[0] = true, 2052 }, field: "PipelineDesc.StaticStrides[0]"},
+		{name: "static stride 6", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[3] = true, 6 }, field: "PipelineDesc.StaticStrides[3]"},
+		{name: "static stride 1", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[15] = true, 1 }, field: "PipelineDesc.StaticStrides[15]"},
+		{name: "static stride below 0", edit: func(p *PipelineDesc) { p.StaticStrideMode, p.StaticStrides[2] = true, -4 }, field: "PipelineDesc.StaticStrides[2]"},
+		// The mode makes a stride of 0 a stride of the pipeline, so the mode alone is valid. A stride without
+		// the mode has no reader, and a caller that sets it forgot the mode.
+		{name: "static stride mode with each stride 0", edit: func(p *PipelineDesc) { p.StaticStrideMode = true }},
+		{name: "static stride 4 without the mode", edit: func(p *PipelineDesc) { p.StaticStrides[0] = 4 }, field: "PipelineDesc.StaticStrides[0] is 4 without PipelineDesc.StaticStrideMode"},
+		{name: "static stride 2048 of the last buffer without the mode", edit: func(p *PipelineDesc) { p.StaticStrides[15] = 2048 }, field: "PipelineDesc.StaticStrides[15]"},
 	})
 }
 
@@ -764,11 +769,12 @@ func TestIsSPIRV(t *testing.T) {
 }
 
 // TestPipelineDescZeroTopologyAndStrides tests that a descriptor that sets no topology and no static stride
-// draws triangles with the stride of each draw, as each descriptor did before the two fields.
+// draws triangles with the stride of each draw, as each descriptor did before the fields. With the mode,
+// each vertex buffer has a static stride.
 func TestPipelineDescZeroTopologyAndStrides(t *testing.T) {
 	p := validPipeline()
-	if p.Topology != TopologyTriangles || p.StaticStrides != [16]int{} {
-		t.Errorf("topology %d and static strides %v, want triangles and no static stride", p.Topology, p.StaticStrides)
+	if p.Topology != TopologyTriangles || p.StaticStrideMode || p.StaticStrides != [16]int{} {
+		t.Errorf("topology %d, static stride mode %t, and static strides %v, want triangles and no static stride", p.Topology, p.StaticStrideMode, p.StaticStrides)
 	}
 	if len(p.StaticStrides) != maxVertexBuffers {
 		t.Errorf("%d static strides, want one for each of the %d vertex buffers", len(p.StaticStrides), maxVertexBuffers)
@@ -776,6 +782,8 @@ func TestPipelineDescZeroTopologyAndStrides(t *testing.T) {
 	for i := range p.StaticStrides {
 		p.StaticStrides[i] = 4 * (i + 1)
 	}
+	expectError(t, p.Validate(), "PipelineDesc.StaticStrides[0] is 4 without PipelineDesc.StaticStrideMode")
+	p.StaticStrideMode = true
 	expectError(t, p.Validate(), "")
 }
 

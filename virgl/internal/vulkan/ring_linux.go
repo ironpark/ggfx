@@ -224,18 +224,23 @@ type submitSlot struct {
 
 // newSubmitSlot creates the command pool, the command buffer, and the fence of the slot s.
 func (d *DeviceVulkan) newSubmitSlot(s *submitSlot) error {
-	var err error
-	if s.pool, err = d.dev.createCommandPool(0); err != nil {
+	pool, err := d.dev.createCommandPool(0)
+	if err != nil {
 		return err
 	}
+	// A field takes its object only after the function that creates it succeeded: destroySubmitSlot
+	// takes a field that is not 0 as an object of the slot.
+	s.pool = pool
 	buffers := []vkCommandBuffer{0}
 	if err := d.dev.allocateCommandBuffers(s.pool, buffers); err != nil {
 		return err
 	}
 	s.cb = buffers[0]
-	if s.fence, err = d.dev.createFence(false); err != nil {
+	fence, err := d.dev.createFence(false)
+	if err != nil {
 		return err
 	}
+	s.fence = fence
 	s.sets = map[setKey]vkDescriptorSet{}
 	return nil
 }
@@ -305,13 +310,16 @@ func (d *DeviceVulkan) createSetLayouts() error {
 		d.setLayouts[stage] = layout
 	}
 	layouts := d.setLayouts[:]
-	var err error
-	d.layout, err = d.dev.createPipelineLayout(&vkPipelineLayoutCreateInfo{
+	layout, err := d.dev.createPipelineLayout(&vkPipelineLayoutCreateInfo{
 		sType:          vkStructureTypePipelineLayoutCreateInfo,
 		setLayoutCount: uint32(len(layouts)),
 		pSetLayouts:    slicePointer(layouts),
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	d.layout = layout
+	return nil
 }
 
 // setScratch holds the structures of one vkAllocateDescriptorSets and one vkUpdateDescriptorSets. The

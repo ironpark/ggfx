@@ -183,6 +183,7 @@ func TestDecoderReferences(t *testing.T) {
 		}
 		dec.Close()
 		d.Close()
+		checkValidation(t, d)
 		if count.created == 0 || count.live != 0 {
 			t.Fatalf("connection %d: %d textures created, %d alive after Close", i, count.created, count.live)
 		}

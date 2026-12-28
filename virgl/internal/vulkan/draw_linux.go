@@ -35,7 +35,8 @@ var _ gpu3d.Pipeline = (*pipelineVulkan)(nil)
 // The dynamic states of each pipeline of a device. A draw sets them, so they are no part of the key of
 // a pipeline of the decoder. Each pipeline declares the same ones, also the pipeline of a texture copy,
 // so a state that one draw of a command buffer set holds for the next pipeline. The stride of the
-// vertex buffers is one more dynamic state of some pipelines, see pipelineVulkan.
+// vertex buffers is one more dynamic state of the pipelines without a static stride, see
+// pipelineVulkan.
 var dynamicStates = []uint32{
 	vkDynamicStateViewport, vkDynamicStateScissor, vkDynamicStateCullMode, vkDynamicStateFrontFace,
 	vkDynamicStateDepthTestEnable, vkDynamicStateDepthWriteEnable, vkDynamicStateDepthCompareOp,
@@ -43,13 +44,15 @@ var dynamicStates = []uint32{
 	vkDynamicStateStencilWriteMask, vkDynamicStateStencilReference,
 }
 
-// pipelineRecipe is what the device needs to create a Vulkan pipeline: the modules, the vertex input
-// without the strides, and the fixed state.
-type pipelineRecipe struct {
+// pipelineState is what the device needs to create one Vulkan pipeline: the modules, the vertex input,
+// and the fixed state. NewPipeline and copyPipeline make one for one call of buildPipeline. Nothing
+// keeps it after that call, so the words of the modules live as long as the creation of the pipeline
+// and no longer.
+type pipelineState struct {
 	vs, fs           []uint32 // the words of the modules
 	vsEntry, fsEntry []byte   // the entry point names as C strings
-	// bindings holds the vertex buffer bindings in the order of their indexes. The stride of each one
-	// comes from the variant.
+	// bindings holds the vertex buffer bindings in the order of their indexes. The stride of each one is
+	// the static stride of the pipeline, and 0 with dynamicStride, where the draw gives it.
 	bindings    []vkVertexInputBindingDescription
 	attributes  []vkVertexInputAttributeDescription
 	divisors    []vkVertexInputBindingDivisorDescription
@@ -61,32 +64,24 @@ type pipelineRecipe struct {
 	dynamicStride bool
 }
 
-// pipelineVariant is one Vulkan pipeline of a pipelineVulkan: the pipeline for one stride of each
-// vertex buffer.
-type pipelineVariant struct {
-	strides [maxVertexSlots]uint32
-	handle  vkPipeline
-	// used is the number of the last command buffer with a draw of the variant, or 0, and tick orders
-	// the variants by their last draw.
-	used uint64
-	tick uint64
-}
-
 // pipelineVulkan is a pipeline with the fixed state that a draw sets on the command buffer. It
-// implements gpu3d.Pipeline. A Vulkan pipeline holds the target format, the blend state, and the
-// topology, so a draw needs a target of that format and that topology.
+// implements gpu3d.Pipeline. It is exactly one Vulkan pipeline, which NewPipeline creates. A Vulkan
+// pipeline holds the target format, the blend state, and the topology, so a draw needs a target of that
+// format and that topology.
 //
 // # Strides
 //
 // Vulkan has one dynamic state for the strides of all vertex buffers, and it refuses a dynamic stride
-// that is above 0 and below the end of an attribute of its buffer. So a pipeline is one of two kinds:
+// that is above 0 and below the end of an attribute of its buffer. So a pipeline is one of two kinds,
+// by gpu3d.PipelineDesc.StaticStrideMode:
 //
-//   - A descriptor without a static stride gives one Vulkan pipeline with the dynamic stride. A draw
-//     gives each stride, which is 0 or at least the end of the attributes of its buffer.
-//   - A descriptor with a static stride gives Vulkan pipelines that hold each stride. The buffers
-//     without a static stride still take their stride from the draw, so the pipeline has one variant
-//     for each set of strides that its draws use, at most maxPipelineVariants at a time. It keeps the
-//     modules for the next variant.
+//   - Without the mode, the stride is a dynamic state. A draw gives each stride, which is 0 or at least
+//     the end of the attributes of its buffer.
+//   - With the mode, the Vulkan pipeline holds the stride of each vertex buffer that an attribute
+//     reads: the value of gpu3d.PipelineDesc.StaticStrides, also a 0. A draw gives the same strides.
+//
+// The caller makes one pipeline for each set of strides, so the limits of the caller on the number of
+// its pipelines are the limits on the number of the Vulkan pipelines, and a draw creates none.
 type pipelineVulkan struct {
 	dev    *DeviceVulkan
 	closed bool
@@ -106,17 +101,21 @@ type pipelineVulkan struct {
 	// divisors holds the divisor of the attributes of each vertex buffer index. Zero is data of each
 	// vertex. gpu3d.PipelineDesc.Validate gives the attributes of one buffer one divisor.
 	divisors [maxVertexSlots]int
-	// static holds the static stride of each vertex buffer index that an attribute reads, or 0.
-	static [maxVertexSlots]int
+	// staticStrideMode tells that the Vulkan pipeline holds the strides. staticStrides then holds the
+	// stride of each vertex buffer index that an attribute reads, which can be 0.
+	staticStrideMode bool
+	staticStrides    [maxVertexSlots]int
+	// dynamicStride tells that a draw sets the stride of each vertex buffer with its binding. It is
+	// false with staticStrideMode, and for a pipeline without an attribute.
+	dynamicStride bool
 
 	// vsConstants and fsConstants are the bytes of constants that the two stages read, 0 for none.
 	vsConstants, fsConstants int
 
-	// variants holds the Vulkan pipelines. A pipeline without a static stride has one.
-	variants []pipelineVariant
-	// recipe is nil for a pipeline without a static stride, which creates no other variant.
-	recipe *pipelineRecipe
-	clock  uint64
+	// handle is the Vulkan pipeline. It is 0 after Close of the pipeline or of the device.
+	handle vkPipeline
+	// used is the number of the last command buffer with a draw of the pipeline, or 0.
+	used uint64
 }
 
 // hasConstantBlendFactor reports whether a factor of b reads the blend color. A DrawCall has no blend
@@ -236,8 +235,9 @@ func blendAttachmentOf(b gpu3d.Blend, targetAlpha bool) vkPipelineColorBlendAtta
 	return c
 }
 
-// NewPipeline creates the Vulkan pipeline of desc for the target format, the topology, and the static
-// strides of desc. The sources of desc are SPIR-V modules. A descriptor that Vulkan refused before
+// NewPipeline creates the one Vulkan pipeline of desc for the target format, the topology, and the
+// strides of desc, see pipelineVulkan. The sources of desc are SPIR-V modules, and the device keeps no
+// word of them after the call. A descriptor that Vulkan refused before
 // takes its error from the failure record. The error text is valid UTF-8 and holds at most
 // maxErrorBytes, and it holds no byte of a module. The error wraps gpu3d.ErrCompilerUnavailable when
 // the system failed, not the descriptor: the host or the device has no memory.
@@ -253,7 +253,7 @@ func (d *DeviceVulkan) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, err
 	if desc.Blend.Enable && hasConstantBlendFactor(desc.Blend) {
 		return nil, errors.New("vulkan: constant blend factors are not supported")
 	}
-	p, recipe, err := d.pipelineOf(&desc)
+	p, state, err := d.pipelineOf(&desc)
 	if err != nil {
 		return nil, err
 	}
@@ -261,17 +261,7 @@ func (d *DeviceVulkan) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, err
 	if err := d.failures.get(key); err != nil {
 		return nil, err
 	}
-	// The first variant has each static stride. A buffer without one gets the end of its attributes,
-	// which is the stride of a buffer that holds nothing else.
-	var strides [maxVertexSlots]uint32
-	for slot, end := range p.ends {
-		if p.static[slot] > 0 {
-			strides[slot] = uint32(p.static[slot])
-		} else {
-			strides[slot] = uint32(end)
-		}
-	}
-	handle, err := d.buildPipeline(recipe, &strides)
+	handle, err := d.buildPipeline(state)
 	if err != nil {
 		if d.lost != nil {
 			return nil, d.lost
@@ -283,17 +273,14 @@ func (d *DeviceVulkan) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, err
 		d.failures.add(key, err)
 		return nil, err
 	}
-	p.variants = []pipelineVariant{{strides: strides, handle: handle}}
-	if !recipe.dynamicStride && len(recipe.bindings) != 0 {
-		p.recipe = recipe
-	}
+	p.handle = handle
 	d.pipelines[p] = struct{}{}
 	return p, nil
 }
 
-// pipelineOf returns the pipeline of desc without a Vulkan pipeline, and the recipe of its variants.
-// It tests what the device can refuse without a call of Vulkan.
-func (d *DeviceVulkan) pipelineOf(desc *gpu3d.PipelineDesc) (*pipelineVulkan, *pipelineRecipe, error) {
+// pipelineOf returns the pipeline of desc without a Vulkan pipeline, and the state of its Vulkan
+// pipeline. It tests what the device can refuse without a call of Vulkan.
+func (d *DeviceVulkan) pipelineOf(desc *gpu3d.PipelineDesc) (*pipelineVulkan, *pipelineState, error) {
 	targetFormat := desc.TargetFormat
 	if targetFormat == gpu3d.FormatUnknown {
 		targetFormat = gpu3d.FormatRGBA8
@@ -302,7 +289,7 @@ func (d *DeviceVulkan) pipelineOf(desc *gpu3d.PipelineDesc) (*pipelineVulkan, *p
 	if !ok || !targetFormat.Color() {
 		return nil, nil, fmt.Errorf("vulkan: target format %d has no Vulkan format", targetFormat)
 	}
-	r := &pipelineRecipe{
+	r := &pipelineState{
 		vsEntry:     cString(desc.VertexEntry),
 		fsEntry:     cString(desc.FragmentEntry),
 		topology:    topologies[desc.Topology],
@@ -320,16 +307,17 @@ func (d *DeviceVulkan) pipelineOf(desc *gpu3d.PipelineDesc) (*pipelineVulkan, *p
 		return nil, nil, fmt.Errorf("vulkan: fragment shader: %w", err)
 	}
 	p := &pipelineVulkan{
-		dev:          d,
-		targetFormat: targetFormat,
-		hasDepth:     desc.HasDepth,
-		topology:     desc.Topology,
-		cull:         cullModes[desc.CullFace],
-		frontFace:    vkFrontFaceClockwise,
-		scissor:      desc.Scissor,
-		attrs:        slices.Clone(desc.Attributes),
-		ends:         attributeEnds(desc.Attributes),
-		divisors:     attributeDivisors(desc.Attributes),
+		dev:              d,
+		targetFormat:     targetFormat,
+		hasDepth:         desc.HasDepth,
+		topology:         desc.Topology,
+		cull:             cullModes[desc.CullFace],
+		frontFace:        vkFrontFaceClockwise,
+		scissor:          desc.Scissor,
+		attrs:            slices.Clone(desc.Attributes),
+		ends:             attributeEnds(desc.Attributes),
+		divisors:         attributeDivisors(desc.Attributes),
+		staticStrideMode: desc.StaticStrideMode,
 	}
 	if desc.FrontCCW {
 		p.frontFace = vkFrontFaceCounterClockwise
@@ -351,7 +339,6 @@ func (d *DeviceVulkan) pipelineOf(desc *gpu3d.PipelineDesc) (*pipelineVulkan, *p
 		})
 	}
 	limit := d.dev.info.maxVertexAttribDivisor
-	r.dynamicStride = true
 	for slot, end := range p.ends {
 		if end == 0 {
 			continue
@@ -366,16 +353,21 @@ func (d *DeviceVulkan) pipelineOf(desc *gpu3d.PipelineDesc) (*pipelineVulkan, *p
 				r.divisors = append(r.divisors, vkVertexInputBindingDivisorDescription{binding: uint32(slot), divisor: uint32(div)})
 			}
 		}
-		r.bindings = append(r.bindings, binding)
-		if p.static[slot] = desc.StaticStrides[slot]; p.static[slot] > 0 {
-			r.dynamicStride = false
+		if p.staticStrideMode {
+			// The stride is the value of the descriptor, also a 0: gpu3d.PipelineDesc.Validate keeps it
+			// at or below 2048, which each device of the package takes, see minVertexInputBindingStride.
+			// A stride that the device made up, such as the end of the attributes, can be above it.
+			p.staticStrides[slot] = desc.StaticStrides[slot]
+			binding.stride = uint32(p.staticStrides[slot])
 		}
+		// Without the mode the stride of the binding stays 0. The draw sets it, and Vulkan ignores the
+		// one of the pipeline.
+		r.bindings = append(r.bindings, binding)
 	}
-	if len(r.bindings) == 0 {
-		// The validation layer requires of a pipeline with the dynamic stride that a draw bound a
-		// buffer with a stride, and a draw without a vertex buffer binds none.
-		r.dynamicStride = false
-	}
+	// The validation layer requires of a pipeline with the dynamic stride that a draw bound a buffer
+	// with a stride, and a draw without a vertex buffer binds none.
+	r.dynamicStride = !p.staticStrideMode && len(r.bindings) != 0
+	p.dynamicStride = r.dynamicStride
 	return p, r, nil
 }
 
@@ -393,10 +385,10 @@ func constantBytes(words []uint32, set uint32, stage string) (int, error) {
 	return alignUp(n, 16), nil
 }
 
-// buildPipeline creates the Vulkan pipeline of a recipe with the stride of each vertex buffer index.
-// It destroys the modules before it returns: a pipeline keeps what it needs of them. The error names
-// the step that failed, and it holds no byte of a module.
-func (d *DeviceVulkan) buildPipeline(r *pipelineRecipe, strides *[maxVertexSlots]uint32) (vkPipeline, error) {
+// buildPipeline creates the Vulkan pipeline of a state. It destroys the modules before it returns: a
+// pipeline keeps what it needs of them. The error names the step that failed, and it holds no byte of
+// a module.
+func (d *DeviceVulkan) buildPipeline(r *pipelineState) (vkPipeline, error) {
 	vs, err := d.dev.createShaderModule(r.vs)
 	if err != nil {
 		return 0, fmt.Errorf("vertex shader: %w", d.check(err))
@@ -412,14 +404,10 @@ func (d *DeviceVulkan) buildPipeline(r *pipelineRecipe, strides *[maxVertexSlots
 		{sType: vkStructureTypePipelineShaderStageCreateInfo, stage: vkShaderStageVertexBit, module: vs, pName: slicePointer(r.vsEntry)},
 		{sType: vkStructureTypePipelineShaderStageCreateInfo, stage: vkShaderStageFragmentBit, module: fs, pName: slicePointer(r.fsEntry)},
 	}
-	bindings := slices.Clone(r.bindings)
-	for i := range bindings {
-		bindings[i].stride = strides[bindings[i].binding]
-	}
 	vertexInput := &vkPipelineVertexInputStateCreateInfo{
 		sType:                           vkStructureTypePipelineVertexInputStateCreateInfo,
-		vertexBindingDescriptionCount:   uint32(len(bindings)),
-		pVertexBindingDescriptions:      slicePointer(bindings),
+		vertexBindingDescriptionCount:   uint32(len(r.bindings)),
+		pVertexBindingDescriptions:      slicePointer(r.bindings),
 		vertexAttributeDescriptionCount: uint32(len(r.attributes)),
 		pVertexAttributeDescriptions:    slicePointer(r.attributes),
 	}
@@ -500,77 +488,30 @@ func (d *DeviceVulkan) buildPipeline(r *pipelineRecipe, strides *[maxVertexSlots
 	return handle, nil
 }
 
-// variantFor returns the Vulkan pipeline of p for the vertex buffers of a draw. A pipeline with the
-// dynamic stride has one. A pipeline with a static stride has one for each set of strides, and the
-// function creates the one of the draw when the pipeline does not hold it. A pipeline with
-// maxPipelineVariants loses the one that drew longest ago first.
-func (p *pipelineVulkan) variantFor(vbs []gpu3d.VertexBuffer) (*pipelineVariant, error) {
-	p.clock++
-	if p.recipe == nil {
-		p.variants[0].tick = p.clock
-		return &p.variants[0], nil
-	}
-	var strides [maxVertexSlots]uint32
-	for slot, end := range p.ends {
-		if end != 0 {
-			strides[slot] = uint32(vbs[slot].Stride)
-		}
-	}
-	oldest := 0
-	for i := range p.variants {
-		v := &p.variants[i]
-		if v.strides == strides {
-			v.tick = p.clock
-			return v, nil
-		}
-		if v.tick < p.variants[oldest].tick {
-			oldest = i
-		}
-	}
-	d := p.dev
-	handle, err := d.buildPipeline(p.recipe, &strides)
-	if err != nil {
-		if d.lost != nil {
-			return nil, d.lost
-		}
-		return nil, limitError(fmt.Errorf("vulkan: %w", err))
-	}
-	v := pipelineVariant{strides: strides, handle: handle, tick: p.clock}
-	if len(p.variants) < maxPipelineVariants {
-		p.variants = append(p.variants, v)
-		return &p.variants[len(p.variants)-1], nil
-	}
-	old := p.variants[oldest]
-	d.retire(old.used, 0, func() { d.dev.destroyPipeline(old.handle) })
-	p.variants[oldest] = v
-	return &p.variants[oldest], nil
-}
-
-// destroy destroys the Vulkan pipelines at once. No command buffer that did not complete uses them.
+// destroy destroys the Vulkan pipeline at once. No command buffer that did not complete uses it.
 func (p *pipelineVulkan) destroy() {
-	for _, v := range p.variants {
-		p.dev.dev.destroyPipeline(v.handle)
+	if p.handle != 0 {
+		p.dev.dev.destroyPipeline(p.handle)
+		p.handle = 0
 	}
-	p.variants, p.recipe = nil, nil
 }
 
 // Close releases the pipeline. A draw that is recorded before uses it all the same: the device
-// destroys each Vulkan pipeline when the GPU ran its draws. A second call does nothing.
+// destroys the Vulkan pipeline when the GPU ran its draws. A second call does nothing.
 func (p *pipelineVulkan) Close() {
 	if p.closed {
 		return
 	}
 	p.closed = true
 	d := p.dev
-	if !d.open || p.variants == nil {
+	if !d.open || p.handle == 0 {
 		// Close of the device destroyed the pipeline.
 		return
 	}
 	delete(d.pipelines, p)
-	for _, v := range p.variants {
-		d.retire(v.used, 0, func() { d.dev.destroyPipeline(v.handle) })
-	}
-	p.variants, p.recipe = nil, nil
+	handle := p.handle
+	p.handle = 0
+	d.retire(p.used, 0, func() { d.dev.destroyPipeline(handle) })
 }
 
 // checkSlots returns an error when an attribute reads a vertex buffer that the draw does not have.
@@ -583,20 +524,21 @@ func (p *pipelineVulkan) checkSlots(buffers int) error {
 	return nil
 }
 
-// checkStrides returns an error when a stride of the draw is not one that the pipeline can draw with:
-// a stride that differs from the static stride of its buffer, or, for a pipeline with the dynamic
-// stride, a stride above 0 and below the end of the attributes of its buffer.
+// checkStrides returns an error when a stride of the draw is not one that the pipeline can draw with.
+// A pipeline with PipelineDesc.StaticStrideMode holds the stride of each buffer that an attribute
+// reads, and the draw gives the same value, also for a stride of 0. Another pipeline takes each stride
+// from the draw, and Vulkan refuses one above 0 and below the end of the attributes of its buffer.
 func (p *pipelineVulkan) checkStrides(vbs []gpu3d.VertexBuffer) error {
 	for slot, end := range p.ends {
 		if end == 0 {
 			continue
 		}
 		stride := vbs[slot].Stride
-		switch static := p.static[slot]; {
-		case static > 0 && stride != static:
+		switch static := p.staticStrides[slot]; {
+		case p.staticStrideMode && stride != static:
 			return fmt.Errorf("vulkan: DrawCall.VertexBuffers[%d].Stride is %d, DrawCall.Pipeline has PipelineDesc.StaticStrides[%d] %d", slot, stride, slot, static)
-		case p.recipe == nil && stride > 0 && stride < end:
-			return fmt.Errorf("vulkan: DrawCall.VertexBuffers[%d].Stride %d is below the %d bytes of its attributes, which needs PipelineDesc.StaticStrides[%d]", slot, stride, end, slot)
+		case !p.staticStrideMode && stride > 0 && stride < end:
+			return fmt.Errorf("vulkan: DrawCall.VertexBuffers[%d].Stride %d is below the %d bytes of its attributes, which needs PipelineDesc.StaticStrideMode with PipelineDesc.StaticStrides[%d]", slot, stride, end, slot)
 		}
 	}
 	return nil
@@ -996,8 +938,18 @@ func (d *DeviceVulkan) openTextures(field string, list []gpu3d.TextureBinding, t
 			return fmt.Errorf("vulkan: %s[%d].Texture is DrawCall.DepthTarget", field, i)
 		case tex.desc.Usage&gpu3d.UsageSampled == 0:
 			return fmt.Errorf("vulkan: %s[%d].Texture has no UsageSampled", field, i)
-		case tex.desc.Format.Depth() && !d.depthLinear && (b.Sampler.MinFilter == gpu3d.FilterLinear || b.Sampler.MagFilter == gpu3d.FilterLinear):
-			return fmt.Errorf("vulkan: %s[%d].Sampler has a linear filter, and the device %q cannot filter a depth texture", field, i, d.name)
+		}
+		if tex.desc.Format.Depth() && !d.depthLinear {
+			// The filters that count are those of the sampler that the draw creates. samplerKeyOf drops
+			// a filter that the range of the level of detail never selects, so a linear filter of the
+			// descriptor that no read uses does not refuse the draw.
+			k, err := d.samplerKeyOf(b.Sampler)
+			if err != nil {
+				return err
+			}
+			if k.min == gpu3d.FilterLinear || k.mag == gpu3d.FilterLinear {
+				return fmt.Errorf("vulkan: %s[%d].Sampler has a linear filter, and the device %q cannot filter a depth texture", field, i, d.name)
+			}
 		}
 		out.textures[i] = tex
 	}
@@ -1179,10 +1131,6 @@ func (d *DeviceVulkan) stageDescriptors(stage int, chunk uint64, buffer vkBuffer
 // runDraw records one draw. Every object that can fail comes before the first command of the draw, so
 // an error leaves the rendering without a part of the draw.
 func (d *DeviceVulkan) runDraw(c gpu3d.DrawCall, b *drawBinding) error {
-	variant, err := b.pipe.variantFor(c.VertexBuffers)
-	if err != nil {
-		return err
-	}
 	d.reserveSamplers()
 	if err := d.drawSamplers(c.VSTextures, &b.vs); err != nil {
 		return err
@@ -1210,8 +1158,8 @@ func (d *DeviceVulkan) runDraw(c gpu3d.DrawCall, b *drawBinding) error {
 	// The rendering is open, so no submit comes between the constants, the descriptor sets, and the
 	// draw that reads them.
 	want := drawState{
-		pipeline:  variant.handle,
-		strides:   b.pipe.recipe == nil && len(b.pipe.attrs) != 0,
+		pipeline:  b.pipe.handle,
+		strides:   b.pipe.dynamicStride,
 		cull:      b.pipe.cull,
 		frontFace: b.pipe.frontFace,
 		// The clip space of the shaders has y up, as in OpenGL, Direct3D, and Metal. The negative height
@@ -1298,7 +1246,7 @@ func (d *DeviceVulkan) runDraw(c gpu3d.DrawCall, b *drawBinding) error {
 	} else {
 		d.dev.cmdDraw(d.cb, uint32(c.Count), instances, uint32(c.First), 0)
 	}
-	variant.used = serial
+	b.pipe.used = serial
 	b.target.used = serial
 	if b.depth != nil {
 		b.depth.used = serial

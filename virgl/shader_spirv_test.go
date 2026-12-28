@@ -1263,8 +1263,8 @@ func TestPipelineKeyTopology(t *testing.T) {
 				if desc.Topology != want {
 					t.Errorf("draw %d: topology %d of the pipeline, want %d", i, desc.Topology, want)
 				}
-				if desc.StaticStrides != [16]int{} {
-					t.Errorf("draw %d: static strides %v, want none for the stride 24", i, desc.StaticStrides)
+				if desc.StaticStrideMode || desc.StaticStrides != [16]int{} {
+					t.Errorf("draw %d: static stride mode %t and static strides %v, want none for the stride 24", i, desc.StaticStrideMode, desc.StaticStrides)
 				}
 				if err := desc.Validate(); err != nil {
 					t.Errorf("draw %d: descriptor: %v", i, err)
@@ -1274,26 +1274,31 @@ func TestPipelineKeyTopology(t *testing.T) {
 				t.Errorf("%d translated pairs, want 1", n)
 			}
 			for k := range dec.pipelines {
-				if !c.keyed && (k.topology != 0 || k.staticStrides != [maxVertexBindings]int{}) {
-					t.Errorf("a key has the topology %d and the static strides %v, want zeros", k.topology, k.staticStrides)
+				if !c.keyed && (k.topology != 0 || k.staticStrideMode || k.staticStrides != [maxVertexBindings]int{}) {
+					t.Errorf("a key has the topology %d, the static stride mode %t, and the static strides %v, want zeros", k.topology, k.staticStrideMode, k.staticStrides)
 				}
 			}
 		})
 	}
 
-	// Two keys that differ only in the topology, or only in a static stride, are two keys.
+	// Two keys that differ only in the topology, only in a static stride, or only in the static stride mode
+	// are two keys. The mode with each stride 0 fixes the stride 0, which is not the stride of each draw.
 	a := pipelineKey{}
-	b, c := a, a
+	b, c, e := a, a, a
 	b.topology = gpu3d.TopologyLines
-	c.staticStrides[3] = 8
-	if a == b || a == c || b == c {
-		t.Error("the topology or a static stride is not a part of the key")
+	c.staticStrideMode, c.staticStrides[3] = true, 8
+	e.staticStrideMode = true
+	if a == b || a == c || b == c || a == e || c == e {
+		t.Error("the topology, a static stride, or the static stride mode is not a part of the key")
 	}
-	if d := b.desc(shaderPair{}); d.Topology != gpu3d.TopologyLines || d.StaticStrides != [16]int{} {
+	if d := b.desc(shaderPair{}); d.Topology != gpu3d.TopologyLines || d.StaticStrideMode || d.StaticStrides != [16]int{} {
 		t.Errorf("descriptor %+v, want lines and no static stride", d)
 	}
-	if d := c.desc(shaderPair{}); d.Topology != gpu3d.TopologyTriangles || d.StaticStrides != [16]int{3: 8} {
+	if d := c.desc(shaderPair{}); d.Topology != gpu3d.TopologyTriangles || !d.StaticStrideMode || d.StaticStrides != [16]int{3: 8} {
 		t.Errorf("descriptor %+v, want triangles and the static stride 8 of buffer 3", d)
+	}
+	if d := e.desc(shaderPair{}); !d.StaticStrideMode || d.StaticStrides != [16]int{} {
+		t.Errorf("descriptor %+v, want the static stride mode with each stride 0", d)
 	}
 }
 
@@ -1327,8 +1332,8 @@ func TestPipelineKeyStaticStrides(t *testing.T) {
 				}
 				wantCounts(t, dev, pipes, i+1)
 				desc := descOf(t, dev, i)
-				if want := ([16]int{0: static}); desc.StaticStrides != want {
-					t.Errorf("stride %d: static strides %v, want %v", s.stride, desc.StaticStrides, want)
+				if want := ([16]int{0: static}); desc.StaticStrides != want || desc.StaticStrideMode != (static != 0) {
+					t.Errorf("stride %d: static stride mode %t and static strides %v, want %t and %v", s.stride, desc.StaticStrideMode, desc.StaticStrides, static != 0, want)
 				}
 				if got := dev.draws[i].VertexBuffers[0].Stride; got != int(s.stride) {
 					t.Errorf("stride %d: the draw has the stride %d", s.stride, got)
@@ -1356,44 +1361,143 @@ func TestPipelineKeyStaticStrides(t *testing.T) {
 	}
 }
 
-// TestPipelineKeyStaticStrideBuffers verifies the static stride of each vertex buffer by the elements that
-// read it. The end of a buffer is the end of its last element. A buffer that no element reads has no end,
-// so it has no static stride, and the draw gives it the stride 0.
-func TestPipelineKeyStaticStrideBuffers(t *testing.T) {
-	dec, dev := newDrawFixture(t, "")
-	dev.lang = gpu3d.ShaderSPIRV
-	mustCreateResource(t, dec, bufArgs(8, 96))
-	mustCreateResource(t, dec, bufArgs(9, 96))
-	// Element 0 reads two floats at byte 0 of buffer 0, so buffer 0 ends at byte 8. Element 1 reads four floats
-	// at byte 4 of buffer 2, so buffer 2 ends at byte 20. No element reads buffer 1.
+// stridePair is a vertex layout of two vertex buffers for the tests of the static strides: element 0 reads
+// two floats at byte 0 of buffer 0, so buffer 0 ends at byte 8, and element 1 reads four floats at byte 4 of
+// buffer 2, so buffer 2 ends at byte 20. No element reads buffer 1. The buffers 0, 1, and 2 are the
+// resources 2, 8, and 9, and the resources 8 and 9 have size bytes.
+func stridePair(t *testing.T, dec *Decoder, size uint32) {
+	t.Helper()
+	mustCreateResource(t, dec, bufArgs(8, size))
+	mustCreateResource(t, dec, bufArgs(9, size))
 	mustSubmit(t, dec, flat(vertexElementsCmd(20,
 		[4]uint32{0, 0, 0, proto.FormatR32G32Float},
 		[4]uint32{4, 0, 2, proto.FormatR32G32B32A32Float}),
 		bindObjCmd(proto.ObjectVertexElements, 20)))
+}
+
+// stridePairDraw returns the commands of one draw of stridePair with the stride of each of the three
+// vertex buffers.
+func stridePairDraw(strides [3]uint32) []uint32 {
+	return flat(setVertexBuffersCmd(
+		[3]uint32{strides[0], 0, 2}, [3]uint32{strides[1], 0, 8}, [3]uint32{strides[2], 0, 9}), plainDraw(3))
+}
+
+// TestPipelineKeyStaticStrideBuffers verifies the static strides of a draw by the elements that read each
+// vertex buffer. The end of a buffer is the end of its last element. One stride above 0 and below the end
+// of its buffer turns the static stride mode on, and the pipeline then holds the stride of each buffer that
+// an element reads, also a stride that holds its elements and a stride of 0: Vulkan sets all strides at the
+// draw or none. A buffer that no element reads has no end, so it has no static stride, and the draw gives
+// it the stride 0.
+func TestPipelineKeyStaticStrideBuffers(t *testing.T) {
+	dec, dev := newDrawFixture(t, "")
+	dev.lang = gpu3d.ShaderSPIRV
+	stridePair(t, dec, 96)
 	steps := []struct {
 		strides [3]uint32
+		mode    bool
 		want    [16]int
 		pipes   int
 	}{
-		{[3]uint32{8, 4, 20}, [16]int{}, 1},
-		{[3]uint32{4, 4, 20}, [16]int{0: 4}, 2},
-		{[3]uint32{8, 4, 16}, [16]int{2: 16}, 3},
-		{[3]uint32{4, 4, 4}, [16]int{0: 4, 2: 4}, 4},
-		{[3]uint32{0, 4, 0}, [16]int{}, 4},
-		{[3]uint32{12, 8, 24}, [16]int{}, 4},
-		{[3]uint32{4, 12, 20}, [16]int{0: 4}, 4},
+		{[3]uint32{8, 4, 20}, false, [16]int{}, 1},
+		{[3]uint32{4, 4, 20}, true, [16]int{0: 4, 2: 20}, 2},
+		{[3]uint32{8, 4, 16}, true, [16]int{0: 8, 2: 16}, 3},
+		{[3]uint32{4, 4, 4}, true, [16]int{0: 4, 2: 4}, 4},
+		{[3]uint32{0, 4, 0}, false, [16]int{}, 4},
+		{[3]uint32{12, 8, 24}, false, [16]int{}, 4},
+		{[3]uint32{4, 12, 20}, true, [16]int{0: 4, 2: 20}, 4},
+		// The other buffer of a draw with a short stride has a static stride too, and each value of it is
+		// another pipeline: a stride of 0, and a stride that holds the elements.
+		{[3]uint32{0, 4, 16}, true, [16]int{0: 0, 2: 16}, 5},
+		{[3]uint32{12, 4, 16}, true, [16]int{0: 12, 2: 16}, 6},
+		{[3]uint32{4, 4, 0}, true, [16]int{0: 4, 2: 0}, 7},
+		{[3]uint32{8, 4, 16}, true, [16]int{0: 8, 2: 16}, 7},
 	}
 	for i, s := range steps {
-		mustSubmit(t, dec, flat(setVertexBuffersCmd(
-			[3]uint32{s.strides[0], 0, 2}, [3]uint32{s.strides[1], 0, 8}, [3]uint32{s.strides[2], 0, 9}), plainDraw(3)))
+		mustSubmit(t, dec, stridePairDraw(s.strides))
 		wantCounts(t, dev, s.pipes, i+1)
-		if got := descOf(t, dev, i).StaticStrides; got != s.want {
-			t.Errorf("strides %v: static strides %v, want %v", s.strides, got, s.want)
+		desc := descOf(t, dev, i)
+		if desc.StaticStrideMode != s.mode || desc.StaticStrides != s.want {
+			t.Errorf("strides %v: static stride mode %t and static strides %v, want %t and %v", s.strides, desc.StaticStrideMode, desc.StaticStrides, s.mode, s.want)
+		}
+		if err := desc.Validate(); err != nil {
+			t.Errorf("strides %v: descriptor: %v", s.strides, err)
 		}
 		vbs := dev.draws[i].VertexBuffers
 		if len(vbs) != 3 || vbs[0].Stride != int(s.strides[0]) || vbs[1].Stride != 0 || vbs[2].Stride != int(s.strides[2]) {
 			t.Errorf("strides %v: vertex buffers %+v, want the strides of the buffers 0 and 2, and 0 for buffer 1", s.strides, vbs)
 		}
+		// The strides of the pipeline are the strides of the draw, which a Vulkan device requires.
+		for _, slot := range []int{0, 2} {
+			if s.mode && desc.StaticStrides[slot] != vbs[slot].Stride {
+				t.Errorf("strides %v: static stride %d of buffer %d, the draw has %d", s.strides, desc.StaticStrides[slot], slot, vbs[slot].Stride)
+			}
+		}
+	}
+
+	// A stride that is no multiple of 4 next to a short stride of the other buffer fixes nothing. The device
+	// refuses the draw, and the decoder makes no pipeline with a static stride that gpu3d refuses.
+	before := len(dev.descs)
+	err := dec.Submit(stridePairDraw([3]uint32{6, 4, 16}))
+	wantCommandErr(t, err, 1, "DRAW_VBO", "VertexBuffer.Stride 6 is not a multiple of 4")
+	if len(dev.descs) != before {
+		t.Errorf("the refused draw made %d pipelines", len(dev.descs)-before)
+	}
+}
+
+// TestPipelineKeyMixedStrideLimit verifies that each set of strides of a draw with a short stride is one
+// key of the pipeline cache, so the limit of maxSubmitPipelines new pipelines of one submit bounds the
+// pipelines that a Vulkan device creates. Buffer 2 keeps the short stride 4, and buffer 0 changes its
+// stride, which is no short stride by itself.
+//
+// A device that created a pipeline for each set of strides at the draw, behind one key of the decoder,
+// would create a pipeline for each of the draws of the first submit, which has no new key after the fifth
+// draw.
+func TestPipelineKeyMixedStrideLimit(t *testing.T) {
+	dec, dev := newDrawFixture(t, "")
+	dev.lang = gpu3d.ShaderSPIRV
+	stridePair(t, dec, 96)
+
+	// 513 draws with five sets of strides are five pipelines, and each later draw takes one from the cache.
+	cycle := []uint32{8, 12, 16, 20, 24}
+	var words []uint32
+	for i := range maxSubmitPipelines + 1 {
+		words = append(words, stridePairDraw([3]uint32{cycle[i%len(cycle)], 4, 4})...)
+	}
+	mustSubmit(t, dec, words)
+	wantCounts(t, dev, len(cycle), maxSubmitPipelines+1)
+	if len(dec.pipelines) != len(cycle) {
+		t.Errorf("%d cached pipelines after the five sets of strides, want %d", len(dec.pipelines), len(cycle))
+	}
+	for i, desc := range dev.descs {
+		if want := ([16]int{0: int(cycle[i]), 2: 4}); !desc.StaticStrideMode || desc.StaticStrides != want {
+			t.Errorf("pipeline %d: static stride mode %t and static strides %v, want %v", i, desc.StaticStrideMode, desc.StaticStrides, want)
+		}
+	}
+	// The same draws again create nothing.
+	mustSubmit(t, dec, words)
+	wantCounts(t, dev, len(cycle), 2*(maxSubmitPipelines+1))
+
+	// Each of the 513 strides of buffer 0 from 0 to 2048 is a new set of strides, so a new key. One submit
+	// creates 512 pipelines, and the device never sees the last one.
+	dec, dev = newDrawFixture(t, "")
+	dev.lang = gpu3d.ShaderSPIRV
+	stridePair(t, dec, 96)
+	words = words[:0]
+	for stride := uint32(0); stride <= maxBindingStride; stride += vertexStrideAlign {
+		words = append(words, stridePairDraw([3]uint32{stride, 4, 4})...)
+	}
+	if n := maxBindingStride/vertexStrideAlign + 1; n != maxSubmitPipelines+1 {
+		t.Fatalf("the test has %d strides, want %d", n, maxSubmitPipelines+1)
+	}
+	wantCommandErr(t, dec.Submit(words), 2*maxSubmitPipelines+1, "DRAW_VBO",
+		fmt.Sprintf("submit has %d new pipelines, the limit is %d", maxSubmitPipelines+1, maxSubmitPipelines))
+	wantCounts(t, dev, maxSubmitPipelines, maxSubmitPipelines)
+	seen := map[[16]int]bool{}
+	for i, desc := range dev.descs {
+		if !desc.StaticStrideMode || desc.StaticStrides[2] != 4 || seen[desc.StaticStrides] {
+			t.Fatalf("pipeline %d: static stride mode %t and static strides %v, want a new set with the stride 4 of buffer 2", i, desc.StaticStrideMode, desc.StaticStrides)
+		}
+		seen[desc.StaticStrides] = true
 	}
 }
 

@@ -37,9 +37,6 @@ const (
 	maxErrorBytes = 4096
 	// maxStateCache is the largest number of sampler states in the cache of a device.
 	maxStateCache = 256
-	// maxPipelineVariants is the largest number of Vulkan pipelines of one pipeline with a fixed stride,
-	// see pipelineVulkan.
-	maxPipelineVariants = 4
 	// lodClampNone is the upper bound of the level of detail of every sampler: no bound. It is
 	// VK_LOD_CLAMP_NONE.
 	lodClampNone = 1000
@@ -109,8 +106,8 @@ func failureKeyOf(desc *gpu3d.PipelineDesc) failureKey {
 	vs, fs := sha256.Sum256([]byte(desc.VertexSource)), sha256.Sum256([]byte(desc.FragmentSource))
 	h.Write(vs[:])
 	h.Write(fs[:])
-	fmt.Fprintf(h, "%q %q %v %v %d %t %t %d %t %d %v", desc.VertexEntry, desc.FragmentEntry, desc.Attributes, desc.Blend,
-		desc.CullFace, desc.FrontCCW, desc.Scissor, desc.TargetFormat, desc.HasDepth, desc.Topology, desc.StaticStrides)
+	fmt.Fprintf(h, "%q %q %v %v %d %t %t %d %t %d %t %v", desc.VertexEntry, desc.FragmentEntry, desc.Attributes, desc.Blend,
+		desc.CullFace, desc.FrontCCW, desc.Scissor, desc.TargetFormat, desc.HasDepth, desc.Topology, desc.StaticStrideMode, desc.StaticStrides)
 	return failureKey(h.Sum(nil))
 }
 

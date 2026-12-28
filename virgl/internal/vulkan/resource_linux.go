@@ -170,11 +170,11 @@ func (d *DeviceVulkan) NewBuffer(desc gpu3d.BufferDesc) (gpu3d.Buffer, error) {
 	if err := d.ready(); err != nil {
 		return nil, err
 	}
-	b := &bufferVulkan{dev: d, desc: desc}
-	var err error
-	if b.buffer, b.al, err = d.newHostBuffer(desc.Size, bufferUsageOf(desc.Usage), hostWriteMemory); err != nil {
+	buffer, al, err := d.newHostBuffer(desc.Size, bufferUsageOf(desc.Usage), hostWriteMemory)
+	if err != nil {
 		return nil, err
 	}
+	b := &bufferVulkan{dev: d, desc: desc, buffer: buffer, al: al}
 	// The memory can be that of a closed resource, so the buffer never shows older memory of the GPU.
 	b.mem = b.al.bytes()[:desc.Size]
 	clear(b.mem)
@@ -192,9 +192,20 @@ func (b *bufferVulkan) cost() int {
 }
 
 // write copies p to the mapped bytes at off and makes them visible to the GPU.
+//
+// A flush that failed loses the device. The mapped bytes hold p then, and the GPU can see the bytes
+// before, so the buffer of the GPU and the copy that the caller keeps of it can differ: a caller that
+// tests each index against its copy would draw with other indexes. A later flush of bytes next to
+// them would also show the bytes that the caller took as not written. No draw may read such a buffer,
+// and the device has no way to make the two the same again.
 func (b *bufferVulkan) write(off int, p []byte) error {
 	copy(b.mem[off:], p)
-	return b.dev.check(b.dev.mem.flush(b.al, off, len(p)))
+	d := b.dev
+	if err := d.mem.flush(b.al, off, len(p)); err != nil {
+		d.fail(err)
+		return d.lost
+	}
+	return nil
 }
 
 // Update copies p to the buffer at byte offset off. The range must lie inside the buffer. A draw that
@@ -325,8 +336,7 @@ func (d *DeviceVulkan) NewTexture(desc gpu3d.TextureDesc) (_ gpu3d.Texture, ferr
 			ferr = d.check(ferr)
 		}
 	}()
-	var err error
-	t.image, err = d.dev.createImage(&vkImageCreateInfo{
+	image, err := d.dev.createImage(&vkImageCreateInfo{
 		sType:         vkStructureTypeImageCreateInfo,
 		imageType:     vkImageType2D,
 		format:        format,
@@ -342,26 +352,35 @@ func (d *DeviceVulkan) NewTexture(desc gpu3d.TextureDesc) (_ gpu3d.Texture, ferr
 	if err != nil {
 		return nil, err
 	}
-	if t.al, err = d.mem.allocImage(t.image); err != nil {
+	// Each field takes its object only after the function that creates it succeeded: destroy takes a
+	// field that is not 0 as an object of the texture.
+	t.image = image
+	al, err := d.mem.allocImage(t.image)
+	if err != nil {
 		return nil, err
 	}
+	t.al = al
 	// Each view has the identity mapping of the components. A shader reads (D, 0, 0, 1) of a view of
 	// the depth aspect, and the decoder applies the swizzle of a format without alpha in the shader.
-	view := &vkImageViewCreateInfo{
+	viewInfo := &vkImageViewCreateInfo{
 		sType:            vkStructureTypeImageViewCreateInfo,
 		image:            t.image,
 		viewType:         vkImageViewType2D,
 		format:           format,
 		subresourceRange: vkImageSubresourceRange{aspectMask: t.aspects(), levelCount: 1, layerCount: 1},
 	}
-	if t.view, err = d.dev.createImageView(view); err != nil {
+	view, err := d.dev.createImageView(viewInfo)
+	if err != nil {
 		return nil, err
 	}
+	t.view = view
 	if desc.Format.Depth() {
-		view.subresourceRange.aspectMask = vkImageAspectDepthBit
-		if t.sampleView, err = d.dev.createImageView(view); err != nil {
+		viewInfo.subresourceRange.aspectMask = vkImageAspectDepthBit
+		sampleView, err := d.dev.createImageView(viewInfo)
+		if err != nil {
 			return nil, err
 		}
+		t.sampleView = sampleView
 	}
 	t.viewID = d.newID()
 	d.textures[t] = struct{}{}
@@ -636,11 +655,16 @@ func (t *textureVulkan) readBand(out []byte, r image.Rectangle, stride int) erro
 	if err != nil {
 		return err
 	}
-	// finish below waits for the copy, so the buffer has no user when the function returns.
-	defer d.destroyHostBuffer(staging, al)
 	if err := d.transfer(); err != nil {
+		// No command uses the buffer.
+		d.destroyHostBuffer(staging, al)
 		return err
 	}
+	// The copy writes the staging buffer when the GPU runs it. finish below waits for the copy, so the
+	// buffer has no user when the function returns, and retire destroys it at once. After a wait that
+	// failed, the GPU can still run the copy, and the buffer joins the queue of retired objects: it
+	// lives until the fence of the command buffer is signaled, or until Close.
+	defer d.retire(d.serial, size, func() { d.destroyHostBuffer(staging, al) })
 	d.transition(t, useTransferSrc)
 	d.regions[0] = vkBufferImageCopy{
 		imageSubresource: vkImageSubresourceLayers{aspectMask: vkImageAspectColorBit, layerCount: 1},

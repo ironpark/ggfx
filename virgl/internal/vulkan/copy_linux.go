@@ -237,7 +237,7 @@ func (d *DeviceVulkan) copyPipeline(format vkFormat) (vkPipeline, error) {
 	if err != nil {
 		return 0, limitError(err)
 	}
-	recipe := &pipelineRecipe{
+	state := &pipelineState{
 		vs:          program.vs,
 		fs:          program.fs,
 		vsEntry:     cString(program.vsEntry),
@@ -246,8 +246,7 @@ func (d *DeviceVulkan) copyPipeline(format vkFormat) (vkPipeline, error) {
 		blend:       blendAttachmentOf(gpu3d.Blend{WriteMask: 0xf}, true),
 		colorFormat: format,
 	}
-	var strides [maxVertexSlots]uint32
-	pipeline, err := d.buildPipeline(recipe, &strides)
+	pipeline, err := d.buildPipeline(state)
 	if err != nil {
 		if d.lost != nil {
 			return 0, d.lost

@@ -206,7 +206,7 @@ func TestNewDeviceDecoder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}
-	t.Cleanup(root.Close)
+	closeDecoderChecked(t, root)
 	if name == "" || name != same.AdapterName() {
 		t.Fatalf("adapter name %q, want %q", name, same.AdapterName())
 	}
@@ -242,7 +242,7 @@ func TestNewDeviceDecoderMaxDecoders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}
-	t.Cleanup(dec.Close)
+	closeDecoderChecked(t, dec)
 	mustSibling(t, dec)
 	_, err = dec.NewSibling()
 	wantErr(t, err, "the limit is 2")
@@ -255,7 +255,7 @@ func TestNewDeviceDecoderMaxDecoders(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}
-	t.Cleanup(def.Close)
+	closeDecoderChecked(t, def)
 	for range 63 {
 		mustSibling(t, def)
 	}

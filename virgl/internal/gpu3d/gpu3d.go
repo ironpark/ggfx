@@ -298,12 +298,21 @@ type PipelineDesc struct {
 	// pipeline reads it, and its caller sets it to DrawCall.Topology. A device that reads the topology at the
 	// draw ignores it. The zero value is TopologyTriangles.
 	Topology Topology
-	// StaticStrides holds the stride of the vertex buffers that the pipeline fixes. Element i is 0 when the
-	// draw gives the stride of vertex buffer i in VertexBuffer.Stride. A value above 0 is the stride of
-	// vertex buffer i in each draw of the pipeline, 4 to 2048 and a multiple of 4, and each draw gives the
-	// same value in VertexBuffer.Stride. A device that cannot set each stride at the draw reads it: Vulkan
-	// refuses a dynamic stride that is above 0 and below the end of an attribute of the buffer, so its
-	// caller fixes such a stride here. A device that reads each stride at the draw ignores it.
+	// StaticStrideMode tells that the pipeline fixes the stride of each vertex buffer that an attribute
+	// reads. Without it, each draw gives each stride in VertexBuffer.Stride, and StaticStrides is all 0.
+	// With it, StaticStrides holds the strides, and each draw of the pipeline gives the same values in
+	// VertexBuffer.Stride.
+	//
+	// A device that cannot set each stride at the draw reads the two fields. Vulkan sets the strides of
+	// all vertex buffers at the draw or none of them, and it refuses a stride of a draw that is above 0 and
+	// below the end of an attribute of the buffer. So the caller of such a device sets the mode for a draw
+	// with such a stride, and the pipeline then holds the stride of each buffer, not only the short one. A
+	// device that reads each stride at the draw ignores both fields.
+	StaticStrideMode bool
+	// StaticStrides holds the stride of each vertex buffer with StaticStrideMode. Element i is the stride
+	// of vertex buffer i in each draw of the pipeline when an attribute reads that buffer: 0 to 2048 and a
+	// multiple of 4. A 0 is a stride as each other value, with which each vertex reads the same bytes, and
+	// not a missing value. An element of a buffer that no attribute reads has no meaning.
 	StaticStrides [maxVertexBuffers]int
 }
 
@@ -738,6 +747,9 @@ func (p PipelineDesc) Validate() error {
 	for i, stride := range p.StaticStrides {
 		if stride == 0 {
 			continue
+		}
+		if !p.StaticStrideMode {
+			return fmt.Errorf("gpu3d: PipelineDesc.StaticStrides[%d] is %d without PipelineDesc.StaticStrideMode", i, stride)
 		}
 		if err := validateStaticStride(fmt.Sprintf("PipelineDesc.StaticStrides[%d]", i), stride); err != nil {
 			return err

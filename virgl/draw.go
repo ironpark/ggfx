@@ -78,8 +78,9 @@ type indexBufferBinding struct{ resource, size, offset uint32 }
 // pipelineKey holds the fields of a pipeline descriptor that the cache compares. A device can build the whole
 // state of a pipeline in NewPipeline, and that state depends on the format of the color target and on whether
 // the draw has a depth target. So both are a part of the key, and each pipeline of such a device counts toward
-// the limits of the decoder. A Vulkan device also builds the topology and the short strides into a pipeline,
-// see deviceState. Both fields are zero on each other device, so they make no new key there.
+// the limits of the decoder. A Vulkan device also builds the topology into a pipeline, and the strides of a
+// draw with a short stride, see deviceState. These fields are zero on each other device, so they make no new
+// key there.
 type pipelineKey struct {
 	pairKey      // the shaders and the state that their text depends on
 	attrs        [maxAttributeSlots]gpu3d.Attribute
@@ -92,8 +93,11 @@ type pipelineKey struct {
 	hasDepth     bool         // the draw has a depth target
 	// topology of the draw, only on a device with gpu3d.ShaderSPIRV
 	topology gpu3d.Topology
-	// stride of each vertex buffer whose stride the pipeline fixes, only on a device with gpu3d.ShaderSPIRV
-	staticStrides [maxVertexBindings]int
+	// staticStrideMode tells that the pipeline fixes the stride of each vertex buffer that an element reads,
+	// and staticStrides holds those strides, which can be 0. Only a device with gpu3d.ShaderSPIRV sets them,
+	// see deviceState. Without the mode, staticStrides is all 0.
+	staticStrideMode bool
+	staticStrides    [maxVertexBindings]int
 }
 
 // pipelineEntry is a cached pipeline with the constant counts of its shaders. The shader text is not kept.
@@ -725,17 +729,22 @@ func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 }
 
 // deviceState sets the fields of the key that only a Vulkan device builds into a pipeline: the topology of
-// the draw, and the stride of each vertex buffer with a short stride. buildDraw calls it for a device with
+// the draw, and the strides of a draw with a short stride. buildDraw calls it for a device with
 // gpu3d.ShaderSPIRV only, so the pipelines of Direct3D 11 and Metal keep one key for each topology and
 // each stride.
 //
 // Vulkan takes the stride of a vertex buffer at the draw, as the other devices do, but it refuses a stride
 // above 0 that is below the end of an attribute of the buffer. A stride that is fixed in the pipeline has
-// no such rule. So a stride is static only when it is short: above 0 and below the end of an element that
-// reads the buffer. The stride 0 and each stride that holds its elements stay a value of the draw, and
-// such draws share one pipeline. A short stride is rare, and each one counts toward the limits of the
-// pipelines, as each other part of the key does. A stride that is not a multiple of 4 stays a value of the
-// draw, and the device refuses the draw.
+// no such rule. Vulkan sets the strides of all vertex buffers at the draw or none of them. So a draw with
+// one short stride, which is above 0 and below the end of an element that reads the buffer, fixes the
+// stride of each buffer that an element reads, also a stride of 0. The whole set of strides is a part of
+// the key then, and the device creates exactly one pipeline for a key: each set of strides counts toward
+// the limits of the pipelines, as each other part of the key does, and a draw with a cached key creates
+// nothing. A short stride is rare. A draw without one keeps each stride a value of the draw, and such
+// draws share one pipeline.
+//
+// A stride that is not a multiple of 4 fixes nothing, also next to a short stride of another buffer: the
+// device refuses the draw, and the decoder makes no pipeline with a stride that gpu3d refuses.
 func (k *pipelineKey) deviceState(sub *subContext, elems []vertexElement, topology gpu3d.Topology) {
 	k.topology = topology
 	var end [maxVertexBindings]int // end of the last element of each vertex buffer, in bytes of a vertex
@@ -744,10 +753,21 @@ func (k *pipelineKey) deviceState(sub *subContext, elems []vertexElement, topolo
 			end[e.buffer] = max(end[e.buffer], int(e.offset)+e.format.Size())
 		}
 	}
+	short := false
+	var strides [maxVertexBindings]int
 	for slot, b := range sub.vertexBuffers {
-		if stride := int(b.stride); slot < len(end) && stride > 0 && stride < end[slot] && stride%vertexStrideAlign == 0 {
-			k.staticStrides[slot] = stride
+		if slot >= len(end) || end[slot] == 0 {
+			continue
 		}
+		stride := int(b.stride)
+		if stride%vertexStrideAlign != 0 {
+			return
+		}
+		strides[slot] = stride
+		short = short || (stride > 0 && stride < end[slot])
+	}
+	if short {
+		k.staticStrideMode, k.staticStrides = true, strides
 	}
 }
 
@@ -773,19 +793,20 @@ func normalizeBlend(b gpu3d.Blend) gpu3d.Blend {
 // desc returns the pipeline descriptor of the key, with the translated shaders of pair.
 func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 	return gpu3d.PipelineDesc{
-		VertexSource:   pair.vertexSource,
-		FragmentSource: pair.fragmentSource,
-		VertexEntry:    pair.vertexEntry,
-		FragmentEntry:  pair.fragmentEntry,
-		Attributes:     k.attrs[:k.attrCount],
-		Blend:          k.blend,
-		CullFace:       k.cull,
-		FrontCCW:       k.frontCCW,
-		Scissor:        k.scissor,
-		TargetFormat:   k.targetFormat,
-		HasDepth:       k.hasDepth,
-		Topology:       k.topology,
-		StaticStrides:  k.staticStrides,
+		VertexSource:     pair.vertexSource,
+		FragmentSource:   pair.fragmentSource,
+		VertexEntry:      pair.vertexEntry,
+		FragmentEntry:    pair.fragmentEntry,
+		Attributes:       k.attrs[:k.attrCount],
+		Blend:            k.blend,
+		CullFace:         k.cull,
+		FrontCCW:         k.frontCCW,
+		Scissor:          k.scissor,
+		TargetFormat:     k.targetFormat,
+		HasDepth:         k.hasDepth,
+		Topology:         k.topology,
+		StaticStrideMode: k.staticStrideMode,
+		StaticStrides:    k.staticStrides,
 	}
 }
 

@@ -38,7 +38,7 @@ func TestDeviceLinux(t *testing.T) {
 		}
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}
-	defer dec.Close()
+	closeDecoderChecked(t, dec)
 	if name == "" {
 		t.Error("NewDeviceDecoder returned an empty adapter name")
 	}
@@ -58,7 +58,7 @@ func TestDeviceLinuxSPIRV(t *testing.T) {
 		}
 		t.Fatalf("openDevice: %v", err)
 	}
-	defer dev.Close()
+	closeChecked(t, dev)
 	if dev.ShaderLanguage() != gpu3d.ShaderSPIRV {
 		t.Errorf("ShaderLanguage = %d, want gpu3d.ShaderSPIRV", dev.ShaderLanguage())
 	}

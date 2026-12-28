@@ -1268,7 +1268,7 @@ func TestCheckPhysicalDevice(t *testing.T) {
 			})
 		}},
 		{"vertexAttributeInstanceRateDivisor", func(p *physicalDeviceInfo) { p.divisorFeatures.vertexAttributeInstanceRateDivisor = vkFalse }},
-		{"maxVertexAttribDivisor is 65534", func(p *physicalDeviceInfo) { p.maxVertexAttribDivisor = 65534 }},
+		{"maxVertexAttribDivisor is 65535", func(p *physicalDeviceInfo) { p.maxVertexAttribDivisor = 65535 }},
 		{primitiveTopologyListRestartExtension, func(p *physicalDeviceInfo) {
 			p.extensions = slices.DeleteFunc(slices.Clone(p.extensions), func(s string) bool { return s == primitiveTopologyListRestartExtension })
 		}},

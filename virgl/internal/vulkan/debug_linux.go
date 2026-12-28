@@ -173,6 +173,24 @@ func (l *validationLog) takeErrors() (errors []validationMessage, n int) {
 	return errors, n
 }
 
+// errorLines returns the errors since the last takeErrors, one line for each, and keeps them. A last
+// line gives the number of the errors whose text the log dropped. It returns nil without an error.
+func (l *validationLog) errorLines() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.errorN == 0 {
+		return nil
+	}
+	lines := make([]string, 0, len(l.errors)+1)
+	for _, e := range l.errors {
+		lines = append(lines, oneLine(e.String()))
+	}
+	if l.errorN > len(l.errors) {
+		lines = append(lines, fmt.Sprintf("%d more errors of the validation layer", l.errorN-len(l.errors)))
+	}
+	return lines
+}
+
 // takeWarnings returns the warnings since the last call and their number, and forgets them.
 func (l *validationLog) takeWarnings() (warnings []validationMessage, n int) {
 	l.mu.Lock()

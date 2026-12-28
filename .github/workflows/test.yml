@@ -339,7 +339,9 @@ jobs:
           go test -race -shuffle=on -v ./...
 
       # GGFX_VIRGL_VULKAN_VALIDATION=1 enables VK_LAYER_KHRONOS_validation with its synchronization
-      # validation, and it fails a test without the layer. An error of the layer fails its test.
+      # validation, and it fails a test without the layer. An error of the layer fails its test: the
+      # tests of internal/vulkan read the log of the layer, and the GPU tests of the package virgl read
+      # the errors of their device after its Close, see checkValidation.
       - name: go test (Linux, Vulkan validation)
         if: runner.os == 'Linux'
         env:

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
 	"strings"
 	"unsafe"
 
@@ -187,6 +188,10 @@ type DeviceVulkan struct {
 	// afterWait runs after each wait for a command buffer. Only a test sets it, to make the device lose
 	// a command buffer that the GPU ran.
 	afterWait func()
+
+	// validationErrors holds the errors that the log of the validation layer had at the end of Close,
+	// see ValidationErrors.
+	validationErrors []string
 }
 
 // retiredObject is an entry of the queue of retired objects: the device calls destroy when the
@@ -314,9 +319,11 @@ func NewDeviceVulkan(o DeviceVulkanOptions) (_ *DeviceVulkan, ferr error) {
 	if err := d.selectDepthFormat(info); err != nil {
 		return nil, err
 	}
-	if d.dev, err = in.newDevice(info); err != nil {
+	dev, err := in.newDevice(info)
+	if err != nil {
 		return nil, err
 	}
+	d.dev = dev
 	d.mem = newAllocator(d.dev)
 	d.createPipeline = func(info *vkGraphicsPipelineCreateInfo) (vkPipeline, error) {
 		return d.dev.createGraphicsPipeline(d.pipelineCache, info)
@@ -335,20 +342,26 @@ func NewDeviceVulkan(o DeviceVulkanOptions) (_ *DeviceVulkan, ferr error) {
 	if err := d.createSetLayouts(); err != nil {
 		return nil, err
 	}
-	if d.pipelineCache, err = d.dev.createPipelineCache(); err != nil {
+	cache, err := d.dev.createPipelineCache()
+	if err != nil {
 		return nil, err
 	}
-	if d.zero, d.zeroAlloc, err = d.newHostBuffer(maxConstantBytes, vkBufferUsageUniformBufferBit|vkBufferUsageVertexBufferBit, hostWriteMemory); err != nil {
+	d.pipelineCache = cache
+	zero, zeroAlloc, err := d.newHostBuffer(maxConstantBytes, vkBufferUsageUniformBufferBit|vkBufferUsageVertexBufferBit, hostWriteMemory)
+	if err != nil {
 		return nil, err
 	}
+	d.zero, d.zeroAlloc = zero, zeroAlloc
 	clear(d.zeroAlloc.bytes())
 	if err := d.mem.flush(d.zeroAlloc, 0, maxConstantBytes); err != nil {
 		return nil, err
 	}
 	d.zeroID = d.newID()
-	if d.blankSampler, err = d.newSampler(samplerKey{}); err != nil {
+	blankSampler, err := d.newSampler(samplerKey{})
+	if err != nil {
 		return nil, err
 	}
+	d.blankSampler = blankSampler
 	blank, err := d.NewTexture(gpu3d.TextureDesc{Width: 1, Height: 1, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageSampled})
 	if err != nil {
 		return nil, err
@@ -533,20 +546,27 @@ func (d *DeviceVulkan) destroyRetired(done uint64) {
 
 // reap frees the slots of the command buffers in flight that completed, the oldest first. It does not
 // wait.
+//
+// A fence that Vulkan cannot tell the state of loses the device, and its command buffer stays in
+// flight: the GPU can still run it, so the device frees nothing that it uses. See Close.
 func (d *DeviceVulkan) reap() {
 	for len(d.inflight) > 0 {
 		signaled, err := d.dev.fenceStatus(d.inflight[0].fence)
 		if err != nil {
 			d.fail(err)
-		} else if !signaled {
+			return
+		}
+		if !signaled {
 			return
 		}
 		d.complete()
 	}
 }
 
-// complete frees the slot of the oldest command buffer in flight, which completed or failed, and
-// destroys the objects and frees the constants that only it and the ones before it use.
+// complete frees the slot of the oldest command buffer in flight, whose fence is signaled, and
+// destroys the objects and frees the constants that only it and the ones before it use. Only a
+// signaled fence tells that the GPU is done with them, so no caller calls it after a query or a wait
+// that failed.
 func (d *DeviceVulkan) complete() {
 	s := d.inflight[0]
 	n := copy(d.inflight, d.inflight[1:])
@@ -559,16 +579,41 @@ func (d *DeviceVulkan) complete() {
 	d.destroyRetired(d.done)
 }
 
+// errFenceTimeout is the error of a wait without a time limit that returned before its fence was
+// signaled.
+var errFenceTimeout = errors.New("vulkan: vkWaitForFences returned before the fence of a command buffer was signaled")
+
 // waitOldest waits until the GPU ran the oldest command buffer in flight, and frees its slot.
-func (d *DeviceVulkan) waitOldest() {
+//
+// A wait that failed, or that returned without the signal, loses the device and returns the error of
+// the lost device. The command buffer then stays in flight with everything that it uses, as in reap,
+// and the caller stops waiting: the next wait would fail the same way.
+func (d *DeviceVulkan) waitOldest() error {
 	d.fences[0] = d.inflight[0].fence
-	if _, err := d.dev.waitForFences(d.fences[:], math.MaxUint64); err != nil {
+	signaled, err := d.dev.waitForFences(d.fences[:], math.MaxUint64)
+	if err == nil && !signaled {
+		err = errFenceTimeout
+	}
+	if err != nil {
 		d.fail(err)
+		return d.lost
 	}
 	if d.afterWait != nil {
 		d.afterWait()
 	}
 	d.complete()
+	return nil
+}
+
+// drain waits for the oldest command buffers while more than maxInflight are in flight or their bytes
+// are above maxTotalPendingBytes. It needs no current command buffer: a Close of a resource that a
+// command buffer in flight uses adds its bytes to that command buffer. A wait that failed ends it.
+func (d *DeviceVulkan) drain() {
+	for len(d.inflight) > maxInflight || (len(d.inflight) > 0 && d.inflightBytes > maxTotalPendingBytes) {
+		if d.waitOldest() != nil {
+			return
+		}
+	}
 }
 
 // commands makes sure that a command buffer takes the next command. It begins one in a free slot when
@@ -614,11 +659,18 @@ func (d *DeviceVulkan) endPass() {
 	}
 }
 
-// flush ends the open rendering and submits the current command buffer. Then it waits for the oldest
-// command buffers while more than maxInflight are in flight or their bytes are above
-// maxTotalPendingBytes. A lost device submits nothing.
+// flush ends the open rendering and submits the current command buffer, if there is one. Then it
+// waits for the oldest command buffers, see drain, also when it submitted nothing. A lost device
+// submits nothing.
 func (d *DeviceVulkan) flush() {
 	d.endPass()
+	d.submitCommands()
+	d.drain()
+}
+
+// submitCommands submits the current command buffer, whose rendering ended. It does nothing without
+// one.
+func (d *DeviceVulkan) submitCommands() {
 	pending := d.pendingBytes
 	d.pendingBytes = 0
 	if d.cb == 0 {
@@ -656,9 +708,6 @@ func (d *DeviceVulkan) flush() {
 	d.cur, d.cb = nil, 0
 	d.serial++
 	d.encoders, d.draws, d.blits = 0, 0, 0
-	for len(d.inflight) > maxInflight || (len(d.inflight) > 0 && d.inflightBytes > maxTotalPendingBytes) {
-		d.waitOldest()
-	}
 }
 
 // waitUntilDone waits until the command buffer numbered serial has completed. If serial is the open
@@ -671,23 +720,29 @@ func (d *DeviceVulkan) waitUntilDone(serial uint64) error {
 		d.flush()
 	}
 	for len(d.inflight) > 0 && d.inUse(serial) {
-		d.waitOldest()
+		if err := d.waitOldest(); err != nil {
+			return err
+		}
 	}
 	return d.lost
 }
 
 // finish submits the current command buffer and waits until the GPU ran every command. It returns the
-// error of a lost device, so the caller does not read what a failed command buffer left.
+// error of a lost device, so the caller does not read what a failed command buffer left. After a wait
+// that failed, command buffers stay in flight.
 func (d *DeviceVulkan) finish() error {
 	d.flush()
 	for len(d.inflight) > 0 {
-		d.waitOldest()
+		if err := d.waitOldest(); err != nil {
+			return err
+		}
 	}
 	return d.lost
 }
 
-// settle submits the current command buffer when it reached a limit. A method calls it when its own
-// commands are complete, so a submit never splits them.
+// settle submits the current command buffer when it reached a limit, and it waits for the command
+// buffers in flight when their bytes are above the limit, with or without a current command buffer.
+// A method calls it when its own commands are complete, so a submit never splits them.
 func (d *DeviceVulkan) settle() {
 	if d.pendingBytes >= maxPendingBytes || d.draws >= maxCommandDraws || d.blits >= maxCommandBlits ||
 		d.inflightBytes+d.pendingBytes > maxTotalPendingBytes {
@@ -719,67 +774,119 @@ func (d *DeviceVulkan) transfer() error {
 // Close submits the commands that wait, waits until the GPU ran every command, and destroys every
 // object of the device, also the objects of each buffer, texture, and pipeline that is still open.
 // Such a resource stays valid for its own Close only. A second call does nothing.
+//
+// Vulkan does not let a program destroy an object that a command buffer in flight uses. So when
+// neither the fences nor vkDeviceWaitIdle can tell that the GPU is idle, Close destroys nothing: the
+// objects, the device, and the instance stay until the process ends. That is a leak in a state that
+// has no way back, and it is not a use of freed memory by the driver.
 func (d *DeviceVulkan) Close() {
 	if !d.open {
 		return
 	}
+	idle := true
 	if d.dev != nil {
 		_ = d.finish()
-		// A lost device can still run commands. Vulkan lets the device destroy its objects after the
-		// wait, whatever the wait returns.
-		_ = d.dev.waitIdle()
-		for p := range d.pipelines {
-			p.destroy()
+		if idle = d.idle(); idle {
+			d.release()
 		}
-		for t := range d.textures {
-			t.destroy()
-		}
-		for b := range d.buffers {
-			b.destroy()
-		}
-		clear(d.pipelines)
-		clear(d.textures)
-		clear(d.buffers)
-		d.destroyRetired(math.MaxUint64)
-		if d.blank != nil {
-			d.blank.destroy()
-			d.blank = nil
-		}
-		for _, s := range d.samplers {
-			d.dev.destroySampler(s.handle)
-		}
-		clear(d.samplers)
-		if d.blankSampler != nil {
-			d.dev.destroySampler(d.blankSampler.handle)
-			d.blankSampler = nil
-		}
-		for _, p := range d.copyPipelines {
-			d.dev.destroyPipeline(p)
-		}
-		clear(d.copyPipelines)
-		d.failures.reset()
-		if d.mem != nil {
-			d.ring.release()
-			if d.zero != 0 {
-				d.destroyHostBuffer(d.zero, d.zeroAlloc)
-				d.zero = 0
-			}
-		}
-		for i := range d.slots {
-			d.destroySubmitSlot(&d.slots[i])
-		}
-		d.dev.destroyPipelineCache(d.pipelineCache)
-		d.dev.destroyPipelineLayout(d.layout)
-		for _, l := range d.setLayouts {
-			d.dev.destroyDescriptorSetLayout(l)
-		}
-		if d.mem != nil {
-			d.mem.destroy()
-		}
-		d.dev.destroy()
 	}
-	// The instance stays in d for the log of the validation layer, which a test reads after Close.
-	d.inst.destroy()
+	if idle {
+		d.inst.destroy()
+	}
+	// The instance stays in d for the log of the validation layer, which a test reads after Close. The
+	// layer reports an object that the device did not destroy during the destruction, so the device
+	// keeps the errors of the log only now.
+	if d.inst.log != nil {
+		d.validationErrors = d.inst.log.errorLines()
+	}
 	d.open = false
 	d.lost = nil
+}
+
+// idle waits until the GPU runs no command of the device, and reports whether the device can destroy
+// its objects. That holds after a wait that succeeded. It also holds for a device that Vulkan lost:
+// Vulkan ends the wait of a lost device in finite time and lets the program destroy the objects of
+// that device. Another error, such as a host without memory, tells nothing about the GPU.
+func (d *DeviceVulkan) idle() bool {
+	err := d.dev.waitIdle()
+	return err == nil || errors.Is(err, errDeviceLost)
+}
+
+// release destroys every object of the device and the device. The GPU runs no command, see idle.
+func (d *DeviceVulkan) release() {
+	for p := range d.pipelines {
+		p.destroy()
+	}
+	for t := range d.textures {
+		t.destroy()
+	}
+	for b := range d.buffers {
+		b.destroy()
+	}
+	clear(d.pipelines)
+	clear(d.textures)
+	clear(d.buffers)
+	d.destroyRetired(math.MaxUint64)
+	if d.blank != nil {
+		d.blank.destroy()
+		d.blank = nil
+	}
+	for _, s := range d.samplers {
+		d.dev.destroySampler(s.handle)
+	}
+	clear(d.samplers)
+	if d.blankSampler != nil {
+		d.dev.destroySampler(d.blankSampler.handle)
+		d.blankSampler = nil
+	}
+	for _, p := range d.copyPipelines {
+		d.dev.destroyPipeline(p)
+	}
+	clear(d.copyPipelines)
+	d.failures.reset()
+	if d.mem != nil {
+		d.ring.release()
+		if d.zero != 0 {
+			d.destroyHostBuffer(d.zero, d.zeroAlloc)
+			d.zero = 0
+		}
+	}
+	d.inflight, d.inflightBytes, d.pendingBytes = nil, 0, 0
+	for i := range d.slots {
+		d.destroySubmitSlot(&d.slots[i])
+	}
+	d.dev.destroyPipelineCache(d.pipelineCache)
+	d.dev.destroyPipelineLayout(d.layout)
+	for _, l := range d.setLayouts {
+		d.dev.destroyDescriptorSetLayout(l)
+	}
+	d.pipelineCache, d.layout, d.setLayouts = 0, 0, [2]vkDescriptorSetLayout{}
+	if d.mem != nil {
+		d.mem.destroy()
+	}
+	d.dev.destroy()
+}
+
+// ValidationErrors returns the errors that the validation layer reported for the device, one line for
+// each, and nil for a device without the layer or without an error. An open device returns the errors
+// up to the call. A closed device returns the errors up to the end of Close, which include the ones of
+// the destruction, such as an object that the device did not destroy. The list has at most
+// maxValidationMessages errors, and then one more line with the number of the errors without a text.
+//
+// A test of another package reads it after Close, so a command that draws the right texels and breaks
+// a rule of Vulkan still fails that test. The method reads the log and does not empty it.
+func (d *DeviceVulkan) ValidationErrors() []string {
+	if !d.open {
+		return slices.Clone(d.validationErrors)
+	}
+	if d.inst == nil || d.inst.log == nil {
+		return nil
+	}
+	return d.inst.log.errorLines()
+}
+
+// ValidationEnabled reports whether the device runs the validation layer and collects its errors. A
+// test reads it, so a ValidationErrors without an error is a clean run and not a missing layer.
+func (d *DeviceVulkan) ValidationEnabled() bool {
+	return d.inst != nil && d.inst.validation && d.inst.log != nil
 }

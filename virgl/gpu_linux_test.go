@@ -17,6 +17,7 @@
 package virgl
 
 import (
+	"os"
 	"testing"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
@@ -37,13 +38,17 @@ func openTestDevice() (gpu3d.Device, error) {
 // newGPUDevice returns a Vulkan device that the test closes. A host without a Vulkan device fails the test:
 // a skip here hides that no GPU test ran. The device does not go to the software device by itself, so a
 // host without a GPU fails too, until GGFX_VIRGL_VULKAN=cpu selects that device.
+//
+// With GGFX_VIRGL_VULKAN_VALIDATION=1 the device runs the validation layer of Vulkan, and the test fails
+// for each error that the layer reports up to the end of the Close of the device, see closeChecked. The
+// layer does not stop a command that breaks a rule, and such a command can draw the right texels.
 func newGPUDevice(t *testing.T) gpu3d.Device {
 	t.Helper()
 	d, err := openTestDevice()
 	if err != nil {
 		t.Fatalf("Vulkan device: %v", err)
 	}
-	t.Cleanup(d.Close)
+	closeChecked(t, d)
 	return d
 }
 
@@ -51,4 +56,22 @@ func newGPUDevice(t *testing.T) gpu3d.Device {
 func forEachGPUDevice(t *testing.T, fn func(t *testing.T, d gpu3d.Device)) {
 	t.Helper()
 	t.Run("Vulkan", func(t *testing.T) { fn(t, newGPUDevice(t)) })
+}
+
+// TestGPUDeviceValidation checks that the device of the GPU tests gives the errors of the validation layer
+// to checkValidation: it has the methods, it runs the layer exactly when the environment asks for it, and
+// a new device has no error. internal/vulkan tests that an error of the layer reaches ValidationErrors,
+// before and after Close.
+func TestGPUDeviceValidation(t *testing.T) {
+	d := newGPUDevice(t)
+	v, ok := d.(validatedDevice)
+	if !ok {
+		t.Fatalf("the device %T has no method of the validation layer", d)
+	}
+	if want := os.Getenv("GGFX_VIRGL_VULKAN_VALIDATION") == "1"; v.ValidationEnabled() != want {
+		t.Errorf("ValidationEnabled = %t, want %t", v.ValidationEnabled(), want)
+	}
+	if errs := v.ValidationErrors(); len(errs) != 0 {
+		t.Errorf("a new device has the validation errors %q", errs)
+	}
 }
