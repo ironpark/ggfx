@@ -66,6 +66,21 @@ const roundBitsText = `fn round_bits(v: vec4<f32>) -> vec4<f32> {
 }
 `
 
+// clampF2IText holds f2i_clamp and f2u_clamp. The SPIR-V writer of naga emits bare OpConvertFToS and
+// OpConvertFToU, which leave NaN and out-of-range floats undefined in SPIR-V. Clamping in WGSL with
+// ordered comparisons matches the naga HLSL/MSL helpers on every float32 value including NaN and ±Inf.
+const f2iClampText = `fn f2i_clamp(v: vec4<f32>) -> vec4<i32> {
+  let hi = select(vec4<f32>(2147483520.0), v, v <= vec4<f32>(2147483520.0));
+  return vec4<i32>(select(vec4<f32>(-2147483648.0), hi, v >= vec4<f32>(-2147483648.0)));
+}
+`
+
+const f2uClampText = `fn f2u_clamp(v: vec4<f32>) -> vec4<u32> {
+  let hi = select(vec4<f32>(4294967040.0), v, v <= vec4<f32>(4294967040.0));
+  return vec4<u32>(select(vec4<f32>(0.0), hi, v >= vec4<f32>(0.0)));
+}
+`
+
 // WGSLOptions changes the WGSL text of a shader for the backend that compiles it. The zero value writes the
 // text of VertexWGSLInputs and FragmentWGSL.
 type WGSLOptions struct {
@@ -80,25 +95,48 @@ type WGSLOptions struct {
 	// "==" as OpFOrdEqual, which is false for a NaN too, and "!" as OpLogicalNot, so the text of the option
 	// is true for a NaN. The integer comparison of USNE keeps "!=".
 	UnorderedFloatNeq bool
+	// ClampFloatToInt clamps the float operand of F2I and F2U before converting to i32 or u32. The HLSL and
+	// MSL writers of naga insert such clamps themselves, whereas the SPIR-V writer emits bare OpConvertFToS
+	// and OpConvertFToU whose results for NaN and out-of-range floats are undefined in SPIR-V.
+	ClampFloatToInt bool
 }
 
 // roundHelpers returns the functions that the code of s calls. A shader with a loop gets roundText when it
 // holds an opcode that needs it. A shader without a loop gets trunc_bits and round_bits when
-// o.ForceRoundBits is set and it holds a ROUND.
+// o.ForceRoundBits is set and it holds a ROUND. With o.ClampFloatToInt, F2I and F2U add f2i_clamp and
+// f2u_clamp.
 func roundHelpers(s *Shader, o WGSLOptions) string {
 	loop := hasLoop(s)
-	if !loop && !o.ForceRoundBits {
-		return ""
-	}
+	var needRound, needForcedRound, needF2I, needF2U bool
 	for _, in := range s.Code {
-		switch {
-		case loop && (roundFuncs[in.Op] != "" || in.Op == "F2I"):
-			return roundText
-		case !loop && in.Op == "ROUND":
-			return truncBitsText + roundBitsText
+		if loop && (roundFuncs[in.Op] != "" || in.Op == "F2I") {
+			needRound = true
+		} else if !loop && o.ForceRoundBits && in.Op == "ROUND" {
+			needForcedRound = true
+		}
+		if o.ClampFloatToInt {
+			switch in.Op {
+			case "F2I":
+				needF2I = true
+			case "F2U":
+				needF2U = true
+			}
 		}
 	}
-	return ""
+	var out string
+	switch {
+	case needRound:
+		out = roundText
+	case needForcedRound:
+		out = truncBitsText + roundBitsText
+	}
+	if needF2I {
+		out += f2iClampText
+	}
+	if needF2U {
+		out += f2uClampText
+	}
+	return out
 }
 
 // floatText is floatExpr with the functions of roundText in a shader with a loop. With the option
@@ -119,8 +157,20 @@ func (w writer) floatText(op string, args []string) (string, error) {
 // With the option UnorderedFloatNeq, FSNE compares with notEqualText. USNE compares integers, so it keeps
 // the text of uintExpr.
 func (w writer) uintText(op string, args []string) (string, error) {
-	if w.loop && op == "F2I" {
-		return uintExpr(op, []string{"trunc_bits" + args[0]})
+	if op == "F2I" {
+		arg := args[0]
+		if w.loop {
+			arg = "trunc_bits" + arg
+		}
+		if w.clampF2I {
+			return bitsText("f2i_clamp(" + arg + ")"), nil
+		}
+		if w.loop {
+			return uintExpr(op, []string{arg})
+		}
+	}
+	if op == "F2U" && w.clampF2I {
+		return "f2u_clamp(" + args[0] + ")", nil
 	}
 	if w.unorderedNeq && op == "FSNE" {
 		return selectText("vec4<u32>(0u)", "vec4<u32>(4294967295u)", notEqualText(args[0], args[1])), nil

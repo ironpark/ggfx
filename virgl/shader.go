@@ -81,9 +81,11 @@ func translatePairFor(lang gpu3d.ShaderLanguage, vs, fs *tgsi.Shader, inputs []t
 		o.ForceRoundBits = true
 	case gpu3d.ShaderSPIRV:
 		// naga writes round of WGSL as Round of GLSL.std.450, and SPIR-V leaves the result of a half to the
-		// driver. round_bits gives the even number on each driver.
+		// driver. round_bits gives the even number on each driver. ClampFloatToInt keeps NaN and out-of-range
+		// F2I/F2U conversions defined in SPIR-V, matching the clamps that the HLSL and MSL writers emit.
 		o.ForceRoundBits = true
 		o.UnorderedFloatNeq = true
+		o.ClampFloatToInt = true
 	default:
 		return shaderPair{}, fmt.Errorf("virgl: shader: shader language %d is not supported", lang)
 	}

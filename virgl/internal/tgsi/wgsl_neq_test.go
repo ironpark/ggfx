@@ -15,6 +15,7 @@
 package tgsi
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -176,5 +177,67 @@ func TestUnorderedFloatNeqOpcodes(t *testing.T) {
 		if !seen[op] {
 			t.Errorf("opcodeInsts has no %s", op)
 		}
+	}
+}
+
+// TestClampFloatToInt verifies that WGSLOptions.ClampFloatToInt emits f2i_clamp and f2u_clamp only
+// for shaders with F2I or F2U, works with loops (wrapping trunc_bits for F2I), and leaves other opcodes
+// unchanged.
+func TestClampFloatToInt(t *testing.T) {
+	opt := WGSLOptions{ClampFloatToInt: true}
+	for _, tc := range []struct {
+		name     string
+		insts    []string
+		wantF2I  bool
+		wantF2U  bool
+		wantCall string
+	}{
+		{"F2I", []string{"F2I TEMP[0], TEMP[1]"}, true, false, "bitcast<vec4<u32>>(f2i_clamp("},
+		{"F2U", []string{"F2U TEMP[0], TEMP[1]"}, false, true, "f2u_clamp("},
+		{"F2I_in_loop", []string{"BGNLOOP :0", "F2I TEMP[0], TEMP[1]", "BRK", "ENDLOOP :0"}, true, false, "bitcast<vec4<u32>>(f2i_clamp(trunc_bits("},
+		{"MOV", []string{"MOV TEMP[0], TEMP[1]"}, false, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{
+				"VERT",
+				"DCL IN[0]",
+				"DCL OUT[0], POSITION",
+				"DCL TEMP[0..1]",
+				"  0: MOV TEMP[1], IN[0]",
+			}
+			for i, inst := range tc.insts {
+				lines = append(lines, fmt.Sprintf("  %d: %s", i+1, inst))
+			}
+			lines = append(lines,
+				fmt.Sprintf("  %d: MOV OUT[0], TEMP[0]", len(tc.insts)+1),
+				fmt.Sprintf("  %d: END", len(tc.insts)+2),
+			)
+			vs := parseText(t, strings.Join(lines, "\n")+"\n")
+			l, err := LinkStages(vs, partnerFragment(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			plain, err := VertexWGSLWithOptions(vs, l, nil, WGSLOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got, err := VertexWGSLWithOptions(vs, l, nil, opt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireWGSL(t, got)
+			if strings.Contains(got, "fn f2i_clamp(") != tc.wantF2I {
+				t.Errorf("f2i_clamp presence = %v, want %v", !tc.wantF2I, tc.wantF2I)
+			}
+			if strings.Contains(got, "fn f2u_clamp(") != tc.wantF2U {
+				t.Errorf("f2u_clamp presence = %v, want %v", !tc.wantF2U, tc.wantF2U)
+			}
+			if tc.wantCall != "" && !strings.Contains(got, tc.wantCall) {
+				t.Errorf("missing call %q in:\n%s", tc.wantCall, got)
+			}
+			if !tc.wantF2I && !tc.wantF2U && got != plain {
+				t.Errorf("ClampFloatToInt changed shader without F2I/F2U")
+			}
+		})
 	}
 }

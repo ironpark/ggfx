@@ -83,6 +83,8 @@ type writer struct {
 	roundBits bool // ROUND calls round_bits also without a loop, see WGSLOptions.ForceRoundBits
 	// SNE and FSNE compare without the operator "!=", see WGSLOptions.UnorderedFloatNeq
 	unorderedNeq bool
+	// F2I and F2U clamp out-of-range and NaN operands in WGSL, see WGSLOptions.ClampFloatToInt
+	clampF2I bool
 }
 
 // validateIndirect refuses an indirect operand that Parse does not make: a file other than CONST,
@@ -450,7 +452,7 @@ func (w writer) instText(in Inst) (string, error) {
 // statements inside a block stand two blanks deeper than the block.
 func codeText(s *Shader, constName string, views []Swizzle, o WGSLOptions) (string, error) {
 	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls,
-		loop: hasLoop(s), roundBits: o.ForceRoundBits, unorderedNeq: o.UnorderedFloatNeq}
+		loop: hasLoop(s), roundBits: o.ForceRoundBits, unorderedNeq: o.UnorderedFloatNeq, clampF2I: o.ClampFloatToInt}
 	var b strings.Builder
 	var open blocks
 	for i, in := range s.Code {
