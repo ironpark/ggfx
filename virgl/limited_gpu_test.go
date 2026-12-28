@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build windows || darwin
+//go:build windows || darwin || (linux && (amd64 || arm64))
 
 package virgl
 
@@ -616,11 +616,19 @@ func probeLinear(data []byte, x, y int) [4]byte {
 // borderPresets are the border colors of a device that has no free border color.
 var borderPresets = [][4]float32{{0, 0, 0, 0}, {0, 0, 0, 1}, {1, 1, 1, 1}}
 
-// refusesBorder reports whether the device d refuses the sampler s for its border color. Metal has the
-// three colors of borderPresets, and Direct3D 11 has each color. The device of the language MSL is the
-// Metal device. It reads the border color when the wrap of s or of t is the clamp to the border.
+// presetBorders reports whether the device d has only the border colors of borderPresets. Metal and Vulkan
+// have these three colors, and Direct3D 11 has each color. The device of the language MSL is the Metal
+// device, and the device of the language SPIR-V is the Vulkan device.
+func presetBorders(d gpu3d.Device) bool {
+	lang := d.ShaderLanguage()
+	return lang == gpu3d.ShaderMSL || lang == gpu3d.ShaderSPIRV
+}
+
+// refusesBorder reports whether the device d refuses the sampler s for its border color. A device of
+// presetBorders reads the border color when the wrap of s or of t is the clamp to the border, and it
+// refuses each color that is not a preset.
 func refusesBorder(d gpu3d.Device, s gpu3d.SamplerDesc) bool {
-	if d.ShaderLanguage() != gpu3d.ShaderMSL {
+	if !presetBorders(d) {
 		return false
 	}
 	if s.WrapS != gpu3d.WrapClampToBorder && s.WrapT != gpu3d.WrapClampToBorder {
@@ -701,7 +709,7 @@ func probeSamplerStates(t *testing.T, d gpu3d.Device, path string) {
 		t.Errorf("the probe has %d sampler states, %d of them linear, want 16 and 1", states, linear)
 	}
 	wantRefused := 0
-	if d.ShaderLanguage() == gpu3d.ShaderMSL {
+	if presetBorders(d) {
 		wantRefused = 1
 	}
 	if refused != wantRefused {
