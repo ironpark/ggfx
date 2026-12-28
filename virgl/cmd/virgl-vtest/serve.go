@@ -32,11 +32,12 @@ import (
 // maxConnections is the number of connections that run at the same time.
 const maxConnections = 4
 
-// openFunc opens a Direct3D 11 device with a decoder on it. It also returns the name of the adapter. The
-// Close of the decoder closes the device.
+// openFunc opens a GPU device (Direct3D 11 on Windows, Metal on macOS) with a decoder on it. It also returns
+// the name of the adapter. The Close of the decoder closes the device.
 type openFunc func() (*virgl.Decoder, string, error)
 
-// openDecoder returns the function that opens the device. WARP selects the software adapter.
+// openDecoder returns the function that opens the device. WARP selects the software adapter of Windows. On
+// macOS, which has no software adapter, the function then returns an error that wraps errors.ErrUnsupported.
 func openDecoder(warp bool) openFunc {
 	return func() (*virgl.Decoder, string, error) {
 		return virgl.NewDeviceDecoder(virgl.DeviceOptions{WARP: warp})

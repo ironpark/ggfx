@@ -12,11 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command virgl-vtest serves the virgl vtest protocol on Windows. Each
-// connection draws on its own Direct3D 11 device.
+// Command virgl-vtest serves the virgl vtest protocol on Windows and macOS.
+// Each connection draws on its own GPU device: Direct3D 11 on Windows, Metal
+// on macOS. The flag -warp selects the software adapter of Windows. macOS has
+// no software adapter, so the flag is an error there.
 //
 // Caution: the command sends guest shaders to the host GPU driver without
-// confinement. Use it only with test programs.
+// confinement. Use it only with test programs. On macOS the system compiles
+// the shaders in the service MTLCompilerService, which keeps a compiler crash
+// out of the command. It limits neither the time nor the memory of a compile.
 package main
 
 import (
@@ -42,12 +46,13 @@ const maxLogText = 512
 
 const usage = `Usage: virgl-vtest [-listen ADDR] [-warp]
 
-virgl-vtest serves the virgl vtest protocol. Each connection draws on its own Direct3D 11 device.
+virgl-vtest serves the virgl vtest protocol. Each connection draws on its own GPU device (Direct3D 11 on
+Windows, Metal on macOS).
 The command sends guest shaders to the host GPU driver without confinement. Use it only with test programs.
 
 Flags:
   -listen ADDR  loopback address to listen on (default "127.0.0.1:7200")
-  -warp         use the software adapter (WARP)
+  -warp         use the software adapter (WARP). Windows only: macOS has no software adapter.
   -h            print this text
 `
 
@@ -63,7 +68,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("virgl-vtest", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	listen := fs.String("listen", defaultListen, "loopback address to listen on")
-	warp := fs.Bool("warp", false, "use the software adapter")
+	warp := fs.Bool("warp", false, "use the software adapter (Windows only)")
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fmt.Fprint(stdout, usage)

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package main
 
 import (
@@ -215,7 +217,11 @@ func (l *lineLog) wait(t *testing.T, prefix string) string {
 	}
 }
 
-// testServer is a running serve call on a loopback port. Each connection gets a WARP device.
+// testWARP selects the device of the tests: WARP on Windows, which each Windows has, and the Metal device
+// on macOS, which has no software adapter.
+const testWARP = runtime.GOOS == "windows"
+
+// testServer is a running serve call on a loopback port. Each connection gets a device of testWARP.
 type testServer struct {
 	addr    string
 	cancel  context.CancelFunc
@@ -239,7 +245,7 @@ func startServer(t *testing.T) *testServer {
 		stopped: make(chan struct{}),
 	}
 	go func() {
-		ts.err = serve(ctx, l, openDecoder(true), ts.logs.add)
+		ts.err = serve(ctx, l, openDecoder(testWARP), ts.logs.add)
 		close(ts.stopped)
 	}()
 	t.Cleanup(func() {
@@ -251,6 +257,23 @@ func startServer(t *testing.T) *testServer {
 		}
 	})
 	return ts
+}
+
+// TestRunDevice tests the start of the command with the device of the tests. The context has already ended,
+// so the run returns at once after it prints the adapter line. A host without that device fails the test.
+func TestRunDevice(t *testing.T) {
+	args := []string{"-listen", "127.0.0.1:0"}
+	if testWARP {
+		args = append(args, "-warp")
+	}
+	var out, errb bytes.Buffer
+	if code := run(canceledContext(), args, &out, &errb); code != 0 {
+		t.Fatalf("exit code %d, want 0; stderr %q", code, errb.String())
+	}
+	verifyAdapterLine(t, out.String())
+	if errb.Len() != 0 {
+		t.Errorf("stderr %q, want none", errb.String())
+	}
 }
 
 // TestServeReplay replays the clear and the triangle recordings, one connection after the other.

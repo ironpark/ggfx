@@ -17,6 +17,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -116,8 +117,18 @@ func TestRunFlags(t *testing.T) {
 	})
 }
 
-// TestRunPlatform tests the start on Windows and the error on other systems, which have no Direct3D 11.
-// The context has already ended, so a Windows run returns at once.
+// verifyAdapterLine fails the test unless out is the line that the command prints at its start. The line
+// names the adapter and the loopback address.
+func verifyAdapterLine(t *testing.T, out string) {
+	t.Helper()
+	if !strings.HasPrefix(out, "virgl-vtest: ") || !strings.Contains(out, " on 127.0.0.1:") || !strings.HasSuffix(out, "\n") {
+		t.Errorf("stdout %q, want the adapter line on 127.0.0.1", out)
+	}
+}
+
+// TestRunPlatform tests the flag -warp on each system. Windows has the software adapter, so the command
+// starts. Each other system has none, so the command ends with one error line that holds the text of
+// errors.ErrUnsupported. The context has already ended, so a Windows run returns at once.
 func TestRunPlatform(t *testing.T) {
 	var out, errb bytes.Buffer
 	code := run(canceledContext(), []string{"-warp", "-listen", "127.0.0.1:0"}, &out, &errb)
@@ -125,11 +136,7 @@ func TestRunPlatform(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("exit code %d, want 0; stderr %q", code, errb.String())
 		}
-		if !strings.HasPrefix(out.String(), "virgl-vtest: ") ||
-			!strings.Contains(out.String(), " on 127.0.0.1:") ||
-			!strings.HasSuffix(out.String(), "\n") {
-			t.Errorf("stdout %q, want the adapter line on 127.0.0.1", out.String())
-		}
+		verifyAdapterLine(t, out.String())
 		if errb.Len() != 0 {
 			t.Errorf("stderr %q, want none", errb.String())
 		}
@@ -141,7 +148,7 @@ func TestRunPlatform(t *testing.T) {
 	if out.Len() != 0 {
 		t.Errorf("stdout %q, want none", out.String())
 	}
-	verifyOneLine(t, errb.String(), "Direct3D 11 needs Windows")
+	verifyOneLine(t, errb.String(), errors.ErrUnsupported.Error())
 }
 
 func TestLogLine(t *testing.T) {
