@@ -250,6 +250,30 @@ pub const DescriptorManager = struct {
         return slot;
     }
 
+    pub fn createImageSrvWithFormat(
+        self: *DescriptorManager,
+        gpa: Allocator,
+        device: *d3d12.ID3D12Device,
+        resource: *d3d12.ID3D12Resource,
+        dxgi_fmt: dxgi.DXGI_FORMAT,
+        opaque_alpha: bool,
+        diag: *Diag,
+    ) Error!CpuDescriptorSlot {
+        const slot = try self.cpu_srv_pool.alloc(gpa, device, diag);
+        const mapping: u32 = if (opaque_alpha)
+            d3d12.D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE
+        else
+            d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        const srv_desc = d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC{
+            .Format = dxgi_fmt,
+            .ViewDimension = d3d12.D3D12_SRV_DIMENSION_TEXTURE2D,
+            .Shader4ComponentMapping = mapping,
+            .u = .{ .Texture2D = .{ .MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0 } },
+        };
+        device.createShaderResourceView(resource, &srv_desc, slot.handle);
+        return slot;
+    }
+
     pub fn createImageRtv(
         self: *DescriptorManager,
         gpa: Allocator,

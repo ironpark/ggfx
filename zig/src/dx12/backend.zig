@@ -33,6 +33,16 @@ const Image = struct {
     internal_height: u32,
     format: abi.PixelFormat,
     is_screen: bool,
+    is_external: bool = false,
+    ext_dxgi_format: dxgi.DXGI_FORMAT = dxgi.DXGI_FORMAT_R8G8B8A8_UNORM,
+    ext_opaque: bool = false,
+    ever_used: bool = false,
+    wait_fence: ?*d3d12.ID3D12Fence = null,
+    wait_fence_value: u64 = 0,
+    wait_pending: bool = false,
+    release_token: u64 = 0,
+    readback_swap_rb: bool = false,
+    readback_force_opaque: bool = false,
     surface_handle: u64,
     resource: ?*d3d12.ID3D12Resource,
     state: d3d12.D3D12_RESOURCE_STATES,
@@ -44,6 +54,7 @@ const Image = struct {
     clear_depth_val: f32 = 1.0,
 
     fn dxgiFormat(self: *const Image) dxgi.DXGI_FORMAT {
+        if (self.is_external) return self.ext_dxgi_format;
         if (self.is_screen) return dxgi.DXGI_FORMAT_B8G8R8A8_UNORM;
         return switch (self.format) {
             .rgba8 => dxgi.DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -54,6 +65,18 @@ const Image = struct {
     inline fn hasDepth(self: *const Image) bool {
         return !self.is_screen and self.cpu_dsv != null;
     }
+};
+
+const ActiveExtResource = struct {
+    img_id: u32,
+    resource: *d3d12.ID3D12Resource,
+    state: d3d12.D3D12_RESOURCE_STATES,
+};
+
+const PendingExtWait = struct {
+    img_id: u32,
+    fence: *d3d12.ID3D12Fence,
+    value: u64,
 };
 
 const ImgStateUndo = struct {
@@ -74,6 +97,8 @@ const DeferredImage = struct {
     cpu_rtv: ?descriptors.CpuDescriptorSlot,
     depth_resource: ?*d3d12.ID3D12Resource = null,
     cpu_dsv: ?descriptors.CpuDescriptorSlot = null,
+    wait_fence: ?*d3d12.ID3D12Fence = null,
+    release_token: u64 = 0,
     stamp: policy.DeferredStamp = .{},
 };
 
@@ -175,6 +200,7 @@ pub const Backend = struct {
     dred_enabled: bool = false,
     allow_tearing: bool = false,
     supports_dcomp: bool = false,
+    adapter_luid: win32.LUID = .{ .LowPart = 0, .HighPart = 0 },
     factory4: *dxgi.IDXGIFactory4,
     device: *d3d12.ID3D12Device,
     cmd_queue: *d3d12.ID3D12CommandQueue,
@@ -220,6 +246,14 @@ pub const Backend = struct {
     img_state_undo: std.ArrayList(ImgStateUndo) = .empty,
     surf_state_undo: std.ArrayList(SurfStateUndo) = .empty,
     depth_clear_undo: std.ArrayList(u32) = .empty,
+
+    // External D3D shared texture tracking (keyed by stable ID3D12Resource pointer so
+    // mid-list disposeImage still emits COMMON restore barriers and Queue.Wait).
+    active_ext_resources: std.ArrayList(ActiveExtResource) = .empty,
+    pending_ext_waits: std.ArrayList(PendingExtWait) = .empty,
+    retired_release_tokens: std.ArrayList(u64) = .empty,
+    outstanding_release_tokens: usize = 0,
+    ext_wait_submitted: bool = false,
 
     // Resource handle tables
     images: handles.HandleTable(Image) = .{},
@@ -486,6 +520,7 @@ pub const Backend = struct {
             .dred_enabled = dred_enabled,
             .allow_tearing = allow_tearing,
             .supports_dcomp = supports_dcomp,
+            .adapter_luid = if (has_desc) adapter_desc.AdapterLuid else device.getAdapterLuid(),
             .factory4 = factory4,
             .device = device,
             .cmd_queue = cmd_queue,
@@ -539,24 +574,40 @@ pub const Backend = struct {
 
         // Wait for GPU to finish all pending work across all frames before releasing anything.
         if (self.cmd_list_open) {
+            if (self.cmd_list_has_work) {
+                self.restoreActiveExtResourcesToCommon();
+            } else {
+                self.active_ext_resources.clearRetainingCapacity();
+            }
             const close_hr = self.cmd_list.close();
             self.cmd_list_open = false;
             if (win32.failed(close_hr)) {
                 self.cmd_list_has_work = false;
+                self.clearPendingExtTracking();
                 self.markDeviceLost();
             } else if (self.cmd_list_has_work) {
-                self.cmd_queue.executeCommandLists(&.{self.cmd_list});
-                self.cmd_list_has_work = false;
+                if (self.issuePendingExtWaits(&dummy_diag)) |_| {
+                    self.cmd_queue.executeCommandLists(&.{self.cmd_list});
+                    self.cmd_list_has_work = false;
+                } else |_| {
+                    self.cmd_list_has_work = false;
+                    self.markDeviceLost();
+                }
+            } else {
+                self.clearPendingExtTracking();
             }
         }
-        const wait_err: ?Error = if (self.waitForQueueIdle(&dummy_diag)) |_| null else |err| err;
+        const close_ext_wait_timeout_ms: win32.DWORD = 2000;
+        const wait_err: ?Error = if (self.ext_wait_submitted)
+            (if (self.waitForQueueIdleBounded(close_ext_wait_timeout_ms, &dummy_diag)) |_| null else |err| err)
+        else
+            (if (self.waitForQueueIdle(&dummy_diag)) |_| null else |err| err);
         if (wait_err) |err| {
-            if (err != error.DeviceLost and (self.readback_in_flight or self.isDeviceLost())) {
+            if (err != error.DeviceLost and (self.readback_in_flight or self.ext_wait_submitted or self.isDeviceLost())) {
                 // GPU work may still be reading or writing device resources and the queue
-                // failed to confirm idle without reporting device removal. Abandon GPU-side
-                // teardown entirely (deliberately leaking the D3D12 device and its children
-                // rather than releasing a partial dependency set); the process is expected
-                // to be exiting or the driver unusable.
+                // failed to confirm idle without reporting device removal (e.g. an unsignaled
+                // external producer fence timed out). Abandon GPU-side teardown entirely
+                // rather than releasing a partial dependency set.
                 return;
             }
         }
@@ -577,6 +628,7 @@ pub const Backend = struct {
                     if (img.cpu_dsv) |d| self.descriptors.freeImageDsv(d);
                     if (img.depth_resource) |dres| _ = dres.release();
                     if (img.resource) |res| _ = res.release();
+                    if (img.wait_fence) |wf| _ = wf.release();
                 }
                 slot.* = null;
             }
@@ -611,6 +663,9 @@ pub const Backend = struct {
         self.img_state_undo.deinit(gpa);
         self.surf_state_undo.deinit(gpa);
         self.depth_clear_undo.deinit(gpa);
+        self.active_ext_resources.deinit(gpa);
+        self.pending_ext_waits.deinit(gpa);
+        self.retired_release_tokens.deinit(gpa);
         self.readback.deinit();
         com.safeRelease(&self.inflight_one_off_readback);
         if (self.shared_upload) |tracked| {
@@ -689,7 +744,18 @@ pub const Backend = struct {
             cur_slot.upload_ring.clearUniformCache();
         }
 
-        // Restore tracked resource/swapchain states and pending depth clears whose commands were discarded.
+        // Restore tracked resource/swapchain states, pending depth clears, and unsent external
+        // fence waits whose commands were discarded.
+        for (self.pending_ext_waits.items) |w| {
+            if (self.images.getOpt(w.img_id)) |img| {
+                if (img.wait_fence == w.fence) {
+                    img.wait_pending = true;
+                }
+            }
+        }
+        self.pending_ext_waits.clearRetainingCapacity();
+        self.active_ext_resources.clearRetainingCapacity();
+
         var i: usize = self.img_state_undo.items.len;
         while (i > 0) {
             i -= 1;
@@ -767,7 +833,196 @@ pub const Backend = struct {
             .format = img.format,
             .is_screen = img.is_screen,
             .surface_handle = img.surface_handle,
+            .is_external = img.is_external,
         };
+    }
+
+    pub fn dx12ExternalInfo(self: *Backend, out_info: *abi.DX12ExternalInfo) void {
+        out_info.available = 1;
+        out_info.adapter_luid_low = self.adapter_luid.LowPart;
+        out_info.adapter_luid_high = self.adapter_luid.HighPart;
+        out_info.supports_fence = 1;
+        out_info.supports_opaque_swizzle = 1;
+        out_info.format_count = 3;
+        out_info.formats[0] = @intCast(dxgi.DXGI_FORMAT_B8G8R8A8_UNORM);
+        out_info.formats[1] = @intCast(dxgi.DXGI_FORMAT_B8G8R8X8_UNORM);
+        out_info.formats[2] = @intCast(dxgi.DXGI_FORMAT_R8G8B8A8_UNORM);
+    }
+
+    pub fn importD3DTextureImage(
+        self: *Backend,
+        id: u32,
+        desc: *const abi.D3DTextureDesc,
+        release_token: u64,
+        out_width: *u32,
+        out_height: *u32,
+        diag: *Diag,
+    ) Error!void {
+        if (id == 0) {
+            diag.set("directx: image_id must not be 0");
+            return error.InvalidArgument;
+        }
+        if (self.images.contains(id)) {
+            diag.print("directx: image_id {d} already exists", .{id});
+            return error.InvalidArgument;
+        }
+        if (desc.handle == 0) {
+            diag.set("directx: D3D shared texture handle is 0");
+            return error.InvalidArgument;
+        }
+        const handle_usize = std.math.cast(usize, desc.handle) orelse {
+            diag.set("directx: D3D shared texture handle overflows pointer width");
+            return error.InvalidArgument;
+        };
+        const nt_handle: win32.HANDLE = @ptrFromInt(handle_usize);
+
+        var raw_res: ?*anyopaque = null;
+        const open_hr = self.device.openSharedHandle(nt_handle, &d3d12.IID_ID3D12Resource, &raw_res);
+        if (win32.failed(open_hr) or raw_res == null) {
+            return self.diagnoseError(open_hr, "OpenSharedHandle(ID3D12Resource)", diag);
+        }
+        const tex: *d3d12.ID3D12Resource = @ptrCast(@alignCast(raw_res.?));
+        errdefer _ = tex.release();
+
+        const res_desc = tex.getDesc();
+        if (res_desc.Dimension != d3d12.D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            diag.print("directx: external resource must be TEXTURE2D, got {d}", .{res_desc.Dimension});
+            return error.InvalidArgument;
+        }
+        if (res_desc.Width == 0 or res_desc.Height == 0 or
+            res_desc.Width > d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION or
+            res_desc.Height > d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)
+        {
+            diag.print("directx: external texture dimensions {d}x{d} out of range", .{ res_desc.Width, res_desc.Height });
+            return error.InvalidArgument;
+        }
+        if (res_desc.DepthOrArraySize != 1) {
+            diag.print("directx: external texture DepthOrArraySize must be 1, got {d}", .{res_desc.DepthOrArraySize});
+            return error.InvalidArgument;
+        }
+        if (res_desc.SampleDesc.Count != 1) {
+            diag.print("directx: external texture must be single-sampled, got Count={d}", .{res_desc.SampleDesc.Count});
+            return error.InvalidArgument;
+        }
+        if (res_desc.MipLevels < 1) {
+            diag.print("directx: external texture MipLevels must be >= 1, got {d}", .{res_desc.MipLevels});
+            return error.InvalidArgument;
+        }
+        if ((res_desc.Flags & d3d12.D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) {
+            diag.set("directx: external texture has D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE");
+            return error.Unsupported;
+        }
+
+        const req_opaque = (desc.flags & abi.external_image_flag_opaque) != 0;
+        var swap_rb = false;
+        var opaque_alpha = req_opaque;
+        switch (res_desc.Format) {
+            dxgi.DXGI_FORMAT_B8G8R8A8_UNORM => {
+                swap_rb = true;
+            },
+            dxgi.DXGI_FORMAT_B8G8R8X8_UNORM => {
+                swap_rb = true;
+                opaque_alpha = true;
+            },
+            dxgi.DXGI_FORMAT_R8G8B8A8_UNORM => {},
+            else => {
+                diag.print("directx: unsupported external texture DXGI_FORMAT {d}", .{res_desc.Format});
+                return error.Unsupported;
+            },
+        }
+
+        var wait_fence: ?*d3d12.ID3D12Fence = null;
+        errdefer if (wait_fence) |wf| {
+            _ = wf.release();
+        };
+        if (desc.fence != 0) {
+            const fence_usize = std.math.cast(usize, desc.fence) orelse {
+                diag.set("directx: D3D shared fence handle overflows pointer width");
+                return error.InvalidArgument;
+            };
+            const fence_handle: win32.HANDLE = @ptrFromInt(fence_usize);
+            var raw_fence: ?*anyopaque = null;
+            const fence_hr = self.device.openSharedHandle(fence_handle, &d3d12.IID_ID3D12Fence, &raw_fence);
+            if (win32.failed(fence_hr) or raw_fence == null) {
+                return self.diagnoseError(fence_hr, "OpenSharedHandle(ID3D12Fence)", diag);
+            }
+            wait_fence = @ptrCast(@alignCast(raw_fence.?));
+        }
+
+        const cpu_srv = try self.descriptors.createImageSrvWithFormat(
+            self.gpa,
+            self.device,
+            tex,
+            res_desc.Format,
+            opaque_alpha,
+            diag,
+        );
+        errdefer self.descriptors.freeImageSrv(cpu_srv);
+
+        // Maintain infallible token-retirement capacity invariant:
+        // retired_release_tokens.capacity >= retired.items.len + outstanding_nonzero_tokens.
+        if (release_token != 0) {
+            self.retired_release_tokens.ensureUnusedCapacity(
+                self.gpa,
+                self.outstanding_release_tokens + 1,
+            ) catch return error.OutOfMemory;
+        }
+
+        const width: u32 = @intCast(res_desc.Width);
+        const height: u32 = res_desc.Height;
+        try self.images.put(self.gpa, id, .{
+            .width = width,
+            .height = height,
+            .internal_width = width,
+            .internal_height = height,
+            .format = .rgba8,
+            .is_screen = false,
+            .is_external = true,
+            .ext_dxgi_format = res_desc.Format,
+            .ext_opaque = opaque_alpha,
+            .ever_used = false,
+            .wait_fence = wait_fence,
+            .wait_fence_value = desc.fence_value,
+            .wait_pending = wait_fence != null,
+            .release_token = release_token,
+            .readback_swap_rb = swap_rb,
+            .readback_force_opaque = opaque_alpha,
+            .surface_handle = 0,
+            .resource = tex,
+            .state = d3d12.D3D12_RESOURCE_STATE_COMMON,
+            .cpu_srv = cpu_srv,
+            .cpu_rtv = null,
+        });
+        if (release_token != 0) {
+            self.outstanding_release_tokens += 1;
+        }
+        out_width.* = width;
+        out_height.* = height;
+    }
+
+    pub fn pollRetiredExternalImages(
+        self: *Backend,
+        out_tokens: []u64,
+        diag: *Diag,
+    ) Error!u32 {
+        self.pollCompletedSerial();
+        if (self.isDeviceLost()) {
+            return self.checkDeviceRemovedOr(error.DeviceLost, "pollRetiredExternalImages", diag);
+        }
+        self.reclaimCompletedDeferred();
+        const n = @min(out_tokens.len, self.retired_release_tokens.items.len);
+        if (n == 0) return 0;
+        const start = self.retired_release_tokens.items.len - n;
+        @memcpy(out_tokens[0..n], self.retired_release_tokens.items[start..]);
+        self.retired_release_tokens.shrinkRetainingCapacity(start);
+        return @intCast(n);
+    }
+
+    pub fn submitWouldWait(self: *const Backend) bool {
+        const slot = &self.slots_unguarded[self.frame_index];
+        if (slot.ready) return false;
+        const fresh_completed = self.timeline_fence.getCompletedValue();
+        return policy.submitWouldWaitOnSlot(slot.ready, slot.submitted_serial, fresh_completed);
     }
 
     pub fn activeSharedArenaInfo(self: *const Backend) upload_arena.SharedArenaInfo {
@@ -1457,8 +1712,9 @@ pub const Backend = struct {
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
         const img_ptr = try self.images.get(id);
+        const immediate_ext = img_ptr.is_external and !img_ptr.ever_used;
         var slot: ?*FrameSlot = null;
-        if (!img_ptr.is_screen) {
+        if (!img_ptr.is_screen and !immediate_ext) {
             var dummy = Diag.none();
             const s = try self.readySlot(&dummy);
             s.deferred_images.ensureUnusedCapacity(self.gpa, self.batch_new_images + 1) catch return error.OutOfMemory;
@@ -1495,12 +1751,27 @@ pub const Backend = struct {
             self.bound_srv_table_gpu = 0;
         }
 
+        if (immediate_ext) {
+            self.releaseDeferredImage(.{
+                .resource = img.resource,
+                .cpu_srv = img.cpu_srv,
+                .cpu_rtv = null,
+                .depth_resource = null,
+                .cpu_dsv = null,
+                .wait_fence = img.wait_fence,
+                .release_token = img.release_token,
+            });
+            return;
+        }
+
         slot.?.deferred_images.appendAssumeCapacity(.{
             .resource = img.resource,
             .cpu_srv = img.cpu_srv,
             .cpu_rtv = img.cpu_rtv,
             .depth_resource = img.depth_resource,
             .cpu_dsv = img.cpu_dsv,
+            .wait_fence = img.wait_fence,
+            .release_token = img.release_token,
             .stamp = policy.stampDeferred(self.cmd_list_open, self.cmd_list_has_work, self.last_submitted_serial),
         });
     }
@@ -1561,6 +1832,10 @@ pub const Backend = struct {
         const img = try self.images.get(id);
         if (img.is_screen) {
             diag.set("directx: writePixels cannot be called on a screen image");
+            return error.InvalidArgument;
+        }
+        if (img.is_external) {
+            diag.set("directx: writePixels cannot be called on an external image");
             return error.InvalidArgument;
         }
         const tex = img.resource orelse return error.UnknownHandle;
@@ -1715,6 +1990,10 @@ pub const Backend = struct {
             diag.print("directx: drawTriangles unknown dst image {d}", .{dc.dst});
             return error.UnknownHandle;
         };
+        if (dst.is_external) {
+            diag.set("directx: drawTriangles cannot draw to an external image");
+            return error.InvalidArgument;
+        }
         const shader = self.shaders.get(dc.shader) catch {
             diag.print("directx: drawTriangles unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
@@ -1786,8 +2065,10 @@ pub const Backend = struct {
 
         try self.ensureCmdListOpen(diag);
 
-        // Reserve undo-log slots up front before mutating any tracked resource or surface state.
+        // Reserve undo-log and external-tracking slots up front before mutating any tracked state.
         self.img_state_undo.ensureUnusedCapacity(self.gpa, 1 + abi.max_src_images) catch return error.OutOfMemory;
+        self.active_ext_resources.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
+        self.pending_ext_waits.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
         if (dst.is_screen) {
             self.surf_state_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         } else if (dst.pending_depth_clear) {
@@ -1909,6 +2190,9 @@ pub const Backend = struct {
                     );
                     src.state = d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                     barrier_count += 1;
+                }
+                if (src.is_external) {
+                    self.recordExternalUseAssumeCapacity(dc.srcs[i], src, s_res, src.state);
                 }
             }
         }
@@ -2236,7 +2520,7 @@ pub const Backend = struct {
             .Format = img.dxgiFormat(),
             .SampleDesc = .{ .Count = 1, .Quality = 0 },
             .Layout = d3d12.D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            .Flags = d3d12.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            .Flags = if (img.is_external) d3d12.D3D12_RESOURCE_FLAG_NONE else d3d12.D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
         };
 
         var layout: d3d12.D3D12_PLACED_SUBRESOURCE_FOOTPRINT = .{};
@@ -2257,6 +2541,10 @@ pub const Backend = struct {
             _ = readback.release();
         };
 
+        if (img.is_external) {
+            self.active_ext_resources.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+            self.pending_ext_waits.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        }
         try self.ensureCmdListOpen(diag);
 
         if (img.state != d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE) {
@@ -2266,6 +2554,9 @@ pub const Backend = struct {
             };
             self.cmd_list.resourceBarrier(&rb);
             img.state = d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE;
+        }
+        if (img.is_external) {
+            self.recordExternalUseAssumeCapacity(id, img, tex, img.state);
         }
 
         const dst_loc = d3d12.D3D12_TEXTURE_COPY_LOCATION.placedFootprint(readback, layout);
@@ -2329,6 +2620,10 @@ pub const Backend = struct {
                 row_pitch,
                 bpp,
             );
+            if (img.is_external and (img.readback_swap_rb or img.readback_force_opaque)) {
+                const byte_len: usize = @as(usize, bounds.dx) * @as(usize, bounds.dy) * @as(usize, bpp);
+                policy.fixupExternalReadback(r.dst.?[0..byte_len], img.readback_swap_rb, img.readback_force_opaque);
+            }
         }
     }
 
@@ -3054,17 +3349,110 @@ pub const Backend = struct {
         self.resetCmdListState();
     }
 
+    fn recordExternalUseAssumeCapacity(
+        self: *Backend,
+        img_id: u32,
+        img: *Image,
+        res: *d3d12.ID3D12Resource,
+        state: d3d12.D3D12_RESOURCE_STATES,
+    ) void {
+        img.ever_used = true;
+        var found = false;
+        for (self.active_ext_resources.items) |*entry| {
+            if (entry.resource == res) {
+                entry.img_id = img_id;
+                entry.state = state;
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            self.active_ext_resources.appendAssumeCapacity(.{
+                .img_id = img_id,
+                .resource = res,
+                .state = state,
+            });
+        }
+        if (img.wait_fence) |wf| {
+            if (img.wait_pending) {
+                img.wait_pending = false;
+                self.pending_ext_waits.appendAssumeCapacity(.{
+                    .img_id = img_id,
+                    .fence = wf,
+                    .value = img.wait_fence_value,
+                });
+            }
+        }
+    }
+
+    fn restoreActiveExtResourcesToCommon(self: *Backend) void {
+        if (self.active_ext_resources.items.len == 0) return;
+        var barriers: [16]d3d12.D3D12_RESOURCE_BARRIER = undefined;
+        var count: usize = 0;
+        for (self.active_ext_resources.items) |entry| {
+            if (entry.state != d3d12.D3D12_RESOURCE_STATE_COMMON) {
+                if (count == barriers.len) {
+                    self.cmd_list.resourceBarrier(barriers[0..count]);
+                    count = 0;
+                }
+                barriers[count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
+                    entry.resource,
+                    entry.state,
+                    d3d12.D3D12_RESOURCE_STATE_COMMON,
+                );
+                count += 1;
+                if (self.images.getOpt(entry.img_id)) |img| {
+                    if (img.resource == entry.resource) {
+                        img.state = d3d12.D3D12_RESOURCE_STATE_COMMON;
+                    }
+                }
+            }
+        }
+        if (count > 0) {
+            self.cmd_list.resourceBarrier(barriers[0..count]);
+        }
+        self.active_ext_resources.clearRetainingCapacity();
+    }
+
+    fn issuePendingExtWaits(self: *Backend, diag: *Diag) Error!void {
+        if (self.pending_ext_waits.items.len == 0) return;
+        defer self.pending_ext_waits.clearRetainingCapacity();
+        for (self.pending_ext_waits.items) |w| {
+            const w_hr = self.cmd_queue.wait(w.fence, w.value);
+            if (win32.failed(w_hr)) {
+                return self.diagnoseError(w_hr, "CommandQueue::Wait(external fence)", diag);
+            }
+            self.ext_wait_submitted = true;
+        }
+    }
+
+    fn clearPendingExtTracking(self: *Backend) void {
+        self.active_ext_resources.clearRetainingCapacity();
+        self.pending_ext_waits.clearRetainingCapacity();
+    }
+
     fn closeAndExecuteCmdList(self: *Backend, diag: *Diag) Error!void {
         if (!self.cmd_list_open) return;
+        if (self.cmd_list_has_work) {
+            self.restoreActiveExtResourcesToCommon();
+        } else {
+            self.active_ext_resources.clearRetainingCapacity();
+        }
         self.cmd_list_open = false;
         const hr = self.cmd_list.close();
         if (win32.failed(hr)) {
             self.cmd_list_has_work = false;
+            self.clearPendingExtTracking();
             self.markDeviceLost();
             return self.diagnoseError(hr, "CommandList::Close", diag);
         }
         const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
         if (self.cmd_list_has_work) {
+            self.issuePendingExtWaits(diag) catch |err| {
+                self.cmd_list_has_work = false;
+                self.markDeviceLost();
+                return err;
+            };
             self.cmd_queue.executeCommandLists(&.{self.cmd_list});
             self.batch_had_submit = true;
             self.cmd_list_has_work = false;
@@ -3081,12 +3469,64 @@ pub const Backend = struct {
             self.slots_unguarded[self.frame_index].upload_ring.onSubmitted(serial);
             self.slots_unguarded[self.frame_index].submitted_serial = serial;
         } else {
+            self.pending_ext_waits.clearRetainingCapacity();
             self.onDeferredAborted();
             self.retired_shared.onCommandListAborted(active_ptr);
         }
         self.img_state_undo.clearRetainingCapacity();
         self.surf_state_undo.clearRetainingCapacity();
         self.depth_clear_undo.clearRetainingCapacity();
+    }
+
+    fn waitForQueueIdleBounded(self: *Backend, timeout_ms: win32.DWORD, diag: *Diag) Error!void {
+        self.last_submitted_serial += 1;
+        const target = self.last_submitted_serial;
+
+        const sig_hr = self.cmd_queue.signal(self.timeline_fence, target);
+        if (win32.failed(sig_hr)) {
+            self.markDeviceLost();
+            return self.diagnoseError(sig_hr, "CommandQueue::Signal", diag);
+        }
+        switch (classifyFenceWait(self.timeline_fence.getCompletedValue(), target, false)) {
+            .done => {
+                self.noteSerialCompleted(target);
+                self.reclaimCompletedDeferred();
+                return;
+            },
+            .device_lost => {
+                self.markDeviceLost();
+                return self.checkDeviceRemovedOr(error.DeviceLost, "fence wait (close)", diag);
+            },
+            .pending => {},
+        }
+        const ev_hr = self.timeline_fence.setEventOnCompletion(target, self.fence_event);
+        if (win32.failed(ev_hr)) {
+            return self.diagnoseError(ev_hr, "Fence::SetEventOnCompletion(close)", diag);
+        }
+        switch (win32.waitForSingleObjectStatus(self.fence_event, timeout_ms)) {
+            .signaled => {
+                const removed = win32.failed(self.device.getDeviceRemovedReason());
+                switch (classifyFenceWait(self.timeline_fence.getCompletedValue(), target, removed)) {
+                    .done => {
+                        self.noteSerialCompleted(target);
+                        self.reclaimCompletedDeferred();
+                        return;
+                    },
+                    .device_lost => {
+                        self.markDeviceLost();
+                        return self.checkDeviceRemovedOr(error.DeviceLost, "fence wait (close)", diag);
+                    },
+                    .pending => return error.Internal,
+                }
+            },
+            .timeout, .failed => {
+                if (win32.failed(self.device.getDeviceRemovedReason())) {
+                    self.markDeviceLost();
+                    return self.checkDeviceRemovedOr(error.DeviceLost, "fence wait (close)", diag);
+                }
+                return error.Internal;
+            },
+        }
     }
 
     fn waitForQueueIdle(self: *Backend, diag: *Diag) Error!void {
@@ -3160,6 +3600,12 @@ pub const Backend = struct {
         if (item.cpu_dsv) |d| self.descriptors.freeImageDsv(d);
         if (item.depth_resource) |dres| _ = dres.release();
         if (item.resource) |res| _ = res.release();
+        if (item.wait_fence) |wf| _ = wf.release();
+        if (item.release_token != 0) {
+            std.debug.assert(self.outstanding_release_tokens > 0);
+            self.outstanding_release_tokens -= 1;
+            self.retired_release_tokens.appendAssumeCapacity(item.release_token);
+        }
     }
 
     fn onDeferredSubmitted(self: *Backend, serial: u64) void {

@@ -54,6 +54,7 @@ const (
 	_DXGI_FORMAT_R8_UNORM           _DXGI_FORMAT = 61
 	_DXGI_FORMAT_D24_UNORM_S8_UINT  _DXGI_FORMAT = 45
 	_DXGI_FORMAT_B8G8R8A8_UNORM     _DXGI_FORMAT = 87
+	_DXGI_FORMAT_B8G8R8X8_UNORM     _DXGI_FORMAT = 88
 )
 
 type _DXGI_MODE_SCANLINE_ORDER int32
@@ -128,6 +129,19 @@ func _CreateDXGIFactory() (*_IDXGIFactory, error) {
 		return nil, fmt.Errorf("directx: CreateDXGIFactory failed: %w", handleError(windows.Handle(uint32(r))))
 	}
 	return factory, nil
+}
+
+type _DXGI_ADAPTER_DESC struct {
+	_                     structs.HostLayout
+	Description           [128]uint16
+	VendorId              uint32
+	DeviceId              uint32
+	SubSysId              uint32
+	Revision              uint32
+	DedicatedVideoMemory  uint
+	DedicatedSystemMemory uint
+	SharedSystemMemory    uint
+	AdapterLuid           _LUID
 }
 
 type _DXGI_ADAPTER_DESC1 struct {
@@ -244,6 +258,15 @@ func (i *_IDXGIAdapter) GetParent(riid *windows.GUID) (unsafe.Pointer, error) {
 		return nil, fmt.Errorf("directx: IDXGIAdapter::GetParent failed: %w", handleError(windows.Handle(uint32(r))))
 	}
 	return v, nil
+}
+
+func (i *_IDXGIAdapter) GetDesc() (*_DXGI_ADAPTER_DESC, error) {
+	var desc _DXGI_ADAPTER_DESC
+	r, _, _ := syscall.Syscall(i.vtbl.GetDesc, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(&desc)), 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: IDXGIAdapter::GetDesc failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return &desc, nil
 }
 
 func (i *_IDXGIAdapter) Release() uint32 {

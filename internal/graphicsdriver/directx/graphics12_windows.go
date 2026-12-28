@@ -20,6 +20,8 @@ import (
 	"image"
 	"math"
 	"slices"
+	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -334,14 +336,79 @@ type graphics12 struct {
 
 	pipelineStates
 
-	closed bool
+	// External D3D shared texture support (dedicated monotonic retireFence independent of
+	// frameCount slot fences so FlushModeIntermediate drains retire promptly).
+	adapterLUID          _LUID
+	retireFence          *_ID3D12Fence
+	retireSerial         uint64
+	nextExtViewID        uint64
+	extWaitSubmitted     bool
+	activeExtImages      []*extRecord12
+	pendingExtFenceWaits []extFenceWait12
+	liveExternal         map[*extRecord12]struct{}
+	retiredExternal      []*extRecord12
+	extDispatcher        graphicsdriver.ExternalReleaseDispatcher
+
+	closed       bool
+	closedAtomic atomic.Bool
 }
 
 var (
-	_ graphicsdriver.Graphics            = (*graphics12)(nil)
-	_ graphicsdriver.InstancedQuadDrawer = (*graphics12)(nil)
-	_ graphicsdriver.MainThreadRunner    = (*graphics12)(nil)
+	_ graphicsdriver.Graphics              = (*graphics12)(nil)
+	_ graphicsdriver.InstancedQuadDrawer   = (*graphics12)(nil)
+	_ graphicsdriver.MainThreadRunner      = (*graphics12)(nil)
+	_ graphicsdriver.D3DTextureImporter    = (*graphics12)(nil)
+	_ graphicsdriver.ExternalReleasePoller = (*graphics12)(nil)
 )
+
+type extRecord12 struct {
+	resource       *_ID3D12Resource
+	state          _D3D12_RESOURCE_STATES
+	waitFence      *_ID3D12Fence
+	waitFenceValue uint64
+	waitPending    bool
+	waitQueued     bool
+
+	usedInCurrentList bool
+	lastUsedSerial    uint64
+	stamped           bool
+	retireSerial      uint64
+
+	onRelease   func()
+	comReleased bool
+	cbTaken     bool
+}
+
+func (r *extRecord12) releaseCOM() {
+	if r.comReleased {
+		return
+	}
+	r.comReleased = true
+	if r.resource != nil {
+		r.resource.Release()
+		r.resource = nil
+	}
+	if r.waitFence != nil {
+		r.waitFence.Release()
+		r.waitFence = nil
+	}
+}
+
+func (r *extRecord12) takeCallback() func() {
+	if r.cbTaken {
+		return nil
+	}
+	r.cbTaken = true
+	fn := r.onRelease
+	r.onRelease = nil
+	return fn
+}
+
+type extFenceWait12 struct {
+	rec   *extRecord12
+	fence *_ID3D12Fence
+	value uint64
+}
 
 func newGraphics12(useWARP bool, useDebugLayer bool, useDRED bool, featureLevel _D3D_FEATURE_LEVEL) (*graphics12, error) {
 	g := &graphics12{}
@@ -447,6 +514,10 @@ func (g *graphics12) initializeDesktop(useWARP bool, useDebugLayer bool, useDRED
 		return errors.New("directx: DirectX 12 is not supported")
 	}
 
+	if desc, err := adapter.GetDesc1(); err == nil {
+		g.adapterLUID = desc.AdapterLuid
+	}
+
 	d, err := _D3D12CreateDevice(unsafe.Pointer(adapter), featureLevel, &_IID_ID3D12Device, true)
 	if err != nil {
 		return err
@@ -524,6 +595,13 @@ func (g *graphics12) initializeMembers() (ferr error) {
 		g.fences[i] = f
 	}
 
+	// Create dedicated monotonic retirement fence for external shared textures.
+	rf, err := g.device.CreateFence(0, _D3D12_FENCE_FLAG_NONE)
+	if err != nil {
+		return err
+	}
+	g.retireFence = rf
+
 	// Create command list.
 	dcl, err := g.device.CreateCommandList(0, _D3D12_COMMAND_LIST_TYPE_DIRECT, g.drawCommandAllocators[0], nil)
 	if err != nil {
@@ -576,6 +654,11 @@ func (g *graphics12) releaseMembers() {
 		g.drawCommandList = nil
 	}
 
+	if g.retireFence != nil {
+		g.retireFence.Release()
+		g.retireFence = nil
+	}
+
 	for i := range frameCount {
 		if g.fences[i] != nil {
 			g.fences[i].Release()
@@ -626,6 +709,9 @@ func (g *graphics12) Trim() error {
 	if err := g.finishGPUWork(false); err != nil {
 		return err
 	}
+	if err := g.PollExternalReleases(); err != nil {
+		return err
+	}
 
 	for i := range frameCount {
 		g.releaseResources(i)
@@ -671,20 +757,44 @@ func (g *graphics12) Close() error {
 		return nil
 	}
 	g.closed = true
+	g.closedAtomic.Store(true)
 
 	var errs []error
 	if g.drawCommandList != nil && g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
-		if err := g.finishGPUWork(false); err != nil {
+		if g.extWaitSubmitted {
+			// An external producer fence wait was submitted to the command queue. An unsignaled
+			// fence stalls the queue indefinitely without triggering TDR, so bound the Close wait.
+			if g.lost == nil {
+				if err := g.submitDrawCommandList(); err != nil {
+					errs = append(errs, err)
+				}
+			}
+			confirmed, waitErr := g.signalAndWaitTimeout(closeExternalWaitTimeout)
+			if waitErr != nil {
+				errs = append(errs, waitErr)
+			}
+			if !confirmed {
+				// GPU completion could not be confirmed; abandon COM teardown to avoid GPU UAF,
+				// but dispatch all remaining external release callbacks outside any lock.
+				cbs := g.drainExternalResources(false)
+				g.extDispatcher.Dispatch(cbs)
+				return errors.Join(errs...)
+			}
+		} else if err := g.finishGPUWork(false); err != nil {
 			errs = append(errs, err)
 			// GPU work may still be executing; releasing COM resources before the GPU is idle
 			// risks a use-after-free. Release them only if the device is removed or the queue
 			// can still be waited for: the failure latched before Close, or the one just now,
 			// might have been the command list's rather than the wait's.
 			if !g.isDeviceRemoved(err) && g.signalAndWait() != nil {
+				cbs := g.drainExternalResources(false)
+				g.extDispatcher.Dispatch(cbs)
 				return errors.Join(errs...)
 			}
 		}
 	}
+
+	extCallbacks := g.drainExternalResources(true)
 
 	for i := range frameCount {
 		g.releaseResources(i)
@@ -734,6 +844,7 @@ func (g *graphics12) Close() error {
 		g.graphicsInfra.release()
 		g.graphicsInfra = nil
 	}
+	g.extDispatcher.Dispatch(extCallbacks)
 	return errors.Join(errs...)
 }
 
@@ -1371,6 +1482,12 @@ func (g *graphics12) End(mode graphicsdriver.FlushMode) (ferr error) {
 		g.trimReadbackBuffer()
 	}
 
+	if g.lost == nil && len(g.retiredExternal) > 0 {
+		if err := g.PollExternalReleases(); err != nil {
+			return errors.Join(presentErr, err)
+		}
+	}
+
 	return presentErr
 }
 
@@ -1509,17 +1626,94 @@ func (g *graphics12) finishGPUWork(reopen bool) error {
 
 // submitDrawCommandList closes drawCommandList, if it is open, and executes it. A closed list is
 // always executed, even if it recorded no draw or copy: the images already track the states its
-// barriers transition them to. A Close failure latches the device lost.
+// barriers transition them to. For external shared textures, it restores active resources back to
+// COMMON before Close, runs pending CommandQueue::Wait fences before ExecuteCommandLists, and
+// signals the dedicated monotonic retireFence after ExecuteCommandLists. Any failure latches the
+// device lost.
 func (g *graphics12) submitDrawCommandList() error {
 	if !g.drawCommandListOpen {
 		return nil
 	}
+
+	// 1. Before Close(), restore every external texture used in this command list back to COMMON.
+	// Tracking via stable extRecord12 pointers ensures barriers are still recorded even if
+	// image12.Dispose() ran earlier in the same command list.
+	if len(g.activeExtImages) > 0 {
+		var restoreBarriers []_D3D12_RESOURCE_BARRIER_Transition
+		for _, rec := range g.activeExtImages {
+			if rec.state != _D3D12_RESOURCE_STATE_COMMON && rec.resource != nil {
+				restoreBarriers = append(restoreBarriers, _D3D12_RESOURCE_BARRIER_Transition{
+					Type:  _D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+					Flags: _D3D12_RESOURCE_BARRIER_FLAG_NONE,
+					Transition: _D3D12_RESOURCE_TRANSITION_BARRIER{
+						pResource:   rec.resource,
+						Subresource: _D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+						StateBefore: rec.state,
+						StateAfter:  _D3D12_RESOURCE_STATE_COMMON,
+					},
+				})
+				rec.state = _D3D12_RESOURCE_STATE_COMMON
+			}
+		}
+		if len(restoreBarriers) > 0 {
+			g.drawCommandList.ResourceBarrier(restoreBarriers)
+		}
+	}
+
 	g.drawCommandListOpen = false
 	g.needFlushDrawCommandList = false
+
+	// 2. Close the command list.
 	if err := g.drawCommandList.Close(); err != nil {
+		g.clearActiveExtListTracking()
 		return g.loseDevice(err)
 	}
+
+	// 3. Before ExecuteCommandLists, run CommandQueue::Wait for every pending producer fence.
+	// If any Wait fails, skip ExecuteCommandLists and latch device lost.
+	if len(g.pendingExtFenceWaits) > 0 {
+		for _, w := range g.pendingExtFenceWaits {
+			if err := g.commandQueue.Wait(w.fence, w.value); err != nil {
+				g.clearActiveExtListTracking()
+				return g.loseDevice(err)
+			}
+			w.rec.waitPending = false
+			w.rec.waitQueued = false
+			g.extWaitSubmitted = true
+		}
+		clear(g.pendingExtFenceWaits)
+		g.pendingExtFenceWaits = g.pendingExtFenceWaits[:0]
+	}
+
+	// 4. Execute the command list.
 	g.commandQueue.ExecuteCommandLists([]*_ID3D12GraphicsCommandList{g.drawCommandList})
+
+	// 5. Signal dedicated monotonic retireFence whenever external images were used in this list
+	// or any retired external entries are awaiting a serial stamp.
+	hasExtWork := len(g.activeExtImages) > 0 || g.hasUnstampedRetiredExternal()
+	if hasExtWork && g.retireFence != nil {
+		nextSerial := g.retireSerial + 1
+		if err := g.commandQueue.Signal(g.retireFence, nextSerial); err != nil {
+			g.clearActiveExtListTracking()
+			return g.loseDevice(err)
+		}
+		g.retireSerial = nextSerial
+		for _, rec := range g.activeExtImages {
+			rec.usedInCurrentList = false
+			rec.lastUsedSerial = nextSerial
+		}
+		for _, rec := range g.retiredExternal {
+			if !rec.stamped {
+				rec.retireSerial = nextSerial
+				rec.stamped = true
+			}
+		}
+		clear(g.activeExtImages)
+		g.activeExtImages = g.activeExtImages[:0]
+		return nil
+	}
+
+	g.clearActiveExtListTracking()
 	return nil
 }
 
@@ -1924,6 +2118,9 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 	}
 
 	dst := dstImage.(*image12)
+	if dst.external {
+		return errors.New("directx: cannot draw to an external image")
+	}
 	var srcImages [graphics.ShaderSrcImageCount]*image12
 	for i, s := range srcs {
 		if s == nil {
@@ -1932,6 +2129,9 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 		src := s.(*image12)
 		if src == dst {
 			return errors.New("directx: destination and source images must be different")
+		}
+		if src.external && src.ext == nil {
+			return errors.New("directx: external image is already disposed")
 		}
 		srcImages[i] = src
 	}
@@ -1971,6 +2171,9 @@ func (g *graphics12) DrawTriangles(dstImage graphicsdriver.Image, srcs [graphics
 	for _, src := range srcImages {
 		if src == nil {
 			continue
+		}
+		if src.external {
+			g.recordExternalUse(src)
 		}
 		if rb, ok := src.transiteState(_D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); ok {
 			resourceBarriers[numBarriers] = rb
@@ -2069,6 +2272,9 @@ func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.Sha
 	}
 
 	dst := dstImage.(*image12)
+	if dst.external {
+		return errors.New("directx: cannot draw to an external image")
+	}
 	var srcImages [graphics.ShaderSrcImageCount]*image12
 	for i, s := range srcs {
 		if s == nil {
@@ -2077,6 +2283,9 @@ func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.Sha
 		src := s.(*image12)
 		if src == dst {
 			return errors.New("directx: destination and source images must be different")
+		}
+		if src.external && src.ext == nil {
+			return errors.New("directx: external image is already disposed")
 		}
 		srcImages[i] = src
 	}
@@ -2110,6 +2319,9 @@ func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.Sha
 	for _, src := range srcImages {
 		if src == nil {
 			continue
+		}
+		if src.external {
+			g.recordExternalUse(src)
 		}
 		if rb, ok := src.transiteState(_D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE); ok {
 			resourceBarriers[numBarriers] = rb
@@ -2166,4 +2378,325 @@ func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.Sha
 	}
 
 	return nil
+}
+
+func (g *graphics12) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
+	if g.closedAtomic.Load() {
+		return graphicsdriver.D3DExternalInfo{}
+	}
+	return graphicsdriver.D3DExternalInfo{
+		Available:       true,
+		D3DVersion:      12,
+		AdapterLUIDLow:  g.adapterLUID.LowPart,
+		AdapterLUIDHigh: g.adapterLUID.HighPart,
+		DXGIFormats: []uint32{
+			graphicsdriver.DXGIFormatB8G8R8A8UNorm,
+			graphicsdriver.DXGIFormatB8G8R8X8UNorm,
+			graphicsdriver.DXGIFormatR8G8B8A8UNorm,
+		},
+		SupportsFence:         true,
+		SupportsOpaqueSwizzle: true,
+		MaxImageSize:          g.MaxImageSize(),
+	}
+}
+
+func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+	if g.closed {
+		return nil, 0, 0, errors.New("directx: graphics driver is closed")
+	}
+	if g.lost != nil {
+		return nil, 0, 0, g.lost
+	}
+	if g.device == nil || g.retireFence == nil {
+		return nil, 0, 0, errors.New("directx: D3D12 device is not initialized")
+	}
+	if desc.Handle == 0 {
+		return nil, 0, 0, errors.New("directx: D3D shared texture handle must be non-zero")
+	}
+
+	rawRes, err := g.device.OpenSharedHandle(windows.Handle(desc.Handle), &_IID_ID3D12Resource)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	res := (*_ID3D12Resource)(rawRes)
+	var ok bool
+	defer func() {
+		if !ok && res != nil {
+			res.Release()
+		}
+	}()
+
+	resDesc := res.GetDesc()
+	maxSize := uint64(g.MaxImageSize())
+	if resDesc.Dimension != _D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+		return nil, 0, 0, fmt.Errorf("directx: external resource must be TEXTURE2D, got dimension %d", resDesc.Dimension)
+	}
+	if resDesc.Width == 0 || resDesc.Height == 0 || resDesc.Width > maxSize || uint64(resDesc.Height) > maxSize {
+		return nil, 0, 0, fmt.Errorf("directx: external texture dimensions %dx%d out of range [1, %d]", resDesc.Width, resDesc.Height, maxSize)
+	}
+	if resDesc.DepthOrArraySize != 1 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture DepthOrArraySize must be 1, got %d", resDesc.DepthOrArraySize)
+	}
+	if resDesc.SampleDesc.Count != 1 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture must be single-sampled, got SampleDesc.Count=%d", resDesc.SampleDesc.Count)
+	}
+	if resDesc.MipLevels < 1 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture MipLevels must be >= 1, got %d", resDesc.MipLevels)
+	}
+	if resDesc.Flags&_D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE != 0 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture has D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: %w", errors.ErrUnsupported)
+	}
+
+	var swapRB, opaque bool
+	switch resDesc.Format {
+	case _DXGI_FORMAT_B8G8R8A8_UNORM:
+		swapRB = true
+		opaque = desc.Opaque
+	case _DXGI_FORMAT_B8G8R8X8_UNORM:
+		swapRB = true
+		opaque = true
+	case _DXGI_FORMAT_R8G8B8A8_UNORM:
+		opaque = desc.Opaque
+	default:
+		return nil, 0, 0, fmt.Errorf("directx: unsupported external texture DXGI_FORMAT %d: %w", resDesc.Format, errors.ErrUnsupported)
+	}
+
+	var waitFence *_ID3D12Fence
+	if desc.Fence != 0 {
+		rawFence, err := g.device.OpenSharedHandle(windows.Handle(desc.Fence), &_IID_ID3D12Fence)
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		waitFence = (*_ID3D12Fence)(rawFence)
+		defer func() {
+			if !ok && waitFence != nil {
+				waitFence.Release()
+			}
+		}()
+	}
+
+	g.nextExtViewID++
+	viewID := g.nextExtViewID
+
+	rec := &extRecord12{
+		resource:       res,
+		state:          _D3D12_RESOURCE_STATE_COMMON,
+		waitFence:      waitFence,
+		waitFenceValue: desc.FenceValue,
+		waitPending:    waitFence != nil,
+		onRelease:      onRelease,
+	}
+	if g.liveExternal == nil {
+		g.liveExternal = make(map[*extRecord12]struct{})
+	}
+	g.liveExternal[rec] = struct{}{}
+
+	img := &image12{
+		graphics:   g,
+		width:      int(resDesc.Width),
+		height:     int(resDesc.Height),
+		format:     graphicsdriver.PixelFormatRGBA8,
+		external:   true,
+		dxgiFormat: resDesc.Format,
+		opaque:     opaque,
+		swapRB:     swapRB,
+		extViewID:  viewID,
+		texture:    res,
+		resState:   _D3D12_RESOURCE_STATE_COMMON,
+		ext:        rec,
+	}
+	ok = true
+	return img, img.width, img.height, nil
+}
+
+func (g *graphics12) recordExternalUse(img *image12) {
+	rec := img.ext
+	if rec == nil {
+		return
+	}
+	if !rec.usedInCurrentList {
+		rec.usedInCurrentList = true
+		g.activeExtImages = append(g.activeExtImages, rec)
+	}
+	if rec.waitFence != nil && rec.waitPending && !rec.waitQueued {
+		rec.waitQueued = true
+		g.pendingExtFenceWaits = append(g.pendingExtFenceWaits, extFenceWait12{
+			rec:   rec,
+			fence: rec.waitFence,
+			value: rec.waitFenceValue,
+		})
+	}
+}
+
+func (g *graphics12) clearActiveExtListTracking() {
+	for _, rec := range g.activeExtImages {
+		rec.usedInCurrentList = false
+	}
+	clear(g.activeExtImages)
+	g.activeExtImages = g.activeExtImages[:0]
+	for _, w := range g.pendingExtFenceWaits {
+		w.rec.waitQueued = false
+	}
+	clear(g.pendingExtFenceWaits)
+	g.pendingExtFenceWaits = g.pendingExtFenceWaits[:0]
+}
+
+func (g *graphics12) hasUnstampedRetiredExternal() bool {
+	for _, rec := range g.retiredExternal {
+		if !rec.stamped {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *graphics12) invalidateExtResourceSRV(res *_ID3D12Resource) {
+	if res == nil {
+		return
+	}
+	g.pipelineStates.invalidateResourceSRV(res)
+	if g.drawListState.srvValid && slices.Contains(g.drawListState.srvKey.resources[:], res) {
+		g.drawListState.srvValid = false
+		g.drawListState.srvKey = srvTableKey{}
+	}
+}
+
+func (g *graphics12) disposeExternalImage(img *image12) {
+	rec := img.ext
+	if rec == nil {
+		return
+	}
+	img.ext = nil
+	img.texture = nil
+
+	delete(g.liveExternal, rec)
+
+	if rec.usedInCurrentList {
+		// Still referenced by the open command list; submitDrawCommandList will restore COMMON,
+		// execute, signal retireFence, and stamp this entry.
+		rec.stamped = false
+		g.retiredExternal = append(g.retiredExternal, rec)
+		return
+	}
+
+	if rec.lastUsedSerial == 0 {
+		// Never referenced by any command list; release immediately.
+		g.invalidateExtResourceSRV(rec.resource)
+		rec.releaseCOM()
+		g.extDispatcher.DispatchOne(rec.takeCallback())
+		return
+	}
+
+	// Previously submitted and not used in the current open command list.
+	rec.retireSerial = rec.lastUsedSerial
+	rec.stamped = true
+	g.retiredExternal = append(g.retiredExternal, rec)
+}
+
+func (g *graphics12) SubmitWouldWait() bool {
+	// FlushModeIntermediate on Go D3D12 never waits on the next frame slot's fence.
+	return false
+}
+
+func (g *graphics12) PollExternalReleases() error {
+	if g.closed {
+		return nil
+	}
+	if g.lost != nil {
+		return g.lost
+	}
+	if len(g.retiredExternal) == 0 || g.retireFence == nil {
+		return nil
+	}
+
+	completed := g.retireFence.GetCompletedValue()
+	if completed == math.MaxUint64 {
+		return g.loseDevice(_DXGI_ERROR_DEVICE_REMOVED)
+	}
+
+	var cbs []func()
+	keep := 0
+	for _, rec := range g.retiredExternal {
+		if rec.stamped && rec.retireSerial <= completed {
+			g.invalidateExtResourceSRV(rec.resource)
+			rec.releaseCOM()
+			if cb := rec.takeCallback(); cb != nil {
+				cbs = append(cbs, cb)
+			}
+		} else {
+			g.retiredExternal[keep] = rec
+			keep++
+		}
+	}
+	clear(g.retiredExternal[keep:])
+	g.retiredExternal = g.retiredExternal[:keep]
+	g.extDispatcher.Dispatch(cbs)
+	return nil
+}
+
+func (g *graphics12) signalAndWaitTimeout(timeout time.Duration) (confirmedIdleOrRemoved bool, err error) {
+	if g.isDeviceRemoved(nil) {
+		return true, deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+	}
+	g.fenceValues[g.frameIndex]++
+	fv := g.fenceValues[g.frameIndex]
+	if err := g.commandQueue.Signal(g.fences[g.frameIndex], fv); err != nil {
+		return g.isDeviceRemoved(err), err
+	}
+	if completed := g.fences[g.frameIndex].GetCompletedValue(); completed == math.MaxUint64 {
+		return true, deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+	} else if completed >= fv {
+		return true, nil
+	}
+	if err := g.fences[g.frameIndex].SetEventOnCompletion(fv, g.fenceWaitEvent); err != nil {
+		return g.isDeviceRemoved(err), err
+	}
+	timeoutMs := uint32(max(timeout.Milliseconds(), 1))
+	ev, err := windows.WaitForSingleObject(g.fenceWaitEvent, timeoutMs)
+	if err != nil {
+		return g.isDeviceRemoved(err), err
+	}
+	if ev == windows.WAIT_OBJECT_0 {
+		completed := g.fences[g.frameIndex].GetCompletedValue()
+		if completed == math.MaxUint64 || g.isDeviceRemoved(nil) {
+			return true, deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+		}
+		if completed >= fv {
+			return true, nil
+		}
+	}
+	if g.isDeviceRemoved(nil) {
+		return true, deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+	}
+	return false, errors.New("directx: timed out waiting for D3D12 GPU idle on Close")
+}
+
+func (g *graphics12) drainExternalResources(releaseCOM bool) []func() {
+	var cbs []func()
+	for _, rec := range g.retiredExternal {
+		if releaseCOM {
+			g.invalidateExtResourceSRV(rec.resource)
+			rec.releaseCOM()
+		}
+		if cb := rec.takeCallback(); cb != nil {
+			cbs = append(cbs, cb)
+		}
+	}
+	clear(g.retiredExternal)
+	g.retiredExternal = nil
+
+	for rec := range g.liveExternal {
+		if releaseCOM {
+			g.invalidateExtResourceSRV(rec.resource)
+			rec.releaseCOM()
+		}
+		if cb := rec.takeCallback(); cb != nil {
+			cbs = append(cbs, cb)
+		}
+	}
+	clear(g.liveExternal)
+	g.liveExternal = nil
+
+	g.clearActiveExtListTracking()
+	return cbs
 }

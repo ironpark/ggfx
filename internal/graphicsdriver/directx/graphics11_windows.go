@@ -21,6 +21,7 @@ import (
 	"math"
 	"runtime"
 	"slices"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -139,14 +140,107 @@ type graphics11 struct {
 
 	supportsDirectComposition bool
 
-	closed bool
+	// External D3D shared texture support.
+	adapterLUID         _LUID
+	extAvailable        bool
+	supportsFence       bool
+	device1             *_ID3D11Device1
+	device5             *_ID3D11Device5
+	deviceContext4      *_ID3D11DeviceContext4
+	retireFence         *_ID3D11Fence
+	retireEvent         windows.Handle
+	retireSerial        uint64
+	extWaitSubmitted    bool
+	extDeviceRemovedErr error
+	hasPendingExtUse    bool
+	liveExternal        map[*extRecord11]struct{}
+	retiredExternal     []*extRecord11
+	extDispatcher       graphicsdriver.ExternalReleaseDispatcher
+
+	closed       bool
+	closedAtomic atomic.Bool
 }
 
 var (
-	_ graphicsdriver.Graphics            = (*graphics11)(nil)
-	_ graphicsdriver.MainThreadRunner    = (*graphics11)(nil)
-	_ graphicsdriver.InstancedQuadDrawer = (*graphics11)(nil)
+	_ graphicsdriver.Graphics              = (*graphics11)(nil)
+	_ graphicsdriver.MainThreadRunner      = (*graphics11)(nil)
+	_ graphicsdriver.InstancedQuadDrawer   = (*graphics11)(nil)
+	_ graphicsdriver.D3DTextureImporter    = (*graphics11)(nil)
+	_ graphicsdriver.ExternalReleasePoller = (*graphics11)(nil)
 )
+
+// closeExternalWaitTimeout bounds GPU idle waiting in Close when an external producer fence wait
+// was submitted (an unsignaled fence stalls the queue indefinitely without triggering TDR).
+var closeExternalWaitTimeout = 2 * time.Second
+
+type extEventQuery11 struct {
+	query     *_ID3D11Query
+	refs      int
+	completed bool
+}
+
+func (q *extEventQuery11) releaseRef() {
+	if q == nil {
+		return
+	}
+	q.refs--
+	if q.refs <= 0 && q.query != nil {
+		q.query.Release()
+		q.query = nil
+	}
+}
+
+type extRecord11 struct {
+	texture        *_ID3D11Texture2D
+	srv            *_ID3D11ShaderResourceView
+	waitFence      *_ID3D11Fence
+	waitFenceValue uint64
+	waitPending    bool
+
+	everUsed       bool
+	usedSinceFlush bool
+	lastUsedSerial uint64
+	stamped        bool
+	retireSerial   uint64
+	eventQuery     *extEventQuery11
+
+	onRelease   func()
+	comReleased bool
+	cbTaken     bool
+}
+
+func (r *extRecord11) releaseCOM() {
+	if r.comReleased {
+		return
+	}
+	r.comReleased = true
+	if r.eventQuery != nil {
+		r.eventQuery.releaseRef()
+		r.eventQuery = nil
+	}
+	if r.srv != nil {
+		r.srv.Release()
+		r.srv = nil
+	}
+	if r.texture != nil {
+		r.texture.Release()
+		r.texture = nil
+	}
+	if r.waitFence != nil {
+		r.waitFence.Release()
+		r.waitFence = nil
+	}
+}
+
+func (r *extRecord11) takeCallback() func() {
+	if r.cbTaken {
+		return nil
+	}
+	r.cbTaken = true
+	fn := r.onRelease
+	r.onRelease = nil
+	return fn
+}
 
 // drawState11 is the pipeline state the last draw bound, so that a draw sets only what changed, as
 // the Metal driver's rceState does. The device context holds a reference to each bound object, so a
@@ -249,6 +343,45 @@ func newGraphics11(useWARP bool, useDebugLayer bool) (gr11 *graphics11, ferr err
 		return nil, err
 	}
 	defer dxgiAdapter.Release()
+
+	if desc, err := dxgiAdapter.GetDesc(); err == nil {
+		g.adapterLUID = desc.AdapterLuid
+	}
+
+	if d1, err := g.device.QueryInterface(&_IID_ID3D11Device1); err == nil && d1 != nil {
+		g.device1 = (*_ID3D11Device1)(d1)
+		g.extAvailable = true
+	}
+	if d5, err := g.device.QueryInterface(&_IID_ID3D11Device5); err == nil && d5 != nil {
+		dev5 := (*_ID3D11Device5)(d5)
+		if ctx4Raw, err := g.deviceContext.QueryInterface(&_IID_ID3D11DeviceContext4); err == nil && ctx4Raw != nil {
+			ctx4 := (*_ID3D11DeviceContext4)(ctx4Raw)
+			if rf, err := dev5.CreateFence(0, _D3D11_FENCE_FLAG_NONE); err == nil && rf != nil {
+				ev, evErr := windows.CreateEventEx(nil, nil, 0, windows.EVENT_MODIFY_STATE|windows.SYNCHRONIZE)
+				if evErr == nil {
+					g.device5 = dev5
+					g.deviceContext4 = ctx4
+					g.retireFence = rf
+					g.retireEvent = ev
+					g.supportsFence = true
+				} else {
+					rf.Release()
+					ctx4.Release()
+					dev5.Release()
+				}
+			} else {
+				ctx4.Release()
+				dev5.Release()
+			}
+		} else {
+			dev5.Release()
+		}
+	}
+	defer func() {
+		if ferr != nil {
+			g.releaseExternalDeviceInterfaces()
+		}
+	}()
 
 	df, err := dxgiAdapter.GetParent(&_IID_IDXGIFactory)
 	if err != nil {
@@ -370,6 +503,9 @@ func (g *graphics11) Trim() error {
 	if err := g.waitForGPUIdle(); err != nil {
 		return err
 	}
+	if err := g.retireAllStampedExternal(); err != nil {
+		return err
+	}
 	if g.deviceContext != nil {
 		// Unbind dynamic buffers and pipeline state before releasing them so the immediate context
 		// drops its internal COM references, then restore the fixed triangle-list topology.
@@ -417,6 +553,24 @@ func (g *graphics11) Close() error {
 		return nil
 	}
 	g.closed = true
+	g.closedAtomic.Store(true)
+
+	var errs []error
+	hasExternal := len(g.liveExternal) > 0 || len(g.retiredExternal) > 0 || g.extWaitSubmitted
+	if hasExternal && g.device != nil && g.deviceContext != nil {
+		confirmed, waitErr := g.waitForExternalIdleBounded(closeExternalWaitTimeout)
+		if waitErr != nil {
+			errs = append(errs, waitErr)
+		}
+		if !confirmed {
+			// GPU completion could not be confirmed (e.g. an unsignaled producer fence timed out
+			// without device removal). Abandon COM references rather than risking GPU UAF, but
+			// deliver remaining onRelease callbacks outside any lock.
+			cbs := g.drainExternalResources(false)
+			g.extDispatcher.Dispatch(cbs)
+			return errors.Join(errs...)
+		}
+	}
 
 	for _, s := range slices.Clone(g.surfaces) {
 		s.Dispose()
@@ -430,6 +584,9 @@ func (g *graphics11) Close() error {
 		g.deviceContext.Flush()
 	}
 	g.state = drawState11{}
+
+	extCallbacks := g.drainExternalResources(true)
+	g.releaseExternalDeviceInterfaces()
 
 	if g.vertexBuffer != nil {
 		g.vertexBuffer.Release()
@@ -522,7 +679,8 @@ func (g *graphics11) Close() error {
 		g.graphicsInfra.release()
 		g.graphicsInfra = nil
 	}
-	return nil
+	g.extDispatcher.Dispatch(extCallbacks)
+	return errors.Join(errs...)
 }
 
 func (g *graphics11) ColorSpace() color.ColorSpace {
@@ -603,6 +761,12 @@ func (g *graphics11) SetMainThreadRunner(f func(func())) {
 func (g *graphics11) End(mode graphicsdriver.FlushMode) (ferr error) {
 	if mode != graphicsdriver.FlushModeIntermediate {
 		g.trimStagingTexture()
+	}
+	if err := g.flushExternalRetirement(); err != nil {
+		return err
+	}
+	if err := g.PollExternalReleases(); err != nil {
+		return err
 	}
 	if mode != graphicsdriver.FlushModePresent {
 		return nil
@@ -821,12 +985,16 @@ func (g *graphics11) SetQuadInstances(quads []graphics.QuadInstance) error {
 }
 
 func (g *graphics11) createStagingTexture(w, h int) (*_ID3D11Texture2D, error) {
+	return g.createStagingTextureWithFormat(w, h, _DXGI_FORMAT_R8G8B8A8_UNORM)
+}
+
+func (g *graphics11) createStagingTextureWithFormat(w, h int, format _DXGI_FORMAT) (*_ID3D11Texture2D, error) {
 	return g.device.CreateTexture2D(&_D3D11_TEXTURE2D_DESC{
 		Width:     uint32(w),
 		Height:    uint32(h),
 		MipLevels: 1,
 		ArraySize: 1,
-		Format:    _DXGI_FORMAT_R8G8B8A8_UNORM,
+		Format:    format,
 		SampleDesc: _DXGI_SAMPLE_DESC{
 			Count:   1,
 			Quality: 0,
@@ -1086,6 +1254,9 @@ func (g *graphics11) prepareDraw(
 	uniforms []uint32,
 	versions graphicsdriver.UniformVersions,
 ) error {
+	if dst.external {
+		return errors.New("directx: cannot draw to an external image")
+	}
 	if dst.surface != nil {
 		if err := g.beginSurfaceDraw(dst.surface); err != nil {
 			return err
@@ -1098,6 +1269,9 @@ func (g *graphics11) prepareDraw(
 			continue
 		}
 		img := src.(*image11)
+		if img.external && img.ext == nil {
+			return errors.New("directx: external image is already disposed")
+		}
 		srcs[i] = img
 		srv, err := img.getShaderResourceView()
 		if err != nil {
@@ -1248,6 +1422,14 @@ func (g *graphics11) prepareDraw(
 	if userCB != nil {
 		if err := g.uploadConstantBuffer(userCB, uniforms[graphics.PreservedUniformDwordCount:], versions.User, &shader.userVersion); err != nil {
 			return err
+		}
+	}
+
+	for _, src := range srcs {
+		if src != nil && src.external {
+			if err := g.prepareExternalUse(src); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1549,4 +1731,559 @@ func (g *graphics11) clearDepthRegion(dst *image11, depth float32, region image.
 	// Pipeline state was modified behind DrawTriangles; reset cached bindings.
 	g.state = drawState11{}
 	return nil
+}
+
+func (g *graphics11) releaseExternalDeviceInterfaces() {
+	if g.retireFence != nil {
+		g.retireFence.Release()
+		g.retireFence = nil
+	}
+	if g.retireEvent != 0 {
+		_ = windows.CloseHandle(g.retireEvent)
+		g.retireEvent = 0
+	}
+	if g.deviceContext4 != nil {
+		g.deviceContext4.Release()
+		g.deviceContext4 = nil
+	}
+	if g.device5 != nil {
+		g.device5.Release()
+		g.device5 = nil
+	}
+	if g.device1 != nil {
+		g.device1.Release()
+		g.device1 = nil
+	}
+}
+
+func (g *graphics11) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
+	if g.closedAtomic.Load() || !g.extAvailable {
+		return graphicsdriver.D3DExternalInfo{}
+	}
+	return graphicsdriver.D3DExternalInfo{
+		Available:       true,
+		D3DVersion:      11,
+		AdapterLUIDLow:  g.adapterLUID.LowPart,
+		AdapterLUIDHigh: g.adapterLUID.HighPart,
+		DXGIFormats: []uint32{
+			graphicsdriver.DXGIFormatB8G8R8A8UNorm,
+			graphicsdriver.DXGIFormatB8G8R8X8UNorm,
+			graphicsdriver.DXGIFormatR8G8B8A8UNorm,
+		},
+		SupportsFence:         g.supportsFence,
+		SupportsOpaqueSwizzle: false,
+		MaxImageSize:          g.MaxImageSize(),
+	}
+}
+
+func (g *graphics11) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+	if g.closed {
+		return nil, 0, 0, errors.New("directx: graphics driver is closed")
+	}
+	if g.extDeviceRemovedErr != nil {
+		return nil, 0, 0, g.extDeviceRemovedErr
+	}
+	if g.device1 == nil {
+		return nil, 0, 0, fmt.Errorf("directx: ID3D11Device1 is unavailable for shared NT texture import: %w", errors.ErrUnsupported)
+	}
+	if desc.Handle == 0 {
+		return nil, 0, 0, errors.New("directx: D3D shared texture handle must be non-zero")
+	}
+	if desc.Fence != 0 && (!g.supportsFence || g.device5 == nil || g.deviceContext4 == nil) {
+		return nil, 0, 0, fmt.Errorf("directx: D3D11 shared fence synchronization requires ID3D11Device5 and ID3D11DeviceContext4: %w", errors.ErrUnsupported)
+	}
+
+	rawTex, err := g.device1.OpenSharedResource1(windows.Handle(desc.Handle), &_IID_ID3D11Texture2D)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	tex := (*_ID3D11Texture2D)(rawTex)
+	var ok bool
+	defer func() {
+		if !ok && tex != nil {
+			tex.Release()
+		}
+	}()
+
+	texDesc := tex.GetDesc()
+	maxSize := uint32(g.MaxImageSize())
+	if texDesc.Width == 0 || texDesc.Height == 0 || texDesc.Width > maxSize || texDesc.Height > maxSize {
+		return nil, 0, 0, fmt.Errorf("directx: external texture dimensions %dx%d out of range [1, %d]", texDesc.Width, texDesc.Height, maxSize)
+	}
+	if texDesc.ArraySize != 1 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture ArraySize must be 1, got %d", texDesc.ArraySize)
+	}
+	if texDesc.SampleDesc.Count != 1 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture must be single-sampled, got SampleDesc.Count=%d", texDesc.SampleDesc.Count)
+	}
+	if texDesc.MipLevels < 1 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture MipLevels must be >= 1, got %d", texDesc.MipLevels)
+	}
+	if texDesc.BindFlags&uint32(_D3D11_BIND_SHADER_RESOURCE) == 0 {
+		return nil, 0, 0, fmt.Errorf("directx: external texture must have D3D11_BIND_SHADER_RESOURCE: %w", errors.ErrUnsupported)
+	}
+	if texDesc.MiscFlags&uint32(_D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0 {
+		return nil, 0, 0, fmt.Errorf("directx: keyed-mutex shared textures are not supported; create with D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE and synchronize with a shared fence: %w", errors.ErrUnsupported)
+	}
+
+	var swapRB, forceOpaque bool
+	switch texDesc.Format {
+	case _DXGI_FORMAT_B8G8R8X8_UNORM:
+		swapRB = true
+		forceOpaque = true
+	case _DXGI_FORMAT_B8G8R8A8_UNORM:
+		if desc.Opaque {
+			return nil, 0, 0, fmt.Errorf("directx: D3D11 does not support Opaque swizzle for B8G8R8A8_UNORM; use B8G8R8X8_UNORM or D3D12: %w", errors.ErrUnsupported)
+		}
+		swapRB = true
+	case _DXGI_FORMAT_R8G8B8A8_UNORM:
+		if desc.Opaque {
+			return nil, 0, 0, fmt.Errorf("directx: D3D11 does not support Opaque swizzle for R8G8B8A8_UNORM; use B8G8R8X8_UNORM or D3D12: %w", errors.ErrUnsupported)
+		}
+	default:
+		return nil, 0, 0, fmt.Errorf("directx: unsupported external texture DXGI_FORMAT %d: %w", texDesc.Format, errors.ErrUnsupported)
+	}
+
+	srvDesc := _D3D11_SHADER_RESOURCE_VIEW_DESC{
+		Format:        texDesc.Format,
+		ViewDimension: _D3D11_SRV_DIMENSION_TEXTURE2D,
+		Texture2D: _D3D11_TEX2D_SRV{
+			MostDetailedMip: 0,
+			MipLevels:       1,
+		},
+	}
+	srv, err := g.device.CreateShaderResourceView(unsafe.Pointer(tex), &srvDesc)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	defer func() {
+		if !ok && srv != nil {
+			srv.Release()
+		}
+	}()
+
+	var waitFence *_ID3D11Fence
+	if desc.Fence != 0 {
+		waitFence, err = g.device5.OpenSharedFence(windows.Handle(desc.Fence))
+		if err != nil {
+			return nil, 0, 0, err
+		}
+		defer func() {
+			if !ok && waitFence != nil {
+				waitFence.Release()
+			}
+		}()
+	}
+
+	rec := &extRecord11{
+		texture:        tex,
+		srv:            srv,
+		waitFence:      waitFence,
+		waitFenceValue: desc.FenceValue,
+		waitPending:    waitFence != nil,
+		onRelease:      onRelease,
+	}
+	if g.liveExternal == nil {
+		g.liveExternal = make(map[*extRecord11]struct{})
+	}
+	g.liveExternal[rec] = struct{}{}
+
+	img := &image11{
+		graphics:           g,
+		width:              int(texDesc.Width),
+		height:             int(texDesc.Height),
+		external:           true,
+		dxgiFormat:         texDesc.Format,
+		swapRB:             swapRB,
+		forceOpaque:        forceOpaque,
+		texture:            tex,
+		shaderResourceView: srv,
+		ext:                rec,
+	}
+	ok = true
+	return img, img.width, img.height, nil
+}
+
+func (g *graphics11) prepareExternalUse(img *image11) error {
+	if !img.external || img.ext == nil {
+		return nil
+	}
+	if g.extDeviceRemovedErr != nil {
+		return g.extDeviceRemovedErr
+	}
+	rec := img.ext
+	if rec.waitFence != nil && rec.waitPending {
+		if g.deviceContext4 == nil {
+			return fmt.Errorf("directx: ID3D11DeviceContext4 unavailable for fence wait: %w", errors.ErrUnsupported)
+		}
+		if err := g.deviceContext4.Wait(rec.waitFence, rec.waitFenceValue); err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				g.extDeviceRemovedErr = reason
+				return reason
+			}
+			return err
+		}
+		rec.waitPending = false
+		g.extWaitSubmitted = true
+	}
+	rec.everUsed = true
+	rec.usedSinceFlush = true
+	g.hasPendingExtUse = true
+	return nil
+}
+
+func (g *graphics11) checkDeviceRemovedReason(err error) error {
+	if g.device != nil {
+		if reason := g.device.GetDeviceRemovedReason(); reason != nil {
+			return deviceLostError{err: fmt.Errorf("%w (device removed reason: %w)", err, reason)}
+		}
+	}
+	if errors.Is(err, _DXGI_ERROR_DEVICE_REMOVED) || errors.Is(err, _DXGI_ERROR_DEVICE_HUNG) || errors.Is(err, _DXGI_ERROR_DEVICE_RESET) {
+		return deviceLostError{err: err}
+	}
+	return nil
+}
+
+func (g *graphics11) disposeExternalImage(img *image11) {
+	rec := img.ext
+	if rec == nil {
+		return
+	}
+	img.ext = nil
+	img.texture = nil
+	img.shaderResourceView = nil
+
+	// Unbind SRV slots with a full-length nil array (passing nil slice sends NumViews=0!)
+	// so the immediate context drops its internal COM reference to the external SRV/texture.
+	if g.deviceContext != nil && rec.srv != nil {
+		if !g.state.bound || slices.Contains(g.state.srvs[:], rec.srv) {
+			var nilSRVs [graphics.ShaderSrcImageCount]*_ID3D11ShaderResourceView
+			g.deviceContext.PSSetShaderResources(0, nilSRVs[:])
+			g.state = drawState11{}
+		}
+	}
+
+	delete(g.liveExternal, rec)
+
+	if !rec.everUsed {
+		rec.releaseCOM()
+		g.extDispatcher.DispatchOne(rec.takeCallback())
+		return
+	}
+
+	if g.supportsFence && !rec.usedSinceFlush && rec.lastUsedSerial > 0 {
+		rec.retireSerial = rec.lastUsedSerial
+		rec.stamped = true
+	}
+	g.retiredExternal = append(g.retiredExternal, rec)
+}
+
+func (g *graphics11) hasUnstampedRetiredExternal() bool {
+	for _, rec := range g.retiredExternal {
+		if !rec.stamped {
+			return true
+		}
+	}
+	return false
+}
+
+func (g *graphics11) flushExternalRetirement() error {
+	if g.closed || g.deviceContext == nil {
+		return nil
+	}
+	hasUnstamped := g.hasUnstampedRetiredExternal()
+	if !g.hasPendingExtUse && !hasUnstamped {
+		return nil
+	}
+	if g.extDeviceRemovedErr != nil {
+		return g.extDeviceRemovedErr
+	}
+
+	if g.supportsFence && g.deviceContext4 != nil && g.retireFence != nil {
+		nextSerial := g.retireSerial + 1
+		if err := g.deviceContext4.Signal(g.retireFence, nextSerial); err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				g.extDeviceRemovedErr = reason
+				return reason
+			}
+			return err
+		}
+		g.deviceContext.Flush()
+		g.retireSerial = nextSerial
+		for rec := range g.liveExternal {
+			if rec.usedSinceFlush {
+				rec.usedSinceFlush = false
+				rec.lastUsedSerial = nextSerial
+			}
+		}
+		for _, rec := range g.retiredExternal {
+			if !rec.stamped {
+				rec.retireSerial = nextSerial
+				rec.stamped = true
+				rec.usedSinceFlush = false
+			}
+		}
+		g.hasPendingExtUse = false
+		return nil
+	}
+
+	// Fallback path when ID3D11Device5 / ID3D11DeviceContext4 is unavailable: D3D11_QUERY_EVENT.
+	if hasUnstamped {
+		q, err := g.device.CreateQuery(&_D3D11_QUERY_DESC{Query: _D3D11_QUERY_EVENT})
+		if err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				g.extDeviceRemovedErr = reason
+				return reason
+			}
+			return err
+		}
+		g.deviceContext.End(unsafe.Pointer(q))
+		g.deviceContext.Flush()
+		eq := &extEventQuery11{query: q}
+		for _, rec := range g.retiredExternal {
+			if !rec.stamped {
+				eq.refs++
+				rec.eventQuery = eq
+				rec.stamped = true
+				rec.usedSinceFlush = false
+			}
+		}
+	} else {
+		g.deviceContext.Flush()
+	}
+	for rec := range g.liveExternal {
+		rec.usedSinceFlush = false
+	}
+	g.hasPendingExtUse = false
+	return nil
+}
+
+func (g *graphics11) SubmitWouldWait() bool {
+	return false
+}
+
+func (g *graphics11) PollExternalReleases() error {
+	if g.closed {
+		return nil
+	}
+	if g.extDeviceRemovedErr != nil {
+		return g.extDeviceRemovedErr
+	}
+	if len(g.retiredExternal) == 0 {
+		return nil
+	}
+
+	var cbs []func()
+	if g.supportsFence && g.retireFence != nil {
+		completed := g.retireFence.GetCompletedValue()
+		if completed == math.MaxUint64 {
+			err := g.checkDeviceRemovedReason(_DXGI_ERROR_DEVICE_REMOVED)
+			if err == nil {
+				err = deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+			}
+			g.extDeviceRemovedErr = err
+			return err
+		}
+		keep := 0
+		for _, rec := range g.retiredExternal {
+			if rec.stamped && rec.retireSerial <= completed {
+				rec.releaseCOM()
+				if cb := rec.takeCallback(); cb != nil {
+					cbs = append(cbs, cb)
+				}
+			} else {
+				g.retiredExternal[keep] = rec
+				keep++
+			}
+		}
+		clear(g.retiredExternal[keep:])
+		g.retiredExternal = g.retiredExternal[:keep]
+		g.extDispatcher.Dispatch(cbs)
+		return nil
+	}
+
+	// Event query fallback polling (non-blocking with D3D11_ASYNC_GETDATA_DONOTFLUSH).
+	checked := make(map[*extEventQuery11]struct{})
+	keep := 0
+	var pollErr error
+	for _, rec := range g.retiredExternal {
+		if rec.stamped && rec.eventQuery != nil {
+			eq := rec.eventQuery
+			if !eq.completed && pollErr == nil {
+				if _, seen := checked[eq]; !seen {
+					checked[eq] = struct{}{}
+					var done uint32
+					ready, err := g.deviceContext.GetData(unsafe.Pointer(eq.query), unsafe.Pointer(&done), uint32(unsafe.Sizeof(done)), _D3D11_ASYNC_GETDATA_DONOTFLUSH)
+					if err != nil {
+						if reason := g.checkDeviceRemovedReason(err); reason != nil {
+							g.extDeviceRemovedErr = reason
+							pollErr = reason
+						} else {
+							pollErr = err
+						}
+					} else if ready && done != 0 {
+						eq.completed = true
+					}
+				}
+			}
+			if eq.completed {
+				rec.releaseCOM()
+				if cb := rec.takeCallback(); cb != nil {
+					cbs = append(cbs, cb)
+				}
+				continue
+			}
+		}
+		g.retiredExternal[keep] = rec
+		keep++
+	}
+	clear(g.retiredExternal[keep:])
+	g.retiredExternal = g.retiredExternal[:keep]
+	g.extDispatcher.Dispatch(cbs)
+	return pollErr
+}
+
+// retireAllStampedExternal releases all stamped retired external images once GPU idle is confirmed
+// (e.g. after Trim's waitForGPUIdle).
+func (g *graphics11) retireAllStampedExternal() error {
+	if len(g.retiredExternal) == 0 {
+		return nil
+	}
+	var cbs []func()
+	keep := 0
+	for _, rec := range g.retiredExternal {
+		if rec.stamped {
+			rec.releaseCOM()
+			if cb := rec.takeCallback(); cb != nil {
+				cbs = append(cbs, cb)
+			}
+		} else {
+			g.retiredExternal[keep] = rec
+			keep++
+		}
+	}
+	clear(g.retiredExternal[keep:])
+	g.retiredExternal = g.retiredExternal[:keep]
+	g.extDispatcher.Dispatch(cbs)
+	return nil
+}
+
+func (g *graphics11) waitForExternalIdleBounded(timeout time.Duration) (bool, error) {
+	if g.device == nil || g.deviceContext == nil {
+		return true, nil
+	}
+	if reason := g.device.GetDeviceRemovedReason(); reason != nil {
+		return true, deviceLostError{err: reason}
+	}
+
+	if g.supportsFence && g.deviceContext4 != nil && g.retireFence != nil && g.retireEvent != 0 {
+		target := g.retireSerial + 1
+		if err := g.deviceContext4.Signal(g.retireFence, target); err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				return true, reason
+			}
+			return false, err
+		}
+		g.deviceContext.Flush()
+		g.retireSerial = target
+
+		if completed := g.retireFence.GetCompletedValue(); completed == math.MaxUint64 {
+			return true, deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+		} else if completed >= target {
+			return true, nil
+		}
+
+		if err := g.retireFence.SetEventOnCompletion(target, g.retireEvent); err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				return true, reason
+			}
+			return false, err
+		}
+		timeoutMs := uint32(max(timeout.Milliseconds(), 1))
+		ev, err := windows.WaitForSingleObject(g.retireEvent, timeoutMs)
+		if err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				return true, reason
+			}
+			return false, err
+		}
+		if ev == windows.WAIT_OBJECT_0 {
+			completed := g.retireFence.GetCompletedValue()
+			if completed == math.MaxUint64 {
+				return true, deviceLostError{err: _DXGI_ERROR_DEVICE_REMOVED}
+			}
+			if completed >= target {
+				return true, nil
+			}
+		}
+		if reason := g.device.GetDeviceRemovedReason(); reason != nil {
+			return true, deviceLostError{err: reason}
+		}
+		return false, errors.New("directx: timed out waiting for D3D11 GPU idle on Close")
+	}
+
+	q, err := g.device.CreateQuery(&_D3D11_QUERY_DESC{Query: _D3D11_QUERY_EVENT})
+	if err != nil {
+		if reason := g.checkDeviceRemovedReason(err); reason != nil {
+			return true, reason
+		}
+		return false, err
+	}
+	defer q.Release()
+
+	g.deviceContext.End(unsafe.Pointer(q))
+	g.deviceContext.Flush()
+
+	deadline := time.Now().Add(timeout)
+	var done uint32
+	for spin := 0; ; spin++ {
+		ready, err := g.deviceContext.GetData(unsafe.Pointer(q), unsafe.Pointer(&done), uint32(unsafe.Sizeof(done)), _D3D11_ASYNC_GETDATA_DONOTFLUSH)
+		if err != nil {
+			if reason := g.checkDeviceRemovedReason(err); reason != nil {
+				return true, reason
+			}
+			return false, err
+		}
+		if ready && done != 0 {
+			return true, nil
+		}
+		if reason := g.device.GetDeviceRemovedReason(); reason != nil {
+			return true, deviceLostError{err: reason}
+		}
+		if time.Now().After(deadline) {
+			return false, errors.New("directx: timed out waiting for D3D11 GPU idle on Close")
+		}
+		if spin < 8 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
+func (g *graphics11) drainExternalResources(releaseCOM bool) []func() {
+	var cbs []func()
+	for _, rec := range g.retiredExternal {
+		if releaseCOM {
+			rec.releaseCOM()
+		}
+		if cb := rec.takeCallback(); cb != nil {
+			cbs = append(cbs, cb)
+		}
+	}
+	clear(g.retiredExternal)
+	g.retiredExternal = nil
+
+	for rec := range g.liveExternal {
+		if releaseCOM {
+			rec.releaseCOM()
+		}
+		if cb := rec.takeCallback(); cb != nil {
+			cbs = append(cbs, cb)
+		}
+	}
+	clear(g.liveExternal)
+	g.liveExternal = nil
+	g.hasPendingExtUse = false
+	return cbs
 }
