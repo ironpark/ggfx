@@ -788,45 +788,8 @@ func (d mtlDevice) newRenderPipelineState(desc *mtlRenderPipelineDescriptor) (mt
 		merr  *mtlError
 	)
 	withAutoreleasePool(func() {
-		rpd := objc.ID(msgSend(objc.ID(classMTLRenderPipelineDescriptor), selNew))
+		rpd := desc.new()
 		defer release(rpd)
-		msgSend(rpd, selSetVertexFunction, uintptr(desc.vertexFunction.id))
-		msgSend(rpd, selSetFragmentFunction, uintptr(desc.fragmentFunction.id))
-
-		if len(desc.attributes) > 0 || len(desc.layouts) > 0 {
-			vd := objc.ID(msgSend(objc.ID(classMTLVertexDescriptor), selNew))
-			defer release(vd)
-			attributes := objc.ID(msgSend(vd, selAttributes))
-			for _, a := range desc.attributes {
-				attribute := objc.ID(msgSend(attributes, selObjectAtIndexedSubscript, uintptr(a.index)))
-				msgSend(attribute, selSetFormat, uintptr(a.format))
-				msgSend(attribute, selSetOffset, a.offset)
-				msgSend(attribute, selSetBufferIndex, a.bufferIndex)
-			}
-			layouts := objc.ID(msgSend(vd, selLayouts))
-			for _, l := range desc.layouts {
-				layout := objc.ID(msgSend(layouts, selObjectAtIndexedSubscript, l.bufferIndex))
-				msgSend(layout, selSetStride, l.stride)
-				msgSend(layout, selSetStepFunction, uintptr(l.stepFunction))
-				msgSend(layout, selSetStepRate, l.stepRate)
-			}
-			msgSend(rpd, selSetVertexDescriptor, uintptr(vd))
-		}
-
-		c := &desc.colorAttachment
-		color := objc.ID(msgSend(objc.ID(msgSend(rpd, selColorAttachments)), selObjectAtIndexedSubscript, 0))
-		msgSend(color, selSetPixelFormat, uintptr(c.pixelFormat))
-		msgSend(color, selSetBlendingEnabled, boolArg(c.blendingEnabled))
-		msgSend(color, selSetSourceRGBBlendFactor, uintptr(c.sourceRGBBlendFactor))
-		msgSend(color, selSetDestinationRGBBlendFactor, uintptr(c.destinationRGBBlendFactor))
-		msgSend(color, selSetRgbBlendOperation, uintptr(c.rgbBlendOperation))
-		msgSend(color, selSetSourceAlphaBlendFactor, uintptr(c.sourceAlphaBlendFactor))
-		msgSend(color, selSetDestinationAlphaBlendFactor, uintptr(c.destinationAlphaBlendFactor))
-		msgSend(color, selSetAlphaBlendOperation, uintptr(c.alphaBlendOperation))
-		msgSend(color, selSetWriteMask, uintptr(c.writeMask))
-		msgSend(rpd, selSetDepthAttachmentPixelFormat, uintptr(desc.depthAttachmentPixelFormat))
-		msgSend(rpd, selSetStencilAttachmentPixelFormat, uintptr(desc.stencilAttachmentPixelFormat))
-
 		var nsErr objc.ID
 		id := objc.ID(msgSend(d.id, selNewRenderPipelineState, uintptr(rpd), uintptr(unsafe.Pointer(&nsErr))))
 		if id == 0 {
@@ -838,6 +801,48 @@ func (d mtlDevice) newRenderPipelineState(desc *mtlRenderPipelineDescriptor) (mt
 		state = mtlRenderPipelineState{id}
 	})
 	return state, merr
+}
+
+// new returns a new MTLRenderPipelineDescriptor with the values of desc, which the caller releases.
+func (desc *mtlRenderPipelineDescriptor) new() objc.ID {
+	rpd := objc.ID(msgSend(objc.ID(classMTLRenderPipelineDescriptor), selNew))
+	msgSend(rpd, selSetVertexFunction, uintptr(desc.vertexFunction.id))
+	msgSend(rpd, selSetFragmentFunction, uintptr(desc.fragmentFunction.id))
+
+	if len(desc.attributes) > 0 || len(desc.layouts) > 0 {
+		vd := objc.ID(msgSend(objc.ID(classMTLVertexDescriptor), selNew))
+		defer release(vd)
+		attributes := objc.ID(msgSend(vd, selAttributes))
+		for _, a := range desc.attributes {
+			attribute := objc.ID(msgSend(attributes, selObjectAtIndexedSubscript, uintptr(a.index)))
+			msgSend(attribute, selSetFormat, uintptr(a.format))
+			msgSend(attribute, selSetOffset, a.offset)
+			msgSend(attribute, selSetBufferIndex, a.bufferIndex)
+		}
+		layouts := objc.ID(msgSend(vd, selLayouts))
+		for _, l := range desc.layouts {
+			layout := objc.ID(msgSend(layouts, selObjectAtIndexedSubscript, l.bufferIndex))
+			msgSend(layout, selSetStride, l.stride)
+			msgSend(layout, selSetStepFunction, uintptr(l.stepFunction))
+			msgSend(layout, selSetStepRate, l.stepRate)
+		}
+		msgSend(rpd, selSetVertexDescriptor, uintptr(vd))
+	}
+
+	c := &desc.colorAttachment
+	color := objc.ID(msgSend(objc.ID(msgSend(rpd, selColorAttachments)), selObjectAtIndexedSubscript, 0))
+	msgSend(color, selSetPixelFormat, uintptr(c.pixelFormat))
+	msgSend(color, selSetBlendingEnabled, boolArg(c.blendingEnabled))
+	msgSend(color, selSetSourceRGBBlendFactor, uintptr(c.sourceRGBBlendFactor))
+	msgSend(color, selSetDestinationRGBBlendFactor, uintptr(c.destinationRGBBlendFactor))
+	msgSend(color, selSetRgbBlendOperation, uintptr(c.rgbBlendOperation))
+	msgSend(color, selSetSourceAlphaBlendFactor, uintptr(c.sourceAlphaBlendFactor))
+	msgSend(color, selSetDestinationAlphaBlendFactor, uintptr(c.destinationAlphaBlendFactor))
+	msgSend(color, selSetAlphaBlendOperation, uintptr(c.alphaBlendOperation))
+	msgSend(color, selSetWriteMask, uintptr(c.writeMask))
+	msgSend(rpd, selSetDepthAttachmentPixelFormat, uintptr(desc.depthAttachmentPixelFormat))
+	msgSend(rpd, selSetStencilAttachmentPixelFormat, uintptr(desc.stencilAttachmentPixelFormat))
+	return rpd
 }
 
 // mtlStencilDescriptor is the stencil test of one face. Every field is set as it is: the zero value never
