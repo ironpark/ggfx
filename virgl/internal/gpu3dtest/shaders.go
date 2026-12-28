@@ -16,11 +16,18 @@ package gpu3dtest
 
 import (
 	"fmt"
+	"sync"
+
+	"github.com/gogpu/naga/backend"
+	"github.com/gogpu/naga/ir"
+	"github.com/gogpu/naga/spirv"
+	"github.com/gogpu/naga/valid"
+	"github.com/gogpu/naga/wgsl"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
-// Entry points of each shader of the suite, in both languages. The Metal Shading Language reserves the name
+// Entry points of each shader of the suite, in each language. The Metal Shading Language reserves the name
 // main, so no shader uses it.
 const (
 	vertexEntry   = "vs_main"
@@ -31,7 +38,10 @@ const (
 // slot 0 and an RGB color at slot 1, and each fragment shader gets the color and the position of its pixel.
 // A shader follows the bindings that the decoder gives its own shaders: the constants of the vertex stage
 // are buffer 16 in MSL and b0 in HLSL, the constants of the fragment stage are buffer 0 and b0, and
-// texture u and sampler u of a stage are unit u.
+// texture u and sampler u of a stage are unit u. In SPIR-V, the vertex stage has the descriptor set 0 and the
+// fragment stage has the descriptor set 1. In its set, the constants are the binding 0, the texture u is
+// the binding 1 + 2u, and the sampler u is the binding 2 + 2u. A shader in SPIR-V holds the bytes of its
+// module.
 type shaderSet struct {
 	// plainVS passes the position on with the depth 0, and the color.
 	plainVS string
@@ -57,6 +67,8 @@ func shadersFor(lang gpu3d.ShaderLanguage) (shaderSet, error) {
 		return hlslShaders, nil
 	case gpu3d.ShaderMSL:
 		return mslShaders, nil
+	case gpu3d.ShaderSPIRV:
+		return spirvShaders()
 	}
 	return shaderSet{}, fmt.Errorf("gpu3dtest: the suite has no shaders in the shader language %d", lang)
 }
@@ -210,4 +222,174 @@ fragment float4 fs_main(VSOut i [[stage_in]], texture2d<float> tex1 [[texture(1)
     return tex1.sample(samp1, i.pos.xy / 32.0 - 0.5);
 }
 `,
+}
+
+// wgslIO declares the input and the output of each WGSL vertex shader. The output is the input of each
+// fragment shader.
+const wgslIO = `
+struct VSIn {
+	@location(0) pos: vec2<f32>,
+	@location(1) col: vec3<f32>,
+}
+
+struct VSOut {
+	@builtin(position) pos: vec4<f32>,
+	@location(0) col: vec3<f32>,
+}
+`
+
+// wgslShaders holds the WGSL texts of the SPIR-V modules of the suite. No device compiles WGSL: spirvShaders
+// translates each text. A text has the group 0, and the binding numbers of the decoder: 0 for the constants,
+// 1 + 2u for the texture u, and 2 + 2u for the sampler u.
+var wgslShaders = shaderSet{
+	plainVS: wgslIO + `
+@vertex
+fn vs_main(i: VSIn) -> VSOut {
+	var o: VSOut;
+	o.pos = vec4<f32>(i.pos, 0.0, 1.0);
+	o.col = i.col;
+	return o;
+}
+`,
+	depthVS: wgslIO + `
+struct VSConstants {
+	zc: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> vc: VSConstants;
+
+@vertex
+fn vs_main(i: VSIn) -> VSOut {
+	var o: VSOut;
+	o.pos = vec4<f32>(i.pos, vc.zc.x, 1.0);
+	o.col = i.col;
+	return o;
+}
+`,
+	colorFS: wgslIO + `
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+	return vec4<f32>(i.col, 1.0);
+}
+`,
+	constantFS: wgslIO + `
+struct FSConstants {
+	tint: vec4<f32>,
+}
+
+@group(0) @binding(0) var<uniform> fc: FSConstants;
+
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+	return fc.tint;
+}
+`,
+	tableFS: wgslIO + `
+struct FSConstants {
+	c: array<vec4<f32>, 4096>,
+}
+
+@group(0) @binding(0) var<uniform> fc: FSConstants;
+
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+	let idx = i32(i.pos.y) * 64 + i32(i.pos.x);
+	return fc.c[idx];
+}
+`,
+	sampleFS: wgslIO + `
+@group(0) @binding(1) var tex0: texture_2d<f32>;
+@group(0) @binding(2) var samp0: sampler;
+
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+	return textureSample(tex0, samp0, i.pos.xy / 64.0);
+}
+`,
+	wideFS: wgslIO + `
+@group(0) @binding(3) var tex1: texture_2d<f32>;
+@group(0) @binding(4) var samp1: sampler;
+
+@fragment
+fn fs_main(i: VSOut) -> @location(0) vec4<f32> {
+	return textureSample(tex1, samp1, i.pos.xy / 32.0 - 0.5);
+}
+`,
+}
+
+// Descriptor sets of the two stages of a SPIR-V module, and the bindings of one set: the constants, 16
+// textures, and 16 samplers.
+const (
+	spirvVertexSet   = 0
+	spirvFragmentSet = 1
+	spirvBindings    = 33
+)
+
+// spirvShaders returns the SPIR-V modules of the suite. It translates the texts of wgslShaders at the first
+// call, and each later call returns the same modules or the same error.
+var spirvShaders = sync.OnceValues(func() (shaderSet, error) {
+	var set shaderSet
+	for _, s := range []struct {
+		name  string
+		out   *string
+		text  string
+		stage ir.ShaderStage
+	}{
+		{"plainVS", &set.plainVS, wgslShaders.plainVS, ir.StageVertex},
+		{"depthVS", &set.depthVS, wgslShaders.depthVS, ir.StageVertex},
+		{"colorFS", &set.colorFS, wgslShaders.colorFS, ir.StageFragment},
+		{"constantFS", &set.constantFS, wgslShaders.constantFS, ir.StageFragment},
+		{"tableFS", &set.tableFS, wgslShaders.tableFS, ir.StageFragment},
+		{"sampleFS", &set.sampleFS, wgslShaders.sampleFS, ir.StageFragment},
+		{"wideFS", &set.wideFS, wgslShaders.wideFS, ir.StageFragment},
+	} {
+		module, err := compileSPIRV(s.text, s.stage)
+		if err != nil {
+			return shaderSet{}, fmt.Errorf("gpu3dtest: the SPIR-V module of the shader %s: %w", s.name, err)
+		}
+		*s.out = module
+	}
+	return set, nil
+})
+
+// compileSPIRV translates one WGSL text of the suite to a SPIR-V 1.6 module for Vulkan, and returns the
+// bytes of the module. The options are the options of the decoder for its own shaders: the vertex stage
+// gets the descriptor set 0 and the fragment stage the descriptor set 1, each resource keeps its binding
+// number, the vertex function writes a point size of 1, and the module leaves the y of a position as it is.
+// So a shader gives the same picture as its HLSL and MSL texts on a device that turns the picture with its
+// viewport.
+func compileSPIRV(text string, stage ir.ShaderStage) (string, error) {
+	m, _, err := wgsl.Parse(text, wgsl.ParseOptions{})
+	if err != nil {
+		return "", err
+	}
+	if _, err := valid.Validate(m, valid.Options{}); err != nil {
+		return "", err
+	}
+	set, entry := uint32(spirvVertexSet), vertexEntry
+	if stage == ir.StageFragment {
+		set, entry = spirvFragmentSet, fragmentEntry
+	}
+	bindings := make(map[ir.ResourceBinding]spirv.BindingInfo, spirvBindings)
+	for b := range uint32(spirvBindings) {
+		bindings[ir.ResourceBinding{Group: 0, Binding: b}] = spirv.BindingInfo{DescriptorSet: set, Binding: b}
+	}
+	module, _, err := spirv.Compile(m, spirv.Options{
+		Version:                  spirv.Version{Major: 1, Minor: 6},
+		ForcePointSize:           true,
+		AdjustCoordinateSpace:    false,
+		DemoteToHelperInvocation: true,
+		BoundsCheckPolicies: backend.BoundsCheckPolicies{
+			Index:        backend.BoundsCheckReadZeroSkipWrite,
+			Buffer:       backend.BoundsCheckReadZeroSkipWrite,
+			ImageLoad:    backend.BoundsCheckReadZeroSkipWrite,
+			BindingArray: backend.BoundsCheckReadZeroSkipWrite,
+		},
+		BindingMap: bindings,
+		EntryPoint: &backend.EntryPointSelector{Stage: stage, Name: entry},
+	})
+	if err != nil {
+		return "", err
+	}
+	return string(module), nil
 }

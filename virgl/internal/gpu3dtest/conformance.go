@@ -13,8 +13,8 @@
 // limitations under the License.
 
 // Package gpu3dtest holds the conformance tests of a gpu3d.Device. Each device runs the same tests, so
-// the Direct3D 11 device and the Metal device give the same result for one descriptor. A test uses only
-// the interfaces of gpu3d, and it selects its shaders by Device.ShaderLanguage.
+// the Direct3D 11 device, the Metal device, and the Vulkan device give the same result for one descriptor.
+// A test uses only the interfaces of gpu3d, and it selects its shaders by Device.ShaderLanguage.
 package gpu3dtest
 
 import (
@@ -49,6 +49,8 @@ func RunAll(t *testing.T, newDevice func(t *testing.T) gpu3d.Device) {
 		{"CopyTexture", testCopyTexture},
 		{"ClearPreservation", testClearPreservation},
 		{"SamplerRules", testSamplerRules},
+		{"ShortStride", testShortStride},
+		{"SlantedLines", testSlantedLines},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) { c.run(t, open(t, newDevice)) })
@@ -1281,6 +1283,158 @@ func testSamplerRules(t *testing.T, f *fixture) {
 		f.draw(t, dc)
 		requireImage(t, "viewport and scissor", readAll(t, target), inRect(image.Rect(32, 16, 48, 48), greenTexel, baseTexel), 0)
 	})
+}
+
+// testShortStride draws a quad whose colors come from a vertex buffer with a stride below the 12 bytes of
+// its attribute of the format gpu3d.FormatRGB32F, so the colors of two vertices share bytes. Vertex k reads
+// its three floats at byte k times the stride. A device that fixes such a stride in its pipeline reads it
+// from PipelineDesc.StaticStrides, and each other device reads it from the draw: both give the same picture.
+//
+// The quad has the vertices 1, 5, 9, and 13 through an index buffer, so their colors do not share a float.
+// Each float between them is 0. A device that reads a color with another stride, such as 12 or 0, finds a 0
+// in a corner, and the quad is not one color. Both pipelines exist before the first draw, so a device that
+// keeps pipelines by their descriptor must keep the two strides apart.
+func testShortStride(t *testing.T, f *fixture) {
+	const colorFloats = 5*13 + 3 // floats that the last vertex reads with a stride of up to 20 bytes
+	var (
+		corners = [4]int{1, 5, 9, 13} // vertex of each corner of quadCorners
+		color   = [3]float32{1, 0.6, 0.2}
+		texel   = [4]byte{255, 153, 51, 255}
+	)
+	positions := make([]float32, 2*(corners[3]+1))
+	for i, c := range quadCorners(-1, -1, 1, 1, [3]float32{}) {
+		positions[2*corners[i]], positions[2*corners[i]+1] = c[0], c[1]
+	}
+	var indexes []byte
+	for _, i := range quadIndexes {
+		indexes = binary.LittleEndian.AppendUint16(indexes, uint16(corners[i]))
+	}
+	positionBuffer := f.buffer(t, floatBytes(positions...), gpu3d.UsageVertex)
+	indexBuffer := f.buffer(t, indexes, gpu3d.UsageIndex)
+
+	strides := []int{4, 8}
+	pipelines := make([]gpu3d.Pipeline, len(strides))
+	for i, stride := range strides {
+		desc := f.desc(f.sh.plainVS, f.sh.colorFS, gpu3d.FormatRGBA8)
+		desc.StaticStrides[1] = stride
+		pipelines[i] = f.pipeline(t, desc)
+	}
+	// The pipeline without a static stride has the same shaders. Its draw gives a stride that holds the color.
+	plain := f.pipeline(t, f.desc(f.sh.plainVS, f.sh.colorFS, gpu3d.FormatRGBA8))
+
+	draw := func(t *testing.T, p gpu3d.Pipeline, stride int) {
+		t.Helper()
+		colors := make([]float32, colorFloats)
+		for _, k := range corners {
+			copy(colors[k*stride/4:], color[:])
+		}
+		target := f.target(t, gpu3d.FormatRGBA8, baseClear)
+		c := call(target, p, positionBuffer, len(quadIndexes))
+		c.VertexBuffers = []gpu3d.VertexBuffer{
+			{Buffer: positionBuffer, Stride: 8},
+			{Buffer: f.buffer(t, floatBytes(colors...), gpu3d.UsageVertex), Stride: stride},
+		}
+		c.IndexBuffer, c.IndexSize = indexBuffer, 2
+		f.draw(t, c)
+		requireImage(t, fmt.Sprintf("quad with a color stride of %d bytes", stride), readAll(t, target), uniform(texel), 1)
+	}
+	for i, stride := range strides {
+		t.Run(fmt.Sprintf("stride %d", stride), func(t *testing.T) { draw(t, pipelines[i], stride) })
+	}
+	t.Run("stride 12 and 20 of the draw", func(t *testing.T) {
+		draw(t, plain, 12)
+		draw(t, plain, 20)
+	})
+	// A draw with a short stride after the draws of the other strides still reads its own stride.
+	t.Run("stride 4 again", func(t *testing.T) { draw(t, pipelines[0], strides[0]) })
+}
+
+// segment is a line from the center of the pixel (x0, y0) to the center of the pixel (x1, y1) of a target.
+type segment struct{ x0, y0, x1, y1 int }
+
+// distance returns the distance from the center of the pixel (x, y) to the line s, in pixels.
+func (s segment) distance(x, y int) float64 {
+	ax, ay := float64(s.x0), float64(s.y0)
+	dx, dy := float64(s.x1)-ax, float64(s.y1)-ay
+	px, py := float64(x)-ax, float64(y)-ay
+	u := min(max((px*dx+py*dy)/(dx*dx+dy*dy), 0), 1)
+	return math.Hypot(px-u*dx, py-u*dy)
+}
+
+// testSlantedLines draws two lines that are not parallel to an axis, one that is longer in x and one that is
+// longer in y. Each device draws a line that is one pixel wide, but the devices do not select the same
+// pixels: Direct3D 11 and Metal take the pixels whose diamond the line leaves, and Vulkan permits that rule
+// and the pixels of a rectangle around the line. So the test verifies what each rule gives:
+//
+//   - A pixel has the color of the line or the color of the target, and no blend of the two.
+//   - The center of a pixel of a line is at most one pixel from the line.
+//   - Between the two ends of a line, each column of the line that is longer in x, and each row of the line
+//     that is longer in y, has one or two pixels of the line. So the line has no gap and is not thick.
+//
+// The pixels of the two ends are free, because the rules differ there. The lines pass no point in the middle
+// between two pixel centers, where a rule could select either pixel. The first row of the target is the top
+// of clip space, as for a triangle.
+func testSlantedLines(t *testing.T, f *fixture) {
+	lines := []segment{
+		{8, 10, 56, 26},  // 3 pixels in x for each pixel in y
+		{12, 31, 20, 55}, // 3 pixels in y for each pixel in x
+	}
+	var vs []vertex
+	for _, l := range lines {
+		for _, p := range [][2]int{{l.x0, l.y0}, {l.x1, l.y1}} {
+			x, y := (float32(p[0])+0.5)/(side/2)-1, 1-(float32(p[1])+0.5)/(side/2)
+			vs = append(vs, vertex{x, y, 0, 1, 0})
+		}
+	}
+	desc := f.desc(f.sh.plainVS, f.sh.colorFS, gpu3d.FormatRGBA8)
+	desc.Topology = gpu3d.TopologyLines
+	target := f.target(t, gpu3d.FormatRGBA8, baseClear)
+	c := call(target, f.pipeline(t, desc), f.buffer(t, vertexBytes(vs), gpu3d.UsageVertex), len(vs))
+	c.Topology = gpu3d.TopologyLines
+	f.draw(t, c)
+	got := readAll(t, target)
+
+	// lit reports whether the pixel has the color of the lines. Each other pixel has the color of the target.
+	lit := func(x, y int) bool {
+		switch texel := [4]byte(got[4*(y*side+x):]); texel {
+		case greenTexel:
+			return true
+		case baseTexel:
+			return false
+		default:
+			t.Fatalf("texel (%d, %d) = %v, want the color %v of a line or the color %v of the target", x, y, texel, greenTexel, baseTexel)
+			return false
+		}
+	}
+	for y := range side {
+		for x := range side {
+			if d := min(lines[0].distance(x, y), lines[1].distance(x, y)); lit(x, y) && d > 1 {
+				t.Fatalf("texel (%d, %d) has the color of a line, and its center is %.2f pixels from the nearest line", x, y, d)
+			}
+		}
+	}
+	for i, l := range lines {
+		// along is the coordinate in which the line is longer: x for the first line and y for the second.
+		first, last, what := l.x0, l.x1, "column"
+		if i == 1 {
+			first, last, what = l.y0, l.y1, "row"
+		}
+		for along := first + 1; along < last; along++ {
+			n := 0
+			for across := range side {
+				x, y := along, across
+				if i == 1 {
+					x, y = across, along
+				}
+				if l.distance(x, y) <= 1 && lit(x, y) {
+					n++
+				}
+			}
+			if n < 1 || n > 2 {
+				t.Fatalf("line %d: the %s %d has %d pixels of the line, want 1 or 2", i, what, along, n)
+			}
+		}
+	}
 }
 
 // testClosedSafety calls a closed buffer, a closed texture, a closed pipeline, and a closed device. Each
