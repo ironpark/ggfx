@@ -28,13 +28,19 @@ var roundFuncs = map[string]string{
 // roundText holds the functions of roundFuncs. trunc_bits sets the fraction bits of each component to 0. An
 // exponent field below 127 is an absolute value below 1, and 150 or more is a whole number, an infinity, or a
 // NaN. round_bits rounds a half to the even number, as round of WGSL does.
-const roundText = `fn trunc_bits(v: vec4<f32>) -> vec4<f32> {
+const roundText = truncBitsText + floorBitsText + roundBitsText
+
+// truncBitsText holds trunc_bits, which each other function of roundText calls.
+const truncBitsText = `fn trunc_bits(v: vec4<f32>) -> vec4<f32> {
   let b = bitcast<vec4<u32>>(v);
   let e = (b >> vec4<u32>(23u)) & vec4<u32>(255u);
   let m = select(vec4<u32>(8388607u) >> ((e - vec4<u32>(127u)) & vec4<u32>(31u)), vec4<u32>(2147483647u), e < vec4<u32>(127u));
   return bitcast<vec4<f32>>(select(b & ~m, b, e >= vec4<u32>(150u)));
 }
-fn floor_bits(v: vec4<f32>) -> vec4<f32> {
+`
+
+// floorBitsText holds floor_bits, ceil_bits, and fract_bits.
+const floorBitsText = `fn floor_bits(v: vec4<f32>) -> vec4<f32> {
   let t = trunc_bits(v);
   return select(t, t - vec4<f32>(1.0), v < t);
 }
@@ -45,7 +51,10 @@ fn ceil_bits(v: vec4<f32>) -> vec4<f32> {
 fn fract_bits(v: vec4<f32>) -> vec4<f32> {
   return v - floor_bits(v);
 }
-fn round_bits(v: vec4<f32>) -> vec4<f32> {
+`
+
+// roundBitsText holds round_bits. It calls trunc_bits.
+const roundBitsText = `fn round_bits(v: vec4<f32>) -> vec4<f32> {
   let t = trunc_bits(v);
   let d = abs(v - t);
   let odd = trunc_bits(t * 0.5) != t * 0.5;
@@ -54,22 +63,39 @@ fn round_bits(v: vec4<f32>) -> vec4<f32> {
 }
 `
 
-// roundHelpers returns roundText when s holds a loop and an opcode that needs it.
-func roundHelpers(s *Shader) string {
-	if !hasLoop(s) {
+// WGSLOptions changes the WGSL text of a shader for the backend that compiles it. The zero value writes the
+// text of VertexWGSLInputs and FragmentWGSL.
+type WGSLOptions struct {
+	// ForceRoundBits makes ROUND call round_bits in each shader, also in one without a loop. The MSL writer
+	// of naga v0.22.8 writes round of WGSL as metal::round, which rounds a half away from zero: ROUND of 2.5
+	// gives 3, and TGSI and WGSL want 2. round_bits does not depend on the rounding of the backend. The other
+	// rounding opcodes keep the functions of WGSL in a shader without a loop.
+	ForceRoundBits bool
+}
+
+// roundHelpers returns the functions that the code of s calls. A shader with a loop gets roundText when it
+// holds an opcode that needs it. A shader without a loop gets trunc_bits and round_bits when
+// o.ForceRoundBits is set and it holds a ROUND.
+func roundHelpers(s *Shader, o WGSLOptions) string {
+	loop := hasLoop(s)
+	if !loop && !o.ForceRoundBits {
 		return ""
 	}
 	for _, in := range s.Code {
-		if roundFuncs[in.Op] != "" || in.Op == "F2I" {
+		switch {
+		case loop && (roundFuncs[in.Op] != "" || in.Op == "F2I"):
 			return roundText
+		case !loop && in.Op == "ROUND":
+			return truncBitsText + roundBitsText
 		}
 	}
 	return ""
 }
 
-// floatText is floatExpr with the functions of roundText in a shader with a loop.
+// floatText is floatExpr with the functions of roundText in a shader with a loop. With the option
+// ForceRoundBits, ROUND calls round_bits in each shader.
 func (w writer) floatText(op string, args []string) (string, error) {
-	if name := roundFuncs[op]; w.loop && name != "" {
+	if name := roundFuncs[op]; name != "" && (w.loop || (w.roundBits && op == "ROUND")) {
 		return name + args[0], nil
 	}
 	return floatExpr(op, args)

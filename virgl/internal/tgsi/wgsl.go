@@ -80,6 +80,7 @@ type writer struct {
 	decls     []Decl
 	loops     int  // the number of open loops at the instruction that instText writes
 	loop      bool // the shader has a loop
+	roundBits bool // ROUND calls round_bits also without a loop, see WGSLOptions.ForceRoundBits
 }
 
 // validateIndirect refuses an indirect operand that Parse does not make: a file other than CONST,
@@ -445,9 +446,9 @@ func (w writer) instText(in Inst) (string, error) {
 // codeText writes the statements of the instructions of s. END writes nothing. Element u of views is
 // the swizzle of the view at sampler unit u. The blocks must nest as Parse requires them to. The
 // statements inside a block stand two blanks deeper than the block.
-func codeText(s *Shader, constName string, views []Swizzle) (string, error) {
+func codeText(s *Shader, constName string, views []Swizzle, o WGSLOptions) (string, error) {
 	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls,
-		loop: hasLoop(s)}
+		loop: hasLoop(s), roundBits: o.ForceRoundBits}
 	var b strings.Builder
 	var open blocks
 	for i, in := range s.Code {
@@ -619,6 +620,11 @@ func VertexWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 // VertexWGSLInputs is VertexWGSL with the input type of each IN register. Element r of inputs is the
 // type of IN[r]. A register without an element is InputFloat.
 func VertexWGSLInputs(s *Shader, l Linkage, inputs []InputType, views ...Swizzle) (string, error) {
+	return VertexWGSLWithOptions(s, l, inputs, WGSLOptions{}, views...)
+}
+
+// VertexWGSLWithOptions is VertexWGSLInputs with the options o of the backend that compiles the text.
+func VertexWGSLWithOptions(s *Shader, l Linkage, inputs []InputType, o WGSLOptions, views ...Swizzle) (string, error) {
 	if err := requireStage(s, true, "VertexWGSL"); err != nil {
 		return "", err
 	}
@@ -643,7 +649,7 @@ func VertexWGSLInputs(s *Shader, l Linkage, inputs []InputType, views ...Swizzle
 	if err := sameLinkage(s, l); err != nil {
 		return "", err
 	}
-	code, err := codeText(s, "vc", views)
+	code, err := codeText(s, "vc", views, o)
 	if err != nil {
 		return "", err
 	}
@@ -656,7 +662,7 @@ func VertexWGSLInputs(s *Shader, l Linkage, inputs []InputType, views ...Swizzle
 	b.WriteString("@group(0) @binding(0) var<uniform> vc: VSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(vsOutText(l.Vertex))
-	b.WriteString(roundHelpers(s))
+	b.WriteString(roundHelpers(s, o))
 	fmt.Fprintf(&b, "@vertex fn vs_main(%s) -> VSOut {\n", vertexParams(s, inputs))
 	b.WriteString(convertText(s, inputs))
 	b.WriteString(immText(s))

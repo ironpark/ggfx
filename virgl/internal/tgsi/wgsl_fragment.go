@@ -25,6 +25,11 @@ import (
 // the pixel shader reads, so the two structures must list the same varyings. Element u of views is
 // the swizzle of the sampler view at unit u. A unit without an element keeps each component.
 func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
+	return FragmentWGSLWithOptions(s, l, WGSLOptions{}, views...)
+}
+
+// FragmentWGSLWithOptions is FragmentWGSL with the options o of the backend that compiles the text.
+func FragmentWGSLWithOptions(s *Shader, l Linkage, o WGSLOptions, views ...Swizzle) (string, error) {
 	if err := requireStage(s, false, "FragmentWGSL"); err != nil {
 		return "", err
 	}
@@ -50,7 +55,7 @@ func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	code, err := codeText(s, "fc", views)
+	code, err := codeText(s, "fc", views, o)
 	if err != nil {
 		return "", err
 	}
@@ -64,7 +69,7 @@ func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	b.WriteString("@group(0) @binding(0) var<uniform> fc: FSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(inputStruct)
-	b.WriteString(roundHelpers(s))
+	b.WriteString(roundHelpers(s, o))
 	fmt.Fprintf(&b, "@fragment fn fs_main(%s) -> @location(0) vec4<f32> {\n", param)
 	b.WriteString(fsInputLets(s, l))
 	b.WriteString(immText(s))

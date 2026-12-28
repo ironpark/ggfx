@@ -270,21 +270,100 @@ func TestFlowRound(t *testing.T) {
 	}
 }
 
+// TestFlowRoundForced verifies the option ForceRoundBits. Without a loop, ROUND calls round_bits, and the
+// module holds trunc_bits and round_bits only. Each other rounding opcode keeps the function of WGSL and adds
+// no helper. With a loop, the text equals the text without the option. The zero options give the text of
+// VertexWGSL and FragmentWGSL.
+func TestFlowRoundForced(t *testing.T) {
+	force := WGSLOptions{ForceRoundBits: true}
+	loopInsts := []string{"BGNLOOP :0", "BRK", "ENDLOOP :0"}
+	for _, vertex := range []bool{false, true} {
+		for _, op := range []string{"FLR", "FRC", "TRUNC", "CEIL", "ROUND", "F2I", "SQRT"} {
+			insts := []string{"MOV TEMP[0], IMM[0]", op + " TEMP[0], TEMP[0]"}
+			plain := roundProgram(t, vertex, insts)
+			forced := roundProgramOptions(t, vertex, insts, force)
+			requireWGSL(t, forced)
+			if op != "ROUND" {
+				if forced != plain {
+					t.Errorf("%s, vertex %t: the option changes the text\n%s", op, vertex, forced)
+				}
+			} else {
+				requireLine(t, forced, "  f = round_bits(bitcast<vec4<f32>>(t0.xyzw));")
+				if strings.Contains(forced, "round(") {
+					t.Errorf("ROUND, vertex %t: the text calls round of WGSL\n%s", vertex, forced)
+				}
+				if !strings.Contains(forced, truncBitsText+roundBitsText) || strings.Contains(forced, "floor_bits") {
+					t.Errorf("ROUND, vertex %t: want trunc_bits and round_bits only\n%s", vertex, forced)
+				}
+			}
+			looped := append(append([]string{}, loopInsts...), insts...)
+			if a, b := roundProgram(t, vertex, looped), roundProgramOptions(t, vertex, looped, force); a != b {
+				t.Errorf("%s, vertex %t: the option changes the text of a shader with a loop\n%s", op, vertex, b)
+			}
+		}
+		// A shader without ROUND gets no helper, and two ROUND get the helpers once.
+		none := roundProgramOptions(t, vertex, []string{"MOV TEMP[0], IMM[0]"}, force)
+		if strings.Contains(none, "_bits") {
+			t.Errorf("vertex %t: a shader without ROUND holds a helper\n%s", vertex, none)
+		}
+		two := roundProgramOptions(t, vertex, []string{"ROUND TEMP[0], IMM[0]", "ROUND TEMP[0], TEMP[0]"}, force)
+		requireWGSL(t, two)
+		if n := strings.Count(two, "fn round_bits("); n != 1 {
+			t.Errorf("vertex %t: round_bits is defined %d times, want 1\n%s", vertex, n, two)
+		}
+		if n := strings.Count(two, "round_bits(") - 1; n != 2 {
+			t.Errorf("vertex %t: round_bits is called %d times, want 2\n%s", vertex, n, two)
+		}
+	}
+	if roundText != truncBitsText+floorBitsText+roundBitsText {
+		t.Error("roundText is not the three parts in order")
+	}
+}
+
 // roundProgram returns the WGSL text of a shader of the stage that runs insts and writes TEMP[0].
 func roundProgram(t *testing.T, vertex bool, insts []string) string {
 	t.Helper()
-	insts = append(insts, "MOV OUT[0], TEMP[0]")
+	text := roundProgramOptions(t, vertex, insts, WGSLOptions{})
+	// The functions without options give the same text.
+	s, plain, err := roundShader(t, vertex, insts), "", error(nil)
+	if vertex {
+		plain, err = VertexWGSL(s, Linkage{})
+	} else {
+		plain, err = fragmentPipeline(partnerVertex(t), s)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain != text {
+		t.Fatalf("the zero options change the text\n%s\nwant\n%s", text, plain)
+	}
+	return text
+}
+
+// roundShader returns the parsed shader of roundProgram.
+func roundShader(t *testing.T, vertex bool, insts []string) *Shader {
+	t.Helper()
+	insts = append(append([]string{}, insts...), "MOV OUT[0], TEMP[0]")
 	lines := []string{"FRAG", "DCL OUT[0], COLOR"}
 	if vertex {
 		lines = []string{"VERT", "DCL OUT[0], POSITION"}
 	}
 	lines = append(append(lines, "DCL TEMP[0]", "IMM[0] FLT32 {0.25, 1, 2, 3}"), numbered(insts)...)
-	s := parseText(t, strings.Join(lines, "\n"))
+	return parseText(t, strings.Join(lines, "\n"))
+}
+
+// roundProgramOptions is roundProgram with the options o.
+func roundProgramOptions(t *testing.T, vertex bool, insts []string, o WGSLOptions) string {
+	t.Helper()
+	s := roundShader(t, vertex, insts)
 	text, err := "", error(nil)
 	if vertex {
-		text, err = VertexWGSL(s, Linkage{})
+		text, err = VertexWGSLWithOptions(s, Linkage{}, nil, o)
 	} else {
-		text, err = fragmentPipeline(partnerVertex(t), s)
+		var l Linkage
+		if l, err = LinkStages(partnerVertex(t), s); err == nil {
+			text, err = FragmentWGSLWithOptions(s, l, o)
+		}
 	}
 	if err != nil {
 		t.Fatal(err)
