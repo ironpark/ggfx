@@ -761,9 +761,10 @@ func (g *graphics12) Close() error {
 
 	var errs []error
 	if g.drawCommandList != nil && g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
-		if g.extWaitSubmitted {
-			// An external producer fence wait was submitted to the command queue. An unsignaled
-			// fence stalls the queue indefinitely without triggering TDR, so bound the Close wait.
+		if g.extWaitSubmitted || len(g.pendingExtFenceWaits) > 0 {
+			// An external producer fence wait was submitted or is queued on the open command list.
+			// An unsignaled fence stalls the queue indefinitely without triggering TDR, so bound
+			// the Close wait.
 			if g.lost == nil {
 				if err := g.submitDrawCommandList(); err != nil {
 					errs = append(errs, err)

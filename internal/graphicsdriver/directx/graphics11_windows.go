@@ -503,7 +503,7 @@ func (g *graphics11) Trim() error {
 	if err := g.waitForGPUIdle(); err != nil {
 		return err
 	}
-	if err := g.retireAllStampedExternal(); err != nil {
+	if err := g.retireAllExternal(); err != nil {
 		return err
 	}
 	if g.deviceContext != nil {
@@ -2143,27 +2143,21 @@ func (g *graphics11) PollExternalReleases() error {
 	return pollErr
 }
 
-// retireAllStampedExternal releases all stamped retired external images once GPU idle is confirmed
-// (e.g. after Trim's waitForGPUIdle).
-func (g *graphics11) retireAllStampedExternal() error {
+// retireAllExternal releases all retired external images (stamped or unstamped) once GPU idle
+// on the immediate context is confirmed (e.g. after Trim's waitForGPUIdle).
+func (g *graphics11) retireAllExternal() error {
 	if len(g.retiredExternal) == 0 {
 		return nil
 	}
 	var cbs []func()
-	keep := 0
 	for _, rec := range g.retiredExternal {
-		if rec.stamped {
-			rec.releaseCOM()
-			if cb := rec.takeCallback(); cb != nil {
-				cbs = append(cbs, cb)
-			}
-		} else {
-			g.retiredExternal[keep] = rec
-			keep++
+		rec.releaseCOM()
+		if cb := rec.takeCallback(); cb != nil {
+			cbs = append(cbs, cb)
 		}
 	}
-	clear(g.retiredExternal[keep:])
-	g.retiredExternal = g.retiredExternal[:keep]
+	clear(g.retiredExternal)
+	g.retiredExternal = g.retiredExternal[:0]
 	g.extDispatcher.Dispatch(cbs)
 	return nil
 }

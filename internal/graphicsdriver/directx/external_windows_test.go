@@ -249,6 +249,7 @@ func initFake11ExtVtbls() {
 	fake11ExtCtxVtbl.IASetVertexBuffers = syscall.NewCallback(func(this *_ID3D11DeviceContext, slot, n uintptr, pp **_ID3D11Buffer, s, o *uint32) uintptr { return 0 })
 	fake11ExtCtxVtbl.IASetIndexBuffer = syscall.NewCallback(func(this *_ID3D11DeviceContext, ib *_ID3D11Buffer, fmt, off uintptr) uintptr { return 0 })
 	fake11ExtCtxVtbl.IASetInputLayout = syscall.NewCallback(func(this *_ID3D11DeviceContext, il *_ID3D11InputLayout) uintptr { return 0 })
+	fake11ExtCtxVtbl.IASetPrimitiveTopology = syscall.NewCallback(func(this *_ID3D11DeviceContext, topo uintptr) uintptr { return 0 })
 	fake11ExtCtxVtbl.VSSetShader = syscall.NewCallback(func(this *_ID3D11DeviceContext, vs *_ID3D11VertexShader, pp **_ID3D11ClassInstance, n uintptr) uintptr {
 		return 0
 	})
@@ -748,6 +749,28 @@ func TestGraphics11ExternalDisposeUnusedImmediateAndDeviceRemoved(t *testing.T) 
 	g.extDispatcher.Wait()
 	if unusedReleased.Load() != 1 || fake.releasedTextures != 1 || fake.releasedSRVs != 1 || fake.releasedFences != 1 {
 		t.Fatalf("unused immediate release mismatch: cb=%d tex=%d srv=%d fence=%d", unusedReleased.Load(), fake.releasedTextures, fake.releasedSRVs, fake.releasedFences)
+	}
+
+	// 1b. Trim retires unstamped retired external entries once waitForGPUIdle confirms idle.
+	var trimReleased atomic.Int32
+	trimImg, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1003}, func() {
+		trimReleased.Add(1)
+	})
+	if err != nil {
+		t.Fatalf("import trim: %v", err)
+	}
+	if err := g.prepareExternalUse(trimImg.(*image11)); err != nil {
+		t.Fatalf("prepareExternalUse trim: %v", err)
+	}
+	trimImg.Dispose() // unstamped (End has not run yet)
+	fake.getDataHR = 0
+	fake.getDataDone = 1
+	if err := g.Trim(); err != nil {
+		t.Fatalf("Trim: %v", err)
+	}
+	g.extDispatcher.Wait()
+	if trimReleased.Load() != 1 || len(g.retiredExternal) != 0 {
+		t.Fatalf("Trim did not retire unstamped external entry: cb=%d remaining=%d", trimReleased.Load(), len(g.retiredExternal))
 	}
 
 	// 2. retireFence.GetCompletedValue() == math.MaxUint64 latches device-removed error.
@@ -1400,6 +1423,46 @@ func TestGraphics12ExternalWaitFailureSkipsExecuteAndCloseTimeoutDrains(t *testi
 		g.extDispatcher.Wait()
 		if released.Load() != 1 {
 			t.Fatalf("onRelease count = %d, want 1", released.Load())
+		}
+		if len(fake.releasedRes) != 0 || fake.releasedFence != 0 {
+			t.Fatalf("COM objects must be abandoned on Close timeout, got res=%d fence=%d", len(fake.releasedRes), fake.releasedFence)
+		}
+	})
+
+	t.Run("CloseWithPendingUnsubmittedFenceWaitBeforeEndBoundsTimeout", func(t *testing.T) {
+		g, fake := newFakeGraphics12Ext(t)
+		fake.fenceAutoEvent = false
+		fake.retireCompleted = 0
+
+		var released atomic.Int32
+		img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+			Handle:     0x100,
+			Fence:      0x200,
+			FenceValue: 7,
+		}, func() {
+			released.Add(1)
+		})
+		if err != nil {
+			t.Fatalf("import: %v", err)
+		}
+		if err := g.Begin(); err != nil {
+			t.Fatalf("Begin: %v", err)
+		}
+		// Record external use with pending fence wait, then call Close() BEFORE End():
+		// g.extWaitSubmitted is still false while g.pendingExtFenceWaits is non-empty.
+		g.recordExternalUse(img.(*image12))
+		if g.extWaitSubmitted || len(g.pendingExtFenceWaits) != 1 {
+			t.Fatalf("unexpected pre-Close state: extWaitSubmitted=%v pending=%d", g.extWaitSubmitted, len(g.pendingExtFenceWaits))
+		}
+		if err := g.Close(); err == nil {
+			t.Fatalf("expected bounded Close timeout error")
+		}
+		g.extDispatcher.Wait()
+		if released.Load() != 1 {
+			t.Fatalf("onRelease count = %d, want 1", released.Load())
+		}
+		if !slices.Equal(fake.waitCalls, []uint64{7}) {
+			t.Fatalf("waitCalls = %v, want [7]", fake.waitCalls)
 		}
 		if len(fake.releasedRes) != 0 || fake.releasedFence != 0 {
 			t.Fatalf("COM objects must be abandoned on Close timeout, got res=%d fence=%d", len(fake.releasedRes), fake.releasedFence)

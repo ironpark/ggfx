@@ -864,7 +864,7 @@ pub const Backend = struct {
         }
         if (self.images.contains(id)) {
             diag.print("directx: image_id {d} already exists", .{id});
-            return error.InvalidArgument;
+            return error.DuplicateHandle;
         }
         if (desc.handle == 0) {
             diag.set("directx: D3D shared texture handle is 0");
