@@ -12,26 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
-	"io"
 	"math"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
-	"github.com/ironpark/ggfx/virgl/vtest"
-)
-
-// Paths of the recordings of the opcode scenes.
-const (
-	limitedArith   = "testdata/limited/arith.stream"
-	limitedInteger = "testdata/limited/integer.stream"
-	limitedKill    = "testdata/limited/kill.stream"
 )
 
 // powerTolerance is the largest difference of a channel in the cells of POW, EX2, and DIV, in 1/255.
@@ -51,7 +43,7 @@ func exactTolerance(_, _ int) int { return 0 }
 
 // replayScene replays the recording at path on d and compares each pixel reply with the recording. The
 // recording must hold reads pixel replies of the whole 64 x 64 target.
-func replayScene(t *testing.T, d *d3d11.Device3D, path string, reads int, tol func(x, y int) int) {
+func replayScene(t *testing.T, d gpu3d.Device, path string, reads int, tol func(x, y int) int) {
 	t.Helper()
 	replaySceneWith(t, d, path, reads, func(t *testing.T, what string, _ int, got, want []byte) {
 		verifyScenePixels(t, what, got, want, tol)
@@ -63,21 +55,20 @@ type readVerifier func(t *testing.T, what string, n int, got, want []byte)
 
 // replaySceneWith replays the recording at path on d and gives each pixel reply to verify. The recording
 // must hold reads pixel replies of 64 x 64 texels.
-func replaySceneWith(t *testing.T, d *d3d11.Device3D, path string, reads int, verify readVerifier) {
+func replaySceneWith(t *testing.T, d gpu3d.Device, path string, reads int, verify readVerifier) {
 	t.Helper()
-	client, replies := splitRecording(t, path)
+	_, replies := splitRecording(t, path)
 	dec := newDecoder(d)
 	t.Cleanup(dec.Close)
-	var out bytes.Buffer
-	rw := struct {
-		io.Reader
-		io.Writer
-	}{bytes.NewReader(client), &out}
-	if err := vtest.Serve(rw, dec); err != nil {
-		t.Fatalf("Serve: %v", err)
-	}
-	got := out.Bytes()
-	renderer := rendererName(d.AdapterName())
+	verifySceneReplies(t, replayRecording(t, path, dec), replies, d.AdapterName(), reads, verify)
+}
+
+// verifySceneReplies splits got into the replies of the recording of a scene and gives each pixel reply to
+// verify. Every other reply must equal the recording, except the renderer field. The recording must hold
+// reads pixel replies of 64 x 64 texels.
+func verifySceneReplies(t *testing.T, got []byte, replies [][]byte, adapter string, reads int, verify readVerifier) {
+	t.Helper()
+	renderer := rendererName(adapter)
 	pixels := 0
 	for i, rec := range replies {
 		if len(got) < len(rec) {
@@ -125,31 +116,6 @@ func verifyScenePixels(t *testing.T, what string, got, want []byte, tol func(x, 
 	if bad > 8 {
 		t.Errorf("%s: %d pixels differ in all", what, bad)
 	}
-}
-
-// TestArithStream replays the scene of compares, sign, POW, EX2, and DIV on each device. The compare and
-// sign cells must equal the pixels of virgl_test_server. The cells of POW, EX2, and DIV may differ by 2.
-func TestArithStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedArith, 1, arithTolerance)
-	})
-}
-
-// TestIntegerStream replays the scene of int arithmetic and of the uniform array with a computed index
-// on each device. Each pixel must equal the pixel of virgl_test_server.
-func TestIntegerStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedInteger, 1, exactTolerance)
-	})
-}
-
-// TestKillStream replays the scene of discard and gl_FragCoord on each device. The scene draws into a
-// framebuffer object with a positive viewport scale y and into a pbuffer with a negative one. Each
-// pixel of both reads must equal the pixel of virgl_test_server.
-func TestKillStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedKill, 2, exactTolerance)
-	})
 }
 
 // Immediates of the bits programs. IMM[0] holds the shift of each byte, IMM[1] the byte mask, and
@@ -228,14 +194,14 @@ func constantWords(declared int, vectors [][4]uint32) []byte {
 
 // runBitsCase draws one bits program in the stage of vertex into a 4 x 4 target. Each texel must hold
 // the bytes of the wanted value exactly.
-func runBitsCase(t *testing.T, d *d3d11.Device3D, c bitsCase, vertex bool) {
+func runBitsCase(t *testing.T, d gpu3d.Device, c bitsCase, vertex bool) {
 	t.Helper()
 	text := bitsProgram(vertex, c.imms, c.body)
 	vs, fs := passthroughVS, text
 	if vertex {
 		vs, fs = text, varyingFS
 	}
-	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil, nil)
+	pair, err := translatePairFor(d.ShaderLanguage(), mustParseShader(t, vs), mustParseShader(t, fs), nil, nil, nil)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, text)
 	}
@@ -256,10 +222,10 @@ func runBitsCase(t *testing.T, d *d3d11.Device3D, c bitsCase, vertex bool) {
 		func(x, y int) [4]byte { return want }, 0)
 }
 
-// runBitsCases runs each case in the vertex stage and in the fragment stage on WARP.
+// runBitsCases runs each case in the vertex stage and in the fragment stage on the device of the tests.
 func runBitsCases(t *testing.T, cases []bitsCase) {
 	t.Helper()
-	d := newWARP(t)
+	d := newGPUDevice(t)
 	for _, c := range cases {
 		t.Run("vertex "+c.name, func(t *testing.T) { runBitsCase(t, d, c, true) })
 		t.Run("fragment "+c.name, func(t *testing.T) { runBitsCase(t, d, c, false) })
@@ -559,14 +525,11 @@ DCL CONST[0..1]
   2: END
 `
 
-// TestShaderKill draws a fragment shader with KILL_IF on WARP. A component below 0 discards the pixel. A
+// TestShaderKill draws a fragment shader with KILL_IF on the device of the tests. A component below 0 discards the pixel. A
 // component of 0, -0.0, or NaN keeps it.
 func TestShaderKill(t *testing.T) {
-	d := newWARP(t)
-	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, killFS), nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	d := newGPUDevice(t)
+	pair := translateFor(t, d, mustParseShader(t, passthroughVS), mustParseShader(t, killFS))
 	pipe := newPipeline(t, d, pair, rgAttrs, 0, false)
 	vb := newBuffer(t, d, positions(fullScreen), gpu3d.UsageVertex)
 	color := [4]float32{0.25, 0.5, 0.75, 1}
@@ -604,11 +567,8 @@ func TestShaderKill(t *testing.T) {
 // 32 + 32 * y for the scale 32, and at the row 32 - 32 * y for the scale -32. So the triangle covers
 // the rows 32 to 63, or the rows 0 to 31. A covered pixel holds its x and y plus 0.5, scaled by 1/64.
 func TestShaderLowerLeft(t *testing.T) {
-	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS), nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := newWARP(t)
+	d := newGPUDevice(t)
+	pair := translateFor(t, d, mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS))
 	pipe := newPipeline(t, d, pair, rgAttrs, 0, false)
 	vb := newBuffer(t, d, positions(upperHalf), gpu3d.UsageVertex)
 	for _, c := range []struct {

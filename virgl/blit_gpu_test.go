@@ -12,13 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
-	"strings"
 	"testing"
-
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
 )
 
 // exactPixels requires each pixel of a read to equal the pixel of the recording.
@@ -52,45 +51,12 @@ func verifyXPixels(t *testing.T, what string, got, want []byte) {
 	}
 }
 
-// TestBlitStreams replays each copy scene on each device. The scenes copy between two textures, into a
-// new texture, into an RGB texture, and from the pbuffer. Each pixel of the target must equal the pixel
-// of virgl_test_server. The second read of copyrgb is the RGB texture, which verifyXPixels compares.
-func TestBlitStreams(t *testing.T) {
-	scenes := []struct {
-		name   string
-		path   string
-		reads  int
-		verify readVerifier
-	}{
-		{"copysub", blitCopySub, 1, exactPixels},
-		{"copyimg", blitCopyImg, 1, exactPixels},
-		{"copyrgb", blitCopyRGB, 2, func(t *testing.T, what string, n int, got, want []byte) {
-			t.Helper()
-			if n == 1 {
-				verifyXPixels(t, what, got, want)
-				return
-			}
-			exactPixels(t, what, n, got, want)
-		}},
-		{"copypb", blitCopyPB, 1, exactPixels},
+// copyRGBPixels is the verifier of copyrgb. Its second read is the RGB texture, which verifyXPixels compares.
+func copyRGBPixels(t *testing.T, what string, n int, got, want []byte) {
+	t.Helper()
+	if n == 1 {
+		verifyXPixels(t, what, got, want)
+		return
 	}
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		for _, s := range scenes {
-			t.Run(s.name, func(t *testing.T) {
-				replaySceneWith(t, d, s.path, s.reads, s.verify)
-			})
-		}
-	})
-}
-
-// TestMipmapRefused replays the mipmap scene. Its texture has the last level 6, and the decoder keeps one
-// level, so RESOURCE_CREATE of that texture is refused with the reason.
-func TestMipmapRefused(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		client, _ := splitRecording(t, blitMipmap)
-		const want = "resource 4: last level 6, want 0"
-		if err := serveClient(d, client); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("Serve: error %v, want the text %q", err, want)
-		}
-	})
+	exactPixels(t, what, n, got, want)
 }
