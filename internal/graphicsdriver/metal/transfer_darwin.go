@@ -261,10 +261,9 @@ func (g *Graphics) encodeTextureCopySized(src, dst mtl.Texture, dstW, dstH int, 
 }
 
 // encodeReadback encodes render passes that copy the regions of args from src into buf, laid out
-// as ReadPixels reads them: each into a linear texture of src's format over buf. No encoder may
-// be open.
-func (g *Graphics) encodeReadback(src mtl.Texture, buf mtl.Buffer, align uintptr, bpp int, args []graphicsdriver.PixelsArgs) error {
-	format := src.PixelFormat()
+// as ReadPixels reads them: each into a linear texture of dstFormat over buf. No encoder may be
+// open.
+func (g *Graphics) encodeReadback(src mtl.Texture, dstFormat mtl.PixelFormat, buf mtl.Buffer, align uintptr, bpp int, args []graphicsdriver.PixelsArgs) error {
 	var o uintptr
 	for _, arg := range args {
 		r := arg.Region
@@ -274,7 +273,7 @@ func (g *Graphics) encodeReadback(src mtl.Texture, buf mtl.Buffer, align uintptr
 		bpr := alignUp(uintptr(bpp*r.Dx()), align)
 		dst := buf.NewTextureWithDescriptor(mtl.TextureDescriptor{
 			TextureType: mtl.TextureType2D,
-			PixelFormat: format,
+			PixelFormat: dstFormat,
 			Width:       r.Dx(),
 			Height:      r.Dy(),
 			StorageMode: mtl.StorageModeShared,

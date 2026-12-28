@@ -165,18 +165,23 @@ var (
 	sel_setDisableActions = objc.RegisterName("setDisableActions:")
 )
 
-// ioSurface holds what the swap chain calls in IOSurface and Core Foundation.
+// ioSurface holds what the swap chain and external IOSurface import call in IOSurface and Core Foundation.
 var ioSurface struct {
 	once sync.Once
 	err  error
 
-	create, isInUse, setPurgeable, setValue             uintptr
-	lock, unlock, baseAddress, bytesPerRow              uintptr
-	cfRetain, cfRelease, dictCreate, dictSet, numCreate uintptr
-	keyCallbacks, valueCallbacks                        uintptr
-	kWidth, kHeight, kBytesPerElement                   uintptr
-	kPixelFormat, kColorSpace                           uintptr
-	kSRGB, kDisplayP3                                   uintptr
+	create, isInUse, setPurgeable, setValue         uintptr
+	lock, unlock, baseAddress, bytesPerRow          uintptr
+	getTypeID, getWidth, getHeight, getPixelFormat  uintptr
+	getPlaneCount, getBytesPerElement, getAllocSize uintptr
+	getElementWidth, getElementHeight               uintptr
+	incrementUseCount, decrementUseCount            uintptr
+	cfGetTypeID, cfRetain, cfRelease                uintptr
+	dictCreate, dictSet, numCreate                  uintptr
+	keyCallbacks, valueCallbacks                    uintptr
+	kWidth, kHeight, kBytesPerElement               uintptr
+	kPixelFormat, kColorSpace                       uintptr
+	kSRGB, kDisplayP3                               uintptr
 }
 
 const (
@@ -227,11 +232,23 @@ func loadIOSurface() error {
 		s.unlock = fn("IOSurface", "IOSurfaceUnlock")
 		s.baseAddress = fn("IOSurface", "IOSurfaceGetBaseAddress")
 		s.bytesPerRow = fn("IOSurface", "IOSurfaceGetBytesPerRow")
+		s.getTypeID = fn("IOSurface", "IOSurfaceGetTypeID")
+		s.getWidth = fn("IOSurface", "IOSurfaceGetWidth")
+		s.getHeight = fn("IOSurface", "IOSurfaceGetHeight")
+		s.getPixelFormat = fn("IOSurface", "IOSurfaceGetPixelFormat")
+		s.getPlaneCount = fn("IOSurface", "IOSurfaceGetPlaneCount")
+		s.getBytesPerElement = fn("IOSurface", "IOSurfaceGetBytesPerElement")
+		s.getAllocSize = fn("IOSurface", "IOSurfaceGetAllocSize")
+		s.getElementWidth = fn("IOSurface", "IOSurfaceGetElementWidth")
+		s.getElementHeight = fn("IOSurface", "IOSurfaceGetElementHeight")
+		s.incrementUseCount = fn("IOSurface", "IOSurfaceIncrementUseCount")
+		s.decrementUseCount = fn("IOSurface", "IOSurfaceDecrementUseCount")
 		s.kWidth = constant("IOSurface", "kIOSurfaceWidth")
 		s.kHeight = constant("IOSurface", "kIOSurfaceHeight")
 		s.kBytesPerElement = constant("IOSurface", "kIOSurfaceBytesPerElement")
 		s.kPixelFormat = constant("IOSurface", "kIOSurfacePixelFormat")
 		s.kColorSpace = constant("IOSurface", "kIOSurfaceColorSpace")
+		s.cfGetTypeID = fn("CoreFoundation", "CFGetTypeID")
 		s.cfRetain = fn("CoreFoundation", "CFRetain")
 		s.cfRelease = fn("CoreFoundation", "CFRelease")
 		s.dictCreate = fn("CoreFoundation", "CFDictionaryCreateMutable")

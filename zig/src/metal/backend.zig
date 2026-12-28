@@ -12,6 +12,8 @@ const dynlib = @import("../dynlib.zig");
 const pixel_regions = @import("../pixel_regions.zig");
 
 const objc = @import("objc.zig");
+const cf = @import("cf.zig");
+const iosurface = @import("iosurface.zig");
 const mtl = @import("mtl.zig");
 const ca = @import("ca.zig");
 const buffers = @import("buffers.zig");
@@ -25,6 +27,7 @@ const Error = errors.Error;
 const Surface = surface_mod.Surface;
 const MainPresentItem = surface_mod.MainPresentItem;
 
+const max_command_buffers_in_flight: usize = 16;
 const max_encoders_per_command_buffer: u32 = 512;
 const metal_vertex_buffer_index: usize = 0;
 const metal_internal_uniform_buffer_index: usize = 1;
@@ -243,11 +246,19 @@ const Image = struct {
     is_screen: bool,
     surface_handle: u64,
     texture: mtl.Texture = .{},
-    /// RRRR swizzled view used when sampling an A8 (R8Unorm) texture.
+    /// Swizzled view used when sampling an A8 (R8Unorm -> RRRR) or opaque external (RGB1) texture.
     sampled: mtl.Texture = .{},
     /// 32-bit float depth attachment (`storageModePrivate`, `usageRenderTarget`) when `has_depth`.
     depth_texture: mtl.Texture = .{},
     has_depth: bool = false,
+
+    // External IOSurface image state (read-only, non-atlased, exact width/height).
+    is_external: bool = false,
+    ext_surface: iosurface.IOSurfaceRef = null,
+    release_token: u64 = 0,
+    last_used_epoch: ?u64 = null,
+    readback_swap_rb: bool = false,
+    readback_force_opaque: bool = false,
 
     fn colorPixelFormat(self: *const Image) mtl.PixelFormat {
         if (self.is_screen) return .bgra8_unorm;
@@ -257,9 +268,10 @@ const Image = struct {
         };
     }
 
-    /// Bytes of the textures an offscreen image owns; a screen's belong to its surface.
+    /// Bytes of the textures an offscreen image owns; a screen's belong to its surface and an
+    /// external IOSurface belongs to its producer.
     fn textureBytes(self: *const Image) u64 {
-        if (self.is_screen) return 0;
+        if (self.is_screen or self.is_external) return 0;
         const bpp: u64 = switch (self.format) {
             .rgba8 => 4,
             .a8 => 1,
@@ -273,6 +285,42 @@ const Image = struct {
         return .{ self.internal_width, self.internal_height };
     }
 };
+
+const DeferredExternalImage = struct {
+    retire_epoch: u64,
+    texture: mtl.Texture,
+    sampled: mtl.Texture,
+    surface: iosurface.IOSurfaceRef,
+    release_token: u64,
+};
+
+fn releaseExternalSurfaceResources(
+    tex: mtl.Texture,
+    sampled: mtl.Texture,
+    surface: iosurface.IOSurfaceRef,
+) void {
+    if (!sampled.isNull()) sampled.release();
+    if (!tex.isNull()) tex.release();
+    if (surface != null) {
+        iosurface.decrementUseCount(surface);
+        cf.release(surface);
+    }
+}
+
+fn fixupExternalReadback(px: []u8, swap_rb: bool, force_opaque: bool) void {
+    if (!swap_rb and !force_opaque) return;
+    var i: usize = 0;
+    while (i + 3 < px.len) : (i += 4) {
+        if (swap_rb) {
+            const tmp = px[i];
+            px[i] = px[i + 2];
+            px[i + 2] = tmp;
+        }
+        if (force_opaque) {
+            px[i + 3] = 0xFF;
+        }
+    }
+}
 
 /// What `memoryStats` reports beyond the device's own count and the buffer pool. The rendering
 /// thread stores them as resources come and go and after each submission; any thread reads.
@@ -298,6 +346,7 @@ pub const Backend = struct {
     no_iosurface: bool,
     max_image_size: u32,
     supports_a8: bool,
+    iosurface_available: bool,
 
     // Active command buffer & encoders (render thread only; at most one encoder active at a time).
     cb: mtl.CommandBuffer = .{},
@@ -392,6 +441,13 @@ pub const Backend = struct {
     released_images_mu: sync.Mutex = .{},
     released_images: buffers.ReleasedBytes = .{},
 
+    // Render-thread-only external IOSurface retirement state (never mutated by housekeepingMain).
+    deferred_external_images: std.ArrayList(DeferredExternalImage) = .empty,
+    retired_release_tokens: std.ArrayList(u64) = .empty,
+    live_external_images: usize = 0,
+    outstanding_release_tokens: usize = 0,
+    force_blit_readback_for_test: bool = false,
+
     /// Optional autorelease pool hooks called by `root.zig` around every exported C entry point.
     pub fn enterAutoreleasePool() ?*anyopaque {
         return objc.autoreleasePoolPush();
@@ -418,8 +474,7 @@ pub const Backend = struct {
         // them until `gc`) do not hold a slot, so a frame committing more than 16 (readback
         // loops, drawable acquisitions, encoder rollover) just waits for the GPU to drain, never
         // deadlocks.
-        const max_command_buffer_count: usize = 16;
-        const cq = dev.newCommandQueueWithMaxCommandBufferCount(max_command_buffer_count);
+        const cq = dev.newCommandQueueWithMaxCommandBufferCount(max_command_buffers_in_flight);
         if (cq.isNull()) {
             diag.set("metal: newCommandQueueWithMaxCommandBufferCount returned nil");
             return error.BackendUnavailable;
@@ -428,6 +483,7 @@ pub const Backend = struct {
 
         const max_img_size = dev.maxImageSize();
         const supports_a8 = mtl.textureSwizzleAvailable();
+        const iosurface_available = cf.ensureLoaded() != null and iosurface.ensureLoaded() != null;
         const color_space: u32 = if (opts.color_space == 2) 2 else 1;
         const frames_in_flight: u32 = if (opts.frames_in_flight == 3) 3 else 2;
 
@@ -442,6 +498,7 @@ pub const Backend = struct {
             .no_iosurface = (opts.flags & abi.device_metal_no_iosurface) != 0,
             .max_image_size = max_img_size,
             .supports_a8 = supports_a8,
+            .iosurface_available = iosurface_available,
             .reusable_rpd = mtl.ReusableRenderPass.init(),
             .ring = buffers.ResourceRing.init(dev),
             .main_thread_mode = std.atomic.Value(u32).init(opts.main_thread_mode),
@@ -522,12 +579,25 @@ pub const Backend = struct {
         }
         self.releaseReadbackBuffer();
 
+        // 4b. Release all deferred external IOSurface images now that GPU work is idle.
+        for (self.deferred_external_images.items) |entry| {
+            releaseExternalSurfaceResources(entry.texture, entry.sampled, entry.surface);
+        }
+        self.deferred_external_images.deinit(gpa);
+        self.retired_release_tokens.deinit(gpa);
+        self.live_external_images = 0;
+        self.outstanding_release_tokens = 0;
+
         // 5. Release all live images.
         for (self.images.items.items) |*slot| {
             if (slot.*) |*img| {
-                if (!img.depth_texture.isNull()) img.depth_texture.release();
-                if (!img.sampled.isNull()) img.sampled.release();
-                if (!img.texture.isNull()) img.texture.release();
+                if (img.is_external) {
+                    releaseExternalSurfaceResources(img.texture, img.sampled, img.ext_surface);
+                } else {
+                    if (!img.depth_texture.isNull()) img.depth_texture.release();
+                    if (!img.sampled.isNull()) img.sampled.release();
+                    if (!img.texture.isNull()) img.texture.release();
+                }
                 slot.* = null;
             }
         }
@@ -780,6 +850,7 @@ pub const Backend = struct {
             .format = img.format,
             .is_screen = img.is_screen,
             .surface_handle = img.surface_handle,
+            .is_external = img.is_external,
         };
     }
 
@@ -1209,6 +1280,26 @@ pub const Backend = struct {
         if (!img.sampled.isNull()) {
             self.cache.invalidateTexture(@intFromPtr(img.sampled.id));
         }
+        if (img.is_external) {
+            self.live_external_images -= 1;
+            if (img.last_used_epoch) |use_epoch| {
+                self.deferred_external_images.appendAssumeCapacity(.{
+                    .retire_epoch = use_epoch,
+                    .texture = img.texture,
+                    .sampled = img.sampled,
+                    .surface = img.ext_surface,
+                    .release_token = img.release_token,
+                });
+                self.reclaimDeferredExternalImages();
+            } else {
+                releaseExternalSurfaceResources(img.texture, img.sampled, img.ext_surface);
+                if (img.release_token != 0) {
+                    self.retired_release_tokens.appendAssumeCapacity(img.release_token);
+                    self.outstanding_release_tokens -= 1;
+                }
+            }
+            return;
+        }
         self.noteImageReleased(&img);
         if (!img.depth_texture.isNull()) img.depth_texture.release();
         if (!img.sampled.isNull()) img.sampled.release();
@@ -1360,6 +1451,10 @@ pub const Backend = struct {
         };
         if (img.is_screen) {
             diag.set("metal: writePixels cannot be called on a screen image");
+            return error.InvalidArgument;
+        }
+        if (img.is_external) {
+            diag.set("metal: writePixels cannot be called on an external image");
             return error.InvalidArgument;
         }
         if (img.texture.isNull()) {
@@ -1644,6 +1739,10 @@ pub const Backend = struct {
             diag.print("metal: draw unknown dst image {d}", .{dc.dst});
             return error.UnknownHandle;
         };
+        if (dst.is_external) {
+            diag.set("metal: cannot draw into an external image");
+            return error.InvalidArgument;
+        }
         const sh = self.shaders.get(dc.shader) catch {
             diag.print("metal: draw unknown shader {d}", .{dc.shader});
             return error.UnknownHandle;
@@ -1658,6 +1757,7 @@ pub const Backend = struct {
         // Resolve source textures BEFORE opening dst render pass (a screen src may acquire/copy/clear).
         var src_textures: [abi.max_src_images]mtl.Texture = @splat(.{});
         var src_screen_surfs: [abi.max_src_images]?*Surface = @splat(null);
+        var has_external_src = false;
         for (dc.srcs, 0..) |src_id, i| {
             if (src_id == 0) continue;
             if (src_id == dc.dst) {
@@ -1668,6 +1768,7 @@ pub const Backend = struct {
                 diag.print("metal: drawTriangles unknown src image {d}", .{src_id});
                 return error.UnknownHandle;
             };
+            if (src_img.is_external) has_external_src = true;
             const stex = try self.sampledTexture(src_img, diag);
             src_textures[i] = stex;
             if (src_img.is_screen) {
@@ -1894,6 +1995,19 @@ pub const Backend = struct {
             } else {
                 self.rce.setFragmentTexture(tex, i);
                 self.cache.textures[i] = h;
+            }
+        }
+        // Stamp last_used_epoch AFTER the final CB & RCE are established (handles encoder rollover
+        // and epoch 0 without any 0-sentinel ambiguity).
+        if (has_external_src) {
+            const use_epoch = self.ring.currentEpoch();
+            for (dc.srcs) |src_id| {
+                if (src_id == 0) continue;
+                if (self.images.get(src_id)) |src_img| {
+                    if (src_img.is_external) {
+                        src_img.last_used_epoch = use_epoch;
+                    }
+                } else |_| {}
             }
         }
 
@@ -2242,7 +2356,7 @@ pub const Backend = struct {
             self.device.minimumLinearTextureAlignmentForPixelFormat(pix_fmt)
         else
             0;
-        const by_render_pass = min_linear_align > 0 and std.math.isPowerOfTwo(min_linear_align);
+        const by_render_pass = !self.force_blit_readback_for_test and min_linear_align > 0 and std.math.isPowerOfTwo(min_linear_align);
         const align_bytes: usize = if (by_render_pass)
             @max(buffers.upload_alignment, min_linear_align)
         else
@@ -2325,7 +2439,8 @@ pub const Backend = struct {
                 });
                 rce.setRenderPipelineState(copy_rps);
                 rce.setCullMode(.none);
-                rce.setFragmentTexture(img.texture, 0);
+                const read_src = if (img.is_external and !img.sampled.isNull()) img.sampled else img.texture;
+                rce.setFragmentTexture(read_src, 0);
                 const src_off: [2]i32 = .{ r.rect.x0, r.rect.y0 };
                 rce.setFragmentBytes(&src_off, @sizeOf([2]i32), 0);
                 rce.drawPrimitives(.triangle, 0, 3);
@@ -2385,8 +2500,8 @@ pub const Backend = struct {
             const row_bytes = bpp * dx;
             const bpr = if (by_render_pass) buffers.alignUp(row_bytes, align_bytes) else row_bytes;
             const dst_ptr = r.dst.?;
+            const raw_len = row_bytes * dy;
             if (bpr == row_bytes) {
-                const raw_len = row_bytes * dy;
                 @memcpy(dst_ptr[0..raw_len], src_base[o .. o + raw_len]);
             } else {
                 for (0..dy) |y| {
@@ -2394,6 +2509,9 @@ pub const Backend = struct {
                     const src_off = o + y * bpr;
                     @memcpy(dst_ptr[dst_off .. dst_off + row_bytes], src_base[src_off .. src_off + row_bytes]);
                 }
+            }
+            if (img.is_external and !by_render_pass) {
+                fixupExternalReadback(dst_ptr[0..raw_len], img.readback_swap_rb, img.readback_force_opaque);
             }
             o += buffers.alignUp(bpr * dy, align_bytes);
         }
@@ -2643,12 +2761,279 @@ pub const Backend = struct {
         self.inline_quad_count = 0;
         self.using_inline_quads = false;
         self.bound_vb_offset = 0;
+        self.reclaimDeferredExternalImages();
         _ = self.publishMemory();
         if (had_err or self.isDeviceLost()) {
             self.markDeviceLost();
             diag.set("metal: command buffer execution failed");
             return error.DeviceLost;
         }
+    }
+
+    /// Queries macOS Metal IOSurface external image import capabilities into `out_info`.
+    /// Safe to call from any thread (reads only immutable capabilities cached at `init`).
+    pub fn metalExternalInfo(self: *const Backend, out_info: *abi.MetalExternalInfo) void {
+        if (!self.iosurface_available) {
+            out_info.available = 0;
+            return;
+        }
+        out_info.available = 1;
+        out_info.supports_opaque = @intFromBool(self.supports_a8);
+        out_info.supports_shared_event = 0;
+        out_info.format_count = 2;
+        out_info.formats[0] = iosurface.pixel_format_bgra;
+        out_info.formats[1] = iosurface.pixel_format_rgba;
+        out_info.reserved = 0;
+    }
+
+    /// Imports a macOS IOSurface as an unmanaged, read-only, non-atlased external image under `id`.
+    /// Must be called on the render thread. On failure, `release_token` is not registered,
+    /// `out_width`/`out_height` are unchanged, and no IOSurface ref or use count is leaked.
+    pub fn importIOSurfaceImage(
+        self: *Backend,
+        id: u32,
+        desc: *const abi.IOSurfaceDesc,
+        release_token: u64,
+        out_width: *u32,
+        out_height: *u32,
+        diag: *Diag,
+    ) Error!void {
+        if (self.isDeviceLost()) {
+            diag.set("metal: device is lost");
+            return error.DeviceLost;
+        }
+        if (id == 0) {
+            diag.set("metal: importIOSurfaceImage image_id must not be 0");
+            return error.InvalidArgument;
+        }
+        if (self.images.contains(id)) {
+            diag.print("metal: duplicate image id {d}", .{id});
+            return error.DuplicateHandle;
+        }
+        if ((desc.flags & ~abi.external_image_flag_opaque) != 0) {
+            diag.print("metal: IOSurfaceDesc contains unknown flags: 0x{x}", .{desc.flags});
+            return error.InvalidArgument;
+        }
+        if (desc.shared_event != 0 or desc.shared_event_value != 0) {
+            diag.set("metal: IOSurfaceDesc shared_event is not supported");
+            return error.Unsupported;
+        }
+        if (desc.surface == 0 or desc.surface > std.math.maxInt(usize)) {
+            diag.set("metal: IOSurfaceDesc surface handle is invalid");
+            return error.InvalidArgument;
+        }
+        if (!self.iosurface_available or cf.ensureLoaded() == null or iosurface.ensureLoaded() == null) {
+            diag.set("metal: IOSurface framework is unavailable");
+            return error.Unsupported;
+        }
+
+        const surf: iosurface.IOSurfaceRef = @ptrFromInt(@as(usize, @intCast(desc.surface)));
+
+        const cf_type = cf.getTypeID(surf);
+        const io_type = iosurface.getTypeID();
+        if (cf_type != io_type) {
+            diag.print("metal: CFTypeID {d} is not IOSurface ({d})", .{ cf_type, io_type });
+            return error.InvalidArgument;
+        }
+
+        const plane_count = iosurface.getPlaneCount(surf);
+        if (plane_count != 0) {
+            diag.print("metal: planar IOSurface (planeCount={d}) is not supported", .{plane_count});
+            return error.Unsupported;
+        }
+
+        const w = iosurface.getWidth(surf);
+        const h = iosurface.getHeight(surf);
+        if (w == 0 or h == 0 or w > self.max_image_size or h > self.max_image_size) {
+            diag.print("metal: IOSurface dimensions {d}x{d} out of range [1, {d}]", .{ w, h, self.max_image_size });
+            return error.InvalidArgument;
+        }
+
+        const bpe = iosurface.getBytesPerElement(surf);
+        if (bpe != 4) {
+            diag.print("metal: IOSurface bytesPerElement {d} must be 4", .{bpe});
+            return error.InvalidArgument;
+        }
+        const elem_w = iosurface.getElementWidth(surf);
+        const elem_h = iosurface.getElementHeight(surf);
+        if (elem_w != 1 or elem_h != 1) {
+            diag.print("metal: IOSurface element size {d}x{d} must be 1x1", .{ elem_w, elem_h });
+            return error.InvalidArgument;
+        }
+
+        const bpr = iosurface.getBytesPerRow(surf);
+        const min_bpr = std.math.mul(usize, w, 4) catch {
+            diag.set("metal: IOSurface bytesPerRow calculation overflow");
+            return error.InvalidArgument;
+        };
+        if (bpr < min_bpr) {
+            diag.print("metal: IOSurface bytesPerRow {d} < width*4 ({d})", .{ bpr, min_bpr });
+            return error.InvalidArgument;
+        }
+
+        const alloc_size = iosurface.getAllocSize(surf);
+        const min_alloc = std.math.mul(usize, bpr, h) catch {
+            diag.set("metal: IOSurface allocSize calculation overflow");
+            return error.InvalidArgument;
+        };
+        if (alloc_size < min_alloc) {
+            diag.print("metal: IOSurface allocSize {d} < bytesPerRow*height ({d})", .{ alloc_size, min_alloc });
+            return error.InvalidArgument;
+        }
+
+        const pf = iosurface.getPixelFormat(surf);
+        const mtl_pf: mtl.PixelFormat = switch (pf) {
+            iosurface.pixel_format_bgra => .bgra8_unorm,
+            iosurface.pixel_format_rgba => .rgba8_unorm,
+            else => {
+                diag.print("metal: unsupported IOSurface pixel format 0x{x}", .{pf});
+                return error.Unsupported;
+            },
+        };
+        const swap_rb = (pf == iosurface.pixel_format_bgra);
+        const is_opaque = (desc.flags & abi.external_image_flag_opaque) != 0;
+        if (is_opaque and !self.supports_a8) {
+            diag.set("metal: Opaque IOSurface requires MTLTextureSwizzle support");
+            return error.Unsupported;
+        }
+
+        // Maintain 2-level infallible capacity invariants BEFORE retaining OS resources:
+        //   deferred_external_images.capacity >= deferred.len + live_external_images + 1
+        //   retired_release_tokens.capacity   >= retired.len + outstanding_release_tokens + 1 (if token != 0)
+        self.deferred_external_images.ensureUnusedCapacity(self.gpa, self.live_external_images + 1) catch {
+            diag.set("metal: out of memory reserving deferred external image slot");
+            return error.OutOfMemory;
+        };
+        if (release_token != 0) {
+            self.retired_release_tokens.ensureUnusedCapacity(self.gpa, self.outstanding_release_tokens + 1) catch {
+                diag.set("metal: out of memory reserving retired release token slot");
+                return error.OutOfMemory;
+            };
+        }
+
+        // Retain surface and pin its use count; LIFO errdefers unwind in exact reverse order.
+        _ = cf.retain(surf);
+        iosurface.incrementUseCount(surf);
+        errdefer {
+            iosurface.decrementUseCount(surf);
+            cf.release(surf);
+        }
+
+        var usage: usize = mtl.texture_usage_shader_read;
+        if (is_opaque) usage |= mtl.texture_usage_pixel_format_view;
+        const tex = self.device.newTextureWithIOSurface(.{
+            .texture_type = .type_2d,
+            .pixel_format = mtl_pf,
+            .width = w,
+            .height = h,
+            .storage_mode = self.device.textureStorageMode(),
+            .usage = usage,
+        }, surf, 0);
+        if (tex.isNull()) {
+            diag.print("metal: newTextureWithIOSurface({d}x{d}, format=0x{x}) failed", .{ w, h, pf });
+            return error.OutOfMemory;
+        }
+        errdefer tex.release();
+
+        var sampled: mtl.Texture = .{};
+        if (is_opaque) {
+            sampled = tex.newTextureViewWithSwizzle(mtl_pf, .type_2d, mtl.TextureSwizzleChannels.rgb1);
+            if (sampled.isNull()) {
+                diag.print("metal: newTextureViewWithSwizzle({d}x{d}) for opaque IOSurface failed", .{ w, h });
+                return error.Internal;
+            }
+            if (sampled.id == tex.id) {
+                diag.set("metal: newTextureViewWithSwizzle returned alias of backing texture");
+                return error.Internal;
+            }
+        }
+        errdefer if (!sampled.isNull()) sampled.release();
+
+        const w32: u32 = @intCast(w);
+        const h32: u32 = @intCast(h);
+        try self.images.put(self.gpa, id, .{
+            .width = w32,
+            .height = h32,
+            .internal_width = w32,
+            .internal_height = h32,
+            .format = .rgba8,
+            .is_screen = false,
+            .surface_handle = 0,
+            .texture = tex,
+            .sampled = sampled,
+            .is_external = true,
+            .ext_surface = surf,
+            .release_token = release_token,
+            .last_used_epoch = null,
+            .readback_swap_rb = swap_rb,
+            .readback_force_opaque = is_opaque,
+        });
+
+        self.live_external_images += 1;
+        if (release_token != 0) self.outstanding_release_tokens += 1;
+        out_width.* = w32;
+        out_height.* = h32;
+    }
+
+    fn reclaimDeferredExternalImages(self: *Backend) void {
+        if (self.deferred_external_images.items.len == 0) return;
+        const oldest_cb_epoch = self.ring.oldestPendingCommandBufferEpoch();
+        const retire_before: ?u64 = if (!self.cb.isNull()) blk: {
+            const cur = self.ring.currentEpoch();
+            break :blk if (oldest_cb_epoch) |o| @min(o, cur) else cur;
+        } else oldest_cb_epoch;
+
+        var write_idx: usize = 0;
+        for (self.deferred_external_images.items) |entry| {
+            const ready = if (retire_before) |rb| entry.retire_epoch < rb else true;
+            if (ready) {
+                releaseExternalSurfaceResources(entry.texture, entry.sampled, entry.surface);
+                if (entry.release_token != 0) {
+                    self.retired_release_tokens.appendAssumeCapacity(entry.release_token);
+                    self.outstanding_release_tokens -= 1;
+                }
+            } else {
+                self.deferred_external_images.items[write_idx] = entry;
+                write_idx += 1;
+            }
+        }
+        self.deferred_external_images.shrinkRetainingCapacity(write_idx);
+    }
+
+    pub fn pollRetiredExternalImages(
+        self: *Backend,
+        out_tokens: []u64,
+        diag: *Diag,
+    ) Error!u32 {
+        const hk = self.ring.tickHousekeeping(self.gpa);
+        self.reclaimReleasedImages(hk.oldest_epoch);
+        self.mem.in_flight_buffer_bytes.store(hk.in_flight.bytes, .monotonic);
+        self.mem.in_flight_buffer_count.store(hk.in_flight.count, .monotonic);
+        self.mem.in_flight_submissions.store(hk.in_flight_submissions, .monotonic);
+        if (hk.had_error) {
+            self.markDeviceLost();
+            self.reclaimDeferredExternalImages();
+            diag.set("metal: command buffer execution failed");
+            return error.DeviceLost;
+        }
+        if (self.isDeviceLost()) {
+            diag.set("metal: device is lost");
+            return error.DeviceLost;
+        }
+        self.reclaimDeferredExternalImages();
+        if (hk.pending) self.armHousekeeping();
+
+        const n = @min(out_tokens.len, self.retired_release_tokens.items.len);
+        if (n == 0) return 0;
+        const start = self.retired_release_tokens.items.len - n;
+        @memcpy(out_tokens[0..n], self.retired_release_tokens.items[start..]);
+        self.retired_release_tokens.shrinkRetainingCapacity(start);
+        return @intCast(n);
+    }
+
+    pub fn submitWouldWait(self: *Backend) bool {
+        if (self.isDeviceLost()) return false;
+        return self.ring.inFlightCommandBufferCount() >= max_command_buffers_in_flight;
     }
 
     pub fn setMainThreadMode(self: *Backend, mode: u32) void {
@@ -2966,6 +3351,7 @@ pub const Backend = struct {
 
     pub fn gcBuffers(self: *Backend) void {
         self.ring.gc(self.gpa) catch self.markDeviceLost();
+        self.reclaimDeferredExternalImages();
         // The housekeeping thread reclaims completed sealed submissions and evicts what stays
         // idle in the pool, should no further gc come.
         if (self.publishMemory()) self.armHousekeeping();
@@ -3997,6 +4383,608 @@ test "render-pass linear readback handles RGBA8, A8, non-aligned widths, partial
         }
     }
     try std.testing.expect(!be.isDeviceLost());
+}
+
+fn fillExternalTestIOSurface(
+    surf: iosurface.IOSurfaceRef,
+    w: usize,
+    h: usize,
+    pixel_format: u32,
+    is_opaque: bool,
+    want: []u8,
+) !void {
+    const px = iosurface.lock(surf) orelse return error.TestUnexpectedResult;
+    defer iosurface.unlock(surf);
+    const is_bgra = (pixel_format == iosurface.pixel_format_bgra);
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const b0: u8 = if (x == 0 and y == 0) 17 else @truncate(17 + x * 7 + y * 3);
+            const b1: u8 = if (x == 0 and y == 0) 34 else @truncate(34 + x * 5 + y * 11);
+            const b2: u8 = if (x == 0 and y == 0) 51 else @truncate(51 + x * 13 + y * 2);
+            const b3: u8 = if ((x == 0 and y == 0) or (x == w - 1 and y == h - 1)) 0 else @truncate(x * 17 + y * 19);
+
+            const s_off = y * px.stride + x * 4;
+            px.base[s_off + 0] = b0;
+            px.base[s_off + 1] = b1;
+            px.base[s_off + 2] = b2;
+            px.base[s_off + 3] = b3;
+
+            const d_off = (y * w + x) * 4;
+            if (is_bgra) {
+                want[d_off + 0] = b2;
+                want[d_off + 1] = b1;
+                want[d_off + 2] = b0;
+            } else {
+                want[d_off + 0] = b0;
+                want[d_off + 1] = b1;
+                want[d_off + 2] = b2;
+            }
+            want[d_off + 3] = if (is_opaque) 0xFF else b3;
+        }
+    }
+}
+
+fn createMalformedTestIOSurface(width: u32, height: u32, pixel_format: u32, bpe: i32) iosurface.IOSurfaceRef {
+    const f = iosurface.ensureLoaded() orelse return null;
+    const dict = cf.createMutableDictionary() orelse return null;
+    defer cf.release(dict);
+
+    const kvs = [_]struct { key: cf.CFStringRef, val: i32 }{
+        .{ .key = f.k_width, .val = @intCast(width) },
+        .{ .key = f.k_height, .val = @intCast(height) },
+        .{ .key = f.k_bytes_per_element, .val = bpe },
+        .{ .key = f.k_pixel_format, .val = @bitCast(pixel_format) },
+    };
+    for (kvs) |kv| {
+        const num = cf.createNumberI32(kv.val) orelse return null;
+        cf.dictionarySetValue(dict, kv.key, num);
+        cf.release(num);
+    }
+    return f.create(dict);
+}
+
+fn createExternalSampleTestShader(be: *Backend, shader_id: u32, diag: *Diag) Error!void {
+    const vs_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct VIn {
+        \\    float2 pos   [[attribute(0)]];
+        \\    float2 tex   [[attribute(1)]];
+        \\    float4 color [[attribute(2)]];
+        \\    float4 custom [[attribute(3)]];
+        \\};
+        \\struct Internal {
+        \\    float4 pad[14];
+        \\    float4x4 projection;
+        \\};
+        \\struct VOut {
+        \\    float4 pos [[position]];
+        \\    float2 tex;
+        \\};
+        \\vertex VOut ggfx_ext_vs(VIn in [[stage_in]], constant Internal& u [[buffer(1)]]) {
+        \\    VOut out;
+        \\    out.pos = u.projection * float4(in.pos, 0.0f, 1.0f);
+        \\    out.tex = in.tex;
+        \\    return out;
+        \\}
+    ;
+    const fs_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct VOut {
+        \\    float4 pos [[position]];
+        \\    float2 tex;
+        \\};
+        \\fragment float4 ggfx_ext_fs(VOut in [[stage_in]], texture2d<float> src0 [[texture(0)]]) {
+        \\    return src0.read(uint2(in.tex));
+        \\}
+    ;
+    const desc = abi.ShaderDesc{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.msl),
+        .texture_count = 1,
+        .user_uniform_dwords = 0,
+        .flags = 0,
+        .reserved = 0,
+        .vertex = .{
+            .code = vs_src.ptr,
+            .code_len = vs_src.len,
+            .entry = "ggfx_ext_vs",
+            .entry_len = "ggfx_ext_vs".len,
+            .reserved = 0,
+        },
+        .fragment = .{
+            .code = fs_src.ptr,
+            .code_len = fs_src.len,
+            .entry = "ggfx_ext_fs",
+            .entry_len = "ggfx_ext_fs".len,
+            .reserved = 0,
+        },
+    };
+    try be.createShader(shader_id, &desc, diag);
+}
+
+fn makeOrthoInternalUniforms(w: u32, h: u32) [abi.internal_uniform_dwords]u32 {
+    var u: [abi.internal_uniform_dwords]u32 = @splat(0);
+    const fw: f32 = @floatFromInt(w);
+    const fh: f32 = @floatFromInt(h);
+    // Projection matrix at dwords [56..72] mapping [0..w]x[0..h] to [-1..1]x[1..-1].
+    u[56 + 0] = @bitCast(2.0 / fw);
+    u[56 + 5] = @bitCast(-2.0 / fh);
+    u[56 + 10] = @bitCast(@as(f32, 1.0));
+    u[56 + 12] = @bitCast(@as(f32, -1.0));
+    u[56 + 13] = @bitCast(@as(f32, 1.0));
+    u[56 + 15] = @bitCast(@as(f32, 1.0));
+    return u;
+}
+
+fn makeFullQuadVertices(w: u32, h: u32) [4 * 12]f32 {
+    const fw: f32 = @floatFromInt(w);
+    const fh: f32 = @floatFromInt(h);
+    return .{
+        0,  0,  0,  0,  1, 1, 1, 1, 0, 0, 0, 0,
+        fw, 0,  fw, 0,  1, 1, 1, 1, 0, 0, 0, 0,
+        0,  fh, 0,  fh, 1, 1, 1, 1, 0, 0, 0, 0,
+        fw, fh, fw, fh, 1, 1, 1, 1, 0, 0, 0, 0,
+    };
+}
+
+test "metalExternalInfo reports IOSurface capabilities (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    var info = std.mem.zeroes(abi.MetalExternalInfo);
+    info.struct_size = @sizeOf(abi.MetalExternalInfo);
+    be.metalExternalInfo(&info);
+    try std.testing.expectEqual(@as(u32, 1), info.available);
+    try std.testing.expectEqual(@as(u32, @intFromBool(be.supports_a8)), info.supports_opaque);
+    try std.testing.expectEqual(@as(u32, 0), info.supports_shared_event);
+    try std.testing.expectEqual(@as(u32, 2), info.format_count);
+    try std.testing.expectEqual(iosurface.pixel_format_bgra, info.formats[0]);
+    try std.testing.expectEqual(iosurface.pixel_format_rgba, info.formats[1]);
+    try std.testing.expectEqual(@as(u32, 0), info.reserved);
+    try std.testing.expect(!be.submitWouldWait());
+}
+
+test "importIOSurfaceImage 17x9 BGRA/RGBA and Opaque draw and readPixels parity (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const w: u32 = 17;
+    const h: u32 = 9;
+    try createExternalSampleTestShader(be, 1, &diag);
+    try be.newImage(100, w, h, w, h, .rgba8, false, &diag);
+
+    const formats = [_]u32{ iosurface.pixel_format_bgra, iosurface.pixel_format_rgba };
+    const opaques = [_]bool{ false, true };
+    var next_id: u32 = 10;
+
+    for (formats) |pf| {
+        for (opaques) |is_opaque| {
+            if (is_opaque and !be.supports_a8) continue;
+
+            const surf = iosurface.createWithFormat(w, h, pf, 1) orelse return error.TestUnexpectedResult;
+            defer cf.release(surf);
+
+            var want: [w * h * 4]u8 = undefined;
+            try fillExternalTestIOSurface(surf, w, h, pf, is_opaque, &want);
+            try std.testing.expect(!iosurface.isInUse(surf));
+
+            const id = next_id;
+            next_id += 1;
+            const desc = abi.IOSurfaceDesc{
+                .struct_size = @sizeOf(abi.IOSurfaceDesc),
+                .flags = if (is_opaque) abi.external_image_flag_opaque else 0,
+                .surface = @intFromPtr(surf),
+            };
+            var out_w: u32 = 0;
+            var out_h: u32 = 0;
+            try be.importIOSurfaceImage(id, &desc, id, &out_w, &out_h, &diag);
+            try std.testing.expectEqual(w, out_w);
+            try std.testing.expectEqual(h, out_h);
+            try std.testing.expect(iosurface.isInUse(surf));
+
+            // 1. Direct readPixels via both unified-memory render-pass AND forced blit + CPU fixup.
+            for ([_]bool{ false, true }) |force_blit| {
+                be.force_blit_readback_for_test = force_blit;
+                var full: [w * h * 4]u8 = @splat(0);
+                var corner: [4]u8 = @splat(0);
+                var sub: [3 * 5 * 4]u8 = @splat(0);
+                const reads = [_]abi.ReadRegion{
+                    .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }, .dst = &full, .dst_len = full.len },
+                    .{ .rect = .{ .x0 = w - 1, .y0 = h - 1, .x1 = w, .y1 = h }, .dst = &corner, .dst_len = corner.len },
+                    .{ .rect = .{ .x0 = 5, .y0 = 2, .x1 = 8, .y1 = 7 }, .dst = &sub, .dst_len = sub.len },
+                };
+                try be.readPixels(id, &reads, &diag);
+                try std.testing.expectEqualSlices(u8, &want, &full);
+                const br_off = ((h - 1) * w + (w - 1)) * 4;
+                try std.testing.expectEqualSlices(u8, want[br_off .. br_off + 4], &corner);
+                for (0..5) |y| {
+                    const s_off = ((2 + y) * w + 5) * 4;
+                    const d_off = y * 3 * 4;
+                    try std.testing.expectEqualSlices(u8, want[s_off .. s_off + 12], sub[d_off .. d_off + 12]);
+                }
+            }
+            be.force_blit_readback_for_test = false;
+
+            // 2. Sample external image via drawTriangles into offscreen target 100 and read back.
+            try be.beginBatch(&diag);
+            const verts = makeFullQuadVertices(w, h);
+            const idxs = [_]u32{ 0, 1, 2, 1, 3, 2 };
+            try be.setVertices(&verts, &idxs, &diag);
+            const internal = makeOrthoInternalUniforms(w, h);
+            const regions = [_]abi.DrawRegion{.{
+                .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+                .index_count = 6,
+                .reserved = 0,
+            }};
+            const dc = replayer.DrawCall{
+                .dst = 100,
+                .srcs = .{ id, 0, 0, 0 },
+                .shader = 1,
+                .index_offset = 0,
+                .blend = .{
+                    .src_rgb = @backingInt(mtl.BlendFactor.one),
+                    .src_a = @backingInt(mtl.BlendFactor.one),
+                    .dst_rgb = @backingInt(mtl.BlendFactor.zero),
+                    .dst_a = @backingInt(mtl.BlendFactor.zero),
+                    .op_rgb = @backingInt(mtl.BlendOperation.add),
+                    .op_a = @backingInt(mtl.BlendOperation.add),
+                },
+                .internal = &internal,
+                .internal_version = id,
+                .user = &.{},
+                .user_version = 0,
+                .regions = &regions,
+            };
+            try be.drawTriangles(&dc, &diag);
+            var res: abi.SubmitResult = undefined;
+            try be.endBatch(.end_frame, &res, &diag);
+
+            var drawn: [w * h * 4]u8 = @splat(0);
+            const dst_reads = [_]abi.ReadRegion{.{
+                .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h },
+                .dst = &drawn,
+                .dst_len = drawn.len,
+            }};
+            try be.readPixels(100, &dst_reads, &diag);
+            try std.testing.expectEqualSlices(u8, &want, &drawn);
+
+            try be.disposeImage(id);
+            var toks: [4]u64 = undefined;
+            var got_tok: u64 = 0;
+            var waited: usize = 0;
+            while (waited < 200) : (waited += 1) {
+                const n = try be.pollRetiredExternalImages(&toks, &diag);
+                if (n > 0) {
+                    try std.testing.expectEqual(@as(u32, 1), n);
+                    got_tok = toks[0];
+                    break;
+                }
+                time.sleepNs(2 * std.time.ns_per_ms);
+            }
+            try std.testing.expectEqual(@as(u64, id), got_tok);
+            try std.testing.expect(!iosurface.isInUse(surf));
+        }
+    }
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "importIOSurfaceImage rejects malformed surfaces without SIGABRT (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    var w: u32 = 99;
+    var h: u32 = 88;
+
+    // 1. surface == 0 -> InvalidArgument
+    const zero_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = 0 };
+    try std.testing.expectError(error.InvalidArgument, be.importIOSurfaceImage(1, &zero_desc, 1, &w, &h, &diag));
+
+    // 2. Valid non-IOSurface CFType (CFStringRef) -> InvalidArgument
+    const cf_str = cf.colorSpaceName(1) orelse return error.TestUnexpectedResult;
+    const str_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(cf_str) };
+    try std.testing.expectError(error.InvalidArgument, be.importIOSurfaceImage(1, &str_desc, 1, &w, &h, &diag));
+
+    // 3. Mismatched BytesPerElement=1 with 'BGRA' (would SIGABRT inside Metal if unvalidated!) -> InvalidArgument
+    const bad_bpe = createMalformedTestIOSurface(64, 64, iosurface.pixel_format_bgra, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(bad_bpe);
+    const bad_bpe_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(bad_bpe) };
+    try std.testing.expectError(error.InvalidArgument, be.importIOSurfaceImage(1, &bad_bpe_desc, 1, &w, &h, &diag));
+    try std.testing.expect(!iosurface.isInUse(bad_bpe));
+
+    // 4. Unsupported pixel format ('ARGB' = 0x41524742) -> Unsupported
+    const bad_pf = createMalformedTestIOSurface(16, 16, 0x41524742, 4) orelse return error.TestUnexpectedResult;
+    defer cf.release(bad_pf);
+    const bad_pf_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(bad_pf) };
+    try std.testing.expectError(error.Unsupported, be.importIOSurfaceImage(1, &bad_pf_desc, 1, &w, &h, &diag));
+    try std.testing.expect(!iosurface.isInUse(bad_pf));
+
+    // 5. shared_event != 0 -> Unsupported
+    const good = iosurface.createBGRA(16, 16, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(good);
+    const ev_desc = abi.IOSurfaceDesc{
+        .struct_size = @sizeOf(abi.IOSurfaceDesc),
+        .flags = 0,
+        .surface = @intFromPtr(good),
+        .shared_event = 1,
+    };
+    try std.testing.expectError(error.Unsupported, be.importIOSurfaceImage(1, &ev_desc, 1, &w, &h, &diag));
+    try std.testing.expect(!iosurface.isInUse(good));
+
+    // 6. Duplicate ID -> DuplicateHandle, leaving surface unpinned and dims unchanged.
+    const good_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(good) };
+    try be.importIOSurfaceImage(1, &good_desc, 7, &w, &h, &diag);
+    try std.testing.expectEqual(@as(u32, 16), w);
+    try std.testing.expectEqual(@as(u32, 16), h);
+    try std.testing.expectError(error.DuplicateHandle, be.importIOSurfaceImage(1, &good_desc, 8, &w, &h, &diag));
+    try be.disposeImage(1);
+    var toks: [4]u64 = undefined;
+    try std.testing.expectEqual(@as(u32, 1), try be.pollRetiredExternalImages(&toks, &diag));
+    try std.testing.expectEqual(@as(u64, 7), toks[0]);
+    try std.testing.expect(!iosurface.isInUse(good));
+}
+
+test "external IOSurface epoch 0 draw, Pass 1 refusal, token cap draining, and deinit cleanup (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    var be_deinited = false;
+    defer if (!be_deinited) be.deinit();
+
+    const w: u32 = 17;
+    const h: u32 = 9;
+    try createExternalSampleTestShader(be, 1, &diag);
+    try be.newImage(2, w, h, w, h, .rgba8, false, &diag);
+
+    const surf0 = iosurface.createBGRA(w, h, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(surf0);
+
+    const desc0 = abi.IOSurfaceDesc{
+        .struct_size = @sizeOf(abi.IOSurfaceDesc),
+        .flags = 0,
+        .surface = @intFromPtr(surf0),
+    };
+    var out_w: u32 = 0;
+    var out_h: u32 = 0;
+    try be.importIOSurfaceImage(1, &desc0, 0xCAFE, &out_w, &out_h, &diag);
+    try std.testing.expect(iosurface.isInUse(surf0));
+
+    // imageMeta reports is_external == true so replayer Pass 1 refuses WRITE_PIXELS and draw dst.
+    const meta = be.imageMeta(1) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(meta.is_external);
+    try std.testing.expectEqual(w, meta.internal_width);
+    try std.testing.expectEqual(h, meta.internal_height);
+
+    // Pass 1 refusal via replayer.validateBatch for WRITE_PIXELS on external image.
+    {
+        var cmd_buf: [256]u8 align(8) = @splat(0);
+        const rec_size = @sizeOf(abi.CmdWritePixels) + @sizeOf(abi.PixelsRegion);
+        const cmd: *abi.CmdWritePixels = @ptrCast(@alignCast(&cmd_buf[0]));
+        cmd.* = .{
+            .hdr = .{ .op = @backingInt(abi.Op.write_pixels), .flags = 0, .size = rec_size, .aux = 0 },
+            .image_id = 1,
+            .count = 1,
+        };
+        const reg: *abi.PixelsRegion = @ptrCast(@alignCast(&cmd_buf[@sizeOf(abi.CmdWritePixels)]));
+        reg.* = .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, .payload_offset = 0, .payload_len = 4 };
+        var payload: [4]u8 align(16) = .{ 1, 2, 3, 4 };
+        var batch = abi.Batch{
+            .struct_size = @sizeOf(abi.Batch),
+            .cmd_count = 1,
+            .cmds = &cmd_buf,
+            .cmds_len = rec_size,
+            .payload = &payload,
+            .payload_len = payload.len,
+            .sequence = 1,
+        };
+        try std.testing.expectError(error.InvalidArgument, replayer.validateBatch(gpa, be, &batch, null, &diag));
+    }
+
+    // Pass 1 refusal via replayer.validateBatch for DRAW_TRIANGLES targeting external image.
+    {
+        var cmd_buf: [512]u8 align(8) = @splat(0);
+        const rec_size = @sizeOf(abi.CmdDrawTriangles) + @sizeOf(abi.DrawRegion);
+        const cmd: *abi.CmdDrawTriangles = @ptrCast(@alignCast(&cmd_buf[0]));
+        cmd.* = std.mem.zeroInit(abi.CmdDrawTriangles, .{
+            .hdr = .{ .op = @backingInt(abi.Op.draw_triangles), .flags = 0, .size = rec_size, .aux = 0 },
+            .dst_id = 1,
+            .shader_id = 1,
+            .region_count = 1,
+            .internal_version = 1,
+            .internal_offset = 0,
+        });
+        const reg: *abi.DrawRegion = @ptrCast(@alignCast(&cmd_buf[@sizeOf(abi.CmdDrawTriangles)]));
+        reg.* = .{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }, .index_count = 0, .reserved = 0 };
+        var payload: [abi.internal_uniform_bytes]u8 align(16) = @splat(0);
+        var batch = abi.Batch{
+            .struct_size = @sizeOf(abi.Batch),
+            .cmd_count = 1,
+            .cmds = &cmd_buf,
+            .cmds_len = rec_size,
+            .payload = &payload,
+            .payload_len = payload.len,
+            .sequence = 2,
+        };
+        try std.testing.expectError(error.InvalidArgument, replayer.validateBatch(gpa, be, &batch, null, &diag));
+    }
+
+    // Backend-level guards refuse direct writePixels and drawTriangles(dst=external).
+    {
+        const wreg = [_]abi.PixelsRegion{.{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, .payload_offset = 0, .payload_len = 4 }};
+        const wpay = [_]u8{ 1, 2, 3, 4 };
+        try std.testing.expectError(error.InvalidArgument, be.writePixels(1, &wreg, &wpay, 0, &diag));
+    }
+
+    // Epoch 0 first-submit draw + immediate dispose BEFORE endBatch: must NOT retire while CB 0 is open!
+    try std.testing.expectEqual(@as(u64, 0), be.ring.currentEpoch());
+    try be.beginBatch(&diag);
+    const verts = makeFullQuadVertices(w, h);
+    const idxs = [_]u32{ 0, 1, 2, 1, 3, 2 };
+    try be.setVertices(&verts, &idxs, &diag);
+    const internal = makeOrthoInternalUniforms(w, h);
+    const regions = [_]abi.DrawRegion{.{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }, .index_count = 6, .reserved = 0 }};
+    const bad_dst_dc = replayer.DrawCall{
+        .dst = 1,
+        .srcs = .{ 2, 0, 0, 0 },
+        .shader = 1,
+        .index_offset = 0,
+        .blend = .{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 },
+        .internal = &internal,
+        .internal_version = 1,
+        .user = &.{},
+        .user_version = 0,
+        .regions = &regions,
+    };
+    try std.testing.expectError(error.InvalidArgument, be.drawTriangles(&bad_dst_dc, &diag));
+
+    const dc = replayer.DrawCall{
+        .dst = 2,
+        .srcs = .{ 1, 0, 0, 0 },
+        .shader = 1,
+        .index_offset = 0,
+        .blend = .{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 },
+        .internal = &internal,
+        .internal_version = 1,
+        .user = &.{},
+        .user_version = 0,
+        .regions = &regions,
+    };
+    try be.drawTriangles(&dc, &diag);
+    try std.testing.expectEqual(@as(?u64, 0), (try be.images.get(1)).last_used_epoch);
+    try be.disposeImage(1);
+
+    // Still inside uncommitted epoch 0: poll must return 0 and surface must stay in use!
+    var toks: [8]u64 = undefined;
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+    try std.testing.expect(iosurface.isInUse(surf0));
+
+    var res: abi.SubmitResult = undefined;
+    try be.endBatch(.intermediate, &res, &diag);
+
+    // Wait for GPU completion via pollRetiredExternalImages without ending the frame.
+    var got_cafe = false;
+    var waited: usize = 0;
+    while (waited < 300) : (waited += 1) {
+        const n = try be.pollRetiredExternalImages(&toks, &diag);
+        if (n > 0) {
+            try std.testing.expectEqual(@as(u32, 1), n);
+            try std.testing.expectEqual(@as(u64, 0xCAFE), toks[0]);
+            got_cafe = true;
+            break;
+        }
+        time.sleepNs(2 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(got_cafe);
+    try std.testing.expect(!iosurface.isInUse(surf0));
+
+    // Verify 2-level capacity invariant with >64 imports + cap=0 / cap=1 draining + token=0 release.
+    const bulk_count = 70;
+    var bulk_surfs: [bulk_count]iosurface.IOSurfaceRef = undefined;
+    for (0..bulk_count) |i| {
+        bulk_surfs[i] = iosurface.createBGRA(4, 4, 1) orelse return error.TestUnexpectedResult;
+    }
+    defer for (bulk_surfs) |s| cf.release(s);
+
+    for (0..bulk_count) |i| {
+        const d = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(bulk_surfs[i]) };
+        const id: u32 = @intCast(200 + i);
+        // Make i == 0 a token-0 image to test zero-token reclamation too.
+        const tok: u64 = if (i == 0) 0 else @as(u64, 1000 + i);
+        try be.importIOSurfaceImage(id, &d, tok, &out_w, &out_h, &diag);
+    }
+    for (0..bulk_count) |i| {
+        try be.disposeImage(@intCast(200 + i));
+    }
+    // cap == 0 must not lose any tokens and token-0 surface must already be released.
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&.{}, &diag));
+    try std.testing.expect(!iosurface.isInUse(bulk_surfs[0]));
+
+    var drained: usize = 0;
+    var single: [1]u64 = undefined;
+    while (try be.pollRetiredExternalImages(&single, &diag) == 1) {
+        drained += 1;
+    }
+    try std.testing.expectEqual(@as(usize, bulk_count - 1), drained);
+    for (bulk_surfs) |s| {
+        try std.testing.expect(!iosurface.isInUse(s));
+    }
+
+    // Verify deinit releases both a live external image and an unpolled deferred external image cleanly.
+    const surf_live = iosurface.createBGRA(8, 8, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(surf_live);
+    const surf_def = iosurface.createBGRA(8, 8, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(surf_def);
+
+    const d_live = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf_live) };
+    const d_def = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf_def) };
+    try be.importIOSurfaceImage(500, &d_live, 500, &out_w, &out_h, &diag);
+    try be.importIOSurfaceImage(501, &d_def, 501, &out_w, &out_h, &diag);
+
+    try be.beginBatch(&diag);
+    try be.setVertices(&verts, &idxs, &diag);
+    const dc_def = replayer.DrawCall{
+        .dst = 2,
+        .srcs = .{ 501, 0, 0, 0 },
+        .shader = 1,
+        .index_offset = 0,
+        .blend = .{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 0 },
+        .internal = &internal,
+        .internal_version = 2,
+        .user = &.{},
+        .user_version = 0,
+        .regions = &regions,
+    };
+    try be.drawTriangles(&dc_def, &diag);
+    try be.disposeImage(501);
+    // Leave 500 live and 501 deferred on an uncommitted CB, then call deinit()!
+    be.deinit();
+    be_deinited = true;
+
+    try std.testing.expect(!iosurface.isInUse(surf_live));
+    try std.testing.expect(!iosurface.isInUse(surf_def));
 }
 
 test "instanced multi-region writePixels with uchar4, non-PoT bounds, >128 regions, and out-of-order shared offsets (O2/O5, real Metal)" {

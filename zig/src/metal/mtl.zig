@@ -185,6 +185,13 @@ pub const TextureSwizzleChannels = extern struct {
         .blue = @backingInt(TextureSwizzle.red),
         .alpha = @backingInt(TextureSwizzle.red),
     };
+
+    pub const rgb1 = TextureSwizzleChannels{
+        .red = @backingInt(TextureSwizzle.red),
+        .green = @backingInt(TextureSwizzle.green),
+        .blue = @backingInt(TextureSwizzle.blue),
+        .alpha = @backingInt(TextureSwizzle.one),
+    };
 };
 
 pub const Origin = extern struct {
