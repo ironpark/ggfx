@@ -53,7 +53,10 @@ fn fract_bits(v: vec4<f32>) -> vec4<f32> {
 }
 `
 
-// roundBitsText holds round_bits. It calls trunc_bits.
+// roundBitsText holds round_bits. It calls trunc_bits. The comparison "!=" of odd has two whole numbers or
+// two values that are not finite. For a value that is not finite, d is a NaN, both comparisons of d are
+// false, and odd is not read. So an ordered "!=" gives the result of the unordered "!=" of WGSL here, and
+// the text needs no form for WGSLOptions.UnorderedFloatNeq.
 const roundBitsText = `fn round_bits(v: vec4<f32>) -> vec4<f32> {
   let t = trunc_bits(v);
   let d = abs(v - t);
@@ -71,6 +74,12 @@ type WGSLOptions struct {
 	// gives 3, and TGSI and WGSL want 2. round_bits does not depend on the rounding of the backend. The other
 	// rounding opcodes keep the functions of WGSL in a shader without a loop.
 	ForceRoundBits bool
+	// UnorderedFloatNeq writes the float comparison "!=" of SNE and FSNE as "!(a == b)". The comparison of
+	// WGSL is true when an operand is a NaN, and TGSI wants that result: FSNE of a NaN and itself is true.
+	// The SPIR-V writer of naga v0.22.12 writes "!=" as OpFOrdNotEqual, which is false for a NaN. It writes
+	// "==" as OpFOrdEqual, which is false for a NaN too, and "!" as OpLogicalNot, so the text of the option
+	// is true for a NaN. The integer comparison of USNE keeps "!=".
+	UnorderedFloatNeq bool
 }
 
 // roundHelpers returns the functions that the code of s calls. A shader with a loop gets roundText when it
@@ -93,19 +102,39 @@ func roundHelpers(s *Shader, o WGSLOptions) string {
 }
 
 // floatText is floatExpr with the functions of roundText in a shader with a loop. With the option
-// ForceRoundBits, ROUND calls round_bits in each shader.
+// ForceRoundBits, ROUND calls round_bits in each shader. With the option UnorderedFloatNeq, SNE compares
+// with notEqualText.
 func (w writer) floatText(op string, args []string) (string, error) {
 	if name := roundFuncs[op]; name != "" && (w.loop || (w.roundBits && op == "ROUND")) {
 		return name + args[0], nil
+	}
+	if w.unorderedNeq && op == "SNE" {
+		return selectText("vec4<f32>(0.0)", "vec4<f32>(1.0)", notEqualText(args[0], args[1])), nil
 	}
 	return floatExpr(op, args)
 }
 
 // uintText is uintExpr with trunc_bits for F2I in a shader with a loop. The HLSL compiler replaces a
 // conversion to a signed integer and back by its operand when it takes the operand for a whole number.
+// With the option UnorderedFloatNeq, FSNE compares with notEqualText. USNE compares integers, so it keeps
+// the text of uintExpr.
 func (w writer) uintText(op string, args []string) (string, error) {
 	if w.loop && op == "F2I" {
 		return uintExpr(op, []string{"trunc_bits" + args[0]})
 	}
+	if w.unorderedNeq && op == "FSNE" {
+		return selectText("vec4<u32>(0u)", "vec4<u32>(4294967295u)", notEqualText(args[0], args[1])), nil
+	}
 	return uintExpr(op, args)
+}
+
+// notEqualText returns the condition that is true where a differs from b or one of them is a NaN, without
+// the operator "!=", see WGSLOptions.UnorderedFloatNeq.
+func notEqualText(a, b string) string {
+	return "!(" + a + " == " + b + ")"
+}
+
+// selectText returns no where cond is false, and yes where it is true.
+func selectText(no, yes, cond string) string {
+	return "select(" + no + ", " + yes + ", " + cond + ")"
 }

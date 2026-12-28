@@ -81,6 +81,8 @@ type writer struct {
 	loops     int  // the number of open loops at the instruction that instText writes
 	loop      bool // the shader has a loop
 	roundBits bool // ROUND calls round_bits also without a loop, see WGSLOptions.ForceRoundBits
+	// SNE and FSNE compare without the operator "!=", see WGSLOptions.UnorderedFloatNeq
+	unorderedNeq bool
 }
 
 // validateIndirect refuses an indirect operand that Parse does not make: a file other than CONST,
@@ -182,12 +184,12 @@ func dotText(a, b, swizzle string) string {
 
 // compareText returns 1.0 where the comparison of a and b holds, and 0.0 elsewhere.
 func compareText(a, b, op string) string {
-	return "select(vec4<f32>(0.0), vec4<f32>(1.0), " + a + " " + op + " " + b + ")"
+	return selectText("vec4<f32>(0.0)", "vec4<f32>(1.0)", a+" "+op+" "+b)
 }
 
 // maskText returns all bits set where the comparison of a and b holds, and 0 elsewhere.
 func maskText(a, b, op string) string {
-	return "select(vec4<u32>(0u), vec4<u32>(4294967295u), " + a + " " + op + " " + b + ")"
+	return selectText("vec4<u32>(0u)", "vec4<u32>(4294967295u)", a+" "+op+" "+b)
 }
 
 // shiftText shifts a by the low 5 bits of b, as the TGSI page defines SHL, USHR, and ISHR.
@@ -448,7 +450,7 @@ func (w writer) instText(in Inst) (string, error) {
 // statements inside a block stand two blanks deeper than the block.
 func codeText(s *Shader, constName string, views []Swizzle, o WGSLOptions) (string, error) {
 	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls,
-		loop: hasLoop(s), roundBits: o.ForceRoundBits}
+		loop: hasLoop(s), roundBits: o.ForceRoundBits, unorderedNeq: o.UnorderedFloatNeq}
 	var b strings.Builder
 	var open blocks
 	for i, in := range s.Code {
