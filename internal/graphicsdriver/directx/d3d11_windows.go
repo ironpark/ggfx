@@ -31,9 +31,17 @@ import (
 
 const (
 	_D3D11_APPEND_ALIGNED_ELEMENT     = 0xffffffff
+	_D3D11_ASYNC_GETDATA_DONOTFLUSH   = 0x1
 	_D3D11_DEFAULT_STENCIL_READ_MASK  = 0xff
 	_D3D11_DEFAULT_STENCIL_WRITE_MASK = 0xff
 	_D3D11_SDK_VERSION                = 7
+)
+
+type _D3D11_FENCE_FLAG int32
+
+const (
+	_D3D11_FENCE_FLAG_NONE   _D3D11_FENCE_FLAG = 0
+	_D3D11_FENCE_FLAG_SHARED _D3D11_FENCE_FLAG = 0x2
 )
 
 type _D3D11_BIND_FLAG int32
@@ -310,7 +318,11 @@ const (
 )
 
 var (
-	_IID_ID3D11Texture2D = windows.GUID{Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89, Data4: [...]byte{0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}}
+	_IID_ID3D11Device1        = windows.GUID{Data1: 0xa04bfb29, Data2: 0x08ef, Data3: 0x43d6, Data4: [...]byte{0xa4, 0x9c, 0xa9, 0xbd, 0xbd, 0xcb, 0xe6, 0x86}}
+	_IID_ID3D11Device5        = windows.GUID{Data1: 0x8ffde202, Data2: 0xa0e7, Data3: 0x45df, Data4: [...]byte{0x9e, 0x01, 0xe8, 0x37, 0x80, 0x1b, 0x5e, 0xa0}}
+	_IID_ID3D11DeviceContext4 = windows.GUID{Data1: 0x917600da, Data2: 0xf58c, Data3: 0x4c33, Data4: [...]byte{0x98, 0xd8, 0x3e, 0x15, 0xb3, 0x90, 0xfa, 0x24}}
+	_IID_ID3D11Fence          = windows.GUID{Data1: 0xaffde9d1, Data2: 0x1df7, Data3: 0x4bb7, Data4: [...]byte{0x8a, 0x34, 0x0f, 0x46, 0x25, 0x1d, 0xab, 0x80}}
+	_IID_ID3D11Texture2D      = windows.GUID{Data1: 0x6f15aaf2, Data2: 0xd208, Data3: 0x4e89, Data4: [...]byte{0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c}}
 )
 
 type _D3D11_BLEND_DESC struct {
@@ -441,12 +453,21 @@ type _D3D11_SAMPLER_DESC struct {
 	MaxLOD         float32
 }
 
+type _D3D11_TEX2D_SRV struct {
+	_               structs.HostLayout
+	MostDetailedMip uint32
+	MipLevels       uint32
+}
+
 type _D3D11_SHADER_RESOURCE_VIEW_DESC struct {
 	_             structs.HostLayout
 	Format        _DXGI_FORMAT
 	ViewDimension _D3D11_SRV_DIMENSION
-	_             [4]uint32
+	Texture2D     _D3D11_TEX2D_SRV
+	_             [2]uint32
 }
+
+var _ = [1]struct{}{}[unsafe.Sizeof(_D3D11_SHADER_RESOURCE_VIEW_DESC{})-24]
 
 type _D3D11_SUBRESOURCE_DATA struct {
 	_                structs.HostLayout
@@ -1223,6 +1244,16 @@ func (i *_ID3D11DeviceContext) PSSetShaderResources(startSlot uint32, shaderReso
 	runtime.KeepAlive(shaderResourceViews)
 }
 
+func (i *_ID3D11DeviceContext) QueryInterface(riid *windows.GUID) (unsafe.Pointer, error) {
+	var v unsafe.Pointer
+	r, _, _ := syscall.Syscall(i.vtbl.QueryInterface, 3, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(riid)), uintptr(unsafe.Pointer(&v)))
+	runtime.KeepAlive(riid)
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: ID3D11DeviceContext::QueryInterface failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return v, nil
+}
+
 func (i *_ID3D11DeviceContext) Release() uint32 {
 	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	return uint32(r)
@@ -1469,6 +1500,12 @@ type _ID3D11Texture2D_Vtbl struct {
 	GetDesc uintptr
 }
 
+func (i *_ID3D11Texture2D) GetDesc() _D3D11_TEXTURE2D_DESC {
+	var desc _D3D11_TEXTURE2D_DESC
+	_, _, _ = syscall.Syscall(i.vtbl.GetDesc, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(&desc)), 0)
+	return desc
+}
+
 func (i *_ID3D11Texture2D) Release() uint32 {
 	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	return uint32(r)
@@ -1525,3 +1562,263 @@ func (i *_ID3D11Query) Release() uint32 {
 	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	return uint32(r)
 }
+
+type _ID3D11Device1 struct {
+	_    structs.HostLayout
+	vtbl *_ID3D11Device1_Vtbl
+}
+
+type _ID3D11Device1_Vtbl struct {
+	_ structs.HostLayout
+	_ID3D11Device_Vtbl
+
+	// ID3D11Device1 (d3d11_1.h slots 43..49)
+	GetImmediateContext1     uintptr
+	CreateDeferredContext1   uintptr
+	CreateBlendState1        uintptr
+	CreateRasterizerState1   uintptr
+	CreateDeviceContextState uintptr
+	OpenSharedResource1      uintptr
+	OpenSharedResourceByName uintptr
+}
+
+func (i *_ID3D11Device1) OpenSharedResource1(hResource windows.Handle, riid *windows.GUID) (unsafe.Pointer, error) {
+	var res unsafe.Pointer
+	r, _, _ := syscall.Syscall6(i.vtbl.OpenSharedResource1, 4, uintptr(unsafe.Pointer(i)),
+		uintptr(hResource), uintptr(unsafe.Pointer(riid)), uintptr(unsafe.Pointer(&res)),
+		0, 0)
+	runtime.KeepAlive(riid)
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: ID3D11Device1::OpenSharedResource1 failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return res, nil
+}
+
+func (i *_ID3D11Device1) Release() uint32 {
+	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	return uint32(r)
+}
+
+type _ID3D11Device5 struct {
+	_    structs.HostLayout
+	vtbl *_ID3D11Device5_Vtbl
+}
+
+type _ID3D11Device5_Vtbl struct {
+	_ structs.HostLayout
+	_ID3D11Device1_Vtbl
+
+	// ID3D11Device2 (d3d11_2.h slots 50..53)
+	GetImmediateContext2           uintptr
+	CreateDeferredContext2         uintptr
+	GetResourceTiling              uintptr
+	CheckMultisampleQualityLevels1 uintptr
+
+	// ID3D11Device3 (d3d11_3.h slots 54..64)
+	CreateTexture2D1           uintptr
+	CreateTexture3D1           uintptr
+	CreateRasterizerState2     uintptr
+	CreateShaderResourceView1  uintptr
+	CreateUnorderedAccessView1 uintptr
+	CreateRenderTargetView1    uintptr
+	CreateQuery1               uintptr
+	GetImmediateContext3       uintptr
+	CreateDeferredContext3     uintptr
+	WriteToSubresource         uintptr
+	ReadFromSubresource        uintptr
+
+	// ID3D11Device4 (d3d11_4.h slots 65..66)
+	RegisterDeviceRemovedEvent uintptr
+	UnregisterDeviceRemoved    uintptr
+
+	// ID3D11Device5 (d3d11_4.h slots 67..68)
+	OpenSharedFence uintptr
+	CreateFence     uintptr
+}
+
+func (i *_ID3D11Device5) OpenSharedFence(hFence windows.Handle) (*_ID3D11Fence, error) {
+	var fence *_ID3D11Fence
+	r, _, _ := syscall.Syscall6(i.vtbl.OpenSharedFence, 4, uintptr(unsafe.Pointer(i)),
+		uintptr(hFence), uintptr(unsafe.Pointer(&_IID_ID3D11Fence)), uintptr(unsafe.Pointer(&fence)),
+		0, 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: ID3D11Device5::OpenSharedFence failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return fence, nil
+}
+
+func (i *_ID3D11Device5) CreateFence(initialValue uint64, flags _D3D11_FENCE_FLAG) (*_ID3D11Fence, error) {
+	var fence *_ID3D11Fence
+	var r uintptr
+	if is64bit {
+		r, _, _ = syscall.Syscall6(i.vtbl.CreateFence, 5, uintptr(unsafe.Pointer(i)),
+			uintptr(initialValue), uintptr(flags), uintptr(unsafe.Pointer(&_IID_ID3D11Fence)), uintptr(unsafe.Pointer(&fence)),
+			0)
+	} else {
+		r, _, _ = syscall.Syscall6(i.vtbl.CreateFence, 6, uintptr(unsafe.Pointer(i)),
+			uintptr(initialValue), uintptr(initialValue>>32), uintptr(flags),
+			uintptr(unsafe.Pointer(&_IID_ID3D11Fence)), uintptr(unsafe.Pointer(&fence)))
+	}
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: ID3D11Device5::CreateFence failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return fence, nil
+}
+
+func (i *_ID3D11Device5) Release() uint32 {
+	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	return uint32(r)
+}
+
+type _ID3D11DeviceContext4 struct {
+	_    structs.HostLayout
+	vtbl *_ID3D11DeviceContext4_Vtbl
+}
+
+type _ID3D11DeviceContext4_Vtbl struct {
+	_ structs.HostLayout
+	_ID3D11DeviceContext_Vtbl
+
+	// ID3D11DeviceContext1 (d3d11_1.h slots 115..133)
+	CopySubresourceRegion1 uintptr
+	UpdateSubresource1     uintptr
+	DiscardResource        uintptr
+	DiscardView            uintptr
+	VSSetConstantBuffers1  uintptr
+	HSSetConstantBuffers1  uintptr
+	DSSetConstantBuffers1  uintptr
+	GSSetConstantBuffers1  uintptr
+	PSSetConstantBuffers1  uintptr
+	CSSetConstantBuffers1  uintptr
+	VSGetConstantBuffers1  uintptr
+	HSGetConstantBuffers1  uintptr
+	DSGetConstantBuffers1  uintptr
+	GSGetConstantBuffers1  uintptr
+	PSGetConstantBuffers1  uintptr
+	CSGetConstantBuffers1  uintptr
+	SwapDeviceContextState uintptr
+	ClearView              uintptr
+	DiscardView1           uintptr
+
+	// ID3D11DeviceContext2 (d3d11_2.h slots 134..143)
+	UpdateTileMappings   uintptr
+	CopyTileMappings     uintptr
+	CopyTiles            uintptr
+	UpdateTiles          uintptr
+	ResizeTilePool       uintptr
+	TiledResourceBarrier uintptr
+	IsAnnotationEnabled  uintptr
+	SetMarkerInt         uintptr
+	BeginEventInt        uintptr
+	EndEvent             uintptr
+
+	// ID3D11DeviceContext3 (d3d11_3.h slots 144..146)
+	Flush1                     uintptr
+	SetHardwareProtectionState uintptr
+	GetHardwareProtectionState uintptr
+
+	// ID3D11DeviceContext4 (d3d11_3.h slots 147..148)
+	Signal uintptr
+	Wait   uintptr
+}
+
+func (i *_ID3D11DeviceContext4) Signal(fence *_ID3D11Fence, value uint64) error {
+	var r uintptr
+	if is64bit {
+		r, _, _ = syscall.Syscall(i.vtbl.Signal, 3, uintptr(unsafe.Pointer(i)),
+			uintptr(unsafe.Pointer(fence)), uintptr(value))
+	} else {
+		r, _, _ = syscall.Syscall6(i.vtbl.Signal, 4, uintptr(unsafe.Pointer(i)),
+			uintptr(unsafe.Pointer(fence)), uintptr(value), uintptr(value>>32), 0, 0)
+	}
+	runtime.KeepAlive(fence)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: ID3D11DeviceContext4::Signal failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+func (i *_ID3D11DeviceContext4) Wait(fence *_ID3D11Fence, value uint64) error {
+	var r uintptr
+	if is64bit {
+		r, _, _ = syscall.Syscall(i.vtbl.Wait, 3, uintptr(unsafe.Pointer(i)),
+			uintptr(unsafe.Pointer(fence)), uintptr(value))
+	} else {
+		r, _, _ = syscall.Syscall6(i.vtbl.Wait, 4, uintptr(unsafe.Pointer(i)),
+			uintptr(unsafe.Pointer(fence)), uintptr(value), uintptr(value>>32), 0, 0)
+	}
+	runtime.KeepAlive(fence)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: ID3D11DeviceContext4::Wait failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+func (i *_ID3D11DeviceContext4) Release() uint32 {
+	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	return uint32(r)
+}
+
+type _ID3D11Fence struct {
+	_    structs.HostLayout
+	vtbl *_ID3D11Fence_Vtbl
+}
+
+type _ID3D11Fence_Vtbl struct {
+	_              structs.HostLayout
+	QueryInterface uintptr
+	AddRef         uintptr
+	Release        uintptr
+
+	// ID3D11DeviceChild
+	GetDevice               uintptr
+	GetPrivateData          uintptr
+	SetPrivateData          uintptr
+	SetPrivateDataInterface uintptr
+
+	// ID3D11Fence (d3d11_3.h slots 7..9)
+	CreateSharedHandle   uintptr
+	GetCompletedValue    uintptr
+	SetEventOnCompletion uintptr
+}
+
+func (i *_ID3D11Fence) GetCompletedValue() uint64 {
+	r1, r2, _ := syscall.Syscall(i.vtbl.GetCompletedValue, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	if is64bit {
+		return uint64(r1)
+	}
+	return uint64(r1) | (uint64(r2) << 32)
+}
+
+func (i *_ID3D11Fence) SetEventOnCompletion(value uint64, hEvent windows.Handle) error {
+	var r uintptr
+	if is64bit {
+		r, _, _ = syscall.Syscall(i.vtbl.SetEventOnCompletion, 3, uintptr(unsafe.Pointer(i)),
+			uintptr(value), uintptr(hEvent))
+	} else {
+		r, _, _ = syscall.Syscall6(i.vtbl.SetEventOnCompletion, 4, uintptr(unsafe.Pointer(i)),
+			uintptr(value), uintptr(value>>32), uintptr(hEvent), 0, 0)
+	}
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: ID3D11Fence::SetEventOnCompletion failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+func (i *_ID3D11Fence) Release() uint32 {
+	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
+	return uint32(r)
+}
+
+// Compile-time vtable slot assertions against Windows SDK d3d11.h / d3d11_1.h / d3d11_3.h / d3d11_4.h.
+var (
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Texture2D_Vtbl{}.GetDesc)-10*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Device1_Vtbl{}.OpenSharedResource1)-48*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Device5_Vtbl{}.OpenSharedFence)-67*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Device5_Vtbl{}.CreateFence)-68*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11DeviceContext4_Vtbl{}.Signal)-147*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11DeviceContext4_Vtbl{}.Wait)-148*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Fence_Vtbl{}.CreateSharedHandle)-7*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Fence_Vtbl{}.GetCompletedValue)-8*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D11Fence_Vtbl{}.SetEventOnCompletion)-9*unsafe.Sizeof(uintptr(0))]
+)

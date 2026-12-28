@@ -818,3 +818,61 @@ test "O3 and O6: packed PsoKey validates fields, detects opaque BlendCopy, and d
     mru.reset();
     try testing.expect(!mru.matches(0x1234, 1, k_copy));
 }
+
+/// Converts tightly packed 4-byte-per-pixel readback data from an external D3D texture into
+/// premultiplied RGBA8: swaps B and R for B8G8R8A8/B8G8R8X8 and forces alpha to 0xff when
+/// `force_opaque` is set (leaving RGB unchanged).
+pub fn fixupExternalReadback(px: []u8, swap_rb: bool, force_opaque: bool) void {
+    if (!swap_rb and !force_opaque) return;
+    var i: usize = 0;
+    while (i + 4 <= px.len) : (i += 4) {
+        if (swap_rb) std.mem.swap(u8, &px[i], &px[i + 2]);
+        if (force_opaque) px[i + 3] = 0xff;
+    }
+}
+
+/// Reports whether submitting a batch now would block waiting on the current frame slot in
+/// `readySlot`. `fresh_completed == maxInt(u64)` indicates device removal, so it returns `false`
+/// to let the caller observe `error.DeviceLost` instead of deferring forever.
+pub inline fn submitWouldWaitOnSlot(slot_ready: bool, slot_submitted_serial: u64, fresh_completed: u64) bool {
+    if (slot_ready) return false;
+    if (fresh_completed == std.math.maxInt(u64)) return false;
+    return slot_submitted_serial > fresh_completed;
+}
+
+/// Pure shader 4-component mapping encoder matching `D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING`
+/// in `d3d12.h`, placed here so every host (including macOS arm64) tests the bit encoding.
+pub inline fn encodeShader4ComponentMapping(r: u32, g: u32, b: u32, a: u32) u32 {
+    return (r & 0x7) | ((g & 0x7) << 3) | ((b & 0x7) << 6) | ((a & 0x7) << 9) | (1 << 12);
+}
+
+test "external D3D shader component mapping, submitWouldWaitOnSlot, and readback fixup" {
+    // M1: opaque mapping forces alpha to 1.0 (component 5) -> 0x1A88, NOT default 0x1688.
+    try testing.expectEqual(@as(u32, 0x1688), encodeShader4ComponentMapping(0, 1, 2, 3));
+    try testing.expectEqual(@as(u32, 0x1000), encodeShader4ComponentMapping(0, 0, 0, 0));
+    try testing.expectEqual(@as(u32, 0x1A88), encodeShader4ComponentMapping(0, 1, 2, 5));
+
+    // M3/M5: submitWouldWait inspects current slot readiness against fresh completed value.
+    try testing.expect(!submitWouldWaitOnSlot(true, 10, 0));
+    try testing.expect(submitWouldWaitOnSlot(false, 10, 9));
+    try testing.expect(!submitWouldWaitOnSlot(false, 10, 10));
+    try testing.expect(!submitWouldWaitOnSlot(false, 10, 11));
+    try testing.expect(!submitWouldWaitOnSlot(false, 10, std.math.maxInt(u64)));
+
+    // Readback fixup: BGRA + opaque, BGRA non-opaque, RGBA + opaque, RGBA non-opaque.
+    var bgra_opaque = [_]u8{ 17, 34, 51, 0, 1, 2, 3, 128 };
+    fixupExternalReadback(&bgra_opaque, true, true);
+    try testing.expectEqualSlices(u8, &[_]u8{ 51, 34, 17, 255, 3, 2, 1, 255 }, &bgra_opaque);
+
+    var bgra_alpha = [_]u8{ 17, 34, 51, 99 };
+    fixupExternalReadback(&bgra_alpha, true, false);
+    try testing.expectEqualSlices(u8, &[_]u8{ 51, 34, 17, 99 }, &bgra_alpha);
+
+    var rgba_opaque = [_]u8{ 51, 34, 17, 0 };
+    fixupExternalReadback(&rgba_opaque, false, true);
+    try testing.expectEqualSlices(u8, &[_]u8{ 51, 34, 17, 255 }, &rgba_opaque);
+
+    var rgba_alpha = [_]u8{ 51, 34, 17, 42 };
+    fixupExternalReadback(&rgba_alpha, false, false);
+    try testing.expectEqualSlices(u8, &[_]u8{ 51, 34, 17, 42 }, &rgba_alpha);
+}

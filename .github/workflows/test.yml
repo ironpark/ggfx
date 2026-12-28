@@ -196,12 +196,16 @@ jobs:
         run: |
           env GGFX_DRIVER_STRICT=1 \
             go test -tags ggfxzig -shuffle=on -v ./internal/graphicsdriver/zigdriver ./internal/render ./internal/rendertest
+          env GGFX_DRIVER_STRICT=1 \
+            go test -tags ggfxzig -v -run '^TestExternalIOSurface' .
 
       - name: go test (Windows embedded Zig driver)
         if: runner.os == 'Windows'
         run: |
           env GGFX_DIRECTX=warp GGFX_DRIVER_STRICT=1 GGFX_DX12_STRICT=1 \
             go test -tags ggfxzig -shuffle=on -v ./internal/graphicsdriver/zigdriver
+          env GGFX_DIRECTX=warp GGFX_DRIVER_STRICT=1 GGFX_DX12_STRICT=1 \
+            go test -tags ggfxzig -v -run '^TestExternalD3D' .
 
       - name: go test (Linux embedded Zig driver)
         if: runner.os == 'Linux'

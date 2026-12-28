@@ -120,15 +120,18 @@ type Graphics struct {
 	syncHooks      map[uint64][]func()
 	syncHooksCount atomic.Int32 // len(syncHooks), updated under syncHooksMu for lock-free empty checks
 
-	// Release callbacks registered for imported external DMA-BUF images, keyed
-	// by monotonic non-zero tokens retired once the GPU finishes using each image.
-	extReleaseMu   sync.Mutex
-	extReleaseNext uint64
-	extReleases    map[uint64]func()
-	// extReleaseQueue holds retired release callbacks waiting for the dispatcher goroutine;
-	// extReleaseIdle is non-nil while that goroutine runs and is closed when it exits.
-	extReleaseQueue []func()
-	extReleaseIdle  chan struct{}
+	// Release callbacks registered for imported external images (DMA-BUF, IOSurface,
+	// D3D shared textures), keyed by monotonic non-zero tokens retired once the GPU
+	// finishes using each image. extUntrackedIDs tracks external images imported with
+	// a nil onRelease (token == 0) so pollRetiredExternalImages still drives native
+	// deferred resource reclamation after Dispose.
+	extReleaseMu        sync.Mutex
+	extReleaseNext      uint64
+	extReleases         map[uint64]func()
+	extUntrackedIDs     map[uint32]struct{}
+	extUntrackedCount   atomic.Int32
+	extUntrackedPending bool
+	extDispatcher       graphicsdriver.ExternalReleaseDispatcher
 
 	// verticesLost and quadsLost report that a submission failed since the last SetVertices or
 	// SetQuadInstances, so the buffer a draw would read may have been discarded with the batch
@@ -461,7 +464,9 @@ func (g *Graphics) Trim() error {
 	err := statusToError("device_trim", st, g.errBuf[:])
 	if st == StatusOK {
 		// A failure is a lost device, which the next submission reports.
-		_ = g.pollRetiredExternalImages()
+		if pollErr := g.pollRetiredExternalImages(); pollErr == nil && len(g.pendingDisposeImages) == 0 {
+			g.clearUntrackedExternalPending()
+		}
 	}
 	return err
 }
@@ -621,6 +626,9 @@ func (g *Graphics) queueDisposeImage(id uint32) {
 	g.pendingDisposeImages = append(g.pendingDisposeImages, id)
 	g.ring.cur().encodeDisposeImage(id)
 	g.imageIDs.deferRelease(id)
+	if g.extUntrackedCount.Load() != 0 {
+		g.markUntrackedExternalDisposed(id)
+	}
 }
 
 func (g *Graphics) queueDisposeShader(id uint32) {

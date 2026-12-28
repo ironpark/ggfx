@@ -36,9 +36,29 @@ pub const D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT: usize = 512;
 
 // Shader 4-component mapping constants (d3d12.h):
 // RGBA8 default (0, 1, 2, 3) | always-set-bit (1 << 12) = 0x1688
-// A8 swizzle   (0, 0, 0, 0) | always-set-bit (1 << 12) = 0x1000
-pub const D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING: UINT = 0x1688;
-pub const D3D12_SHADER_4_COMPONENT_MAPPING_R_R_R_R: UINT = 0x1000;
+// A8 swizzle    (0, 0, 0, 0) | always-set-bit (1 << 12) = 0x1000
+// Opaque alpha  (0, 1, 2, 5) | always-set-bit (1 << 12) = 0x1A88
+pub const D3D12_SHADER_COMPONENT_MAPPING_MASK: UINT = 0x7;
+pub const D3D12_SHADER_COMPONENT_MAPPING_SHIFT: u5 = 3;
+pub const D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT: UINT = 1 << (D3D12_SHADER_COMPONENT_MAPPING_SHIFT * 4);
+pub const D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0: UINT = 0;
+pub const D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1: UINT = 1;
+pub const D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2: UINT = 2;
+pub const D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3: UINT = 3;
+pub const D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0: UINT = 4;
+pub const D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1: UINT = 5;
+
+pub inline fn encodeShader4ComponentMapping(src0: UINT, src1: UINT, src2: UINT, src3: UINT) UINT {
+    return (src0 & D3D12_SHADER_COMPONENT_MAPPING_MASK) |
+        ((src1 & D3D12_SHADER_COMPONENT_MAPPING_MASK) << D3D12_SHADER_COMPONENT_MAPPING_SHIFT) |
+        ((src2 & D3D12_SHADER_COMPONENT_MAPPING_MASK) << (D3D12_SHADER_COMPONENT_MAPPING_SHIFT * 2)) |
+        ((src3 & D3D12_SHADER_COMPONENT_MAPPING_MASK) << (D3D12_SHADER_COMPONENT_MAPPING_SHIFT * 3)) |
+        D3D12_SHADER_COMPONENT_MAPPING_ALWAYS_SET_BIT;
+}
+
+pub const D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING: UINT = encodeShader4ComponentMapping(0, 1, 2, 3);
+pub const D3D12_SHADER_4_COMPONENT_MAPPING_R_R_R_R: UINT = encodeShader4ComponentMapping(0, 0, 0, 0);
+pub const D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE: UINT = encodeShader4ComponentMapping(0, 1, 2, 5);
 
 pub const D3D_FEATURE_LEVEL = i32;
 pub const D3D_FEATURE_LEVEL_11_0: D3D_FEATURE_LEVEL = 0xb000;
@@ -172,6 +192,7 @@ pub const D3D12_RESOURCE_FLAGS = i32;
 pub const D3D12_RESOURCE_FLAG_NONE: D3D12_RESOURCE_FLAGS = 0;
 pub const D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET: D3D12_RESOURCE_FLAGS = 0x1;
 pub const D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL: D3D12_RESOURCE_FLAGS = 0x2;
+pub const D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: D3D12_RESOURCE_FLAGS = 0x8;
 
 pub const D3D12_RESOURCE_STATES = i32;
 pub const D3D12_RESOURCE_STATE_COMMON: D3D12_RESOURCE_STATES = 0;
@@ -1073,6 +1094,10 @@ pub const ID3D12CommandQueue = extern struct {
         return self.vtbl.Signal(self, fence, value);
     }
 
+    pub inline fn wait(self: *ID3D12CommandQueue, fence: *ID3D12Fence, value: UINT64) HRESULT {
+        return self.vtbl.Wait(self, fence, value);
+    }
+
     pub inline fn getDesc(self: *ID3D12CommandQueue) D3D12_COMMAND_QUEUE_DESC {
         var out: D3D12_COMMAND_QUEUE_DESC = undefined;
         _ = self.vtbl.GetDesc(self, &out);
@@ -1334,7 +1359,7 @@ pub const ID3D12Device = extern struct {
         CreatePlacedResource: PlaceholderFn,
         CreateReservedResource: PlaceholderFn,
         CreateSharedHandle: PlaceholderFn,
-        OpenSharedHandle: PlaceholderFn,
+        OpenSharedHandle: *const fn (*ID3D12Device, HANDLE, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
         OpenSharedHandleByName: PlaceholderFn,
         MakeResident: PlaceholderFn,
         Evict: PlaceholderFn,
@@ -1450,6 +1475,21 @@ pub const ID3D12Device = extern struct {
         const hr = self.vtbl.CreateFence(self, initial_value, flags, &IID_ID3D12Fence, &raw);
         out.* = if (win32.succeeded(hr) and raw != null) @ptrCast(@alignCast(raw.?)) else null;
         return hr;
+    }
+
+    pub inline fn openSharedHandle(
+        self: *ID3D12Device,
+        nt_handle: HANDLE,
+        riid: *const GUID,
+        out: *?*anyopaque,
+    ) HRESULT {
+        return self.vtbl.OpenSharedHandle(self, nt_handle, riid, out);
+    }
+
+    pub inline fn getAdapterLuid(self: *ID3D12Device) LUID {
+        var out: LUID = .{ .LowPart = 0, .HighPart = 0 };
+        _ = self.vtbl.GetAdapterLuid(self, &out);
+        return out;
     }
 
     pub inline fn createShaderResourceView(
@@ -1601,6 +1641,8 @@ comptime {
     std.debug.assert(@sizeOf(D3D12_GPU_DESCRIPTOR_HANDLE) == 8);
     std.debug.assert(D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING == 0x1688);
     std.debug.assert(D3D12_SHADER_4_COMPONENT_MAPPING_R_R_R_R == 0x1000);
+    std.debug.assert(D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE == 0x1A88);
+    std.debug.assert(encodeShader4ComponentMapping(0, 1, 2, 5) == 0x1A88);
 
     // Core struct sizes & offsets on 64-bit Windows
     std.debug.assert(@sizeOf(D3D12_HEAP_PROPERTIES) == 20);
@@ -1726,6 +1768,7 @@ comptime {
 
     com.expectVtblSlot(ID3D12CommandQueue.Vtbl, "ExecuteCommandLists", 10);
     com.expectVtblSlot(ID3D12CommandQueue.Vtbl, "Signal", 14);
+    com.expectVtblSlot(ID3D12CommandQueue.Vtbl, "Wait", 15);
     com.expectVtblSlot(ID3D12CommandQueue.Vtbl, "GetDesc", 18);
 
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "Close", 9);
@@ -1761,6 +1804,7 @@ comptime {
     com.expectVtblSlot(ID3D12Device.Vtbl, "CopyDescriptorsSimple", 24);
     com.expectVtblSlot(ID3D12Device.Vtbl, "GetResourceAllocationInfo", 25);
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateCommittedResource", 27);
+    com.expectVtblSlot(ID3D12Device.Vtbl, "OpenSharedHandle", 32);
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateFence", 36);
     com.expectVtblSlot(ID3D12Device.Vtbl, "GetDeviceRemovedReason", 37);
     com.expectVtblSlot(ID3D12Device.Vtbl, "GetCopyableFootprints", 38);

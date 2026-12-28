@@ -20,6 +20,7 @@ import (
 	"slices"
 
 	"github.com/ironpark/ggfx/internal/atlas"
+	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
@@ -86,7 +87,7 @@ func DrawExternallyMulti(dsts []*Image, f func(g graphicsdriver.Graphics, target
 			return errors.New("render: DrawExternally draws to an RGBA image alone")
 		}
 		if dst.external {
-			return errors.New("render: DrawExternally cannot draw into an external DMA-BUF image")
+			return errors.New("render: DrawExternally cannot draw into an external image")
 		}
 	}
 
@@ -150,4 +151,79 @@ func DriverLimits() (maxImageSize int, a8 bool, err error) {
 		return 0, false, err
 	}
 	return atlas.MaxImageSize(), atlas.SupportsA8(), nil
+}
+
+// QueryIOSurfaceInfo queries macOS IOSurface external import capabilities from the active graphics
+// driver. Returns a zero IOSurfaceInfo before Init, after Terminate, or on non-Metal drivers.
+func QueryIOSurfaceInfo() graphicsdriver.IOSurfaceInfo {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+	if state.Load() != phaseRunning || !deviceReady.Load() || driver == nil {
+		return graphicsdriver.IOSurfaceInfo{}
+	}
+	return graphicscommand.QueryIOSurfaceInfo(driver)
+}
+
+// QueryD3DExternalInfo queries Windows Direct3D shared texture import capabilities from the active
+// graphics driver. Returns a zero D3DExternalInfo before Init, after Terminate, or on non-DirectX
+// drivers.
+func QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+	if state.Load() != phaseRunning || !deviceReady.Load() || driver == nil {
+		return graphicsdriver.D3DExternalInfo{}
+	}
+	return graphicscommand.QueryD3DExternalInfo(driver)
+}
+
+func newExternalImage(
+	caller string,
+	importFn func(g graphicsdriver.Graphics, onRelease, onDeallocate func()) (*atlas.Image, error),
+	onRelease func(),
+) (*Image, error) {
+	lifecycleM.RLock()
+	defer lifecycleM.RUnlock()
+	if state.Load() != phaseRunning {
+		return nil, errors.New("render: " + caller + " is called before Init or after Terminate")
+	}
+	if !deviceReady.Load() || driver == nil {
+		return nil, errors.New("render: graphics device is not ready")
+	}
+	// The releaser's goroutine cannot run graphics commands where the render thread is the caller's.
+	var onDeallocate func()
+	if !options.SingleThread {
+		onDeallocate = theExternalReleaser.notify
+	}
+	atlasImg, err := importFn(driver, onRelease, onDeallocate)
+	if err != nil {
+		return nil, err
+	}
+	w, h := atlasImg.Size()
+	return &Image{
+		img:       atlasImg,
+		width:     w,
+		height:    h,
+		imageType: atlas.ImageTypeUnmanaged,
+		format:    graphicsdriver.PixelFormatRGBA8,
+		external:  true,
+		id:        lastImageID.Add(1),
+		lastBlend: graphicsdriver.BlendSourceOver,
+	}, nil
+}
+
+// NewExternalIOSurfaceImage imports a macOS IOSurface into an unmanaged, non-atlased read-only
+// render Image without CPU pixel caching, sized to the surface's authoritative dimensions.
+func NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (*Image, error) {
+	return newExternalImage("NewExternalIOSurfaceImage", func(g graphicsdriver.Graphics, onRel, onDealloc func()) (*atlas.Image, error) {
+		return atlas.NewExternalIOSurfaceImage(g, desc, onRel, onDealloc)
+	}, onRelease)
+}
+
+// NewExternalD3DTextureImage imports a Windows Direct3D shared texture into an unmanaged,
+// non-atlased read-only render Image without CPU pixel caching, sized to the texture's
+// authoritative dimensions.
+func NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (*Image, error) {
+	return newExternalImage("NewExternalD3DTextureImage", func(g graphicsdriver.Graphics, onRel, onDealloc func()) (*atlas.Image, error) {
+		return atlas.NewExternalD3DTextureImage(g, desc, onRel, onDealloc)
+	}, onRelease)
 }

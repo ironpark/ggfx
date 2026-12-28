@@ -66,24 +66,46 @@ func TestLibraryOptionalPhase4And5Symbols(t *testing.T) {
 		}
 	}
 
-	// Missing either DMA-BUF import or retire_poll disables both, while vulkan_drm_info resolves independently.
-	for _, missing := range []string{"ggfx_image_import_dmabuf", "ggfx_image_retire_poll"} {
-		lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
-			if name == missing {
-				return 0, errors.New("missing: " + name)
-			}
-			return 0x2000, nil
+	// Missing ggfx_image_import_dmabuf leaves ggfx_image_retire_poll and ggfx_vulkan_drm_info
+	// resolved (so Metal/DX12 builds without DMA-BUF symbols still poll external retirements),
+	// whereas missing ggfx_image_retire_poll disables all external import bundles.
+	lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
+		if name == "ggfx_image_import_dmabuf" {
+			return 0, errors.New("missing: " + name)
 		}
-		lib, err := openAndVerifyLibrary("/nonexistent/fake.so")
-		if err != nil {
-			t.Fatalf("missing %s: openAndVerifyLibrary failed: %v", missing, err)
+		return 0x2000, nil
+	}
+	libNoDMABuf, err := openAndVerifyLibrary("/nonexistent/fake.so")
+	if err != nil {
+		t.Fatalf("missing ggfx_image_import_dmabuf: openAndVerifyLibrary failed: %v", err)
+	}
+	if libNoDMABuf.fnImageImportDMABuf != 0 {
+		t.Fatal("missing ggfx_image_import_dmabuf: fnImageImportDMABuf should be 0")
+	}
+	if libNoDMABuf.fnImageRetirePoll == 0 {
+		t.Fatal("missing ggfx_image_import_dmabuf: fnImageRetirePoll should still resolve independently")
+	}
+	if libNoDMABuf.fnVulkanDRMInfo == 0 {
+		t.Fatal("missing ggfx_image_import_dmabuf: ggfx_vulkan_drm_info should still resolve")
+	}
+
+	lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
+		if name == "ggfx_image_retire_poll" {
+			return 0, errors.New("missing: " + name)
 		}
-		if lib.fnImageImportDMABuf != 0 || lib.fnImageRetirePoll != 0 {
-			t.Fatalf("missing %s: DMA-BUF symbols partially resolved", missing)
-		}
-		if lib.fnVulkanDRMInfo == 0 {
-			t.Fatalf("missing %s: ggfx_vulkan_drm_info should still resolve", missing)
-		}
+		return 0x2000, nil
+	}
+	libNoRetire, err := openAndVerifyLibrary("/nonexistent/fake.so")
+	if err != nil {
+		t.Fatalf("missing ggfx_image_retire_poll: openAndVerifyLibrary failed: %v", err)
+	}
+	if libNoRetire.fnImageImportDMABuf != 0 || libNoRetire.fnImageRetirePoll != 0 ||
+		libNoRetire.fnMetalExternalInfo != 0 || libNoRetire.fnImageImportIOSurface != 0 ||
+		libNoRetire.fnDX12ExternalInfo != 0 || libNoRetire.fnImageImportD3DTexture != 0 {
+		t.Fatal("missing ggfx_image_retire_poll: external import bundles should be disabled")
+	}
+	if libNoRetire.fnVulkanDRMInfo == 0 {
+		t.Fatal("missing ggfx_image_retire_poll: ggfx_vulkan_drm_info should still resolve")
 	}
 
 	// All symbols present resolves everything cleanly.
@@ -556,11 +578,13 @@ func TestSubmitWouldWaitRealDriver(t *testing.T) {
 	}
 
 	// The GPU may finish the first frame while the second, empty one is made: try several times,
-	// scaling up upload volume on Vulkan if early attempts finish before SubmitWouldWait polls.
+	// scaling up upload volume on two-slot backends (Vulkan, DX12) if early attempts finish before
+	// SubmitWouldWait polls.
+	twoSlotWait := g.Caps().Backend == BackendVulkan || g.Caps().Backend == BackendDX12
 	waited := false
 	for attempt := range 10 {
 		writes := 3
-		if g.Caps().Backend == BackendVulkan && attempt >= 3 {
+		if twoSlotWait && attempt >= 3 {
 			writes = 6
 		}
 		frame(writes)
@@ -575,8 +599,8 @@ func TestSubmitWouldWaitRealDriver(t *testing.T) {
 			break
 		}
 	}
-	if want := g.Caps().Backend == BackendVulkan; waited != want {
-		t.Errorf("SubmitWouldWait was true with the GPU busy: %v, want %v on backend %v", waited, want, g.Caps().Backend)
+	if waited != twoSlotWait {
+		t.Errorf("SubmitWouldWait was true with the GPU busy: %v, want %v on backend %v", waited, twoSlotWait, g.Caps().Backend)
 	}
 }
 

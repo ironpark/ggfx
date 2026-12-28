@@ -146,6 +146,17 @@ type Graphics struct {
 	// cbStatusFn overrides cb.Status() in unit tests to inject CommandBufferStatusError.
 	cbStatusFn func(mtl.CommandBuffer) mtl.CommandBufferStatus
 
+	// forceBlitReadbackForTest forces ReadPixels to take the non-unified-memory blit path in tests.
+	forceBlitReadbackForTest bool
+
+	// External IOSurface image capability cache and GPU-retirement tracking.
+	extInfoOnce     sync.Once
+	extInfo         graphicsdriver.IOSurfaceInfo
+	extClosed       atomic.Bool
+	liveExternal    map[*Image]struct{}
+	retiredExternal []retiredExternal
+	extDispatcher   graphicsdriver.ExternalReleaseDispatcher
+
 	closed bool
 }
 
@@ -1150,6 +1161,7 @@ loop:
 	g.inFlight = kept
 
 	g.unusedBuffers.evict(g.gen, mtl.Buffer.Release)
+	g.reclaimRetiredExternal()
 	return errors.Join(errs...)
 }
 
@@ -1817,6 +1829,7 @@ const maxCommandBuffersInFlight = 16
 func (g *Graphics) Initialize() error {
 	g.cq = g.device.NewCommandQueueWithMaxCommandBufferCount(maxCommandBuffersInFlight)
 	g.reusableRenderPass = mtl.NewReusableRenderPassDescriptor()
+	g.initExternalInfo()
 	return nil
 }
 
@@ -1881,6 +1894,7 @@ func (g *Graphics) Trim() error {
 		defer pool.Release()
 	}
 	drainErr := g.waitAndDrainInFlight()
+	g.reclaimRetiredExternal()
 	g.unusedBuffers.clear(mtl.Buffer.Release)
 	g.releaseReadbackBuffer()
 	return drainErr
@@ -1893,6 +1907,7 @@ func (g *Graphics) Close() error {
 		return nil
 	}
 	g.closed = true
+	g.extClosed.Store(true)
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if g.pool.ID == 0 {
@@ -1903,6 +1918,7 @@ func (g *Graphics) Close() error {
 	}
 
 	drainErr := g.waitAndDrainInFlight()
+	g.drainAllExternalOnClose()
 	g.unusedBuffers.clear(mtl.Buffer.Release)
 	g.releaseReadbackBuffer()
 
@@ -2033,6 +2049,9 @@ type rceState struct {
 // shared between DrawTriangles (instanced == false) and DrawQuads (instanced == true).
 // It returns (false, nil) when a required screen source or destination drawable is unavailable.
 func (g *Graphics) prepareDraw(dst *Image, srcs [graphics.ShaderSrcImageCount]*Image, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, instanced bool) (bool, error) {
+	if dst.external {
+		return false, fmt.Errorf("%w: cannot draw into an external image", ErrInvalidArgument)
+	}
 	if len(uniforms) < graphics.PreservedUniformDwordCount {
 		return false, fmt.Errorf("metal: uniforms length %d < %d", len(uniforms), graphics.PreservedUniformDwordCount)
 	}
@@ -2221,6 +2240,10 @@ func (g *Graphics) prepareDraw(dst *Image, srcs [graphics.ShaderSrcImageCount]*I
 			g.rce.SetFragmentTexture(t, i)
 			st.textures[i] = t
 		}
+		if src := srcs[i]; src != nil && src.external {
+			src.extUsed = true
+			src.extLastUsedGen = g.gen
+		}
 	}
 
 	var (
@@ -2274,6 +2297,9 @@ func (g *Graphics) prepareDraw(dst *Image, srcs [graphics.ShaderSrcImageCount]*I
 }
 
 func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs [graphics.ShaderSrcImageCount]*Image, indexOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState) error {
+	if dst.external {
+		return fmt.Errorf("%w: cannot draw into an external image", ErrInvalidArgument)
+	}
 	var totalIndices int
 	for _, r := range dstRegions {
 		if r.IndexCount < 0 {
@@ -2317,6 +2343,9 @@ func (g *Graphics) draw(dst *Image, dstRegions []graphicsdriver.DstRegion, srcs 
 }
 
 func (g *Graphics) drawQuads(dst *Image, dstRegions []graphicsdriver.QuadDstRegion, srcs [graphics.ShaderSrcImageCount]*Image, quadOffset int, shader *Shader, uniforms []uint32, versions graphicsdriver.UniformVersions, blend graphicsdriver.Blend) error {
+	if dst.external {
+		return fmt.Errorf("%w: cannot draw into an external image", ErrInvalidArgument)
+	}
 	if shader.desc.Is3D {
 		return fmt.Errorf("metal: DrawQuads cannot be used with a 3D shader")
 	}
@@ -2490,6 +2519,14 @@ type Image struct {
 	hasDepth          bool
 	pendingDepthClear bool
 	clearDepth        float32
+
+	// External IOSurface image state (read-only, non-atlased, exact width/height).
+	external       bool
+	extResource    *externalResource
+	extUsed        bool
+	extLastUsedGen int64
+	extSwapRB      bool
+	extForceOpaque bool
 }
 
 func (i *Image) colorPixelFormat() mtl.PixelFormat {
@@ -2527,13 +2564,17 @@ func (i *Image) ClearDepth(depth float32, region image.Rectangle) error {
 }
 
 func (i *Image) internalSize() (int, int) {
-	if i.screen {
+	if i.screen || i.external {
 		return i.width, i.height
 	}
 	return graphics.InternalImageSize(i.width), graphics.InternalImageSize(i.height)
 }
 
 func (i *Image) Dispose() {
+	if i.external {
+		i.disposeExternal()
+		return
+	}
 	g := i.graphics
 	if g != nil && g.lastDst == i {
 		g.flushRenderCommandEncoderIfNeeded()
@@ -2582,10 +2623,16 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	// With unified memory a render pass copies each region into a linear texture over the
 	// readback buffer rather than a blit (see transfer_darwin.go); such a texture's rows and
 	// offset are aligned as the device asks.
-	byRenderPass := g.device.HasUnifiedMemory
+	byRenderPass := g.device.HasUnifiedMemory && !g.forceBlitReadbackForTest
+	readbackSrc := i.texture
+	readbackFmt := i.texture.PixelFormat()
+	if i.external {
+		readbackSrc = i.sampledTexture()
+		readbackFmt = mtl.PixelFormatRGBA8UNorm
+	}
 	align := uintptr(uploadAlignment)
 	if byRenderPass {
-		align = max(align, uintptr(g.device.MinimumLinearTextureAlignmentForPixelFormat(i.texture.PixelFormat())))
+		align = max(align, uintptr(g.device.MinimumLinearTextureAlignmentForPixelFormat(readbackFmt)))
 	}
 	bpp := i.format.BytesPerPixel()
 	var totalLen uintptr
@@ -2617,12 +2664,21 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if buf != (mtl.Buffer{}) {
 		g.flushRenderCommandEncoderIfNeeded()
 		if byRenderPass {
-			if err := g.encodeReadback(i.texture, buf, align, bpp, args); err != nil {
+			err := g.encodeReadback(readbackSrc, readbackFmt, buf, align, bpp, args)
+			if i.external {
+				i.extUsed = true
+				i.extLastUsedGen = g.gen
+			}
+			if err != nil {
 				errs = append(errs, err)
 				buf = mtl.Buffer{}
 			}
 		} else {
 			g.encodeBlitReadback(i.texture, buf, align, bpp, args)
+			if i.external {
+				i.extUsed = true
+				i.extLastUsedGen = g.gen
+			}
 		}
 	}
 	if err := g.flushCommandBufferIfNeeded(false); err != nil {
@@ -2658,6 +2714,9 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		bpr := alignUp(n, align)
 		for y := range uintptr(arg.Region.Dy()) {
 			copy(arg.Pixels[y*n:(y+1)*n], src[o+y*bpr:])
+		}
+		if i.external && !byRenderPass {
+			graphicsdriver.FixupExternalReadbackRGBA(arg.Pixels, arg.Region.Dx(), arg.Region.Dy(), 0, i.extSwapRB, i.extForceOpaque)
 		}
 		o += alignUp(bpr*uintptr(arg.Region.Dy()), align)
 	}
@@ -2723,6 +2782,9 @@ func (g *Graphics) releaseReadbackBuffer() {
 }
 
 func (i *Image) WritePixels(args []graphicsdriver.PixelsArgs) error {
+	if i.external {
+		return fmt.Errorf("%w: WritePixels cannot be called on an external image", ErrInvalidArgument)
+	}
 	if i.screen {
 		return fmt.Errorf("metal: WritePixels cannot be called on the screen")
 	}

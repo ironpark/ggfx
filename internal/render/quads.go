@@ -83,7 +83,7 @@ func putQuadScratch(s *quadScratch) {
 // sources' own coordinates. A source may be listed more than once, and none may be i.
 func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *atlas.Shader) {
 	if i.external {
-		panic("render: cannot draw into an external DMA-BUF image")
+		panic("render: cannot draw into an external image")
 	}
 	if len(srcs) == 0 {
 		return
@@ -186,7 +186,7 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 // instanced rendering.
 func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegion image.Rectangle, shader *atlas.Shader) {
 	if i.external {
-		panic("render: cannot draw into an external DMA-BUF image")
+		panic("render: cannot draw into an external image")
 	}
 	if src == nil {
 		return
@@ -217,7 +217,7 @@ func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 // instanced rendering.
 func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, blend graphicsdriver.Blend, dstRegion image.Rectangle, srcRegions []image.Rectangle, shader *atlas.Shader) {
 	if i.external {
-		panic("render: cannot draw into an external DMA-BUF image")
+		panic("render: cannot draw into an external image")
 	}
 	if len(srcs) == 0 {
 		return

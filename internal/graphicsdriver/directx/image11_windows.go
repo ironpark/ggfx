@@ -34,6 +34,12 @@ type image11 struct {
 	surface *surface11
 	screen  bool
 
+	external    bool
+	dxgiFormat  _DXGI_FORMAT
+	swapRB      bool
+	forceOpaque bool
+	ext         *extRecord11
+
 	texture            *_ID3D11Texture2D
 	renderTargetView   *_ID3D11RenderTargetView
 	shaderResourceView *_ID3D11ShaderResourceView
@@ -42,13 +48,17 @@ type image11 struct {
 }
 
 func (i *image11) internalSize() (int, int) {
-	if i.screen {
+	if i.screen || i.external {
 		return i.width, i.height
 	}
 	return graphics.InternalImageSize(i.width), graphics.InternalImageSize(i.height)
 }
 
 func (i *image11) Dispose() {
+	if i.external {
+		i.graphics.disposeExternalImage(i)
+		return
+	}
 	if i.screen && i.surface != nil && i.surface.screenImage == i {
 		i.surface.drawn = false
 		i.surface.screenImage = nil
@@ -99,6 +109,9 @@ func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.screen {
 		return errors.New("directx: ReadPixels cannot be called on the screen")
 	}
+	if i.external && i.ext == nil {
+		return errors.New("directx: the image is already disposed")
+	}
 	var unionRegion image.Rectangle
 	for _, a := range args {
 		if got, want := len(a.Pixels), 4*a.Region.Dx()*a.Region.Dy(); got != want {
@@ -113,12 +126,28 @@ func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		return nil
 	}
 
-	staging, oneOff, err := i.graphics.acquireStagingTexture(unionRegion.Dx(), unionRegion.Dy())
+	var (
+		staging *_ID3D11Texture2D
+		oneOff  bool
+		err     error
+	)
+	if i.external && i.dxgiFormat != _DXGI_FORMAT_R8G8B8A8_UNORM {
+		staging, err = i.graphics.createStagingTextureWithFormat(unionRegion.Dx(), unionRegion.Dy(), i.dxgiFormat)
+		oneOff = true
+	} else {
+		staging, oneOff, err = i.graphics.acquireStagingTexture(unionRegion.Dx(), unionRegion.Dy())
+	}
 	if err != nil {
 		return err
 	}
 	if oneOff {
 		defer staging.Release()
+	}
+
+	if i.external {
+		if err := i.graphics.prepareExternalUse(i); err != nil {
+			return err
+		}
 	}
 
 	i.graphics.deviceContext.CopySubresourceRegion(unsafe.Pointer(staging), 0, 0, 0, 0, unsafe.Pointer(i.texture), 0, &_D3D11_BOX{
@@ -143,13 +172,17 @@ func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 			continue
 		}
 		w := a.Region.Dx()
+		h := a.Region.Dy()
 		if unionRegion == a.Region && stride == 4*w {
 			copy(a.Pixels, srcPix)
-			continue
+		} else {
+			offset := 4*(a.Region.Min.X-unionRegion.Min.X) + stride*(a.Region.Min.Y-unionRegion.Min.Y)
+			for j := 0; j < h; j++ {
+				copy(a.Pixels[j*4*w:(j+1)*4*w], srcPix[offset+j*stride:])
+			}
 		}
-		offset := 4*(a.Region.Min.X-unionRegion.Min.X) + stride*(a.Region.Min.Y-unionRegion.Min.Y)
-		for j := 0; j < a.Region.Dy(); j++ {
-			copy(a.Pixels[j*4*w:(j+1)*4*w], srcPix[offset+j*stride:])
+		if i.external && (i.swapRB || i.forceOpaque) {
+			graphicsdriver.FixupExternalReadbackRGBA(a.Pixels, w, h, 0, i.swapRB, i.forceOpaque)
 		}
 	}
 
@@ -159,6 +192,9 @@ func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 func (i *image11) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	if i.screen {
 		return errors.New("directx: WritePixels cannot be called on the screen")
+	}
+	if i.external {
+		return errors.New("directx: WritePixels cannot be called on an external image")
 	}
 	for _, a := range args {
 		if got, want := len(a.Pixels), 4*a.Region.Dx()*a.Region.Dy(); got != want {
@@ -182,6 +218,9 @@ func (i *image11) WritePixels(args []graphicsdriver.PixelsArgs) error {
 }
 
 func (i *image11) ensureRenderTargetView() (*_ID3D11RenderTargetView, error) {
+	if i.external {
+		return nil, errors.New("directx: cannot create render target view for an external image")
+	}
 	if i.renderTargetView == nil {
 		rtv, err := i.graphics.device.CreateRenderTargetView(unsafe.Pointer(i.texture), nil)
 		if err != nil {

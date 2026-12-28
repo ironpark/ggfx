@@ -977,6 +977,300 @@ pub export fn ggfx_image_import_dmabuf(
     return .ok;
 }
 
+/// Optional backend contract for Metal IOSurface external images:
+///   pub fn metalExternalInfo(self: *Backend, out_info: *abi.MetalExternalInfo) void
+///   pub fn importIOSurfaceImage(self: *Backend, id: u32, desc: *const abi.IOSurfaceDesc, release_token: u64, out_width: *u32, out_height: *u32, diag: *Diag) Error!void
+fn callMetalExternalInfo(
+    comptime Impl: type,
+    dev: *const Device,
+    impl: *Impl,
+    out_info_opt: ?*abi.MetalExternalInfo,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const out_info = out_info_opt orelse {
+        diag.set("out_info is null");
+        return .err_invalid_argument;
+    };
+    if (out_info.struct_size != @sizeOf(abi.MetalExternalInfo)) {
+        diag.print("MetalExternalInfo struct_size mismatch: got {d}, want {d}", .{
+            out_info.struct_size,
+            @sizeOf(abi.MetalExternalInfo),
+        });
+        return .err_invalid_argument;
+    }
+    if (!@hasDecl(Impl, "metalExternalInfo")) {
+        diag.set("Metal external image import is not supported by this backend");
+        return .err_unsupported;
+    }
+    out_info.* = std.mem.zeroes(abi.MetalExternalInfo);
+    out_info.struct_size = @sizeOf(abi.MetalExternalInfo);
+    impl.metalExternalInfo(out_info);
+    out_info.struct_size = @sizeOf(abi.MetalExternalInfo);
+    if (out_info.format_count > abi.external_max_formats) {
+        out_info.format_count = abi.external_max_formats;
+    }
+    out_info.reserved = 0;
+    return .ok;
+}
+
+fn callImportIOSurface(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    image_id: u32,
+    desc_opt: ?*const abi.IOSurfaceDesc,
+    release_token: u64,
+    out_width_opt: ?*u32,
+    out_height_opt: ?*u32,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const desc = desc_opt orelse {
+        diag.set("desc is null");
+        return .err_invalid_argument;
+    };
+    const out_width = out_width_opt orelse {
+        diag.set("out_width is null");
+        return .err_invalid_argument;
+    };
+    const out_height = out_height_opt orelse {
+        diag.set("out_height is null");
+        return .err_invalid_argument;
+    };
+    if (desc.struct_size != @sizeOf(abi.IOSurfaceDesc)) {
+        diag.print("IOSurfaceDesc struct_size mismatch: got {d}, want {d}", .{
+            desc.struct_size,
+            @sizeOf(abi.IOSurfaceDesc),
+        });
+        return .err_invalid_argument;
+    }
+    if (image_id == 0) {
+        diag.set("image_id must not be 0");
+        return .err_invalid_argument;
+    }
+    if ((desc.flags & ~abi.external_image_flag_opaque) != 0) {
+        diag.print("IOSurfaceDesc contains unknown flags: 0x{x}", .{desc.flags});
+        return .err_invalid_argument;
+    }
+    if (desc.surface == 0) {
+        diag.set("IOSurfaceDesc surface is 0");
+        return .err_invalid_argument;
+    }
+    if (desc.shared_event != 0 or desc.shared_event_value != 0) {
+        diag.set("IOSurfaceDesc shared_event is not supported");
+        return .err_unsupported;
+    }
+    if (!@hasDecl(Impl, "importIOSurfaceImage")) {
+        diag.set("IOSurface external image import is not supported by this backend");
+        return .err_unsupported;
+    }
+    var width: u32 = 0;
+    var height: u32 = 0;
+    impl.importIOSurfaceImage(image_id, desc, release_token, &width, &height, diag) catch |err| {
+        if (err == error.DeviceLost or impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    out_width.* = width;
+    out_height.* = height;
+    return .ok;
+}
+
+/// Optional backend contract for Direct3D 12 shared texture external images:
+///   pub fn dx12ExternalInfo(self: *Backend, out_info: *abi.DX12ExternalInfo) void
+///   pub fn importD3DTextureImage(self: *Backend, id: u32, desc: *const abi.D3DTextureDesc, release_token: u64, out_width: *u32, out_height: *u32, diag: *Diag) Error!void
+fn callDX12ExternalInfo(
+    comptime Impl: type,
+    dev: *const Device,
+    impl: *Impl,
+    out_info_opt: ?*abi.DX12ExternalInfo,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const out_info = out_info_opt orelse {
+        diag.set("out_info is null");
+        return .err_invalid_argument;
+    };
+    if (out_info.struct_size != @sizeOf(abi.DX12ExternalInfo)) {
+        diag.print("DX12ExternalInfo struct_size mismatch: got {d}, want {d}", .{
+            out_info.struct_size,
+            @sizeOf(abi.DX12ExternalInfo),
+        });
+        return .err_invalid_argument;
+    }
+    if (!@hasDecl(Impl, "dx12ExternalInfo")) {
+        diag.set("Direct3D 12 external image import is not supported by this backend");
+        return .err_unsupported;
+    }
+    out_info.* = std.mem.zeroes(abi.DX12ExternalInfo);
+    out_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
+    impl.dx12ExternalInfo(out_info);
+    out_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
+    if (out_info.format_count > abi.external_max_formats) {
+        out_info.format_count = abi.external_max_formats;
+    }
+    out_info.reserved = 0;
+    return .ok;
+}
+
+fn callImportD3DTexture(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    image_id: u32,
+    desc_opt: ?*const abi.D3DTextureDesc,
+    release_token: u64,
+    out_width_opt: ?*u32,
+    out_height_opt: ?*u32,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const desc = desc_opt orelse {
+        diag.set("desc is null");
+        return .err_invalid_argument;
+    };
+    const out_width = out_width_opt orelse {
+        diag.set("out_width is null");
+        return .err_invalid_argument;
+    };
+    const out_height = out_height_opt orelse {
+        diag.set("out_height is null");
+        return .err_invalid_argument;
+    };
+    if (desc.struct_size != @sizeOf(abi.D3DTextureDesc)) {
+        diag.print("D3DTextureDesc struct_size mismatch: got {d}, want {d}", .{
+            desc.struct_size,
+            @sizeOf(abi.D3DTextureDesc),
+        });
+        return .err_invalid_argument;
+    }
+    if (image_id == 0) {
+        diag.set("image_id must not be 0");
+        return .err_invalid_argument;
+    }
+    if ((desc.flags & ~abi.external_image_flag_opaque) != 0) {
+        diag.print("D3DTextureDesc contains unknown flags: 0x{x}", .{desc.flags});
+        return .err_invalid_argument;
+    }
+    if (desc.handle == 0) {
+        diag.set("D3DTextureDesc handle is 0");
+        return .err_invalid_argument;
+    }
+    if (!@hasDecl(Impl, "importD3DTextureImage")) {
+        diag.set("Direct3D 12 external image import is not supported by this backend");
+        return .err_unsupported;
+    }
+    var width: u32 = 0;
+    var height: u32 = 0;
+    impl.importD3DTextureImage(image_id, desc, release_token, &width, &height, diag) catch |err| {
+        if (err == error.DeviceLost or impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    out_width.* = width;
+    out_height.* = height;
+    return .ok;
+}
+
+pub export fn ggfx_metal_external_info(
+    dev_opt: ?*Device,
+    out_info_opt: ?*abi.MetalExternalInfo,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callMetalExternalInfo(backend.Impl, dev, dev.impl, out_info_opt, &diag);
+}
+
+// Keep this export at no more than eight arguments: Go calls it through purego, which passes
+// stack arguments in 8-byte slots, while darwin/arm64 packs smaller ones.
+pub export fn ggfx_image_import_iosurface(
+    dev_opt: ?*Device,
+    image_id: u32,
+    desc_opt: ?*const abi.IOSurfaceDesc,
+    release_token: u64,
+    out_width_opt: ?*u32,
+    out_height_opt: ?*u32,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callImportIOSurface(
+        backend.Impl,
+        dev,
+        dev.impl,
+        image_id,
+        desc_opt,
+        release_token,
+        out_width_opt,
+        out_height_opt,
+        &diag,
+    );
+}
+
+pub export fn ggfx_dx12_external_info(
+    dev_opt: ?*Device,
+    out_info_opt: ?*abi.DX12ExternalInfo,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callDX12ExternalInfo(backend.Impl, dev, dev.impl, out_info_opt, &diag);
+}
+
+// Keep this export at no more than eight arguments: Go calls it through purego, which passes
+// stack arguments in 8-byte slots, while darwin/arm64 packs smaller ones.
+pub export fn ggfx_image_import_d3d_texture(
+    dev_opt: ?*Device,
+    image_id: u32,
+    desc_opt: ?*const abi.D3DTextureDesc,
+    release_token: u64,
+    out_width_opt: ?*u32,
+    out_height_opt: ?*u32,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callImportD3DTexture(
+        backend.Impl,
+        dev,
+        dev.impl,
+        image_id,
+        desc_opt,
+        release_token,
+        out_width_opt,
+        out_height_opt,
+        &diag,
+    );
+}
+
 pub export fn ggfx_image_retire_poll(
     dev_opt: ?*Device,
     out_tokens_opt: ?[*]u64,
@@ -985,6 +1279,9 @@ pub export fn ggfx_image_retire_poll(
     err_buf: ?[*]u8,
     err_cap: usize,
 ) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
     var diag = Diag.init(err_buf, err_cap);
     const dev = dev_opt orelse {
         diag.set("dev is null");
@@ -1017,6 +1314,7 @@ pub export fn ggfx_image_retire_poll(
 
 pub export fn ggfx_submit_would_wait(dev_opt: ?*Device) callconv(.c) u32 {
     const dev = dev_opt orelse return 0;
+    if (dev.isLost()) return 0;
     if (!@hasDecl(backend.Impl, "submitWouldWait")) return 0;
     if (dev.impl.isDeviceLost()) return 0;
     return @intFromBool(dev.impl.submitWouldWait());
@@ -1347,6 +1645,361 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_retire_poll(dev, null, 0, &retired_count, &err_buf, err_buf.len));
 
     try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));
+}
+
+test "external Metal IOSurface and DX12 D3D texture exports enforce strict validation, unsupported fallback, and device-lost" {
+    if (backend.Impl != null_backend.Backend) return;
+
+    var err_buf: [256]u8 = @splat(0);
+    var metal_info: abi.MetalExternalInfo = undefined;
+    @memset(std.mem.asBytes(&metal_info), 0xA5);
+    metal_info.struct_size = @sizeOf(abi.MetalExternalInfo);
+
+    var dx12_info: abi.DX12ExternalInfo = undefined;
+    @memset(std.mem.asBytes(&dx12_info), 0x5A);
+    dx12_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
+
+    const valid_iosurface = abi.IOSurfaceDesc{
+        .struct_size = @sizeOf(abi.IOSurfaceDesc),
+        .flags = 0,
+        .surface = 0x1000,
+        .shared_event = 0,
+        .shared_event_value = 0,
+    };
+    const valid_d3d = abi.D3DTextureDesc{
+        .struct_size = @sizeOf(abi.D3DTextureDesc),
+        .flags = 0,
+        .handle = 0x2000,
+        .fence = 0,
+        .fence_value = 0,
+    };
+
+    var out_w: u32 = 0xCAFE_1111;
+    var out_h: u32 = 0xBEEF_2222;
+
+    // 1. Null device checks leave all output buffers untouched.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_metal_external_info(null, &metal_info, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_dx12_external_info(null, &dx12_info, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(null, 1, &valid_iosurface, 10, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(null, 1, &valid_d3d, 20, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(u32, 0xCAFE_1111), out_w);
+    try std.testing.expectEqual(@as(u32, 0xBEEF_2222), out_h);
+    for (std.mem.asBytes(&metal_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+    for (std.mem.asBytes(&dx12_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0x5A), b);
+
+    const opts = abi.DeviceOptions{
+        .struct_size = @sizeOf(abi.DeviceOptions),
+        .abi_version = abi.driver_abi_version,
+        .backend = @backingInt(abi.Backend.null),
+        .color_space = 1,
+        .flags = 0,
+        .frames_in_flight = 2,
+        .dx_feature_level = 0,
+        .main_thread_mode = 0,
+        .reserved = .{ 0, 0 },
+    };
+    var dev: ?*Device = null;
+    var caps: abi.DriverCaps = undefined;
+    try std.testing.expectEqual(abi.Status.ok, ggfx_device_create(&opts, &dev, &caps, &err_buf, err_buf.len));
+    errdefer _ = ggfx_device_destroy(dev, &err_buf, err_buf.len);
+
+    // 2. Null pointer argument checks.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_metal_external_info(dev, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_dx12_external_info(dev, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, null, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, &valid_iosurface, 1, null, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, &valid_iosurface, 1, &out_w, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, null, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, &valid_d3d, 1, null, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, &valid_d3d, 1, &out_w, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(u32, 0xCAFE_1111), out_w);
+    try std.testing.expectEqual(@as(u32, 0xBEEF_2222), out_h);
+
+    // 3. Strict struct_size checks (0, smaller, larger) must NOT read or write past struct_size.
+    for ([_]u32{ 0, 4, @sizeOf(abi.MetalExternalInfo) - 4, @sizeOf(abi.MetalExternalInfo) + 4 }) |bad_sz| {
+        @memset(std.mem.asBytes(&metal_info), 0xA5);
+        metal_info.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_metal_external_info(dev, &metal_info, &err_buf, err_buf.len));
+        try std.testing.expectEqual(bad_sz, metal_info.struct_size);
+        for (std.mem.asBytes(&metal_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+    }
+    for ([_]u32{ 0, 4, @sizeOf(abi.DX12ExternalInfo) - 4, @sizeOf(abi.DX12ExternalInfo) + 4 }) |bad_sz| {
+        @memset(std.mem.asBytes(&dx12_info), 0x5A);
+        dx12_info.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_dx12_external_info(dev, &dx12_info, &err_buf, err_buf.len));
+        try std.testing.expectEqual(bad_sz, dx12_info.struct_size);
+        for (std.mem.asBytes(&dx12_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0x5A), b);
+    }
+    for ([_]u32{ 0, 4, @sizeOf(abi.IOSurfaceDesc) - 8, @sizeOf(abi.IOSurfaceDesc) + 8 }) |bad_sz| {
+        var bad_io = valid_iosurface;
+        bad_io.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, &bad_io, 1, &out_w, &out_h, &err_buf, err_buf.len));
+        try std.testing.expectEqual(@as(u32, 0xCAFE_1111), out_w);
+        try std.testing.expectEqual(@as(u32, 0xBEEF_2222), out_h);
+    }
+    for ([_]u32{ 0, 4, @sizeOf(abi.D3DTextureDesc) - 8, @sizeOf(abi.D3DTextureDesc) + 8 }) |bad_sz| {
+        var bad_d3d = valid_d3d;
+        bad_d3d.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, &bad_d3d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+        try std.testing.expectEqual(@as(u32, 0xCAFE_1111), out_w);
+        try std.testing.expectEqual(@as(u32, 0xBEEF_2222), out_h);
+    }
+
+    // 4. Tiny 4-byte/8-byte caller buffers with bad struct_size must only read offset 0.
+    var tiny_metal: u32 align(@alignOf(abi.MetalExternalInfo)) = 4;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_metal_external_info(dev, @ptrCast(&tiny_metal), &err_buf, err_buf.len));
+    var tiny_dx12: u32 align(@alignOf(abi.DX12ExternalInfo)) = 4;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_dx12_external_info(dev, @ptrCast(&tiny_dx12), &err_buf, err_buf.len));
+    var tiny_desc: [2]u32 align(@alignOf(abi.IOSurfaceDesc)) = .{ 8, 0xFFFF_FFFF };
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, @ptrCast(&tiny_desc), 1, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, @ptrCast(&tiny_desc), 1, &out_w, &out_h, &err_buf, err_buf.len));
+
+    // 5. IOSurface field validation (image_id == 0, unknown flags, surface == 0, shared_event != 0).
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 0, &valid_iosurface, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    for ([_]u32{ 2, 3, 1 << 31, 0xFFFF_FFFF }) |bad_flags| {
+        var d = valid_iosurface;
+        d.flags = bad_flags;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, &d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    }
+    {
+        var d = valid_iosurface;
+        d.surface = 0;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface(dev, 1, &d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    }
+    {
+        var d = valid_iosurface;
+        d.shared_event = 0x5555;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_iosurface(dev, 1, &d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "shared_event") != null);
+    }
+    {
+        var d = valid_iosurface;
+        d.shared_event = 0;
+        d.shared_event_value = 1;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_iosurface(dev, 1, &d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "shared_event") != null);
+    }
+
+    // 6. D3D texture field validation (image_id == 0, unknown flags, handle == 0; fence_value ignored when fence == 0).
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 0, &valid_d3d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    for ([_]u32{ 2, 3, 1 << 31, 0xFFFF_FFFF }) |bad_flags| {
+        var d = valid_d3d;
+        d.flags = bad_flags;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, &d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    }
+    {
+        var d = valid_d3d;
+        d.handle = 0;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture(dev, 1, &d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    }
+
+    // 7. Valid requests on null backend return err_unsupported without mutating outputs.
+    @memset(std.mem.asBytes(&metal_info), 0xA5);
+    metal_info.struct_size = @sizeOf(abi.MetalExternalInfo);
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_metal_external_info(dev, &metal_info, &err_buf, err_buf.len));
+    for (std.mem.asBytes(&metal_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+
+    @memset(std.mem.asBytes(&dx12_info), 0x5A);
+    dx12_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_dx12_external_info(dev, &dx12_info, &err_buf, err_buf.len));
+    for (std.mem.asBytes(&dx12_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0x5A), b);
+
+    {
+        var opaque_io = valid_iosurface;
+        opaque_io.flags = abi.external_image_flag_opaque;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_iosurface(dev, 1, &opaque_io, 1, &out_w, &out_h, &err_buf, err_buf.len));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "not supported by this backend") != null);
+    }
+    {
+        // fence == 0 with non-zero fence_value is accepted by validation and reaches backend check.
+        var ready_d3d = valid_d3d;
+        ready_d3d.flags = abi.external_image_flag_opaque;
+        ready_d3d.fence = 0;
+        ready_d3d.fence_value = 42;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_d3d_texture(dev, 1, &ready_d3d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+        try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "not supported by this backend") != null);
+    }
+    try std.testing.expectEqual(@as(u32, 0xCAFE_1111), out_w);
+    try std.testing.expectEqual(@as(u32, 0xBEEF_2222), out_h);
+
+    // 8. Lost device returns err_device_lost before checking other arguments and without mutating outputs.
+    dev.?.markLost();
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_metal_external_info(dev, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_metal_external_info(dev, &metal_info, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_dx12_external_info(dev, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_dx12_external_info(dev, &dx12_info, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_iosurface(dev, 0, null, 0, null, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_iosurface(dev, 1, &valid_iosurface, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_d3d_texture(dev, 0, null, 0, null, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_d3d_texture(dev, 1, &valid_d3d, 1, &out_w, &out_h, &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(u32, 0xCAFE_1111), out_w);
+    try std.testing.expectEqual(@as(u32, 0xBEEF_2222), out_h);
+    for (std.mem.asBytes(&metal_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0xA5), b);
+    for (std.mem.asBytes(&dx12_info)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0x5A), b);
+
+    try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));
+}
+
+test "external image dispatch publishes dimensions only on success, clamps format_count, and latches device-lost" {
+    const MockBackend = struct {
+        fail_err: ?Error = null,
+        lost: bool = false,
+        clobber_dims_on_fail: bool = false,
+        overreport_formats: bool = false,
+        last_token: u64 = 0,
+        last_id: u32 = 0,
+
+        pub fn isDeviceLost(self: *const @This()) bool {
+            return self.lost;
+        }
+
+        pub fn metalExternalInfo(self: *const @This(), out: *abi.MetalExternalInfo) void {
+            out.available = 1;
+            out.supports_opaque = 1;
+            out.supports_shared_event = 0;
+            out.format_count = if (self.overreport_formats) 99 else 2;
+            out.formats[0] = 0x42475241; // 'BGRA'
+            out.formats[1] = 0x52474241; // 'RGBA'
+            out.reserved = 0xDEAD_BEEF;
+        }
+
+        pub fn dx12ExternalInfo(self: *const @This(), out: *abi.DX12ExternalInfo) void {
+            out.available = 1;
+            out.adapter_luid_low = 0x1234_5678;
+            out.adapter_luid_high = -1;
+            out.supports_fence = 1;
+            out.supports_opaque_swizzle = 1;
+            out.format_count = if (self.overreport_formats) 42 else 3;
+            out.formats[0] = 87;
+            out.formats[1] = 88;
+            out.formats[2] = 28;
+            out.reserved = 0xDEAD_BEEF;
+        }
+
+        pub fn importIOSurfaceImage(
+            self: *@This(),
+            id: u32,
+            _: *const abi.IOSurfaceDesc,
+            release_token: u64,
+            out_width: *u32,
+            out_height: *u32,
+            diag: *Diag,
+        ) Error!void {
+            self.last_id = id;
+            self.last_token = release_token;
+            if (self.fail_err) |err| {
+                if (self.clobber_dims_on_fail) {
+                    out_width.* = 777;
+                    out_height.* = 888;
+                }
+                diag.set("mock iosurface failure");
+                return err;
+            }
+            out_width.* = 17;
+            out_height.* = 9;
+        }
+
+        pub fn importD3DTextureImage(
+            self: *@This(),
+            id: u32,
+            _: *const abi.D3DTextureDesc,
+            release_token: u64,
+            out_width: *u32,
+            out_height: *u32,
+            diag: *Diag,
+        ) Error!void {
+            self.last_id = id;
+            self.last_token = release_token;
+            if (self.fail_err) |err| {
+                if (self.clobber_dims_on_fail) {
+                    out_width.* = 555;
+                    out_height.* = 666;
+                }
+                diag.set("mock d3d failure");
+                return err;
+            }
+            out_width.* = 33;
+            out_height.* = 19;
+        }
+    };
+
+    var dev = Device{
+        .alloc_state = .init,
+        .impl = undefined,
+    };
+    var mock = MockBackend{};
+    var err_buf: [256]u8 = @splat(0);
+    var diag = Diag.init(&err_buf, err_buf.len);
+
+    // Info queries succeed, preserve struct_size, clear reserved, and clamp format_count <= 8.
+    mock.overreport_formats = true;
+    var m_info = std.mem.zeroes(abi.MetalExternalInfo);
+    m_info.struct_size = @sizeOf(abi.MetalExternalInfo);
+    try std.testing.expectEqual(abi.Status.ok, callMetalExternalInfo(MockBackend, &dev, &mock, &m_info, &diag));
+    try std.testing.expectEqual(@as(u32, @sizeOf(abi.MetalExternalInfo)), m_info.struct_size);
+    try std.testing.expectEqual(@as(u32, 1), m_info.available);
+    try std.testing.expectEqual(@as(u32, abi.external_max_formats), m_info.format_count);
+    try std.testing.expectEqual(@as(u32, 0), m_info.reserved);
+
+    var d_info = std.mem.zeroes(abi.DX12ExternalInfo);
+    d_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
+    try std.testing.expectEqual(abi.Status.ok, callDX12ExternalInfo(MockBackend, &dev, &mock, &d_info, &diag));
+    try std.testing.expectEqual(@as(u32, @sizeOf(abi.DX12ExternalInfo)), d_info.struct_size);
+    try std.testing.expectEqual(@as(u32, 0x1234_5678), d_info.adapter_luid_low);
+    try std.testing.expectEqual(@as(i32, -1), d_info.adapter_luid_high);
+    try std.testing.expectEqual(@as(u32, abi.external_max_formats), d_info.format_count);
+    try std.testing.expectEqual(@as(u32, 0), d_info.reserved);
+
+    // Import failure leaves out_width/out_height untouched even if backend mutates its scratch out params.
+    const io_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = 0x1234 };
+    const d3d_desc = abi.D3DTextureDesc{ .struct_size = @sizeOf(abi.D3DTextureDesc), .flags = 0, .handle = 0x5678 };
+    var w: u32 = 111;
+    var h: u32 = 222;
+    mock.fail_err = error.Unsupported;
+    mock.clobber_dims_on_fail = true;
+    try std.testing.expectEqual(abi.Status.err_unsupported, callImportIOSurface(MockBackend, &dev, &mock, 5, &io_desc, 99, &w, &h, &diag));
+    try std.testing.expectEqual(@as(u32, 111), w);
+    try std.testing.expectEqual(@as(u32, 222), h);
+    try std.testing.expect(!dev.isLost());
+
+    try std.testing.expectEqual(abi.Status.err_unsupported, callImportD3DTexture(MockBackend, &dev, &mock, 6, &d3d_desc, 100, &w, &h, &diag));
+    try std.testing.expectEqual(@as(u32, 111), w);
+    try std.testing.expectEqual(@as(u32, 222), h);
+    try std.testing.expect(!dev.isLost());
+
+    // Success publishes authoritative width/height.
+    mock.fail_err = null;
+    try std.testing.expectEqual(abi.Status.ok, callImportIOSurface(MockBackend, &dev, &mock, 7, &io_desc, 101, &w, &h, &diag));
+    try std.testing.expectEqual(@as(u32, 17), w);
+    try std.testing.expectEqual(@as(u32, 9), h);
+    try std.testing.expectEqual(@as(u32, 7), mock.last_id);
+    try std.testing.expectEqual(@as(u64, 101), mock.last_token);
+
+    try std.testing.expectEqual(abi.Status.ok, callImportD3DTexture(MockBackend, &dev, &mock, 8, &d3d_desc, 102, &w, &h, &diag));
+    try std.testing.expectEqual(@as(u32, 33), w);
+    try std.testing.expectEqual(@as(u32, 19), h);
+    try std.testing.expectEqual(@as(u32, 8), mock.last_id);
+    try std.testing.expectEqual(@as(u64, 102), mock.last_token);
+
+    // Backend DeviceLost latches device-lost and preserves previous out_width/out_height.
+    mock.fail_err = error.OutOfMemory;
+    mock.lost = true;
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportD3DTexture(MockBackend, &dev, &mock, 9, &d3d_desc, 103, &w, &h, &diag));
+    try std.testing.expect(dev.isLost());
+    try std.testing.expectEqual(@as(u32, 33), w);
+    try std.testing.expectEqual(@as(u32, 19), h);
+
+    // Also verify DeviceLost latching via importIOSurfaceImage on a fresh device.
+    var dev2 = Device{
+        .alloc_state = .init,
+        .impl = undefined,
+    };
+    mock.fail_err = error.DeviceLost;
+    mock.lost = false;
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportIOSurface(MockBackend, &dev2, &mock, 10, &io_desc, 104, &w, &h, &diag));
+    try std.testing.expect(dev2.isLost());
+    try std.testing.expectEqual(@as(u32, 33), w);
+    try std.testing.expectEqual(@as(u32, 19), h);
 }
 
 test {

@@ -18,6 +18,8 @@ _Static_assert(GGFX_OP_SET_QUADS == 11, "GGFX_OP_SET_QUADS must be 11");
 _Static_assert(GGFX_OP_DRAW_QUADS == 12, "GGFX_OP_DRAW_QUADS must be 12");
 _Static_assert(GGFX_CAP_INSTANCED_QUADS == (1u << 9), "GGFX_CAP_INSTANCED_QUADS must be bit 9");
 _Static_assert(GGFX_VERTEX_FLOAT_COUNT == 12u, "GGFX_VERTEX_FLOAT_COUNT must be 12");
+_Static_assert(GGFX_EXTERNAL_MAX_FORMATS == 8u, "GGFX_EXTERNAL_MAX_FORMATS must be 8");
+_Static_assert(GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE == (1u << 0), "GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE must be bit 0");
 
 /* GgfxRect: 16 B */
 CHECK_SIZE(GgfxRect, 16);
@@ -407,3 +409,45 @@ CHECK_OFF(GgfxVulkanDRMInfo, has_render, 8);
 CHECK_OFF(GgfxVulkanDRMInfo, modifier_count, 12);
 CHECK_OFF(GgfxVulkanDRMInfo, render_major, 16);
 CHECK_OFF(GgfxVulkanDRMInfo, render_minor, 24);
+
+/* GgfxMetalExternalInfo: 56 B, align 4 */
+CHECK_SIZE(GgfxMetalExternalInfo, 56);
+_Static_assert(_Alignof(GgfxMetalExternalInfo) == 4, "alignof(GgfxMetalExternalInfo) != 4");
+CHECK_OFF(GgfxMetalExternalInfo, struct_size, 0);
+CHECK_OFF(GgfxMetalExternalInfo, available, 4);
+CHECK_OFF(GgfxMetalExternalInfo, supports_opaque, 8);
+CHECK_OFF(GgfxMetalExternalInfo, supports_shared_event, 12);
+CHECK_OFF(GgfxMetalExternalInfo, format_count, 16);
+CHECK_OFF(GgfxMetalExternalInfo, formats, 20);
+CHECK_OFF(GgfxMetalExternalInfo, reserved, 52);
+
+/* GgfxIOSurfaceDesc: 32 B, align 8 */
+CHECK_SIZE(GgfxIOSurfaceDesc, 32);
+_Static_assert(_Alignof(GgfxIOSurfaceDesc) == 8, "alignof(GgfxIOSurfaceDesc) != 8");
+CHECK_OFF(GgfxIOSurfaceDesc, struct_size, 0);
+CHECK_OFF(GgfxIOSurfaceDesc, flags, 4);
+CHECK_OFF(GgfxIOSurfaceDesc, surface, 8);
+CHECK_OFF(GgfxIOSurfaceDesc, shared_event, 16);
+CHECK_OFF(GgfxIOSurfaceDesc, shared_event_value, 24);
+
+/* GgfxDX12ExternalInfo: 64 B, align 4 */
+CHECK_SIZE(GgfxDX12ExternalInfo, 64);
+_Static_assert(_Alignof(GgfxDX12ExternalInfo) == 4, "alignof(GgfxDX12ExternalInfo) != 4");
+CHECK_OFF(GgfxDX12ExternalInfo, struct_size, 0);
+CHECK_OFF(GgfxDX12ExternalInfo, available, 4);
+CHECK_OFF(GgfxDX12ExternalInfo, adapter_luid_low, 8);
+CHECK_OFF(GgfxDX12ExternalInfo, adapter_luid_high, 12);
+CHECK_OFF(GgfxDX12ExternalInfo, supports_fence, 16);
+CHECK_OFF(GgfxDX12ExternalInfo, supports_opaque_swizzle, 20);
+CHECK_OFF(GgfxDX12ExternalInfo, format_count, 24);
+CHECK_OFF(GgfxDX12ExternalInfo, formats, 28);
+CHECK_OFF(GgfxDX12ExternalInfo, reserved, 60);
+
+/* GgfxD3DTextureDesc: 32 B, align 8 */
+CHECK_SIZE(GgfxD3DTextureDesc, 32);
+_Static_assert(_Alignof(GgfxD3DTextureDesc) == 8, "alignof(GgfxD3DTextureDesc) != 8");
+CHECK_OFF(GgfxD3DTextureDesc, struct_size, 0);
+CHECK_OFF(GgfxD3DTextureDesc, flags, 4);
+CHECK_OFF(GgfxD3DTextureDesc, handle, 8);
+CHECK_OFF(GgfxD3DTextureDesc, fence, 16);
+CHECK_OFF(GgfxD3DTextureDesc, fence_value, 24);

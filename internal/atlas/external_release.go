@@ -21,8 +21,9 @@ import (
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
 
-// externalRelease follows an external image with an onRelease callback from its deallocation to
-// the call of onRelease, so that PollExternalReleases knows whether any is outstanding.
+// externalRelease follows an external image from its deallocation to the driver's release
+// notification (even when the caller passed a nil onRelease), so that PollExternalReleases knows
+// whether any deallocated external image still awaits GPU retirement and native resource cleanup.
 type externalRelease struct {
 	// onDeallocate, if any, is called once the image is deallocated, or collected without being
 	// deallocated. It must not block, nor call this package.
@@ -38,8 +39,8 @@ var (
 	// leaf lock: nothing else is locked under it.
 	externalReleasesM sync.Mutex
 
-	// pendingExternalReleases is how many external images were deallocated whose onRelease has not
-	// been called.
+	// pendingExternalReleases is how many external images were deallocated whose GPU retirement
+	// release has not been completed yet.
 	pendingExternalReleases int
 
 	// queuedExternalDisposal reports whether the command queue may hold the disposal of an external
@@ -48,7 +49,7 @@ var (
 )
 
 // request records that the image is deallocated, or is to be by a deferred function. r can be nil,
-// which is what an image without an onRelease has.
+// which is what a non-external image has.
 func (r *externalRelease) request() {
 	if r == nil {
 		return
@@ -92,8 +93,8 @@ func (r *externalRelease) release() {
 	}
 }
 
-// PendingExternalReleases returns how many external images were deallocated whose onRelease has not
-// been called yet.
+// PendingExternalReleases returns how many external images were deallocated whose GPU retirement
+// release has not completed yet.
 func PendingExternalReleases() int {
 	externalReleasesM.Lock()
 	defer externalReleasesM.Unlock()

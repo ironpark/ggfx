@@ -19,6 +19,7 @@ import (
 	"errors"
 	"image"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -528,4 +529,503 @@ func TestFillAfterWhiteImageIsLost(t *testing.T) {
 	if err := loadError(); err != nil {
 		t.Errorf("the fill failed: %v", err)
 	}
+}
+
+// externalContractDriver implements IOSurfaceImporter, D3DTextureImporter, DMABufImporter, and
+// ExternalReleasePoller backed by graphicsdriver.ExternalReleaseDispatcher so contract tests can
+// verify authoritative odd dimensions, nil-callback reclamation, and release retirement end to end.
+type externalContractDriver struct {
+	graphicsdriver.Graphics
+
+	mu       sync.Mutex
+	busy     bool
+	retired  []*contractExternalImage
+	live     map[*contractExternalImage]struct{}
+	pollErr  error
+	ioInfo   graphicsdriver.IOSurfaceInfo
+	d3dInfo  graphicsdriver.D3DExternalInfo
+	importW  int
+	importH  int
+	dispatch graphicsdriver.ExternalReleaseDispatcher
+
+	disposals       atomic.Int64
+	liveOSResources atomic.Int64
+}
+
+type contractExternalImage struct {
+	d         *externalContractDriver
+	width     int
+	height    int
+	pixels    []byte
+	onRelease func()
+	released  bool
+}
+
+func (i *contractExternalImage) releaseLocked() func() {
+	if i.released {
+		return nil
+	}
+	i.released = true
+	delete(i.d.live, i)
+	i.d.liveOSResources.Add(-1)
+	fn := i.onRelease
+	i.onRelease = nil
+	return fn
+}
+
+func (i *contractExternalImage) Dispose() {
+	i.d.mu.Lock()
+	i.d.disposals.Add(1)
+	if !i.d.busy {
+		fn := i.releaseLocked()
+		i.d.mu.Unlock()
+		i.d.dispatch.DispatchOne(fn)
+		return
+	}
+	i.d.retired = append(i.d.retired, i)
+	i.d.mu.Unlock()
+}
+
+func (i *contractExternalImage) ReadPixels(args []graphicsdriver.PixelsArgs) error {
+	bounds := image.Rect(0, 0, i.width, i.height)
+	for _, a := range args {
+		if !a.Region.In(bounds) {
+			return errors.New("contractExternalImage: ReadPixels region out of authoritative bounds")
+		}
+		for y := a.Region.Min.Y; y < a.Region.Max.Y; y++ {
+			srcOff := (y*i.width + a.Region.Min.X) * 4
+			dstOff := ((y - a.Region.Min.Y) * a.Region.Dx()) * 4
+			copy(a.Pixels[dstOff:dstOff+a.Region.Dx()*4], i.pixels[srcOff:srcOff+a.Region.Dx()*4])
+		}
+	}
+	return nil
+}
+
+func (i *contractExternalImage) WritePixels([]graphicsdriver.PixelsArgs) error {
+	return errors.New("contractExternalImage: read-only external image")
+}
+
+func (i *contractExternalImage) ClearDepth(float32, image.Rectangle) error {
+	return nil
+}
+
+func (d *externalContractDriver) newExternal(w, h int, onRelease func()) *contractExternalImage {
+	pix := make([]byte, w*h*4)
+	for y := range h {
+		for x := range w {
+			off := (y*w + x) * 4
+			pix[off+0] = byte((x*7 + 1) & 0xff)
+			pix[off+1] = byte((y*11 + 2) & 0xff)
+			pix[off+2] = byte(((x + y) * 13) & 0xff)
+			pix[off+3] = 0xff
+		}
+	}
+	img := &contractExternalImage{
+		d:         d,
+		width:     w,
+		height:    h,
+		pixels:    pix,
+		onRelease: onRelease,
+	}
+	d.mu.Lock()
+	if d.live == nil {
+		d.live = make(map[*contractExternalImage]struct{})
+	}
+	d.live[img] = struct{}{}
+	d.liveOSResources.Add(1)
+	d.mu.Unlock()
+	return img
+}
+
+func (d *externalContractDriver) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
+	return graphicsdriver.VulkanDRMInfo{}
+}
+
+func (d *externalContractDriver) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
+	return d.newExternal(desc.Width, desc.Height, onRelease), nil
+}
+
+func (d *externalContractDriver) QueryIOSurfaceInfo() graphicsdriver.IOSurfaceInfo {
+	return d.ioInfo
+}
+
+func (d *externalContractDriver) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+	if err := graphicsdriver.ValidateIOSurfaceDesc(desc); err != nil {
+		return nil, 0, 0, err
+	}
+	return d.newExternal(d.importW, d.importH, onRelease), d.importW, d.importH, nil
+}
+
+func (d *externalContractDriver) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
+	return d.d3dInfo
+}
+
+func (d *externalContractDriver) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+	if err := graphicsdriver.ValidateD3DSharedTextureDesc(desc); err != nil {
+		return nil, 0, 0, err
+	}
+	return d.newExternal(d.importW, d.importH, onRelease), d.importW, d.importH, nil
+}
+
+func (d *externalContractDriver) PollExternalReleases() error {
+	d.mu.Lock()
+	if d.pollErr != nil {
+		err := d.pollErr
+		d.mu.Unlock()
+		return err
+	}
+	if d.busy {
+		d.mu.Unlock()
+		return nil
+	}
+	var cbs []func()
+	for _, img := range d.retired {
+		if fn := img.releaseLocked(); fn != nil {
+			cbs = append(cbs, fn)
+		}
+	}
+	d.retired = nil
+	d.mu.Unlock()
+
+	d.dispatch.Dispatch(cbs)
+	return nil
+}
+
+func (d *externalContractDriver) SubmitWouldWait() bool { return false }
+
+func (d *externalContractDriver) setGPU(busy bool, pollErr error) {
+	d.mu.Lock()
+	d.busy = busy
+	d.pollErr = pollErr
+	d.mu.Unlock()
+}
+
+func useExternalContractDriver(t *testing.T, singleThread bool, w, h int) *externalContractDriver {
+	t.Helper()
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Flush(false); err != nil {
+		t.Fatal(err)
+	}
+
+	lifecycleM.Lock()
+	realDriver, realSingleThread := driver, options.SingleThread
+	d := &externalContractDriver{
+		Graphics: realDriver,
+		importW:  w,
+		importH:  h,
+		ioInfo: graphicsdriver.IOSurfaceInfo{
+			Available:           true,
+			PixelFormats:        []uint32{graphicsdriver.IOSurfacePixelFormatBGRA, graphicsdriver.IOSurfacePixelFormatRGBA},
+			SupportsOpaque:      true,
+			SupportsSharedEvent: false,
+			MaxImageSize:        4096,
+		},
+		d3dInfo: graphicsdriver.D3DExternalInfo{
+			Available:             true,
+			D3DVersion:            12,
+			AdapterLUIDLow:        0x12345678,
+			AdapterLUIDHigh:       0x00000001,
+			DXGIFormats:           []uint32{graphicsdriver.DXGIFormatB8G8R8A8UNorm, graphicsdriver.DXGIFormatB8G8R8X8UNorm, graphicsdriver.DXGIFormatR8G8B8A8UNorm},
+			SupportsFence:         true,
+			SupportsOpaqueSwizzle: true,
+			MaxImageSize:          4096,
+		},
+	}
+	storeDriverLocked(d)
+	options.SingleThread = singleThread
+	isSingleThread.Store(singleThread)
+	lifecycleM.Unlock()
+
+	t.Cleanup(func() {
+		d.setGPU(false, nil)
+		waitFor(t, "every contract external image to be released", func() bool {
+			pending, err := PollExternalReleases()
+			if err != nil {
+				t.Errorf("PollExternalReleases: %v", err)
+			}
+			return pending == 0 && !releaserRunning()
+		})
+		d.dispatch.Wait()
+		lifecycleM.Lock()
+		storeDriverLocked(realDriver)
+		options.SingleThread = realSingleThread
+		isSingleThread.Store(realSingleThread)
+		lifecycleM.Unlock()
+		if !inFrame.Load() {
+			if err := BeginFrame(); err != nil {
+				t.Errorf("BeginFrame: %v", err)
+			}
+		}
+	})
+	return d
+}
+
+// unsupportedExternalDriver wraps graphicsdriver.Graphics without implementing IOSurfaceImporter
+// or D3DTextureImporter.
+type unsupportedExternalDriver struct {
+	graphicsdriver.Graphics
+}
+
+func TestQueryAndImportUnsupportedExternalDrivers(t *testing.T) {
+	if err := EndFrame(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Flush(false); err != nil {
+		t.Fatal(err)
+	}
+	lifecycleM.Lock()
+	realDriver := driver
+	storeDriverLocked(&unsupportedExternalDriver{Graphics: realDriver})
+	lifecycleM.Unlock()
+	t.Cleanup(func() {
+		lifecycleM.Lock()
+		storeDriverLocked(realDriver)
+		lifecycleM.Unlock()
+		if !inFrame.Load() {
+			if err := BeginFrame(); err != nil {
+				t.Errorf("BeginFrame: %v", err)
+			}
+		}
+	})
+
+	if info := QueryIOSurfaceInfo(); info.Available {
+		t.Fatalf("QueryIOSurfaceInfo() on unsupported driver = %+v, want Available=false", info)
+	}
+	if info := QueryD3DExternalInfo(); info.Available {
+		t.Fatalf("QueryD3DExternalInfo() on unsupported driver = %+v, want Available=false", info)
+	}
+
+	called := false
+	if _, err := NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 1}, func() { called = true }); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("NewExternalIOSurfaceImage on unsupported driver = %v, want ErrUnsupported", err)
+	}
+	if _, err := NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 1}, func() { called = true }); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("NewExternalD3DTextureImage on unsupported driver = %v, want ErrUnsupported", err)
+	}
+	if called {
+		t.Fatal("onRelease must not be called when import returns ErrUnsupported")
+	}
+}
+
+func TestExternalIOSurfaceAndD3DAuthoritativeDimensions(t *testing.T) {
+	const (
+		oddW = 17
+		oddH = 9
+	)
+	d := useExternalContractDriver(t, false, oddW, oddH)
+
+	ioInfo := QueryIOSurfaceInfo()
+	if !ioInfo.Available || !ioInfo.SupportsOpaque || ioInfo.SupportsSharedEvent || ioInfo.MaxImageSize != 4096 {
+		t.Fatalf("QueryIOSurfaceInfo() = %+v", ioInfo)
+	}
+	d3dInfo := QueryD3DExternalInfo()
+	if !d3dInfo.Available || d3dInfo.D3DVersion != 12 || d3dInfo.AdapterLUIDLow != 0x12345678 || d3dInfo.AdapterLUIDHigh != 1 || !d3dInfo.SupportsFence || !d3dInfo.SupportsOpaqueSwizzle {
+		t.Fatalf("QueryD3DExternalInfo() = %+v", d3dInfo)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		importFn func(onRelease func()) (*Image, error)
+	}{
+		{"IOSurface", func(onRelease func()) (*Image, error) {
+			return NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x1001, Opaque: true}, onRelease)
+		}},
+		{"D3D", func(onRelease func()) (*Image, error) {
+			return NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x2002, Fence: 0x3003, FenceValue: 7, Opaque: true}, onRelease)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var released atomic.Int64
+			img, err := tc.importFn(func() { released.Add(1) })
+			if err != nil {
+				t.Fatalf("import failed: %v", err)
+			}
+
+			w, h := img.Size()
+			if w != oddW || h != oddH {
+				t.Fatalf("img.Size() = (%d, %d), want (%d, %d)", w, h, oddW, oddH)
+			}
+
+			// Verify no InternalImageSize rounding occurred in atlas/graphicscommand backends.
+			stats := atlas.ReadBackendStats(nil)
+			foundExact := false
+			for _, s := range stats {
+				if s.Width == oddW && s.Height == oddH {
+					if s.InternalWidth != oddW || s.InternalHeight != oddH {
+						t.Fatalf("backend internal size = (%d, %d), want exact (%d, %d) without InternalImageSize rounding", s.InternalWidth, s.InternalHeight, oddW, oddH)
+					}
+					if s.Atlas {
+						t.Fatal("external image backend must not be placed on an atlas")
+					}
+					foundExact = true
+					break
+				}
+			}
+			if !foundExact {
+				t.Fatalf("did not find %dx%d external backend in %+v", oddW, oddH, stats)
+			}
+
+			// Read bottom-right pixel at (16, 8) and full 17x9 region.
+			gotPix := img.ReadPixel(oddW-1, oddH-1)
+			wantPix := [4]byte{byte(((oddW-1)*7 + 1) & 0xff), byte(((oddH-1)*11 + 2) & 0xff), byte((((oddW - 1) + (oddH - 1)) * 13) & 0xff), 0xff}
+			if gotPix != wantPix {
+				t.Fatalf("ReadPixel(%d, %d) = %v, want %v", oddW-1, oddH-1, gotPix, wantPix)
+			}
+			full := make([]byte, oddW*oddH*4)
+			img.ReadPixels(full, image.Rect(0, 0, oddW, oddH))
+			off := ((oddH-1)*oddW + (oddW - 1)) * 4
+			if [4]byte(full[off:off+4]) != wantPix {
+				t.Fatalf("ReadPixels full bottom-right = %v, want %v", full[off:off+4], wantPix)
+			}
+
+			// DrawExternally into external image must fail with neutralized error.
+			if err := DrawExternally(img, func(graphicsdriver.Graphics, *atlas.ExternalTarget) error { return nil }); err == nil || !strings.Contains(err.Error(), "external image") {
+				t.Fatalf("DrawExternally(external) = %v, want error containing %q", err, "external image")
+			}
+
+			// ClearDepth on an external image must stay a no-op (not panic).
+			img.ClearDepth(1.0, image.Rect(0, 0, oddW, oddH))
+
+			// Immediate Deallocate without draw must flush and reclaim OS resource + invoke onRelease.
+			img.Deallocate()
+			waitFor(t, "onRelease after immediate Deallocate", func() bool { return released.Load() == 1 })
+			waitFor(t, "OS resource count to return to 0", func() bool { return d.liveOSResources.Load() == 0 })
+		})
+	}
+}
+
+// Review M2 regression test: even when caller passes onRelease == nil, external images must still
+// track disposal and reclaim native OS resources (IOSurface use count / COM handles) on Deallocate
+// outside a frame (and on GC cleanup) without needing another frame to be rendered.
+func TestExternalImageNilOnReleaseAutoReclaimed(t *testing.T) {
+	t.Run("MultiThreadDeallocateOutsideFrame", func(t *testing.T) {
+		d := useExternalContractDriver(t, false, 17, 9)
+		d.setGPU(true, nil)
+
+		ioImg, err := NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 1}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d3dImg, err := NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 2}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dmaImg, err := NewExternalDMABufImage(graphicsdriver.DMABufDesc{Width: 4, Height: 4}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := d.liveOSResources.Load(); got != 3 {
+			t.Fatalf("liveOSResources = %d, want 3", got)
+		}
+
+		ioImg.Deallocate()
+		d3dImg.Deallocate()
+		dmaImg.Deallocate()
+
+		// Idle app renders no frame: theExternalReleaser must still flush all 3 disposals to driver.
+		waitFor(t, "all 3 nil-callback disposals to reach driver", func() bool { return d.disposals.Load() == 3 })
+		if got := d.liveOSResources.Load(); got != 3 {
+			t.Fatalf("liveOSResources while GPU busy = %d, want 3", got)
+		}
+
+		d.setGPU(false, nil)
+		waitFor(t, "all 3 nil-callback OS resources to be reclaimed", func() bool { return d.liveOSResources.Load() == 0 })
+		waitFor(t, "releaser to stop", func() bool { return !releaserRunning() })
+	})
+
+	t.Run("MultiThreadGCCleanup", func(t *testing.T) {
+		d := useExternalContractDriver(t, false, 17, 9)
+		func() {
+			if _, err := NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 1}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 2}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}()
+		waitFor(t, "GC cleanup of nil-callback external images to reclaim OS resources", func() bool {
+			runtime.GC()
+			return d.liveOSResources.Load() == 0 && d.disposals.Load() == 2
+		})
+	})
+
+	t.Run("SingleThreadPollReleases", func(t *testing.T) {
+		d := useExternalContractDriver(t, true, 17, 9)
+		d.setGPU(true, nil)
+
+		ioImg, err := NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 1}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d3dImg, err := NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 2}, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ioImg.Deallocate()
+		d3dImg.Deallocate()
+
+		pending, err := PollExternalReleases()
+		if pending != 2 || err != nil {
+			t.Fatalf("PollExternalReleases while busy = (%d, %v), want (2, nil)", pending, err)
+		}
+		if d.disposals.Load() != 2 {
+			t.Fatalf("disposals = %d, want 2", d.disposals.Load())
+		}
+
+		d.setGPU(false, nil)
+		if _, err := PollExternalReleases(); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "SingleThread nil-callback pending to drop to 0", func() bool {
+			p, err := PollExternalReleases()
+			return err == nil && p == 0 && d.liveOSResources.Load() == 0
+		})
+	})
+}
+
+func TestExternalIOSurfaceAndD3DReentrantImportInOnRelease(t *testing.T) {
+	d := useExternalContractDriver(t, false, 17, 9)
+
+	const chainLen = 4
+	var ioCount, d3dCount atomic.Int64
+
+	var ioRelease func()
+	ioRelease = func() {
+		if ioCount.Add(1) < chainLen {
+			img, err := NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: uintptr(ioCount.Load() + 1)}, ioRelease)
+			if err != nil {
+				t.Errorf("reentrant NewExternalIOSurfaceImage: %v", err)
+				return
+			}
+			img.Deallocate()
+		}
+	}
+	var d3dRelease func()
+	d3dRelease = func() {
+		if d3dCount.Add(1) < chainLen {
+			img, err := NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: uintptr(d3dCount.Load() + 1)}, d3dRelease)
+			if err != nil {
+				t.Errorf("reentrant NewExternalD3DTextureImage: %v", err)
+				return
+			}
+			img.Deallocate()
+		}
+	}
+
+	img1, err := NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 1}, ioRelease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img2, err := NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 1}, d3dRelease)
+	if err != nil {
+		t.Fatal(err)
+	}
+	img1.Deallocate()
+	img2.Deallocate()
+
+	waitFor(t, "reentrant IOSurface and D3D chains to finish", func() bool {
+		return ioCount.Load() == chainLen && d3dCount.Load() == chainLen && d.liveOSResources.Load() == 0
+	})
 }

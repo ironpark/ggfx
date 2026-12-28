@@ -204,7 +204,8 @@ const (
 type _D3D12_FENCE_FLAGS int32
 
 const (
-	_D3D12_FENCE_FLAG_NONE _D3D12_FENCE_FLAGS = 0
+	_D3D12_FENCE_FLAG_NONE   _D3D12_FENCE_FLAGS = 0
+	_D3D12_FENCE_FLAG_SHARED _D3D12_FENCE_FLAGS = 0x1
 )
 
 type _D3D12_FILL_MODE int32
@@ -224,6 +225,7 @@ type _D3D12_HEAP_FLAGS int32
 
 const (
 	_D3D12_HEAP_FLAG_NONE          _D3D12_HEAP_FLAGS = 0
+	_D3D12_HEAP_FLAG_SHARED        _D3D12_HEAP_FLAGS = 0x1
 	_D3D12_HEAP_FLAG_ALLOW_DISPLAY _D3D12_HEAP_FLAGS = 0x8
 )
 
@@ -333,6 +335,7 @@ const (
 type _D3D12_RESOURCE_STATES int32
 
 const (
+	_D3D12_RESOURCE_STATE_COMMON                     _D3D12_RESOURCE_STATES = 0
 	_D3D12_RESOURCE_STATE_PRESENT                    _D3D12_RESOURCE_STATES = 0
 	_D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER _D3D12_RESOURCE_STATES = 0x1
 	_D3D12_RESOURCE_STATE_INDEX_BUFFER               _D3D12_RESOURCE_STATES = 0x2
@@ -1012,6 +1015,22 @@ func (i *_ID3D12CommandQueue) Signal(signal *_ID3D12Fence, value uint64) error {
 	return nil
 }
 
+func (i *_ID3D12CommandQueue) Wait(fence *_ID3D12Fence, value uint64) error {
+	var r uintptr
+	if is64bit {
+		r, _, _ = syscall.Syscall(i.vtbl.Wait, 3, uintptr(unsafe.Pointer(i)),
+			uintptr(unsafe.Pointer(fence)), uintptr(value))
+	} else {
+		r, _, _ = syscall.Syscall6(i.vtbl.Wait, 4, uintptr(unsafe.Pointer(i)),
+			uintptr(unsafe.Pointer(fence)), uintptr(value), uintptr(value>>32), 0, 0)
+	}
+	runtime.KeepAlive(fence)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: ID3D12CommandQueue::Wait failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
 type _ID3D12Debug struct {
 	_    structs.HostLayout
 	vtbl *_ID3D12Debug_Vtbl
@@ -1359,6 +1378,18 @@ func (i *_ID3D12Device) GetDeviceRemovedReason() error {
 		return fmt.Errorf("directx: ID3D12Device::GetDeviceRemovedReason failed: %w", handleError(windows.Handle(uint32(r))))
 	}
 	return nil
+}
+
+func (i *_ID3D12Device) OpenSharedHandle(ntHandle windows.Handle, riid *windows.GUID) (unsafe.Pointer, error) {
+	var obj unsafe.Pointer
+	r, _, _ := syscall.Syscall6(i.vtbl.OpenSharedHandle, 4, uintptr(unsafe.Pointer(i)),
+		uintptr(ntHandle), uintptr(unsafe.Pointer(riid)), uintptr(unsafe.Pointer(&obj)),
+		0, 0)
+	runtime.KeepAlive(riid)
+	if uint32(r) != uint32(windows.S_OK) {
+		return nil, fmt.Errorf("directx: ID3D12Device::OpenSharedHandle failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return obj, nil
 }
 
 func (i *_ID3D12Device) QueryInterface(riid *windows.GUID) (unsafe.Pointer, error) {
@@ -1809,3 +1840,11 @@ func (i *_ID3D12RootSignature) Release() uint32 {
 	r, _, _ := syscall.Syscall(i.vtbl.Release, 1, uintptr(unsafe.Pointer(i)), 0, 0)
 	return uint32(r)
 }
+
+// Compile-time vtable slot assertions against Windows SDK d3d12.h.
+var (
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D12CommandQueue_Vtbl{}.Signal)-14*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D12CommandQueue_Vtbl{}.Wait)-15*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D12Device_Vtbl{}.OpenSharedHandle)-32*unsafe.Sizeof(uintptr(0))]
+	_ = [1]struct{}{}[unsafe.Offsetof(_ID3D12Resource_Vtbl{}.GetDesc)-10*unsafe.Sizeof(uintptr(0))]
+)

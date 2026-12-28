@@ -3,6 +3,7 @@ const dynlib = @import("../dynlib.zig");
 const sync = @import("../sync.zig");
 
 pub const CFTypeRef = ?*anyopaque;
+pub const CFTypeID = usize;
 pub const CFStringRef = ?*const anyopaque;
 pub const CFAllocatorRef = ?*anyopaque;
 pub const CFMutableDictionaryRef = ?*anyopaque;
@@ -11,6 +12,7 @@ pub const CGColorSpaceRef = ?*anyopaque;
 
 pub const cf_number_sint32_type: isize = 3;
 
+const CFGetTypeIDFn = *const fn (CFTypeRef) callconv(.c) CFTypeID;
 const CFRetainFn = *const fn (CFTypeRef) callconv(.c) CFTypeRef;
 const CFReleaseFn = *const fn (CFTypeRef) callconv(.c) void;
 const CFDictionaryCreateMutableFn = *const fn (CFAllocatorRef, isize, ?*const anyopaque, ?*const anyopaque) callconv(.c) CFMutableDictionaryRef;
@@ -20,6 +22,7 @@ const CGColorSpaceCreateWithNameFn = *const fn (CFStringRef) callconv(.c) CGColo
 const CGColorSpaceReleaseFn = *const fn (CGColorSpaceRef) callconv(.c) void;
 
 pub const Functions = struct {
+    cf_get_type_id: CFGetTypeIDFn,
     cf_retain: CFRetainFn,
     cf_release: CFReleaseFn,
     dict_create_mutable: CFDictionaryCreateMutableFn,
@@ -50,6 +53,7 @@ fn loadInternal() ?Functions {
     var lib_cg = dynlib.DynLib.openZ("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics") catch return null;
     errdefer lib_cg.close();
 
+    const cf_get_type_id = lib_cf.lookup(CFGetTypeIDFn, "CFGetTypeID") orelse return null;
     const cf_retain = lib_cf.lookup(CFRetainFn, "CFRetain") orelse return null;
     const cf_release = lib_cf.lookup(CFReleaseFn, "CFRelease") orelse return null;
     const dict_create = lib_cf.lookup(CFDictionaryCreateMutableFn, "CFDictionaryCreateMutable") orelse return null;
@@ -64,6 +68,7 @@ fn loadInternal() ?Functions {
     const p3_sym = lib_cg.lookup(*const CFStringRef, "kCGColorSpaceDisplayP3") orelse return null;
 
     return .{
+        .cf_get_type_id = cf_get_type_id,
         .cf_retain = cf_retain,
         .cf_release = cf_release,
         .dict_create_mutable = dict_create,
@@ -78,6 +83,12 @@ fn loadInternal() ?Functions {
         .lib_cf = lib_cf,
         .lib_cg = lib_cg,
     };
+}
+
+pub inline fn getTypeID(ref: CFTypeRef) CFTypeID {
+    if (ref == null) return 0;
+    const f = ensureLoaded() orelse return 0;
+    return f.cf_get_type_id(ref);
 }
 
 pub inline fn retain(ref: CFTypeRef) CFTypeRef {

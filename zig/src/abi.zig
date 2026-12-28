@@ -206,6 +206,11 @@ pub const drm_format_xrgb8888: u32 = 0x34325258; // 'XR24'
 pub const drm_format_abgr8888: u32 = 0x34324241; // 'AB24'
 pub const drm_format_xbgr8888: u32 = 0x34324258; // 'XB24'
 
+// macOS IOSurface & Windows D3D shared texture external image constants (optional exports;
+// discovered by symbol; the ABI version is unchanged)
+pub const external_max_formats: u32 = 8;
+pub const external_image_flag_opaque: u32 = 1 << 0;
+
 pub const Rect = extern struct {
     x0: i32,
     y0: i32,
@@ -688,6 +693,44 @@ pub const VulkanDRMInfo = extern struct {
     render_minor: i64,
 };
 
+pub const MetalExternalInfo = extern struct {
+    struct_size: u32,
+    available: u32,
+    supports_opaque: u32,
+    supports_shared_event: u32,
+    format_count: u32,
+    formats: [external_max_formats]u32,
+    reserved: u32 = 0,
+};
+
+pub const IOSurfaceDesc = extern struct {
+    struct_size: u32,
+    flags: u32,
+    surface: u64,
+    shared_event: u64 = 0,
+    shared_event_value: u64 = 0,
+};
+
+pub const DX12ExternalInfo = extern struct {
+    struct_size: u32,
+    available: u32,
+    adapter_luid_low: u32,
+    adapter_luid_high: i32,
+    supports_fence: u32,
+    supports_opaque_swizzle: u32,
+    format_count: u32,
+    formats: [external_max_formats]u32,
+    reserved: u32 = 0,
+};
+
+pub const D3DTextureDesc = extern struct {
+    struct_size: u32,
+    flags: u32,
+    handle: u64,
+    fence: u64 = 0,
+    fence_value: u64 = 0,
+};
+
 pub const VerticesHost = extern struct {
     vertices: ?[*]const f32,
     indices: ?[*]const u32,
@@ -849,6 +892,15 @@ fn checkSize(comptime T: type, comptime expected: usize) void {
         @compileError(std.fmt.comptimePrint(
             "ABI size mismatch for {s}: got {d}, want {d}",
             .{ @typeName(T), @sizeOf(T), expected },
+        ));
+    }
+}
+
+fn checkAlign(comptime T: type, comptime expected: usize) void {
+    if (@alignOf(T) != expected) {
+        @compileError(std.fmt.comptimePrint(
+            "ABI alignment mismatch for {s}: got {d}, want {d}",
+            .{ @typeName(T), @alignOf(T), expected },
         ));
     }
 }
@@ -1203,10 +1255,50 @@ comptime {
     checkOffset(VulkanDRMInfo, "modifier_count", 12);
     checkOffset(VulkanDRMInfo, "render_major", 16);
     checkOffset(VulkanDRMInfo, "render_minor", 24);
+
+    checkSize(MetalExternalInfo, 56);
+    checkAlign(MetalExternalInfo, 4);
+    checkOffset(MetalExternalInfo, "struct_size", 0);
+    checkOffset(MetalExternalInfo, "available", 4);
+    checkOffset(MetalExternalInfo, "supports_opaque", 8);
+    checkOffset(MetalExternalInfo, "supports_shared_event", 12);
+    checkOffset(MetalExternalInfo, "format_count", 16);
+    checkOffset(MetalExternalInfo, "formats", 20);
+    checkOffset(MetalExternalInfo, "reserved", 52);
+
+    checkSize(IOSurfaceDesc, 32);
+    checkAlign(IOSurfaceDesc, 8);
+    checkOffset(IOSurfaceDesc, "struct_size", 0);
+    checkOffset(IOSurfaceDesc, "flags", 4);
+    checkOffset(IOSurfaceDesc, "surface", 8);
+    checkOffset(IOSurfaceDesc, "shared_event", 16);
+    checkOffset(IOSurfaceDesc, "shared_event_value", 24);
+
+    checkSize(DX12ExternalInfo, 64);
+    checkAlign(DX12ExternalInfo, 4);
+    checkOffset(DX12ExternalInfo, "struct_size", 0);
+    checkOffset(DX12ExternalInfo, "available", 4);
+    checkOffset(DX12ExternalInfo, "adapter_luid_low", 8);
+    checkOffset(DX12ExternalInfo, "adapter_luid_high", 12);
+    checkOffset(DX12ExternalInfo, "supports_fence", 16);
+    checkOffset(DX12ExternalInfo, "supports_opaque_swizzle", 20);
+    checkOffset(DX12ExternalInfo, "format_count", 24);
+    checkOffset(DX12ExternalInfo, "formats", 28);
+    checkOffset(DX12ExternalInfo, "reserved", 60);
+
+    checkSize(D3DTextureDesc, 32);
+    checkAlign(D3DTextureDesc, 8);
+    checkOffset(D3DTextureDesc, "struct_size", 0);
+    checkOffset(D3DTextureDesc, "flags", 4);
+    checkOffset(D3DTextureDesc, "handle", 8);
+    checkOffset(D3DTextureDesc, "fence", 16);
+    checkOffset(D3DTextureDesc, "fence_value", 24);
 }
 
 test "abi version and status constants" {
     try std.testing.expectEqual(@as(u32, 3), driver_abi_version);
+    try std.testing.expectEqual(@as(u32, 8), external_max_formats);
+    try std.testing.expectEqual(@as(u32, 1), external_image_flag_opaque);
     try std.testing.expectEqual(@as(i32, 0), @backingInt(Status.ok));
     try std.testing.expectEqual(@as(i32, 13), @backingInt(Status.err_leak_detected));
     try std.testing.expectEqual(@as(u32, 255), @backingInt(Backend.null));

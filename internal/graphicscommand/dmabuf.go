@@ -80,27 +80,8 @@ func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphic
 	if !ok {
 		return nil, errors.ErrUnsupported
 	}
-
-	var drvImg graphicsdriver.Image
-	var err error
-	if threadErr := runOnRenderThread(func() {
-		drvImg, err = importer.NewExternalDMABufImage(desc, onRelease)
-	}, true); threadErr != nil {
-		return nil, threadErr
-	}
-	if err != nil {
-		return nil, err
-	}
-
-	return &Image{
-		image:          drvImg,
-		state:          proxyLive,
-		width:          desc.Width,
-		height:         desc.Height,
-		internalWidth:  desc.Width,
-		internalHeight: desc.Height,
-		format:         graphicsdriver.PixelFormatRGBA8,
-		attribute:      "dmabuf",
-		id:             genNextImageID(),
-	}, nil
+	return NewExternalImage(func() (graphicsdriver.Image, int, int, error) {
+		drvImg, err := importer.NewExternalDMABufImage(desc, onRelease)
+		return drvImg, desc.Width, desc.Height, err
+	}, "dmabuf")
 }

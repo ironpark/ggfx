@@ -56,7 +56,8 @@ type Image struct {
 	readable bool
 
 	// external reports whether this image wraps an externally imported GPU texture
-	// (such as a Linux DMA-BUF) that is read-only, non-atlased, and bypasses pixelCache.
+	// (such as a Linux DMA-BUF, macOS IOSurface, or Windows Direct3D shared texture)
+	// that is read-only, non-atlased, and bypasses pixelCache.
 	external bool
 
 	// id determines the order to lock mu among multiple images.
@@ -372,7 +373,7 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 // drawTriangles must be called with the mutexes of the image and the source images locked.
 func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *atlas.Shader, uniforms []uint32, canSkipMipmap bool) {
 	if i.external {
-		panic("render: cannot draw into an external DMA-BUF image")
+		panic("render: cannot draw into an external image")
 	}
 	if i.disposed.Load() {
 		return
@@ -465,7 +466,7 @@ func (i *Image) WritePixel(x, y int, pix [4]byte) {
 	defer i.mu.Unlock()
 
 	if i.external {
-		panic("render: cannot modify an external DMA-BUF image")
+		panic("render: cannot modify an external image")
 	}
 	if i.disposed.Load() {
 		return
@@ -480,7 +481,7 @@ func (i *Image) WritePixels(pix []byte, region image.Rectangle) {
 	defer i.mu.Unlock()
 
 	if i.external {
-		panic("render: cannot modify an external DMA-BUF image")
+		panic("render: cannot modify an external image")
 	}
 	if i.disposed.Load() {
 		return
@@ -605,7 +606,7 @@ func (i *Image) Fill(r, g, b, a float32, region image.Rectangle) {
 	defer i.mu.Unlock()
 
 	if i.external {
-		panic("render: cannot modify an external DMA-BUF image")
+		panic("render: cannot modify an external image")
 	}
 	if i.disposed.Load() {
 		return

@@ -578,6 +578,41 @@ pub const ResourceRing = struct {
         return n;
     }
 
+    /// Current open submission epoch. Safe to call from any thread.
+    pub fn currentEpoch(self: *ResourceRing) u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        return self.epoch;
+    }
+
+    /// Epoch of the oldest submission record in `in_flight` that still retains at least one
+    /// command buffer, or null when no submission has pending command buffers. Safe to call from
+    /// any thread.
+    pub fn oldestPendingCommandBufferEpoch(self: *ResourceRing) ?u64 {
+        self.mu.lock();
+        defer self.mu.unlock();
+        for (self.in_flight.items) |r| {
+            if (r.cbs.items.len > 0) return r.epoch;
+        }
+        return null;
+    }
+
+    /// Number of tracked command buffers in `in_flight` that have not yet reached `.completed`
+    /// (or `.@"error"`). Safe to call from any thread.
+    pub fn inFlightCommandBufferCount(self: *ResourceRing) usize {
+        self.mu.lock();
+        defer self.mu.unlock();
+        var n: usize = 0;
+        for (self.in_flight.items) |r| {
+            for (r.cbs.items) |cb| {
+                if (@backingInt(cb.status()) < @backingInt(mtl.CommandBufferStatus.completed)) {
+                    n += 1;
+                }
+            }
+        }
+        return n;
+    }
+
     /// Reports whether the open submission record holds a buffer of exact `length`.
     pub fn openRecordHasBufferLen(self: *ResourceRing, length: usize) bool {
         self.mu.lock();

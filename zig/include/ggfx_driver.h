@@ -350,6 +350,11 @@ enum {
 #define GGFX_DRM_FORMAT_ABGR8888     0x34324241u /* 'AB24' -> VK_FORMAT_R8G8B8A8_UNORM */
 #define GGFX_DRM_FORMAT_XBGR8888     0x34324258u /* 'XB24' -> VK_FORMAT_R8G8B8A8_UNORM (a=1) */
 
+/* macOS IOSurface & Windows D3D shared texture external image constants (optional exports;
+ * they do not change GGFX_DRIVER_ABI_VERSION, so discover them by symbol). */
+#define GGFX_EXTERNAL_MAX_FORMATS       8u
+#define GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE (1u << 0)
+
 /* Opaque device handle */
 typedef struct GgfxDevice GgfxDevice;
 
@@ -695,6 +700,45 @@ typedef struct GgfxVulkanDRMInfo {
     int64_t  render_major;
     int64_t  render_minor;
 } GgfxVulkanDRMInfo;
+
+/* macOS Metal IOSurface & Windows Direct3D 12 shared texture external image structs (optional exports) */
+typedef struct GgfxMetalExternalInfo {
+    uint32_t struct_size;
+    uint32_t available;             /* 0 or 1 */
+    uint32_t supports_opaque;       /* 1 if MTLTextureSwizzle is available */
+    uint32_t supports_shared_event; /* 0 in v1 (reserved) */
+    uint32_t format_count;          /* <= GGFX_EXTERNAL_MAX_FORMATS */
+    uint32_t formats[GGFX_EXTERNAL_MAX_FORMATS]; /* OSType: 'BGRA', 'RGBA' */
+    uint32_t reserved;
+} GgfxMetalExternalInfo;
+
+typedef struct GgfxIOSurfaceDesc {
+    uint32_t struct_size;
+    uint32_t flags;                 /* GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE; other bits must be 0 */
+    uint64_t surface;               /* IOSurfaceRef as uintptr (non-zero) */
+    uint64_t shared_event;          /* reserved (must be 0 in v1) */
+    uint64_t shared_event_value;    /* reserved (must be 0 in v1) */
+} GgfxIOSurfaceDesc;
+
+typedef struct GgfxDX12ExternalInfo {
+    uint32_t struct_size;
+    uint32_t available;               /* 0 or 1 */
+    uint32_t adapter_luid_low;        /* Win32 LUID.LowPart */
+    int32_t  adapter_luid_high;       /* Win32 LUID.HighPart */
+    uint32_t supports_fence;          /* 0 or 1 */
+    uint32_t supports_opaque_swizzle; /* 0 or 1 */
+    uint32_t format_count;            /* <= GGFX_EXTERNAL_MAX_FORMATS */
+    uint32_t formats[GGFX_EXTERNAL_MAX_FORMATS]; /* DXGI_FORMAT: 87, 88, 28 */
+    uint32_t reserved;
+} GgfxDX12ExternalInfo;
+
+typedef struct GgfxD3DTextureDesc {
+    uint32_t struct_size;
+    uint32_t flags;                   /* GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE; other bits must be 0 */
+    uint64_t handle;                  /* Windows NT HANDLE for shared 2D texture (non-zero) */
+    uint64_t fence;                   /* optional Windows NT HANDLE for ID3D12Fence (0 = ready) */
+    uint64_t fence_value;             /* ignored when fence == 0 */
+} GgfxD3DTextureDesc;
 
 /* Command records (8-byte aligned inside GgfxBatch.cmds) */
 typedef struct GgfxVerticesHost {
@@ -1103,6 +1147,48 @@ GgfxStatus ggfx_vulkan_drm_info(GgfxDevice* dev, GgfxVulkanDRMInfo* out_info,
 GgfxStatus ggfx_image_import_dmabuf(GgfxDevice* dev, uint32_t image_id,
                                     const GgfxDMABufDesc* desc, uint64_t release_token,
                                     char* err, size_t cap);
+
+/* [any-thread] Queries macOS Metal IOSurface external image import capabilities into out_info.
+ * The caller must set out_info->struct_size = sizeof(GgfxMetalExternalInfo); any other value
+ * fails with GGFX_ERR_INVALID_ARGUMENT without reading or writing past struct_size. Returns
+ * GGFX_ERR_UNSUPPORTED on backends that do not support Metal IOSurface import. An optional export. */
+GgfxStatus ggfx_metal_external_info(GgfxDevice* dev, GgfxMetalExternalInfo* out_info,
+                                    char* err, size_t cap);
+
+/* [render-serialized] Imports a macOS IOSurface as an unmanaged read-only sampled texture under
+ * image_id, writing its authoritative dimensions to *out_width and *out_height on success.
+ * The caller must set desc->struct_size = sizeof(GgfxIOSurfaceDesc); any other value fails with
+ * GGFX_ERR_INVALID_ARGUMENT without reading past struct_size. The caller retains ownership of
+ * desc->surface (the driver retains and increments its use count until GPU reads complete).
+ * release_token (optional, 0 for none) is reported by ggfx_image_retire_poll only after image_id
+ * has been disposed AND every GPU submission referencing it has completed. On failure,
+ * release_token is NOT registered and out_width/out_height are unchanged. An optional export. */
+GgfxStatus ggfx_image_import_iosurface(GgfxDevice* dev, uint32_t image_id,
+                                       const GgfxIOSurfaceDesc* desc, uint64_t release_token,
+                                       uint32_t* out_width, uint32_t* out_height,
+                                       char* err, size_t cap);
+
+/* [any-thread] Queries Windows Direct3D 12 shared texture external image import capabilities
+ * (adapter LUID, fence/swizzle support, and supported DXGI formats) into out_info.
+ * The caller must set out_info->struct_size = sizeof(GgfxDX12ExternalInfo); any other value
+ * fails with GGFX_ERR_INVALID_ARGUMENT without reading or writing past struct_size. Returns
+ * GGFX_ERR_UNSUPPORTED on backends that do not support D3D12 shared texture import. An optional export. */
+GgfxStatus ggfx_dx12_external_info(GgfxDevice* dev, GgfxDX12ExternalInfo* out_info,
+                                   char* err, size_t cap);
+
+/* [render-serialized] Imports a Windows Direct3D shared 2D texture NT handle as an unmanaged
+ * read-only sampled texture under image_id, writing its authoritative dimensions to *out_width
+ * and *out_height on success. The caller must set desc->struct_size = sizeof(GgfxD3DTextureDesc);
+ * any other value fails with GGFX_ERR_INVALID_ARGUMENT without reading past struct_size. The
+ * caller retains ownership of desc->handle and desc->fence (the driver opens its own COM
+ * references). release_token (optional, 0 for none) is reported by ggfx_image_retire_poll only
+ * after image_id has been disposed AND every GPU submission referencing it has completed. On
+ * failure, release_token is NOT registered and out_width/out_height are unchanged.
+ * An optional export. */
+GgfxStatus ggfx_image_import_d3d_texture(GgfxDevice* dev, uint32_t image_id,
+                                         const GgfxD3DTextureDesc* desc, uint64_t release_token,
+                                         uint32_t* out_width, uint32_t* out_height,
+                                         char* err, size_t cap);
 
 /* [render-serialized] Non-blockingly polls GPU submission fences, destroys retired deferred
  * resources, and pops up to token_cap retired external image release tokens into out_tokens,

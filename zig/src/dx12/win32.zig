@@ -24,6 +24,7 @@ pub const S_FALSE: HRESULT = 1;
 pub const E_NOINTERFACE: HRESULT = @bitCast(@as(u32, 0x8000_4002));
 pub const E_POINTER: HRESULT = @bitCast(@as(u32, 0x8000_4003));
 pub const E_FAIL: HRESULT = @bitCast(@as(u32, 0x8000_4005));
+pub const E_HANDLE: HRESULT = @bitCast(@as(u32, 0x8007_0006));
 pub const E_OUTOFMEMORY: HRESULT = @bitCast(@as(u32, 0x8007_000E));
 pub const E_INVALIDARG: HRESULT = @bitCast(@as(u32, 0x8007_0057));
 
@@ -39,6 +40,7 @@ pub const DXGI_ERROR_SDK_COMPONENT_MISSING: HRESULT = @bitCast(@as(u32, 0x887A_0
 
 pub const INFINITE: DWORD = 0xFFFF_FFFF;
 pub const WAIT_OBJECT_0: DWORD = 0x0000_0000;
+pub const WAIT_TIMEOUT: DWORD = 0x0000_0102;
 pub const WAIT_FAILED: DWORD = 0xFFFF_FFFF;
 
 pub const EVENT_MODIFY_STATE: DWORD = 0x0002;
@@ -85,7 +87,7 @@ pub fn isDeviceLost(hr: HRESULT) bool {
 pub fn hrToError(hr: HRESULT) errors.Error {
     if (isDeviceLost(hr)) return error.DeviceLost;
     if (hr == E_OUTOFMEMORY) return error.OutOfMemory;
-    if (hr == E_INVALIDARG or hr == DXGI_ERROR_INVALID_CALL) return error.InvalidArgument;
+    if (hr == E_INVALIDARG or hr == E_HANDLE or hr == DXGI_ERROR_INVALID_CALL) return error.InvalidArgument;
     if (hr == DXGI_ERROR_UNSUPPORTED) return error.Unsupported;
     return error.Internal;
 }
@@ -157,9 +159,19 @@ pub fn createEvent() ?HANDLE {
     return kernel32.CreateEventExW(null, null, 0, EVENT_MODIFY_STATE | SYNCHRONIZE);
 }
 
+pub const WaitResult = enum { signaled, timeout, failed };
+
 pub fn waitForSingleObject(handle: HANDLE, timeout_ms: DWORD) bool {
-    if (!is_windows) return false;
-    return kernel32.WaitForSingleObject(handle, timeout_ms) == WAIT_OBJECT_0;
+    return waitForSingleObjectStatus(handle, timeout_ms) == .signaled;
+}
+
+pub fn waitForSingleObjectStatus(handle: HANDLE, timeout_ms: DWORD) WaitResult {
+    if (!is_windows) return .failed;
+    return switch (kernel32.WaitForSingleObject(handle, timeout_ms)) {
+        WAIT_OBJECT_0 => .signaled,
+        WAIT_TIMEOUT => .timeout,
+        else => .failed,
+    };
 }
 
 pub fn closeHandle(handle: HANDLE) void {

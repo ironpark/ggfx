@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"math"
 	"runtime"
+	"slices"
 	"unsafe"
 
 	"github.com/ironpark/ggfx/internal/graphics"
@@ -168,11 +169,17 @@ func (p *descriptorPool12) release() {
 }
 
 // srvTableKey uniquely identifies a 4-slot pixel shader SRV descriptor table within a frame.
-// Disposed images are not released until the frame completes or the GPU drains (which clears
-// srvCache), so resource pointers remain unique for the life of the frame slot.
+// For regular images, disposed images are not released until the frame completes or the GPU drains
+// (which clears srvCache), so resource pointers remain unique for the life of the frame slot.
+// For external images (which retire independently via retireFence and may have different DXGI
+// formats or opaque swizzle views), dxgiFmts, opaqueMask, and monotonic extViewID prevent any
+// cache collision, and invalidateResourceSRV evicts retired pointers across all frame slots.
 type srvTableKey struct {
-	resources [graphics.ShaderSrcImageCount]*_ID3D12Resource
-	formats   [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
+	resources  [graphics.ShaderSrcImageCount]*_ID3D12Resource
+	formats    [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
+	dxgiFmts   [graphics.ShaderSrcImageCount]_DXGI_FORMAT
+	extViewIDs [graphics.ShaderSrcImageCount]uint64
+	opaqueMask uint8
 }
 
 func makeSRVTableKey(srcs [graphics.ShaderSrcImageCount]*image12) srvTableKey {
@@ -181,6 +188,13 @@ func makeSRVTableKey(srcs [graphics.ShaderSrcImageCount]*image12) srvTableKey {
 		if src != nil {
 			key.resources[i] = src.resource()
 			key.formats[i] = src.format
+			if src.external {
+				key.dxgiFmts[i] = src.dxgiFormat
+				key.extViewIDs[i] = src.extViewID
+				if src.opaque {
+					key.opaqueMask |= 1 << uint(i)
+				}
+			}
 		}
 	}
 	return key
@@ -521,6 +535,23 @@ func (p *pipelineStates) resetFrame(frameIndex int, shrink bool) {
 		use = &p.uniformRingUse
 	}
 	p.frames[frameIndex].reset(use)
+}
+
+// invalidateResourceSRV evicts every cached SRV table entry referencing res across all frame slots
+// so an external resource retired mid-frame cannot collide with a future COM allocation at the
+// same address.
+func (p *pipelineStates) invalidateResourceSRV(res *_ID3D12Resource) {
+	if res == nil {
+		return
+	}
+	for i := range p.frames {
+		cache := p.frames[i].srvCache
+		for k := range cache {
+			if slices.Contains(k.resources[:], res) {
+				delete(cache, k)
+			}
+		}
+	}
 }
 
 // drawListState12 is the state set on the draw command list since its last Reset, which a draw

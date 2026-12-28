@@ -29,6 +29,21 @@ func TestShaderComponentMapping(t *testing.T) {
 	if got, want := _D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING_0_0_0_0, 0x1000; got != want {
 		t.Errorf("D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 0, 0, 0): got %#x, want %#x", got, want)
 	}
+	if got, want := _D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE, 0x1A88; got != want {
+		t.Errorf("D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE: got %#x, want %#x", got, want)
+	}
+	if got, want := encodeShader4ComponentMapping(0, 1, 2, 3), uint32(0x1688); got != want {
+		t.Errorf("encodeShader4ComponentMapping(0, 1, 2, 3): got %#x, want %#x", got, want)
+	}
+	if got, want := encodeShader4ComponentMapping(0, 0, 0, 0), uint32(0x1000); got != want {
+		t.Errorf("encodeShader4ComponentMapping(0, 0, 0, 0): got %#x, want %#x", got, want)
+	}
+	if got, want := encodeShader4ComponentMapping(0, 1, 2, 5), uint32(0x1A88); got != want {
+		t.Errorf("encodeShader4ComponentMapping(0, 1, 2, 5): got %#x, want %#x", got, want)
+	}
+	if _D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE == _D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
+		t.Errorf("opaque mapping must differ from identity default mapping")
+	}
 }
 
 // footprint returns a buffer laid out as GetCopyableFootprints lays out a w x h texture of bpp

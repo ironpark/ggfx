@@ -37,6 +37,13 @@ type image12 struct {
 	surface *surface12
 	screen  bool
 
+	external   bool
+	dxgiFormat _DXGI_FORMAT
+	opaque     bool
+	swapRB     bool
+	extViewID  uint64
+	ext        *extRecord12
+
 	resState  _D3D12_RESOURCE_STATES
 	texture   *_ID3D12Resource
 	hasRTV    bool
@@ -57,6 +64,10 @@ func (i *image12) Dispose() {
 		return
 	}
 	i.disposed = true
+	if i.external {
+		i.graphics.disposeExternalImage(i)
+		return
+	}
 	// Dispose the images later as this image might still be used.
 	i.graphics.removeImage(i)
 }
@@ -138,7 +149,7 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.screen {
 		return errors.New("directx: ReadPixels cannot be called on the screen")
 	}
-	if i.texture == nil {
+	if i.texture == nil || (i.external && i.ext == nil) {
 		return errors.New("directx: the image is already disposed")
 	}
 
@@ -157,6 +168,12 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		return nil
 	}
 
+	readFormat := dxgiFormat(i.format)
+	readFlags := _D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
+	if i.external {
+		readFormat = i.dxgiFormat
+		readFlags = _D3D12_RESOURCE_FLAG_NONE
+	}
 	desc := _D3D12_RESOURCE_DESC{
 		Dimension:        _D3D12_RESOURCE_DIMENSION_TEXTURE2D,
 		Alignment:        0,
@@ -164,13 +181,13 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		Height:           uint32(unionRegion.Dy()),
 		DepthOrArraySize: 1,
 		MipLevels:        1,
-		Format:           dxgiFormat(i.format),
+		Format:           readFormat,
 		SampleDesc: _DXGI_SAMPLE_DESC{
 			Count:   1,
 			Quality: 0,
 		},
 		Layout: _D3D12_TEXTURE_LAYOUT_UNKNOWN,
-		Flags:  _D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+		Flags:  readFlags,
 	}
 	layouts, _, _, totalBytes := i.graphics.device.GetCopyableFootprints(&desc, 0, 1, 0)
 	readingStagingBuffer, oneOff, err := i.graphics.acquireReadbackBuffer(totalBytes)
@@ -178,6 +195,9 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		return err
 	}
 
+	if i.external {
+		i.graphics.recordExternalUse(i)
+	}
 	if rb, ok := i.transiteState(_D3D12_RESOURCE_STATE_COPY_SOURCE); ok {
 		var rbBuf [1]_D3D12_RESOURCE_BARRIER_Transition
 		rbBuf[0] = rb
@@ -231,6 +251,9 @@ func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 			continue
 		}
 		copyFromFootprint(a.Pixels, a.Region, srcPix, unionRegion.Min, int(layouts.Footprint.RowPitch), bpp)
+		if i.external && (i.swapRB || i.opaque) {
+			graphicsdriver.FixupExternalReadbackRGBA(a.Pixels, a.Region.Dx(), a.Region.Dy(), 0, i.swapRB, i.opaque)
+		}
 	}
 
 	return nil
@@ -245,6 +268,9 @@ func (i *image12) WritePixels(args []graphicsdriver.PixelsArgs) error {
 	}
 	if i.screen {
 		return errors.New("directx: WritePixels cannot be called on the screen")
+	}
+	if i.external {
+		return errors.New("directx: WritePixels cannot be called on an external image")
 	}
 	if i.texture == nil {
 		return errors.New("directx: the image is already disposed")
@@ -349,6 +375,20 @@ func (i *image12) renderTargetFormat() _DXGI_FORMAT {
 // An A8 image is an R8 texture whose view maps all four components to the red one, so that it
 // samples as (v, v, v, v), as graphicsdriver.PixelFormatA8 requires.
 func (i *image12) shaderResourceViewDesc() _D3D12_SHADER_RESOURCE_VIEW_DESC {
+	if i.external {
+		mapping := uint32(_D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
+		if i.opaque {
+			mapping = _D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE
+		}
+		return _D3D12_SHADER_RESOURCE_VIEW_DESC{
+			Format:                  i.dxgiFormat,
+			ViewDimension:           _D3D12_SRV_DIMENSION_TEXTURE2D,
+			Shader4ComponentMapping: mapping,
+			Texture2D: _D3D12_TEX2D_SRV{
+				MipLevels: 1,
+			},
+		}
+	}
 	mapping := uint32(_D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
 	if i.format == graphicsdriver.PixelFormatA8 {
 		mapping = _D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING_0_0_0_0
@@ -374,6 +414,9 @@ func (i *image12) state() _D3D12_RESOURCE_STATES {
 	if i.screen {
 		return i.surface.states[i.surface.backBufferIndex]
 	}
+	if i.external && i.ext != nil {
+		return i.ext.state
+	}
 	return i.resState
 }
 
@@ -381,6 +424,9 @@ func (i *image12) setState(newState _D3D12_RESOURCE_STATES) {
 	if i.screen {
 		i.surface.states[i.surface.backBufferIndex] = newState
 		return
+	}
+	if i.external && i.ext != nil {
+		i.ext.state = newState
 	}
 	i.resState = newState
 }
@@ -405,13 +451,16 @@ func (i *image12) transiteState(newState _D3D12_RESOURCE_STATES) (_D3D12_RESOURC
 }
 
 func (i *image12) internalSize() (int, int) {
-	if i.screen {
+	if i.screen || i.external {
 		return i.width, i.height
 	}
 	return graphics.InternalImageSize(i.width), graphics.InternalImageSize(i.height)
 }
 
 func (i *image12) setAsRenderTarget(drawCommandList *_ID3D12GraphicsCommandList, device *_ID3D12Device) error {
+	if i.external {
+		return errors.New("directx: cannot draw to an external image")
+	}
 	if err := i.ensureRenderTargetView(device); err != nil {
 		return err
 	}
@@ -445,6 +494,9 @@ func (i *image12) setAsRenderTarget(drawCommandList *_ID3D12GraphicsCommandList,
 }
 
 func (i *image12) ensureRenderTargetView(device *_ID3D12Device) error {
+	if i.external {
+		return errors.New("directx: cannot create render target view for an external image")
+	}
 	if i.screen || i.hasRTV {
 		return nil
 	}
