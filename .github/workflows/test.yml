@@ -295,11 +295,14 @@ jobs:
           go test -race -shuffle=on -v ./...
 
       # The debug layer of Metal ends the process at a call that breaks a rule of the API.
+      # The validation layer of Apple's paravirtualized GPU in macOS VMs rejects
+      # MTLSamplerAddressModeClampToBorderColor even though the GPU itself draws all three border
+      # colors (verified by the preceding go test (macOS) step).
       - name: go test (macOS, Metal debug layer)
         if: runner.os == 'macOS'
         run: |
           cd virgl
-          env MTL_DEBUG_LAYER=1 go test -count=1 -v ./internal/metal/...
+          env MTL_DEBUG_LAYER=1 go test -count=1 -v -skip '^TestSampler$|^TestDrawSamplerWrap$|^TestDeviceMetalConformance/SamplerRules/border' ./internal/metal/...
 
       # Windows runners have no GPU. The Direct3D 11 tests ask for WARP themselves, and they fail without
       # it. GGFX_DIRECTX=warp skips the one test that needs a GPU.
