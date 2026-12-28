@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Package virgl decodes the virgl commands that Mesa sends to a server, and draws them with Direct3D 11 on
-// Windows and with Metal on macOS.
+// Windows, with Metal on macOS, and with Vulkan 1.3 on 64-bit Linux.
 //
 // # Use
 //
@@ -23,8 +23,9 @@
 // first guest context. [Decoder.NewSibling] returns a decoder for each further context. The package vtest
 // serves a decoder over the vtest protocol of Mesa, for test programs.
 //
-// The device is Direct3D 11 on Windows and Metal on macOS (macOS 14 and later). On another system the
-// package builds, but NewDeviceDecoder gives an error.
+// The device is Direct3D 11 on Windows, Metal on macOS (macOS 14 and later), and Vulkan 1.3 on 64-bit
+// Linux (linux/amd64 and linux/arm64). On another system, 32-bit Linux included, the package builds, but
+// NewDeviceDecoder gives an error that wraps errors.ErrUnsupported.
 //
 // # Confinement
 //
@@ -58,6 +59,30 @@
 //     second limit, a guest makes the host compile and link again and again.
 //   - A sandbox for the decoder process, and a check that the XPC service of the compiler runs under the
 //     sandbox that the program expects.
+//   - As on Windows, end the process when a method panics or [Decoder.DeviceLost] returns an error.
+//
+// The package does none of these steps itself.
+//
+// # Confinement on Linux
+//
+// The threat model of Linux differs from both, and the option Compile does not exist there. The decoder
+// gives each shader to the Vulkan driver as SPIR-V, and the driver compiles it in the process that calls
+// it. So the compiler of the driver runs in the process of the decoder, with the rights and the memory of
+// that process. No service of the system stands between a shader of a guest and the decoder, as on macOS,
+// and the package cannot move the compile to a process with fewer rights, as the option Compile does on
+// Windows. A compiler that crashes ends the decoder. A compile or a link of a pipeline that hangs holds
+// the decoder, and the package cannot end such a call. The software device goes one step further: the
+// driver also runs the compiled shaders of the guest on the processor, in the process of the decoder. So
+// a program that serves a guest it does not trust must run the decoder in a process of its own, under a
+// supervisor process that takes these steps:
+//
+//   - A sandbox for the decoder process: a seccomp filter with only the system calls that the decoder and
+//     the driver need, namespaces that show the process only the files, the devices, and the network that
+//     it needs, and a cgroup that limits its memory, its processor time, and its number of tasks.
+//   - A watchdog outside the sandbox: end the decoder process when one of its calls takes longer than a
+//     time limit.
+//   - A limit on the memory of the decoder process, and a limit on the number of its restarts. Without the
+//     second limit, a guest makes the host compile and link again and again.
 //   - As on Windows, end the process when a method panics or [Decoder.DeviceLost] returns an error.
 //
 // The package does none of these steps itself.
@@ -114,4 +139,36 @@
 //   - A draw that reads a vertex or an instance past the end of a vertex buffer, for example an indexed
 //     draw with an index that names such a vertex. Direct3D 11 reads 0 there. Metal does not promise a
 //     value, so the decoder reads the indexes of the draw and refuses it.
+//
+// # Limits of the Vulkan device
+//
+// The Vulkan device of Linux is for linux/amd64 and linux/arm64. It needs the Vulkan loader
+// libvulkan.so.1 and a driver with Vulkan 1.3 and with the features, the extensions, and the limits that
+// the device uses. On a host without them, the error of NewDeviceDecoder wraps errors.ErrUnsupported. The
+// device differs from the Direct3D 11 device in these parts:
+//
+//   - The options WARP and Compile. WARP is the software adapter of Windows, and the Vulkan driver
+//     compiles its shaders itself. NewDeviceDecoder with WARP set, or with a Compile function, gives an
+//     error that wraps errors.ErrUnsupported, before it loads Vulkan. [CompileStage] compiles HLSL and is
+//     for Windows only: on Linux its error wraps errors.ErrUnsupported too.
+//   - The choice of the adapter. The default is a hardware GPU. On a host without one, NewDeviceDecoder
+//     gives an error. It does not go to a software device by itself, because that device compiles and runs
+//     the shaders of a guest on the processor, which changes the threat model. Only the variable
+//     GGFX_VIRGL_VULKAN=cpu of the environment selects the software device of a Vulkan driver, as
+//     lavapipe of Mesa is.
+//   - The border color of a sampler with the wrap clamp to border. As Metal, the device has three colors:
+//     (0, 0, 0, 0), (0, 0, 0, 1), and (1, 1, 1, 1). A draw with another border color gives an error. A
+//     sampler without that wrap in s and t has no use for its border color, and each color is accepted.
+//   - The viewport. A draw gives an error when its viewport is larger than the limit
+//     maxViewportDimensions of the adapter, or when an edge of the viewport is outside the limit
+//     viewportBoundsRange of the adapter.
+//   - A draw that reads a vertex or an instance past the end of a vertex buffer, for example an indexed
+//     draw with an index that names such a vertex. As for Metal, the decoder reads the indexes of the
+//     draw and refuses it.
+//   - The link of the program. The device calls Vulkan without cgo, through a dynamic loader in Go. For
+//     that loader, a program for linux/amd64 or linux/arm64 that imports this package is linked
+//     dynamically, also with CGO_ENABLED=0: it names the interpreter of glibc (ld-linux-x86-64.so.2 or
+//     ld-linux-aarch64.so.1) and needs glibc at run time. Such a program is not a static binary any
+//     more, and it does not start on a system with musl and without glibc, as Alpine Linux is. The
+//     package does not support a static binary or musl on these two targets.
 package virgl
