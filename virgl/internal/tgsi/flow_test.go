@@ -152,6 +152,46 @@ func TestFlowText(t *testing.T) {
 	requireLine(t, text, "  var lc = 0u;")
 }
 
+// TestFlowContinue verifies the text of CONT. It is a continue of the inner loop. The loop counts an
+// iteration at its start, before the CONT, so a CONT cannot leave the budget.
+func TestFlowContinue(t *testing.T) {
+	fs := parseText(t, strings.Join([]string{
+		"FRAG",
+		"DCL IN[0], GENERIC[0], PERSPECTIVE",
+		"DCL OUT[0], COLOR",
+		"DCL TEMP[0]",
+		"0: BGNLOOP :0",
+		"1:   UIF IN[0].xxxx :3",
+		"2:     CONT",
+		"3:   ENDIF",
+		"4:   BRK",
+		"5: ENDLOOP :0",
+		"6: MOV OUT[0], TEMP[0]",
+		"7: END",
+	}, "\n"))
+	if in := fs.Code[2]; in.Op != "CONT" || len(in.Src) != 0 || in.Dst != (Dst{}) || in.Sat {
+		t.Errorf("instruction 2 is %#v, want CONT without operands", in)
+	}
+	text, err := fragmentPipeline(partnerVertex(t), fs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requireWGSL(t, text)
+	want := strings.Join([]string{
+		"  loop {",
+		"    if (lc >= 65536u) { break; }",
+		"    lc += 1u;",
+		"    if ((bitcast<vec4<u32>>(in0.xxxx)).x != 0u) {",
+		"      continue;",
+		"    }",
+		"    break;",
+		"  }",
+	}, "\n")
+	if !strings.Contains(text, want) {
+		t.Errorf("text does not hold the loop\n%s\nwant\n%s", text, want)
+	}
+}
+
 // TestFlowLoopBudget verifies that all loops of a shader share one iteration counter. The shader
 // declares the counter with the value 0, and no BGNLOOP sets it again. So one invocation runs at most
 // maxLoopIterations iterations of all its loops together. A shader without a loop declares no counter.
@@ -196,6 +236,60 @@ func TestFlowLoopBudget(t *testing.T) {
 	if strings.Contains(plain, "var lc") || strings.Contains(plain, "(lc >=") {
 		t.Errorf("a shader without a loop declares a counter\n%s", plain)
 	}
+}
+
+// TestFlowRound verifies that a shader with a loop rounds with the functions of roundText, also outside the
+// loop. A shader without a loop uses the functions of WGSL. The module holds roundText only when it needs it.
+func TestFlowRound(t *testing.T) {
+	ops := []struct{ op, plain, loop string }{
+		{"FLR", "  f = floor((bitcast<vec4<f32>>(t0.xyzw)));", "  f = floor_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"FRC", "  f = fract((bitcast<vec4<f32>>(t0.xyzw)));", "  f = fract_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"TRUNC", "  f = trunc((bitcast<vec4<f32>>(t0.xyzw)));", "  f = trunc_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"CEIL", "  f = ceil((bitcast<vec4<f32>>(t0.xyzw)));", "  f = ceil_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"ROUND", "  f = round((bitcast<vec4<f32>>(t0.xyzw)));", "  f = round_bits(bitcast<vec4<f32>>(t0.xyzw));"},
+		{"F2I", "  r = bitcast<vec4<u32>>(vec4<i32>((bitcast<vec4<f32>>(t0.xyzw))));",
+			"  r = bitcast<vec4<u32>>(vec4<i32>(trunc_bits(bitcast<vec4<f32>>(t0.xyzw))));"},
+		{"SQRT", "  f = vec4<f32>(sqrt((bitcast<vec4<f32>>(t0.xyzw)).x));", "  f = vec4<f32>(sqrt((bitcast<vec4<f32>>(t0.xyzw)).x));"},
+	}
+	for _, c := range ops {
+		for _, loop := range []bool{false, true} {
+			for _, vertex := range []bool{false, true} {
+				insts, want := []string{"MOV TEMP[0], IMM[0]", c.op + " TEMP[0], TEMP[0]"}, c.plain
+				if loop {
+					want = c.loop
+					insts = append([]string{"BGNLOOP :0", "BRK", "ENDLOOP :0"}, insts...)
+				}
+				text := roundProgram(t, vertex, insts)
+				requireWGSL(t, text)
+				requireLine(t, text, want)
+				if got, want := strings.Contains(text, roundText), loop && c.op != "SQRT"; got != want {
+					t.Errorf("%s, loop %t, vertex %t: the text holds roundText: %t, want %t", c.op, loop, vertex, got, want)
+				}
+			}
+		}
+	}
+}
+
+// roundProgram returns the WGSL text of a shader of the stage that runs insts and writes TEMP[0].
+func roundProgram(t *testing.T, vertex bool, insts []string) string {
+	t.Helper()
+	insts = append(insts, "MOV OUT[0], TEMP[0]")
+	lines := []string{"FRAG", "DCL OUT[0], COLOR"}
+	if vertex {
+		lines = []string{"VERT", "DCL OUT[0], POSITION"}
+	}
+	lines = append(append(lines, "DCL TEMP[0]", "IMM[0] FLT32 {0.25, 1, 2, 3}"), numbered(insts)...)
+	s := parseText(t, strings.Join(lines, "\n"))
+	text, err := "", error(nil)
+	if vertex {
+		text, err = VertexWGSL(s, Linkage{})
+	} else {
+		text, err = fragmentPipeline(partnerVertex(t), s)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return text
 }
 
 // flowTexture returns a fragment shader that runs the instruction inst inside a branch, or inside a
@@ -365,6 +459,7 @@ func TestFlowWriterRefusals(t *testing.T) {
 		{"ELSE without UIF", false, []Inst{{Op: "ELSE"}, {Op: "END"}}, "ELSE has no open UIF"},
 		{"ENDLOOP without BGNLOOP", false, []Inst{{Op: "ENDLOOP"}, {Op: "END"}}, "ENDLOOP has no open BGNLOOP"},
 		{"BRK outside a loop", false, []Inst{uif, {Op: "BRK"}, {Op: "ENDIF"}, {Op: "END"}}, "BRK is outside a loop"},
+		{"CONT outside a loop", false, []Inst{uif, {Op: "CONT"}, {Op: "ENDIF"}, {Op: "END"}}, "CONT is outside a loop"},
 		{"open UIF", false, []Inst{uif, {Op: "END"}}, "END leaves the UIF of instruction 0 open"},
 		{"open UIF without END", false, []Inst{uif}, "the UIF of instruction 0 is not closed"},
 		{"too deep", false, append(deep, Inst{Op: "END"}), "nesting depth 33 is above 32"},

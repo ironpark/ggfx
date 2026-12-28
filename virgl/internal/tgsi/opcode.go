@@ -54,19 +54,19 @@ var opTypes = map[string]opType{
 	"KILL_IF": {typeFloat, typeNone},
 	"UIF":     {typeUint, typeNone},
 	"ELSE":    {typeNone, typeNone}, "ENDIF": {typeNone, typeNone},
-	"BGNLOOP": {typeNone, typeNone}, "BRK": {typeNone, typeNone}, "ENDLOOP": {typeNone, typeNone},
+	"BGNLOOP": {typeNone, typeNone}, "BRK": {typeNone, typeNone}, "CONT": {typeNone, typeNone}, "ENDLOOP": {typeNone, typeNone},
 }
 
 // refusedOps lists opcodes of the TGSI page that the translation refuses, with the reason. No
-// recording and no shader captured from an Android 16 guest holds IF or CONT.
+// recording and no shader captured from an Android 16 guest holds IF.
 var refusedOps = map[string]string{
-	"IF":   "a branch on a float value",
-	"CONT": "a jump to the next iteration",
+	"IF": "a branch on a float value",
 }
 
 // noDestination lists the opcodes without a destination operand.
 var noDestination = map[string]bool{
-	"KILL_IF": true, "UIF": true, "ELSE": true, "ENDIF": true, "BGNLOOP": true, "BRK": true, "ENDLOOP": true,
+	"KILL_IF": true, "UIF": true, "ELSE": true, "ENDIF": true, "BGNLOOP": true, "BRK": true, "CONT": true,
+	"ENDLOOP": true,
 }
 
 // fragmentOnly lists the opcodes that only a fragment shader runs. A vertex shader has no pixel to

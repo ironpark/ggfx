@@ -78,7 +78,8 @@ type writer struct {
 	consts    int
 	views     []Swizzle
 	decls     []Decl
-	loops     int // the number of open loops at the instruction that instText writes
+	loops     int  // the number of open loops at the instruction that instText writes
+	loop      bool // the shader has a loop
 }
 
 // validateIndirect refuses an indirect operand that Parse does not make: a file other than CONST,
@@ -421,7 +422,7 @@ func (w writer) instText(in Inst) (string, error) {
 		if textureOps[in.Op] {
 			expr = textureExpr(in, w.vertex || w.loops > 0, args[0])
 			swizzle = swizzleLine(viewSwizzle(w.views, in.Unit))
-		} else if expr, err = floatExpr(in.Op, args); err != nil {
+		} else if expr, err = w.floatText(in.Op, args); err != nil {
 			return "", err
 		}
 		fmt.Fprintf(&b, "  f = %s;\n", expr)
@@ -431,7 +432,7 @@ func (w writer) instText(in Inst) (string, error) {
 		}
 		b.WriteString("  r = bitcast<vec4<u32>>(f);\n")
 	} else {
-		expr, err := uintExpr(in.Op, args)
+		expr, err := w.uintText(in.Op, args)
 		if err != nil {
 			return "", err
 		}
@@ -445,7 +446,8 @@ func (w writer) instText(in Inst) (string, error) {
 // the swizzle of the view at sampler unit u. The blocks must nest as Parse requires them to. The
 // statements inside a block stand two blanks deeper than the block.
 func codeText(s *Shader, constName string, views []Swizzle) (string, error) {
-	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls}
+	w := writer{vertex: s.Vertex, constName: constName, consts: ConstCount(s), views: views, decls: s.Decls,
+		loop: hasLoop(s)}
 	var b strings.Builder
 	var open blocks
 	for i, in := range s.Code {
@@ -654,6 +656,7 @@ func VertexWGSLInputs(s *Shader, l Linkage, inputs []InputType, views ...Swizzle
 	b.WriteString("@group(0) @binding(0) var<uniform> vc: VSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(vsOutText(l.Vertex))
+	b.WriteString(roundHelpers(s))
 	fmt.Fprintf(&b, "@vertex fn vs_main(%s) -> VSOut {\n", vertexParams(s, inputs))
 	b.WriteString(convertText(s, inputs))
 	b.WriteString(immText(s))

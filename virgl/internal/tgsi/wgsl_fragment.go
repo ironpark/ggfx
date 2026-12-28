@@ -64,6 +64,7 @@ func FragmentWGSL(s *Shader, l Linkage, views ...Swizzle) (string, error) {
 	b.WriteString("@group(0) @binding(0) var<uniform> fc: FSConst;\n")
 	b.WriteString(samplerText(s))
 	b.WriteString(inputStruct)
+	b.WriteString(roundHelpers(s))
 	fmt.Fprintf(&b, "@fragment fn fs_main(%s) -> @location(0) vec4<f32> {\n", param)
 	b.WriteString(fsInputLets(s, l))
 	b.WriteString(immText(s))

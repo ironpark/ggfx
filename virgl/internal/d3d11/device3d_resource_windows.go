@@ -31,6 +31,9 @@ const (
 	// maxReadBytes is the largest output of a texture read, in bytes. It is the largest transfer
 	// of the design.
 	maxReadBytes = 64 << 20
+	// maxPendingBytes is the number of bytes of closed resources and of updates at which the device waits for
+	// the GPU.
+	maxPendingBytes = 64 << 20
 )
 
 var (
@@ -74,6 +77,33 @@ func (d *Device3D) Lost() error {
 		return fmt.Errorf("d3d11: the device is removed: %w", err)
 	}
 	return nil
+}
+
+// countPending counts n bytes of a closed resource or of an update. Direct3D 11 keeps this memory until the
+// GPU ran the commands before it, so the device waits for the GPU after maxPendingBytes bytes.
+func (d *Device3D) countPending(n int) {
+	d.pendingBytes += n
+	if d.pendingBytes < maxPendingBytes {
+		return
+	}
+	d.pendingBytes = 0
+	d.finish()
+}
+
+// finish waits until the GPU ran all commands, and then it destroys the closed resources. The read of a texel
+// needs the result, so it waits. A flush alone only starts the commands, so the memory still grows while the
+// GPU is slower than the guest. Without the flush, some closed resources stay. When the texel gives an error,
+// the flush alone runs. A closed device has nothing to finish.
+func (d *Device3D) finish() {
+	if d.context == nil {
+		return
+	}
+	t, err := d.NewTexture(gpu3d.TextureDesc{Width: 1, Height: 1, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageSampled})
+	if err == nil {
+		_, _ = t.Read(image.Rect(0, 0, 1, 1), gpu3d.FormatRGBA8.Size())
+		t.Close()
+	}
+	d.context.Flush()
 }
 
 // ready returns an error when the buffer or its device is closed.
@@ -156,6 +186,7 @@ func (b *buffer3D) Update(off int, p []byte) error {
 		back:   1,
 	}
 	b.dev.context.UpdateSubresource(unsafe.Pointer(b.buf), 0, &box, unsafe.Pointer(&p[0]), 0, 0)
+	b.dev.countPending(len(p))
 	return nil
 }
 
@@ -164,6 +195,7 @@ func (b *buffer3D) Close() {
 	if b.buf != nil {
 		b.buf.Release()
 		b.buf = nil
+		b.dev.countPending(max(b.desc.Size, gpu3d.MinResourceBytes))
 	}
 }
 
@@ -367,6 +399,7 @@ func (t *texture3D) Update(r image.Rectangle, p []byte, stride int) error {
 
 	box := rectBox(r)
 	t.dev.context.UpdateSubresource(unsafe.Pointer(t.tex), 0, &box, unsafe.Pointer(&p[0]), uint32(stride), 0)
+	t.dev.countPending(gpu3d.TiledBytes(w, h, t.desc.Format))
 	return nil
 }
 
@@ -480,5 +513,6 @@ func (t *texture3D) Close() {
 	if t.tex != nil {
 		t.tex.Release()
 		t.tex = nil
+		t.dev.countPending(t.desc.MemoryBytes())
 	}
 }

@@ -51,6 +51,9 @@ type Device3D struct {
 	depthStencils map[_D3D11_DEPTH_STENCIL_DESC]*_ID3D11DepthStencilState
 	samplers      map[_D3D11_SAMPLER_DESC]*_ID3D11SamplerState
 
+	// pendingBytes counts the bytes of the closed resources and of the updates since the last finish.
+	pendingBytes int
+
 	// vsConstants and fsConstants are the constant buffers of the vertex and pixel stages.
 	vsConstants constantBuffer3D
 	fsConstants constantBuffer3D

@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"unsafe"
 
 	"github.com/ironpark/ggfx/virgl/proto"
 )
@@ -132,6 +133,56 @@ func wantError(t *testing.T, err error, line int, want string) {
 // fbits returns the bit pattern of a float32 value.
 func fbits(f float32) uint32 {
 	return math.Float32bits(f)
+}
+
+// verifyStrings fails the test when a string below v shares its bytes with text. It walks every field, so it
+// also covers a string field that a later change adds.
+func verifyStrings(t *testing.T, path string, v reflect.Value, text string) {
+	t.Helper()
+	switch v.Kind() {
+	case reflect.String:
+		first := uintptr(unsafe.Pointer(unsafe.StringData(text)))
+		if p := uintptr(unsafe.Pointer(unsafe.StringData(v.String()))); v.Len() > 0 && p >= first && p < first+uintptr(len(text)) {
+			t.Errorf("%s = %q points into the text of the shader", path, v.String())
+		}
+	case reflect.Pointer:
+		verifyStrings(t, path, v.Elem(), text)
+	case reflect.Struct:
+		for i := range v.NumField() {
+			verifyStrings(t, path+"."+v.Type().Field(i).Name, v.Field(i), text)
+		}
+	case reflect.Slice, reflect.Array:
+		for i := range v.Len() {
+			verifyStrings(t, fmt.Sprintf("%s[%d]", path, i), v.Index(i), text)
+		}
+	case reflect.Map:
+		for it := v.MapRange(); it.Next(); {
+			verifyStrings(t, path+" key", it.Key(), text)
+			verifyStrings(t, path+" value", it.Value(), text)
+		}
+	}
+}
+
+// TestParseKeepsNoText verifies that a parsed shader does not keep the memory of its text. The decoder stops
+// to count the text when the shader is complete.
+func TestParseKeepsNoText(t *testing.T) {
+	const text = `FRAG
+PROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1
+DCL IN[0], GENERIC[0], PERSPECTIVE
+DCL IN[1], COLOR[0], COLOR
+DCL OUT[0], COLOR
+DCL SAMP[0]
+DCL SVIEW[0], 2D, FLOAT
+DCL TEMP[0], LOCAL
+  0: TEX TEMP[0], IN[0], SAMP[0], 2D
+  1: MOV_SAT OUT[0], TEMP[0]
+  2: END
+`
+	sh, err := Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	verifyStrings(t, "Shader", reflect.ValueOf(sh), text)
 }
 
 func TestParseRecorded(t *testing.T) {
@@ -555,6 +606,8 @@ var declRows = []struct {
 	{"clip distance", "DCL OUT[0], CLIPDIST[1]", Decl{File: FileOut, First: 0, Last: 0, Semantic: "CLIPDIST", SemIndex: 1}},
 	{"array part is kept out", "DCL TEMP[0..3], ARRAY(2)", Decl{File: FileTemp, First: 0, Last: 3}},
 	{"local part is kept out", "DCL TEMP[0], LOCAL", Decl{File: FileTemp, First: 0, Last: 0}},
+	{"centroid part is kept out", "DCL IN[0].xy, GENERIC[0], PERSPECTIVE, CENTROID",
+		Decl{File: FileIn, First: 0, Last: 0, Semantic: "GENERIC", Interp: "PERSPECTIVE"}},
 	{"all parts", "DCL IN[0].xyzw, POSITION, CONSTANT, LOCAL, ARRAY(4)",
 		Decl{File: FileIn, First: 0, Last: 0, Semantic: "POSITION", Interp: "CONSTANT"}},
 	{"sampler", "DCL SAMP[0]", Decl{File: FileSamp, First: 0, Last: 0}},
@@ -766,8 +819,6 @@ var errorCases = []errorCase{
 	{"opcode outside the table", inBody("0: BREV TEMP[0], TEMP[1]", "1: END"), bodyLine(0), `unknown opcode "BREV"`},
 	{"IF", inBody("0: IF TEMP[0].xxxx :2", "1: ENDIF", "2: END"), bodyLine(0),
 		"opcode IF is a branch on a float value, which the translation does not support"},
-	{"CONT", inBody("0: BGNLOOP :2", "1: CONT", "2: ENDLOOP :0", "3: END"), bodyLine(1),
-		"opcode CONT is a jump to the next iteration, which the translation does not support"},
 	{"DDX in a vertex shader", inBody("0: DDX TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "DDX is only for a fragment shader"},
 	{"DDY in a vertex shader", inBody("0: DDY TEMP[0].x, TEMP[1].xxxx", "1: END"), bodyLine(0), "DDY is only for a fragment shader"},
 	{"DDX without a destination", "FRAG\nDCL TEMP[0]\n0: DDX TEMP[0]\n1: END", 3, "DDX needs 2 operands, got 1"},
@@ -785,6 +836,10 @@ var errorCases = []errorCase{
 	{"BRK in a branch outside a loop", inBody("0: UIF TEMP[0].xxxx :2", "1: BRK", "2: ENDIF", "3: END"), bodyLine(1),
 		"BRK is outside a loop"},
 	{"BRK after its loop", inBody("0: BGNLOOP :0", "1: ENDLOOP :0", "2: BRK", "3: END"), bodyLine(2), "BRK is outside a loop"},
+	{"CONT outside a loop", inBody("0: CONT", "1: END"), bodyLine(0), "CONT is outside a loop"},
+	{"CONT in a branch outside a loop", inBody("0: UIF TEMP[0].xxxx :2", "1: CONT", "2: ENDIF", "3: END"), bodyLine(1),
+		"CONT is outside a loop"},
+	{"CONT after its loop", inBody("0: BGNLOOP :0", "1: ENDLOOP :0", "2: CONT", "3: END"), bodyLine(2), "CONT is outside a loop"},
 	{"second ELSE", inBody("0: UIF TEMP[0].xxxx :1", "1: ELSE :3", "2: ELSE :3", "3: ENDIF", "4: END"), bodyLine(2),
 		"the UIF of instruction 0 has a second ELSE"},
 	{"ENDIF closes a loop", inBody("0: UIF TEMP[0].xxxx :3", "1: BGNLOOP :0", "2: ENDIF", "3: END"), bodyLine(2),
@@ -806,6 +861,9 @@ var errorCases = []errorCase{
 		"ELSE needs 0 operands, got 1"},
 	{"BRK with an operand", inBody("0: BGNLOOP :0", "1: BRK TEMP[0]", "2: ENDLOOP :0", "3: END"), bodyLine(1),
 		"BRK needs 0 operands, got 1"},
+	{"CONT with an operand", inBody("0: BGNLOOP :0", "1: CONT TEMP[0]", "2: ENDLOOP :0", "3: END"), bodyLine(1),
+		"CONT needs 0 operands, got 1"},
+	{"CONT with a label", inBody("0: BGNLOOP :0", "1: CONT :0", "2: ENDLOOP :0", "3: END"), bodyLine(1), "CONT needs 0 operands, got 1"},
 	{"ENDIF with a label", inBody("0: UIF TEMP[0].xxxx :1", "1: ENDIF :2", "2: END"), bodyLine(1), "ENDIF needs 0 operands, got 1"},
 	{"label not a number", inBody("0: BGNLOOP :x", "1: ENDLOOP :0", "2: END"), bodyLine(0), `label ":x" is not a number`},
 	{"empty label", inBody("0: BGNLOOP :", "1: ENDLOOP :0", "2: END"), bodyLine(0), `label ":" is not a number`},
@@ -908,6 +966,8 @@ var errorCases = []errorCase{
 	{"DCL two semantics", "VERT\nDCL OUT[0], POSITION, FOG\n0: END", 2, "duplicate semantic"},
 	{"DCL two interpolations", "VERT\nDCL IN[0], CONSTANT, LINEAR\n0: END", 2, "duplicate interpolation"},
 	{"DCL two LOCAL parts", "VERT\nDCL TEMP[0], LOCAL, LOCAL\n0: END", 2, "duplicate LOCAL"},
+	{"DCL two CENTROID parts", "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE, CENTROID, CENTROID\n0: END", 2, "duplicate CENTROID"},
+	{"DCL CENTROID of an output", "FRAG\nDCL OUT[0], COLOR, CENTROID\n0: END", 2, "CENTROID is only for an input"},
 	{"DCL two ARRAY parts", "VERT\nDCL TEMP[0], ARRAY(2), ARRAY(3)\n0: END", 2, "duplicate ARRAY"},
 	{"DCL ARRAY not a number", "VERT\nDCL TEMP[0], ARRAY(x)\n0: END", 2, "is not a number"},
 	{"DCL ARRAY without a closing parenthesis", "VERT\nDCL TEMP[0], ARRAY(2\n0: END", 2, "ARRAY needs a closing )"},
@@ -1061,6 +1121,13 @@ func TestParseLimits(t *testing.T) {
 		text = countedText(65, func(i int) string { return fmt.Sprintf("PROPERTY P%d 0", i) })
 		_, err := Parse(text)
 		wantError(t, err, 66, "more than 64 properties")
+	})
+	t.Run("property name", func(t *testing.T) {
+		if _, err := Parse("VERT\nPROPERTY " + strings.Repeat("P", 64) + " 0\n0: END"); err != nil {
+			t.Fatal(err)
+		}
+		_, err := Parse("VERT\nPROPERTY " + strings.Repeat("P", 65) + " 0\n0: END")
+		wantError(t, err, 2, "property name has 65 bytes, the limit is 64")
 	})
 	t.Run("register index", func(t *testing.T) {
 		if _, err := Parse("VERT\nDCL TEMP[4095]\n0: END"); err != nil {

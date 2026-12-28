@@ -1,0 +1,82 @@
+configs 4
+config 1: rgba 8 8 8 8, depth 0, stencil 0, surface 0x1, renderable 0xd
+config 2: rgba 8 8 8 8, depth 24, stencil 8, surface 0x1, renderable 0xd
+config 3: rgba 8 8 8 0, depth 0, stencil 0, surface 0x1, renderable 0xd
+config 4: rgba 8 8 8 0, depth 24, stencil 8, surface 0x1, renderable 0xd
+choose rgba 8 8 8 8, stencil 8, pbuffer, OpenGL ES 2: 1 configs, first config 2
+GL_RENDERER: virgl (ggfx)
+GL_VERSION: OpenGL ES 2.0 Mesa 25.0.7-2+deb13u1
+extension GL_EXT_blend_minmax
+extension GL_EXT_multi_draw_arrays
+extension GL_EXT_texture_compression_s3tc
+extension GL_EXT_texture_compression_dxt1
+extension GL_EXT_texture_format_BGRA8888
+extension GL_OES_compressed_ETC1_RGB8_texture
+extension GL_OES_depth24
+extension GL_OES_element_index_uint
+extension GL_OES_fbo_render_mipmap
+extension GL_OES_mapbuffer
+extension GL_OES_rgb8_rgba8
+extension GL_OES_standard_derivatives
+extension GL_OES_stencil8
+extension GL_OES_texture_3D
+extension GL_OES_texture_float_linear
+extension GL_OES_texture_half_float
+extension GL_OES_texture_half_float_linear
+extension GL_OES_texture_npot
+extension GL_OES_vertex_half_float
+extension GL_EXT_draw_instanced
+extension GL_OES_EGL_image
+extension GL_OES_depth_texture
+extension GL_OES_packed_depth_stencil
+extension GL_OES_get_program_binary
+extension GL_APPLE_texture_max_level
+extension GL_EXT_discard_framebuffer
+extension GL_EXT_read_format_bgra
+extension GL_EXT_texture_storage
+extension GL_NV_pack_subimage
+extension GL_EXT_frag_depth
+extension GL_NV_fbo_color_attachments
+extension GL_OES_EGL_image_external
+extension GL_OES_EGL_sync
+extension GL_OES_vertex_array_object
+extension GL_ANGLE_pack_reverse_row_order
+extension GL_ANGLE_texture_compression_dxt3
+extension GL_ANGLE_texture_compression_dxt5
+extension GL_EXT_unpack_subimage
+extension GL_NV_draw_buffers
+extension GL_NV_read_buffer
+extension GL_NV_read_depth
+extension GL_NV_read_depth_stencil
+extension GL_NV_read_stencil
+extension GL_APPLE_sync
+extension GL_EXT_draw_buffers
+extension GL_EXT_instanced_arrays
+extension GL_EXT_map_buffer_range
+extension GL_EXT_shadow_samplers
+extension GL_KHR_debug
+extension GL_NV_pixel_buffer_object
+extension GL_OES_depth_texture_cube_map
+extension GL_OES_required_internalformat
+extension GL_OES_surfaceless_context
+extension GL_EXT_debug_label
+extension GL_EXT_separate_shader_objects
+extension GL_EXT_compressed_ETC1_RGB8_sub_texture
+extension GL_EXT_draw_elements_base_vertex
+extension GL_EXT_texture_border_clamp
+extension GL_KHR_context_flush_control
+extension GL_OES_draw_elements_base_vertex
+extension GL_OES_texture_border_clamp
+extension GL_KHR_no_error
+extension GL_EXT_disjoint_timer_query
+extension GL_KHR_parallel_shader_compile
+extension GL_MESA_sampler_objects
+extension GL_MESA_bgra
+limit GL_MAX_TEXTURE_SIZE 8192
+limit GL_MAX_CUBE_MAP_TEXTURE_SIZE 1
+limit GL_MAX_3D_TEXTURE_SIZE_OES 1
+limit GL_MAX_VARYING_VECTORS 16
+limit GL_MAX_VERTEX_UNIFORM_VECTORS 4096
+cube map 16x16: glError 0x501
+3D texture 8x8x8: glError 0x501
+glError 0

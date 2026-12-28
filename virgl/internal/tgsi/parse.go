@@ -29,13 +29,20 @@ import (
 const (
 	maxText  = 1 << 20 // bytes of the whole text
 	maxLine  = 1024    // bytes of one line, without its line end
-	maxInsts = 512     // instructions, END included
 	maxDecls = 256     // DCL lines
 	maxImms  = 256     // IMM lines
 	maxProps = 64      // PROPERTY lines
+	maxName  = 64      // bytes of the name of a property
 	maxIndex = 4095    // largest register index
 	maxShown = 80      // bytes of a line that an error text shows
 )
+
+// maxInsts is the largest number of instructions of one shader, END included. It bounds the time of the HLSL
+// compiler for a shader without loops. About 500 MAD instructions took 1.3 seconds of processor time, and
+// about 1000 took 3.2 seconds. The largest of 168 shaders captured from an Android 16 guest has 138
+// instructions. The limit does not bound the time for a shader with loops: 12 nested loops in 43
+// instructions took 28 seconds.
+const maxInsts = 512
 
 // fullMask writes all four components. identity reads all four components in order.
 const fullMask = 0xf
@@ -122,7 +129,7 @@ type Dst struct {
 }
 
 // Inst is one instruction. END has no operands. KILL_IF and UIF have one source and no destination,
-// so their Dst is zero. ELSE, ENDIF, BGNLOOP, BRK, and ENDLOOP have no operands. A texture
+// so their Dst is zero. ELSE, ENDIF, BGNLOOP, BRK, CONT, and ENDLOOP have no operands. A texture
 // instruction, TEX or TXB, has one source, the coordinates. It also names the sampler unit, the index
 // of its SAMP register, and the target.
 type Inst struct {
@@ -150,7 +157,7 @@ var opSources = map[string]int{
 	"UMUL": 2, "UMAD": 3, "UDIV": 2, "UMOD": 2, "IDIV": 2, "MOD": 2,
 	"IMAX": 2, "UMAX": 2, "UMIN": 2, "ISHR": 2, "USLT": 2, "USGE": 2, "USEQ": 2, "USNE": 2,
 	"UARL": 1, "KILL_IF": 1,
-	"UIF": 1, "ELSE": 0, "ENDIF": 0, "BGNLOOP": 0, "BRK": 0, "ENDLOOP": 0,
+	"UIF": 1, "ELSE": 0, "ENDIF": 0, "BGNLOOP": 0, "BRK": 0, "CONT": 0, "ENDLOOP": 0,
 	"DDX": 1, "DDY": 1,
 	"END": 0,
 }
@@ -184,7 +191,8 @@ var interpolations = map[string]bool{"CONSTANT": true, "LINEAR": true, "PERSPECT
 var propWords = map[string]int{"UPPER_LEFT": 0, "LOWER_LEFT": 1, "HALF_INTEGER": 0, "INTEGER": 1}
 
 // Parse reads the TGSI text of one shader. The error names the line of the first
-// problem and shows the start of that line.
+// problem and shows the start of that line. The shader keeps copies of its words, so it does not keep
+// the memory of text alive.
 func Parse(text string) (*Shader, error) {
 	if len(text) > maxText {
 		first, _, _ := strings.Cut(text, "\n")
@@ -308,6 +316,9 @@ func (p *parser) property(text string) error {
 		return errors.New("PROPERTY needs a name and a value")
 	}
 	name, value := f[1], f[2]
+	if len(name) > maxName {
+		return fmt.Errorf("property name has %d bytes, the limit is %d", len(name), maxName)
+	}
 	if !validPropName(name) {
 		return fmt.Errorf("property name %q is not [A-Z0-9_]+", name)
 	}
@@ -321,7 +332,7 @@ func (p *parser) property(text string) error {
 	if len(p.sh.Properties) >= maxProps {
 		return fmt.Errorf("more than %d properties", maxProps)
 	}
-	p.sh.Properties[name] = v
+	p.sh.Properties[strings.Clone(name)] = v
 	return nil
 }
 
@@ -403,7 +414,7 @@ func parseViewParts(d *Decl, parts []string) error {
 	if !returnTypes[parts[1]] {
 		return fmt.Errorf("unknown return type %q", parts[1])
 	}
-	d.Target, d.Return = parts[0], parts[1]
+	d.Target, d.Return = strings.Clone(parts[0]), strings.Clone(parts[1])
 	return nil
 }
 
@@ -434,11 +445,21 @@ func parseDeclHead(s string) (Decl, error) {
 	return Decl{File: file, First: first, Last: last}, nil
 }
 
-// parseDeclParts reads the semantic, interpolation, LOCAL, and ARRAY parts of a DCL line.
+// parseDeclParts reads the semantic, interpolation, CENTROID, LOCAL, and ARRAY parts of a DCL line. It keeps
+// no trace of CENTROID. The decoder refuses a resource with more than one sample, and with one sample the
+// centroid is the center of the pixel.
 func parseDeclParts(d *Decl, parts []string) error {
-	local, array := false, false
+	centroid, local, array := false, false, false
 	for _, part := range parts {
 		switch {
+		case part == "CENTROID":
+			if d.File != FileIn {
+				return errors.New("CENTROID is only for an input")
+			}
+			if centroid {
+				return errors.New("duplicate CENTROID")
+			}
+			centroid = true
 		case part == "LOCAL":
 			if local {
 				return errors.New("duplicate LOCAL")
@@ -456,7 +477,7 @@ func parseDeclParts(d *Decl, parts []string) error {
 			if d.Interp != "" {
 				return errors.New("duplicate interpolation")
 			}
-			d.Interp = part
+			d.Interp = strings.Clone(part)
 		default:
 			name, index, err := parseSemantic(part)
 			if err != nil {
@@ -465,7 +486,7 @@ func parseDeclParts(d *Decl, parts []string) error {
 			if d.Semantic != "" {
 				return errors.New("duplicate semantic")
 			}
-			d.Semantic, d.SemIndex = name, index
+			d.Semantic, d.SemIndex = strings.Clone(name), index
 		}
 	}
 	return nil
@@ -706,7 +727,7 @@ func (p *parser) inst(text string) error {
 	if len(ops) != want {
 		return fmt.Errorf("%s needs %d operands, got %d", op, want, len(ops))
 	}
-	in := Inst{Op: op, Sat: sat}
+	in := Inst{Op: strings.Clone(op), Sat: sat}
 	if first == 1 {
 		if in.Dst, err = p.dst(ops[0]); err != nil {
 			return err
@@ -762,7 +783,7 @@ func (p *parser) texOperands(op, samp, target string) (int, string, error) {
 	if !textureTargets[target] {
 		return 0, "", fmt.Errorf("unknown texture target %q", target)
 	}
-	return unit, target, nil
+	return unit, strings.Clone(target), nil
 }
 
 // end reads the END instruction. It must be the last line, and it must close no block.

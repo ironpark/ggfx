@@ -1,0 +1,41 @@
+GL_RENDERER: virgl (LLVMPIPE (LLVM 19.1.7, 256 bits))
+GL_VERSION: 4.3 (Compatibility Profile) Mesa 25.0.7-2+deb13u1
+step 0: base
+step 1: wrap s clamp to edge
+step 2: wrap t clamp to edge
+step 3: wrap r clamp to edge
+step 4: wrap s mirrored repeat
+step 5: wrap s clamp to border
+step 6: mag filter linear
+step 7: min filter linear
+step 8: min filter nearest mipmap nearest
+step 9: min filter nearest mipmap linear
+step 10: lod bias 1.5
+step 11: min lod 0.5
+step 12: max lod 2.5
+step 13: wrap s clamp to border with a border color
+step 14: swizzle r green
+step 15: swizzle g blue
+step 16: swizzle b alpha
+step 17: swizzle a red
+step 18: swizzle r zero
+step 19: swizzle r one
+step 20: base level 1
+step 21: max level 1
+step 22: another rgba texture
+step 23: rgba16f texture
+step 24: view of a with the format srgb8 alpha8
+step 25: view of a with the target 2d array
+step 26: 2d array texture of four layers
+step 27: view of layers 1 and 2
+step 28: depth texture without compare
+step 29: depth texture compare lequal
+step 30: depth texture compare greater
+step 31: vertex stage
+step 32: unit 1
+step 33: units 0 and 1
+step 34: unit 0 after units 0 and 1
+step 35: vertex stage without a level
+step 36: r8 texture
+pixel 2 2: 8 0 0 255
+glError 0
