@@ -159,3 +159,78 @@ func TestPairCacheError(t *testing.T) {
 		t.Fatalf("the cache holds %d pairs and %d bytes after an error, want none", len(cache.pairs), cache.bytes)
 	}
 }
+
+// TestPairCachePrunesDeadBeforeClearingLive verifies that overflowing the pair cache drops entries of
+// collected shaders first and keeps live pairs when enough room is freed.
+func TestPairCachePrunesDeadBeforeClearingLive(t *testing.T) {
+	dec, _ := newFakeDecoder(t)
+	cache := &dec.fam.pairs
+	fs := mustParseShader(t, drawFS)
+
+	// Keep the first half alive; let the second half become unreachable and be collected.
+	const liveCount = 16
+	live := make([]*tgsi.Shader, liveCount)
+	liveKeys := make([]pairKey, liveCount)
+	for i := range liveCount {
+		vs := mustParseShader(t, drawVS)
+		live[i] = vs
+		k := pairKey{vs: weak.Make(vs), fs: weak.Make(fs)}
+		liveKeys[i] = k
+		cache.add(k, shaderPair{vertexHLSL: "v", fragmentHLSL: "f"})
+	}
+	for range maxPairs - liveCount {
+		vs := mustParseShader(t, drawVS)
+		cache.add(pairKey{vs: weak.Make(vs), fs: weak.Make(fs)}, shaderPair{vertexHLSL: "v", fragmentHLSL: "f"})
+	}
+	if len(cache.pairs) != maxPairs {
+		t.Fatalf("filled cache holds %d pairs, want %d", len(cache.pairs), maxPairs)
+	}
+
+	// Collect the unreachable shaders so their weak pointers become nil.
+	for range 5 {
+		runtime.GC()
+	}
+
+	extraVS := mustParseShader(t, drawVS)
+	extraKey := pairKey{vs: weak.Make(extraVS), fs: weak.Make(fs)}
+	cache.add(extraKey, shaderPair{vertexHLSL: "vv", fragmentHLSL: "ff"})
+	verifyPairCache(t, cache)
+
+	for i, k := range liveKeys {
+		if _, ok := cache.pairs[k]; !ok {
+			t.Fatalf("live pair %d was evicted even though dead entries could be pruned", i)
+		}
+	}
+	if _, ok := cache.pairs[extraKey]; !ok {
+		t.Fatal("newly added pair missing after prune")
+	}
+	if len(cache.pairs) >= maxPairs {
+		t.Fatalf("dead entries were not pruned: len(cache.pairs) = %d", len(cache.pairs))
+	}
+	runtime.KeepAlive(live)
+	runtime.KeepAlive(extraVS)
+	runtime.KeepAlive(fs)
+}
+
+// TestSubmitPipelineLimit verifies that one Submit caps new pipeline creations even when every draw
+// hits the translated pair cache.
+func TestSubmitPipelineLimit(t *testing.T) {
+	dec, dev := newDrawFixture(t, "")
+	const n = maxSubmitPipelines + 1
+	// Create n distinct vertex element layouts (all offsets < 2048) sharing one shader pair.
+	var words []uint32
+	for i := range n {
+		h := uint32(100 + i)
+		mustSubmit(t, dec, vertexElementsCmd(h,
+			[4]uint32{uint32(4 * (i % 256)), 0, 0, proto.FormatR32G32Float},
+			[4]uint32{uint32(8 + 4*(i/256)), 0, 0, proto.FormatR32G32B32A32Float}))
+		words = append(words, flat(bindObjCmd(proto.ObjectVertexElements, h), plainDraw(3))...)
+	}
+	wantCommandErr(t, dec.Submit(words), 2*maxSubmitPipelines+1, "DRAW_VBO",
+		fmt.Sprintf("submit has %d new pipelines, the limit is %d", maxSubmitPipelines+1, maxSubmitPipelines))
+	wantCounts(t, dev, maxSubmitPipelines, maxSubmitPipelines)
+
+	// The next Submit starts its pipeline count at zero.
+	mustSubmit(t, dec, flat(bindObjCmd(proto.ObjectVertexElements, uint32(100+maxSubmitPipelines)), plainDraw(3)))
+	wantCounts(t, dev, maxSubmitPipelines+1, maxSubmitPipelines+1)
+}

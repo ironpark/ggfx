@@ -93,9 +93,9 @@ type Decoder struct {
 	ctx       *contextTable
 	v1, v2    []byte
 	pipelines map[pipelineKey]pipelineEntry // cached pipelines, closed by Close
-	// draws, vertices, and translated shader pairs of the current submit, reset by each Submit
-	submitDraws, submitVerts, submitPairs int
-	closed                                bool
+	// draws, vertices, translated shader pairs, and new pipelines of the current submit, reset by each Submit
+	submitDraws, submitVerts, submitPairs, submitPipelines int
+	closed                                                 bool
 }
 
 // family is the state that a root decoder shares with its siblings.
@@ -279,7 +279,7 @@ func (d *Decoder) Submit(words []uint32) error {
 	if d.closed {
 		return errClosed
 	}
-	d.submitDraws, d.submitVerts, d.submitPairs = 0, 0, 0
+	d.submitDraws, d.submitVerts, d.submitPairs, d.submitPipelines = 0, 0, 0, 0
 	for index := 0; len(words) > 0; index++ {
 		cmd, obj, args, rest, err := proto.Next(words)
 		if err != nil {

@@ -16,6 +16,7 @@ package d3d11
 
 import (
 	"encoding/binary"
+	"fmt"
 	"math"
 
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
@@ -75,11 +76,11 @@ func (d *Device3D) builtin(s *builtinShaders, src string) (*_ID3D11VertexShader,
 	s.release()
 	vsCode, err := d.builtinBytecode(src, "vsMain", "vs_5_0")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, limitError(fmt.Errorf("d3d11: built-in vertex shader: %w", err))
 	}
 	psCode, err := d.builtinBytecode(src, "psMain", "ps_5_0")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, limitError(fmt.Errorf("d3d11: built-in fragment shader: %w", err))
 	}
 	if s.vs, err = d.createVertexShader(vsCode); err != nil {
 		return nil, nil, err

@@ -20,7 +20,10 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/ironpark/ggfx/virgl"
 	"github.com/ironpark/ggfx/virgl/vtest"
@@ -40,7 +43,29 @@ func openDecoder(warp bool) openFunc {
 	}
 }
 
-// adapterName opens a device, closes it, and returns the name of its adapter.
+// maxRendererBytes matches the 63-byte NUL-terminated renderer field in virgl caps v2.
+const maxRendererBytes = 63
+
+// rendererName strips control characters and cuts adapter to at most maxRendererBytes at a UTF-8
+// boundary, matching the GL_RENDERER string Mesa derives from caps v2.
+func rendererName(adapter string) string {
+	name := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return -1
+		}
+		return r
+	}, adapter)
+	if len(name) > maxRendererBytes {
+		cut := maxRendererBytes
+		for cut > 0 && !utf8.RuneStart(name[cut]) {
+			cut--
+		}
+		name = name[:cut]
+	}
+	return name
+}
+
+// adapterName opens a device, closes it, and returns the normalized renderer name of its adapter.
 func adapterName(open openFunc) (string, error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -49,7 +74,7 @@ func adapterName(open openFunc) (string, error) {
 		return "", err
 	}
 	dec.Close()
-	return name, nil
+	return rendererName(name), nil
 }
 
 // runServer opens a device to read the adapter name, listens on addr, and serves until ctx ends. It prints

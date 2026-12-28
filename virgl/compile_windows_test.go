@@ -134,3 +134,53 @@ func TestCompileStage(t *testing.T) {
 		t.Fatalf("CompileStage of a broken text: error %q, want the text of the compiler", err)
 	}
 }
+
+// TestDeviceDecoderBuiltinCompileUnavailable verifies that built-in shader compile failures during
+// depth texture CreateResource and flipped BLIT both wrap ErrCompilerUnavailable and sanitize long
+// compiler error texts.
+func TestDeviceDecoderBuiltinCompileUnavailable(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	long := strings.Repeat("x", 8192) + "\x00\x1b"
+	compile := func(src, entry, target string) ([]byte, error) {
+		return nil, fmt.Errorf("%s: %w", long, ErrCompilerUnavailable)
+	}
+	dec, _, err := NewDeviceDecoder(DeviceOptions{WARP: true, Compile: compile})
+	if err != nil {
+		t.Fatalf("NewDeviceDecoder: %v", err)
+	}
+	t.Cleanup(dec.Close)
+
+	// 1. Depth texture CreateResource triggers built-in depthClearHLSL compile.
+	depthArgs := texArgs(1, proto.FormatS8UintZ24Unorm, 8, 8)
+	depthArgs.Bind = proto.BindDepthStencil
+	err = dec.CreateResource(depthArgs)
+	if !errors.Is(err, ErrCompilerUnavailable) {
+		t.Fatalf("CreateResource(depth) err = %v, want wrapping ErrCompilerUnavailable", err)
+	}
+	if len(err.Error()) > 4500 || strings.ContainsAny(err.Error(), "\x00\x1b") {
+		t.Errorf("CreateResource(depth) error was not sanitized/truncated: len=%d", len(err.Error()))
+	}
+
+	// 2. Flipped BLIT triggers built-in copyHLSL compile.
+	srcTex := texArgs(2, proto.FormatR8G8B8A8Unorm, 8, 8)
+	srcTex.Bind = proto.BindSamplerView
+	dstTex := texArgs(3, proto.FormatR8G8B8A8Unorm, 8, 8)
+	dstTex.Bind = proto.BindRenderTarget
+	mustCreateResource(t, dec, srcTex)
+	mustCreateResource(t, dec, dstTex)
+	neg8 := int32(-8)
+	blit := cmdWords(proto.CmdBlit, 0,
+		0xf, 0, 0,
+		3, 0, proto.FormatR8G8B8A8Unorm, 0, 0, 0, 8, 8, 1, // dst box (9 words)
+		2, 0, proto.FormatR8G8B8A8Unorm, 0, 8, 0, 8, uint32(neg8), 1, // src box flipped Y (9 words)
+	)
+	err = dec.Submit(blit)
+	if !errors.Is(err, ErrCompilerUnavailable) {
+		t.Fatalf("Submit(flipped BLIT) err = %v, want wrapping ErrCompilerUnavailable", err)
+	}
+	if len(err.Error()) > 4500 || strings.ContainsAny(err.Error(), "\x00\x1b") {
+		t.Errorf("Submit(flipped BLIT) error was not sanitized/truncated: len=%d", len(err.Error()))
+	}
+}

@@ -154,6 +154,20 @@ if [ "$(tail -n 1 "$TMP/guest.log" | tr -d '\r')" != "GUEST-OK" ]; then
 	fail "the guest did not end with GUEST-OK"
 fi
 
+# Wait briefly for the server to finish closing and logging the three guest connections
+# (clear, triangle, scene) before shutting it down.
+i=0
+while [ "$i" -lt 25 ]; do
+	if awk '{ sub(/\r$/, "") }
+		/^virgl-vtest: connection [0-9]+: closed$/ { closed++; next }
+		/connection/ { err = 1 }
+		END { exit !(err || closed >= 3) }' "$TMP/server.log" 2>/dev/null; then
+		break
+	fi
+	sleep 0.2
+	i=$((i + 1))
+done
+
 stop_pid "$server_pid"
 server_pid=""
 
@@ -183,11 +197,12 @@ if ! "$TMP/comparepix$exe" "$(native "$root/testdata/limited/scene_llvmpipe.txt"
 fi
 
 # A connection ends without an error only with the exact text of a normal close. An error can hold the word
-# closed too. A log that awk cannot read is a failure.
+# closed too. Require at least the three gate connections (clear, triangle, scene); an unreadable log fails.
 if ! awk '{ sub(/\r$/, "") }
-	/connection/ && !/^virgl-vtest: connection [0-9]+: closed$/ { bad = 1 }
-	END { exit bad }' "$TMP/server.log"; then
-	fail "the server log holds a connection error"
+	/^virgl-vtest: connection [0-9]+: closed$/ { closed++; next }
+	/connection/ { bad = 1 }
+	END { exit bad || closed < 3 }' "$TMP/server.log"; then
+	fail "the server log holds a connection error or missed a closed connection"
 fi
 
 echo "DECODER-GATE-OK"

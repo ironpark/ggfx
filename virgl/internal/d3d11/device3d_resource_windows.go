@@ -102,6 +102,7 @@ func (d *Device3D) finish() {
 	if err == nil {
 		_, _ = t.Read(image.Rect(0, 0, 1, 1), gpu3d.FormatRGBA8.Size())
 		t.Close()
+		d.pendingBytes = 0
 	}
 	d.context.Flush()
 }

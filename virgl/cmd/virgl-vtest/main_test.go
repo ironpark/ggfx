@@ -163,3 +163,22 @@ func TestLogLine(t *testing.T) {
 		})
 	}
 }
+
+func TestRendererName(t *testing.T) {
+	cases := []struct {
+		name, in, want string
+	}{
+		{"plain", "NVIDIA GeForce GTX 1660 Ti", "NVIDIA GeForce GTX 1660 Ti"},
+		{"control chars stripped", "GPU\t\n\x00Name\x1b", "GPUName"},
+		{"cut at 63 ASCII bytes", strings.Repeat("a", 70), strings.Repeat("a", 63)},
+		{"cut on UTF-8 boundary", strings.Repeat("가", 25), strings.Repeat("가", 21)}, // 21*3 = 63 bytes
+		{"cut before partial 3-byte rune", "x" + strings.Repeat("가", 25), "x" + strings.Repeat("가", 20)},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := rendererName(c.in); got != c.want {
+				t.Errorf("rendererName(%q) = %q (%d B), want %q (%d B)", c.in, got, len(got), c.want, len(c.want))
+			}
+		})
+	}
+}

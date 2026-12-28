@@ -245,6 +245,55 @@ func TestFamilyEvictsLargestCache(t *testing.T) {
 	}
 }
 
+// TestFamilyFailedPipelineDoesNotEvictLargestCache verifies that when the family pipeline cache is full,
+// a draw whose pipeline creation fails does not close any sibling's live pipeline cache.
+func TestFamilyFailedPipelineDoesNotEvictLargestCache(t *testing.T) {
+	dev := newDrawDevice()
+	root := newDecoder(dev)
+	t.Cleanup(root.Close)
+	mustCreateResource(t, root, texArgs(1, proto.FormatR8G8B8A8Unorm, 64, 64))
+	mustCreateResource(t, root, bufArgs(2, 96))
+	decs := []*Decoder{root}
+	for len(decs) < 5 {
+		d := mustSibling(t, root)
+		mustAttach(t, d, 1, 2)
+		decs = append(decs, d)
+	}
+	for i, d := range decs {
+		if err := submitDrawState(d); err != nil {
+			t.Fatalf("decoder %d: %v", i, err)
+		}
+	}
+	for i, d := range decs[:4] {
+		if err := drawVariants(d, 0, decoderPipes); err != nil {
+			t.Fatalf("decoder %d: %v", i, err)
+		}
+	}
+
+	// Failing NewPipeline on the fifth decoder must leave all 4 sibling caches untouched.
+	dev.fail["new-pipeline"] = true
+	if err := drawVariants(decs[4], 0, 1); err == nil {
+		t.Fatal("expected NewPipeline failure, got nil")
+	}
+	for i, d := range decs[:4] {
+		if len(d.pipelines) != decoderPipes {
+			t.Fatalf("sibling %d cache was evicted on failed draw: %d pipelines, want %d", i, len(d.pipelines), decoderPipes)
+		}
+	}
+	if root.fam.pipelines != 4*decoderPipes {
+		t.Fatalf("family pipeline count = %d, want %d", root.fam.pipelines, 4*decoderPipes)
+	}
+
+	// Once NewPipeline succeeds, one sibling cache is evicted as expected.
+	dev.fail["new-pipeline"] = false
+	if err := drawVariants(decs[4], 1, 1); err != nil {
+		t.Fatalf("draw after recovery: %v", err)
+	}
+	if root.fam.pipelines != 3*decoderPipes+1 {
+		t.Fatalf("family pipeline count after recovery = %d, want %d", root.fam.pipelines, 3*decoderPipes+1)
+	}
+}
+
 // TestFamilyDecoderLimit verifies the limit on the open decoders of a family. The default is 64, and the
 // option of the family changes it. A decoder that closes twice gives back one place.
 func TestFamilyDecoderLimit(t *testing.T) {

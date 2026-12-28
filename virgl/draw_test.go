@@ -1318,6 +1318,22 @@ func TestDrawPipelineErrorNotCached(t *testing.T) {
 	wantCounts(t, dev, 1, 1)
 }
 
+// TestDrawInvalidIndexSkipsPipelineCompile verifies that malformed index draws fail before shader
+// translation or pipeline creation runs.
+func TestDrawInvalidIndexSkipsPipelineCompile(t *testing.T) {
+	stages := countStages(t)
+	dec, dev := newDrawFixture(t, "")
+	mustCreateResource(t, dec, bufArgs(4, 12))
+	putBytes(t, dec, bufBox(4, 0, 12), []byte{0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0})
+	mustSubmit(t, dec, cmdWords(proto.CmdSetIndexBuffer, 0, 4, 2, 0))
+
+	wantCommandErr(t, dec.Submit(indexedDraw(3, -1)), 0, "DRAW_VBO", "index 0 plus the index bias -1 is below 0")
+	wantCounts(t, dev, 0, 0)
+	if *stages != 0 {
+		t.Errorf("%d stages translated on invalid indexed draw, want 0", *stages)
+	}
+}
+
 // TestDrawDestroyKeepsPipeline checks that a destroyed shader keeps its pipeline until the cache closes it.
 func TestDrawDestroyKeepsPipeline(t *testing.T) {
 	dec, dev := newDrawFixture(t, "")

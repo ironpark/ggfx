@@ -29,23 +29,24 @@ import (
 
 // Limits and word counts of the draw state. Each limit is an inclusive bound.
 const (
-	maxVertexBindings = 16        // vertex buffers of SET_VERTEX_BUFFERS
-	maxBindingStride  = 2048      // bytes between two vertices
-	maxBindingOffset  = 256 << 20 // byte offset of a vertex buffer
-	maxConstantBytes  = 65536     // bytes of the constants of one stage
-	maxDrawCount      = 1 << 20   // vertices of one draw
-	maxSubmitDraws    = 65536     // draws and clears of one submit
-	maxSubmitVertices = 1 << 24   // vertices of one submit
-	maxPipelines      = 256       // cached pipelines of one decoder
-	maxAttributeSlots = 16        // attributes of one pipeline
-	vertexBindWords   = 3         // stride, offset, and resource of one vertex buffer
-	drawVBOWords      = 12        // words of DRAW_VBO
-	drawVBOWordsMax   = 14        // words of DRAW_VBO with two ignored words
-	drawPoints        = 0         // mode of points, PIPE_PRIM_POINTS
-	drawLines         = 1         // mode of separate lines, PIPE_PRIM_LINES
-	drawTriangles     = 4         // mode of separate triangles, PIPE_PRIM_TRIANGLES
-	cullAll           = 3         // cull face that draws nothing
-	constantVector    = 16        // bytes of one constant vector
+	maxVertexBindings  = 16        // vertex buffers of SET_VERTEX_BUFFERS
+	maxBindingStride   = 2048      // bytes between two vertices
+	maxBindingOffset   = 256 << 20 // byte offset of a vertex buffer
+	maxConstantBytes   = 65536     // bytes of the constants of one stage
+	maxDrawCount       = 1 << 20   // vertices of one draw
+	maxSubmitDraws     = 65536     // draws and clears of one submit
+	maxSubmitVertices  = 1 << 24   // vertices of one submit
+	maxSubmitPipelines = 512       // pipelines that one submit creates
+	maxPipelines       = 256       // cached pipelines of one decoder
+	maxAttributeSlots  = 16        // attributes of one pipeline
+	vertexBindWords    = 3         // stride, offset, and resource of one vertex buffer
+	drawVBOWords       = 12        // words of DRAW_VBO
+	drawVBOWordsMax    = 14        // words of DRAW_VBO with two ignored words
+	drawPoints         = 0         // mode of points, PIPE_PRIM_POINTS
+	drawLines          = 1         // mode of separate lines, PIPE_PRIM_LINES
+	drawTriangles      = 4         // mode of separate triangles, PIPE_PRIM_TRIANGLES
+	cullAll            = 3         // cull face that draws nothing
+	constantVector     = 16        // bytes of one constant vector
 )
 
 // Bits of the state words that change the picture. The offsets follow virgl_protocol.h.
@@ -295,23 +296,17 @@ func topologyOf(mode uint32) (gpu3d.Topology, bool) {
 
 // draw runs one draw of the current sub-context. A draw that paints nothing returns nil.
 func (d *Decoder) draw(p drawArgs) error {
-	call, ok, err := d.buildDraw(p)
+	call, wideIdx, ok, err := d.buildDraw(p)
 	if err != nil || !ok {
 		return err
 	}
-	if p.indexed {
-		idx, err := d.drawIndexes(p)
+	if wideIdx != nil {
+		buf, err := d.wideIndexBuffer(wideIdx)
 		if err != nil {
 			return err
 		}
-		if idx != nil {
-			buf, err := d.wideIndexBuffer(idx)
-			if err != nil {
-				return err
-			}
-			defer buf.Close()
-			call.IndexBuffer, call.IndexSize, call.IndexOffset = buf, wideIndexSize, 0
-		}
+		defer buf.Close()
+		call.IndexBuffer, call.IndexSize, call.IndexOffset = buf, wideIndexSize, 0
 	}
 	if err := d.dev.Draw(call); err != nil {
 		return fmt.Errorf("virgl: draw: %w", err)
@@ -323,59 +318,68 @@ func (d *Decoder) draw(p drawArgs) error {
 // paints nothing: the rasterizer discards it, the cull face removes its triangles, or the scissor is
 // empty. A line or a point has no face, so no cull face removes it.
 // Each sampler unit of the shaders needs a view and a sampler state in its slot.
-func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
+// Vertex buffers and index data are verified before pipelineFor so malformed draws fail without
+// triggering shader translation or compilation.
+func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, []byte, bool, error) {
 	sub := d.ctx.cur()
 	st, err := d.loadDrawState()
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	if err := st.checkState(sub, p.topology); err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	ds, depthTarget, err := st.depthStencil(sub, p.topology)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	if st.rs.discard || (st.rs.cullFace == cullAll && p.topology == gpu3d.TopologyTriangles) {
-		return gpu3d.DrawCall{}, false, nil
+		return gpu3d.DrawCall{}, nil, false, nil
 	}
 	scissor, ok, err := scissorOf(sub, st.rs.scissor, st.bounds)
 	if err != nil || !ok {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	vp, err := viewportOf(sub.viewport, st.rs.clipHalfZ)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	if err := vp.Validate(); err != nil {
-		return gpu3d.DrawCall{}, false, fmt.Errorf("virgl: viewport: %w", err)
+		return gpu3d.DrawCall{}, nil, false, fmt.Errorf("virgl: viewport: %w", err)
 	}
 	key, err := pipelineKeyOf(sub, st)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	if p.topology != gpu3d.TopologyTriangles {
 		key.cull = 0
 	}
 	vsTex, err := d.stageTextures(sub, st.vs, proto.StageVertex, st.target, depthTarget, &key.vsViews)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	fsTex, err := d.stageTextures(sub, st.fs, proto.StageFragment, st.target, depthTarget, &key.fsViews)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
-	}
-	entry, err := d.pipelineFor(key, st.vs, st.fs)
-	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	vbs, err := d.vertexBuffersOf(sub, st.elems)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	ib, size, offset, err := d.indexBufferOf(sub, p.indexed)
 	if err != nil {
-		return gpu3d.DrawCall{}, false, err
+		return gpu3d.DrawCall{}, nil, false, err
+	}
+	var wideIdx []byte
+	if p.indexed {
+		wideIdx, err = d.drawIndexes(p)
+		if err != nil {
+			return gpu3d.DrawCall{}, nil, false, err
+		}
+	}
+	entry, err := d.pipelineFor(key, st.vs, st.fs)
+	if err != nil {
+		return gpu3d.DrawCall{}, nil, false, err
 	}
 	vsConst, fsConst := stageConstants(sub, entry.vertexConstants, entry.fragmentConstants, st.rs.clipHalfZ)
 	return gpu3d.DrawCall{
@@ -398,7 +402,7 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, bool, error) {
 		FSTextures:    fsTex,
 		DepthTarget:   depthTarget,
 		DepthStencil:  ds,
-	}, true, nil
+	}, wideIdx, true, nil
 }
 
 // loadDrawState returns the bound objects of the current sub-context. The checks run in the order:
@@ -732,14 +736,15 @@ func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 
 // pipelineFor returns the cached pipeline of key, which names vs and fs. A new key creates a pipeline from
 // the translated shader pair. A full cache closes all of its pipelines before it stores the new one. A full
-// family closes the largest cache of its decoders. So a decoder with few pipelines keeps them, and one
-// context cannot lock the others out.
+// family closes the largest cache of its decoders after the new pipeline is created, so a failed translation
+// or compile does not evict live sibling caches.
 func (d *Decoder) pipelineFor(key pipelineKey, vs, fs *tgsi.Shader) (pipelineEntry, error) {
 	if e, ok := d.pipelines[key]; ok {
 		return e, nil
 	}
-	if d.fam.pipelines >= maxFamilyPipelines {
-		d.fam.largestCache(d).closePipelines()
+	d.submitPipelines++
+	if d.submitPipelines > maxSubmitPipelines {
+		return pipelineEntry{}, fmt.Errorf("virgl: submit has %d new pipelines, the limit is %d", d.submitPipelines, maxSubmitPipelines)
 	}
 	pair, err := d.pairFor(key.pairKey, vs, fs)
 	if err != nil {
@@ -751,6 +756,9 @@ func (d *Decoder) pipelineFor(key pipelineKey, vs, fs *tgsi.Shader) (pipelineEnt
 	}
 	if len(d.pipelines) >= maxPipelines {
 		d.closePipelines()
+	}
+	if d.fam.pipelines >= maxFamilyPipelines {
+		d.fam.largestCache(d).closePipelines()
 	}
 	e := pipelineEntry{pipe: pipe, vertexConstants: pair.vertexConstants, fragmentConstants: pair.fragmentConstants}
 	d.pipelines[key] = e

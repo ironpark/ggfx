@@ -66,6 +66,11 @@
 //   - Two stencil faces with different references or masks.
 //   - A polygon offset together with the depth test.
 //   - A depth range whose near value is larger than its far value.
+//   - Direct Put or Get transfers on depth textures (S8_UINT_Z24_UNORM); depth textures can be cleared,
+//     rendered into, and sampled, but not uploaded or read back directly.
+//   - A single transfer larger than 64 MiB (although textures up to 8192x8192 / 256 MiB can be created).
+//   - A single Submit with more than 65,536 draws and clears, 2^24 vertices, 128 new translated shader pairs,
+//     or 512 new pipelines.
 //
 // The file cmd/virgl-vtest/gate/README.md describes each limit and names its place in the code.
 package virgl

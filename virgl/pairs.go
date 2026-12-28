@@ -53,15 +53,29 @@ func newPairCache() pairCache {
 	return pairCache{pairs: make(map[pairKey]shaderPair)}
 }
 
-// add keeps the pair p of a key that the cache does not hold. A pair that does not fit empties the cache first.
+// add keeps the pair p of a key that the cache does not hold. When the cache is full, it first drops
+// entries whose shaders have been collected, and empties the remaining entries only if p still does not fit.
 func (c *pairCache) add(key pairKey, p shaderPair) {
 	n := len(p.vertexHLSL) + len(p.fragmentHLSL)
+	if len(c.pairs) >= maxPairs || c.bytes+n > maxPairBytes {
+		c.prune()
+	}
 	if len(c.pairs) >= maxPairs || c.bytes+n > maxPairBytes {
 		clear(c.pairs)
 		c.bytes = 0
 	}
 	c.pairs[key] = p
 	c.bytes += n
+}
+
+// prune removes every entry whose vertex or fragment shader has been collected.
+func (c *pairCache) prune() {
+	for k, p := range c.pairs {
+		if k.vs.Value() == nil || k.fs.Value() == nil {
+			c.bytes -= len(p.vertexHLSL) + len(p.fragmentHLSL)
+			delete(c.pairs, k)
+		}
+	}
 }
 
 // pairFor returns the translated pair of key, which names vs and fs. It translates a pair that the family does

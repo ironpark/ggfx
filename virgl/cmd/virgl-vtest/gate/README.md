@@ -98,3 +98,6 @@ The decoder refuses or changes the states below. Each limit comes from the code.
 - The decoder also refuses the alpha test, clip planes, logic ops, a sample mask with a lowest bit of 0, and 1-byte indexes (`virgl/draw.go`). Mesa converts `GL_UNSIGNED_BYTE` indexes to 2-byte indexes, so they work.
 - For triangles, the decoder refuses the polygon stipple and fill modes other than fill (`virgl/draw.go`).
 - For lines, the decoder refuses the stipple, the last pixel, and a width above 1. For points, it refuses `gl_PointCoord` and a size above 1 in the rasterizer state. It ignores `gl_PointSize`, so each point covers one pixel. It draws both without smoothing (`virgl/draw.go`).
+- Direct `Put` and `Get` transfers on depth textures (`S8_UINT_Z24_UNORM`) are refused; depth textures can be cleared, rendered into, and sampled (`virgl/resource.go`).
+- A single transfer is limited to 64 MiB (`virgl/vtest/server.go`, `virgl/internal/d3d11/device3d_resource_windows.go`), even though textures up to 8192×8192 (256 MiB) can be created.
+- One `Submit` accepts at most 65,536 draws and clears, 2^24 vertices, 128 new translated shader pairs, and 512 new pipelines (`virgl/draw.go`, `virgl/pairs.go`).

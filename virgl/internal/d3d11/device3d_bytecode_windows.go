@@ -29,7 +29,8 @@ import (
 
 const (
 	// maxBytecodeEntries is the largest number of compiled stages in the bytecode cache of a device.
-	maxBytecodeEntries = 1024
+	// Sized to hold both stages of every pair in a full family pairCache (2 * 1024).
+	maxBytecodeEntries = 2048
 	// maxBytecodeBytes is the largest sum of the bytecode lengths in the bytecode cache of a device. The
 	// cache does not keep a bytecode that is longer than this bound.
 	maxBytecodeBytes = 16 << 20
