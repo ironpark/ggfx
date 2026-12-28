@@ -932,14 +932,13 @@ fragment float4 warn_fs() { int unused; return float4(0.0); }`, true, true)
 		fn.release()
 	}
 
-	// A fragment function that reads a color the vertex function does not write does not link.
+	// A fragment function whose return type (uint4) does not match the float color attachment format
+	// (RGBA8Unorm) fails pipeline creation on every Metal GPU (including paravirtualized VMs).
 	bad := f.library(`
 #include <metal_stdlib>
 using namespace metal;
-struct A { float4 position [[position]]; };
-struct B { float4 position [[position]]; float4 color [[user(missing)]]; };
-vertex A link_vs(uint vid [[vertex_id]]) { A o; o.position = float4(0.0); return o; }
-fragment float4 link_fs(B in [[stage_in]]) { return in.color; }`, true)
+vertex float4 link_vs(uint vid [[vertex_id]]) { return float4(0.0); }
+fragment uint4 link_fs() { return uint4(0); }`, true)
 	state, merr := f.dev.newRenderPipelineState(&mtlRenderPipelineDescriptor{
 		vertexFunction:   f.function(bad, "link_vs"),
 		fragmentFunction: f.function(bad, "link_fs"),
@@ -947,7 +946,7 @@ fragment float4 link_fs(B in [[stage_in]]) { return in.color; }`, true)
 	})
 	if merr == nil {
 		state.release()
-		t.Fatal("functions that do not match linked")
+		t.Fatal("incompatible fragment output type linked with RGBA8Unorm")
 	}
 	if state.id != 0 || merr.domain == "" || merr.message == "" {
 		t.Errorf("the link returned (%#x, %+v)", state.id, merr)
