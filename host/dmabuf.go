@@ -31,10 +31,12 @@ type VulkanDRMInfo struct {
 	Modifiers   map[uint32][]uint64
 }
 
-// PollReleases collects the external images ([ggfx.NewExternalDMABufImage]) that were deallocated
-// and that the GPU has finished using, and schedules their onRelease callbacks. It waits neither
-// for the GPU nor for the callbacks. pending is how many external images were deallocated whose
-// onRelease has not been called yet: while it is not 0, there is a reason to poll again.
+// PollReleases collects external images ([ggfx.NewExternalDMABufImage],
+// [ggfx.NewExternalIOSurfaceImage], and [ggfx.NewExternalD3DTextureImage]) that were deallocated
+// and that the GPU has finished using, releases their OS backing resources, and schedules their
+// onRelease callbacks. It waits neither for the GPU nor for the callbacks. pending is how many
+// deallocated external images have not yet finished GPU retirement (including those imported with
+// a nil onRelease): while it is not 0, there is a reason to poll again.
 //
 // The renderer collects the releases by itself, so only an application that sets
 // [Options.SingleThread] has to call PollReleases, on the renderer's thread, when it waits for a

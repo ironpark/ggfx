@@ -113,8 +113,13 @@ func NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (*Image, error) {
 		return nil, err
 	}
 
+	return wrapExternalImage(rimg), nil
+}
+
+func wrapExternalImage(rimg *render.Image) *Image {
+	w, h := rimg.Size()
 	i := &Image{image: rimg}
-	i.geom.Store(newImageGeometry(image.Rect(0, 0, desc.Width, desc.Height)))
+	i.geom.Store(newImageGeometry(image.Rect(0, 0, w, h)))
 	i.addr = i
-	return i, nil
+	return i
 }

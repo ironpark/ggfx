@@ -15,8 +15,6 @@
 package render
 
 import (
-	"errors"
-
 	"github.com/ironpark/ggfx/internal/atlas"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
@@ -37,31 +35,7 @@ func QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
 // NewExternalDMABufImage imports a Linux DMA-BUF into an unmanaged, non-atlased
 // read-only render Image without CPU pixel caching.
 func NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (*Image, error) {
-	lifecycleM.RLock()
-	defer lifecycleM.RUnlock()
-	if state.Load() != phaseRunning {
-		return nil, errors.New("render: NewExternalDMABufImage is called before Init or after Terminate")
-	}
-	if !deviceReady.Load() || driver == nil {
-		return nil, errors.New("render: graphics device is not ready")
-	}
-	// The releaser's goroutine cannot run graphics commands where the render thread is the caller's.
-	var onDeallocate func()
-	if !options.SingleThread {
-		onDeallocate = theExternalReleaser.notify
-	}
-	atlasImg, err := atlas.NewExternalDMABufImage(driver, desc, onRelease, onDeallocate)
-	if err != nil {
-		return nil, err
-	}
-	return &Image{
-		img:       atlasImg,
-		width:     desc.Width,
-		height:    desc.Height,
-		imageType: atlas.ImageTypeUnmanaged,
-		format:    graphicsdriver.PixelFormatRGBA8,
-		external:  true,
-		id:        lastImageID.Add(1),
-		lastBlend: graphicsdriver.BlendSourceOver,
-	}, nil
+	return newExternalImage("NewExternalDMABufImage", func(g graphicsdriver.Graphics, onRel, onDealloc func()) (*atlas.Image, error) {
+		return atlas.NewExternalDMABufImage(g, desc, onRel, onDealloc)
+	}, onRelease)
 }

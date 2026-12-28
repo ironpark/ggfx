@@ -17,10 +17,102 @@ package atlas
 import (
 	"errors"
 	"image"
+	"runtime"
 
 	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
+
+// Size returns the image's logical size in pixels.
+func (i *Image) Size() (int, int) {
+	return i.width, i.height
+}
+
+// NewExternalImage imports an externally backed GPU texture into an isolated, unmanaged,
+// non-atlased atlas Image using importFn.
+//
+// Even when onRelease is nil, NewExternalImage installs internal release tracking and passes a
+// non-nil release wrapper to importFn so that Deallocate and GC cleanup flush disposals and let
+// idle applications (via onDeallocate) and PollExternalReleases reclaim OS backing resources
+// promptly once GPU reads retire.
+//
+// onDeallocate (optional) is called when the image is deallocated or collected: someone must poll
+// for the release from then on (see PollExternalReleases). It must not block, nor call this package.
+func NewExternalImage(
+	graphicsDriver graphicsdriver.Graphics,
+	importFn func(onRelease func()) (*graphicscommand.Image, error),
+	onRelease, onDeallocate func(),
+) (*Image, error) {
+	if !inited.Load() {
+		backendsM.Lock()
+		err := initialize(graphicsDriver)
+		backendsM.Unlock()
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	release := &externalRelease{onDeallocate: onDeallocate}
+	userRelease := onRelease
+	wrappedRelease := func() {
+		release.release()
+		if userRelease != nil {
+			userRelease()
+		}
+	}
+
+	cmdImg, err := importFn(wrappedRelease)
+	if err != nil {
+		return nil, err
+	}
+
+	w, h := cmdImg.Size()
+	b := &backend{
+		width:        w,
+		height:       h,
+		backendImage: cmdImg,
+		format:       graphicsdriver.PixelFormatRGBA8,
+	}
+	i := &Image{
+		imageImpl: &imageImpl{
+			width:     w,
+			height:    h,
+			imageType: ImageTypeUnmanaged,
+			format:    graphicsdriver.PixelFormatRGBA8,
+			backend:   b,
+			release:   release,
+		},
+	}
+
+	backendsM.Lock()
+	theBackends = append(theBackends, b)
+	i.cleanup = runtime.AddCleanup(i, (*imageImpl).cleanup, i.imageImpl)
+	backendsM.Unlock()
+
+	return i, nil
+}
+
+// NewExternalIOSurfaceImage imports a macOS IOSurface into an isolated, unmanaged, non-atlased
+// atlas Image sized to the surface's authoritative dimensions.
+func NewExternalIOSurfaceImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.IOSurfaceDesc, onRelease, onDeallocate func()) (*Image, error) {
+	if _, ok := graphicsDriver.(graphicsdriver.IOSurfaceImporter); !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, error) {
+		return graphicscommand.NewExternalIOSurfaceImage(graphicsDriver, desc, wrappedRelease)
+	}, onRelease, onDeallocate)
+}
+
+// NewExternalD3DTextureImage imports a Windows Direct3D shared texture into an isolated,
+// unmanaged, non-atlased atlas Image sized to the texture's authoritative dimensions.
+func NewExternalD3DTextureImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.D3DSharedTextureDesc, onRelease, onDeallocate func()) (*Image, error) {
+	if _, ok := graphicsDriver.(graphicsdriver.D3DTextureImporter); !ok {
+		return nil, errors.ErrUnsupported
+	}
+	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, error) {
+		return graphicscommand.NewExternalD3DTextureImage(graphicsDriver, desc, wrappedRelease)
+	}, onRelease, onDeallocate)
+}
 
 // ExternalTarget is the driver's image of a destination of DrawExternally, as f sees it.
 type ExternalTarget struct {
