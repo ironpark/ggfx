@@ -37,6 +37,14 @@ The host needs a Windows session with a Direct3D 11 GPU driver, a network, and a
 
 `virgl-vtest` also runs on macOS 14 and later, where each connection draws on a Metal device. The gate script itself is a Windows script, so start the server by hand there: `go run ./cmd/virgl-vtest` in `virgl`. macOS has no software adapter, so the flag `-warp` and the variable `GGFX_GATE_WARP` are for Windows only, and the server ends with an error for `-warp`. The limits of the Metal device are in the package comment of `virgl`. The tests of `virgl` replay the recorded streams on the Metal device.
 
+## Linux
+
+`virgl-vtest` also runs on 64-bit Linux (`linux/amd64` and `linux/arm64`), where each connection draws on a Vulkan 1.3 device. The gate script itself is a Windows script, so start the server by hand there: `go run ./cmd/virgl-vtest` in `virgl`. The flag `-warp` and the variable `GGFX_GATE_WARP` are for Windows only, and the server ends with an error for `-warp`.
+
+The server draws on the GPU of the host by default. A host without a GPU gives an error: the server does not go to a software device by itself. Set `GGFX_VIRGL_VULKAN=cpu` to select the software device of the Vulkan driver, as lavapipe of Mesa is. The Vulkan driver compiles the SPIR-V of each guest shader in the process of the server, so a compiler crash ends the server.
+
+The server loads `libvulkan.so.1` at run time and needs glibc, also when it is built with `CGO_ENABLED=0`. The limits of the Vulkan device are in the package comment of `virgl`. The tests of `virgl` replay the recorded streams on the Vulkan device.
+
 ## Variables
 
 The gate reads four variables. Only `RUNGV` is required.

@@ -37,9 +37,12 @@ var ErrCompilerUnavailable = gpu3d.ErrCompilerUnavailable
 
 // DeviceOptions are the options of NewDeviceDecoder.
 type DeviceOptions struct {
-	// WARP selects the software adapter of Windows. The default is the hardware adapter. macOS has no
-	// software adapter: with WARP set, NewDeviceDecoder gives an error there that wraps
-	// errors.ErrUnsupported.
+	// WARP selects the software adapter of Windows. The default is the hardware adapter. The option is for
+	// Windows only: with WARP set, NewDeviceDecoder gives an error on macOS and on Linux that wraps
+	// errors.ErrUnsupported. macOS has no software adapter. On Linux the default is a hardware GPU too, and
+	// only the variable GGFX_VIRGL_VULKAN=cpu of the environment selects the software device of a Vulkan
+	// driver: a host without a GPU gives an error and no software device. The package comment has the
+	// reason.
 	WARP bool
 
 	// MaxDecoders is the limit on the open decoders of the family, the root included.
@@ -53,16 +56,22 @@ type DeviceOptions struct {
 	// recorded.
 	//
 	// The option is for Windows only. The Metal device of macOS has no HLSL: Metal compiles MSL in a
-	// service of the system. With a Compile function, NewDeviceDecoder gives an error there that wraps
-	// errors.ErrUnsupported. The package comment has the confinement of a decoder on macOS.
+	// service of the system. The Vulkan device of Linux has none either: the Vulkan driver compiles
+	// SPIR-V in the process of the decoder. With a Compile function, NewDeviceDecoder gives an error on
+	// both systems that wraps errors.ErrUnsupported. The package comment has the confinement of a decoder
+	// on macOS and on Linux.
 	Compile func(src, entry, target string) ([]byte, error)
 }
 
 // NewDeviceDecoder opens the GPU device of the system and returns the root decoder of a new family on it,
-// with the name of the adapter. The device is Direct3D 11 on Windows and Metal on macOS (macOS 14 and
-// later). The decoder owns the device. The last Close of the family closes the device after the
-// resources. On each other system, the error wraps errors.ErrUnsupported. On macOS, the options WARP and
-// Compile give such an error too, and the package comment lists the limits of the Metal device.
+// with the name of the adapter. The device is Direct3D 11 on Windows, Metal on macOS (macOS 14 and
+// later), and Vulkan 1.3 on 64-bit Linux (linux/amd64 and linux/arm64). The decoder owns the device. The
+// last Close of the family closes the device after the resources. On each other system, the error wraps
+// errors.ErrUnsupported. On macOS and on Linux, the options WARP and Compile give such an error too, and
+// the package comment lists the limits of the Metal device and of the Vulkan device. On Linux, the error
+// also wraps errors.ErrUnsupported on a host without the Vulkan loader, or without a driver that has
+// Vulkan 1.3 and each part of it that the device uses. The default adapter there is a hardware GPU, and
+// only the variable GGFX_VIRGL_VULKAN=cpu of the environment selects the software device.
 //
 // Call NewDeviceDecoder on the goroutine that serves the family, after runtime.LockOSThread. See the
 // concurrency rule of Decoder.
@@ -81,7 +90,8 @@ func NewDeviceDecoder(o DeviceOptions) (*Decoder, string, error) {
 // CompileStage compiles the HLSL text src of one stage in the calling process, as a device without the
 // option Compile does. It returns the bytecode of the entry point for the target profile. A compiler process
 // calls it for each request of a device with the option Compile. HLSL is the language of the Direct3D 11
-// device only. On a system other than Windows, macOS included, the error wraps errors.ErrUnsupported.
+// device only. On a system other than Windows, macOS and Linux included, the error wraps
+// errors.ErrUnsupported.
 func CompileStage(src, entry, target string) ([]byte, error) {
 	return compileStage(src, entry, target)
 }

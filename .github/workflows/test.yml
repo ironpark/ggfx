@@ -257,17 +257,21 @@ jobs:
           fi
 
       # The Direct3D bindings pass COM pointers through uintptr to syscalls, which unsafeptr flags. The
-      # Metal bindings call the system without cgo, so the macOS checks run with CGO_ENABLED=0 and with
-      # every check of vet.
+      # Metal bindings and the Vulkan bindings call the system without cgo, so the macOS checks and the
+      # Linux checks run with CGO_ENABLED=0 and with every check of vet. The Vulkan device is for
+      # linux/amd64 and linux/arm64.
       - name: go vet
         if: runner.os == 'Linux'
         run: |
           cd virgl
           env GOOS=linux GOARCH=amd64 go vet ./...
+          env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go vet ./...
+          env CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go vet ./...
           env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet ./...
           env CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go vet ./...
           env GOOS=windows GOARCH=amd64 go vet -unsafeptr=false ./...
 
+      # linux/386 has no device: the package builds there, and NewDeviceDecoder gives an error.
       - name: go build
         if: runner.os == 'Linux'
         run: |
@@ -275,16 +279,76 @@ jobs:
           env CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -v ./...
           env CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -v ./...
           env GOOS=linux GOARCH=amd64 go build -v ./...
+          env CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -v ./...
+          env CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -v ./...
+          env CGO_ENABLED=0 GOOS=linux GOARCH=386 go build -v ./...
           env GOOS=windows GOARCH=386 go build -v ./...
           env GOOS=windows GOARCH=amd64 go build -v ./...
           env GOOS=windows GOARCH=arm64 go build -v ./...
 
-      # Linux has no device, so its run covers the decoder, the translation, and the protocol.
-      - name: go test (Linux)
+      # Runners have no GPU, so Vulkan draws with lavapipe, the software driver of Mesa. The step gives
+      # the loader only the ICD file of lavapipe, and it fails without that file: a later step would
+      # else run on no device, or on a device that nobody chose. vulkaninfo prints the driver and its
+      # Mesa version, as the record of what the tests below ran on. The validation layers are for the
+      # step with GGFX_VIRGL_VULKAN_VALIDATION, and libvulkan-dev has the headers for the tests that
+      # compare the layout of the bindings with the C structures.
+      - name: Install lavapipe and the Vulkan validation layers
         if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update && sudo apt-get install -y libvulkan1 mesa-vulkan-drivers vulkan-validationlayers vulkan-tools libvulkan-dev
+          icd=""
+          for f in /usr/share/vulkan/icd.d/lvp_icd*.json /etc/vulkan/icd.d/lvp_icd*.json; do
+            if [ -e "$f" ]; then
+              icd="$f"
+              break
+            fi
+          done
+          if [ -z "$icd" ]; then
+            echo "error: mesa-vulkan-drivers installed no lvp_icd*.json, so there is no lavapipe device"
+            exit 1
+          fi
+          echo "lavapipe ICD: $icd"
+          echo "VK_DRIVER_FILES=$icd" >> "$GITHUB_ENV"
+          env VK_DRIVER_FILES="$icd" vulkaninfo --summary
+
+      # GGFX_VIRGL_VULKAN=cpu selects the software device: without it the device refuses a host without
+      # a GPU. GGFX_VIRGL_VULKAN_REQUIRE=1 fails each Vulkan test that would skip without a loader or a
+      # device, and the GPU tests of the package fail without a device by themselves: a skip would hide
+      # that no GPU test ran.
+      #
+      # This run has no cgo, as a program that is built with CGO_ENABLED=0 has none. It covers the
+      # path on which such a program loads Vulkan.
+      - name: go test (Linux, CGO_ENABLED=0)
+        if: runner.os == 'Linux'
+        env:
+          GGFX_VIRGL_VULKAN: cpu
+          GGFX_VIRGL_VULKAN_REQUIRE: "1"
+        run: |
+          cd virgl
+          env CGO_ENABLED=0 go test -count=1 ./...
+
+      # The race detector needs cgo. The run replays the 31 streams of testdata/limited on the Vulkan
+      # device, and it runs the conformance suite of the device and the tests of virgl-vtest.
+      - name: go test (Linux, race)
+        if: runner.os == 'Linux'
+        env:
+          GGFX_VIRGL_VULKAN: cpu
+          GGFX_VIRGL_VULKAN_REQUIRE: "1"
         run: |
           cd virgl
           go test -race -shuffle=on -v ./...
+
+      # GGFX_VIRGL_VULKAN_VALIDATION=1 enables VK_LAYER_KHRONOS_validation with its synchronization
+      # validation, and it fails a test without the layer. An error of the layer fails its test.
+      - name: go test (Linux, Vulkan validation)
+        if: runner.os == 'Linux'
+        env:
+          GGFX_VIRGL_VULKAN: cpu
+          GGFX_VIRGL_VULKAN_REQUIRE: "1"
+          GGFX_VIRGL_VULKAN_VALIDATION: "1"
+        run: |
+          cd virgl
+          go test -count=1 -v ./internal/vulkan/... .
 
       # The GPU tests of macOS open the Metal device of the runner, and they fail without it: a skip would
       # hide that no GPU test ran. They replay the 31 streams of testdata/limited.

@@ -12,15 +12,21 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Command virgl-vtest serves the virgl vtest protocol on Windows and macOS.
-// Each connection draws on its own GPU device: Direct3D 11 on Windows, Metal
-// on macOS. The flag -warp selects the software adapter of Windows. macOS has
-// no software adapter, so the flag is an error there.
+// Command virgl-vtest serves the virgl vtest protocol on Windows, macOS, and
+// 64-bit Linux. Each connection draws on its own GPU device: Direct3D 11 on
+// Windows, Metal on macOS, and Vulkan 1.3 on Linux (linux/amd64 and
+// linux/arm64). The flag -warp selects the software adapter of Windows. The
+// flag is for Windows only, so it is an error on macOS and on Linux. On Linux
+// the variable GGFX_VIRGL_VULKAN=cpu selects the software device of the
+// Vulkan driver, as lavapipe of Mesa is. Without the variable the command
+// draws on the GPU of the host, and a host without a GPU gives an error.
 //
 // Caution: the command sends guest shaders to the host GPU driver without
 // confinement. Use it only with test programs. On macOS the system compiles
 // the shaders in the service MTLCompilerService, which keeps a compiler crash
 // out of the command. It limits neither the time nor the memory of a compile.
+// On Linux the Vulkan driver compiles the SPIR-V of each shader in the
+// process of the command, so a compiler crash ends the command.
 package main
 
 import (
@@ -47,13 +53,17 @@ const maxLogText = 512
 const usage = `Usage: virgl-vtest [-listen ADDR] [-warp]
 
 virgl-vtest serves the virgl vtest protocol. Each connection draws on its own GPU device (Direct3D 11 on
-Windows, Metal on macOS).
+Windows, Metal on macOS, Vulkan 1.3 on 64-bit Linux).
 The command sends guest shaders to the host GPU driver without confinement. Use it only with test programs.
 
 Flags:
   -listen ADDR  loopback address to listen on (default "127.0.0.1:7200")
-  -warp         use the software adapter (WARP). Windows only: macOS has no software adapter.
+  -warp         use the software adapter (WARP). Windows only: the flag is an error on macOS and on Linux.
   -h            print this text
+
+Environment:
+  GGFX_VIRGL_VULKAN=cpu  Linux only: use the software device of the Vulkan driver (lavapipe). The default
+                         is the GPU of the host, and a host without a GPU gives an error.
 `
 
 func main() {

@@ -32,12 +32,14 @@ import (
 // maxConnections is the number of connections that run at the same time.
 const maxConnections = 4
 
-// openFunc opens a GPU device (Direct3D 11 on Windows, Metal on macOS) with a decoder on it. It also returns
-// the name of the adapter. The Close of the decoder closes the device.
+// openFunc opens a GPU device (Direct3D 11 on Windows, Metal on macOS, Vulkan 1.3 on 64-bit Linux) with a
+// decoder on it. It also returns the name of the adapter. The Close of the decoder closes the device.
 type openFunc func() (*virgl.Decoder, string, error)
 
 // openDecoder returns the function that opens the device. WARP selects the software adapter of Windows. On
-// macOS, which has no software adapter, the function then returns an error that wraps errors.ErrUnsupported.
+// macOS and on Linux, where the option is not supported, the function then returns an error that wraps
+// errors.ErrUnsupported. On Linux the variable GGFX_VIRGL_VULKAN=cpu of the environment selects the
+// software device of the Vulkan driver.
 func openDecoder(warp bool) openFunc {
 	return func() (*virgl.Decoder, string, error) {
 		return virgl.NewDeviceDecoder(virgl.DeviceOptions{WARP: warp})
