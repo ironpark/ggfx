@@ -251,15 +251,33 @@ type Blend struct {
 	WriteMask                              uint8 // bit 0 R to bit 3 A
 }
 
+// ShaderLanguage is the language of the shader source that a device compiles.
+type ShaderLanguage uint8
+
+const (
+	// ShaderHLSL is HLSL for shader model 5.0. It is the zero value.
+	ShaderHLSL ShaderLanguage = iota
+	// ShaderMSL is the Metal Shading Language 2.1.
+	ShaderMSL
+)
+
 // PipelineDesc describes a shader pair and its fixed state.
 type PipelineDesc struct {
-	VertexSource, FragmentSource string      // shader source, not empty, at most 256 KiB
+	VertexSource, FragmentSource string      // shader source in the language of the device, not empty, at most 256 KiB
 	VertexEntry, FragmentEntry   string      // entry point names, 1 to 64 bytes of [A-Za-z0-9_], no leading digit
 	Attributes                   []Attribute // at most 16 attributes with distinct slots
 	Blend                        Blend       // blend state
 	CullFace                     uint8       // 0 none, 1 front, 2 back
 	FrontCCW                     bool        // front faces are counterclockwise
 	Scissor                      bool        // scissor in rows of the target
+	// TargetFormat is the format of the render target that the pipeline draws into. It is the format of the
+	// descriptor of the texture, not a format of the device, so FormatRGBX8 differs from FormatRGBA8. The
+	// decoder always sets it. FormatUnknown leaves the target open: a device that needs the format at
+	// NewPipeline refuses it, and a device that reads the target at the draw accepts it.
+	TargetFormat Format
+	// HasDepth tells that each draw of the pipeline has a depth target. A device that reads the depth
+	// target at the draw ignores it.
+	HasDepth bool
 }
 
 // Compare functions of the depth and stencil tests. The numbers are the virgl numbers.
@@ -419,6 +437,19 @@ type Device interface {
 	Draw(DrawCall) error
 	// CopyTexture copies the texels of the descriptor. Both rectangles must be inside their textures.
 	CopyTexture(TextureCopy) error
+	// ShaderLanguage returns the language of PipelineDesc.VertexSource and PipelineDesc.FragmentSource
+	// that NewPipeline compiles. It does not change while the device is open.
+	ShaderLanguage() ShaderLanguage
+	// TextureMemoryBytes returns an estimate of the GPU memory of a texture of the descriptor on this
+	// device. A limit on GPU memory counts it. It is at least TextureDesc.MemoryBytes, and it is larger
+	// when the device stores a texel of the format in more bytes than Format.Size. The descriptor is
+	// valid, and the call creates nothing.
+	TextureMemoryBytes(TextureDesc) int
+	// RequiresVertexBoundsCheck reports whether the caller must keep each vertex and each instance of a
+	// draw inside its vertex buffer. A device that returns false reads zeros for an element outside
+	// the buffer. A device that returns true gives no such promise, so its caller refuses a draw whose
+	// indexes or instances read past a vertex buffer.
+	RequiresVertexBoundsCheck() bool
 	// Lost returns nil while the device works. After the GPU removed or reset the device, it returns an
 	// error that names the reason. Lost runs on the goroutine of the device, like every other call.
 	Lost() error
@@ -670,6 +701,9 @@ func (p PipelineDesc) Validate() error {
 	}
 	if err := p.Blend.Validate(); err != nil {
 		return err
+	}
+	if p.TargetFormat != FormatUnknown && !p.TargetFormat.Color() {
+		return fmt.Errorf("gpu3d: PipelineDesc.TargetFormat %d is not a color format", p.TargetFormat)
 	}
 	return validateRange("PipelineDesc.CullFace", int(p.CullFace), 0, maxCullFace)
 }

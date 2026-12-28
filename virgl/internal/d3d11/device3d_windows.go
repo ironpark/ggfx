@@ -22,6 +22,8 @@ package d3d11
 
 import (
 	"golang.org/x/sys/windows"
+
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
 // Device3DOptions are the options of NewDevice3D.
@@ -145,6 +147,23 @@ func NewDevice3D(o Device3DOptions) (_ *Device3D, ferr error) {
 // AdapterName returns the description of the adapter of the device.
 func (d *Device3D) AdapterName() string {
 	return d.name
+}
+
+// ShaderLanguage returns gpu3d.ShaderHLSL: NewPipeline compiles HLSL for shader model 5.0.
+func (d *Device3D) ShaderLanguage() gpu3d.ShaderLanguage {
+	return gpu3d.ShaderHLSL
+}
+
+// TextureMemoryBytes returns the estimate of gpu3d. Direct3D 11 stores each format in the bytes of
+// Format.Size.
+func (d *Device3D) TextureMemoryBytes(desc gpu3d.TextureDesc) int {
+	return desc.MemoryBytes()
+}
+
+// RequiresVertexBoundsCheck returns false. Direct3D 11 reads zeros for a vertex element outside its
+// buffer.
+func (d *Device3D) RequiresVertexBoundsCheck() bool {
+	return false
 }
 
 // Close releases the caches, the constant buffers, the context, and the device. A second call does

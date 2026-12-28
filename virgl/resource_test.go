@@ -40,6 +40,10 @@ type fakeDevice struct {
 	buffers  int             // buffers created so far
 	textures int             // textures created so far
 	lost     error           // the result of Lost, nil for a device that works
+
+	lang        gpu3d.ShaderLanguage        // the result of ShaderLanguage, HLSL by default
+	texBytes    func(gpu3d.TextureDesc) int // the result of TextureMemoryBytes, nil for desc.MemoryBytes()
+	boundsCheck bool                        // the result of RequiresVertexBoundsCheck
 }
 
 var _ gpu3d.Device = (*fakeDevice)(nil)
@@ -108,6 +112,20 @@ func fakeName(tex gpu3d.Texture) string {
 	}
 	return fmt.Sprintf("%T", tex)
 }
+
+// ShaderLanguage returns the language that the test set, HLSL by default.
+func (d *fakeDevice) ShaderLanguage() gpu3d.ShaderLanguage { return d.lang }
+
+// TextureMemoryBytes returns the estimate of texBytes when the test set it, or the estimate of gpu3d.
+func (d *fakeDevice) TextureMemoryBytes(desc gpu3d.TextureDesc) int {
+	if d.texBytes != nil {
+		return d.texBytes(desc)
+	}
+	return desc.MemoryBytes()
+}
+
+// RequiresVertexBoundsCheck returns the flag that the test set, false by default.
+func (d *fakeDevice) RequiresVertexBoundsCheck() bool { return d.boundsCheck }
 
 // Lost returns the loss that the test set, or nil.
 func (d *fakeDevice) Lost() error { return d.lost }

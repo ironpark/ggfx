@@ -49,6 +49,9 @@ func (fakeDevice) NewTexture(TextureDesc) (Texture, error)    { return fakeTextu
 func (fakeDevice) NewPipeline(PipelineDesc) (Pipeline, error) { return fakePipeline{}, nil }
 func (fakeDevice) Draw(DrawCall) error                        { return nil }
 func (fakeDevice) CopyTexture(TextureCopy) error              { return nil }
+func (fakeDevice) ShaderLanguage() ShaderLanguage             { return ShaderHLSL }
+func (fakeDevice) TextureMemoryBytes(d TextureDesc) int       { return d.MemoryBytes() }
+func (fakeDevice) RequiresVertexBoundsCheck() bool            { return false }
 func (fakeDevice) Lost() error                                { return nil }
 func (fakeDevice) Close()                                     {}
 
@@ -681,6 +684,36 @@ func TestPipelineDescSameSlot(t *testing.T) {
 	expectError(t, p.Validate(), "Attribute.Slot")
 	p.Attributes[1].Slot = 4
 	expectError(t, p.Validate(), "")
+}
+
+// TestPipelineDescTargetFormat tests that a pipeline accepts an open target and each color format, and
+// that it refuses a depth format and a vertex format. HasDepth changes nothing.
+func TestPipelineDescTargetFormat(t *testing.T) {
+	for f := FormatUnknown; f <= FormatRG16Uint; f++ {
+		p := validPipeline()
+		p.TargetFormat = f
+		for _, depth := range []bool{false, true} {
+			p.HasDepth = depth
+			field := ""
+			if f != FormatUnknown && !f.Color() {
+				field = "PipelineDesc.TargetFormat"
+			}
+			if err := p.Validate(); (err != nil) != (field != "") {
+				t.Errorf("format %d, depth %t: error %v, want an error: %t", f, depth, err, field != "")
+			} else if err != nil {
+				expectError(t, err, field)
+			}
+		}
+	}
+}
+
+// TestShaderLanguageZero tests that the zero value is HLSL, so a device that does not set a language
+// keeps HLSL.
+func TestShaderLanguageZero(t *testing.T) {
+	var l ShaderLanguage
+	if l != ShaderHLSL || ShaderMSL == ShaderHLSL {
+		t.Errorf("zero value %d, ShaderHLSL %d, ShaderMSL %d, want the zero value to be HLSL only", l, ShaderHLSL, ShaderMSL)
+	}
 }
 
 // TestPipelineDescBufferDivisor tests that the attributes of one vertex buffer share one divisor. The

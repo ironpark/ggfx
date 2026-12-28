@@ -17,6 +17,8 @@ package d3d11
 import (
 	"strings"
 	"testing"
+
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
 // newTestDevice3D returns a WARP device and closes it at the end of the test. Each Windows has WARP, so a
@@ -69,6 +71,29 @@ func TestDevice3DWARP(t *testing.T) {
 	}
 	if err := d.device.GetDeviceRemovedReason(); err != nil {
 		t.Fatalf("GetDeviceRemovedReason() returned %v, want nil", err)
+	}
+}
+
+// TestDevice3DContract tests the fixed answers of the device to the decoder: it compiles HLSL, it counts
+// the memory estimate of gpu3d for each texture, and it needs no bounds check of the vertices.
+func TestDevice3DContract(t *testing.T) {
+	d := newTestDevice3D(t)
+
+	if got := d.ShaderLanguage(); got != gpu3d.ShaderHLSL {
+		t.Errorf("ShaderLanguage() = %d, want ShaderHLSL", got)
+	}
+	if d.RequiresVertexBoundsCheck() {
+		t.Error("RequiresVertexBoundsCheck() is true, want false")
+	}
+	for _, desc := range []gpu3d.TextureDesc{
+		{Width: 1, Height: 1, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageSampled},
+		{Width: 1, Height: 8192, Format: gpu3d.FormatR8, Usage: gpu3d.UsageSampled},
+		{Width: 300, Height: 200, Format: gpu3d.FormatD24S8, Usage: gpu3d.UsageDepthStencil},
+		{Width: 2048, Height: 2048, Format: gpu3d.FormatRGBA16F, Usage: gpu3d.UsageRenderTarget},
+	} {
+		if got, want := d.TextureMemoryBytes(desc), desc.MemoryBytes(); got != want {
+			t.Errorf("TextureMemoryBytes(%+v) = %d, want %d", desc, got, want)
+		}
 	}
 }
 

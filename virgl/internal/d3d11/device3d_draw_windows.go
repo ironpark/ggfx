@@ -794,56 +794,30 @@ func boolBOOL(v bool) _BOOL {
 
 // blendFactors3D maps the virgl blend factors to Direct3D blend factors.
 var blendFactors3D = map[uint8]_D3D11_BLEND{
-	1:    _D3D11_BLEND_ONE,
-	2:    _D3D11_BLEND_SRC_COLOR,
-	3:    _D3D11_BLEND_SRC_ALPHA,
-	4:    _D3D11_BLEND_DEST_ALPHA,
-	5:    _D3D11_BLEND_DEST_COLOR,
-	6:    _D3D11_BLEND_SRC_ALPHA_SAT,
-	0x11: _D3D11_BLEND_ZERO,
-	0x12: _D3D11_BLEND_INV_SRC_COLOR,
-	0x13: _D3D11_BLEND_INV_SRC_ALPHA,
-	0x14: _D3D11_BLEND_INV_DEST_ALPHA,
-	0x15: _D3D11_BLEND_INV_DEST_COLOR,
-}
-
-// alphaBlendFactors3D replaces a factor of the alpha blend that Direct3D does not allow. A color
-// factor becomes its alpha factor, and SRC_ALPHA_SATURATE becomes ONE.
-var alphaBlendFactors3D = map[_D3D11_BLEND]_D3D11_BLEND{
-	_D3D11_BLEND_SRC_COLOR:      _D3D11_BLEND_SRC_ALPHA,
-	_D3D11_BLEND_INV_SRC_COLOR:  _D3D11_BLEND_INV_SRC_ALPHA,
-	_D3D11_BLEND_DEST_COLOR:     _D3D11_BLEND_DEST_ALPHA,
-	_D3D11_BLEND_INV_DEST_COLOR: _D3D11_BLEND_INV_DEST_ALPHA,
-	_D3D11_BLEND_SRC_ALPHA_SAT:  _D3D11_BLEND_ONE,
+	gpu3d.BlendOne:              _D3D11_BLEND_ONE,
+	gpu3d.BlendSrcColor:         _D3D11_BLEND_SRC_COLOR,
+	gpu3d.BlendSrcAlpha:         _D3D11_BLEND_SRC_ALPHA,
+	gpu3d.BlendDstAlpha:         _D3D11_BLEND_DEST_ALPHA,
+	gpu3d.BlendDstColor:         _D3D11_BLEND_DEST_COLOR,
+	gpu3d.BlendSrcAlphaSaturate: _D3D11_BLEND_SRC_ALPHA_SAT,
+	gpu3d.BlendZero:             _D3D11_BLEND_ZERO,
+	gpu3d.BlendInvSrcColor:      _D3D11_BLEND_INV_SRC_COLOR,
+	gpu3d.BlendInvSrcAlpha:      _D3D11_BLEND_INV_SRC_ALPHA,
+	gpu3d.BlendInvDstAlpha:      _D3D11_BLEND_INV_DEST_ALPHA,
+	gpu3d.BlendInvDstColor:      _D3D11_BLEND_INV_DEST_COLOR,
 }
 
 // blendFactor3D returns the Direct3D factor of the virgl factor f. The alpha flag selects the alpha
-// blend. A target without alpha reads DST_ALPHA as 1 and INV_DST_ALPHA as 0. The color factor
-// SRC_ALPHA_SATURATE is min(source alpha, 1 - destination alpha), so it is 0 on such a target.
-// NewPipeline has validated f when blending is on.
+// blend. gpu3d.NormalizeBlendFactor replaces a factor that Direct3D does not allow in the alpha blend,
+// and a factor that reads the alpha of a target without alpha. NewPipeline has validated f when
+// blending is on.
 func blendFactor3D(f uint8, alpha, targetAlpha bool) _D3D11_BLEND {
-	b := blendFactors3D[f]
-	if alpha {
-		if a, ok := alphaBlendFactors3D[b]; ok {
-			b = a
-		}
-	}
-	if !targetAlpha {
-		switch b {
-		case _D3D11_BLEND_DEST_ALPHA:
-			return _D3D11_BLEND_ONE
-		case _D3D11_BLEND_INV_DEST_ALPHA:
-			return _D3D11_BLEND_ZERO
-		case _D3D11_BLEND_SRC_ALPHA_SAT:
-			return _D3D11_BLEND_ZERO
-		}
-	}
-	return b
+	return blendFactors3D[gpu3d.NormalizeBlendFactor(f, alpha, targetAlpha)]
 }
 
 // hasAlpha3D reports whether a target of format f stores alpha.
 func hasAlpha3D(f gpu3d.Format) bool {
-	return f == gpu3d.FormatRGBA8 || f == gpu3d.FormatBGRA8 || f == gpu3d.FormatRGBA16F
+	return gpu3d.FormatHasAlpha(f)
 }
 
 // blendOps3D maps the virgl blend operations 0 to 4 to the Direct3D operations 1 to 5.

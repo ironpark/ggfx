@@ -1957,3 +1957,63 @@ func TestDevice3DDrawCountZeroOutside(t *testing.T) {
 		requireImage(t, "target after the empty draws", readAll(t, f.target), uniform(clearTexel), 1)
 	})
 }
+
+// TestBlendFactor3DTable compares blendFactor3D with the factors that the device used before
+// gpu3d.NormalizeBlendFactor replaced its own tables. The four results of a factor are: the color blend
+// and the alpha blend of a target with alpha, then both of a target without alpha.
+func TestBlendFactor3DTable(t *testing.T) {
+	const (
+		one     = _D3D11_BLEND_ONE
+		zero    = _D3D11_BLEND_ZERO
+		srcC    = _D3D11_BLEND_SRC_COLOR
+		invSrcC = _D3D11_BLEND_INV_SRC_COLOR
+		srcA    = _D3D11_BLEND_SRC_ALPHA
+		invSrcA = _D3D11_BLEND_INV_SRC_ALPHA
+		dstA    = _D3D11_BLEND_DEST_ALPHA
+		invDstA = _D3D11_BLEND_INV_DEST_ALPHA
+		dstC    = _D3D11_BLEND_DEST_COLOR
+		invDstC = _D3D11_BLEND_INV_DEST_COLOR
+		sat     = _D3D11_BLEND_SRC_ALPHA_SAT
+	)
+	cases := []struct {
+		name string
+		f    uint8
+		want [4]_D3D11_BLEND // color, alpha, color without target alpha, alpha without target alpha
+	}{
+		{"ONE", 1, [4]_D3D11_BLEND{one, one, one, one}},
+		{"SRC_COLOR", 2, [4]_D3D11_BLEND{srcC, srcA, srcC, srcA}},
+		{"SRC_ALPHA", 3, [4]_D3D11_BLEND{srcA, srcA, srcA, srcA}},
+		{"DST_ALPHA", 4, [4]_D3D11_BLEND{dstA, dstA, one, one}},
+		{"DST_COLOR", 5, [4]_D3D11_BLEND{dstC, dstA, dstC, one}},
+		{"SRC_ALPHA_SATURATE", 6, [4]_D3D11_BLEND{sat, one, zero, one}},
+		{"ZERO", 0x11, [4]_D3D11_BLEND{zero, zero, zero, zero}},
+		{"INV_SRC_COLOR", 0x12, [4]_D3D11_BLEND{invSrcC, invSrcA, invSrcC, invSrcA}},
+		{"INV_SRC_ALPHA", 0x13, [4]_D3D11_BLEND{invSrcA, invSrcA, invSrcA, invSrcA}},
+		{"INV_DST_ALPHA", 0x14, [4]_D3D11_BLEND{invDstA, invDstA, zero, zero}},
+		{"INV_DST_COLOR", 0x15, [4]_D3D11_BLEND{invDstC, invDstA, invDstC, zero}},
+	}
+	for _, c := range cases {
+		got := [4]_D3D11_BLEND{
+			blendFactor3D(c.f, false, true),
+			blendFactor3D(c.f, true, true),
+			blendFactor3D(c.f, false, false),
+			blendFactor3D(c.f, true, false),
+		}
+		if got != c.want {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+	if len(cases) != len(blendFactors3D) {
+		t.Errorf("the table has %d factors, blendFactors3D has %d", len(cases), len(blendFactors3D))
+	}
+	for _, f := range []gpu3d.Format{gpu3d.FormatRGBA8, gpu3d.FormatBGRA8, gpu3d.FormatRGBA16F} {
+		if !hasAlpha3D(f) {
+			t.Errorf("hasAlpha3D(%d) is false, want true", f)
+		}
+	}
+	for _, f := range []gpu3d.Format{gpu3d.FormatRGBX8, gpu3d.FormatBGRX8, gpu3d.FormatR8} {
+		if hasAlpha3D(f) {
+			t.Errorf("hasAlpha3D(%d) is true, want false", f)
+		}
+	}
+}
