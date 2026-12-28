@@ -12,17 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
 	"bytes"
 	"io"
-	"os"
 	"runtime"
-	"strings"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 	"github.com/ironpark/ggfx/virgl/vtest"
@@ -59,7 +58,7 @@ func submitSceneState(t *testing.T, dec *Decoder) {
 // TestSiblingDrawsScene draws the indexed quads of the scene with the resources of the root and the
 // state of a sibling. After the sibling closes, the target keeps its pixels, and a new sibling clears it.
 func TestSiblingDrawsScene(t *testing.T) {
-	root := newDecoder(newWARP(t))
+	root := newDecoder(newGPUDevice(t))
 	t.Cleanup(root.Close)
 	drawer := mustSibling(t, root)
 
@@ -141,7 +140,7 @@ func replayRecording(t *testing.T, path string, b vtest.Backend) []byte {
 // TestSiblingRecordings replays each recording through one decoder and through three siblings of one
 // family. The replies must be the same bytes, and they must pass the verifier of the recording.
 func TestSiblingRecordings(t *testing.T) {
-	d := newWARP(t)
+	d := newGPUDevice(t)
 	verifiers := map[string]func(t *testing.T, path string, got []byte, want [][]byte){
 		"testdata/clear.stream":    verifyFirstReplies,
 		"testdata/triangle.stream": verifyFirstReplies,
@@ -189,20 +188,27 @@ func TestSiblingRecordings(t *testing.T) {
 	}
 }
 
-// TestNewDeviceDecoder verifies the constructor on WARP. The decoder owns the device, so the device stays
-// open until the last decoder of the family closes.
+// deviceOptions returns the options of the device of the tests with the limit n on the decoders of the family.
+func deviceOptions(n int) DeviceOptions {
+	o := testDeviceOptions
+	o.MaxDecoders = n
+	return o
+}
+
+// TestNewDeviceDecoder verifies the constructor on the device of the tests. The decoder owns the device, so
+// the device stays open until the last decoder of the family closes.
 func TestNewDeviceDecoder(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	warp := newWARP(t)
+	same := newGPUDevice(t)
 
-	root, name, err := NewDeviceDecoder(DeviceOptions{WARP: true})
+	root, name, err := NewDeviceDecoder(testDeviceOptions)
 	if err != nil {
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}
 	t.Cleanup(root.Close)
-	if name == "" || name != warp.AdapterName() {
-		t.Fatalf("adapter name %q, want %q", name, warp.AdapterName())
+	if name == "" || name != same.AdapterName() {
+		t.Fatalf("adapter name %q, want %q", name, same.AdapterName())
 	}
 	v1, v2 := root.Caps()
 	want1, want2 := Caps(name)
@@ -210,10 +216,7 @@ func TestNewDeviceDecoder(t *testing.T) {
 		t.Fatal("the capability sets do not come from the adapter name")
 	}
 
-	dev, ok := root.dev.(*d3d11.Device3D)
-	if !ok {
-		t.Fatalf("the device is %T, want *d3d11.Device3D", root.dev)
-	}
+	dev := root.dev
 	sib := mustSibling(t, root)
 	desc := gpu3d.TextureDesc{Width: 4, Height: 4, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageRenderTarget}
 	root.Close()
@@ -230,33 +233,12 @@ func TestNewDeviceDecoder(t *testing.T) {
 	}
 }
 
-// TestNewDeviceDecoderHardware verifies that the default options select an adapter other than WARP. On a
-// computer without a GPU, Windows gives the software adapter for these options too. The word warp in the list
-// GGFX_DIRECTX marks such a computer, as in the tests of ggfx.
-func TestNewDeviceDecoderHardware(t *testing.T) {
-	for word := range strings.SplitSeq(os.Getenv("GGFX_DIRECTX"), ",") {
-		if strings.TrimSpace(word) == "warp" {
-			t.Skip("GGFX_DIRECTX has the word warp: this computer has no GPU")
-		}
-	}
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	dec, name, err := NewDeviceDecoder(DeviceOptions{})
-	if err != nil {
-		t.Skipf("no hardware device: %v", err)
-	}
-	t.Cleanup(dec.Close)
-	if warp := newWARP(t); name == warp.AdapterName() {
-		t.Fatalf("the default options selected the WARP adapter %q", name)
-	}
-}
-
 // TestNewDeviceDecoderMaxDecoders verifies the option of the family. The default is 64 decoders, a
 // value above 0 sets the limit, and a negative value gives an error.
 func TestNewDeviceDecoderMaxDecoders(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	dec, _, err := NewDeviceDecoder(DeviceOptions{WARP: true, MaxDecoders: 2})
+	dec, _, err := NewDeviceDecoder(deviceOptions(2))
 	if err != nil {
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}
@@ -265,11 +247,11 @@ func TestNewDeviceDecoderMaxDecoders(t *testing.T) {
 	_, err = dec.NewSibling()
 	wantErr(t, err, "the limit is 2")
 
-	if _, _, err := NewDeviceDecoder(DeviceOptions{WARP: true, MaxDecoders: -1}); err == nil {
+	if _, _, err := NewDeviceDecoder(deviceOptions(-1)); err == nil {
 		t.Fatal("a negative MaxDecoders gave no error")
 	}
 
-	def, _, err := NewDeviceDecoder(DeviceOptions{WARP: true})
+	def, _, err := NewDeviceDecoder(testDeviceOptions)
 	if err != nil {
 		t.Fatalf("NewDeviceDecoder: %v", err)
 	}

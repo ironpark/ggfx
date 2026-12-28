@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -31,7 +33,7 @@ import (
 // of the limit reaches the backend, and one byte more is refused before the backend.
 func TestSharedTransferLimit(t *testing.T) {
 	const limit = 64 << 20
-	d := newWARP(t)
+	d := newGPUDevice(t)
 	tex, err := d.NewTexture(gpu3d.TextureDesc{Width: 1, Height: 1, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageRenderTarget})
 	if err != nil {
 		t.Fatal(err)

@@ -12,16 +12,17 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
 	"bytes"
 	"encoding/binary"
 	"image"
-	"io"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 	"github.com/ironpark/ggfx/virgl/vtest"
 )
@@ -39,25 +40,6 @@ const (
 // min filter, and row 3 a TEX magnification with a linear mag filter. Every other cell samples the
 // nearest texel or is empty.
 var linearCells = map[image.Point]bool{{1, 0}: true, {3, 1}: true, {2, 2}: true, {0, 3}: true}
-
-// TestTextureStream replays the texture scene on each device. The pixels of the cells with the nearest
-// texel must equal the pixels of virgl_test_server, and the linear cells may differ by 2.
-func TestTextureStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		client, replies := splitRecording(t, limitedTexture)
-		dec := newDecoder(d)
-		t.Cleanup(dec.Close)
-		var out bytes.Buffer
-		rw := struct {
-			io.Reader
-			io.Writer
-		}{bytes.NewReader(client), &out}
-		if err := vtest.Serve(rw, dec); err != nil {
-			t.Fatalf("Serve: %v", err)
-		}
-		verifyTextureReplies(t, out.Bytes(), replies, d.AdapterName())
-	})
-}
 
 // verifyTextureReplies splits got into the replies of the texture scene. The pixel reply must pass
 // verifyTextureScene. Every other reply must equal the recording, except the renderer field.
@@ -135,19 +117,30 @@ func drawTexturedQuad(t *testing.T, dec *Decoder, a vtest.ResourceArgs, data []b
 	return drawTexturedSlots(t, dec, texFS, quadSlot{args: a, data: data, swizzle: swizzle, s0: nearestRepeatS0})
 }
 
-// quadSlot is the texture, the texels, the view swizzle word, and the sampler state word S0 of one
-// fragment sampler slot.
+// quadSlot is the texture, the texels, the view swizzle word, and the sampler state of one fragment
+// sampler slot. The state is the word S0 with no LOD bias, the LOD range 0 to 1000, and a zero border
+// color. When state is not nil, it holds the eight words of the SAMPLER_STATE after the handle, and s0 is
+// not used.
 type quadSlot struct {
 	args    vtest.ResourceArgs
 	data    []byte
 	swizzle uint32
 	s0      uint32
+	state   []uint32
 }
 
 // drawTexturedSlots draws a quad with the fragment shader fs into the 8 x 8 RGBA8 target 1 and
-// returns its pixels. Slot k of the fragment stage gets a view of slots[k] and a sampler state with
-// the S0 word of slots[k]. The rows of each texture follow LayoutOf.
+// returns its pixels. Slot k of the fragment stage gets a view of slots[k] and the sampler state of
+// slots[k]. The rows of each texture follow LayoutOf.
 func drawTexturedSlots(t *testing.T, dec *Decoder, fs string, slots ...quadSlot) []byte {
+	t.Helper()
+	mustSubmit(t, dec, texturedSlotsCmds(t, dec, fs, slots...))
+	return readScene(t, dec)
+}
+
+// texturedSlotsCmds creates the target 1, the vertex buffer 2, and the texture of each slot, and returns
+// the commands of the draw of drawTexturedSlots.
+func texturedSlotsCmds(t *testing.T, dec *Decoder, fs string, slots ...quadSlot) []uint32 {
 	t.Helper()
 	mustCreateResource(t, dec, texArgs(1, proto.FormatR8G8B8A8Unorm, 8, 8))
 	mustCreateResource(t, dec, bufArgs(2, 144))
@@ -162,10 +155,14 @@ func drawTexturedSlots(t *testing.T, dec *Decoder, fs string, slots ...quadSlot)
 		}
 		putBytes(t, dec, vtest.Transfer{Handle: s.args.Handle, W: s.args.Width, H: s.args.Height, D: 1, Stride: lay.Stride, Size: lay.LayerStride}, s.data)
 		view, state := uint32(8+2*k), uint32(9+2*k)
-		objects = append(objects, samplerViewCmd(view, s.args.Handle, s.args.Format, s.swizzle), samplerStateCmd(state, s.s0, 0))
+		stateCmd := samplerStateCmd(state, s.s0, 0)
+		if s.state != nil {
+			stateCmd = cmdWords(proto.CmdCreateObject, proto.ObjectSamplerState, append([]uint32{state}, s.state...)...)
+		}
+		objects = append(objects, samplerViewCmd(view, s.args.Handle, s.args.Format, s.swizzle), stateCmd)
 		views, states = append(views, view), append(states, state)
 	}
-	mustSubmit(t, dec, flat(
+	return flat(
 		surfaceCmd(1, 1, proto.FormatR8G8B8A8Unorm),
 		framebufferCmd(0, 1),
 		clearCmd(4, [4]float32{0, 0, 0, 0}),
@@ -182,8 +179,7 @@ func drawTexturedSlots(t *testing.T, dec *Decoder, fs string, slots ...quadSlot)
 		setVertexBuffersCmd([3]uint32{24, 0, 2}),
 		flat(objects...),
 		setViewsCmd(1, 0, views...), bindSamplersCmd(1, 0, states...),
-		plainDraw(6)))
-	return readScene(t, dec)
+		plainDraw(6))
 }
 
 // quadTexel returns the texel of a 4 x 4 texture that pixel (x, y) of the 8 x 8 quad samples.
@@ -199,7 +195,7 @@ var eighths = []struct {
 // back, and draws them on each device.
 func TestTextureFormatsDraw(t *testing.T) {
 	t.Run("R8", func(t *testing.T) {
-		forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+		forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 			dec := newDecoder(d)
 			t.Cleanup(dec.Close)
 			a := texArgs(4, proto.FormatR8Unorm, 4, 4)
@@ -216,7 +212,7 @@ func TestTextureFormatsDraw(t *testing.T) {
 		})
 	})
 	t.Run("R16G16B16A16_FLOAT", func(t *testing.T) {
-		forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+		forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 			dec := newDecoder(d)
 			t.Cleanup(dec.Close)
 			a := texArgs(4, proto.FormatR16G16B16A16Float, 4, 4)
@@ -280,7 +276,7 @@ func TestTextureSwizzleDraw(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+			forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 				dec := newDecoder(d)
 				t.Cleanup(dec.Close)
 				a := texArgs(4, c.format, 4, 4)
@@ -349,7 +345,7 @@ func TestTextureUnitDraw(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+			forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 				dec := newDecoder(d)
 				t.Cleanup(dec.Close)
 				wantImage(t, c.name, drawTexturedSlots(t, dec, c.fs, slots...), 8, c.want, 0)

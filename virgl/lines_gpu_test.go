@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -20,7 +22,7 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 )
 
@@ -58,7 +60,7 @@ func TestDrawLinesAndPoints(t *testing.T) {
 		{name: "indexed points", mode: 0, indexed: true, want: []image.Point{{X: 0, Y: 5}, {X: 4, Y: 5}}},
 		{name: "points with both faces culled", mode: 0, cull: 3 << 8, want: []image.Point{{X: 1, Y: 2}, {X: 6, Y: 2}, {X: 0, Y: 5}, {X: 4, Y: 5}}},
 	}
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 		for _, c := range cases {
 			t.Run(c.name, func(t *testing.T) {
 				dec := newDecoder(d)

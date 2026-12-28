@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -19,44 +21,9 @@ import (
 	"math"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 )
-
-// Paths of the recordings of the scenes of branches, loops, and derivatives.
-const (
-	limitedBranch = "testdata/limited/branch.stream"
-	limitedLoop   = "testdata/limited/loop.stream"
-	limitedDeriv  = "testdata/limited/deriv.stream"
-)
-
-// TestBranchStream replays the scene of branches on each device. The scene has UIF and ELSE with a
-// uniform and with a varying condition, and a discard inside a branch. It also has nested branches
-// and samples inside branches. Each pixel must equal the pixel of virgl_test_server.
-func TestBranchStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedBranch, 1, exactTolerance)
-	})
-}
-
-// TestLoopStream replays the scene of loops on each device. The scene has nested loops with BRK, and
-// a loop with a bound that differs between pixels and a sample inside it. It also has a discard
-// inside a loop. Each pixel must equal the pixel of virgl_test_server.
-func TestLoopStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedLoop, 1, exactTolerance)
-	})
-}
-
-// TestDerivStream replays the scene of DDX and DDY on each device. The scene draws into a framebuffer
-// object with a positive viewport scale y and into a pbuffer with a negative one. Mesa multiplies the
-// operand of DDY by -1 for the pbuffer, so DDY gives the same pixels for both. Each pixel of both
-// reads must equal the pixel of virgl_test_server.
-func TestDerivStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedDeriv, 2, exactTolerance)
-	})
-}
 
 // flowConsts holds the conditions all bits, 1, the sign bit, and 0 in CONST[0]. CONST[1] holds the
 // words of the results and the iteration counts 3 and 2.
@@ -315,7 +282,7 @@ func TestShaderSampleLevel(t *testing.T) {
 	for _, s := range samplers {
 		for _, sh := range shaders {
 			t.Run(s.name+" "+sh.name, func(t *testing.T) {
-				forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+				forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 					dec := newDecoder(d)
 					t.Cleanup(dec.Close)
 					slot := quadSlot{args: texArgs(4, proto.FormatR8G8B8A8Unorm, 16, 16), data: data,

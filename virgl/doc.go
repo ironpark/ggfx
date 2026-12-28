@@ -12,7 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-// Package virgl decodes the virgl commands that Mesa sends to a server, and draws them with Direct3D 11.
+// Package virgl decodes the virgl commands that Mesa sends to a server, and draws them with Direct3D 11 on
+// Windows and with Metal on macOS.
 //
 // # Use
 //
@@ -22,14 +23,16 @@
 // first guest context. [Decoder.NewSibling] returns a decoder for each further context. The package vtest
 // serves a decoder over the vtest protocol of Mesa, for test programs.
 //
-// The device needs Windows. On another system the package builds, but NewDeviceDecoder gives an error.
+// The device is Direct3D 11 on Windows and Metal on macOS (macOS 14 and later). On another system the
+// package builds, but NewDeviceDecoder gives an error.
 //
 // # Confinement
 //
 // A guest chooses the commands, the shaders, and the data. The decoder verifies each command, limits the
 // memory and the objects of a guest, and translates each shader. But the translated shaders still go through
-// the HLSL compiler, and the compiled shaders and the draws go to the GPU driver of the host. A guest can
-// attack a defect in them. So a program that serves a guest it does not trust must confine the decoder:
+// the shader compiler of the system, and the compiled shaders and the draws go to the GPU driver of the
+// host. A guest can attack a defect in them. So a program that serves a guest it does not trust must confine
+// the decoder. On Windows, where the compiler is the HLSL compiler:
 //
 //   - Run the decoder in a process of its own, with a restricted token and only the handles that it needs.
 //   - Set the option Compile, and run the compiler in one more process, with fewer rights, a time limit, and
@@ -37,6 +40,25 @@
 //     process of the decoder.
 //   - End the process when a method panics or [Decoder.DeviceLost] returns an error. A program that opens a
 //     new device after each loss lets a guest reset the GPU of the host again and again.
+//
+// The package does none of these steps itself.
+//
+// # Confinement on macOS
+//
+// The threat model of macOS differs, and the option Compile does not exist there. Metal compiles the MSL
+// text of a shader in the system service MTLCompilerService, a process that the device reaches over XPC.
+// The service isolates a crash only: a compiler that crashes ends the service and not the decoder. It
+// sets no limit on the time or on the memory of a compile. It also does not cover the link of a pipeline
+// state, which runs for the process of the decoder and can hang there. The package cannot end such a
+// call. So a program that serves a guest it does not trust must run the decoder in a process of its own,
+// under a supervisor process that takes these steps:
+//
+//   - A watchdog: end the decoder process when one of its calls takes longer than a time limit.
+//   - A limit on the memory of the decoder process, and a limit on the number of its restarts. Without the
+//     second limit, a guest makes the host compile and link again and again.
+//   - A sandbox for the decoder process, and a check that the XPC service of the compiler runs under the
+//     sandbox that the program expects.
+//   - As on Windows, end the process when a method panics or [Decoder.DeviceLost] returns an error.
 //
 // The package does none of these steps itself.
 //
@@ -73,4 +95,23 @@
 //     or 512 new pipelines.
 //
 // The file cmd/virgl-vtest/gate/README.md describes each limit and names its place in the code.
+//
+// # Limits of the Metal device
+//
+// The Metal device of macOS differs from the Direct3D 11 device in these parts:
+//
+//   - The options WARP and Compile. macOS has no software adapter, and Metal compiles its shaders itself.
+//     NewDeviceDecoder with WARP set, or with a Compile function, gives an error that wraps
+//     errors.ErrUnsupported. [CompileStage] compiles HLSL and is for Windows only: on macOS its error wraps
+//     errors.ErrUnsupported too.
+//   - The border color of a sampler with the wrap clamp to border. Metal has three colors: (0, 0, 0, 0),
+//     (0, 0, 0, 1), and (1, 1, 1, 1). A draw with another border color gives an error. A guest reaches this
+//     limit with GL_EXT_texture_border_clamp or GL_OES_texture_border_clamp, which the capability set gives.
+//     A sampler without that wrap in s and t has no use for its border color, and each color is accepted.
+//   - The LOD bias of a sampler. A texture has one level, so a bias changes only the choice between the min
+//     filter and the mag filter. With two equal filters the bias has no effect. With two different filters
+//     a bias other than 0 gives an error.
+//   - A draw that reads a vertex or an instance past the end of a vertex buffer, for example an indexed
+//     draw with an index that names such a vertex. Direct3D 11 reads 0 there. Metal does not promise a
+//     value, so the decoder reads the indexes of the draw and refuses it.
 package virgl

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -20,14 +22,14 @@ import (
 	"math"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
 // TestDrawVertex65535 draws a quad whose first corner is the vertex 65535, the largest 2-byte index, on each
 // device. Direct3D 11 takes the 2-byte index 65535 as the end of a primitive, in a list too, so the draw
 // lost the corner and moved each index after it to another triangle. OpenGL ES 2.0 has no such index.
 func TestDrawVertex65535(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 		for _, bias := range []int32{0, -1} {
 			dec := newDecoder(d)
 			t.Cleanup(dec.Close)

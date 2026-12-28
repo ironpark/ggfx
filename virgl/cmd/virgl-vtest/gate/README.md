@@ -33,6 +33,10 @@ The host needs a Windows session with a Direct3D 11 GPU driver, a network, and a
 | A free loopback port, 7200 by default | The server listens on `127.0.0.1` at this port. |
 | Git Bash and a Go toolchain | The script runs under Bash and builds `virgl-vtest` and `comparepix`. |
 
+## macOS
+
+`virgl-vtest` also runs on macOS 14 and later, where each connection draws on a Metal device. The gate script itself is a Windows script, so start the server by hand there: `go run ./cmd/virgl-vtest` in `virgl`. macOS has no software adapter, so the flag `-warp` and the variable `GGFX_GATE_WARP` are for Windows only, and the server ends with an error for `-warp`. The limits of the Metal device are in the package comment of `virgl`. The tests of `virgl` replay the recorded streams on the Metal device.
+
 ## Variables
 
 The gate reads four variables. Only `RUNGV` is required.

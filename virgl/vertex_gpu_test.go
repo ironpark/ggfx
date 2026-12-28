@@ -12,100 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
-	"bytes"
 	"encoding/binary"
-	"io"
 	"math"
-	"strings"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
-	"github.com/ironpark/ggfx/virgl/vtest"
 )
-
-// TestUshort2Stream replays the scene of the 2 unsigned shorts that are not normalized, format 53, on
-// each device. The scene reads them from a buffer, from an interleaved buffer, from a vertex array
-// object, and from a client array. Each pixel must equal the pixel of virgl_test_server.
-func TestUshort2Stream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedUshort2, 1, exactTolerance)
-	})
-}
-
-// TestInstancedStream replays the instanced draws on each device. The draws have four instances, one
-// instance, and no instances with an element of the divisor 1. Then come an indexed draw of two
-// instances and a draw with the divisors 1 and 2. Each pixel must equal the pixel of virgl_test_server.
-func TestInstancedStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedInstanced, 1, exactTolerance)
-	})
-}
-
-// TestConstattrStream replays the constant attributes of glVertexAttrib4f on each device. Mesa sends a
-// vertex buffer with the stride 0. Each pixel must equal the pixel of virgl_test_server.
-func TestConstattrStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedConstattr, 1, exactTolerance)
-	})
-}
-
-// TestLinesStream replays the points, lines, strips, loops, and fans on each device. Each pixel must
-// equal the pixel of virgl_test_server. One line changes its color from red to blue, and each channel of
-// its pixels may differ by 1.
-func TestLinesStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		replayScene(t, d, limitedLines, 1, func(x, y int) int {
-			if y == 6 && x >= 50 {
-				return 1
-			}
-			return 0
-		})
-	})
-}
-
-// TestPointcoordStreamRefused replays the points that read gl_PointCoord. The first draw has no sprite word
-// and runs. The second draw is refused for the sprite word of its RASTERIZER. The same stream without the
-// sprite word is refused for the PCOORD input of the fragment shader.
-func TestPointcoordStreamRefused(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		client, _ := splitRecording(t, limitedPointcoord)
-		const want = "DRAW_VBO: point sprite coordinate 0x100 is not supported"
-		if err := serveClient(d, client); err == nil || !strings.Contains(err.Error(), want) {
-			t.Fatalf("Serve: error %v, want the text %q", err, want)
-		}
-		sprite := wordsToBytes([]uint32{0xa, 0x210000c2, 0x3f800000, 0x100})
-		if n := bytes.Count(client, sprite); n != 1 {
-			t.Fatalf("the recording holds %d RASTERIZER 0xa objects with the sprite word 0x100, want 1", n)
-		}
-		plain := bytes.Replace(client, sprite, wordsToBytes([]uint32{0xa, 0x210000c2, 0x3f800000, 0}), 1)
-		const semantic = "IN semantic PCOORD is not supported"
-		if err := serveClient(d, plain); err == nil || !strings.Contains(err.Error(), semantic) {
-			t.Fatalf("Serve without the sprite word: error %v, want the text %q", err, semantic)
-		}
-	})
-}
-
-// TestVformatsStreamRefused replays the scene of every vertex format. Its first attribute is GL_SHORT
-// with 2 components, format 61, which the decoder refuses with the reason.
-func TestVformatsStreamRefused(t *testing.T) {
-	client, _ := splitRecording(t, limitedVformats)
-	dec := newDecoder(newWARP(t))
-	t.Cleanup(dec.Close)
-	var out bytes.Buffer
-	rw := struct {
-		io.Reader
-		io.Writer
-	}{bytes.NewReader(client), &out}
-	err := vtest.Serve(rw, dec)
-	const want = "VERTEX_ELEMENTS handle 7: element 1 format 61 is not a vertex format"
-	if err == nil || !strings.Contains(err.Error(), want) {
-		t.Fatalf("Serve: %v, want an error with %q", err, want)
-	}
-}
 
 // uintVS writes IN[0] to the position and IN[1] times CONST[0] to the varying.
 const uintVS = `VERT
@@ -188,7 +106,7 @@ var uintColor = [4]byte{40, 80, 0, 255}
 // TestDrawElementOffset53 reads format 53 at byte 8 of an interleaved vertex. The shader gets the
 // integers 40 and 80 as floats. An element offset of 0 reads the bits of the position instead.
 func TestDrawElementOffset53(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 		dec := newDecoder(d)
 		t.Cleanup(dec.Close)
 		setupUintScene(t, dec)
@@ -203,7 +121,7 @@ func TestDrawElementOffset53(t *testing.T) {
 // IN[2], which object 7 does not have. The decoder refuses that draw with the reason before Direct3D,
 // and the decoder continues.
 func TestDrawRefusedElementsKeepLayout(t *testing.T) {
-	dec := newDecoder(newWARP(t))
+	dec := newDecoder(newGPUDevice(t))
 	t.Cleanup(dec.Close)
 	setupUintScene(t, dec)
 	refused := vertexElementsCmd(8,

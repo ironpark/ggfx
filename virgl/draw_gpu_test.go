@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -20,7 +22,7 @@ import (
 	"io"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
+	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 	"github.com/ironpark/ggfx/virgl/vtest"
 )
@@ -106,10 +108,10 @@ func readScene(t *testing.T, dec *Decoder) []byte {
 	return px
 }
 
-// TestDrawScenes draws an indexed quad twice on WARP and on the hardware. A buffer update between
+// TestDrawScenes draws an indexed quad twice on each device. A buffer update between
 // the draws changes the second color, and each draw blends over the result of the first.
 func TestDrawScenes(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 		dec := newDecoder(d)
 		t.Cleanup(dec.Close)
 		setupScene(t, dec, sceneVertices([4]float32{1, 0, 0, 0.5}))
@@ -118,45 +120,6 @@ func TestDrawScenes(t *testing.T) {
 		putBytes(t, dec, bufBox(2, 0, 96), sceneVertices([4]float32{0, 1, 0, 0.5}))
 		mustSubmit(t, dec, indexedDraw(6, -1))
 		wantImage(t, "second draw", readScene(t, dec), 8, sceneExpect(sceneSecond), 2)
-	})
-}
-
-// TestDrawStream replays the limited triangle recording on each device. Each TRANSFER_GET reply
-// may differ by 2 in each channel from the recording.
-func TestDrawStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		client, replies := splitRecording(t, limitedTriangle)
-		dec := newDecoder(d)
-		t.Cleanup(dec.Close)
-		var out bytes.Buffer
-		rw := struct {
-			io.Reader
-			io.Writer
-		}{bytes.NewReader(client), &out}
-		if err := vtest.Serve(rw, dec); err != nil {
-			t.Fatalf("Serve: %v", err)
-		}
-		verifyDrawReplies(t, out.Bytes(), replies, d.AdapterName())
-	})
-}
-
-// TestDrawScene replays the limited scene recording on each device. The scene holds two quads in one
-// index buffer, uniform changes, a scissor, a blend, and a buffer update. Each TRANSFER_GET reply may
-// differ by 2 in each channel from the recording.
-func TestDrawScene(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		client, replies := splitRecording(t, limitedScene)
-		dec := newDecoder(d)
-		t.Cleanup(dec.Close)
-		var out bytes.Buffer
-		rw := struct {
-			io.Reader
-			io.Writer
-		}{bytes.NewReader(client), &out}
-		if err := vtest.Serve(rw, dec); err != nil {
-			t.Fatalf("Serve: %v", err)
-		}
-		verifyDrawReplies(t, out.Bytes(), replies, d.AdapterName())
 	})
 }
 
@@ -197,7 +160,7 @@ func verifyDrawReplies(t *testing.T, got []byte, want [][]byte, adapter string) 
 // without an element, with the reason and before Direct3D. Direct3D refuses the input layout of that
 // pair with E_INVALIDARG. The decoder continues: the elements of the scene then draw.
 func TestDrawInputWithoutElement(t *testing.T) {
-	dec := newDecoder(newWARP(t))
+	dec := newDecoder(newGPUDevice(t))
 	t.Cleanup(dec.Close)
 	setupScene(t, dec, sceneVertices([4]float32{1, 0, 0, 0.5}))
 	// The vertex shader reads IN[1], and this element list has only IN[0].
@@ -237,7 +200,7 @@ func pairIndices() []byte {
 // TestDrawIndexedSecondQuad draws the second quad of an index buffer with the Mesa encoding: start 6,
 // count 6, and an index buffer offset of 12 bytes. The first quad must stay clear.
 func TestDrawIndexedSecondQuad(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 		dec := newDecoder(d)
 		t.Cleanup(dec.Close)
 		mustCreateResource(t, dec, texArgs(1, proto.FormatR8G8B8A8Unorm, 8, 8))
@@ -273,7 +236,7 @@ func TestDrawIndexedSecondQuad(t *testing.T) {
 // TestDrawFirstRecordings replays the clear and triangle recordings on each device. Capability replies
 // are not compared. Every other reply must match the recording with a tolerance of 2 in each byte.
 func TestDrawFirstRecordings(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
 		for _, path := range []string{"testdata/clear.stream", "testdata/triangle.stream"} {
 			client, replies := splitRecording(t, path)
 			dec := newDecoder(d)

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -23,8 +25,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
+	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 	"github.com/ironpark/ggfx/virgl/proto"
 )
 
@@ -67,33 +69,18 @@ var fullScreen = [][2]float32{{-1, -1}, {3, -1}, {-1, 3}}
 // upperHalf is a triangle that covers every point with y from 0 to 1 and x from -1 to 1.
 var upperHalf = [][2]float32{{-1, 0}, {3, 0}, {-1, 2}}
 
-// newWARP returns a WARP device that the test closes.
-func newWARP(t *testing.T) *d3d11.Device3D {
+// translateFor translates the pair of vs and fs to the shader language of d.
+func translateFor(t *testing.T, d gpu3d.Device, vs, fs *tgsi.Shader) shaderPair {
 	t.Helper()
-	d, err := d3d11.NewDevice3D(d3d11.Device3DOptions{WARP: true})
+	pair, err := translatePairFor(d.ShaderLanguage(), vs, fs, nil, nil, nil)
 	if err != nil {
-		t.Fatalf("WARP device: %v", err)
+		t.Fatal(err)
 	}
-	t.Cleanup(d.Close)
-	return d
-}
-
-// forEachShaderDevice runs fn on a WARP device, and on the hardware device when it exists.
-func forEachShaderDevice(t *testing.T, fn func(t *testing.T, d *d3d11.Device3D)) {
-	t.Helper()
-	t.Run("WARP", func(t *testing.T) { fn(t, newWARP(t)) })
-	t.Run("hardware", func(t *testing.T) {
-		d, err := d3d11.NewDevice3D(d3d11.Device3DOptions{WARP: false})
-		if err != nil {
-			t.Skipf("no hardware device: %v", err)
-		}
-		t.Cleanup(d.Close)
-		fn(t, d)
-	})
+	return pair
 }
 
 // newTarget creates a size x size RGBA8 render target and clears it to c.
-func newTarget(t *testing.T, d *d3d11.Device3D, size int, c [4]float32) gpu3d.Texture {
+func newTarget(t *testing.T, d gpu3d.Device, size int, c [4]float32) gpu3d.Texture {
 	t.Helper()
 	tex, err := d.NewTexture(gpu3d.TextureDesc{
 		Width: size, Height: size, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageRenderTarget,
@@ -109,7 +96,7 @@ func newTarget(t *testing.T, d *d3d11.Device3D, size int, c [4]float32) gpu3d.Te
 }
 
 // newBuffer creates a buffer of the usage that holds data.
-func newBuffer(t *testing.T, d *d3d11.Device3D, data []byte, use gpu3d.Usage) gpu3d.Buffer {
+func newBuffer(t *testing.T, d gpu3d.Device, data []byte, use gpu3d.Usage) gpu3d.Buffer {
 	t.Helper()
 	b, err := d.NewBuffer(gpu3d.BufferDesc{Size: len(data), Usage: use})
 	if err != nil {
@@ -122,8 +109,9 @@ func newBuffer(t *testing.T, d *d3d11.Device3D, data []byte, use gpu3d.Usage) gp
 	return b
 }
 
-// newPipeline compiles the translated pair with the attributes and the state of the test.
-func newPipeline(t *testing.T, d *d3d11.Device3D, pair shaderPair, attrs []gpu3d.Attribute, cull uint8, ccw bool) gpu3d.Pipeline {
+// newPipeline compiles the translated pair with the attributes and the state of the test. The pipeline draws
+// into a target of newTarget, without a depth target.
+func newPipeline(t *testing.T, d gpu3d.Device, pair shaderPair, attrs []gpu3d.Attribute, cull uint8, ccw bool) gpu3d.Pipeline {
 	t.Helper()
 	p, err := d.NewPipeline(gpu3d.PipelineDesc{
 		VertexSource:   pair.vertexSource,
@@ -134,6 +122,7 @@ func newPipeline(t *testing.T, d *d3d11.Device3D, pair shaderPair, attrs []gpu3d
 		Blend:          gpu3d.Blend{WriteMask: 15},
 		CullFace:       cull,
 		FrontCCW:       ccw,
+		TargetFormat:   gpu3d.FormatRGBA8,
 	})
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
@@ -143,7 +132,7 @@ func newPipeline(t *testing.T, d *d3d11.Device3D, pair shaderPair, attrs []gpu3d
 }
 
 // drawFull draws count vertices of vbs into the size x size target, with the constants.
-func drawFull(t *testing.T, d *d3d11.Device3D, target gpu3d.Texture, size int, pipe gpu3d.Pipeline,
+func drawFull(t *testing.T, d gpu3d.Device, target gpu3d.Texture, size int, pipe gpu3d.Pipeline,
 	vbs []gpu3d.VertexBuffer, vs, fs []byte, count int) {
 	t.Helper()
 	err := d.Draw(gpu3d.DrawCall{
@@ -310,7 +299,7 @@ func triangleReference(t *testing.T) map[[2]int][4]byte {
 }
 
 // renderTriangle draws the recorded triangle into a 64 x 64 target and returns its texels.
-func renderTriangle(t *testing.T, d *d3d11.Device3D, pair shaderPair, vertices []byte, flip float32, frontCCW bool) []byte {
+func renderTriangle(t *testing.T, d gpu3d.Device, pair shaderPair, vertices []byte, flip float32, frontCCW bool) []byte {
 	t.Helper()
 	target := newTarget(t, d, shaderSize, recordedClear)
 	pipe := newPipeline(t, d, pair, []gpu3d.Attribute{
@@ -335,11 +324,8 @@ func TestDrawVaryings(t *testing.T) {
 		colors[i] = [4]float32{float32(16*i) / 255, float32(255-16*i) / 255, float32(i) / 255, 1}
 	}
 	vs, fs := varyingsPair(n)
-	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
+		pair := translateFor(t, d, mustParseShader(t, vs), mustParseShader(t, fs))
 		target := newTarget(t, d, n, [4]float32{0, 0, 1, 1})
 		vb := newBuffer(t, d, positions(fullScreen), gpu3d.UsageVertex)
 		drawFull(t, d, target, n, newPipeline(t, d, pair, rgAttrs, 0, false),
@@ -353,35 +339,24 @@ func TestDrawVaryings(t *testing.T) {
 // TestShaderPipelines compiles each recorded pair with the attributes of its recording.
 func TestShaderPipelines(t *testing.T) {
 	triVS, triFS, clearVS, clearFS := recordedShaders(t)
-	tri, err := translatePair(triVS, triFS, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	clr, err := translatePair(clearVS, clearFS, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	triAttrs := []gpu3d.Attribute{
 		{Slot: 0, Buffer: 0, Offset: 0, Format: gpu3d.FormatRG32F},
 		{Slot: 1, Buffer: 1, Offset: 0, Format: gpu3d.FormatRGB32F},
 	}
 	clrAttrs := []gpu3d.Attribute{{Slot: 0, Buffer: 0, Offset: 0, Format: gpu3d.FormatRGBA32F}}
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		newPipeline(t, d, tri, triAttrs, 2, false)
-		newPipeline(t, d, clr, clrAttrs, 0, false)
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
+		newPipeline(t, d, translateFor(t, d, triVS, triFS), triAttrs, 2, false)
+		newPipeline(t, d, translateFor(t, d, clearVS, clearFS), clrAttrs, 0, false)
 	})
 }
 
 // TestShaderTriangle draws the recorded triangle with its recorded pair and vertex data.
 func TestShaderTriangle(t *testing.T) {
 	triVS, triFS, _, _ := recordedShaders(t)
-	pair, err := translatePair(triVS, triFS, nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	vertices := recordedVertexData(t, limitedTriangle)
 	ref := triangleReference(t)
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
+	forEachGPUDevice(t, func(t *testing.T, d gpu3d.Device) {
+		pair := translateFor(t, d, triVS, triFS)
 		px := renderTriangle(t, d, pair, vertices, -1, false)
 		for at, want := range ref {
 			wantTexel(t, "recorded flip", px, shaderSize, at[0], at[1], want, 2)
@@ -614,7 +589,7 @@ func opcodeFS(body []string) string {
 
 // runOpcodeCase draws one opcode test into a 4 x 4 target and compares every texel with the formula.
 // The vertex flag selects the vertex stage for the opcode. The other stage passes the result on.
-func runOpcodeCase(t *testing.T, d *d3d11.Device3D, c opCase, vertex bool) {
+func runOpcodeCase(t *testing.T, d gpu3d.Device, c opCase, vertex bool) {
 	t.Helper()
 	var vs, fs string
 	var vsVectors, fsVectors [][4]float32
@@ -625,10 +600,7 @@ func runOpcodeCase(t *testing.T, d *d3d11.Device3D, c opCase, vertex bool) {
 		vs, fs = passthroughVS, opcodeFS(c.body)
 		fsVectors = c.consts[:]
 	}
-	pair, err := translatePair(mustParseShader(t, vs), mustParseShader(t, fs), nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
+	pair := translateFor(t, d, mustParseShader(t, vs), mustParseShader(t, fs))
 	if vertex && pair.vertexConstants != 3 || !vertex && pair.fragmentConstants != 3 {
 		t.Fatalf("constant counts %d and %d, want 3 in the stage of the opcode",
 			pair.vertexConstants, pair.fragmentConstants)
@@ -643,9 +615,10 @@ func runOpcodeCase(t *testing.T, d *d3d11.Device3D, c opCase, vertex bool) {
 	wantImage(t, c.name, readPixels(t, target, 4), 4, func(x, y int) [4]byte { return want }, 2)
 }
 
-// TestShaderOpcodes runs each opcode and each special case in the vertex stage and in the fragment stage.
+// TestShaderOpcodes runs each opcode and each special case in the vertex stage and in the fragment stage, on
+// the device of the tests.
 func TestShaderOpcodes(t *testing.T) {
-	d := newWARP(t)
+	d := newGPUDevice(t)
 	for _, c := range opcodeCases {
 		t.Run("vertex "+c.name, func(t *testing.T) { runOpcodeCase(t, d, c, true) })
 		t.Run("fragment "+c.name, func(t *testing.T) { runOpcodeCase(t, d, c, false) })
@@ -654,17 +627,14 @@ func TestShaderOpcodes(t *testing.T) {
 
 // TestShaderConstantsOffset verifies that the last declared constant arrives and that sys follows it.
 func TestShaderConstantsOffset(t *testing.T) {
-	d := newWARP(t)
+	d := newGPUDevice(t)
 	color := [4]float32{0.25, 0.5, 0.75, 1}
 	junkVector := [4]float32{0.9, 0.9, 0.9, 0.9}
 	clearBytes := byteColor(recordedClear)
 	colorBytes := byteColor(color)
 	for _, n := range []int{1, 6, 4095} {
 		t.Run(fmt.Sprintf("constants %d", n), func(t *testing.T) {
-			pair, err := translatePair(mustParseShader(t, lastConstantVS(n)), mustParseShader(t, varyingFS), nil, nil, nil)
-			if err != nil {
-				t.Fatal(err)
-			}
+			pair := translateFor(t, d, mustParseShader(t, lastConstantVS(n)), mustParseShader(t, varyingFS))
 			if pair.vertexConstants != n {
 				t.Fatalf("vertex constants %d, want %d", pair.vertexConstants, n)
 			}
@@ -693,11 +663,8 @@ func TestShaderConstantsOffset(t *testing.T) {
 
 // TestShaderFragCoord verifies that the fragment position has its origin at row 0 of the resource.
 func TestShaderFragCoord(t *testing.T) {
-	pair, err := translatePair(mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS), nil, nil, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	d := newWARP(t)
+	d := newGPUDevice(t)
+	pair := translateFor(t, d, mustParseShader(t, passthroughVS), mustParseShader(t, fragCoordFS))
 	pipe := newPipeline(t, d, pair, rgAttrs, 0, false)
 	vb := newBuffer(t, d, positions(fullScreen), gpu3d.UsageVertex)
 	vbs := []gpu3d.VertexBuffer{{Buffer: vb, Stride: 8, Offset: 0}}

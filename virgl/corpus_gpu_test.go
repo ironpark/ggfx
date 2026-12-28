@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
@@ -147,7 +149,7 @@ func corpusAttributes(vs *tgsi.Shader) []gpu3d.Attribute {
 var lineMarks = regexp.MustCompile(`line \d+: | in ".*"$`)
 
 // TestShaderCorpus translates each shader of the corpus with a partner stage and compiles the pair on
-// WARP. An error of Parse or a reason of writerRefusals is a refusal. The test prints the reason and
+// the device of the tests. An error of Parse or a reason of writerRefusals is a refusal. The test prints the reason and
 // the opcodes of each refused shader. Each other shader must translate and compile, and there must be one.
 // The test skips without the corpus.
 func TestShaderCorpus(t *testing.T) {
@@ -156,7 +158,7 @@ func TestShaderCorpus(t *testing.T) {
 		t.Skipf("set %s to the path of a shader corpus", corpusVariable)
 	}
 	shaders := readCorpus(t, path)
-	d := newWARP(t)
+	d := newGPUDevice(t)
 	compiled := 0
 	reasons := map[string]int{}
 	refuse := func(c corpusShader, err error) {
@@ -171,7 +173,7 @@ func TestShaderCorpus(t *testing.T) {
 			continue
 		}
 		vs, fs := corpusPair(t, s)
-		pair, err := translatePair(vs, fs, nil, nil, nil)
+		pair, err := translatePairFor(d.ShaderLanguage(), vs, fs, nil, nil, nil)
 		if err != nil && isWriterRefusal(err) {
 			refuse(c, err)
 			continue
@@ -187,6 +189,7 @@ func TestShaderCorpus(t *testing.T) {
 			FragmentEntry:  pair.fragmentEntry,
 			Attributes:     corpusAttributes(vs),
 			Blend:          gpu3d.Blend{WriteMask: 15},
+			TargetFormat:   gpu3d.FormatRGBA8,
 		})
 		if err != nil {
 			t.Errorf("%s: the decoder accepts the shader, but the compile fails: %v", c.name, err)

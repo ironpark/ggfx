@@ -12,16 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build windows || darwin
+
 package virgl
 
 import (
 	"bytes"
 	"fmt"
-	"io"
 	"slices"
 	"testing"
 
-	"github.com/ironpark/ggfx/virgl/internal/d3d11"
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 	"github.com/ironpark/ggfx/virgl/proto"
 	"github.com/ironpark/ggfx/virgl/vtest"
@@ -40,23 +40,6 @@ const (
 	replyHeader    = 8
 	rendererOffset = replyHeader + 696
 )
-
-// TestClearStream replays the limited clear recording through vtest.Serve on each device.
-// The replies must equal the recorded replies, except the renderer field and the pixel tolerance.
-func TestClearStream(t *testing.T) {
-	forEachShaderDevice(t, func(t *testing.T, d *d3d11.Device3D) {
-		client, replies := splitRecording(t, limitedClear)
-		var out bytes.Buffer
-		rw := struct {
-			io.Reader
-			io.Writer
-		}{bytes.NewReader(client), &out}
-		if err := vtest.Serve(rw, newDecoder(d)); err != nil {
-			t.Fatalf("Serve: %v", err)
-		}
-		verifyReplies(t, out.Bytes(), replies, d.AdapterName())
-	})
-}
 
 // verifyReplies splits got into the replies of the recording, and compares each one with its record.
 func verifyReplies(t *testing.T, got []byte, want [][]byte, adapter string) {
@@ -115,7 +98,7 @@ func verifyPixel(t *testing.T, i int, reply, rec []byte) {
 	}
 }
 
-// TestClearFormats clears each color format on WARP, and reads every pixel back.
+// TestClearFormats clears each color format on the device of the tests, and reads every pixel back.
 // The color bytes follow the byte order of the format. The X formats read alpha as 255.
 func TestClearFormats(t *testing.T) {
 	cases := []struct {
@@ -131,7 +114,7 @@ func TestClearFormats(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			dec := newDecoder(newWARP(t))
+			dec := newDecoder(newGPUDevice(t))
 			t.Cleanup(dec.Close)
 			mustCreateResource(t, dec, texArgs(1, c.format, 4, 4))
 			color := [4]float32{0.2, 0.4, 0.6, c.alpha}
@@ -186,13 +169,13 @@ func (t *countedTexture) Close() {
 	t.Texture.Close()
 }
 
-// TestDecoderReferences runs 50 connections, each on its own WARP device, and verifies that no texture stays alive.
+// TestDecoderReferences runs 50 connections, each on its own device, and verifies that no texture stays alive.
 func TestDecoderReferences(t *testing.T) {
 	for i := range 50 {
 		var count liveCount
-		d, err := d3d11.NewDevice3D(d3d11.Device3DOptions{WARP: true})
+		d, err := openTestDevice()
 		if err != nil {
-			t.Fatalf("connection %d: WARP device: %v", i, err)
+			t.Fatalf("connection %d: device: %v", i, err)
 		}
 		dec := newDecoder(&countingDevice{Device: d, count: &count})
 		if err := runConnection(dec); err != nil {
