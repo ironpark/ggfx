@@ -97,8 +97,11 @@ func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRele
 	if g.closed.Load() {
 		return nil, ErrClosed
 	}
-	if g.lib == nil || g.lib.fnImageImportDMABuf == 0 {
+	if !g.lib.hasDMABufExternal() {
 		return nil, fmt.Errorf("%w: DMA-BUF external image import is not available in this driver build", ErrUnsupported)
+	}
+	if g.dev == 0 {
+		return nil, ErrClosed
 	}
 	if err := graphicsdriver.ValidateDMABufDesc(desc, g.MaxImageSize()); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
@@ -121,28 +124,17 @@ func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRele
 	}
 
 	id := g.imageIDs.alloc()
-	var token uint64
-	if onRelease != nil {
-		g.extReleaseMu.Lock()
-		g.extReleaseNext++
-		token = g.extReleaseNext
-		if g.extReleases == nil {
-			g.extReleases = make(map[uint64]func())
-		}
-		g.extReleases[token] = onRelease
-		g.extReleaseMu.Unlock()
-	}
+	token := g.registerExternalRelease(onRelease)
 
 	g.errBuf[0] = 0
 	st := g.lib.imageImportDMABuf(g.dev, id, &abiDesc, token, &g.errBuf[0], uintptr(len(g.errBuf)))
 	if st != StatusOK {
 		g.imageIDs.release(id)
-		if token != 0 {
-			g.extReleaseMu.Lock()
-			delete(g.extReleases, token)
-			g.extReleaseMu.Unlock()
-		}
+		g.unregisterExternalRelease(token)
 		return nil, statusToError("image_import_dmabuf", st, g.errBuf[:])
+	}
+	if token == 0 {
+		g.trackUntrackedExternalImage(id)
 	}
 
 	return &Image{
@@ -190,9 +182,9 @@ func (g *Graphics) pollRetiredExternalImages() error {
 		return nil
 	}
 	g.extReleaseMu.Lock()
-	pending := len(g.extReleases)
+	hasPending := len(g.extReleases) > 0 || g.extUntrackedPending
 	g.extReleaseMu.Unlock()
-	if pending == 0 {
+	if !hasPending {
 		return nil
 	}
 
@@ -226,7 +218,7 @@ func (g *Graphics) pollRetiredExternalImages() error {
 		}
 	}
 
-	g.dispatchExternalReleases(callbacks)
+	g.extDispatcher.Dispatch(callbacks)
 	return err
 }
 
@@ -235,6 +227,9 @@ func (g *Graphics) pollRetiredExternalImages() error {
 // not wait for them: Close may run on the render thread, and a callback may call ggfx.
 func (g *Graphics) drainExternalReleases() {
 	g.extReleaseMu.Lock()
+	clear(g.extUntrackedIDs)
+	g.extUntrackedCount.Store(0)
+	g.extUntrackedPending = false
 	if len(g.extReleases) == 0 {
 		g.extReleaseMu.Unlock()
 		return
@@ -251,59 +246,11 @@ func (g *Graphics) drainExternalReleases() {
 	}
 	g.extReleaseMu.Unlock()
 
-	g.dispatchExternalReleases(callbacks)
-}
-
-// dispatchExternalReleases queues release callbacks to run on a dispatcher goroutine,
-// never on the render thread. The render thread polls retirements from inside frame
-// submission and Trim, so a callback that called back into ggfx (for example to import
-// the next decoded buffer) would wait on the render thread from the render thread and
-// deadlock. Callbacks run one at a time, in the order they were queued (which is not
-// retirement order: the native driver hands tokens back unordered).
-func (g *Graphics) dispatchExternalReleases(callbacks []func()) {
-	if len(callbacks) == 0 {
-		return
-	}
-	g.extReleaseMu.Lock()
-	g.extReleaseQueue = append(g.extReleaseQueue, callbacks...)
-	if g.extReleaseIdle != nil {
-		// A dispatcher goroutine is running and will pick these up.
-		g.extReleaseMu.Unlock()
-		return
-	}
-	idle := make(chan struct{})
-	g.extReleaseIdle = idle
-	g.extReleaseMu.Unlock()
-
-	go g.runExternalReleases(idle)
-}
-
-func (g *Graphics) runExternalReleases(idle chan struct{}) {
-	for {
-		g.extReleaseMu.Lock()
-		queue := g.extReleaseQueue
-		g.extReleaseQueue = nil
-		if len(queue) == 0 {
-			g.extReleaseIdle = nil
-			g.extReleaseMu.Unlock()
-			close(idle)
-			return
-		}
-		g.extReleaseMu.Unlock()
-
-		for _, fn := range queue {
-			fn()
-		}
-	}
+	g.extDispatcher.Dispatch(callbacks)
 }
 
 // waitExternalReleases blocks until every release callback queued so far has returned.
-// It must not be called from a release callback.
+// It must not be called from a release callback, or from inside a lock a callback may acquire.
 func (g *Graphics) waitExternalReleases() {
-	g.extReleaseMu.Lock()
-	idle := g.extReleaseIdle
-	g.extReleaseMu.Unlock()
-	if idle != nil {
-		<-idle
-	}
+	g.extDispatcher.Wait()
 }

@@ -189,6 +189,11 @@ const (
 	WindowStateHidden       uint32 = 1 << 2
 )
 
+// IOSurfaceDesc.Flags / D3DTextureDesc.Flags bits.
+const (
+	ExternalImageFlagOpaque uint32 = 1 << 0
+)
+
 // Miscellaneous ABI constants.
 const (
 	DamageFull            uint32 = 0xFFFFFFFF
@@ -198,6 +203,7 @@ const (
 	MaxSrcImages                 = 4
 	DMABufMaxPlanes              = 4
 	DRMFormatModInvalid   uint64 = 0x00ffffffffffffff
+	ExternalMaxFormats           = 8
 )
 
 // Rect mirrors GgfxRect (16 B).
@@ -575,6 +581,52 @@ type VulkanDRMInfo struct {
 	RenderMinor   int64
 }
 
+// MetalExternalInfo mirrors GgfxMetalExternalInfo (56 B, align 4).
+type MetalExternalInfo struct {
+	_                   structs.HostLayout
+	StructSize          uint32
+	Available           uint32
+	SupportsOpaque      uint32
+	SupportsSharedEvent uint32
+	FormatCount         uint32
+	Formats             [ExternalMaxFormats]uint32
+	Reserved            uint32
+}
+
+// IOSurfaceDesc mirrors GgfxIOSurfaceDesc (32 B, align 8).
+type IOSurfaceDesc struct {
+	_                structs.HostLayout
+	StructSize       uint32
+	Flags            uint32
+	Surface          uint64
+	SharedEvent      uint64
+	SharedEventValue uint64
+}
+
+// DX12ExternalInfo mirrors GgfxDX12ExternalInfo (64 B, align 4).
+type DX12ExternalInfo struct {
+	_                     structs.HostLayout
+	StructSize            uint32
+	Available             uint32
+	AdapterLUIDLow        uint32
+	AdapterLUIDHigh       int32
+	SupportsFence         uint32
+	SupportsOpaqueSwizzle uint32
+	FormatCount           uint32
+	Formats               [ExternalMaxFormats]uint32
+	Reserved              uint32
+}
+
+// D3DTextureDesc mirrors GgfxD3DTextureDesc (32 B, align 8).
+type D3DTextureDesc struct {
+	_          structs.HostLayout
+	StructSize uint32
+	Flags      uint32
+	Handle     uint64
+	Fence      uint64
+	FenceValue uint64
+}
+
 // VerticesHost mirrors GgfxVerticesHost (24 B).
 type VerticesHost struct {
 	_        structs.HostLayout
@@ -826,6 +878,26 @@ const (
 
 	_ = uint(unsafe.Sizeof(VulkanDRMInfo{}) - 32)
 	_ = uint(32 - unsafe.Sizeof(VulkanDRMInfo{}))
+
+	_ = uint(unsafe.Sizeof(MetalExternalInfo{}) - 56)
+	_ = uint(56 - unsafe.Sizeof(MetalExternalInfo{}))
+	_ = uint(unsafe.Alignof(MetalExternalInfo{}) - 4)
+	_ = uint(4 - unsafe.Alignof(MetalExternalInfo{}))
+
+	_ = uint(unsafe.Sizeof(IOSurfaceDesc{}) - 32)
+	_ = uint(32 - unsafe.Sizeof(IOSurfaceDesc{}))
+	_ = uint(unsafe.Alignof(IOSurfaceDesc{}) - 8)
+	_ = uint(8 - unsafe.Alignof(IOSurfaceDesc{}))
+
+	_ = uint(unsafe.Sizeof(DX12ExternalInfo{}) - 64)
+	_ = uint(64 - unsafe.Sizeof(DX12ExternalInfo{}))
+	_ = uint(unsafe.Alignof(DX12ExternalInfo{}) - 4)
+	_ = uint(4 - unsafe.Alignof(DX12ExternalInfo{}))
+
+	_ = uint(unsafe.Sizeof(D3DTextureDesc{}) - 32)
+	_ = uint(32 - unsafe.Sizeof(D3DTextureDesc{}))
+	_ = uint(unsafe.Alignof(D3DTextureDesc{}) - 8)
+	_ = uint(8 - unsafe.Alignof(D3DTextureDesc{}))
 
 	_ = uint(unsafe.Sizeof(VerticesHost{}) - 24)
 	_ = uint(24 - unsafe.Sizeof(VerticesHost{}))

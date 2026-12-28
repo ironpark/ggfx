@@ -152,12 +152,16 @@ type library struct {
 	fnSurfaceDCompRemoveUnderlayVisual    uintptr
 	fnSurfaceDCompCommit                  uintptr
 
-	// Optional Linux Vulkan DRM query & DMA-BUF external image import exports (optional; discovered by symbol, the ABI version is unchanged).
-	fnVulkanDRMInfo     uintptr
-	fnImageImportDMABuf uintptr
-	fnImageRetirePoll   uintptr
-	fnSubmitWouldWait   uintptr
-	fnFinishSyncPresent uintptr
+	// Optional external image import & retirement exports (optional; discovered by symbol, the ABI version is unchanged).
+	fnVulkanDRMInfo         uintptr
+	fnImageImportDMABuf     uintptr
+	fnMetalExternalInfo     uintptr
+	fnImageImportIOSurface  uintptr
+	fnDX12ExternalInfo      uintptr
+	fnImageImportD3DTexture uintptr
+	fnImageRetirePoll       uintptr
+	fnSubmitWouldWait       uintptr
+	fnFinishSyncPresent     uintptr
 
 	// fnSurfaceTrySyncPresent is 0 in a library that cannot tell whether a frame has started.
 	fnSurfaceTrySyncPresent uintptr
@@ -472,6 +476,90 @@ func (l *library) imageImportDMABuf(dev uintptr, imageID uint32, desc *DMABufDes
 		errCap,
 	)
 	runtime.KeepAlive(desc)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) hasDMABufExternal() bool {
+	return l != nil && l.fnImageImportDMABuf != 0 && l.fnImageRetirePoll != 0
+}
+
+func (l *library) hasMetalExternal() bool {
+	return l != nil && l.fnMetalExternalInfo != 0 && l.fnImageImportIOSurface != 0 && l.fnImageRetirePoll != 0
+}
+
+func (l *library) hasDX12External() bool {
+	return l != nil && l.fnDX12ExternalInfo != 0 && l.fnImageImportD3DTexture != 0 && l.fnImageRetirePoll != 0
+}
+
+func (l *library) metalExternalInfo(dev uintptr, outInfo *MetalExternalInfo, errBuf *byte, errCap uintptr) int32 {
+	if l.fnMetalExternalInfo == 0 {
+		return StatusErrUnsupported
+	}
+	r := call4(l.fnMetalExternalInfo,
+		dev,
+		uintptr(unsafe.Pointer(outInfo)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outInfo)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) imageImportIOSurface(dev uintptr, imageID uint32, desc *IOSurfaceDesc, releaseToken uint64, outWidth, outHeight *uint32, errBuf *byte, errCap uintptr) int32 {
+	if l.fnImageImportIOSurface == 0 {
+		return StatusErrUnsupported
+	}
+	r := call8(l.fnImageImportIOSurface,
+		dev,
+		uintptr(imageID),
+		uintptr(unsafe.Pointer(desc)),
+		uintptr(releaseToken),
+		uintptr(unsafe.Pointer(outWidth)),
+		uintptr(unsafe.Pointer(outHeight)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(desc)
+	runtime.KeepAlive(outWidth)
+	runtime.KeepAlive(outHeight)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) dx12ExternalInfo(dev uintptr, outInfo *DX12ExternalInfo, errBuf *byte, errCap uintptr) int32 {
+	if l.fnDX12ExternalInfo == 0 {
+		return StatusErrUnsupported
+	}
+	r := call4(l.fnDX12ExternalInfo,
+		dev,
+		uintptr(unsafe.Pointer(outInfo)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outInfo)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) imageImportD3DTexture(dev uintptr, imageID uint32, desc *D3DTextureDesc, releaseToken uint64, outWidth, outHeight *uint32, errBuf *byte, errCap uintptr) int32 {
+	if l.fnImageImportD3DTexture == 0 {
+		return StatusErrUnsupported
+	}
+	r := call8(l.fnImageImportD3DTexture,
+		dev,
+		uintptr(imageID),
+		uintptr(unsafe.Pointer(desc)),
+		uintptr(releaseToken),
+		uintptr(unsafe.Pointer(outWidth)),
+		uintptr(unsafe.Pointer(outHeight)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(desc)
+	runtime.KeepAlive(outWidth)
+	runtime.KeepAlive(outHeight)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
 }
@@ -938,15 +1026,34 @@ func openAndVerifyLibrary(path string) (*library, error) {
 		lib.fnSurfaceDCompRemoveUnderlayVisual = dcRemove
 		lib.fnSurfaceDCompCommit = dcCommit
 	}
+	// Optional external image retirement polling export (shared by DMA-BUF, Metal IOSurface,
+	// and DX12 shared texture imports; resolved independently of DMA-BUF symbol presence so
+	// Metal/DX12 builds without DMA-BUF exports still load ggfx_image_retire_poll).
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_image_retire_poll"); err == nil {
+		lib.fnImageRetirePoll = addr
+	}
 	// Optional Vulkan DRM info & DMA-BUF external image import exports.
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_vulkan_drm_info"); err == nil {
 		lib.fnVulkanDRMInfo = addr
 	}
-	dmabufImport, errDMABufImport := lookupLibrarySymbolFn(h, "ggfx_image_import_dmabuf")
-	dmabufRetire, errDMABufRetire := lookupLibrarySymbolFn(h, "ggfx_image_retire_poll")
-	if errDMABufImport == nil && errDMABufRetire == nil {
-		lib.fnImageImportDMABuf = dmabufImport
-		lib.fnImageRetirePoll = dmabufRetire
+	if lib.fnImageRetirePoll != 0 {
+		if addr, err := lookupLibrarySymbolFn(h, "ggfx_image_import_dmabuf"); err == nil {
+			lib.fnImageImportDMABuf = addr
+		}
+		// Optional macOS Metal IOSurface external image exports (info + import + retire_poll bundle).
+		metalInfo, errMetalInfo := lookupLibrarySymbolFn(h, "ggfx_metal_external_info")
+		metalImport, errMetalImport := lookupLibrarySymbolFn(h, "ggfx_image_import_iosurface")
+		if errMetalInfo == nil && errMetalImport == nil {
+			lib.fnMetalExternalInfo = metalInfo
+			lib.fnImageImportIOSurface = metalImport
+		}
+		// Optional Windows DX12 shared texture external image exports (info + import + retire_poll bundle).
+		dx12Info, errDX12Info := lookupLibrarySymbolFn(h, "ggfx_dx12_external_info")
+		dx12Import, errDX12Import := lookupLibrarySymbolFn(h, "ggfx_image_import_d3d_texture")
+		if errDX12Info == nil && errDX12Import == nil {
+			lib.fnDX12ExternalInfo = dx12Info
+			lib.fnImageImportD3DTexture = dx12Import
+		}
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_submit_would_wait"); err == nil {
 		lib.fnSubmitWouldWait = addr

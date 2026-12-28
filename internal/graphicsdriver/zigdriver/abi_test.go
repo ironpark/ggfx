@@ -35,6 +35,9 @@ func TestABILayout(t *testing.T) {
 	if ImageFlagDepth != (1<<0) || VerticesFlagSharedArena != (1<<0) {
 		t.Fatalf("unexpected command flags: depth=%#x sharedVerts=%#x", ImageFlagDepth, VerticesFlagSharedArena)
 	}
+	if ExternalMaxFormats != 8 || ExternalImageFlagOpaque != (1<<0) {
+		t.Fatalf("unexpected external image constants: maxFormats=%d opaqueFlag=%#x", ExternalMaxFormats, ExternalImageFlagOpaque)
+	}
 
 	type fieldCheck struct {
 		name string
@@ -286,6 +289,45 @@ func TestABILayout(t *testing.T) {
 		{"VulkanDRMInfo.ModifierCount", unsafe.Offsetof(VulkanDRMInfo{}.ModifierCount), 12},
 		{"VulkanDRMInfo.RenderMajor", unsafe.Offsetof(VulkanDRMInfo{}.RenderMajor), 16},
 		{"VulkanDRMInfo.RenderMinor", unsafe.Offsetof(VulkanDRMInfo{}.RenderMinor), 24},
+
+		// macOS Metal IOSurface & Windows Direct3D 12 external image structs (Issue #8)
+		{"sizeof(MetalExternalInfo)", unsafe.Sizeof(MetalExternalInfo{}), 56},
+		{"alignof(MetalExternalInfo)", unsafe.Alignof(MetalExternalInfo{}), 4},
+		{"MetalExternalInfo.StructSize", unsafe.Offsetof(MetalExternalInfo{}.StructSize), 0},
+		{"MetalExternalInfo.Available", unsafe.Offsetof(MetalExternalInfo{}.Available), 4},
+		{"MetalExternalInfo.SupportsOpaque", unsafe.Offsetof(MetalExternalInfo{}.SupportsOpaque), 8},
+		{"MetalExternalInfo.SupportsSharedEvent", unsafe.Offsetof(MetalExternalInfo{}.SupportsSharedEvent), 12},
+		{"MetalExternalInfo.FormatCount", unsafe.Offsetof(MetalExternalInfo{}.FormatCount), 16},
+		{"MetalExternalInfo.Formats", unsafe.Offsetof(MetalExternalInfo{}.Formats), 20},
+		{"MetalExternalInfo.Reserved", unsafe.Offsetof(MetalExternalInfo{}.Reserved), 52},
+
+		{"sizeof(IOSurfaceDesc)", unsafe.Sizeof(IOSurfaceDesc{}), 32},
+		{"alignof(IOSurfaceDesc)", unsafe.Alignof(IOSurfaceDesc{}), 8},
+		{"IOSurfaceDesc.StructSize", unsafe.Offsetof(IOSurfaceDesc{}.StructSize), 0},
+		{"IOSurfaceDesc.Flags", unsafe.Offsetof(IOSurfaceDesc{}.Flags), 4},
+		{"IOSurfaceDesc.Surface", unsafe.Offsetof(IOSurfaceDesc{}.Surface), 8},
+		{"IOSurfaceDesc.SharedEvent", unsafe.Offsetof(IOSurfaceDesc{}.SharedEvent), 16},
+		{"IOSurfaceDesc.SharedEventValue", unsafe.Offsetof(IOSurfaceDesc{}.SharedEventValue), 24},
+
+		{"sizeof(DX12ExternalInfo)", unsafe.Sizeof(DX12ExternalInfo{}), 64},
+		{"alignof(DX12ExternalInfo)", unsafe.Alignof(DX12ExternalInfo{}), 4},
+		{"DX12ExternalInfo.StructSize", unsafe.Offsetof(DX12ExternalInfo{}.StructSize), 0},
+		{"DX12ExternalInfo.Available", unsafe.Offsetof(DX12ExternalInfo{}.Available), 4},
+		{"DX12ExternalInfo.AdapterLUIDLow", unsafe.Offsetof(DX12ExternalInfo{}.AdapterLUIDLow), 8},
+		{"DX12ExternalInfo.AdapterLUIDHigh", unsafe.Offsetof(DX12ExternalInfo{}.AdapterLUIDHigh), 12},
+		{"DX12ExternalInfo.SupportsFence", unsafe.Offsetof(DX12ExternalInfo{}.SupportsFence), 16},
+		{"DX12ExternalInfo.SupportsOpaqueSwizzle", unsafe.Offsetof(DX12ExternalInfo{}.SupportsOpaqueSwizzle), 20},
+		{"DX12ExternalInfo.FormatCount", unsafe.Offsetof(DX12ExternalInfo{}.FormatCount), 24},
+		{"DX12ExternalInfo.Formats", unsafe.Offsetof(DX12ExternalInfo{}.Formats), 28},
+		{"DX12ExternalInfo.Reserved", unsafe.Offsetof(DX12ExternalInfo{}.Reserved), 60},
+
+		{"sizeof(D3DTextureDesc)", unsafe.Sizeof(D3DTextureDesc{}), 32},
+		{"alignof(D3DTextureDesc)", unsafe.Alignof(D3DTextureDesc{}), 8},
+		{"D3DTextureDesc.StructSize", unsafe.Offsetof(D3DTextureDesc{}.StructSize), 0},
+		{"D3DTextureDesc.Flags", unsafe.Offsetof(D3DTextureDesc{}.Flags), 4},
+		{"D3DTextureDesc.Handle", unsafe.Offsetof(D3DTextureDesc{}.Handle), 8},
+		{"D3DTextureDesc.Fence", unsafe.Offsetof(D3DTextureDesc{}.Fence), 16},
+		{"D3DTextureDesc.FenceValue", unsafe.Offsetof(D3DTextureDesc{}.FenceValue), 24},
 
 		// Command records
 		{"sizeof(CmdSetVertices)", unsafe.Sizeof(CmdSetVertices{}), 40},
