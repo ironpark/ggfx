@@ -74,15 +74,20 @@ type vertexBufferBinding struct{ stride, offset, resource uint32 }
 // indexBufferBinding is the index buffer of SET_INDEX_BUFFER. Resource 0 is no index buffer.
 type indexBufferBinding struct{ resource, size, offset uint32 }
 
-// pipelineKey holds the fields of a pipeline descriptor that the cache compares.
+// pipelineKey holds the fields of a pipeline descriptor that the cache compares. A device can build the whole
+// state of a pipeline in NewPipeline, and that state depends on the format of the color target and on whether
+// the draw has a depth target. So both are a part of the key, and each pipeline of such a device counts toward
+// the limits of the decoder.
 type pipelineKey struct {
-	pairKey   // the shaders and the state that their text depends on
-	attrs     [maxAttributeSlots]gpu3d.Attribute
-	attrCount int
-	blend     gpu3d.Blend
-	cull      uint8
-	frontCCW  bool
-	scissor   bool
+	pairKey      // the shaders and the state that their text depends on
+	attrs        [maxAttributeSlots]gpu3d.Attribute
+	attrCount    int
+	blend        gpu3d.Blend
+	cull         uint8
+	frontCCW     bool
+	scissor      bool
+	targetFormat gpu3d.Format // format of the color target, FormatRGBX8 and FormatRGBA8 differ
+	hasDepth     bool         // the draw has a depth target
 }
 
 // pipelineEntry is a cached pipeline with the constant counts of its shaders. The shader text is not kept.
@@ -103,8 +108,9 @@ type drawArgs struct {
 
 // drawState holds the bound objects and the targets of one draw.
 type drawState struct {
-	target gpu3d.Texture
-	bounds image.Rectangle
+	target       gpu3d.Texture
+	targetFormat gpu3d.Format // format of the descriptor of target
+	bounds       image.Rectangle
 	// the depth surface: depthRes is nil without one, and depth is nil for a depth record
 	depth    gpu3d.Texture
 	depthRes *resource
@@ -319,7 +325,8 @@ func (d *Decoder) draw(p drawArgs) error {
 // empty. A line or a point has no face, so no cull face removes it.
 // Each sampler unit of the shaders needs a view and a sampler state in its slot.
 // Vertex buffers and index data are verified before pipelineFor so malformed draws fail without
-// triggering shader translation or compilation.
+// triggering shader translation or compilation. A device that needs it also gets no draw that reads a
+// vertex or an instance past a vertex buffer, see checkVertexBounds.
 func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, []byte, bool, error) {
 	sub := d.ctx.cur()
 	st, err := d.loadDrawState()
@@ -351,6 +358,7 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, []byte, bool, error) {
 	if err != nil {
 		return gpu3d.DrawCall{}, nil, false, err
 	}
+	key.hasDepth = depthTarget != nil
 	if p.topology != gpu3d.TopologyTriangles {
 		key.cull = 0
 	}
@@ -374,6 +382,11 @@ func (d *Decoder) buildDraw(p drawArgs) (gpu3d.DrawCall, []byte, bool, error) {
 	if p.indexed {
 		wideIdx, err = d.drawIndexes(p)
 		if err != nil {
+			return gpu3d.DrawCall{}, nil, false, err
+		}
+	}
+	if d.dev.RequiresVertexBoundsCheck() {
+		if err := d.checkVertexBounds(sub, st.elems, p); err != nil {
 			return gpu3d.DrawCall{}, nil, false, err
 		}
 	}
@@ -414,11 +427,11 @@ func (d *Decoder) loadDrawState() (drawState, error) {
 	if sub.framebuffer.color == 0 {
 		return st, errors.New("virgl: no color surface is set")
 	}
-	tex, bounds, err := d.drawTarget(sub.framebuffer.color)
+	tex, format, bounds, err := d.drawTarget(sub.framebuffer.color)
 	if err != nil {
 		return st, err
 	}
-	st.target, st.bounds = tex, bounds
+	st.target, st.targetFormat, st.bounds = tex, format, bounds
 	if sub.framebuffer.depth != 0 {
 		if st.depth, st.depthRes, err = d.drawDepth(sub.framebuffer.depth, bounds); err != nil {
 			return st, err
@@ -467,13 +480,14 @@ func boundObject[T any](c *subContext, handle uint32, what string) (T, error) {
 	return v, nil
 }
 
-// drawTarget returns the texture and the bounds of the color surface handle.
-func (d *Decoder) drawTarget(handle uint32) (gpu3d.Texture, image.Rectangle, error) {
+// drawTarget returns the texture, the format, and the bounds of the color surface handle. The format is the
+// format of the descriptor of the texture.
+func (d *Decoder) drawTarget(handle uint32) (gpu3d.Texture, gpu3d.Format, image.Rectangle, error) {
 	tex, res, err := d.colorSurface(handle)
 	if err != nil {
-		return nil, image.Rectangle{}, err
+		return nil, gpu3d.FormatUnknown, image.Rectangle{}, err
 	}
-	return tex, image.Rect(0, 0, int(res.args.Width), int(res.args.Height)), nil
+	return tex, res.textureDesc().Format, image.Rect(0, 0, int(res.args.Width), int(res.args.Height)), nil
 }
 
 // checkState returns an error for a state that a draw of the topology does not support. Flat shading
@@ -661,18 +675,19 @@ func floatBytes(v [4]float32) []byte {
 	return b
 }
 
-// pipelineKeyOf returns the cache key of a draw. Each vertex element becomes an attribute with its
-// offset, format, and divisor. The input type of an element that the vertex shader reads is a part of the
-// shader text. An element needs a vertex buffer index that has a binding, and each IN register of the vertex
-// shader needs an element.
+// pipelineKeyOf returns the cache key of a draw, without the depth flag, which buildDraw sets. Each vertex
+// element becomes an attribute with its offset, format, and divisor. The input type of an element that the
+// vertex shader reads is a part of the shader text. An element needs a vertex buffer index that has a binding,
+// and each IN register of the vertex shader needs an element.
 func pipelineKeyOf(sub *subContext, st drawState) (pipelineKey, error) {
 	key := pipelineKey{
-		pairKey:   pairKey{vs: weak.Make(st.vs), fs: weak.Make(st.fs)},
-		blend:     normalizeBlend(st.blend.targets[0]),
-		cull:      st.rs.cullFace,
-		frontCCW:  st.rs.frontCCW,
-		scissor:   st.rs.scissor,
-		attrCount: len(st.elems),
+		pairKey:      pairKey{vs: weak.Make(st.vs), fs: weak.Make(st.fs)},
+		blend:        normalizeBlend(st.blend.targets[0]),
+		cull:         st.rs.cullFace,
+		frontCCW:     st.rs.frontCCW,
+		scissor:      st.rs.scissor,
+		attrCount:    len(st.elems),
+		targetFormat: st.targetFormat,
 	}
 	for i, e := range st.elems {
 		if int(e.buffer) >= len(sub.vertexBuffers) {
@@ -731,6 +746,8 @@ func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 		CullFace:       k.cull,
 		FrontCCW:       k.frontCCW,
 		Scissor:        k.scissor,
+		TargetFormat:   k.targetFormat,
+		HasDepth:       k.hasDepth,
 	}
 }
 

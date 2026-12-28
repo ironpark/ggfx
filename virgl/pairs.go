@@ -79,8 +79,9 @@ func (c *pairCache) prune() {
 }
 
 // pairFor returns the translated pair of key, which names vs and fs. It translates a pair that the family does
-// not hold. One translation can take 25 ms, and it stops the whole family for that time. So one submit has a
-// limit on them. An error is not kept.
+// not hold, to the shader language of the device. A family has one device, so its pairs have one language. One
+// translation can take 25 ms, and it stops the whole family for that time. So one submit has a limit on them.
+// An error is not kept.
 func (d *Decoder) pairFor(key pairKey, vs, fs *tgsi.Shader) (shaderPair, error) {
 	if p, ok := d.fam.pairs.pairs[key]; ok {
 		return p, nil
@@ -89,7 +90,7 @@ func (d *Decoder) pairFor(key pairKey, vs, fs *tgsi.Shader) (shaderPair, error) 
 	if d.submitPairs > maxSubmitPairs {
 		return shaderPair{}, fmt.Errorf("virgl: submit has %d new shader pairs, the limit is %d", d.submitPairs, maxSubmitPairs)
 	}
-	p, err := translatePair(vs, fs, key.inputs[:], key.vsViews[:], key.fsViews[:])
+	p, err := translatePairFor(d.dev.ShaderLanguage(), vs, fs, key.inputs[:], key.vsViews[:], key.fsViews[:])
 	if err != nil {
 		return shaderPair{}, err
 	}

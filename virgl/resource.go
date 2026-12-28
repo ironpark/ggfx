@@ -27,7 +27,7 @@ import (
 // Limits of the resource table. Each value is an inclusive bound.
 const (
 	maxResources    = 65536     // resources of one family
-	maxTotalBytes   = 1 << 30   // bytes that all resources of one family count, see resource.charge
+	maxTotalBytes   = 1 << 30   // bytes that all resources of one family count, see resourceTable.charge
 	maxBufferBytes  = 256 << 20 // largest buffer, in bytes
 	maxTextureSide  = 8192      // largest texture width and height
 	maxTextureBytes = 256 << 20 // largest texture, in bytes
@@ -51,6 +51,10 @@ type resource struct {
 	data []byte       // the bytes of a buffer
 	buf  gpu3d.Buffer // nil before the first use
 	tex  gpu3d.Texture
+
+	// memBytes is the bytes that the record counts against the total of its family. create sets it once, so
+	// unref gives back the same number, also when the estimate of the device changes.
+	memBytes int64
 
 	holders int // decoders of the family that have the resource attached
 }
@@ -86,39 +90,42 @@ func (t *resourceTable) create(a vtest.ResourceArgs) error {
 		return err
 	}
 	r := &resource{args: a, kind: kind}
-	size := r.charge()
-	if t.total+size > maxTotalBytes {
-		return fmt.Errorf("virgl: resource %d: the total would be %d bytes, the limit is %d", a.Handle, t.total+size, maxTotalBytes)
+	r.memBytes = t.charge(r)
+	if t.total+r.memBytes > maxTotalBytes {
+		return fmt.Errorf("virgl: resource %d: the total would be %d bytes, the limit is %d", a.Handle, t.total+r.memBytes, maxTotalBytes)
 	}
+	// The bytes count before the device creates the object, and a failure gives them back.
+	t.total += r.memBytes
 	switch kind {
 	case kindBuffer:
 		r.data = make([]byte, a.Width)
 	case kindTexture:
 		tex, err := t.dev.NewTexture(r.textureDesc())
 		if err != nil {
+			t.total -= r.memBytes
 			return fmt.Errorf("virgl: resource %d: new texture: %w", a.Handle, err)
 		}
 		r.tex = tex
 	case kindDepthTexture:
 		tex, err := t.dev.NewTexture(r.textureDesc())
 		if err != nil {
+			t.total -= r.memBytes
 			return fmt.Errorf("virgl: resource %d: new depth texture: %w", a.Handle, err)
 		}
 		r.tex = tex
 	}
 	t.items[a.Handle] = r
-	t.total += size
 	return nil
 }
 
-// unref removes a resource and closes its GPU objects.
+// unref removes a resource and closes its GPU objects. The family gets back the bytes that create counted.
 func (t *resourceTable) unref(handle uint32) error {
 	r, err := t.lookup(handle)
 	if err != nil {
 		return err
 	}
 	r.closeGPU()
-	t.total -= r.charge()
+	t.total -= r.memBytes
 	delete(t.items, handle)
 	return nil
 }
@@ -316,12 +323,14 @@ func (r *resource) textureDesc() gpu3d.TextureDesc {
 	return d
 }
 
-// charge returns the bytes that the record counts against the total of its family. A texture with a GPU object
-// counts an estimate of its GPU memory, which is at least its linear size. A buffer and a depth record count
-// their linear size.
-func (r *resource) charge() int64 {
+// charge returns the bytes that the record r counts against the total of the family. A texture with a GPU
+// object counts the estimate of the device for its GPU memory, which is at least the estimate of gpu3d and so
+// at least its linear size. A device can store a texel in more bytes than its format has: a depth texel of 4
+// bytes can take 8. A buffer and a depth record count their linear size.
+func (t *resourceTable) charge(r *resource) int64 {
 	if r.kind == kindTexture || r.kind == kindDepthTexture {
-		return int64(r.textureDesc().MemoryBytes())
+		desc := r.textureDesc()
+		return int64(max(t.dev.TextureMemoryBytes(desc), desc.MemoryBytes()))
 	}
 	return sizeOf(r.kind, r.args.Format, r.args.Width, r.args.Height)
 }

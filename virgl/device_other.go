@@ -17,21 +17,10 @@
 package virgl
 
 import (
-	"errors"
-	"fmt"
-
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
-// errNeedsWindows is the error of each call that needs Direct3D 11.
-var errNeedsWindows = fmt.Errorf("Direct3D 11 needs Windows: %w", errors.ErrUnsupported)
-
 // openDevice reports that this system has no Direct3D 11.
 func openDevice(DeviceOptions) (gpu3d.Device, error) {
-	return nil, errNeedsWindows
-}
-
-// compileStage reports that this system has no HLSL compiler.
-func compileStage(_, _, _ string) ([]byte, error) {
 	return nil, errNeedsWindows
 }
