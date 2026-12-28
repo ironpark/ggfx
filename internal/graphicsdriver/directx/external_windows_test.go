@@ -1111,6 +1111,7 @@ func newFakeGraphics12Ext(t *testing.T) (*graphics12, *fake12Ext) {
 	}
 
 	g := &graphics12{
+		graphicsInfra:       &graphicsInfra{},
 		device:              &_ID3D12Device{vtbl: &fake12ExtDevVtbl},
 		commandQueue:        &_ID3D12CommandQueue{vtbl: &fake12ExtQVtbl},
 		drawCommandList:     &_ID3D12GraphicsCommandList{vtbl: &fake12ExtCLVtbl},

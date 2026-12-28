@@ -578,11 +578,13 @@ func TestSubmitWouldWaitRealDriver(t *testing.T) {
 	}
 
 	// The GPU may finish the first frame while the second, empty one is made: try several times,
-	// scaling up upload volume on Vulkan if early attempts finish before SubmitWouldWait polls.
+	// scaling up upload volume on two-slot backends (Vulkan, DX12) if early attempts finish before
+	// SubmitWouldWait polls.
+	twoSlotWait := g.Caps().Backend == BackendVulkan || g.Caps().Backend == BackendDX12
 	waited := false
 	for attempt := range 10 {
 		writes := 3
-		if g.Caps().Backend == BackendVulkan && attempt >= 3 {
+		if twoSlotWait && attempt >= 3 {
 			writes = 6
 		}
 		frame(writes)
@@ -597,8 +599,8 @@ func TestSubmitWouldWaitRealDriver(t *testing.T) {
 			break
 		}
 	}
-	if want := g.Caps().Backend == BackendVulkan; waited != want {
-		t.Errorf("SubmitWouldWait was true with the GPU busy: %v, want %v on backend %v", waited, want, g.Caps().Backend)
+	if waited != twoSlotWait {
+		t.Errorf("SubmitWouldWait was true with the GPU busy: %v, want %v on backend %v", waited, twoSlotWait, g.Caps().Backend)
 	}
 }
 
