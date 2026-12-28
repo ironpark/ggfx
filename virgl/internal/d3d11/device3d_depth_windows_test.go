@@ -26,8 +26,8 @@ import (
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
-// zVertexHLSL places each vertex at the depth of the first vertex constant.
-const zVertexHLSL = `
+// zVertexSource places each vertex at the depth of the first vertex constant.
+const zVertexSource = `
 cbuffer VSConstants : register(b0) {
 	float4 zc;
 };
@@ -76,7 +76,7 @@ func newDepthFixture(t *testing.T, d *Device3D) *depthFixture {
 	t.Helper()
 
 	desc := drawPipelineDesc(biasPixelHLSL)
-	desc.VertexHLSL = zVertexHLSL
+	desc.VertexSource = zVertexSource
 	desc.FrontCCW = true
 	return &depthFixture{
 		d:      d,

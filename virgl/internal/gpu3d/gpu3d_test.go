@@ -108,11 +108,11 @@ func expectError(t *testing.T, err error, field string) {
 // validPipeline returns a pipeline that passes Validate.
 func validPipeline() PipelineDesc {
 	return PipelineDesc{
-		VertexHLSL:    "vs",
-		FragmentHLSL:  "fs",
-		VertexEntry:   "vs_main",
-		FragmentEntry: "fs_main",
-		Attributes:    []Attribute{{Slot: 0, Buffer: 0, Offset: 0, Format: FormatRGB32F}},
+		VertexSource:   "vs",
+		FragmentSource: "fs",
+		VertexEntry:    "vs_main",
+		FragmentEntry:  "fs_main",
+		Attributes:     []Attribute{{Slot: 0, Buffer: 0, Offset: 0, Format: FormatRGB32F}},
 	}
 }
 
@@ -628,15 +628,15 @@ func TestBlendNumbers(t *testing.T) {
 func TestPipelineDescValidate(t *testing.T) {
 	runEditCases(t, validPipeline(), []editCase[PipelineDesc]{
 		{name: "base"},
-		{name: "vertex hlsl one byte", edit: func(p *PipelineDesc) { p.VertexHLSL = "v" }},
-		{name: "vertex hlsl 256 KiB", edit: func(p *PipelineDesc) { p.VertexHLSL = strings.Repeat("v", 262144) }},
-		{name: "vertex hlsl 256 KiB plus one byte", edit: func(p *PipelineDesc) { p.VertexHLSL = strings.Repeat("v", 262145) }, field: "PipelineDesc.VertexHLSL"},
-		{name: "vertex hlsl 1 MiB", edit: func(p *PipelineDesc) { p.VertexHLSL = strings.Repeat("v", 1<<20) }, field: "PipelineDesc.VertexHLSL"},
-		{name: "vertex hlsl empty", edit: func(p *PipelineDesc) { p.VertexHLSL = "" }, field: "PipelineDesc.VertexHLSL"},
-		{name: "fragment hlsl one byte", edit: func(p *PipelineDesc) { p.FragmentHLSL = "f" }},
-		{name: "fragment hlsl 256 KiB", edit: func(p *PipelineDesc) { p.FragmentHLSL = strings.Repeat("f", 262144) }},
-		{name: "fragment hlsl 256 KiB plus one byte", edit: func(p *PipelineDesc) { p.FragmentHLSL = strings.Repeat("f", 262145) }, field: "PipelineDesc.FragmentHLSL"},
-		{name: "fragment hlsl empty", edit: func(p *PipelineDesc) { p.FragmentHLSL = "" }, field: "PipelineDesc.FragmentHLSL"},
+		{name: "vertex hlsl one byte", edit: func(p *PipelineDesc) { p.VertexSource = "v" }},
+		{name: "vertex hlsl 256 KiB", edit: func(p *PipelineDesc) { p.VertexSource = strings.Repeat("v", 262144) }},
+		{name: "vertex hlsl 256 KiB plus one byte", edit: func(p *PipelineDesc) { p.VertexSource = strings.Repeat("v", 262145) }, field: "PipelineDesc.VertexSource"},
+		{name: "vertex hlsl 1 MiB", edit: func(p *PipelineDesc) { p.VertexSource = strings.Repeat("v", 1<<20) }, field: "PipelineDesc.VertexSource"},
+		{name: "vertex hlsl empty", edit: func(p *PipelineDesc) { p.VertexSource = "" }, field: "PipelineDesc.VertexSource"},
+		{name: "fragment hlsl one byte", edit: func(p *PipelineDesc) { p.FragmentSource = "f" }},
+		{name: "fragment hlsl 256 KiB", edit: func(p *PipelineDesc) { p.FragmentSource = strings.Repeat("f", 262144) }},
+		{name: "fragment hlsl 256 KiB plus one byte", edit: func(p *PipelineDesc) { p.FragmentSource = strings.Repeat("f", 262145) }, field: "PipelineDesc.FragmentSource"},
+		{name: "fragment hlsl empty", edit: func(p *PipelineDesc) { p.FragmentSource = "" }, field: "PipelineDesc.FragmentSource"},
 		{name: "vertex entry one byte", edit: func(p *PipelineDesc) { p.VertexEntry = "v" }},
 		{name: "vertex entry empty", edit: func(p *PipelineDesc) { p.VertexEntry = "" }, field: "PipelineDesc.VertexEntry"},
 		{name: "fragment entry one byte", edit: func(p *PipelineDesc) { p.FragmentEntry = "f" }},

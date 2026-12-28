@@ -722,15 +722,15 @@ func normalizeBlend(b gpu3d.Blend) gpu3d.Blend {
 // desc returns the pipeline descriptor of the key, with the translated shaders of pair.
 func (k pipelineKey) desc(pair shaderPair) gpu3d.PipelineDesc {
 	return gpu3d.PipelineDesc{
-		VertexHLSL:    pair.vertexHLSL,
-		FragmentHLSL:  pair.fragmentHLSL,
-		VertexEntry:   pair.vertexEntry,
-		FragmentEntry: pair.fragmentEntry,
-		Attributes:    k.attrs[:k.attrCount],
-		Blend:         k.blend,
-		CullFace:      k.cull,
-		FrontCCW:      k.frontCCW,
-		Scissor:       k.scissor,
+		VertexSource:   pair.vertexSource,
+		FragmentSource: pair.fragmentSource,
+		VertexEntry:    pair.vertexEntry,
+		FragmentEntry:  pair.fragmentEntry,
+		Attributes:     k.attrs[:k.attrCount],
+		Blend:          k.blend,
+		CullFace:       k.cull,
+		FrontCCW:       k.frontCCW,
+		Scissor:        k.scissor,
 	}
 }
 

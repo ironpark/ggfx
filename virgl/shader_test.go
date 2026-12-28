@@ -231,7 +231,7 @@ func TestShaderRecorded(t *testing.T) {
 		pair shaderPair
 	}{{"triangle", tri}, {"clear", clr}} {
 		for _, want := range []string{"LOC0", "register(b0)", "SV_Position"} {
-			if !strings.Contains(p.pair.vertexHLSL, want) {
+			if !strings.Contains(p.pair.vertexSource, want) {
 				t.Errorf("%s: vertex HLSL lacks %q", p.name, want)
 			}
 		}
@@ -384,7 +384,7 @@ func TestShaderTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Logf("translatePair took %v; HLSL bytes: vertex %d, fragment %d",
-		elapsed, len(pair.vertexHLSL), len(pair.fragmentHLSL))
+		elapsed, len(pair.vertexSource), len(pair.fragmentSource))
 	if elapsed >= 10*time.Second {
 		t.Fatalf("translatePair took %v, want less than 10s", elapsed)
 	}
@@ -432,12 +432,12 @@ float4 fs_main() : SV_Target0
 		t.Fatal(err)
 	}
 	for _, line := range []string{"Texture2D<float4> tex3_ : register(t3);", "SamplerState samp3_ : register(s3);"} {
-		if !strings.Contains(pair.fragmentHLSL, line) {
-			t.Errorf("fragment HLSL lacks %q:\n%s", line, pair.fragmentHLSL)
+		if !strings.Contains(pair.fragmentSource, line) {
+			t.Errorf("fragment HLSL lacks %q:\n%s", line, pair.fragmentSource)
 		}
 	}
-	if strings.Contains(pair.fragmentHLSL, "SamplerHeap") || strings.Contains(pair.vertexHLSL, "SamplerHeap") {
-		t.Errorf("the HLSL keeps a sampler heap:\n%s", pair.fragmentHLSL)
+	if strings.Contains(pair.fragmentSource, "SamplerHeap") || strings.Contains(pair.vertexSource, "SamplerHeap") {
+		t.Errorf("the HLSL keeps a sampler heap:\n%s", pair.fragmentSource)
 	}
 }
 
@@ -482,7 +482,7 @@ func TestShaderKeepsNoSource(t *testing.T) {
 	if len(sources) != 2 {
 		t.Fatalf("%d WGSL texts, want 2", len(sources))
 	}
-	for _, s := range []string{pair.vertexHLSL, pair.fragmentHLSL, pair.vertexEntry, pair.fragmentEntry} {
+	for _, s := range []string{pair.vertexSource, pair.fragmentSource, pair.vertexEntry, pair.fragmentEntry} {
 		p := uintptr(unsafe.Pointer(unsafe.StringData(s)))
 		for _, src := range sources {
 			if first := uintptr(unsafe.Pointer(unsafe.StringData(src))); p >= first && p < first+uintptr(len(src)) {

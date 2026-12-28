@@ -272,10 +272,10 @@ func TestDrawShaderKeyFormats(t *testing.T) {
 		plainDraw(3)))
 	wantCounts(t, dev, 2, 2)
 	fdesc, udesc := dev.descs[0], dev.descs[1]
-	if fdesc.VertexHLSL == udesc.VertexHLSL {
+	if fdesc.VertexSource == udesc.VertexSource {
 		t.Fatal("the vertex shaders of the two formats have one text")
 	}
-	if strings.Contains(fdesc.VertexHLSL, "in1u") || !strings.Contains(udesc.VertexHLSL, "in1u") {
+	if strings.Contains(fdesc.VertexSource, "in1u") || !strings.Contains(udesc.VertexSource, "in1u") {
 		t.Errorf("only the vertex shader of format 53 must read the integers of in1u")
 	}
 	if udesc.Attributes[1].Format != gpu3d.FormatRG16Uint {

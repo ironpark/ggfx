@@ -24,8 +24,8 @@ import (
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
-// instanceVertexHLSL moves the corner of LOC0 by the offset of LOC1 and passes the color of LOC2 on.
-const instanceVertexHLSL = `
+// instanceVertexSource moves the corner of LOC0 by the offset of LOC1 and passes the color of LOC2 on.
+const instanceVertexSource = `
 struct VSIn {
 	float2 pos : LOC0;
 	float2 off : LOC1;
@@ -45,8 +45,8 @@ VSOut main(VSIn i) {
 }
 `
 
-// uintVertexHLSL reads the unsigned integers of LOC1 and writes x, y, and w divided by 255 as the color.
-const uintVertexHLSL = `
+// uintVertexSource reads the unsigned integers of LOC1 and writes x, y, and w divided by 255 as the color.
+const uintVertexSource = `
 struct VSIn {
 	float2 pos : LOC0;
 	uint4 val : LOC1;
@@ -94,15 +94,15 @@ func cellCorners() []float32 {
 	return []float32{-1, 1, -0.5, 1, -1, 0.5, -1, 0.5, -0.5, 1, -0.5, 0.5}
 }
 
-// instancePipeline returns the pipeline of instanceVertexHLSL. Buffer 0 holds the corners, which are
+// instancePipeline returns the pipeline of instanceVertexSource. Buffer 0 holds the corners, which are
 // data of each vertex. Buffer 1 holds the offsets with the divisor offDiv. Buffer 2 holds the colors
 // with the divisor colDiv.
 func instancePipeline(offDiv, colDiv int) gpu3d.PipelineDesc {
 	return gpu3d.PipelineDesc{
-		VertexHLSL:    instanceVertexHLSL,
-		FragmentHLSL:  drawPixelHLSL,
-		VertexEntry:   "main",
-		FragmentEntry: "main",
+		VertexSource:   instanceVertexSource,
+		FragmentSource: drawPixelHLSL,
+		VertexEntry:    "main",
+		FragmentEntry:  "main",
 		Attributes: []gpu3d.Attribute{
 			{Slot: 0, Buffer: 0, Format: gpu3d.FormatRG32F},
 			{Slot: 1, Buffer: 1, Format: gpu3d.FormatRG32F, Divisor: offDiv},
@@ -215,10 +215,10 @@ func TestDevice3DDrawRG16Uint(t *testing.T) {
 	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
 		target := newDrawTarget(t, d, gpu3d.FormatRGBA8)
 		p := mustPipeline(t, d, gpu3d.PipelineDesc{
-			VertexHLSL:    uintVertexHLSL,
-			FragmentHLSL:  drawPixelHLSL,
-			VertexEntry:   "main",
-			FragmentEntry: "main",
+			VertexSource:   uintVertexSource,
+			FragmentSource: drawPixelHLSL,
+			VertexEntry:    "main",
+			FragmentEntry:  "main",
 			Attributes: []gpu3d.Attribute{
 				{Slot: 0, Buffer: 0, Format: gpu3d.FormatRG32F},
 				{Slot: 1, Buffer: 1, Format: gpu3d.FormatRG16Uint},

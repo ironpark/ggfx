@@ -60,7 +60,7 @@ func TestDevice3DCompileOption(t *testing.T) {
 		mustPipeline(t, d, drawPipelineDesc(drawPixelHLSL))
 
 		want := append([]compileCall{
-			{src: drawVertexHLSL, entry: "main", target: "vs_5_0"},
+			{src: drawVertexSource, entry: "main", target: "vs_5_0"},
 			{src: drawPixelHLSL, entry: "main", target: "ps_5_0"},
 		}, builtinStages...)
 		if !slices.Equal(calls, want) {
@@ -192,7 +192,7 @@ func TestDevice3DFailureRecord(t *testing.T) {
 		first := failPipeline(t, d, "the first pipeline of the broken text", drawPipelineDesc(brokenTwoEntryHLSL))
 		second := failPipeline(t, d, "the second pipeline of the broken text", drawPipelineDesc(brokenTwoEntryHLSL))
 		requireCompiles(t, log, brokenTwoEntryHLSL, "main", "ps_5_0", 1)
-		requireCompiles(t, log, drawVertexHLSL, "main", "vs_5_0", 1)
+		requireCompiles(t, log, drawVertexSource, "main", "vs_5_0", 1)
 		if !strings.Contains(first.Error(), "notDeclared") {
 			t.Errorf("the first error %q does not hold the text of the compiler", first)
 		}
@@ -206,7 +206,7 @@ func TestDevice3DFailureRecord(t *testing.T) {
 		requireCompiles(t, log, brokenTwoEntryHLSL, "other", "ps_5_0", 1)
 
 		vertex := drawPipelineDesc(drawPixelHLSL)
-		vertex.VertexHLSL = brokenTwoEntryHLSL
+		vertex.VertexSource = brokenTwoEntryHLSL
 		failPipeline(t, d, "the broken text as a vertex stage", vertex)
 		requireCompiles(t, log, brokenTwoEntryHLSL, "main", "vs_5_0", 1)
 		requireCompiles(t, log, brokenTwoEntryHLSL, "main", "ps_5_0", 1)
@@ -306,7 +306,7 @@ func TestDevice3DFailureRecordUnavailable(t *testing.T) {
 	p := mustPipeline(t, d, drawPipelineDesc(drawPixelHLSL))
 	drawTriangleWith(t, d, "the pipeline after the compiler is back", p, triangleWant(false))
 
-	vertex := compileCall{src: drawVertexHLSL, entry: "main", target: "vs_5_0"}
+	vertex := compileCall{src: drawVertexSource, entry: "main", target: "vs_5_0"}
 	if n := len(slices.DeleteFunc(slices.Clone(calls), func(c compileCall) bool { return c != vertex })); n != 3 {
 		t.Errorf("the vertex text compiled %d times, want 3: the device recorded a failure of the compiler", n)
 	}

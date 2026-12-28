@@ -20,7 +20,7 @@ import (
 	"github.com/ironpark/ggfx/virgl/internal/gpu3d"
 )
 
-// MaxCompileTextBytes is the largest HLSL text of one stage, 256 KiB. A device refuses a pipeline with a
+// MaxCompileTextBytes is the largest shader text of one stage, 256 KiB. A device refuses a pipeline with a
 // longer text before a compile, so the option Compile never gets one.
 const MaxCompileTextBytes = gpu3d.MaxShaderBytes
 

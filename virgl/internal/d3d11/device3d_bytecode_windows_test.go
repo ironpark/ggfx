@@ -115,7 +115,7 @@ func TestDevice3DBytecodeReuse(t *testing.T) {
 		pAll := mustPipeline(t, d, all)
 		pRed := mustPipeline(t, d, red)
 
-		requireCompiles(t, log, drawVertexHLSL, "main", "vs_5_0", 1)
+		requireCompiles(t, log, drawVertexSource, "main", "vs_5_0", 1)
 		requireCompiles(t, log, drawPixelHLSL, "main", "ps_5_0", 1)
 		if n := log.total(); n != 2 {
 			t.Errorf("two pipelines of one shader pair compiled %d stages, want 2", n)
@@ -189,11 +189,11 @@ func TestDevice3DBytecodeKey(t *testing.T) {
 		// One text with one entry point compiles once for each target. Direct3D refuses the bytecode
 		// of a vertex shader for a pixel shader, so the pipeline needs the bytecode of each target.
 		mustPipeline(t, d, gpu3d.PipelineDesc{
-			VertexHLSL:    emptyStageHLSL,
-			FragmentHLSL:  emptyStageHLSL,
-			VertexEntry:   "main",
-			FragmentEntry: "main",
-			Blend:         gpu3d.Blend{WriteMask: 15},
+			VertexSource:   emptyStageHLSL,
+			FragmentSource: emptyStageHLSL,
+			VertexEntry:    "main",
+			FragmentEntry:  "main",
+			Blend:          gpu3d.Blend{WriteMask: 15},
 		})
 		requireCompiles(t, log, emptyStageHLSL, "main", "vs_5_0", 1)
 		requireCompiles(t, log, emptyStageHLSL, "main", "ps_5_0", 1)
@@ -397,7 +397,7 @@ func TestDevice3DBytecodeFailedCompile(t *testing.T) {
 			}
 		}
 		requireCompiles(t, log, broken, "main", "ps_5_0", 1)
-		requireCompiles(t, log, drawVertexHLSL, "main", "vs_5_0", 1)
+		requireCompiles(t, log, drawVertexSource, "main", "vs_5_0", 1)
 		if n := d.bytecode.order.Len(); n != 1 {
 			t.Errorf("the bytecode cache holds %d stages, want only the vertex stage", n)
 		}

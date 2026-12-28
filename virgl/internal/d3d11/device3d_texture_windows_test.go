@@ -76,8 +76,8 @@ float4 main(PSIn i) : SV_Target {
 }
 `
 
-// sampleVertexHLSL reads texel (0, 0) of texture 0 in the vertex stage and passes it on as the color.
-const sampleVertexHLSL = `
+// sampleVertexSource reads texel (0, 0) of texture 0 in the vertex stage and passes it on as the color.
+const sampleVertexSource = `
 Texture2D<float4> tex0 : register(t0);
 SamplerState samp0 : register(s0);
 
@@ -371,7 +371,7 @@ func TestDevice3DSampleVertexStage(t *testing.T) {
 	tex := newSampled(t, d, gpu3d.FormatRGBA8, p)
 	target := newDrawTarget(t, d, gpu3d.FormatRGBA8)
 	desc := drawPipelineDesc(drawPixelHLSL)
-	desc.VertexHLSL = sampleVertexHLSL
+	desc.VertexSource = sampleVertexSource
 	pipe := mustPipeline(t, d, desc)
 	vb := newVertexBuffer(t, d, quadList([3]float32{0, 0, 0}))
 	c := baseCall(target, pipe, triangleBindings(vb), 6)

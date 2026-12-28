@@ -126,14 +126,14 @@ func newBuffer(t *testing.T, d *d3d11.Device3D, data []byte, use gpu3d.Usage) gp
 func newPipeline(t *testing.T, d *d3d11.Device3D, pair shaderPair, attrs []gpu3d.Attribute, cull uint8, ccw bool) gpu3d.Pipeline {
 	t.Helper()
 	p, err := d.NewPipeline(gpu3d.PipelineDesc{
-		VertexHLSL:    pair.vertexHLSL,
-		FragmentHLSL:  pair.fragmentHLSL,
-		VertexEntry:   pair.vertexEntry,
-		FragmentEntry: pair.fragmentEntry,
-		Attributes:    attrs,
-		Blend:         gpu3d.Blend{WriteMask: 15},
-		CullFace:      cull,
-		FrontCCW:      ccw,
+		VertexSource:   pair.vertexSource,
+		FragmentSource: pair.fragmentSource,
+		VertexEntry:    pair.vertexEntry,
+		FragmentEntry:  pair.fragmentEntry,
+		Attributes:     attrs,
+		Blend:          gpu3d.Blend{WriteMask: 15},
+		CullFace:       cull,
+		FrontCCW:       ccw,
 	})
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)

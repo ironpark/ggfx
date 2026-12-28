@@ -32,7 +32,7 @@ func verifyPairCache(t *testing.T, c *pairCache) {
 	t.Helper()
 	n := 0
 	for _, p := range c.pairs {
-		n += len(p.vertexHLSL) + len(p.fragmentHLSL)
+		n += len(p.vertexSource) + len(p.fragmentSource)
 	}
 	if c.bytes != n || n > maxPairBytes || len(c.pairs) > maxPairs {
 		t.Fatalf("%d pairs count %d bytes and have %d, the limits are %d and %d", len(c.pairs), c.bytes, n, maxPairs, maxPairBytes)
@@ -46,9 +46,9 @@ func TestPairCacheLimits(t *testing.T) {
 	t.Cleanup(func() { nagaTranslate = saved })
 	for _, c := range []struct {
 		name string
-		text int // bytes of the HLSL text of one stage
+		text int // bytes of the shader text of one stage
 		most int // pairs that fit
-	}{{"small texts", 10, maxPairs}, {"largest texts", maxHLSLBytes, maxPairBytes / (2 * maxHLSLBytes)}} {
+	}{{"small texts", 10, maxPairs}, {"largest texts", maxShaderBytes, maxPairBytes / (2 * maxShaderBytes)}} {
 		t.Run(c.name, func(t *testing.T) {
 			hlsl := strings.Repeat("x", c.text)
 			nagaTranslate = func(_ string, _ ir.ShaderStage, entry string) (string, map[string]string, error) {
@@ -176,11 +176,11 @@ func TestPairCachePrunesDeadBeforeClearingLive(t *testing.T) {
 		live[i] = vs
 		k := pairKey{vs: weak.Make(vs), fs: weak.Make(fs)}
 		liveKeys[i] = k
-		cache.add(k, shaderPair{vertexHLSL: "v", fragmentHLSL: "f"})
+		cache.add(k, shaderPair{vertexSource: "v", fragmentSource: "f"})
 	}
 	for range maxPairs - liveCount {
 		vs := mustParseShader(t, drawVS)
-		cache.add(pairKey{vs: weak.Make(vs), fs: weak.Make(fs)}, shaderPair{vertexHLSL: "v", fragmentHLSL: "f"})
+		cache.add(pairKey{vs: weak.Make(vs), fs: weak.Make(fs)}, shaderPair{vertexSource: "v", fragmentSource: "f"})
 	}
 	if len(cache.pairs) != maxPairs {
 		t.Fatalf("filled cache holds %d pairs, want %d", len(cache.pairs), maxPairs)
@@ -193,7 +193,7 @@ func TestPairCachePrunesDeadBeforeClearingLive(t *testing.T) {
 
 	extraVS := mustParseShader(t, drawVS)
 	extraKey := pairKey{vs: weak.Make(extraVS), fs: weak.Make(fs)}
-	cache.add(extraKey, shaderPair{vertexHLSL: "vv", fragmentHLSL: "ff"})
+	cache.add(extraKey, shaderPair{vertexSource: "vv", fragmentSource: "ff"})
 	verifyPairCache(t, cache)
 
 	for i, k := range liveKeys {

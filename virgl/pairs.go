@@ -22,10 +22,10 @@ import (
 )
 
 // Limits of the translated shader pairs. Each value is an inclusive bound. One pair has at most
-// 2 * maxHLSLBytes bytes of text, so each pair fits.
+// 2 * maxShaderBytes bytes of text, so each pair fits.
 const (
 	maxPairs       = maxFamilyPipelines // cached pairs of one family
-	maxPairBytes   = 16 << 20           // bytes of HLSL text of the cached pairs of one family
+	maxPairBytes   = 16 << 20           // bytes of shader text of the cached pairs of one family
 	maxSubmitPairs = 128                // pairs that one submit translates
 )
 
@@ -45,7 +45,7 @@ type pairKey struct {
 // often uses a pair that is translated. A pair of a destroyed shader stays until the cache is emptied.
 type pairCache struct {
 	pairs map[pairKey]shaderPair
-	bytes int // bytes of HLSL text
+	bytes int // bytes of shader text
 }
 
 // newPairCache returns an empty cache.
@@ -56,7 +56,7 @@ func newPairCache() pairCache {
 // add keeps the pair p of a key that the cache does not hold. When the cache is full, it first drops
 // entries whose shaders have been collected, and empties the remaining entries only if p still does not fit.
 func (c *pairCache) add(key pairKey, p shaderPair) {
-	n := len(p.vertexHLSL) + len(p.fragmentHLSL)
+	n := len(p.vertexSource) + len(p.fragmentSource)
 	if len(c.pairs) >= maxPairs || c.bytes+n > maxPairBytes {
 		c.prune()
 	}
@@ -72,7 +72,7 @@ func (c *pairCache) add(key pairKey, p shaderPair) {
 func (c *pairCache) prune() {
 	for k, p := range c.pairs {
 		if k.vs.Value() == nil || k.fs.Value() == nil {
-			c.bytes -= len(p.vertexHLSL) + len(p.fragmentHLSL)
+			c.bytes -= len(p.vertexSource) + len(p.fragmentSource)
 			delete(c.pairs, k)
 		}
 	}

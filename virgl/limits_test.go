@@ -63,7 +63,7 @@ func TestSharedAttributeCount(t *testing.T) {
 		for i := range attrs {
 			attrs[i] = gpu3d.Attribute{Slot: i, Buffer: 0, Offset: 0, Format: gpu3d.FormatRG32F}
 		}
-		desc := gpu3d.PipelineDesc{VertexHLSL: "x", FragmentHLSL: "x", VertexEntry: "vs_main", FragmentEntry: "fs_main", Attributes: attrs}
+		desc := gpu3d.PipelineDesc{VertexSource: "x", FragmentSource: "x", VertexEntry: "vs_main", FragmentEntry: "fs_main", Attributes: attrs}
 		err := createCmd(newContextTable(), proto.ObjectVertexElements, veWords(7, n, proto.FormatR32G32Float))
 		want := n == 16
 		if (desc.Validate() == nil) != want || (err == nil) != want {
@@ -76,14 +76,14 @@ func TestSharedAttributeCount(t *testing.T) {
 func TestSharedHLSLSize(t *testing.T) {
 	saved := nagaTranslate
 	t.Cleanup(func() { nagaTranslate = saved })
-	for _, n := range []int{maxHLSLBytes, maxHLSLBytes + 1} {
+	for _, n := range []int{maxShaderBytes, maxShaderBytes + 1} {
 		text := strings.Repeat("a", n)
-		desc := gpu3d.PipelineDesc{VertexHLSL: text, FragmentHLSL: "x", VertexEntry: "vs_main", FragmentEntry: "fs_main"}
+		desc := gpu3d.PipelineDesc{VertexSource: text, FragmentSource: "x", VertexEntry: "vs_main", FragmentEntry: "fs_main"}
 		nagaTranslate = func(string, ir.ShaderStage, string) (string, map[string]string, error) {
 			return text, map[string]string{"vs_main": "vs_main"}, nil
 		}
 		_, _, err := compileHLSL(validVertexWGSL, ir.StageVertex, "vs_main")
-		want := n == maxHLSLBytes
+		want := n == maxShaderBytes
 		if (desc.Validate() == nil) != want || (err == nil) != want {
 			t.Fatalf("%d bytes of HLSL: gpu3d accepts %t and virgl accepts %t, want %t for both",
 				n, desc.Validate() == nil, err == nil, want)

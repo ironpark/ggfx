@@ -253,13 +253,13 @@ type Blend struct {
 
 // PipelineDesc describes a shader pair and its fixed state.
 type PipelineDesc struct {
-	VertexHLSL, FragmentHLSL   string      // shader source, not empty, at most 256 KiB
-	VertexEntry, FragmentEntry string      // entry point names, 1 to 64 bytes of [A-Za-z0-9_], no leading digit
-	Attributes                 []Attribute // at most 16 attributes with distinct slots
-	Blend                      Blend       // blend state
-	CullFace                   uint8       // 0 none, 1 front, 2 back
-	FrontCCW                   bool        // front faces are counterclockwise
-	Scissor                    bool        // scissor in rows of the target
+	VertexSource, FragmentSource string      // shader source, not empty, at most 256 KiB
+	VertexEntry, FragmentEntry   string      // entry point names, 1 to 64 bytes of [A-Za-z0-9_], no leading digit
+	Attributes                   []Attribute // at most 16 attributes with distinct slots
+	Blend                        Blend       // blend state
+	CullFace                     uint8       // 0 none, 1 front, 2 back
+	FrontCCW                     bool        // front faces are counterclockwise
+	Scissor                      bool        // scissor in rows of the target
 }
 
 // Compare functions of the depth and stencil tests. The numbers are the virgl numbers.
@@ -639,10 +639,10 @@ func (b Blend) Validate() error {
 
 // Validate reports whether p can create a pipeline.
 func (p PipelineDesc) Validate() error {
-	if err := validateShader("PipelineDesc.VertexHLSL", p.VertexHLSL); err != nil {
+	if err := validateShader("PipelineDesc.VertexSource", p.VertexSource); err != nil {
 		return err
 	}
-	if err := validateShader("PipelineDesc.FragmentHLSL", p.FragmentHLSL); err != nil {
+	if err := validateShader("PipelineDesc.FragmentSource", p.FragmentSource); err != nil {
 		return err
 	}
 	if err := validateEntry("PipelineDesc.VertexEntry", p.VertexEntry); err != nil {

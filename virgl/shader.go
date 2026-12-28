@@ -29,15 +29,15 @@ import (
 	"github.com/ironpark/ggfx/virgl/internal/tgsi"
 )
 
-// maxHLSLBytes is the largest HLSL text of one stage. It equals the limit of gpu3d.
-const maxHLSLBytes = 256 << 10
+// maxShaderBytes is the largest shader text of one stage, in each shader language. It equals the limit of gpu3d.
+const maxShaderBytes = 256 << 10
 
 // shaderPair is a translated vertex and fragment shader.
 type shaderPair struct {
-	vertexHLSL, fragmentHLSL   string
-	vertexEntry, fragmentEntry string
-	vertexConstants            int // vectors that the vertex shader declares, without sys
-	fragmentConstants          int // vectors that the fragment shader declares
+	vertexSource, fragmentSource string
+	vertexEntry, fragmentEntry   string
+	vertexConstants              int // vectors that the vertex shader declares, without sys
+	fragmentConstants            int // vectors that the fragment shader declares
 }
 
 // nagaTranslate runs the naga calls of compileHLSL. A test replaces it to force a panic.
@@ -68,8 +68,8 @@ func translatePair(vs, fs *tgsi.Shader, inputs []tgsi.InputType, vsViews, fsView
 		return shaderPair{}, err
 	}
 	return shaderPair{
-		vertexHLSL:        vHLSL,
-		fragmentHLSL:      fHLSL,
+		vertexSource:      vHLSL,
+		fragmentSource:    fHLSL,
 		vertexEntry:       vEntry,
 		fragmentEntry:     fEntry,
 		vertexConstants:   tgsi.ConstCount(vs),
@@ -92,8 +92,8 @@ func compileHLSL(src string, stage ir.ShaderStage, entry string) (text, name str
 	if err != nil {
 		return "", "", fmt.Errorf("virgl: shader: %w", err)
 	}
-	if len(text) > maxHLSLBytes {
-		return "", "", fmt.Errorf("virgl: shader: HLSL text is %d bytes, the limit is %d", len(text), maxHLSLBytes)
+	if len(text) > maxShaderBytes {
+		return "", "", fmt.Errorf("virgl: shader: HLSL text is %d bytes, the limit is %d", len(text), maxShaderBytes)
 	}
 	name = strings.Clone(names[entry]) // naga returns a part of src, and a cache keeps the name
 	if name == "" {

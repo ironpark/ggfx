@@ -43,8 +43,8 @@ var (
 	clearTexel = [4]byte{51, 102, 153, 255}
 )
 
-// drawVertexHLSL reads a 2D position and an RGB color, and passes the color on.
-const drawVertexHLSL = `
+// drawVertexSource reads a 2D position and an RGB color, and passes the color on.
+const drawVertexSource = `
 struct VSIn {
 	float2 pos : LOC0;
 	float3 col : LOC1;
@@ -63,8 +63,8 @@ VSOut main(VSIn i) {
 }
 `
 
-// scaleVertexHLSL multiplies the position by the first vertex constant.
-const scaleVertexHLSL = `
+// scaleVertexSource multiplies the position by the first vertex constant.
+const scaleVertexSource = `
 cbuffer VSConstants : register(b0) {
 	float4 scale;
 };
@@ -190,10 +190,10 @@ func packIndices(idx []uint32, size int) []byte {
 // drawPipelineDesc returns the descriptor of the test layout with the pixel shader ps.
 func drawPipelineDesc(ps string) gpu3d.PipelineDesc {
 	return gpu3d.PipelineDesc{
-		VertexHLSL:    drawVertexHLSL,
-		FragmentHLSL:  ps,
-		VertexEntry:   "main",
-		FragmentEntry: "main",
+		VertexSource:   drawVertexSource,
+		FragmentSource: ps,
+		VertexEntry:    "main",
+		FragmentEntry:  "main",
 		Attributes: []gpu3d.Attribute{
 			{Slot: 0, Buffer: 0, Offset: 0, Format: gpu3d.FormatRG32F},
 			{Slot: 1, Buffer: 1, Offset: 0, Format: gpu3d.FormatRGB32F},
@@ -643,7 +643,7 @@ func TestDevice3DDrawEmpty(t *testing.T) {
 func TestDevice3DDrawConstants(t *testing.T) {
 	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
 		desc := drawPipelineDesc(biasPixelHLSL)
-		desc.VertexHLSL = scaleVertexHLSL
+		desc.VertexSource = scaleVertexSource
 		p := mustPipeline(t, d, desc)
 		vb := newVertexBuffer(t, d, quadList([3]float32{0.25, 0, 0}))
 		target := mustTexture(t, d, gpu3d.TextureDesc{Width: drawSize, Height: drawSize, Format: gpu3d.FormatRGBA8, Usage: gpu3d.UsageRenderTarget})
@@ -984,11 +984,11 @@ func TestDevice3DDrawPipelineErrors(t *testing.T) {
 			name string
 			edit func(p *gpu3d.PipelineDesc)
 		}{
-			{"broken vertex HLSL", func(p *gpu3d.PipelineDesc) { p.VertexHLSL = brokenHLSL }},
-			{"broken fragment HLSL", func(p *gpu3d.PipelineDesc) { p.FragmentHLSL = brokenHLSL }},
+			{"broken vertex HLSL", func(p *gpu3d.PipelineDesc) { p.VertexSource = brokenHLSL }},
+			{"broken fragment HLSL", func(p *gpu3d.PipelineDesc) { p.FragmentSource = brokenHLSL }},
 			{"missing vertex entry", func(p *gpu3d.PipelineDesc) { p.VertexEntry = "missing" }},
 			{"missing fragment entry", func(p *gpu3d.PipelineDesc) { p.FragmentEntry = "missing" }},
-			{"long compiler text", func(p *gpu3d.PipelineDesc) { p.VertexHLSL = manyErrorsHLSL() }},
+			{"long compiler text", func(p *gpu3d.PipelineDesc) { p.VertexSource = manyErrorsHLSL() }},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				desc := base
@@ -1453,7 +1453,7 @@ func TestDevice3DDrawNoAttributes(t *testing.T) {
 	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
 		t.Run("shader with LOC0 input", func(t *testing.T) {
 			desc := gpu3d.PipelineDesc{
-				VertexHLSL: drawVertexHLSL, FragmentHLSL: drawPixelHLSL,
+				VertexSource: drawVertexSource, FragmentSource: drawPixelHLSL,
 				VertexEntry: "main", FragmentEntry: "main",
 				Blend: gpu3d.Blend{WriteMask: 15},
 			}
@@ -1470,7 +1470,7 @@ func TestDevice3DDrawNoAttributes(t *testing.T) {
 
 		t.Run("SV_VertexID draws without vertex buffers", func(t *testing.T) {
 			desc := gpu3d.PipelineDesc{
-				VertexHLSL: vertexIDHLSL, FragmentHLSL: drawPixelHLSL,
+				VertexSource: vertexIDHLSL, FragmentSource: drawPixelHLSL,
 				VertexEntry: "main", FragmentEntry: "main",
 				Blend: gpu3d.Blend{WriteMask: 15},
 			}
@@ -1491,7 +1491,7 @@ func TestDevice3DDrawErrorText(t *testing.T) {
 		desc := drawPipelineDesc(drawPixelHLSL)
 
 		// The compiler text names the source of an error, so it must not name the working directory.
-		desc.VertexHLSL = brokenHLSL
+		desc.VertexSource = brokenHLSL
 		_, err = d.NewPipeline(desc)
 		requireD3D11Error(t, "broken shader", err)
 		if err != nil && strings.Contains(err.Error(), wd) {
@@ -1499,7 +1499,7 @@ func TestDevice3DDrawErrorText(t *testing.T) {
 		}
 
 		// Invalid UTF-8 and control characters in the compiler text do not reach the error.
-		desc.VertexHLSL = "#error bad \xff\xfe and \x01 text\n" + drawVertexHLSL
+		desc.VertexSource = "#error bad \xff\xfe and \x01 text\n" + drawVertexSource
 		_, err = d.NewPipeline(desc)
 		requireD3D11Error(t, "#error", err)
 		if err == nil {
@@ -1808,7 +1808,7 @@ func TestDevice3DDrawBlendFactors(t *testing.T) {
 func TestDevice3DDrawUnbinds(t *testing.T) {
 	forEachResourceDevice(t, func(t *testing.T, d *Device3D, _ Device3DOptions) {
 		desc := drawPipelineDesc(biasPixelHLSL)
-		desc.VertexHLSL = scaleVertexHLSL
+		desc.VertexSource = scaleVertexSource
 		p := mustPipeline(t, d, desc)
 		target := newDrawTarget(t, d, gpu3d.FormatRGBA8)
 		vb := newVertexBuffer(t, d, triangleVertices)
@@ -1874,7 +1874,7 @@ func TestDevice3DDrawInvalidDescriptor(t *testing.T) {
 			want string
 		}{
 			{"cull face 3", func(p *gpu3d.PipelineDesc) { p.CullFace = 3 }, "PipelineDesc.CullFace"},
-			{"empty vertex HLSL", func(p *gpu3d.PipelineDesc) { p.VertexHLSL = "" }, "PipelineDesc.VertexHLSL"},
+			{"empty vertex HLSL", func(p *gpu3d.PipelineDesc) { p.VertexSource = "" }, "PipelineDesc.VertexSource"},
 		} {
 			t.Run(c.name, func(t *testing.T) {
 				desc := drawPipelineDesc(drawPixelHLSL)

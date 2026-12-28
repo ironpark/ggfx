@@ -145,11 +145,11 @@ func (d *Device3D) NewPipeline(desc gpu3d.PipelineDesc) (gpu3d.Pipeline, error) 
 	if desc.Blend.Enable && hasConstantBlendFactor(desc.Blend) {
 		return nil, errors.New("d3d11: constant blend factors are not supported")
 	}
-	vsCode, err := d.stageBytecode(desc.VertexHLSL, desc.VertexEntry, "vs_5_0")
+	vsCode, err := d.stageBytecode(desc.VertexSource, desc.VertexEntry, "vs_5_0")
 	if err != nil {
 		return nil, limitError(fmt.Errorf("d3d11: vertex shader: %w", err))
 	}
-	psCode, err := d.stageBytecode(desc.FragmentHLSL, desc.FragmentEntry, "ps_5_0")
+	psCode, err := d.stageBytecode(desc.FragmentSource, desc.FragmentEntry, "ps_5_0")
 	if err != nil {
 		return nil, limitError(fmt.Errorf("d3d11: fragment shader: %w", err))
 	}

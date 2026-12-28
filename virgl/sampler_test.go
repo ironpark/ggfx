@@ -591,7 +591,7 @@ func TestSamplerDraw(t *testing.T) {
 		t.Fatalf("%d vertex and %d fragment bindings, want 0 and 1", len(call.VSTextures), len(call.FSTextures))
 	}
 	wantBinding(t, call.FSTextures[0], "texture2", linearClampS0)
-	hlsl := dev.descs[0].FragmentHLSL
+	hlsl := dev.descs[0].FragmentSource
 	for _, line := range []string{"Texture2D<float4> tex0_ : register(t0);", "SamplerState samp0_ : register(s0);"} {
 		if !strings.Contains(hlsl, line) {
 			t.Errorf("fragment HLSL lacks %q:\n%s", line, hlsl)
@@ -617,14 +617,14 @@ func TestSamplerDrawVertexStage(t *testing.T) {
 		t.Fatalf("%d vertex and %d fragment bindings, want 1 and 0", len(call.VSTextures), len(call.FSTextures))
 	}
 	wantBinding(t, call.VSTextures[0], "texture2", nearestRepeatS0)
-	if !strings.Contains(dev.descs[0].VertexHLSL, "SamplerState samp0_ : register(s0);") {
-		t.Errorf("vertex HLSL lacks the sampler register:\n%s", dev.descs[0].VertexHLSL)
+	if !strings.Contains(dev.descs[0].VertexSource, "SamplerState samp0_ : register(s0);") {
+		t.Errorf("vertex HLSL lacks the sampler register:\n%s", dev.descs[0].VertexSource)
 	}
 
 	// Another swizzle of the view gives another shader text.
 	mustSubmit(t, dec, flat(samplerViewCmd(12, 8, proto.FormatR8G8B8A8Unorm, 0x724), setViewsCmd(0, 0, 12), plainDraw(3)))
 	wantCounts(t, dev, 2, 2)
-	if dev.descs[1].VertexHLSL == dev.descs[0].VertexHLSL {
+	if dev.descs[1].VertexSource == dev.descs[0].VertexSource {
 		t.Error("the vertex HLSL ignores the swizzle of the view")
 	}
 }

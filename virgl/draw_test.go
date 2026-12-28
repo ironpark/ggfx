@@ -414,9 +414,9 @@ func TestDrawTriangleSubmit(t *testing.T) {
 	wantCounts(t, dev, 1, 1)
 
 	desc := dev.descs[0]
-	if desc.VertexEntry != "vs_main" || desc.FragmentEntry != "fs_main" || desc.VertexHLSL == "" || desc.FragmentHLSL == "" {
+	if desc.VertexEntry != "vs_main" || desc.FragmentEntry != "fs_main" || desc.VertexSource == "" || desc.FragmentSource == "" {
 		t.Fatalf("entries %q and %q, HLSL sizes %d and %d", desc.VertexEntry, desc.FragmentEntry,
-			len(desc.VertexHLSL), len(desc.FragmentHLSL))
+			len(desc.VertexSource), len(desc.FragmentSource))
 	}
 	wantAttrs := []gpu3d.Attribute{
 		{Slot: 0, Buffer: 0, Offset: 0, Format: gpu3d.FormatRG32F},
@@ -474,7 +474,7 @@ func TestDrawBase(t *testing.T) {
 		{Slot: 0, Buffer: 0, Offset: 0, Format: gpu3d.FormatRG32F},
 		{Slot: 1, Buffer: 0, Offset: 8, Format: gpu3d.FormatRGBA32F},
 	}
-	if desc.VertexEntry != "vs_main" || desc.FragmentEntry != "fs_main" || desc.VertexHLSL == "" || desc.FragmentHLSL == "" {
+	if desc.VertexEntry != "vs_main" || desc.FragmentEntry != "fs_main" || desc.VertexSource == "" || desc.FragmentSource == "" {
 		t.Fatalf("entries %q and %q", desc.VertexEntry, desc.FragmentEntry)
 	}
 	if !slices.Equal(desc.Attributes, wantAttrs) {
@@ -1253,7 +1253,7 @@ func TestDrawTranslatesPairOnce(t *testing.T) {
 	}
 	first := dev.descs[0]
 	for i, d := range dev.descs {
-		if d.VertexHLSL != first.VertexHLSL || d.FragmentHLSL != first.FragmentHLSL ||
+		if d.VertexSource != first.VertexSource || d.FragmentSource != first.FragmentSource ||
 			d.VertexEntry != first.VertexEntry || d.FragmentEntry != first.FragmentEntry {
 			t.Fatalf("pipeline %d has another text than the first one", i)
 		}

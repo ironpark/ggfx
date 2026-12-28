@@ -181,12 +181,12 @@ func TestShaderCorpus(t *testing.T) {
 			continue
 		}
 		pipe, err := d.NewPipeline(gpu3d.PipelineDesc{
-			VertexHLSL:    pair.vertexHLSL,
-			FragmentHLSL:  pair.fragmentHLSL,
-			VertexEntry:   pair.vertexEntry,
-			FragmentEntry: pair.fragmentEntry,
-			Attributes:    corpusAttributes(vs),
-			Blend:         gpu3d.Blend{WriteMask: 15},
+			VertexSource:   pair.vertexSource,
+			FragmentSource: pair.fragmentSource,
+			VertexEntry:    pair.vertexEntry,
+			FragmentEntry:  pair.fragmentEntry,
+			Attributes:     corpusAttributes(vs),
+			Blend:          gpu3d.Blend{WriteMask: 15},
 		})
 		if err != nil {
 			t.Errorf("%s: the decoder accepts the shader, but the compile fails: %v", c.name, err)
