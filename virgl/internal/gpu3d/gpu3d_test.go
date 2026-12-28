@@ -671,7 +671,112 @@ func TestPipelineDescValidate(t *testing.T) {
 		{name: "cull face front", edit: func(p *PipelineDesc) { p.CullFace = 1 }},
 		{name: "cull face back", edit: func(p *PipelineDesc) { p.CullFace = 2 }},
 		{name: "cull face above back", edit: func(p *PipelineDesc) { p.CullFace = 3 }, field: "PipelineDesc.CullFace"},
+		{name: "topology triangles", edit: func(p *PipelineDesc) { p.Topology = TopologyTriangles }},
+		{name: "topology lines", edit: func(p *PipelineDesc) { p.Topology = TopologyLines }},
+		{name: "topology points", edit: func(p *PipelineDesc) { p.Topology = TopologyPoints }},
+		{name: "topology above points", edit: func(p *PipelineDesc) { p.Topology = TopologyPoints + 1 }, field: "PipelineDesc.Topology"},
+		{name: "topology below triangles", edit: func(p *PipelineDesc) { p.Topology = -1 }, field: "PipelineDesc.Topology"},
+		{name: "static stride 4", edit: func(p *PipelineDesc) { p.StaticStrides[0] = 4 }},
+		{name: "static stride 2048 of the last buffer", edit: func(p *PipelineDesc) { p.StaticStrides[15] = 2048 }},
+		{name: "static stride of a buffer without an attribute", edit: func(p *PipelineDesc) { p.StaticStrides[7] = 12 }},
+		{name: "static stride 2052", edit: func(p *PipelineDesc) { p.StaticStrides[0] = 2052 }, field: "PipelineDesc.StaticStrides[0]"},
+		{name: "static stride 6", edit: func(p *PipelineDesc) { p.StaticStrides[3] = 6 }, field: "PipelineDesc.StaticStrides[3]"},
+		{name: "static stride 1", edit: func(p *PipelineDesc) { p.StaticStrides[15] = 1 }, field: "PipelineDesc.StaticStrides[15]"},
+		{name: "static stride below 0", edit: func(p *PipelineDesc) { p.StaticStrides[2] = -4 }, field: "PipelineDesc.StaticStrides[2]"},
 	})
+}
+
+// spirvSource returns n bytes that start with the magic number of SPIR-V in little-endian order.
+func spirvSource(n int) string {
+	return "\x03\x02\x23\x07" + strings.Repeat("\x00", n-4)
+}
+
+// TestPipelineDescSPIRVSize tests the limit of a SPIR-V module, which is MaxSPIRVBytes and not the limit of
+// a text. A source is a module when it starts with the magic number in little-endian order, so a text of
+// the same size keeps the limit of a text. An error holds no byte of the source.
+func TestPipelineDescSPIRVSize(t *testing.T) {
+	if MaxSPIRVBytes != 1<<20 || MaxShaderBytes != 256<<10 {
+		t.Fatalf("MaxSPIRVBytes %d and MaxShaderBytes %d, want 1 MiB and 256 KiB", MaxSPIRVBytes, MaxShaderBytes)
+	}
+	bigEndian := "\x07\x23\x02\x03" + strings.Repeat("\x00", MaxShaderBytes)
+	for _, c := range []struct {
+		name   string
+		source string
+		ok     bool
+	}{
+		{"module of 20 bytes", spirvSource(20), true},
+		{"only the magic number", spirvSource(4), true},
+		{"module of 256 KiB plus one word", spirvSource(MaxShaderBytes + 4), true},
+		{"module of 1 MiB", spirvSource(MaxSPIRVBytes), true},
+		{"module of 1 MiB plus one byte", spirvSource(MaxSPIRVBytes + 1), false},
+		{"module of 2 MiB", spirvSource(2 * MaxSPIRVBytes), false},
+		{"text of 256 KiB", strings.Repeat("v", MaxShaderBytes), true},
+		{"text of 256 KiB plus one byte", strings.Repeat("v", MaxShaderBytes+1), false},
+		{"magic number in big-endian order above 256 KiB", bigEndian, false},
+		{"three bytes of the magic number above 256 KiB", "\x03\x02\x23" + strings.Repeat("v", MaxShaderBytes), false},
+	} {
+		for _, stage := range []string{"PipelineDesc.VertexSource", "PipelineDesc.FragmentSource"} {
+			p := validPipeline()
+			if stage == "PipelineDesc.VertexSource" {
+				p.VertexSource = c.source
+			} else {
+				p.FragmentSource = c.source
+			}
+			err := p.Validate()
+			if c.ok {
+				if err != nil {
+					t.Errorf("%s in %s: %v", c.name, stage, err)
+				}
+				continue
+			}
+			expectError(t, err, stage)
+			if err != nil && (len(err.Error()) > 200 || strings.ContainsAny(err.Error(), "\x00\x03\x07")) {
+				t.Errorf("%s in %s: the error holds bytes of the source: %q", c.name, stage, err)
+			}
+		}
+	}
+	p := validPipeline()
+	p.VertexSource = spirvSource(MaxSPIRVBytes + 4)
+	if err, want := p.Validate(), "gpu3d: PipelineDesc.VertexSource has 1048580 bytes, the limit is 1048576"; err == nil || err.Error() != want {
+		t.Errorf("error %v, want %q", err, want)
+	}
+}
+
+// TestIsSPIRV tests that only a source that starts with the four bytes of the magic number is a module.
+func TestIsSPIRV(t *testing.T) {
+	for _, c := range []struct {
+		source string
+		want   bool
+	}{
+		{"\x03\x02\x23\x07", true},
+		{spirvSource(64), true},
+		{"", false},
+		{"\x03\x02\x23", false},
+		{"\x07\x23\x02\x03", false},
+		{" \x03\x02\x23\x07", false},
+		{"#include <metal_stdlib>", false},
+		{"struct VSIn {", false},
+	} {
+		if got := IsSPIRV(c.source); got != c.want {
+			t.Errorf("IsSPIRV(%q) = %t, want %t", c.source, got, c.want)
+		}
+	}
+}
+
+// TestPipelineDescZeroTopologyAndStrides tests that a descriptor that sets no topology and no static stride
+// draws triangles with the stride of each draw, as each descriptor did before the two fields.
+func TestPipelineDescZeroTopologyAndStrides(t *testing.T) {
+	p := validPipeline()
+	if p.Topology != TopologyTriangles || p.StaticStrides != [16]int{} {
+		t.Errorf("topology %d and static strides %v, want triangles and no static stride", p.Topology, p.StaticStrides)
+	}
+	if len(p.StaticStrides) != maxVertexBuffers {
+		t.Errorf("%d static strides, want one for each of the %d vertex buffers", len(p.StaticStrides), maxVertexBuffers)
+	}
+	for i := range p.StaticStrides {
+		p.StaticStrides[i] = 4 * (i + 1)
+	}
+	expectError(t, p.Validate(), "")
 }
 
 // TestPipelineDescSameSlot tests that two attributes cannot share a slot.
@@ -713,6 +818,9 @@ func TestShaderLanguageZero(t *testing.T) {
 	var l ShaderLanguage
 	if l != ShaderHLSL || ShaderMSL == ShaderHLSL {
 		t.Errorf("zero value %d, ShaderHLSL %d, ShaderMSL %d, want the zero value to be HLSL only", l, ShaderHLSL, ShaderMSL)
+	}
+	if ShaderSPIRV == ShaderHLSL || ShaderSPIRV == ShaderMSL {
+		t.Errorf("ShaderSPIRV %d equals ShaderHLSL %d or ShaderMSL %d", ShaderSPIRV, ShaderHLSL, ShaderMSL)
 	}
 }
 

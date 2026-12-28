@@ -16,6 +16,7 @@
 package gpu3d
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"image"
@@ -27,7 +28,8 @@ const (
 	maxBufferBytes     = 256 << 20 // largest buffer, in bytes
 	maxTextureSide     = 8192      // largest texture width and height
 	maxTextureBytes    = 256 << 20 // largest texture, Width*Height*Format.Size()
-	MaxShaderBytes     = 256 << 10 // largest shader source, in bytes, so a device compiles no longer text
+	MaxShaderBytes     = 256 << 10 // largest shader source of a text language, in bytes, so a device compiles no longer text
+	MaxSPIRVBytes      = 1 << 20   // largest SPIR-V module, in bytes; the module of a text has about four times its bytes
 	maxEntryBytes      = 64        // longest entry point name, in bytes
 	maxAttributes      = 16        // attributes of one pipeline
 	maxAttributeSlot   = 15        // shader input slot
@@ -259,11 +261,25 @@ const (
 	ShaderHLSL ShaderLanguage = iota
 	// ShaderMSL is the Metal Shading Language 2.1.
 	ShaderMSL
+	// ShaderSPIRV is a SPIR-V 1.6 module for Vulkan 1.3. The source is the bytes of the module: its words of
+	// 32 bits in little-endian order, which start with the magic number spirvMagic.
+	ShaderSPIRV
 )
+
+// spirvMagic is the first word of each SPIR-V module.
+const spirvMagic = 0x07230203
+
+// IsSPIRV reports whether source starts with the magic number of a SPIR-V module in little-endian order. No
+// text of HLSL or MSL starts with these four bytes, because the byte 0x03 is not a character of a text.
+func IsSPIRV(source string) bool {
+	return len(source) >= 4 && binary.LittleEndian.Uint32([]byte(source[:4])) == spirvMagic
+}
 
 // PipelineDesc describes a shader pair and its fixed state.
 type PipelineDesc struct {
-	VertexSource, FragmentSource string      // shader source in the language of the device, not empty, at most 256 KiB
+	// VertexSource and FragmentSource hold the shader source in the language of the device. A source is not
+	// empty. A text has at most MaxShaderBytes, and a SPIR-V module has at most MaxSPIRVBytes.
+	VertexSource, FragmentSource string
 	VertexEntry, FragmentEntry   string      // entry point names, 1 to 64 bytes of [A-Za-z0-9_], no leading digit
 	Attributes                   []Attribute // at most 16 attributes with distinct slots
 	Blend                        Blend       // blend state
@@ -278,6 +294,17 @@ type PipelineDesc struct {
 	// HasDepth tells that each draw of the pipeline has a depth target. A device that reads the depth
 	// target at the draw ignores it.
 	HasDepth bool
+	// Topology is the topology of each draw of the pipeline. A device that builds the topology into the
+	// pipeline reads it, and its caller sets it to DrawCall.Topology. A device that reads the topology at the
+	// draw ignores it. The zero value is TopologyTriangles.
+	Topology Topology
+	// StaticStrides holds the stride of the vertex buffers that the pipeline fixes. Element i is 0 when the
+	// draw gives the stride of vertex buffer i in VertexBuffer.Stride. A value above 0 is the stride of
+	// vertex buffer i in each draw of the pipeline, 4 to 2048 and a multiple of 4, and each draw gives the
+	// same value in VertexBuffer.Stride. A device that cannot set each stride at the draw reads it: Vulkan
+	// refuses a dynamic stride that is above 0 and below the end of an attribute of the buffer, so its
+	// caller fixes such a stride here. A device that reads each stride at the draw ignores it.
+	StaticStrides [maxVertexBuffers]int
 }
 
 // Compare functions of the depth and stencil tests. The numbers are the virgl numbers.
@@ -705,7 +732,30 @@ func (p PipelineDesc) Validate() error {
 	if p.TargetFormat != FormatUnknown && !p.TargetFormat.Color() {
 		return fmt.Errorf("gpu3d: PipelineDesc.TargetFormat %d is not a color format", p.TargetFormat)
 	}
+	if err := validateRange("PipelineDesc.Topology", int(p.Topology), int(TopologyTriangles), int(TopologyPoints)); err != nil {
+		return err
+	}
+	for i, stride := range p.StaticStrides {
+		if stride == 0 {
+			continue
+		}
+		if err := validateStaticStride(fmt.Sprintf("PipelineDesc.StaticStrides[%d]", i), stride); err != nil {
+			return err
+		}
+	}
 	return validateRange("PipelineDesc.CullFace", int(p.CullFace), 0, maxCullFace)
+}
+
+// validateStaticStride returns an error when a static stride is outside 0 to maxVertexStride or not a
+// multiple of vertexAlign.
+func validateStaticStride(field string, stride int) error {
+	if stride < 0 || stride > maxVertexStride {
+		return fmt.Errorf("gpu3d: %s %d is outside 0 to %d", field, stride, maxVertexStride)
+	}
+	if stride%vertexAlign != 0 {
+		return fmt.Errorf("gpu3d: %s %d is not a multiple of %d", field, stride, vertexAlign)
+	}
+	return nil
 }
 
 // validateBufferDivisors returns an error when two attributes of one vertex buffer have two divisors. The
@@ -967,13 +1017,19 @@ func validateFloat(field string, v, lo, hi float32) error {
 	return nil
 }
 
-// validateShader returns an error when a shader source is empty or too large.
+// validateShader returns an error when a shader source is empty or too large. A source that starts with the
+// magic number of SPIR-V is a module with the limit MaxSPIRVBytes, and each other source is a text with the
+// limit MaxShaderBytes. The error holds no byte of the source.
 func validateShader(field, text string) error {
 	if text == "" {
 		return fmt.Errorf("gpu3d: %s is empty", field)
 	}
-	if len(text) > MaxShaderBytes {
-		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(text), MaxShaderBytes)
+	limit := MaxShaderBytes
+	if IsSPIRV(text) {
+		limit = MaxSPIRVBytes
+	}
+	if len(text) > limit {
+		return fmt.Errorf("gpu3d: %s has %d bytes, the limit is %d", field, len(text), limit)
 	}
 	return nil
 }
