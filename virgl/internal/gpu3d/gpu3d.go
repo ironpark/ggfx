@@ -272,8 +272,8 @@ type PipelineDesc struct {
 	Scissor                      bool        // scissor in rows of the target
 	// TargetFormat is the format of the render target that the pipeline draws into. It is the format of the
 	// descriptor of the texture, not a format of the device, so FormatRGBX8 differs from FormatRGBA8. The
-	// decoder always sets it. FormatUnknown leaves the target open: a device that needs the format at
-	// NewPipeline refuses it, and a device that reads the target at the draw accepts it.
+	// decoder always sets it. FormatUnknown leaves the target open: a device that binds the format at
+	// NewPipeline defaults it to FormatRGBA8, and a device that reads the target at the draw accepts it.
 	TargetFormat Format
 	// HasDepth tells that each draw of the pipeline has a depth target. A device that reads the depth
 	// target at the draw ignores it.
