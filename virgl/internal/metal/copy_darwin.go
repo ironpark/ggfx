@@ -128,21 +128,26 @@ func (d *DeviceMetal) blitCopy(src, dst *textureMetal, c gpu3d.TextureCopy, rect
 	if err := d.resolve(src); err != nil {
 		return err
 	}
-	if rect == dst.bounds() {
-		// The copy writes every texel, so a clear before it shows nothing.
-		dst.clear = pendingClear{}
-	} else if err := d.resolve(dst); err != nil {
-		return err
+	if rect != dst.bounds() {
+		if err := d.resolve(dst); err != nil {
+			return err
+		}
 	}
 	enc, err := d.blitEncoder()
 	if err != nil {
 		return err
+	}
+	if rect == dst.bounds() {
+		// The copy writes every texel, so a clear before it shows nothing.
+		dst.clear = pendingClear{}
 	}
 	enc.copyFromTextureToTexture(src.tex,
 		mtlOrigin{x: uintptr(c.SrcRect.Min.X), y: uintptr(c.SrcRect.Min.Y)},
 		mtlSize{width: uintptr(rect.Dx()), height: uintptr(rect.Dy()), depth: 1},
 		dst.tex, mtlOrigin{x: uintptr(rect.Min.X), y: uintptr(rect.Min.Y)})
 	src.used, dst.used = d.serial, d.serial
+	d.blits++
+	d.settle()
 	return nil
 }
 
@@ -164,16 +169,17 @@ func (d *DeviceMetal) copyPipeline(format mtlPixelFormat) (mtlRenderPipelineStat
 		return mtlRenderPipelineState{}, limitError(fmt.Errorf("metal: built-in fragment shader: %w", err))
 	}
 	defer fs.release()
-	state, merr := d.dev.newRenderPipelineState(&mtlRenderPipelineDescriptor{
-		vertexFunction:   vs,
-		fragmentFunction: fs,
-		colorAttachment:  colorAttachmentOf(gpu3d.Blend{WriteMask: 0xf}, format, true),
+	var state mtlRenderPipelineState
+	err = d.linkQuarantined([]textKey{text}, func() *mtlError {
+		var merr *mtlError
+		state, merr = d.linkCopy(d.dev, &mtlRenderPipelineDescriptor{
+			vertexFunction:   vs,
+			fragmentFunction: fs,
+			colorAttachment:  colorAttachmentOf(gpu3d.Blend{WriteMask: 0xf}, format, true),
+		})
+		return merr
 	})
-	if merr != nil {
-		err := compileError(merr)
-		if errors.Is(err, gpu3d.ErrCompilerUnavailable) {
-			d.quarantineText(text)
-		}
+	if err != nil {
 		return mtlRenderPipelineState{}, limitError(fmt.Errorf("metal: built-in pipeline state: %w", err))
 	}
 	d.copyPipelines[format] = state
@@ -184,8 +190,8 @@ func (d *DeviceMetal) copyPipeline(format mtlPixelFormat) (mtlRenderPipelineStat
 // textures are open, and the rectangles are inside them. The pass loads the destination and stores it,
 // so the texels outside the rectangle stay.
 //
-// The objects that can fail come before the pass starts. The pass ends with the draw, so no later draw
-// inherits its bindings.
+// Every step that can fail runs before dst.clear or the render pass is touched, so a failed copy leaves
+// the destination unchanged. The pass ends with the draw, so no later draw inherits its bindings.
 func (d *DeviceMetal) drawCopy(src, dst *textureMetal, c gpu3d.TextureCopy, rect image.Rectangle) error {
 	state, err := d.copyPipeline(dst.format)
 	if err != nil {
@@ -194,22 +200,29 @@ func (d *DeviceMetal) drawCopy(src, dst *textureMetal, c gpu3d.TextureCopy, rect
 	if err := d.resolve(src); err != nil {
 		return err
 	}
+	d.endEncoding()
+	if d.encoders >= maxCommandEncoders {
+		d.flush()
+		if d.lost != nil {
+			return d.lost
+		}
+	}
+	constants := copyMap(c)
+	block, n, err := d.ring.block(1, constants[:], len(constants), d.serial)
+	if err != nil {
+		return err
+	}
+	d.pendingBytes += n
+	savedClear := dst.clear
 	if rect == dst.bounds() {
 		// The draw writes every texel. The clear to 0 stays as the load action, which costs a GPU of
 		// Apple less than a load of the old texels.
 		dst.clear = pendingClear{color: true}
 	}
-	d.endEncoding()
 	if err := d.renderPassFor(dst, nil); err != nil {
+		dst.clear = savedClear
 		return err
 	}
-	constants := copyMap(c)
-	block, n, err := d.ring.block(1, constants[:], len(constants), d.serial)
-	if err != nil {
-		d.endEncoding()
-		return err
-	}
-	d.pendingBytes += n
 
 	enc := d.pass.enc
 	enc.setRenderPipelineState(state)

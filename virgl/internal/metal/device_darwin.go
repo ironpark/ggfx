@@ -33,6 +33,9 @@ const (
 	// maxCommandDraws is the largest number of draws of one command buffer. The device commits the
 	// command buffer after that draw.
 	maxCommandDraws = 1024
+	// maxCommandBlits is the largest number of blit operations of one command buffer. The device
+	// commits the command buffer after that blit so consecutive copies cannot accumulate unboundedly.
+	maxCommandBlits = 1024
 	// maxPendingBytes is the number of bytes of closed resources, of replaced buffers, of staging
 	// buffers, and of constants at which the device commits the command buffer. The GPU frees that memory
 	// when it ran the command buffer.
@@ -40,6 +43,9 @@ const (
 	// maxInflight is the largest number of committed command buffers that the GPU did not run yet. A
 	// commit past it waits for the oldest one, so the GPU memory of the commands has a bound.
 	maxInflight = 3
+	// maxTotalPendingBytes is the bound on pending plus in-flight retired/staging/constant bytes across
+	// the current command buffer and all committed command buffers in flight.
+	maxTotalPendingBytes = maxPendingBytes * (maxInflight + 1)
 )
 
 var _ gpu3d.Device = (*DeviceMetal)(nil)
@@ -89,10 +95,12 @@ type DeviceMetal struct {
 	// pass is the open render pass, and blit is the open blit encoder. At most one of them is open.
 	pass renderPass
 	blit mtlBlitCommandEncoder
-	// encoders and draws count the encoders and the draws of cb.
-	encoders, draws int
+	// encoders, draws, and blits count the encoders, draws, and blit ops of cb.
+	encoders, draws, blits int
 	// pendingBytes counts the bytes that the GPU frees when it ran cb, see maxPendingBytes.
-	pendingBytes int
+	// inflightBytes counts the bytes still held by committed command buffers in inflight.
+	pendingBytes  int
+	inflightBytes int
 
 	ring constantRing
 	// zero holds maxConstantBytes zeros. A stage without constants reads it, and so does a vertex buffer
@@ -116,15 +124,23 @@ type DeviceMetal struct {
 	// compile compiles one text. NewDeviceMetal sets compileLibrary. A test of the package replaces it
 	// on one device.
 	compile func(dev mtlDevice, src string) (mtlLibrary, *mtlError)
+	// linkPipeline links one render pipeline with bindings reflection. A test replaces it to inject
+	// compiler service failures deterministically.
+	linkPipeline func(dev mtlDevice, desc *mtlRenderPipelineDescriptor) (mtlRenderPipelineState, []mtlBinding, []mtlBinding, *mtlError)
+	// linkCopy links the built-in copy pipeline. A test replaces it to inject service failures.
+	linkCopy func(dev mtlDevice, desc *mtlRenderPipelineDescriptor) (mtlRenderPipelineState, *mtlError)
+	// allocShared overrides shared buffer allocation in tests to inject OOM failures.
+	allocShared func(n int) (mtlBuffer, []byte, error)
 	// afterWait runs after each wait for a command buffer. Only a test sets it, to make the device lose a
 	// command buffer that the GPU ran.
 	afterWait func()
 }
 
-// inflightBuffer is a committed command buffer with its number.
+// inflightBuffer is a committed command buffer with its number and retained pending byte estimate.
 type inflightBuffer struct {
 	cb     mtlCommandBuffer
 	serial uint64
+	bytes  int
 }
 
 // errDeviceClosed is the error of a call on a closed device.
@@ -149,6 +165,12 @@ func NewDeviceMetal() (_ *DeviceMetal, ferr error) {
 		depthStencils: map[depthStencilKey]mtlDepthStencilState{},
 		copyPipelines: map[mtlPixelFormat]mtlRenderPipelineState{},
 		compile:       compileLibrary,
+		linkPipeline: func(dev mtlDevice, desc *mtlRenderPipelineDescriptor) (mtlRenderPipelineState, []mtlBinding, []mtlBinding, *mtlError) {
+			return dev.newRenderPipelineStateWithBindings(desc)
+		},
+		linkCopy: func(dev mtlDevice, desc *mtlRenderPipelineDescriptor) (mtlRenderPipelineState, *mtlError) {
+			return dev.newRenderPipelineState(desc)
+		},
 	}
 	defer func() {
 		if ferr != nil {
@@ -277,6 +299,10 @@ func (d *DeviceMetal) retire() {
 	n := copy(d.inflight, d.inflight[1:])
 	d.inflight[n] = inflightBuffer{}
 	d.inflight = d.inflight[:n]
+	d.inflightBytes -= f.bytes
+	if d.inflightBytes < 0 {
+		d.inflightBytes = 0
+	}
 	d.done = f.serial
 	d.ring.reclaim(d.done)
 }
@@ -320,9 +346,11 @@ func (d *DeviceMetal) endEncoding() {
 }
 
 // flush ends the open encoder and commits the current command buffer. Then it waits for the oldest
-// command buffers while more than maxInflight are in flight. A lost device commits nothing.
+// command buffers while more than maxInflight are in flight or total in-flight bytes exceed
+// maxTotalPendingBytes. A lost device commits nothing.
 func (d *DeviceMetal) flush() {
 	d.endEncoding()
+	pending := d.pendingBytes
 	d.pendingBytes = 0
 	if d.cb.id == 0 {
 		return
@@ -331,14 +359,30 @@ func (d *DeviceMetal) flush() {
 		d.cb.release()
 	} else {
 		d.cb.commit()
-		d.inflight = append(d.inflight, inflightBuffer{cb: d.cb, serial: d.serial})
+		d.inflight = append(d.inflight, inflightBuffer{cb: d.cb, serial: d.serial, bytes: pending})
+		d.inflightBytes += pending
 	}
 	d.cb = mtlCommandBuffer{}
 	d.serial++
-	d.encoders, d.draws = 0, 0
-	for len(d.inflight) > maxInflight {
+	d.encoders, d.draws, d.blits = 0, 0, 0
+	for len(d.inflight) > maxInflight || (len(d.inflight) > 0 && d.inflightBytes > maxTotalPendingBytes) {
 		d.waitOldest()
 	}
+}
+
+// waitUntilDone waits until the command buffer numbered serial has completed. If serial is the open
+// command buffer, it commits that command buffer first.
+func (d *DeviceMetal) waitUntilDone(serial uint64) error {
+	if !d.inUse(serial) {
+		return d.lost
+	}
+	if d.cb.id != 0 && serial == d.serial {
+		d.flush()
+	}
+	for len(d.inflight) > 0 && d.inUse(serial) {
+		d.waitOldest()
+	}
+	return d.lost
 }
 
 // finish commits the current command buffer and waits until the GPU ran every command. It returns the
@@ -354,7 +398,8 @@ func (d *DeviceMetal) finish() error {
 // settle commits the current command buffer when it reached a limit. A method calls it when its own
 // commands are complete, so a commit never splits them.
 func (d *DeviceMetal) settle() {
-	if d.pendingBytes >= maxPendingBytes || d.draws >= maxCommandDraws {
+	if d.pendingBytes >= maxPendingBytes || d.draws >= maxCommandDraws || d.blits >= maxCommandBlits ||
+		d.inflightBytes+d.pendingBytes > maxTotalPendingBytes {
 		d.flush()
 	}
 }

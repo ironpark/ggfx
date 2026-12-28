@@ -348,6 +348,11 @@ var quarantine = textQuarantine{texts: map[textKey]struct{}{}}
 func (q *textQuarantine) check(key textKey) error {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	return q.checkLocked(key)
+}
+
+// checkLocked is check with q.mu held.
+func (q *textQuarantine) checkLocked(key textKey) error {
 	if q.full {
 		return errors.New("metal: the compiler service failed for too many shader texts, so the process links no more shaders")
 	}
@@ -361,6 +366,11 @@ func (q *textQuarantine) check(key textKey) error {
 func (q *textQuarantine) add(key textKey) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.addLocked(key)
+}
+
+// addLocked is add with q.mu held.
+func (q *textQuarantine) addLocked(key textKey) {
 	if _, ok := q.texts[key]; ok {
 		return
 	}
@@ -369,6 +379,39 @@ func (q *textQuarantine) add(key textKey) {
 		return
 	}
 	q.texts[key] = struct{}{}
+}
+
+// linkLocked serializes every pipeline link of the process with the quarantine table: under one
+// lock it re-checks every key of keys, runs link, and quarantines every key on a compiler service
+// failure before releasing the lock. Two devices that prepared functions for the same shader text
+// concurrently therefore cannot both link it after one hits a compiler service failure.
+func (d *DeviceMetal) linkQuarantined(keys []textKey, link func() *mtlError) error {
+	quarantine.mu.Lock()
+	for _, key := range keys {
+		if err := quarantine.checkLocked(key); err != nil {
+			quarantine.mu.Unlock()
+			return err
+		}
+	}
+	merr := link()
+	var err error
+	var unavailable bool
+	if merr != nil {
+		err = compileError(merr)
+		unavailable = errors.Is(err, gpu3d.ErrCompilerUnavailable)
+		if unavailable {
+			for _, key := range keys {
+				quarantine.addLocked(key)
+			}
+		}
+	}
+	quarantine.mu.Unlock()
+	if unavailable {
+		for _, key := range keys {
+			d.libraries.remove(key)
+		}
+	}
+	return err
 }
 
 // quarantineText keeps the text of key out of every later link of the process, see textQuarantine, and

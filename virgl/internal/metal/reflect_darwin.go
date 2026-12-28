@@ -69,7 +69,11 @@ func (d mtlDevice) newRenderPipelineStateWithBindings(desc *mtlRenderPipelineDes
 			uintptr(unsafe.Pointer(&reflection)), uintptr(unsafe.Pointer(&nsErr))))
 		if id == 0 {
 			if merr = nsErrorInfo(nsErr); merr == nil {
-				merr = packageError("the device returned no pipeline state and no error")
+				merr = &mtlError{
+					domain:  mtlLibraryErrorDomain,
+					code:    mtlLibraryErrorInternal,
+					message: "the device returned no pipeline state and no error",
+				}
 			}
 			return
 		}

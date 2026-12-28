@@ -725,7 +725,11 @@ func (d mtlDevice) newLibraryWithSource(src string, safeMath, preserveInvariance
 			uintptr(source), uintptr(opts), uintptr(unsafe.Pointer(&nsErr))))
 		if id == 0 {
 			if merr = nsErrorInfo(nsErr); merr == nil {
-				merr = packageError("the compiler returned no library and no error")
+				merr = &mtlError{
+					domain:  mtlLibraryErrorDomain,
+					code:    mtlLibraryErrorInternal,
+					message: "the compiler returned no library and no error",
+				}
 			}
 			return
 		}

@@ -64,10 +64,11 @@ type ringBlock struct {
 // The ring fills one chunk after the other. A full chunk waits until the GPU ran the last command buffer
 // that reads it, and then it is free for new blocks. No block is written again before that.
 type constantRing struct {
-	dev  mtlDevice
-	cur  *ringChunk   // the chunk that takes the next block, or nil
-	full []*ringChunk // chunks without room that a command buffer can still read
-	free []*ringChunk // chunks that no command buffer reads
+	dev   mtlDevice
+	alloc func(n int) (mtlBuffer, []byte, error)
+	cur   *ringChunk   // the chunk that takes the next block, or nil
+	full  []*ringChunk // chunks without room that a command buffer can still read
+	free  []*ringChunk // chunks that no command buffer reads
 	// last holds the newest block of each stage: 0 for the vertex stage, 1 for the fragment stage. A
 	// draw with the same constants takes it again. It is a block of cur.
 	last [2]ringBlock
@@ -112,11 +113,23 @@ func (r *constantRing) nextChunk() error {
 		r.cur.off = 0
 		return nil
 	}
-	buf := r.dev.newBufferWithLength(ringChunkBytes, mtlResourceStorageModeShared)
-	mem := buf.bytes()
-	if mem == nil {
-		buf.release()
-		return fmt.Errorf("metal: cannot create a constant buffer of %d bytes", ringChunkBytes)
+	var (
+		buf mtlBuffer
+		mem []byte
+	)
+	if r.alloc != nil {
+		var err error
+		buf, mem, err = r.alloc(ringChunkBytes)
+		if err != nil {
+			return err
+		}
+	} else {
+		buf = r.dev.newBufferWithLength(ringChunkBytes, mtlResourceStorageModeShared)
+		mem = buf.bytes()
+		if mem == nil {
+			buf.release()
+			return fmt.Errorf("metal: cannot create a constant buffer of %d bytes", ringChunkBytes)
+		}
 	}
 	r.cur = &ringChunk{buf: buf, mem: mem}
 	return nil

@@ -122,6 +122,9 @@ func (t *textureMetal) sampled() mtlTexture {
 // newSharedBuffer returns a new buffer of n bytes of mtlStorageModeShared with its contents, which are
 // zeros. The caller releases the buffer.
 func (d *DeviceMetal) newSharedBuffer(n int) (mtlBuffer, []byte, error) {
+	if d.allocShared != nil {
+		return d.allocShared(n)
+	}
 	buf := d.dev.newBufferWithLength(uintptr(n), mtlResourceStorageModeShared)
 	mem := buf.bytes()
 	if mem == nil {
@@ -183,8 +186,17 @@ func (b *bufferMetal) Update(off int, p []byte) error {
 			copy(b.buf.bytes()[off:], p)
 			return nil
 		}
-		// A draw that the GPU did not run yet reads the buffer, so the new bytes go to a new buffer. The
-		// command buffer of the draw keeps the old one alive.
+		// A draw that the GPU did not run yet reads the buffer. If replacing it would exceed the total
+		// pending budget (for example, a single 256 MiB buffer), wait for the commands using it to finish
+		// and update it in place instead of doubling peak GPU memory.
+		cost := max(b.desc.Size, gpu3d.MinResourceBytes)
+		if cost > maxPendingBytes || d.inflightBytes+d.pendingBytes+cost > maxTotalPendingBytes {
+			if err := d.waitUntilDone(b.used); err != nil {
+				return err
+			}
+			copy(b.buf.bytes()[off:], p)
+			return nil
+		}
 		buf, mem, err := d.newSharedBuffer(b.desc.Size)
 		if err != nil {
 			return err
@@ -195,7 +207,7 @@ func (b *bufferMetal) Update(off int, p []byte) error {
 		copy(mem[off+len(p):], old[off+len(p):])
 		b.buf.release()
 		b.buf, b.used = buf, 0
-		d.pendingBytes += max(b.desc.Size, gpu3d.MinResourceBytes)
+		d.pendingBytes += cost
 		d.settle()
 		return nil
 	})
@@ -397,14 +409,16 @@ func (t *textureMetal) Update(r image.Rectangle, p []byte, stride int) error {
 	}
 	d := t.dev
 	return d.do(func() error {
-		if r == t.bounds() {
-			// The update writes every texel, so a clear before it shows nothing.
-			t.clear = pendingClear{}
-		} else if err := d.resolve(t); err != nil {
-			return err
-		}
 		pitch := alignUp(row, stagingAlign)
 		band := max(maxStagingBytes/pitch, 1)
+		fullSingleBand := r == t.bounds() && h <= band
+		if !fullSingleBand {
+			// A partial update, or a multi-band full update that could fail on a later band, resolves
+			// any pending clear first so unwritten texels keep the cleared value.
+			if err := d.resolve(t); err != nil {
+				return err
+			}
+		}
 		for y := 0; y < h; y += band {
 			rows := min(band, h-y)
 			staging, mem, err := d.newSharedBuffer(pitch * rows)
@@ -420,12 +434,17 @@ func (t *textureMetal) Update(r image.Rectangle, p []byte, stride int) error {
 				staging.release()
 				return err
 			}
+			if fullSingleBand {
+				// Staging and blit encoder succeeded; this single copy overwrites every texel.
+				t.clear = pendingClear{}
+			}
 			enc.copyFromBufferToTexture(staging, 0, pitch, pitch*rows,
 				mtlSize{width: uintptr(w), height: uintptr(rows), depth: 1},
 				t.tex, mtlOrigin{x: uintptr(r.Min.X), y: uintptr(r.Min.Y + y)})
 			// The command buffer keeps the staging buffer until the GPU ran the copy.
 			staging.release()
 			t.used = d.serial
+			d.blits++
 			d.pendingBytes += pitch * rows
 			d.settle()
 		}
@@ -568,8 +587,13 @@ func (t *textureMetal) Close() {
 		t.tex = mtlTexture{}
 		t.clear = pendingClear{}
 		if d.open && d.inUse(t.used) {
-			d.pendingBytes += d.TextureMemoryBytes(t.desc)
-			d.settle()
+			cost := d.TextureMemoryBytes(t.desc)
+			d.pendingBytes += cost
+			if cost > maxTotalPendingBytes {
+				_ = d.waitUntilDone(t.used)
+			} else {
+				d.settle()
+			}
 		}
 	})
 }

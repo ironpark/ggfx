@@ -150,13 +150,16 @@ func (d *DeviceMetal) newPipeline(desc gpu3d.PipelineDesc) (*pipelineMetal, erro
 		rpd.depthAttachmentPixelFormat = mtlPixelFormatDepth32Float_Stencil8
 		rpd.stencilAttachmentPixelFormat = mtlPixelFormatDepth32Float_Stencil8
 	}
-	state, vertex, fragment, merr := d.dev.newRenderPipelineStateWithBindings(rpd)
-	if merr != nil {
-		err := compileError(merr)
-		if errors.Is(err, gpu3d.ErrCompilerUnavailable) {
-			d.quarantineText(vsText)
-			d.quarantineText(fsText)
-		}
+	var (
+		state            mtlRenderPipelineState
+		vertex, fragment []mtlBinding
+	)
+	err = d.linkQuarantined([]textKey{vsText, fsText}, func() *mtlError {
+		var merr *mtlError
+		state, vertex, fragment, merr = d.linkPipeline(d.dev, rpd)
+		return merr
+	})
+	if err != nil {
 		return nil, limitError(fmt.Errorf("metal: pipeline state: %w", err))
 	}
 	// The pipeline keeps the state that a draw reads. It does not keep the shader source or the entries.
@@ -826,8 +829,9 @@ func (d *DeviceMetal) openTextures(field string, list []gpu3d.TextureBinding, ta
 // to the viewport with its corners rounded to whole texels at best, so a draw of Metal gets the
 // rectangle as a part of its scissor.
 func viewportRect(v gpu3d.Viewport) image.Rectangle {
-	edge := func(f float32) int { return int(math.Ceil(float64(f) - 0.5)) }
-	return image.Rect(edge(v.X), edge(v.Y), edge(v.X+v.W), edge(v.Y+v.H))
+	edge := func(f float64) int { return int(math.Ceil(f - 0.5)) }
+	x, y := float64(v.X), float64(v.Y)
+	return image.Rect(edge(x), edge(y), edge(x+float64(v.W)), edge(y+float64(v.H)))
 }
 
 // drawRect returns the scissor rectangle of a draw into a target with the bounds: the texels of the
