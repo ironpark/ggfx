@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"image"
 	"math"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1168,6 +1169,7 @@ func TestDeviceLifetime(t *testing.T) {
 		frame(i, false)
 	}
 	withAutoreleasePool(func() { _ = d.finish() })
+	runtime.GC()
 	allocated, footprint := d.dev.currentAllocatedSize(), physFootprint(t)
 	for i := range iterations {
 		frame(i, true)
@@ -1191,15 +1193,21 @@ func TestDeviceLifetime(t *testing.T) {
 	if probe.n != iterations*6 {
 		t.Errorf("the probe watched %d objects, want %d", probe.n, iterations*6)
 	}
-	// A leak of the textures alone would be 1000 * 256 * 256 * 16 bytes, 1000 MiB.
-	const slack = 64 << 20
+	// A leak of the textures alone would be 1000 * 256 * 256 * 16 bytes, 1000 MiB. Device memory
+	// stays tight, while process footprint allows extra headroom for Go's -race shadow memory and
+	// paravirtualized Metal proxy allocations.
+	runtime.GC()
+	const (
+		deviceSlack    = 64 << 20
+		footprintSlack = 256 << 20
+	)
 	allocatedNow, footprintNow := d.dev.currentAllocatedSize(), physFootprint(t)
 	t.Logf("device memory %d -> %d bytes, process footprint %d -> %d bytes, %d objects freed",
 		allocated, allocatedNow, footprint, footprintNow, probe.n-alive)
-	if allocatedNow > allocated+slack {
+	if allocatedNow > allocated+deviceSlack {
 		t.Errorf("the device memory grew from %d to %d bytes", allocated, allocatedNow)
 	}
-	if footprintNow > footprint+slack {
+	if footprintNow > footprint+footprintSlack {
 		t.Errorf("the process footprint grew from %d to %d bytes", footprint, footprintNow)
 	}
 
