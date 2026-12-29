@@ -1142,6 +1142,22 @@ GgfxStatus ggfx_surface_dcomp_set_underlay_visual_bounds(GgfxDevice* dev, uint64
                                                          const GgfxRect* bounds, const GgfxRect* clip,
                                                          uint32_t visible, char* err, size_t cap);
 
+/* [any-thread] Sets (has_color != 0) or removes (has_color == 0) the opaque solid background that
+ * is shown directly behind visual, an underlay visual owned by surface_handle, wherever the visual
+ * is visible: it follows the bounds, clip and visibility of
+ * ggfx_surface_dcomp_set_underlay_visual_bounds. rgb is 0x00RRGGBB; with has_color != 0 its high
+ * byte must be 0, and with has_color == 0 it is ignored. Removing a background that is not there
+ * succeeds. As with the other changes to a visual, the change shows with the next commit of the
+ * surface's IDCompositionDevice (ggfx_surface_dcomp_commit, or ggfx_finish_sync_present for a
+ * surface with a request). The call may wait for the GPU, and may fail with GGFX_ERR_DEVICE_LOST.
+ * surface_handle must not be 0 and visual not NULL. Returns GGFX_ERR_UNSUPPORTED on backends
+ * without DirectComposition. An optional export, found by its symbol apart from the other
+ * ggfx_surface_dcomp_* exports: a library older than it has them without it. */
+GgfxStatus ggfx_surface_dcomp_set_underlay_visual_background(GgfxDevice* dev, uint64_t surface_handle,
+                                                             void* visual,
+                                                             uint32_t has_color, uint32_t rgb,
+                                                             char* err, size_t err_cap);
+
 /* [any-thread] Removes visual from surface_handle's DirectComposition root visual and releases it.
  * Visuals are identified by pointer, so a removed visual's address may be reused by a later
  * ggfx_surface_dcomp_create_underlay_visual: callers must not use a removed visual again.

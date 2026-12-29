@@ -1299,6 +1299,16 @@ pub const ID3D12GraphicsCommandList = extern struct {
         );
     }
 
+    /// Clears the whole view if `rects` is empty.
+    pub inline fn clearRenderTargetView(
+        self: *ID3D12GraphicsCommandList,
+        rtv: D3D12_CPU_DESCRIPTOR_HANDLE,
+        color: *const [4]f32,
+        rects: []const RECT,
+    ) void {
+        self.vtbl.ClearRenderTargetView(self, rtv, color, @intCast(rects.len), if (rects.len > 0) rects.ptr else null);
+    }
+
     pub inline fn release(self: *ID3D12GraphicsCommandList) u32 {
         return self.vtbl.Release(self);
     }
@@ -1823,6 +1833,7 @@ comptime {
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "IASetVertexBuffers", 44);
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "OMSetRenderTargets", 46);
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "ClearDepthStencilView", 47);
+    com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "ClearRenderTargetView", 48);
     com.expectVtblSlot(ID3D12GraphicsCommandList.Vtbl, "ExecuteIndirect", 59);
 
     com.expectVtblSlot(ID3D12Device.Vtbl, "CreateCommandQueue", 8);

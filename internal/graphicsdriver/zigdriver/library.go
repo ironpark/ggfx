@@ -151,6 +151,9 @@ type library struct {
 	fnSurfaceDCompSetUnderlayVisualBounds uintptr
 	fnSurfaceDCompRemoveUnderlayVisual    uintptr
 	fnSurfaceDCompCommit                  uintptr
+	// fnSurfaceDCompSetUnderlayVisualBackground is newer than the five above and is looked up
+	// apart from them: a library without it keeps them, and only the background is unsupported.
+	fnSurfaceDCompSetUnderlayVisualBackground uintptr
 
 	// Optional external image import & retirement exports (optional; discovered by symbol, the ABI version is unchanged).
 	fnVulkanDRMInfo         uintptr
@@ -427,6 +430,38 @@ func (l *library) surfaceDCompSetUnderlayVisualBounds(
 	)
 	runtime.KeepAlive(bounds)
 	runtime.KeepAlive(clip)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+// surfaceDCompSetUnderlayVisualBackground sets (hasColor) or removes the background behind visual.
+// rgb is 0x00RRGGBB. The call may wait for the GPU, so errBuf must not be a buffer that other
+// calls share under a lock.
+func (l *library) surfaceDCompSetUnderlayVisualBackground(
+	dev uintptr,
+	surface uint64,
+	visual uintptr,
+	hasColor bool,
+	rgb uint32,
+	errBuf *byte,
+	errCap uintptr,
+) int32 {
+	if l.fnSurfaceDCompSetUnderlayVisualBackground == 0 {
+		return StatusErrUnsupported
+	}
+	var has uintptr
+	if hasColor {
+		has = 1
+	}
+	r := call7(l.fnSurfaceDCompSetUnderlayVisualBackground,
+		dev,
+		uintptr(surface),
+		visual,
+		has,
+		uintptr(rgb),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
 }
@@ -1086,6 +1121,11 @@ func openAndVerifyLibrary(path string) (*library, error) {
 		lib.fnSurfaceDCompSetUnderlayVisualBounds = dcBounds
 		lib.fnSurfaceDCompRemoveUnderlayVisual = dcRemove
 		lib.fnSurfaceDCompCommit = dcCommit
+	}
+	// Optional background behind an underlay visual. It is newer than the five exports above and
+	// is not one of their group: a library without it must keep them.
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_surface_dcomp_set_underlay_visual_background"); err == nil {
+		lib.fnSurfaceDCompSetUnderlayVisualBackground = addr
 	}
 	// Optional external image retirement polling export (shared by DMA-BUF, Metal IOSurface,
 	// and DX12 shared texture imports; resolved independently of DMA-BUF symbol presence so

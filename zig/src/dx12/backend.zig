@@ -183,6 +183,286 @@ test "classifyFenceWait rejects device removal wake-ups and re-waits short ones"
     try std.testing.expectEqual(FenceWaitState.device_lost, classifyFenceWait(10, 10, true));
 }
 
+/// Makes the 1x1 swapchains that are the opaque backgrounds of underlay visuals
+/// (`Backend.surfaceDCompSetUnderlayVisualBackground`). A background of another color is another
+/// swapchain: one that a visual shows is never presented to again, so that the color changes with
+/// the commit of the tree, like everything else in it.
+///
+/// It has a command queue, allocator and list, a fence and an event of its own, and shares nothing
+/// with the render thread but the device. The host's thread uses it, serialized by
+/// `Backend.bg_lock`, which is never taken together with `surfaces_lock`: painting waits for the
+/// GPU.
+const DCompSolidPainter = struct {
+    /// All of these are created by the first paint, together.
+    bg_queue: ?*d3d12.ID3D12CommandQueue = null,
+    bg_alloc: ?*d3d12.ID3D12CommandAllocator = null,
+    /// Closed between paints.
+    bg_cmd_list: ?*d3d12.ID3D12GraphicsCommandList = null,
+    /// One view, for the buffer that is being painted.
+    bg_rtv_heap: ?*d3d12.ID3D12DescriptorHeap = null,
+    bg_rtv: d3d12.D3D12_CPU_DESCRIPTOR_HANDLE = .{ .ptr = 0 },
+    bg_fence: ?*d3d12.ID3D12Fence = null,
+    /// Auto-reset.
+    bg_event: ?win32.HANDLE = null,
+    /// The last value that the queue was told to signal the fence with.
+    bg_fence_val: u64 = 0,
+    /// A paint could not tell whether the GPU was done with its commands. What they use is kept
+    /// alive forever, and the painter makes nothing any more: the allocator and the list may
+    /// still be in use, and so may the swapchain and its buffer, which are not released either.
+    poisoned: bool = false,
+
+    /// Waits for the event instead of `WaitForSingleObject` in tests, if set. Returns whether the
+    /// wait succeeded.
+    var test_wait: ?*const fn () bool = null;
+
+    const Painted = struct {
+        /// A swapchain that no visual shows yet. The caller owns it.
+        sc: *dxgi.IDXGISwapChain1,
+        /// Its Present told that the window is occluded. The swapchain is good to show, but the
+        /// caller paints again the next time the same color is set.
+        occluded: bool,
+    };
+
+    fn ensureInit(self: *DCompSolidPainter, device: *d3d12.ID3D12Device, diag: *Diag) Error!void {
+        if (self.bg_queue != null) {
+            // A prior pre-submit CommandList::Close failure releases bg_cmd_list (because D3D12
+            // Reset repeats a failed Close permanently); recreate a fresh closed list on retry.
+            if (self.bg_cmd_list == null) {
+                var list: ?*d3d12.ID3D12GraphicsCommandList = null;
+                errdefer com.safeRelease(&list);
+                const cl_hr = device.createCommandList(0, d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, self.bg_alloc.?, null, &list);
+                if (win32.failed(cl_hr) or list == null) return failure(device, cl_hr, "CreateCommandList(background)", diag);
+                const close_hr = list.?.close();
+                if (win32.failed(close_hr)) return failure(device, close_hr, "CommandList::Close(background)", diag);
+                self.bg_cmd_list = list;
+            }
+            return;
+        }
+
+        var queue: ?*d3d12.ID3D12CommandQueue = null;
+        var alloc: ?*d3d12.ID3D12CommandAllocator = null;
+        var list: ?*d3d12.ID3D12GraphicsCommandList = null;
+        var heap: ?*d3d12.ID3D12DescriptorHeap = null;
+        var fence: ?*d3d12.ID3D12Fence = null;
+        // Nothing has been submitted yet, so all of it can go at once.
+        errdefer {
+            com.safeRelease(&fence);
+            com.safeRelease(&heap);
+            com.safeRelease(&list);
+            com.safeRelease(&alloc);
+            com.safeRelease(&queue);
+        }
+
+        const queue_desc = d3d12.D3D12_COMMAND_QUEUE_DESC{
+            .Type = d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT,
+            .Priority = 0,
+            .Flags = d3d12.D3D12_COMMAND_QUEUE_FLAG_NONE,
+            .NodeMask = 0,
+        };
+        const q_hr = device.createCommandQueue(&queue_desc, &queue);
+        if (win32.failed(q_hr) or queue == null) return failure(device, q_hr, "CreateCommandQueue(background)", diag);
+        const ca_hr = device.createCommandAllocator(d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc);
+        if (win32.failed(ca_hr) or alloc == null) return failure(device, ca_hr, "CreateCommandAllocator(background)", diag);
+        const cl_hr = device.createCommandList(0, d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.?, null, &list);
+        if (win32.failed(cl_hr) or list == null) return failure(device, cl_hr, "CreateCommandList(background)", diag);
+        // A new list is open. Each paint resets it.
+        const close_hr = list.?.close();
+        if (win32.failed(close_hr)) return failure(device, close_hr, "CommandList::Close(background)", diag);
+
+        const heap_desc = d3d12.D3D12_DESCRIPTOR_HEAP_DESC{
+            .Type = d3d12.D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+            .NumDescriptors = 1,
+            .Flags = d3d12.D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            .NodeMask = 0,
+        };
+        const heap_hr = device.createDescriptorHeap(&heap_desc, &heap);
+        if (win32.failed(heap_hr) or heap == null) return failure(device, heap_hr, "CreateDescriptorHeap(background RTV)", diag);
+        const rtv = heap.?.getCpuHandleStart();
+        if (rtv.ptr == 0) {
+            diag.set("directx: background RTV heap start handle is 0");
+            return error.Internal;
+        }
+        const fence_hr = device.createFence(0, d3d12.D3D12_FENCE_FLAG_NONE, &fence);
+        if (win32.failed(fence_hr) or fence == null) return failure(device, fence_hr, "CreateFence(background)", diag);
+        const event = win32.createEvent() orelse {
+            diag.set("directx: CreateEventExW(background) failed");
+            return error.Internal;
+        };
+
+        self.bg_queue = queue;
+        self.bg_alloc = alloc;
+        self.bg_cmd_list = list;
+        self.bg_rtv_heap = heap;
+        self.bg_rtv = rtv;
+        self.bg_fence = fence;
+        self.bg_event = event;
+        self.bg_fence_val = 0;
+    }
+
+    /// Releases everything, unless a paint left the painter `poisoned`. The caller has released the
+    /// swapchains: each paint waited for the GPU, so nothing is in use.
+    fn deinit(self: *DCompSolidPainter) void {
+        if (self.poisoned) return;
+        com.safeRelease(&self.bg_cmd_list);
+        com.safeRelease(&self.bg_alloc);
+        com.safeRelease(&self.bg_rtv_heap);
+        com.safeRelease(&self.bg_fence);
+        if (self.bg_event) |event| win32.closeHandle(event);
+        self.bg_event = null;
+        com.safeRelease(&self.bg_queue);
+    }
+
+    /// The error for a call that failed with `hr`: that the device was removed, if it was.
+    fn failure(device: *d3d12.ID3D12Device, hr: win32.HRESULT, comptime what: []const u8, diag: *Diag) Error {
+        const reason = device.getDeviceRemovedReason();
+        if (win32.failed(reason)) {
+            diag.print("directx: device removed (0x{x:0>8}) during " ++ what, .{win32.hrHex(reason)});
+            return error.DeviceLost;
+        }
+        diag.print("directx: " ++ what ++ " failed (0x{x:0>8})", .{win32.hrHex(hr)});
+        return win32.hrToError(hr);
+    }
+
+    /// Gives up on a paint whose commands the GPU may still be executing, and on the painter.
+    fn quarantine(self: *DCompSolidPainter, device: *d3d12.ID3D12Device, comptime what: []const u8, diag: *Diag) Error {
+        self.poisoned = true;
+        const reason = device.getDeviceRemovedReason();
+        if (win32.failed(reason)) {
+            diag.print("directx: device removed (0x{x:0>8}) during " ++ what, .{win32.hrHex(reason)});
+            return error.DeviceLost;
+        }
+        diag.set("directx: " ++ what ++ " failed; the GPU may not be done with an underlay background");
+        return error.Internal;
+    }
+
+    /// Makes a 1x1 swapchain of the opaque color `r, g, b`, presents it and waits for the GPU. No
+    /// visual shows it yet, so nothing of it is on the screen before the caller's commit.
+    ///
+    /// error.DeviceLost means that the device was removed. The caller latches it.
+    fn createPaintedSwapChain(
+        self: *DCompSolidPainter,
+        factory4: *dxgi.IDXGIFactory4,
+        device: *d3d12.ID3D12Device,
+        r: u8,
+        g: u8,
+        b: u8,
+        diag: *Diag,
+    ) Error!Painted {
+        if (self.poisoned) {
+            diag.set("directx: underlay backgrounds are disabled: an earlier wait for the GPU failed");
+            return error.Internal;
+        }
+        try self.ensureInit(device, diag);
+        const queue = self.bg_queue.?;
+        const list = self.bg_cmd_list.?;
+        const fence = self.bg_fence.?;
+
+        const desc = dxgi.DXGI_SWAP_CHAIN_DESC1{
+            .Width = 1,
+            .Height = 1,
+            .Format = dxgi.DXGI_FORMAT_B8G8R8A8_UNORM,
+            .Stereo = 0,
+            .SampleDesc = .{ .Count = 1, .Quality = 0 },
+            .BufferUsage = dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            .BufferCount = 2,
+            .Scaling = dxgi.DXGI_SCALING_STRETCH,
+            .SwapEffect = dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            .AlphaMode = dxgi.DXGI_ALPHA_MODE_IGNORE,
+            .Flags = 0,
+        };
+        var sc_opt: ?*dxgi.IDXGISwapChain1 = null;
+        const sc_hr = factory4.createSwapChainForComposition(@ptrCast(queue), &desc, null, &sc_opt);
+        if (win32.failed(sc_hr) or sc_opt == null) return failure(device, sc_hr, "CreateSwapChainForComposition(background)", diag);
+        const sc = sc_opt.?;
+
+        // Until the queue has the list, the GPU uses neither the swapchain nor its buffer.
+        const buf = self.recordClear(device, sc, r, g, b, diag) catch |err| {
+            _ = sc.release();
+            return err;
+        };
+        queue.executeCommandLists(&.{list});
+        const present_hr = sc.present(0, 0);
+
+        // The GPU has commands that use the buffer, the allocator and the list, whatever Present
+        // returned. All of them stay until it is known to be done with them.
+        self.bg_fence_val += 1;
+        const target = self.bg_fence_val;
+        const sig_hr = queue.signal(fence, target);
+        if (win32.failed(sig_hr)) return self.quarantine(device, "CommandQueue::Signal(background)", diag);
+        var removed = false;
+        while (true) {
+            // A removed device completes every fence, with the largest value.
+            switch (classifyFenceWait(fence.getCompletedValue(), target, removed)) {
+                .done => break,
+                .device_lost => {
+                    // The GPU executes nothing any more.
+                    _ = buf.release();
+                    _ = sc.release();
+                    diag.set("directx: device removed while painting an underlay background");
+                    return error.DeviceLost;
+                },
+                .pending => {},
+            }
+            const ev_hr = fence.setEventOnCompletion(target, self.bg_event.?);
+            if (win32.failed(ev_hr)) return self.quarantine(device, "Fence::SetEventOnCompletion(background)", diag);
+            if (!self.waitForEvent()) return self.quarantine(device, "WaitForSingleObject(background)", diag);
+            removed = win32.failed(device.getDeviceRemovedReason());
+        }
+
+        _ = buf.release();
+        if (win32.failed(present_hr)) {
+            _ = sc.release();
+            return failure(device, present_hr, "Present(background)", diag);
+        }
+        return .{ .sc = sc, .occluded = present_hr == win32.DXGI_STATUS_OCCLUDED };
+    }
+
+    fn waitForEvent(self: *DCompSolidPainter) bool {
+        if (@import("builtin").is_test) if (test_wait) |f| return f();
+        return win32.waitForSingleObject(self.bg_event.?, win32.INFINITE);
+    }
+
+    /// Records the clear of the swapchain's first back buffer in the list, and closes it. Returns
+    /// the buffer. A new swapchain's back buffer is always buffer 0.
+    fn recordClear(
+        self: *DCompSolidPainter,
+        device: *d3d12.ID3D12Device,
+        sc: *dxgi.IDXGISwapChain1,
+        r: u8,
+        g: u8,
+        b: u8,
+        diag: *Diag,
+    ) Error!*d3d12.ID3D12Resource {
+        const alloc = self.bg_alloc.?;
+        const list = self.bg_cmd_list.?;
+
+        var raw: ?*anyopaque = null;
+        const buf_hr = sc.getBuffer(0, &d3d12.IID_ID3D12Resource, &raw);
+        if (win32.failed(buf_hr) or raw == null) return failure(device, buf_hr, "IDXGISwapChain::GetBuffer(background)", diag);
+        const buf: *d3d12.ID3D12Resource = @ptrCast(@alignCast(raw.?));
+        errdefer _ = buf.release();
+        device.createRenderTargetView(buf, null, self.bg_rtv);
+
+        // The paint before waited for the GPU, so the allocator is free.
+        const ar_hr = alloc.reset();
+        if (win32.failed(ar_hr)) return failure(device, ar_hr, "CommandAllocator::Reset(background)", diag);
+        const lr_hr = list.reset(alloc, null);
+        if (win32.failed(lr_hr)) return failure(device, lr_hr, "CommandList::Reset(background)", diag);
+        list.resourceBarrier(&.{d3d12.D3D12_RESOURCE_BARRIER.transition(buf, d3d12.D3D12_RESOURCE_STATE_PRESENT, d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET)});
+        const color = dcomp.solidClearColor(r, g, b);
+        list.clearRenderTargetView(self.bg_rtv, &color, &.{});
+        list.resourceBarrier(&.{d3d12.D3D12_RESOURCE_BARRIER.transition(buf, d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET, d3d12.D3D12_RESOURCE_STATE_PRESENT)});
+        const close_hr = list.close();
+        if (win32.failed(close_hr)) {
+            // Per D3D12 spec, Reset() permanently repeats a failed Close() result. Because the
+            // list was never submitted, release it now so the next paint creates a fresh one.
+            com.safeRelease(&self.bg_cmd_list);
+            return failure(device, close_hr, "CommandList::Close(background)", diag);
+        }
+        return buf;
+    }
+};
+
 /// Windows Direct3D 12 backend (single unified DIRECT command list, persistently mapped upload rings,
 /// root CBVs b0/b1 + 4-SRV descriptor table ring, and HWND/DirectComposition swapchains).
 pub const Backend = struct {
@@ -262,6 +542,11 @@ pub const Backend = struct {
     shaders: handles.HandleTable(pipeline.Shader) = .{},
     surfaces: handles.SurfaceTable(*Surface) = .{},
     surfaces_lock: sync.Mutex = .{},
+    /// Serializes `bg_painter`. It is never taken while `surfaces_lock` is held, as the painter
+    /// waits for the GPU, and the render thread never takes it.
+    bg_lock: sync.Mutex = .{},
+    /// Paints the backgrounds of underlay visuals, for the host's thread.
+    bg_painter: DCompSolidPainter = .{},
     present_snapshot: std.ArrayList(*Surface) = .empty,
     /// The `sync_present` surfaces, drawn or not, that `finishSyncPresent` is still to commit.
     sync_snapshot: std.ArrayList(*Surface) = .empty,
@@ -664,6 +949,9 @@ pub const Backend = struct {
         self.surfaces.deinit(gpa);
         self.surfaces_lock.unlock();
         self.surfaces_lock.deinit();
+        // The trees have released the background swapchains, after their last commits.
+        self.bg_painter.deinit();
+        self.bg_lock.deinit();
         self.present_snapshot.deinit(gpa);
         self.sync_snapshot.deinit(gpa);
         self.retry_snapshot.deinit(gpa);
@@ -3056,12 +3344,12 @@ pub const Backend = struct {
         visual_raw: ?*anyopaque,
         bx: i32,
         by: i32,
-        bw: i32,
-        bh: i32,
+        bw: i64,
+        bh: i64,
         cx: i32,
         cy: i32,
-        cw: i32,
-        ch: i32,
+        cw: i64,
+        ch: i64,
         visible: bool,
         diag: *Diag,
     ) Error!void {
@@ -3069,19 +3357,80 @@ pub const Backend = struct {
             diag.set("directx: underlay visual is null");
             return error.InvalidArgument;
         };
-        const vis: *dcomp.IDCompositionVisual = @ptrCast(@alignCast(ptr));
 
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
+        const dc = try self.dcompTreeLocked(handle, diag);
+        // The tree looks the address up before it uses it as a visual.
+        try dc.setUnderlayVisualBounds(@intFromPtr(ptr), bx, by, bw, bh, cx, cy, cw, ch, visible, diag);
+    }
+
+    /// The DirectComposition tree of a surface. The caller holds `surfaces_lock`.
+    fn dcompTreeLocked(self: *Backend, handle: u64, diag: *Diag) Error!*swapchain_mod.DCompTree {
         const slot = self.surfaces.getOpt(handle) orelse {
             diag.print("directx: unknown surface_handle 0x{x}", .{handle});
             return error.UnknownHandle;
         };
-        const dc = if (slot.*.dcomp) |*t| t else {
+        return if (slot.*.dcomp) |*t| t else {
             diag.set("directx: surface does not use DirectComposition");
             return error.Unsupported;
         };
-        try dc.setUnderlayVisualBounds(vis, bx, by, bw, bh, cx, cy, cw, ch, visible, diag);
+    }
+
+    /// Puts an opaque background of the color `rgb` (0x00RRGGBB) directly behind an underlay
+    /// visual, or takes it away if `has_color` is false. `visual_addr` is what the host passed as
+    /// the visual: it is only compared with the surface's visuals, never used as a pointer.
+    ///
+    /// Like the visual's bounds, the change shows with the next commit of the tree.
+    ///
+    /// A new color is painted into a new swapchain, which waits for the GPU. That is done without
+    /// `surfaces_lock`, for the render thread not to wait for it, so the visual is looked up again
+    /// afterwards: the host may have removed it meanwhile.
+    pub fn surfaceDCompSetUnderlayVisualBackground(
+        self: *Backend,
+        handle: u64,
+        visual_addr: usize,
+        has_color: bool,
+        rgb: u32,
+        diag: *Diag,
+    ) Error!void {
+        // 1. Under the lock: look the visual up, and do what needs no painting.
+        var gen: u64 = 0;
+        {
+            self.surfaces_lock.lock();
+            defer self.surfaces_lock.unlock();
+            const dc = try self.dcompTreeLocked(handle, diag);
+            const entry = dc.findUnderlay(visual_addr) orelse {
+                diag.set("directx: unknown DirectComposition underlay visual");
+                return error.UnknownHandle;
+            };
+            if (!has_color) return dc.removeUnderlayBackground(visual_addr, diag);
+            if (entry.has_bg and entry.bg_rgb == rgb and !entry.bg_dirty) return;
+            gen = entry.gen;
+        }
+
+        // 2. Without it: paint.
+        const channels = dcomp.rgbChannels(rgb);
+        const painted = blk: {
+            self.bg_lock.lock();
+            defer self.bg_lock.unlock();
+            break :blk self.bg_painter.createPaintedSwapChain(self.factory4, self.device, channels[0], channels[1], channels[2], diag) catch |err| {
+                if (err == error.DeviceLost) self.markDeviceLost();
+                return err;
+            };
+        };
+
+        // 3. Under the lock again: show it, if the visual is still there.
+        self.surfaces_lock.lock();
+        defer self.surfaces_lock.unlock();
+        const dc = self.dcompTreeLocked(handle, diag) catch |err| {
+            _ = painted.sc.release();
+            return err;
+        };
+        dc.attachUnderlayBackground(self.gpa, visual_addr, gen, painted.sc, rgb, painted.occluded, diag) catch |err| {
+            _ = painted.sc.release();
+            return err;
+        };
     }
 
     pub fn surfaceDCompRemoveUnderlayVisual(
@@ -3090,13 +3439,12 @@ pub const Backend = struct {
         visual_raw: ?*anyopaque,
     ) void {
         const ptr = visual_raw orelse return;
-        const vis: *dcomp.IDCompositionVisual = @ptrCast(@alignCast(ptr));
 
         self.surfaces_lock.lock();
         defer self.surfaces_lock.unlock();
         const slot = self.surfaces.getOpt(handle) orelse return;
         const dc = if (slot.*.dcomp) |*t| t else return;
-        dc.removeUnderlayVisual(vis);
+        dc.removeUnderlayVisual(@intFromPtr(ptr));
     }
 
     pub fn surfaceDCompCommit(self: *Backend, handle: u64, diag: *Diag) Error!void {
@@ -4916,4 +5264,577 @@ test "the spare swapchain goes with trim and with another size" {
     try std.testing.expectEqual(@as(u32, 320), sc.buffer_width);
     try std.testing.expect(try t.end());
     try t.finish();
+}
+
+/// Fake COM objects for `DCompSolidPainter`, which record what it does with them, in order.
+const FakePaint = struct {
+    const max_events = 32;
+    var events: [max_events][]const u8 = undefined;
+    var event_count: usize = 0;
+
+    var factory_vtbl: dxgi.IDXGIFactory4.Vtbl = undefined;
+    var chain_vtbl: dxgi.IDXGISwapChain1.Vtbl = undefined;
+    var buffer_vtbl: d3d12.ID3D12Resource.Vtbl = undefined;
+    var device_vtbl: d3d12.ID3D12Device.Vtbl = undefined;
+    var alloc_vtbl: d3d12.ID3D12CommandAllocator.Vtbl = undefined;
+    var list_vtbl: d3d12.ID3D12GraphicsCommandList.Vtbl = undefined;
+    var queue_vtbl: d3d12.ID3D12CommandQueue.Vtbl = undefined;
+    var fence_vtbl: d3d12.ID3D12Fence.Vtbl = undefined;
+    var heap_vtbl: d3d12.ID3D12DescriptorHeap.Vtbl = undefined;
+    var factory: dxgi.IDXGIFactory4 = undefined;
+    var chain: dxgi.IDXGISwapChain1 = undefined;
+    var buffer: d3d12.ID3D12Resource = undefined;
+    var device: d3d12.ID3D12Device = undefined;
+    var alloc: d3d12.ID3D12CommandAllocator = undefined;
+    var list: d3d12.ID3D12GraphicsCommandList = undefined;
+    var queue: d3d12.ID3D12CommandQueue = undefined;
+    var fence: d3d12.ID3D12Fence = undefined;
+    var heap: d3d12.ID3D12DescriptorHeap = undefined;
+
+    /// The call that fails, by the name of its event.
+    var failing: ?[]const u8 = null;
+    var present_hr: win32.HRESULT = win32.S_OK;
+    var removed_reason: win32.HRESULT = win32.S_OK;
+    /// What the fence tells, and what the queue was last told to signal it with.
+    var completed: u64 = 0;
+    var signaled: u64 = 0;
+    /// What the GPU has done by the time the queue's signal returns.
+    var at_signal: enum { done, busy, removed } = .done;
+    /// What a wait for the event does. The first `early_wakes` return before the GPU is done.
+    var at_wait: enum { done, removed, removed_fence, fails } = .done;
+    var early_wakes: u32 = 0;
+    /// What the painter passed.
+    var desc: dxgi.DXGI_SWAP_CHAIN_DESC1 = undefined;
+    var chain_queue: ?*anyopaque = null;
+    var color: [4]f32 = undefined;
+    var rtv: usize = 0;
+    var painter_releases: u32 = 0;
+
+    fn record(event: []const u8) void {
+        events[event_count] = event;
+        event_count += 1;
+    }
+
+    fn hr(event: []const u8) win32.HRESULT {
+        record(event);
+        if (failing) |f| if (std.mem.eql(u8, f, event)) return win32.E_FAIL;
+        return win32.S_OK;
+    }
+
+    fn createSwapChain(_: *dxgi.IDXGIFactory4, q: *anyopaque, d: *const dxgi.DXGI_SWAP_CHAIN_DESC1, _: ?*dxgi.IDXGIOutput, out: *?*dxgi.IDXGISwapChain1) callconv(.winapi) win32.HRESULT {
+        const res = hr("create");
+        if (win32.failed(res)) return res;
+        chain_queue = q;
+        desc = d.*;
+        out.* = &chain;
+        return res;
+    }
+
+    fn getBuffer(_: *dxgi.IDXGISwapChain1, index: win32.UINT, _: *const com.GUID, out: *?*anyopaque) callconv(.winapi) win32.HRESULT {
+        const res = hr(if (index == 0) "buffer" else "another buffer");
+        if (win32.succeeded(res)) out.* = &buffer;
+        return res;
+    }
+
+    fn present(_: *dxgi.IDXGISwapChain1, interval: win32.UINT, flags: win32.UINT) callconv(.winapi) win32.HRESULT {
+        record(if (interval == 0 and flags == 0) "present" else "present with arguments");
+        return present_hr;
+    }
+
+    fn chainRelease(_: *dxgi.IDXGISwapChain1) callconv(.winapi) u32 {
+        record("release chain");
+        return 0;
+    }
+
+    fn bufferRelease(_: *d3d12.ID3D12Resource) callconv(.winapi) u32 {
+        record("release buffer");
+        return 0;
+    }
+
+    fn createRtv(_: *d3d12.ID3D12Device, res: ?*d3d12.ID3D12Resource, _: ?*const d3d12.D3D12_RENDER_TARGET_VIEW_DESC, dst: d3d12.D3D12_CPU_DESCRIPTOR_HANDLE) callconv(.winapi) void {
+        record(if (res == &buffer) "rtv" else "rtv of something else");
+        rtv = dst.ptr;
+    }
+
+    fn getDeviceRemovedReason(_: *d3d12.ID3D12Device) callconv(.winapi) win32.HRESULT {
+        return removed_reason;
+    }
+
+    fn allocReset(_: *d3d12.ID3D12CommandAllocator) callconv(.winapi) win32.HRESULT {
+        return hr("alloc reset");
+    }
+
+    fn listReset(_: *d3d12.ID3D12GraphicsCommandList, a: *d3d12.ID3D12CommandAllocator, _: ?*d3d12.ID3D12PipelineState) callconv(.winapi) win32.HRESULT {
+        std.debug.assert(a == &alloc);
+        return hr("list reset");
+    }
+
+    fn barrier(_: *d3d12.ID3D12GraphicsCommandList, n: win32.UINT, barriers: [*]const d3d12.D3D12_RESOURCE_BARRIER) callconv(.winapi) void {
+        const t = barriers[0].u.Transition;
+        const present_state = d3d12.D3D12_RESOURCE_STATE_PRESENT;
+        const target_state = d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET;
+        if (n != 1 or t.pResource != &buffer) {
+            record("bad barrier");
+        } else if (t.StateBefore == present_state and t.StateAfter == target_state) {
+            record("to target");
+        } else if (t.StateBefore == target_state and t.StateAfter == present_state) {
+            record("to present");
+        } else {
+            record("bad barrier");
+        }
+    }
+
+    fn clear(_: *d3d12.ID3D12GraphicsCommandList, view: d3d12.D3D12_CPU_DESCRIPTOR_HANDLE, c: *const [4]f32, n: win32.UINT, _: ?[*]const win32.RECT) callconv(.winapi) void {
+        record(if (view.ptr == rtv and n == 0) "clear" else "clear of something else");
+        color = c.*;
+    }
+
+    fn close(_: *d3d12.ID3D12GraphicsCommandList) callconv(.winapi) win32.HRESULT {
+        return hr("close");
+    }
+
+    fn execute(_: *d3d12.ID3D12CommandQueue, n: win32.UINT, lists: [*]const *d3d12.ID3D12GraphicsCommandList) callconv(.winapi) void {
+        record(if (n == 1 and lists[0] == &list) "execute" else "execute something else");
+    }
+
+    fn signal(_: *d3d12.ID3D12CommandQueue, f: *d3d12.ID3D12Fence, value: u64) callconv(.winapi) win32.HRESULT {
+        std.debug.assert(f == &fence);
+        const res = hr("signal");
+        if (win32.failed(res)) return res;
+        signaled = value;
+        switch (at_signal) {
+            .done => completed = value,
+            .busy => {},
+            .removed => completed = std.math.maxInt(u64),
+        }
+        return res;
+    }
+
+    fn getCompletedValue(_: *d3d12.ID3D12Fence) callconv(.winapi) u64 {
+        return completed;
+    }
+
+    fn setEventOnCompletion(_: *d3d12.ID3D12Fence, value: u64, _: win32.HANDLE) callconv(.winapi) win32.HRESULT {
+        return hr(if (value == signaled) "event" else "event for another value");
+    }
+
+    fn wait() bool {
+        record("wait");
+        if (early_wakes > 0) {
+            early_wakes -= 1;
+            return true;
+        }
+        switch (at_wait) {
+            .done => completed = signaled,
+            // The device tells that it is removed, or only its fence does.
+            .removed => removed_reason = win32.DXGI_ERROR_DEVICE_REMOVED,
+            .removed_fence => completed = std.math.maxInt(u64),
+            .fails => return false,
+        }
+        return true;
+    }
+
+    fn painterRelease(_: *anyopaque) callconv(.winapi) u32 {
+        painter_releases += 1;
+        return 0;
+    }
+
+    /// A painter that has made its objects, and the state of a GPU that is done at once.
+    fn createCommandList(
+        _: *d3d12.ID3D12Device,
+        _: u32,
+        _: d3d12.D3D12_COMMAND_LIST_TYPE,
+        _: *d3d12.ID3D12CommandAllocator,
+        _: ?*d3d12.ID3D12PipelineState,
+        _: *const com.GUID,
+        out: *?*anyopaque,
+    ) callconv(.winapi) win32.HRESULT {
+        const res = hr("create list");
+        if (win32.failed(res)) return res;
+        out.* = @ptrCast(&list);
+        return win32.S_OK;
+    }
+
+    fn painter() DCompSolidPainter {
+        factory_vtbl.CreateSwapChainForComposition = createSwapChain;
+        chain_vtbl.GetBuffer = getBuffer;
+        chain_vtbl.Present = present;
+        chain_vtbl.Release = chainRelease;
+        buffer_vtbl.Release = bufferRelease;
+        device_vtbl.CreateRenderTargetView = createRtv;
+        device_vtbl.GetDeviceRemovedReason = getDeviceRemovedReason;
+        device_vtbl.CreateCommandList = createCommandList;
+        alloc_vtbl.Reset = allocReset;
+        alloc_vtbl.Release = @ptrCast(&painterRelease);
+        list_vtbl.Reset = listReset;
+        list_vtbl.ResourceBarrier = barrier;
+        list_vtbl.ClearRenderTargetView = clear;
+        list_vtbl.Close = close;
+        list_vtbl.Release = @ptrCast(&painterRelease);
+        queue_vtbl.ExecuteCommandLists = execute;
+        queue_vtbl.Signal = signal;
+        queue_vtbl.Release = @ptrCast(&painterRelease);
+        fence_vtbl.GetCompletedValue = getCompletedValue;
+        fence_vtbl.SetEventOnCompletion = setEventOnCompletion;
+        fence_vtbl.Release = @ptrCast(&painterRelease);
+        heap_vtbl.Release = @ptrCast(&painterRelease);
+        factory = .{ .vtbl = &factory_vtbl };
+        chain = .{ .vtbl = &chain_vtbl };
+        buffer = .{ .vtbl = &buffer_vtbl };
+        device = .{ .vtbl = &device_vtbl };
+        alloc = .{ .vtbl = &alloc_vtbl };
+        list = .{ .vtbl = &list_vtbl };
+        queue = .{ .vtbl = &queue_vtbl };
+        fence = .{ .vtbl = &fence_vtbl };
+        heap = .{ .vtbl = &heap_vtbl };
+        event_count = 0;
+        failing = null;
+        present_hr = win32.S_OK;
+        removed_reason = win32.S_OK;
+        completed = 0;
+        signaled = 0;
+        at_signal = .done;
+        at_wait = .done;
+        early_wakes = 0;
+        chain_queue = null;
+        rtv = 0;
+        painter_releases = 0;
+        DCompSolidPainter.test_wait = wait;
+        return .{
+            .bg_queue = &queue,
+            .bg_alloc = &alloc,
+            .bg_cmd_list = &list,
+            .bg_rtv_heap = &heap,
+            .bg_rtv = .{ .ptr = 0x1000 },
+            .bg_fence = &fence,
+            // Never waited for: `wait` stands in.
+            .bg_event = @ptrFromInt(0x10),
+        };
+    }
+
+    fn done() void {
+        DCompSolidPainter.test_wait = null;
+    }
+
+    fn paint(p: *DCompSolidPainter) Error!DCompSolidPainter.Painted {
+        var diag = Diag.none();
+        return p.createPaintedSwapChain(&factory, &device, 0x11, 0x22, 0x33, &diag);
+    }
+
+    fn expectEvents(want: []const []const u8) !void {
+        defer event_count = 0;
+        errdefer for (events[0..event_count]) |e| std.debug.print("event: {s}\n", .{e});
+        try std.testing.expectEqual(want.len, event_count);
+        for (want, events[0..event_count]) |w, got| try std.testing.expectEqualStrings(w, got);
+    }
+
+    /// What every paint does until the queue has its commands and the swapchain is presented.
+    const submitted = [_][]const u8{ "create", "buffer", "rtv", "alloc reset", "list reset", "to target", "clear", "to present", "close", "execute", "present", "signal" };
+
+    fn expectSubmittedThen(then: []const []const u8) !void {
+        var want: [max_events][]const u8 = undefined;
+        @memcpy(want[0..submitted.len], &submitted);
+        @memcpy(want[submitted.len..][0..then.len], then);
+        try expectEvents(want[0 .. submitted.len + then.len]);
+    }
+};
+
+test "a background is one opaque pixel in a swapchain of its own, presented once the GPU is done" {
+    const f = FakePaint;
+    var painter = f.painter();
+    defer f.done();
+
+    const painted = try f.paint(&painter);
+    try f.expectSubmittedThen(&.{"release buffer"});
+    try std.testing.expectEqual(&f.chain, painted.sc);
+    try std.testing.expect(!painted.occluded);
+    try std.testing.expect(!painter.poisoned);
+    try std.testing.expectEqual(@as(u64, 1), painter.bg_fence_val);
+
+    // The swapchain is the queue's own, not the render thread's.
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&f.queue)), f.chain_queue);
+    try std.testing.expectEqual(@as(usize, 0x1000), f.rtv);
+    try std.testing.expectEqual([4]f32{ 17.0 / 255.0, 34.0 / 255.0, 51.0 / 255.0, 1 }, f.color);
+    try std.testing.expectEqual([2]u32{ 1, 1 }, [2]u32{ f.desc.Width, f.desc.Height });
+    try std.testing.expectEqual(dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, f.desc.Format);
+    try std.testing.expectEqual(@as(win32.BOOL, 0), f.desc.Stereo);
+    try std.testing.expectEqual([2]u32{ 1, 0 }, [2]u32{ f.desc.SampleDesc.Count, f.desc.SampleDesc.Quality });
+    try std.testing.expectEqual(dxgi.DXGI_USAGE_RENDER_TARGET_OUTPUT, f.desc.BufferUsage);
+    try std.testing.expectEqual(@as(u32, 2), f.desc.BufferCount);
+    try std.testing.expectEqual(dxgi.DXGI_SCALING_STRETCH, f.desc.Scaling);
+    try std.testing.expectEqual(dxgi.DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, f.desc.SwapEffect);
+    try std.testing.expectEqual(dxgi.DXGI_ALPHA_MODE_IGNORE, f.desc.AlphaMode);
+    try std.testing.expectEqual(@as(u32, 0), f.desc.Flags);
+
+    // A GPU that is not done yet is waited for, also if it wakes the wait too early.
+    f.at_signal = .busy;
+    _ = try f.paint(&painter);
+    try f.expectSubmittedThen(&.{ "event", "wait", "release buffer" });
+    try std.testing.expectEqual(@as(u64, 2), painter.bg_fence_val);
+    f.early_wakes = 2;
+    _ = try f.paint(&painter);
+    try f.expectSubmittedThen(&.{ "event", "wait", "event", "wait", "event", "wait", "release buffer" });
+
+    // An occluded window is not a failure. The caller is told.
+    f.present_hr = win32.DXGI_STATUS_OCCLUDED;
+    const occluded = try f.paint(&painter);
+    try f.expectSubmittedThen(&.{ "event", "wait", "release buffer" });
+    try std.testing.expect(occluded.occluded);
+    try std.testing.expect(!painter.poisoned);
+}
+
+test "a failed Present still waits for the GPU before the swapchain is released" {
+    const f = FakePaint;
+    var painter = f.painter();
+    defer f.done();
+
+    f.at_signal = .busy;
+    f.present_hr = win32.E_FAIL;
+    try std.testing.expectError(error.Internal, f.paint(&painter));
+    try f.expectSubmittedThen(&.{ "event", "wait", "release buffer", "release chain" });
+    try std.testing.expect(!painter.poisoned);
+
+    f.present_hr = win32.DXGI_ERROR_DEVICE_REMOVED;
+    try std.testing.expectError(error.DeviceLost, f.paint(&painter));
+    try f.expectSubmittedThen(&.{ "event", "wait", "release buffer", "release chain" });
+    try std.testing.expect(!painter.poisoned);
+
+    // The painter still works.
+    f.present_hr = win32.S_OK;
+    _ = try f.paint(&painter);
+    try f.expectSubmittedThen(&.{ "event", "wait", "release buffer" });
+}
+
+test "a paint that fails before its commands are submitted releases what it made" {
+    const f = FakePaint;
+    var painter = f.painter();
+    defer f.done();
+
+    const cases = [_]struct { fail: []const u8, events: []const []const u8 }{
+        .{ .fail = "create", .events = &.{"create"} },
+        .{ .fail = "buffer", .events = &.{ "create", "buffer", "release chain" } },
+        .{ .fail = "alloc reset", .events = &.{ "create", "buffer", "rtv", "alloc reset", "release buffer", "release chain" } },
+        .{ .fail = "list reset", .events = &.{ "create", "buffer", "rtv", "alloc reset", "list reset", "release buffer", "release chain" } },
+        .{ .fail = "close", .events = &.{ "create", "buffer", "rtv", "alloc reset", "list reset", "to target", "clear", "to present", "close", "release buffer", "release chain" } },
+    };
+    for (cases) |case| {
+        f.failing = case.fail;
+        try std.testing.expectError(error.Internal, f.paint(&painter));
+        try f.expectEvents(case.events);
+        try std.testing.expect(!painter.poisoned);
+        try std.testing.expectEqual(@as(u64, 0), painter.bg_fence_val);
+    }
+    // After the pre-submit Close failure above, bg_cmd_list was discarded so the next paint
+    // creates a fresh closed command list instead of hitting D3D12's permanent Reset failure.
+    try std.testing.expect(painter.bg_cmd_list == null);
+    // A removed device is what failed (recreating the list succeeds, then Close fails again).
+    f.removed_reason = win32.DXGI_ERROR_DEVICE_REMOVED;
+    f.failing = "close";
+    // Note: ensureInit closes the freshly created list; fail on the recording close via a counter
+    // isn't needed if we pre-set bg_cmd_list = &f.list to isolate the removed-device path, then
+    // test clean recovery after a failed recording Close below.
+    painter.bg_cmd_list = &f.list;
+    try std.testing.expectError(error.DeviceLost, f.paint(&painter));
+    try f.expectEvents(&.{ "create", "buffer", "rtv", "alloc reset", "list reset", "to target", "clear", "to present", "close", "release buffer", "release chain" });
+    try std.testing.expect(painter.bg_cmd_list == null);
+
+    // Recovery after a failed pre-submit Close: ensureInit recreates a fresh closed list and
+    // painting succeeds cleanly.
+    f.removed_reason = win32.S_OK;
+    f.failing = null;
+    _ = try f.paint(&painter);
+    try f.expectEvents(&.{
+        "create list", "close",
+        "create", "buffer", "rtv", "alloc reset", "list reset", "to target", "clear", "to present", "close", "execute", "present", "signal", "release buffer",
+    });
+}
+
+test "a paint that cannot tell whether the GPU is done releases nothing, and is the painter's last" {
+    const f = FakePaint;
+    const Case = struct { fail: ?[]const u8, events: []const []const u8 };
+    const cases = [_]Case{
+        .{ .fail = "signal", .events = &.{} },
+        .{ .fail = "event", .events = &.{"event"} },
+        .{ .fail = null, .events = &.{ "event", "wait" } }, // the wait fails
+    };
+    for (cases) |case| {
+        for ([_]bool{ false, true }) |removed| {
+            var painter = f.painter();
+            defer f.done();
+            f.at_signal = .busy;
+            f.failing = case.fail;
+            if (case.fail == null) f.at_wait = .fails;
+            if (removed) f.removed_reason = win32.DXGI_ERROR_DEVICE_REMOVED;
+            // Present failed as well: the swapchain is kept even so.
+            f.present_hr = win32.E_FAIL;
+
+            try std.testing.expectError(if (removed) error.DeviceLost else error.Internal, f.paint(&painter));
+            try f.expectSubmittedThen(case.events);
+            try std.testing.expect(painter.poisoned);
+
+            // Nothing more is made, and nothing is released with the backend.
+            f.failing = null;
+            f.at_wait = .done;
+            f.removed_reason = win32.S_OK;
+            f.present_hr = win32.S_OK;
+            try std.testing.expectError(error.Internal, f.paint(&painter));
+            try f.expectEvents(&.{});
+            painter.deinit();
+            try std.testing.expectEqual(@as(u32, 0), f.painter_releases);
+            try std.testing.expect(painter.bg_queue != null and painter.bg_event != null);
+        }
+    }
+}
+
+test "a device removed during a paint is told as lost, with nothing left in use" {
+    const f = FakePaint;
+    var painter = f.painter();
+    defer f.done();
+
+    // The fence of a removed device has the largest value, which is not a completed paint.
+    f.at_signal = .removed;
+    try std.testing.expectError(error.DeviceLost, f.paint(&painter));
+    try f.expectSubmittedThen(&.{ "release buffer", "release chain" });
+    try std.testing.expect(!painter.poisoned);
+
+    // Removed while the paint waits, which ends the wait.
+    for ([_]@TypeOf(f.at_wait){ .removed, .removed_fence }) |at_wait| {
+        f.completed = 0;
+        f.removed_reason = win32.S_OK;
+        f.at_signal = .busy;
+        f.at_wait = at_wait;
+        try std.testing.expectError(error.DeviceLost, f.paint(&painter));
+        try f.expectSubmittedThen(&.{ "event", "wait", "release buffer", "release chain" });
+        try std.testing.expect(!painter.poisoned);
+    }
+}
+
+test "DCompSolidPainter.deinit releases its objects once" {
+    const f = FakePaint;
+    var painter = f.painter();
+    defer f.done();
+    painter.bg_event = null; // not a real event to close
+    _ = try f.paint(&painter);
+
+    painter.deinit();
+    try std.testing.expectEqual(@as(u32, 5), f.painter_releases); // queue, allocator, list, heap and fence
+    try std.testing.expect(painter.bg_queue == null and painter.bg_alloc == null and painter.bg_cmd_list == null);
+    try std.testing.expect(painter.bg_rtv_heap == null and painter.bg_fence == null);
+    painter.deinit();
+    try std.testing.expectEqual(@as(u32, 5), f.painter_releases);
+}
+
+test "an underlay visual gets, changes and loses its background with the real Direct3D and DirectComposition" {
+    const T = SyncPresentTest;
+    if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
+    var user32 = T.dynlib.DynLib.open("user32.dll") catch |err| return T.unavailable("user32.dll", @errorName(err));
+    defer user32.close();
+    const hwnd = T.createWindow(&user32) orelse return T.unavailable("a window", "CreateWindowExA failed");
+    defer T.destroyWindow(&user32, hwnd);
+
+    var diag_buf: [256]u8 = undefined;
+    var diag = Diag.init(&diag_buf, diag_buf.len);
+    errdefer std.debug.print("diag: {s}\n", .{diag.slice()});
+    var opts = std.mem.zeroes(abi.DeviceOptions);
+    opts.flags = abi.device_warp;
+    opts.frames_in_flight = 2;
+    var caps: abi.DriverCaps = undefined;
+    const backend = Backend.init(std.testing.allocator, &opts, &caps, &diag) catch
+        return T.unavailable("a WARP device", diag.slice());
+    // A background that is still shown goes with the backend.
+    defer backend.deinit();
+    if (!backend.supports_dcomp) return T.unavailable("DirectComposition", "the device does not support it");
+
+    var desc = std.mem.zeroes(abi.SurfaceDesc);
+    desc.kind = @backingInt(abi.SurfaceKind.hwnd);
+    desc.handle1 = @intFromPtr(hwnd);
+    var surface_caps: abi.SurfaceCaps = undefined;
+    const handle = try backend.createSurface(&desc, &surface_caps, &diag);
+    const surf = backend.surfaces.getOpt(handle).?.*;
+    if (surf.dcomp == null) return T.unavailable("DirectComposition", "the surface does not use it");
+    const tree = &surf.dcomp.?;
+    const painter = &backend.bg_painter;
+
+    const visual = try backend.surfaceDCompCreateUnderlayVisual(handle, &diag);
+    const addr = @intFromPtr(visual);
+    const entry = tree.findUnderlay(addr).?;
+
+    // No background yet: taking it away does nothing, and makes no painter.
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, false, 0, &diag);
+    try std.testing.expect(!entry.has_bg);
+    try std.testing.expect(painter.bg_queue == null);
+
+    // The first color, before the visual has bounds.
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, true, 0x112233, &diag);
+    try std.testing.expect(entry.has_bg and entry.bg_visual != null and entry.bg_swapchain != null);
+    try std.testing.expectEqual(@as(u32, 0x112233), entry.bg_rgb);
+    try std.testing.expectEqual(@as(u64, 1), painter.bg_fence_val);
+    try std.testing.expectEqual(@as(u64, 1), painter.bg_fence.?.getCompletedValue());
+    try std.testing.expect(!painter.poisoned);
+    try std.testing.expect(painter.bg_queue.? != backend.cmd_queue);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+    try backend.surfaceDCompSetUnderlayVisualBounds(handle, visual, 10, 20, 200, 100, 0, 0, 0, 0, true, &diag);
+    try backend.surfaceDCompCommit(handle, &diag);
+
+    // The same color again paints nothing, unless the Present told of an occluded window.
+    const first = entry.bg_swapchain.?;
+    if (!entry.bg_dirty) {
+        try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, true, 0x112233, &diag);
+        try std.testing.expectEqual(first, entry.bg_swapchain.?);
+        try std.testing.expectEqual(@as(u64, 1), painter.bg_fence_val);
+    }
+
+    // Another color is another swapchain. The first one is released with the commit.
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, true, 0x445566, &diag);
+    try std.testing.expect(entry.bg_swapchain.? != first);
+    try std.testing.expectEqual(@as(u32, 0x445566), entry.bg_rgb);
+    try std.testing.expectEqual(@as(u64, 2), painter.bg_fence_val);
+    try std.testing.expectEqual(@as(usize, 1), tree.retired_bg.items.len);
+    try std.testing.expectEqual(first, tree.retired_bg.items[0]);
+    try backend.surfaceDCompSetUnderlayVisualBounds(handle, visual, 30, 40, 50, 60, 35, 45, 10, 10, true, &diag);
+    try backend.surfaceDCompSetUnderlayVisualBounds(handle, visual, 30, 40, 50, 60, 0, 0, 0, 0, false, &diag);
+    try backend.surfaceDCompCommit(handle, &diag);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+
+    // Without a color. Again, it does nothing.
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, false, 0, &diag);
+    try std.testing.expect(!entry.has_bg and entry.bg_visual == null and entry.bg_swapchain == null);
+    try std.testing.expectEqual(@as(usize, 1), tree.retired_bg.items.len);
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, false, 0, &diag);
+    try std.testing.expectEqual(@as(usize, 1), tree.retired_bg.items.len);
+    try backend.surfaceDCompCommit(handle, &diag);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+
+    // What is not an underlay visual of the surface is refused before it is used as a pointer:
+    // misaligned addresses, the address of something else, and another surface.
+    const paints = painter.bg_fence_val;
+    for ([_]usize{ 1, 0x1001, addr + 1, addr + @sizeOf(usize), @intFromPtr(tree.root_visual), @intFromPtr(tree.swapchain_visual) }) |bad| {
+        try std.testing.expectError(error.UnknownHandle, backend.surfaceDCompSetUnderlayVisualBackground(handle, bad, true, 0x112233, &diag));
+        try std.testing.expectError(error.UnknownHandle, backend.surfaceDCompSetUnderlayVisualBackground(handle, bad, false, 0, &diag));
+        try std.testing.expectError(error.UnknownHandle, backend.surfaceDCompSetUnderlayVisualBounds(handle, @ptrFromInt(bad), 0, 0, 1, 1, 0, 0, 0, 0, true, &diag));
+        backend.surfaceDCompRemoveUnderlayVisual(handle, @ptrFromInt(bad));
+    }
+    try std.testing.expectError(error.UnknownHandle, backend.surfaceDCompSetUnderlayVisualBackground(handle +% 1, addr, true, 0x112233, &diag));
+    try std.testing.expectEqual(paints, painter.bg_fence_val);
+    try std.testing.expectEqual(@as(usize, 1), tree.underlay_visuals.items.len);
+    try std.testing.expect(!backend.isDeviceLost());
+
+    // A visual removed with its background, and then unknown.
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, true, 0x778899, &diag);
+    backend.surfaceDCompRemoveUnderlayVisual(handle, visual);
+    try std.testing.expectEqual(@as(usize, 0), tree.underlay_visuals.items.len);
+    try std.testing.expectEqual(@as(usize, 1), tree.retired_bg.items.len);
+    try std.testing.expectError(error.UnknownHandle, backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, true, 0x778899, &diag));
+    try std.testing.expectError(error.UnknownHandle, backend.surfaceDCompSetUnderlayVisualBackground(handle, addr, false, 0, &diag));
+    try backend.surfaceDCompCommit(handle, &diag);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+
+    // Two visuals with backgrounds, one of them replaced without a commit, are left to deinit.
+    const second = try backend.surfaceDCompCreateUnderlayVisual(handle, &diag);
+    const third = try backend.surfaceDCompCreateUnderlayVisual(handle, &diag);
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, @intFromPtr(second), true, 0x000000, &diag);
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, @intFromPtr(third), true, 0xffffff, &diag);
+    try backend.surfaceDCompSetUnderlayVisualBackground(handle, @intFromPtr(third), true, 0xff0000, &diag);
+    try std.testing.expect(!painter.poisoned);
+    try std.testing.expect(!backend.isDeviceLost());
 }

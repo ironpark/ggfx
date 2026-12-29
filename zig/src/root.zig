@@ -804,18 +804,18 @@ pub export fn ggfx_surface_dcomp_create_underlay_visual(
     return .ok;
 }
 
-/// Origin and size of an `abi.Rect`; an empty or inverted rect is all zeros, and a size too large
-/// for i32 saturates.
-const RectParts = struct { x: i32, y: i32, w: i32, h: i32 };
+/// Origin and 64-bit size of an `abi.Rect`; an empty or inverted rect is all zeros. Using i64
+/// extents preserves the full right/bottom endpoint even when `x1 - x0` exceeds `maxInt(i32)`
+/// (e.g. `[-2147483648, 1024)`).
+const RectParts = struct { x: i32, y: i32, w: i64, h: i64 };
 
 fn rectParts(r: abi.Rect) RectParts {
     if (r.x1 <= r.x0 or r.y1 <= r.y0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    const max: i64 = std.math.maxInt(i32);
     return .{
         .x = r.x0,
         .y = r.y0,
-        .w = @intCast(@min(@as(i64, r.x1) - r.x0, max)),
-        .h = @intCast(@min(@as(i64, r.y1) - r.y0, max)),
+        .w = @as(i64, r.x1) - r.x0,
+        .h = @as(i64, r.y1) - r.y0,
     };
 }
 
@@ -867,6 +867,80 @@ pub export fn ggfx_surface_dcomp_set_underlay_visual_bounds(
         return errors.toStatus(err);
     };
     return .ok;
+}
+
+/// Validates and dispatches `ggfx_surface_dcomp_set_underlay_visual_background`; generic over the
+/// backend so that tests can run it against a mock. The backend gets the visual as a raw address,
+/// to compare with the addresses of its live visuals before it casts it to a typed pointer: a
+/// caller's bogus address may be misaligned.
+fn callSurfaceDCompSetUnderlayVisualBackground(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    surface_handle: u64,
+    visual: ?*anyopaque,
+    has_color: u32,
+    rgb: u32,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    if (surface_handle == 0) {
+        diag.set("surface_handle is 0");
+        return .err_invalid_argument;
+    }
+    const visual_addr: usize = @intFromPtr(visual orelse {
+        diag.set("visual is null");
+        return .err_invalid_argument;
+    });
+    if (has_color != 0 and (rgb & 0xff000000) != 0) {
+        diag.print("rgb 0x{x:0>8} has bits set above 0x00RRGGBB", .{rgb});
+        return .err_invalid_argument;
+    }
+    if (!comptime @hasDecl(Impl, "surfaceDCompSetUnderlayVisualBackground")) {
+        diag.set("DirectComposition underlay visual backgrounds are not supported by this backend");
+        return .err_unsupported;
+    }
+    // rgb means nothing without a color; the backend never sees what the caller left there.
+    impl.surfaceDCompSetUnderlayVisualBackground(
+        surface_handle,
+        visual_addr,
+        has_color != 0,
+        if (has_color != 0) rgb else 0,
+        diag,
+    ) catch |err| {
+        if (err == error.DeviceLost or impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    return .ok;
+}
+
+pub export fn ggfx_surface_dcomp_set_underlay_visual_background(
+    dev_opt: ?*Device,
+    surface_handle: u64,
+    visual: ?*anyopaque,
+    has_color: u32,
+    rgb: u32,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callSurfaceDCompSetUnderlayVisualBackground(
+        backend.Impl,
+        dev,
+        dev.impl,
+        surface_handle,
+        visual,
+        has_color,
+        rgb,
+        &diag,
+    );
 }
 
 pub export fn ggfx_surface_dcomp_remove_underlay_visual(
@@ -1954,6 +2028,8 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(@as(?*anyopaque, null), ggfx_surface_dcomp_device(null, 1));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_create_underlay_visual(null, 1, &visual, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(null, 1, visual, &underlay_rect, &underlay_rect, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_background(null, 1, visual, 1, 0x00112233, &err_buf, err_buf.len));
+    try std.testing.expectEqualStrings("dev is null", std.mem.sliceTo(&err_buf, 0));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_commit(null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_finish_sync_present(null, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(u32, 0), ggfx_surface_try_sync_present(null, 1));
@@ -1983,6 +2059,23 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(@as(?*anyopaque, null), visual);
     try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), null, null, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
+    // The background export checks its arguments before it reports the backend as unsupported.
+    // 0x11 is a misaligned address: no backend may cast it before it knows the visual.
+    const bg = ggfx_surface_dcomp_set_underlay_visual_background;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, bg(dev, 0, @ptrFromInt(0x11), 1, 0x00112233, &err_buf, err_buf.len));
+    try std.testing.expectEqualStrings("surface_handle is 0", std.mem.sliceTo(&err_buf, 0));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, bg(dev, 1, null, 1, 0x00112233, &err_buf, err_buf.len));
+    try std.testing.expectEqualStrings("visual is null", std.mem.sliceTo(&err_buf, 0));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, bg(dev, 1, null, 0, 0, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, bg(dev, 1, @ptrFromInt(0x11), 1, 0x01000000, &err_buf, err_buf.len));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "0x01000000") != null);
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, bg(dev, 1, @ptrFromInt(0x11), 0xffffffff, 0xff000000, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_unsupported, bg(dev, 1, @ptrFromInt(0x11), 1, 0x00ffffff, &err_buf, err_buf.len));
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(&err_buf, 0), "not supported by this backend") != null);
+    try std.testing.expectEqual(abi.Status.err_unsupported, bg(dev, 1, @ptrFromInt(0x11), 1, 0, &err_buf, err_buf.len));
+    // Without a color, rgb is ignored, whatever its high bits.
+    try std.testing.expectEqual(abi.Status.err_unsupported, bg(dev, 1, @ptrFromInt(0x11), 0, 0x01000000, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_unsupported, bg(dev, 1, @ptrFromInt(0x11), 0, 0xffffffff, &err_buf, err_buf.len));
     ggfx_surface_dcomp_remove_underlay_visual(dev, 1, @ptrFromInt(0x10));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_finish_sync_present(dev, &err_buf, err_buf.len));
@@ -2009,6 +2102,9 @@ test "optional DComp and Vulkan DMA-BUF exports enforce null checks, unsupported
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_retire_poll(dev, null, 4, &retired_count, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(u32, 7), retired_count);
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_set_underlay_visual_bounds(dev, 1, @ptrFromInt(0x10), &underlay_rect, null, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, bg(dev, 0, null, 1, 0xff000000, &err_buf, err_buf.len));
+    try std.testing.expectEqualStrings("device is lost", std.mem.sliceTo(&err_buf, 0));
+    try std.testing.expectEqual(abi.Status.err_device_lost, bg(dev, 1, @ptrFromInt(0x11), 1, 0x00112233, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_surface_dcomp_commit(dev, 1, &err_buf, err_buf.len));
     try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_finish_sync_present(dev, &err_buf, err_buf.len));
     try std.testing.expectEqual(@as(u32, 0), ggfx_surface_try_sync_present(dev, 1));
@@ -2373,6 +2469,129 @@ test "external image dispatch publishes dimensions only on success, clamps forma
     try std.testing.expect(dev2.isLost());
     try std.testing.expectEqual(@as(u32, 33), w);
     try std.testing.expectEqual(@as(u32, 19), h);
+}
+
+test "DComp underlay background dispatch validates first, passes the raw visual address, and latches device-lost" {
+    const MockBackend = struct {
+        fail_err: ?Error = null,
+        lost: bool = false,
+        calls: u32 = 0,
+        last_handle: u64 = 0,
+        last_visual_addr: usize = 0,
+        last_has_color: bool = false,
+        last_rgb: u32 = 0,
+
+        pub fn isDeviceLost(self: *const @This()) bool {
+            return self.lost;
+        }
+
+        pub fn surfaceDCompSetUnderlayVisualBackground(
+            self: *@This(),
+            handle: u64,
+            visual_addr: usize,
+            has_color: bool,
+            rgb: u32,
+            diag: *Diag,
+        ) Error!void {
+            self.calls += 1;
+            self.last_handle = handle;
+            self.last_visual_addr = visual_addr;
+            self.last_has_color = has_color;
+            self.last_rgb = rgb;
+            if (self.fail_err) |err| {
+                diag.set("mock background failure");
+                return err;
+            }
+        }
+    };
+    const call = callSurfaceDCompSetUnderlayVisualBackground;
+
+    var dev = Device{
+        .alloc_state = .init,
+        .impl = undefined,
+    };
+    var mock = MockBackend{};
+    var err_buf: [256]u8 = @splat(0);
+    var diag = Diag.init(&err_buf, err_buf.len);
+    // Misaligned for any COM interface pointer: it must reach the backend as a plain address.
+    const odd: ?*anyopaque = @ptrFromInt(0x1235);
+
+    // Invalid arguments never reach the backend.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, call(MockBackend, &dev, &mock, 0, odd, 1, 0x00112233, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, call(MockBackend, &dev, &mock, 7, null, 1, 0x00112233, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, call(MockBackend, &dev, &mock, 7, null, 0, 0, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, call(MockBackend, &dev, &mock, 7, odd, 1, 0x01000000, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, call(MockBackend, &dev, &mock, 7, odd, 1, 0x80112233, &diag));
+    try std.testing.expectEqual(@as(u32, 0), mock.calls);
+
+    // A color arrives as it is, with the visual's raw address.
+    try std.testing.expectEqual(abi.Status.ok, call(MockBackend, &dev, &mock, 7, odd, 1, 0x00112233, &diag));
+    try std.testing.expectEqual(@as(u32, 1), mock.calls);
+    try std.testing.expectEqual(@as(u64, 7), mock.last_handle);
+    try std.testing.expectEqual(@as(usize, 0x1235), mock.last_visual_addr);
+    try std.testing.expect(mock.last_has_color);
+    try std.testing.expectEqual(@as(u32, 0x00112233), mock.last_rgb);
+
+    // Any nonzero has_color is a color; black is one too.
+    try std.testing.expectEqual(abi.Status.ok, call(MockBackend, &dev, &mock, 7, odd, 0x100, 0, &diag));
+    try std.testing.expect(mock.last_has_color);
+    try std.testing.expectEqual(@as(u32, 0), mock.last_rgb);
+
+    // Without a color, rgb is ignored and the backend gets 0 for it.
+    try std.testing.expectEqual(abi.Status.ok, call(MockBackend, &dev, &mock, 7, odd, 0, 0xffffffff, &diag));
+    try std.testing.expectEqual(@as(u32, 3), mock.calls);
+    try std.testing.expect(!mock.last_has_color);
+    try std.testing.expectEqual(@as(u32, 0), mock.last_rgb);
+
+    // A backend error is reported as it is, with the backend's message, and does not lose the device.
+    mock.fail_err = error.UnknownHandle;
+    try std.testing.expectEqual(abi.Status.err_unknown_handle, call(MockBackend, &dev, &mock, 7, odd, 1, 0, &diag));
+    try std.testing.expectEqualStrings("mock background failure", std.mem.sliceTo(&err_buf, 0));
+    mock.fail_err = error.Internal;
+    try std.testing.expectEqual(abi.Status.err_internal, call(MockBackend, &dev, &mock, 7, odd, 1, 0, &diag));
+    try std.testing.expect(!dev.isLost());
+
+    // Any error of a backend that lost its device latches the loss.
+    mock.lost = true;
+    try std.testing.expectEqual(abi.Status.err_device_lost, call(MockBackend, &dev, &mock, 7, odd, 1, 0, &diag));
+    try std.testing.expect(dev.isLost());
+
+    // A lost device is reported before the arguments are checked, and the backend is not called.
+    const calls = mock.calls;
+    try std.testing.expectEqual(abi.Status.err_device_lost, call(MockBackend, &dev, &mock, 0, null, 1, 0xff000000, &diag));
+    try std.testing.expectEqual(abi.Status.err_device_lost, call(MockBackend, &dev, &mock, 7, odd, 1, 0, &diag));
+    try std.testing.expectEqual(calls, mock.calls);
+
+    // error.DeviceLost latches the loss even before the backend itself reports it.
+    var dev2 = Device{
+        .alloc_state = .init,
+        .impl = undefined,
+    };
+    mock.lost = false;
+    mock.fail_err = error.DeviceLost;
+    try std.testing.expectEqual(abi.Status.err_device_lost, call(MockBackend, &dev2, &mock, 7, odd, 0, 0, &diag));
+    try std.testing.expect(dev2.isLost());
+
+    // A backend without the method is unsupported, after the arguments are checked.
+    const Bare = struct {
+        pub fn isDeviceLost(_: *const @This()) bool {
+            return false;
+        }
+    };
+    var bare = Bare{};
+    var dev3 = Device{
+        .alloc_state = .init,
+        .impl = undefined,
+    };
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, call(Bare, &dev3, &bare, 7, odd, 1, 0x01000000, &diag));
+    try std.testing.expectEqual(abi.Status.err_unsupported, call(Bare, &dev3, &bare, 7, odd, 1, 0x00112233, &diag));
+    try std.testing.expect(!dev3.isLost());
+
+    // Go calls the export through purego: seven arguments, within the eight it passes in registers.
+    try std.testing.expectEqual(
+        @as(usize, 7),
+        @typeInfo(@TypeOf(ggfx_surface_dcomp_set_underlay_visual_background)).@"fn".param_types.len,
+    );
 }
 
 test "NV12 exports take eight arguments, the info query six" {
@@ -2947,11 +3166,12 @@ test {
     _ = null_backend;
 }
 
-test "rectParts turns an ABI rect into origin and size, saturating and zeroing empty rects" {
+test "rectParts turns an ABI rect into origin and i64 size, zeroing empty rects" {
     const max = std.math.maxInt(i32);
     const min = std.math.minInt(i32);
     try std.testing.expectEqual(RectParts{ .x = 2, .y = 3, .w = 5, .h = 7 }, rectParts(.{ .x0 = 2, .y0 = 3, .x1 = 7, .y1 = 10 }));
     try std.testing.expectEqual(RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 }, rectParts(.{ .x0 = 5, .y0 = 0, .x1 = 5, .y1 = 10 }));
     try std.testing.expectEqual(RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 }, rectParts(.{ .x0 = 9, .y0 = 9, .x1 = 1, .y1 = 1 }));
-    try std.testing.expectEqual(RectParts{ .x = min, .y = min, .w = max, .h = max }, rectParts(.{ .x0 = min, .y0 = min, .x1 = max, .y1 = max }));
+    try std.testing.expectEqual(RectParts{ .x = min, .y = min, .w = @as(i64, max) - min, .h = @as(i64, max) - min }, rectParts(.{ .x0 = min, .y0 = min, .x1 = max, .y1 = max }));
+    try std.testing.expectEqual(RectParts{ .x = min, .y = 0, .w = @as(i64, 1024) - min, .h = 10 }, rectParts(.{ .x0 = min, .y0 = 0, .x1 = 1024, .y1 = 10 }));
 }

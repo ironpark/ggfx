@@ -16,7 +16,9 @@ package directx
 
 import (
 	"errors"
+	"fmt"
 	"image"
+	"image/color"
 	"math"
 	"slices"
 	"sync"
@@ -33,7 +35,8 @@ import (
 //
 //	target
 //	└── root
-//	    ├── underlays[0..N]  native child views, such as WebView2, below the swap chain
+//	    ├── underlays[0..N]  native child views, such as WebView2, below the swap chain, each
+//	    │                    right above its opaque background, if it has one
 //	    └── content          the swap chain
 //
 // The tree is made with the surface, before its first screen image, so that a host can attach
@@ -49,7 +52,18 @@ type dcompTree struct {
 	target    *_IDCompositionTarget
 	root      *_IDCompositionVisual
 	content   *_IDCompositionVisual
-	underlays []*_IDCompositionVisual
+	underlays []underlayEntry
+
+	// nextGen is the gen of the underlay created last.
+	nextGen uint64
+
+	// retiredBg are the swap chains of the backgrounds that were replaced or removed since the last
+	// commit that succeeded. The window might show them until the next one does, which releases them.
+	retiredBg []*_IDXGISwapChain
+
+	// pendingBgRemoval holds background visuals whose RemoveVisual failed during RemoveUnderlayVisual.
+	// Detachment is retried before every subsequent commit so neither visual nor swap chain is lost.
+	pendingBgRemoval []pendingBgVisual
 
 	// batch is set while a present runs the hooks of SyncNextPresent. The host's commits do nothing
 	// meanwhile, as the driver commits what the hooks changed together with the frame.
@@ -132,17 +146,56 @@ func newDCompTree(window windows.HWND) (_ *dcompTree, ferr error) {
 	return t, nil
 }
 
-// release removes the underlays the host left and releases the whole tree.
+// pendingBgVisual holds a background visual and its swap chain when RemoveVisual failed during
+// RemoveUnderlayVisual, keeping ownership until detachment succeeds on a retry or tree release.
+type pendingBgVisual struct {
+	visual    *_IDCompositionVisual
+	swapChain *_IDXGISwapChain
+}
+
+// release removes the underlays the host left, with their backgrounds, and releases the whole tree. It
+// may be called again. It only releases references: the painter of the backgrounds might be closed
+// already.
 func (t *dcompTree) release() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for _, v := range t.underlays {
-		if t.root != nil {
-			_ = t.root.RemoveVisual(v)
+	hadBg := len(t.retiredBg) > 0 || len(t.pendingBgRemoval) > 0
+	for _, u := range t.underlays {
+		if u.bgVisual != nil {
+			hadBg = true
+			if t.root != nil {
+				_ = t.root.RemoveVisual(u.bgVisual)
+			}
+			_ = u.bgVisual.SetContent(nil)
+			u.bgVisual.Release()
 		}
-		v.Release()
+		if u.bgSwapChain != nil {
+			hadBg = true
+			t.retiredBg = append(t.retiredBg, u.bgSwapChain)
+		}
+		if t.root != nil {
+			_ = t.root.RemoveVisual(u.visual)
+		}
+		u.visual.Release()
 	}
 	t.underlays = nil
+	for _, p := range t.pendingBgRemoval {
+		if t.root != nil {
+			_ = t.root.RemoveVisual(p.visual)
+		}
+		_ = p.visual.SetContent(nil)
+		p.visual.Release()
+		t.retiredBg = append(t.retiredBg, p.swapChain)
+	}
+	t.pendingBgRemoval = nil
+	if hadBg && t.device != nil {
+		// Detach the root and attempt a final Commit so the compositor releases its references
+		// to the background swap chains before we release them (matching Zig DCompTree.deinit).
+		if t.target != nil {
+			_ = t.target.SetRoot(nil)
+		}
+		_ = t.device.Commit()
+	}
 	if t.content != nil {
 		t.content.Release()
 		t.content = nil
@@ -159,6 +212,8 @@ func (t *dcompTree) release() {
 		t.device.Release()
 		t.device = nil
 	}
+	// The backgrounds' swap chains go last, once nothing of the tree is left to show them.
+	t.drainRetiredBgLocked()
 }
 
 // setSwapChain shows swapChain in the content visual, instead of previous, and commits. previous is
@@ -194,6 +249,7 @@ func (t *dcompTree) commitFrame() error {
 }
 
 func (t *dcompTree) commitFrameLocked() error {
+	t.retryPendingBgRemovalLocked()
 	after, at := t.lastFrameTime(t.device), int64(0)
 	if after != 0 {
 		at = t.stats.currentTime
@@ -201,6 +257,7 @@ func (t *dcompTree) commitFrameLocked() error {
 	if err := t.device.Commit(); err != nil {
 		return err
 	}
+	t.drainRetiredBgLocked()
 	t.awaiting, t.committed, t.committedAfter = true, dcompNow(), after
 	t.committedAt = at
 	if t.stalled && t.promptFrame(after) {
@@ -230,7 +287,49 @@ func (t *dcompTree) commit() error {
 	if t.device == nil {
 		return errors.New("directx: the DirectComposition tree is released")
 	}
-	return t.device.Commit()
+	return t.commitLocked()
+}
+
+// commitLocked commits the tree and, if that succeeds, releases the backgrounds' swap chains that the
+// window showed until now at most. After a failure they stay for the next commit, as the window might
+// still show them.
+func (t *dcompTree) commitLocked() error {
+	t.retryPendingBgRemovalLocked()
+	if err := t.device.Commit(); err != nil {
+		return err
+	}
+	t.drainRetiredBgLocked()
+	return nil
+}
+
+// retryPendingBgRemovalLocked retries detaching background visuals whose RemoveVisual failed
+// during RemoveUnderlayVisual. Only once detachment succeeds is the visual cleared/released and
+// its swap chain moved to retiredBg for post-commit release.
+func (t *dcompTree) retryPendingBgRemovalLocked() {
+	if len(t.pendingBgRemoval) == 0 || t.root == nil {
+		return
+	}
+	kept := t.pendingBgRemoval[:0]
+	for _, p := range t.pendingBgRemoval {
+		if err := t.root.RemoveVisual(p.visual); err != nil {
+			kept = append(kept, p)
+			continue
+		}
+		_ = p.visual.SetContent(nil)
+		p.visual.Release()
+		t.retiredBg = append(t.retiredBg, p.swapChain)
+	}
+	clear(t.pendingBgRemoval[len(kept):])
+	t.pendingBgRemoval = kept
+}
+
+// drainRetiredBgLocked releases the swap chains of the replaced and removed backgrounds.
+func (t *dcompTree) drainRetiredBgLocked() {
+	for i, sc := range t.retiredBg {
+		sc.Release()
+		t.retiredBg[i] = nil
+	}
+	t.retiredBg = t.retiredBg[:0]
 }
 
 // maxSilentCommitFailures is the number of successive failed commits that the presents do not report. The
@@ -556,21 +655,120 @@ func (h *syncHooks) endPresent() error {
 	return errors.Join(errs...)
 }
 
+// underlayEntry is an underlay visual of the host and the opaque background behind it, if any.
+type underlayEntry struct {
+	visual *_IDCompositionVisual
+
+	// gen tells the underlay from a later one whose visual happens to have the same address, for a
+	// call that does not hold the tree's lock all the way.
+	gen uint64
+
+	// bgVisual shows bgSwapChain, a 1x1 swap chain of the color bgRGB, scaled to the part of the
+	// window that visual shows in. It is right below visual in the tree. Both are nil unless hasBg.
+	bgVisual    *_IDCompositionVisual
+	bgSwapChain *_IDXGISwapChain
+	hasBg       bool
+	bgRGB       [3]uint8
+
+	// bgDirty reports that the present of bgSwapChain did not show its color, so that the same color
+	// must be painted again.
+	bgDirty bool
+
+	// hasBounds reports whether SetUnderlayVisualBounds has placed the underlay. bounds, clip and
+	// visible are what it was last called with, and visRect what the underlay shows of the window then.
+	hasBounds bool
+	bounds    image.Rectangle
+	clip      image.Rectangle
+	visible   bool
+	visRect   underlayVisRect
+}
+
+// placement returns where the underlay was last placed.
+func (u *underlayEntry) placement() underlayPlacement {
+	return newUnderlayPlacement(u.hasBounds, u.bounds, u.clip, u.visible)
+}
+
 func (t *dcompTree) findUnderlay(visual uintptr) int {
-	return slices.IndexFunc(t.underlays, func(v *_IDCompositionVisual) bool {
-		return uintptr(unsafe.Pointer(v)) == visual
+	if visual == 0 {
+		return -1
+	}
+	return slices.IndexFunc(t.underlays, func(u underlayEntry) bool {
+		return uintptr(unsafe.Pointer(u.visual)) == visual
 	})
 }
 
 // compositionHost gives a surface presented through a dcompTree the underlay capabilities
-// (graphicsdriver.UnderlaySurface and graphicsdriver.DCompSurface). On a surface bound directly to
-// its window, tree is nil and the capabilities report unsupported.
+// (graphicsdriver.UnderlaySurface, graphicsdriver.DCompSurface and
+// graphicsdriver.DCompBackgroundSurface). On a surface bound directly to its window, tree is nil and
+// the capabilities report unsupported.
 type compositionHost struct {
 	tree  *dcompTree
 	hooks *syncHooks
+
+	// painter paints the underlays' backgrounds. It is the driver's, which closes it.
+	painter dcompSolidPainter
+
+	// liveTrees are the trees of the driver's surfaces, tree among them until it is released. It is
+	// nil in tests without a driver.
+	liveTrees *dcompTreeSet
 }
 
-var errNoDComp = errors.New("directx: the surface is not presented through DirectComposition")
+var (
+	// errNoDComp is returned on a surface that is bound directly to its window, or whose tree is
+	// released.
+	errNoDComp = fmt.Errorf("directx: the surface is not presented through DirectComposition: %w", errors.ErrUnsupported)
+
+	// errUnknownUnderlay is returned for a visual that CreateUnderlayVisual has not returned, or that is
+	// removed. Unlike errNoDComp, it is not errors.ErrUnsupported.
+	errUnknownUnderlay = errors.New("directx: unknown DirectComposition underlay visual")
+)
+
+// dcompTreeSet holds the trees of a driver's surfaces from their creation, whether or not the
+// surfaces have a screen image yet, for the driver's Close to release those that are left. The
+// surfaces are created and disposed on other threads than Close might run on, so mu guards it. mu is
+// not held while a tree is released.
+type dcompTreeSet struct {
+	mu     sync.Mutex
+	closed bool
+	trees  []*dcompTree
+}
+
+// add records tree, which may be nil, and reports whether the set is still open. If it is not, the
+// caller must release tree.
+func (s *dcompTreeSet) add(tree *dcompTree) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if tree != nil {
+		s.trees = append(s.trees, tree)
+	}
+	return true
+}
+
+// remove forgets tree, which its surface releases.
+func (s *dcompTreeSet) remove(tree *dcompTree) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.trees = slices.DeleteFunc(s.trees, func(t *dcompTree) bool { return t == tree })
+}
+
+// close releases the trees that are left and drops their hooks, if hooks is not nil. No tree is
+// added afterwards. It may be called again.
+func (s *dcompTreeSet) close(hooks *syncHooks) {
+	s.mu.Lock()
+	trees := s.trees
+	s.trees = nil
+	s.closed = true
+	s.mu.Unlock()
+	for _, t := range trees {
+		if hooks != nil {
+			hooks.drop(t)
+		}
+		t.release()
+	}
+}
 
 // SupportsUnderlay implements graphicsdriver.UnderlaySurface.
 func (h *compositionHost) SupportsUnderlay() bool {
@@ -602,12 +800,16 @@ func (h *compositionHost) SyncNextPresent(fn func()) bool {
 	return h.hooks.add(h.tree, fn)
 }
 
-// releaseTree releases the tree and drops its hooks.
+// releaseTree releases the tree and drops its hooks. It may be called again, also after the driver's
+// Close has released the tree.
 func (h *compositionHost) releaseTree() {
 	if h.tree == nil {
 		return
 	}
 	h.hooks.drop(h.tree)
+	if h.liveTrees != nil {
+		h.liveTrees.remove(h.tree)
+	}
 	h.tree.release()
 }
 
@@ -642,13 +844,18 @@ func (h *compositionHost) CreateUnderlayVisual() (uintptr, error) {
 		v.Release()
 		return 0, err
 	}
-	t.underlays = append(t.underlays, v)
+	t.nextGen++
+	t.underlays = append(t.underlays, underlayEntry{visual: v, gen: t.nextGen})
 	return uintptr(unsafe.Pointer(v)), nil
 }
 
 // SetUnderlayVisualBounds implements graphicsdriver.DCompSurface. bounds is where the visual's
 // origin and size go in the window, in pixels; clip, when not empty, is the part of the window it
-// shows in. The change shows with the host's next commit.
+// shows in. The visual's background, if any, covers the same part. The change shows with the host's
+// next commit.
+//
+// If it fails, the visual and its background are placed as before, for a later commit not to show
+// one without the other.
 func (h *compositionHost) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error {
 	if h.tree == nil {
 		return errNoDComp
@@ -661,18 +868,194 @@ func (h *compositionHost) SetUnderlayVisualBounds(visual uintptr, bounds, clip i
 	}
 	i := t.findUnderlay(visual)
 	if i < 0 {
-		return errors.New("directx: unknown DirectComposition underlay visual")
+		return errUnknownUnderlay
 	}
-	v := t.underlays[i]
-	if err := v.SetTranslation(float32(bounds.Min.X), float32(bounds.Min.Y)); err != nil {
+	u := &t.underlays[i]
+	prev, next := u.placement(), newUnderlayPlacement(true, bounds, clip, visible)
+	if err := next.applyToHost(u.visual); err != nil {
+		return errors.Join(err, prev.applyToHost(u.visual))
+	}
+	if u.bgVisual != nil {
+		if err := next.applyToBackground(u.bgVisual); err != nil {
+			return errors.Join(err, prev.applyToBackground(u.bgVisual), prev.applyToHost(u.visual))
+		}
+	}
+	u.hasBounds, u.bounds, u.clip, u.visible, u.visRect = true, bounds, clip, visible, next.geom.vis
+	return nil
+}
+
+// SetUnderlayVisualBackground implements graphicsdriver.DCompBackgroundSurface. It shows the opaque
+// color c right behind visual, wherever SetUnderlayVisualBounds lets visual show, or removes that
+// background if c is nil. The change shows with the host's next commit, or, in a hook of
+// SyncNextPresent, with the frame.
+//
+// A color is a 1x1 swap chain that a visual of its own scales up. What a swap chain shows changes
+// with its presents, not with the commits of the tree, so a swap chain is never painted again once a
+// visual shows it: each new color is a new swap chain, painted and presented before the visual gets
+// it. The one it replaces is released after the next commit that succeeds (see dcompTree.retiredBg).
+//
+// Painting creates objects and waits for the GPU, which must not hold up the rendering thread's
+// commits, so the tree's lock is not held meanwhile.
+func (h *compositionHost) SetUnderlayVisualBackground(visual uintptr, c color.Color) error {
+	// c.RGBA is the caller's code, so it runs before any lock is taken.
+	var rgb [3]uint8
+	if c != nil {
+		r, g, b, _ := c.RGBA()
+		rgb = [3]uint8{uint8(r >> 8), uint8(g >> 8), uint8(b >> 8)}
+	}
+	if h.tree == nil {
+		return errNoDComp
+	}
+	t := h.tree
+	if c == nil {
+		return t.removeUnderlayBackground(visual)
+	}
+
+	// Check the visual, and whether it shows the color already.
+	gen, done, err := t.beginUnderlayBackground(visual, rgb, h.painter)
+	if done || err != nil {
 		return err
 	}
-	r := underlayLocalClip(bounds, clip, visible)
-	return v.SetClipRect(&r)
+
+	// Paint without the tree's lock.
+	sc, occluded, err := h.painter.createPaintedSwapChain(rgb[0], rgb[1], rgb[2])
+	if err != nil {
+		return err
+	}
+
+	// Show the color, unless the visual is gone meanwhile.
+	return t.setUnderlayBackground(visual, gen, rgb, sc, occluded)
+}
+
+// beginUnderlayBackground returns the gen of visual's underlay for setUnderlayBackground. done
+// reports that there is nothing to paint, as the underlay shows rgb already.
+func (t *dcompTree) beginUnderlayBackground(visual uintptr, rgb [3]uint8, painter dcompSolidPainter) (gen uint64, done bool, err error) {
+	// A closed driver sets no color, not even the one that is shown. isClosed does not wait for a
+	// painting in progress, so the tree's lock may be held or not.
+	if painter == nil || painter.isClosed() {
+		return 0, false, errDCompPainterClosed
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.device == nil {
+		return 0, false, errNoDComp
+	}
+	i := t.findUnderlay(visual)
+	if i < 0 {
+		return 0, false, errUnknownUnderlay
+	}
+	u := &t.underlays[i]
+	if u.hasBg && u.bgRGB == rgb && !u.bgDirty {
+		return 0, true, nil
+	}
+	return u.gen, false, nil
+}
+
+// setUnderlayBackground makes sc, painted with rgb, the background of visual's underlay, which must
+// still be the one that had gen. It takes the ownership of sc, also if it fails. occluded is what
+// sc's present reported.
+func (t *dcompTree) setUnderlayBackground(visual uintptr, gen uint64, rgb [3]uint8, sc *_IDXGISwapChain, occluded bool) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.device == nil {
+		sc.Release()
+		return errNoDComp
+	}
+	i := t.findUnderlay(visual)
+	if i < 0 || t.underlays[i].gen != gen {
+		sc.Release()
+		return fmt.Errorf("directx: the underlay visual was removed while its background was painted: %w", errUnknownUnderlay)
+	}
+	u := &t.underlays[i]
+
+	if u.bgVisual != nil {
+		// The visual keeps its place. The window shows the replaced swap chain until the next commit.
+		if err := u.bgVisual.SetContent(unsafe.Pointer(sc)); err != nil {
+			sc.Release()
+			return err
+		}
+		t.retiredBg = append(t.retiredBg, u.bgSwapChain)
+	} else {
+		bg, err := t.newBackgroundVisual(u, sc)
+		if err != nil {
+			sc.Release()
+			return err
+		}
+		u.bgVisual = bg
+	}
+	u.bgSwapChain = sc
+	u.hasBg, u.bgRGB, u.bgDirty = true, rgb, occluded
+	return nil
+}
+
+// newBackgroundVisual returns a visual that shows sc where u was last placed, right below u's visual
+// in the tree. It joins the tree last, so that a failure leaves nothing of it there.
+func (t *dcompTree) newBackgroundVisual(u *underlayEntry, sc *_IDXGISwapChain) (_ *_IDCompositionVisual, ferr error) {
+	bg, err := t.device.CreateVisual()
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if ferr != nil {
+			bg.Release()
+		}
+	}()
+	// One pixel is scaled to the whole rectangle: its color must reach the edges unblended.
+	if err := bg.SetBitmapInterpolationMode(_DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR); err != nil {
+		return nil, err
+	}
+	if err := bg.SetBorderMode(_DCOMPOSITION_BORDER_MODE_HARD); err != nil {
+		return nil, err
+	}
+	if err := bg.SetContent(unsafe.Pointer(sc)); err != nil {
+		return nil, err
+	}
+	if err := u.placement().applyToBackground(bg); err != nil {
+		return nil, err
+	}
+	if err := t.root.AddVisual(bg, false, u.visual); err != nil {
+		return nil, err
+	}
+	return bg, nil
+}
+
+// removeUnderlayBackground removes the background of visual's underlay, if it has one. It needs no
+// painter, so it also works after the driver is closed.
+func (t *dcompTree) removeUnderlayBackground(visual uintptr) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.device == nil {
+		// The released tree has no backgrounds left.
+		return nil
+	}
+	i := t.findUnderlay(visual)
+	if i < 0 {
+		return errUnknownUnderlay
+	}
+	u := &t.underlays[i]
+	if !u.hasBg {
+		return nil
+	}
+	// If the visual cannot leave the tree, the underlay keeps it as it is, for another try.
+	if err := t.root.RemoveVisual(u.bgVisual); err != nil {
+		return err
+	}
+	t.dropBackgroundLocked(u)
+	return nil
+}
+
+// dropBackgroundLocked releases u's background visual, which the caller has taken out of the tree,
+// and keeps its swap chain until the next commit, as the window still shows it.
+func (t *dcompTree) dropBackgroundLocked(u *underlayEntry) {
+	_ = u.bgVisual.SetContent(nil)
+	u.bgVisual.Release()
+	t.retiredBg = append(t.retiredBg, u.bgSwapChain)
+	u.bgVisual, u.bgSwapChain = nil, nil
+	u.hasBg, u.bgRGB, u.bgDirty = false, [3]uint8{}, false
 }
 
 // RemoveUnderlayVisual implements graphicsdriver.DCompSurface. The visual disappears with the host's
-// next commit.
+// next commit, and so does its background.
 func (h *compositionHost) RemoveUnderlayVisual(visual uintptr) {
 	if h.tree == nil || visual == 0 {
 		return
@@ -684,12 +1067,28 @@ func (h *compositionHost) RemoveUnderlayVisual(visual uintptr) {
 	if i < 0 {
 		return
 	}
-	v := t.underlays[i]
+	u := t.underlays[i]
 	t.underlays = slices.Delete(t.underlays, i, i+1)
-	if t.root != nil {
-		_ = t.root.RemoveVisual(v)
+	if u.bgVisual != nil {
+		if t.root != nil {
+			if err := t.root.RemoveVisual(u.bgVisual); err != nil {
+				// Keep ownership of the still-attached visual and its swap chain and retry
+				// detachment before subsequent commits so an orphan background cannot remain.
+				t.pendingBgRemoval = append(t.pendingBgRemoval, pendingBgVisual{
+					visual:    u.bgVisual,
+					swapChain: u.bgSwapChain,
+				})
+			} else {
+				t.dropBackgroundLocked(&u)
+			}
+		} else {
+			t.dropBackgroundLocked(&u)
+		}
 	}
-	v.Release()
+	if t.root != nil {
+		_ = t.root.RemoveVisual(u.visual)
+	}
+	u.visual.Release()
 }
 
 // CommitDComp implements graphicsdriver.DCompSurface. In a hook of SyncNextPresent, it leaves the
@@ -707,30 +1106,124 @@ func (h *compositionHost) CommitDComp() error {
 	if t.batch {
 		return nil
 	}
-	return t.device.Commit()
+	return t.commitLocked()
 }
 
-// underlayLocalClip returns the clip rectangle, in the underlay visual's own coordinates, that shows
-// the part of bounds inside clip, or all of bounds when clip is empty. A hidden visual or one
-// outside clip gets an empty rectangle.
-func underlayLocalClip(bounds, clip image.Rectangle, visible bool) _D2D_RECT_F {
+// underlayVisRect is the part of the window that an underlay shows in, in pixels. It is the zero
+// value if the underlay shows nothing.
+type underlayVisRect struct {
+	visible    bool
+	x, y, w, h float32
+}
+
+// underlayGeometry is where an underlay shows: hostClip is the clip of the host's visual, in the
+// visual's own coordinates, whose origin is that of the underlay's bounds, and vis the same
+// rectangle in the window's, for the background. Either both are empty or neither is.
+type underlayGeometry struct {
+	hostClip _D2D_RECT_F
+	vis      underlayVisRect
+}
+
+// computeUnderlayGeometry returns where an underlay with bounds shows: in the part of bounds inside
+// clip, or in all of bounds when clip is empty, which stands for no clip. A hidden underlay, one
+// outside clip and one whose visible part is not representable show nothing: a clip that leaves
+// nothing must never count as no clip.
+//
+// The coordinates are int64 until the visible part is known, whatever the size of int, and only then
+// narrowed to what DirectComposition's floats are meant for. Both rectangles of the result come
+// from the same narrowed edges, so that the visual and its background cover the same pixels.
+func computeUnderlayGeometry(bounds, clip image.Rectangle, visible bool) underlayGeometry {
 	if !visible || bounds.Empty() {
-		return _D2D_RECT_F{}
+		return underlayGeometry{}
 	}
+	left, top := int64(bounds.Min.X), int64(bounds.Min.Y)
+	right, bottom := int64(bounds.Max.X), int64(bounds.Max.Y)
 	if !clip.Empty() {
-		clip = clip.Intersect(bounds)
-		if clip.Empty() {
-			return _D2D_RECT_F{}
-		}
-	} else {
-		clip = bounds
+		left, top = max(left, int64(clip.Min.X)), max(top, int64(clip.Min.Y))
+		right, bottom = min(right, int64(clip.Max.X)), min(bottom, int64(clip.Max.Y))
 	}
-	r := clip.Sub(bounds.Min)
-	f := func(v int) float32 { return float32(min(max(v, math.MinInt32), math.MaxInt32)) }
-	return _D2D_RECT_F{Left: f(r.Min.X), Top: f(r.Min.Y), Right: f(r.Max.X), Bottom: f(r.Max.Y)}
+
+	// Edges that have passed each other stay so when narrowed, so one check finds both a clip outside
+	// bounds and a visible part that the narrowing leaves nothing of.
+	narrow := func(v int64) int64 { return min(max(v, math.MinInt32), math.MaxInt32) }
+	left, top, right, bottom = narrow(left), narrow(top), narrow(right), narrow(bottom)
+	if left >= right || top >= bottom {
+		return underlayGeometry{}
+	}
+
+	// The origin is not narrowed, so the differences are taken as float64, which cannot overflow.
+	ox, oy := float64(bounds.Min.X), float64(bounds.Min.Y)
+	hostClip := _D2D_RECT_F{
+		Left:   float32(float64(left) - ox),
+		Top:    float32(float64(top) - oy),
+		Right:  float32(float64(right) - ox),
+		Bottom: float32(float64(bottom) - oy),
+	}
+	// Far from the origin, a float32 cannot tell neighboring pixels apart.
+	if hostClip.Left >= hostClip.Right || hostClip.Top >= hostClip.Bottom {
+		return underlayGeometry{}
+	}
+	return underlayGeometry{
+		hostClip: hostClip,
+		vis: underlayVisRect{
+			visible: true,
+			x:       float32(left),
+			y:       float32(top),
+			w:       float32(right - left),
+			h:       float32(bottom - top),
+		},
+	}
+}
+
+// underlayPlacement is what SetUnderlayVisualBounds sets on an underlay's visual and on its
+// background's. Without placed, it is how a new visual is: at the window's origin, without a clip.
+type underlayPlacement struct {
+	placed bool
+	x, y   float32
+	geom   underlayGeometry
+}
+
+func newUnderlayPlacement(hasBounds bool, bounds, clip image.Rectangle, visible bool) underlayPlacement {
+	if !hasBounds {
+		return underlayPlacement{}
+	}
+	return underlayPlacement{
+		placed: true,
+		x:      float32(bounds.Min.X),
+		y:      float32(bounds.Min.Y),
+		geom:   computeUnderlayGeometry(bounds, clip, visible),
+	}
+}
+
+// applyToHost places the host's visual.
+func (p underlayPlacement) applyToHost(v *_IDCompositionVisual) error {
+	if err := v.SetTranslation(p.x, p.y); err != nil {
+		return err
+	}
+	if !p.placed {
+		return v.ClearClip()
+	}
+	return v.SetClipRect(&p.geom.hostClip)
+}
+
+// applyToBackground places the background's visual: its one pixel, at the origin, is scaled to the
+// visible rectangle and moved there. The clip is transformed with it. A background that shows
+// nothing, as before the underlay is placed, is clipped away.
+func (p underlayPlacement) applyToBackground(v *_IDCompositionVisual) error {
+	m := _D2D_MATRIX_3X2_F{M11: 1, M22: 1}
+	var clip _D2D_RECT_F
+	if vis := p.geom.vis; p.placed && vis.visible {
+		m = _D2D_MATRIX_3X2_F{M11: vis.w, M22: vis.h, M31: vis.x, M32: vis.y}
+		clip = _D2D_RECT_F{Right: 1, Bottom: 1}
+	}
+	if err := v.SetTransform(&m); err != nil {
+		return err
+	}
+	return v.SetClipRect(&clip)
 }
 
 var (
-	_ graphicsdriver.UnderlaySurface = (*compositionHost)(nil)
-	_ graphicsdriver.DCompSurface    = (*compositionHost)(nil)
+	_ graphicsdriver.UnderlaySurface        = (*compositionHost)(nil)
+	_ graphicsdriver.DCompSurface           = (*compositionHost)(nil)
+	_ graphicsdriver.DCompBackgroundSurface = (*compositionHost)(nil)
 )

@@ -209,15 +209,71 @@ type _D2D_MATRIX_3X2_F struct {
 	M32 float32
 }
 
-// SetTranslation moves the visual by (x, y) through its transform. It passes the transform by
-// pointer instead of calling SetOffsetX and SetOffsetY, whose float arguments syscall does not put
-// in the floating-point registers on every architecture.
-func (i *_IDCompositionVisual) SetTranslation(x, y float32) error {
-	m := _D2D_MATRIX_3X2_F{M11: 1, M22: 1, M31: x, M32: y}
-	r, _, _ := syscall.Syscall(i.vtbl.SetTransform, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(&m)), 0)
-	runtime.KeepAlive(&m)
+// The slots of the methods in IDCompositionVisual's table, as dcomp.h declares it: the overloads of a
+// method are in the reverse order of their declarations. A field added or removed above them fails
+// to compile here.
+var (
+	_ [8]struct{}  = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.SetTransform) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [11]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.SetBitmapInterpolationMode) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [12]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.SetBorderMode) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [13]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.SetClip_Object) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [14]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.SetClip) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [15]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.SetContent) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [16]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.AddVisual) / unsafe.Sizeof(uintptr(0))]struct{}{}
+	_ [17]struct{} = [unsafe.Offsetof(_IDCompositionVisual_Vtbl{}.RemoveVisual) / unsafe.Sizeof(uintptr(0))]struct{}{}
+)
+
+const (
+	// _DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR scales a visual's bitmap without
+	// blending its pixels.
+	_DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR uint32 = 0
+
+	// _DCOMPOSITION_BORDER_MODE_HARD draws the edges of a visual's bitmap without antialiasing.
+	_DCOMPOSITION_BORDER_MODE_HARD uint32 = 1
+)
+
+// SetTransform sets the visual's transform, which also applies to its clip. It passes the matrix by
+// pointer, as the method takes it.
+func (i *_IDCompositionVisual) SetTransform(m *_D2D_MATRIX_3X2_F) error {
+	r, _, _ := syscall.Syscall(i.vtbl.SetTransform, 2, uintptr(unsafe.Pointer(i)), uintptr(unsafe.Pointer(m)), 0)
+	runtime.KeepAlive(m)
 	if uint32(r) != uint32(windows.S_OK) {
 		return fmt.Errorf("directx: IDCompositionVisual::SetTransform failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// SetTranslation moves the visual by (x, y) through its transform, instead of calling SetOffsetX
+// and SetOffsetY, whose float arguments syscall does not put in the floating-point registers on
+// every architecture.
+func (i *_IDCompositionVisual) SetTranslation(x, y float32) error {
+	return i.SetTransform(&_D2D_MATRIX_3X2_F{M11: 1, M22: 1, M31: x, M32: y})
+}
+
+// SetBitmapInterpolationMode sets how the visual's bitmap is scaled, a
+// DCOMPOSITION_BITMAP_INTERPOLATION_MODE.
+func (i *_IDCompositionVisual) SetBitmapInterpolationMode(mode uint32) error {
+	r, _, _ := syscall.Syscall(i.vtbl.SetBitmapInterpolationMode, 2, uintptr(unsafe.Pointer(i)), uintptr(mode), 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::SetBitmapInterpolationMode failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// SetBorderMode sets how the edges of the visual's bitmap are drawn, a DCOMPOSITION_BORDER_MODE.
+func (i *_IDCompositionVisual) SetBorderMode(mode uint32) error {
+	r, _, _ := syscall.Syscall(i.vtbl.SetBorderMode, 2, uintptr(unsafe.Pointer(i)), uintptr(mode), 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::SetBorderMode failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// ClearClip removes the visual's clip, as a new visual has none.
+func (i *_IDCompositionVisual) ClearClip() error {
+	r, _, _ := syscall.Syscall(i.vtbl.SetClip_Object, 2, uintptr(unsafe.Pointer(i)), 0, 0)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: IDCompositionVisual::SetClip failed: %w", handleError(windows.Handle(uint32(r))))
 	}
 	return nil
 }

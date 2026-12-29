@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"sync/atomic"
 
 	"github.com/ironpark/ggfx/internal/atlas"
@@ -339,6 +340,16 @@ func (s *Surface) CreateUnderlayVisual() (uintptr, error) {
 func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rectangle, visible bool) error {
 	if d, ok := s.driverSurface().(graphicsdriver.DCompSurface); ok {
 		return d.SetUnderlayVisualBounds(visual, bounds, clip, visible)
+	}
+	return errors.ErrUnsupported
+}
+
+// SetUnderlayVisualBackground sets or, with a nil c, removes the opaque solid background shown
+// directly behind an underlay visual created by CreateUnderlayVisual. Returns errors.ErrUnsupported
+// on surfaces whose driver has no such background.
+func (s *Surface) SetUnderlayVisualBackground(visual uintptr, c color.Color) error {
+	if d, ok := s.driverSurface().(graphicsdriver.DCompBackgroundSurface); ok {
+		return d.SetUnderlayVisualBackground(visual, c)
 	}
 	return errors.ErrUnsupported
 }

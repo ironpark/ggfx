@@ -35,16 +35,73 @@ pub inline fn alphaModeForOpaque(is_opaque: bool) dxgi.DXGI_ALPHA_MODE {
 ///
 /// Visual tree layout:
 ///   IDCompositionTarget -> root_visual
-///                            ├── underlay_visual[0..N]  (inserted BELOW swapchain_visual)
-///                            └── swapchain_visual       (content = IDXGISwapChain3)
+///                            ├── bg_visual of underlay 0   (optional, directly BELOW its underlay)
+///                            ├── underlay_visual 0         (inserted BELOW swapchain_visual)
+///                            ├── bg_visual of underlay 1   (optional)
+///                            ├── underlay_visual 1
+///                            └── swapchain_visual          (content = IDXGISwapChain3)
 ///
 /// All mutating methods and `commit` MUST be serialized by the caller (under `surfaces_lock`).
 pub const DCompTree = struct {
+    /// An underlay visual of the host's, and the opaque background behind it, if it has one.
+    pub const UnderlayEntry = struct {
+        visual: *dcomp.IDCompositionVisual,
+        /// Tells this visual from a later one at the same address (see `next_underlay_gen`).
+        gen: u64,
+        /// The visual of the background, whose content is `bg_swapchain`, stretched to where the
+        /// underlay shows. Both are set, with `has_bg`, or neither is.
+        bg_visual: ?*dcomp.IDCompositionVisual = null,
+        /// A 1x1 swapchain of the color `bg_rgb`. It is never presented to again: another color
+        /// is another swapchain.
+        bg_swapchain: ?*dxgi.IDXGISwapChain1 = null,
+        has_bg: bool = false,
+        /// 0x00RRGGBB.
+        bg_rgb: u32 = 0,
+        /// The Present of `bg_swapchain` told that the window is occluded, so the same color is
+        /// painted again when it is set again.
+        bg_dirty: bool = false,
+        /// What `setUnderlayVisualBounds` set last, if it has: the bounds, the clip and `visible`.
+        has_bounds: bool = false,
+        bx: i32 = 0,
+        by: i32 = 0,
+        bw: i64 = 0,
+        bh: i64 = 0,
+        cx: i32 = 0,
+        cy: i32 = 0,
+        cw: i64 = 0,
+        ch: i64 = 0,
+        visible: bool = false,
+
+        /// Where the underlay shows. Without bounds, its background shows nowhere.
+        fn geometry(self: *const UnderlayEntry) dcomp.UnderlayGeometry {
+            if (!self.has_bounds) return .hidden;
+            return dcomp.computeUnderlayGeometry(self.bx, self.by, self.bw, self.bh, self.cx, self.cy, self.cw, self.ch, self.visible);
+        }
+    };
+
+    /// A background visual whose `RemoveVisual` failed during `removeUnderlayVisual`. Ownership
+    /// stays with the tree and detachment is retried before every subsequent commit.
+    pub const PendingBgRemoval = struct {
+        visual: *dcomp.IDCompositionVisual,
+        swapchain: *dxgi.IDXGISwapChain1,
+    };
+
     device: *dcomp.IDCompositionDevice,
     target: *dcomp.IDCompositionTarget,
     root_visual: *dcomp.IDCompositionVisual,
     swapchain_visual: *dcomp.IDCompositionVisual,
-    underlay_visuals: std.ArrayList(*dcomp.IDCompositionVisual) = .empty,
+    underlay_visuals: std.ArrayList(UnderlayEntry) = .empty,
+    /// The `gen` of the next underlay visual. An address is not enough to tell that a visual is
+    /// still the same one: the allocator may give that of a removed visual to a new one.
+    next_underlay_gen: u64 = 1,
+    /// The background swapchains that the tree stopped using since the last commit. The compositor
+    /// may still show them until a commit succeeds, so they are released only then (see
+    /// `drainRetiredBg`). It always has room for every `bg_swapchain` in use, so that retiring one
+    /// cannot fail (see `attachUnderlayBackground`).
+    retired_bg: std.ArrayList(*dxgi.IDXGISwapChain1) = .empty,
+    /// Backgrounds whose `removeVisual` failed during `removeUnderlayVisual`; retried before each
+    /// commit. Pre-reserved alongside `retired_bg` so `removeUnderlayVisual` cannot OOM.
+    pending_bg_removal: std.ArrayList(PendingBgRemoval) = .empty,
     /// Set between a batch with a `sync_present` surface and `finishSyncPresent`, while the host's
     /// hooks run. The host's commits do nothing meanwhile, as the driver commits what the hooks
     /// changed together with the frame.
@@ -159,16 +216,74 @@ pub const DCompTree = struct {
     pub fn deinit(self: *DCompTree, gpa: Allocator) void {
         _ = self.swapchain_visual.setContent(null);
         _ = self.root_visual.removeAllVisuals();
-        for (self.underlay_visuals.items) |vis| {
-            _ = vis.release();
+        for (self.underlay_visuals.items) |*entry| {
+            if (entry.bg_visual) |bg| {
+                _ = bg.setContent(null);
+                _ = bg.release();
+                entry.bg_visual = null;
+            }
+            _ = entry.visual.release();
         }
-        self.underlay_visuals.deinit(gpa);
+        for (self.pending_bg_removal.items) |pending| {
+            _ = pending.visual.setContent(null);
+            _ = pending.visual.release();
+        }
         _ = self.target.setRoot(null);
         _ = self.device.commit();
+        // The compositor has let go of the background swapchains with that commit, or never will.
+        for (self.underlay_visuals.items) |entry| {
+            if (entry.bg_swapchain) |sc| _ = sc.release();
+        }
+        for (self.pending_bg_removal.items) |pending| {
+            _ = pending.swapchain.release();
+        }
+        self.underlay_visuals.deinit(gpa);
+        self.pending_bg_removal.deinit(gpa);
+        self.drainRetiredBg();
+        self.retired_bg.deinit(gpa);
         _ = self.swapchain_visual.release();
         _ = self.root_visual.release();
         _ = self.target.release();
         _ = self.device.release();
+    }
+
+    /// Releases the background swapchains that the tree stopped using before the last commit. Only
+    /// a commit that succeeded may be followed by it: until then, the compositor might show them.
+    fn drainRetiredBg(self: *DCompTree) void {
+        for (self.retired_bg.items) |sc| _ = sc.release();
+        self.retired_bg.clearRetainingCapacity();
+    }
+
+    /// Keeps a background swapchain that the tree stopped using until the next commit.
+    fn retireBg(self: *DCompTree, sc: *dxgi.IDXGISwapChain1) void {
+        // attachUnderlayBackground reserved the room when the swapchain came into use.
+        self.retired_bg.appendAssumeCapacity(sc);
+    }
+
+    fn liveBgCount(self: *const DCompTree) usize {
+        var n: usize = self.pending_bg_removal.items.len;
+        for (self.underlay_visuals.items) |entry| {
+            if (entry.bg_swapchain != null) n += 1;
+        }
+        return n;
+    }
+
+    /// Retries detaching any background visuals whose `removeVisual` failed during
+    /// `removeUnderlayVisual`. Only once detachment succeeds is the visual released and its
+    /// swapchain queued for post-commit retirement.
+    fn retryPendingBgRemoval(self: *DCompTree) void {
+        var idx: usize = 0;
+        while (idx < self.pending_bg_removal.items.len) {
+            const p = self.pending_bg_removal.items[idx];
+            if (win32.failed(self.root_visual.removeVisual(p.visual))) {
+                idx += 1;
+                continue;
+            }
+            _ = p.visual.setContent(null);
+            _ = p.visual.release();
+            self.retireBg(p.swapchain);
+            _ = self.pending_bg_removal.swapRemove(idx);
+        }
     }
 
     /// Makes `sc` the content of the swapchain visual and commits. `previous` is the content it
@@ -206,64 +321,253 @@ pub const DCompTree = struct {
             diag.print("directx: IDCompositionVisual::AddVisual(underlay) failed (0x{x:0>8})", .{win32.hrHex(add_hr)});
             return win32.hrToError(add_hr);
         }
-        self.underlay_visuals.appendAssumeCapacity(vis);
+        self.underlay_visuals.appendAssumeCapacity(.{ .visual = vis, .gen = self.next_underlay_gen });
+        self.next_underlay_gen += 1;
         return vis;
     }
 
-    pub fn hasUnderlayVisual(self: *const DCompTree, visual: *dcomp.IDCompositionVisual) bool {
-        for (self.underlay_visuals.items) |v| {
-            if (v == visual) return true;
+    /// The entry of the underlay visual at `visual_addr`, or null if the tree has none there.
+    ///
+    /// It takes the address as a number and compares it with those of the tree's visuals, so that
+    /// what a caller passes is never used as a pointer unless it is one of them. A made-up address
+    /// may not even be aligned as a visual is.
+    pub fn findUnderlay(self: *DCompTree, visual_addr: usize) ?*UnderlayEntry {
+        for (self.underlay_visuals.items) |*entry| {
+            if (@intFromPtr(entry.visual) == visual_addr) return entry;
         }
-        return false;
+        return null;
     }
 
-    pub fn setUnderlayVisualBounds(
-        self: *DCompTree,
-        visual: *dcomp.IDCompositionVisual,
-        bx: i32,
-        by: i32,
-        bw: i32,
-        bh: i32,
-        cx: i32,
-        cy: i32,
-        cw: i32,
-        ch: i32,
-        visible: bool,
-        diag: *Diag,
-    ) Error!void {
-        if (!self.hasUnderlayVisual(visual)) {
-            diag.set("directx: unknown DirectComposition underlay visual");
-            return error.UnknownHandle;
-        }
-        const ox: f32 = @floatFromInt(bx);
-        const oy: f32 = @floatFromInt(by);
-        const ox_hr = visual.setOffsetX(ox);
+    pub fn hasUnderlayVisual(self: *DCompTree, visual_addr: usize) bool {
+        return self.findUnderlay(visual_addr) != null;
+    }
+
+    /// Sets the offset and the clip of an underlay visual.
+    fn applyHostGeometry(visual: *dcomp.IDCompositionVisual, bx: i32, by: i32, clip: ?*const dcomp.D2D_RECT_F, diag: *Diag) Error!void {
+        const ox_hr = visual.setOffsetX(@floatFromInt(bx));
         if (win32.failed(ox_hr)) {
             diag.print("directx: IDCompositionVisual::SetOffsetX failed (0x{x:0>8})", .{win32.hrHex(ox_hr)});
             return win32.hrToError(ox_hr);
         }
-        const oy_hr = visual.setOffsetY(oy);
+        const oy_hr = visual.setOffsetY(@floatFromInt(by));
         if (win32.failed(oy_hr)) {
             diag.print("directx: IDCompositionVisual::SetOffsetY failed (0x{x:0>8})", .{win32.hrHex(oy_hr)});
             return win32.hrToError(oy_hr);
         }
-        const clip = dcomp.computeUnderlayLocalClip(bx, by, bw, bh, cx, cy, cw, ch, visible);
-        const cl_hr = visual.setClipRect(&clip);
+        const cl_hr = if (clip) |c| visual.setClipRect(c) else visual.clearClip();
         if (win32.failed(cl_hr)) {
             diag.print("directx: IDCompositionVisual::SetClip failed (0x{x:0>8})", .{win32.hrHex(cl_hr)});
             return win32.hrToError(cl_hr);
         }
     }
 
-    pub fn removeUnderlayVisual(self: *DCompTree, visual: *dcomp.IDCompositionVisual) void {
-        for (self.underlay_visuals.items, 0..) |v, idx| {
-            if (v == visual) {
-                _ = self.underlay_visuals.swapRemove(idx);
-                _ = self.root_visual.removeVisual(visual);
-                _ = visual.release();
-                return;
-            }
+    /// Puts an underlay visual back where `entry` says it is, after a change that failed halfway. A
+    /// visual that never had bounds has no offset and no clip.
+    fn restoreHostGeometry(entry: *const UnderlayEntry) void {
+        var scratch = Diag.none();
+        if (entry.has_bounds) {
+            const clip = entry.geometry().local_clip;
+            applyHostGeometry(entry.visual, entry.bx, entry.by, &clip, &scratch) catch {};
+        } else {
+            applyHostGeometry(entry.visual, 0, 0, null, &scratch) catch {};
         }
+    }
+
+    /// Stretches a background visual's pixel to where its underlay shows, or hides it.
+    fn applyBgGeometry(bg: *dcomp.IDCompositionVisual, geom: dcomp.UnderlayGeometry, diag: *Diag) Error!void {
+        const matrix = geom.backgroundTransform();
+        const tr_hr = bg.setTransform(&matrix);
+        if (win32.failed(tr_hr)) {
+            diag.print("directx: IDCompositionVisual::SetTransform(background) failed (0x{x:0>8})", .{win32.hrHex(tr_hr)});
+            return win32.hrToError(tr_hr);
+        }
+        const clip = geom.backgroundClip();
+        const cl_hr = bg.setClipRect(&clip);
+        if (win32.failed(cl_hr)) {
+            diag.print("directx: IDCompositionVisual::SetClip(background) failed (0x{x:0>8})", .{win32.hrHex(cl_hr)});
+            return win32.hrToError(cl_hr);
+        }
+    }
+
+    /// Moves an underlay visual, and its background with it. If any of it fails, both are where
+    /// they were, as far as the tree still takes changes.
+    pub fn setUnderlayVisualBounds(
+        self: *DCompTree,
+        visual_addr: usize,
+        bx: i32,
+        by: i32,
+        bw: i64,
+        bh: i64,
+        cx: i32,
+        cy: i32,
+        cw: i64,
+        ch: i64,
+        visible: bool,
+        diag: *Diag,
+    ) Error!void {
+        const entry = self.findUnderlay(visual_addr) orelse {
+            diag.set("directx: unknown DirectComposition underlay visual");
+            return error.UnknownHandle;
+        };
+        const geom = dcomp.computeUnderlayGeometry(bx, by, bw, bh, cx, cy, cw, ch, visible);
+        applyHostGeometry(entry.visual, bx, by, &geom.local_clip, diag) catch |err| {
+            restoreHostGeometry(entry);
+            return err;
+        };
+        if (entry.bg_visual) |bg| {
+            applyBgGeometry(bg, geom, diag) catch |err| {
+                var scratch = Diag.none();
+                applyBgGeometry(bg, entry.geometry(), &scratch) catch {};
+                restoreHostGeometry(entry);
+                return err;
+            };
+        }
+        entry.has_bounds = true;
+        entry.bx = bx;
+        entry.by = by;
+        entry.bw = bw;
+        entry.bh = bh;
+        entry.cx = cx;
+        entry.cy = cy;
+        entry.cw = cw;
+        entry.ch = ch;
+        entry.visible = visible;
+    }
+
+    /// Removes an underlay visual from the tree, with its background. An address that is not one of
+    /// the tree's visuals does nothing. If detaching the background visual fails, ownership stays
+    /// in `pending_bg_removal` and detachment is retried before every subsequent commit.
+    pub fn removeUnderlayVisual(self: *DCompTree, visual_addr: usize) void {
+        for (self.underlay_visuals.items, 0..) |entry, idx| {
+            if (@intFromPtr(entry.visual) != visual_addr) continue;
+            if (entry.bg_visual) |bg| {
+                const sc = entry.bg_swapchain.?;
+                if (win32.failed(self.root_visual.removeVisual(bg))) {
+                    self.pending_bg_removal.appendAssumeCapacity(.{ .visual = bg, .swapchain = sc });
+                } else {
+                    _ = bg.setContent(null);
+                    _ = bg.release();
+                    self.retireBg(sc);
+                }
+            }
+            _ = self.root_visual.removeVisual(entry.visual);
+            _ = entry.visual.release();
+            _ = self.underlay_visuals.swapRemove(idx);
+            return;
+        }
+    }
+
+    /// Takes the background of an underlay visual out of the tree. A visual without one is left as
+    /// it is. The swapchain is released after the next commit that succeeds.
+    ///
+    /// If the background's visual cannot be removed, nothing has changed: the tree still shows it,
+    /// and still owns it.
+    pub fn removeUnderlayBackground(self: *DCompTree, visual_addr: usize, diag: *Diag) Error!void {
+        const entry = self.findUnderlay(visual_addr) orelse {
+            diag.set("directx: unknown DirectComposition underlay visual");
+            return error.UnknownHandle;
+        };
+        if (!entry.has_bg) return;
+        const bg = entry.bg_visual.?;
+        const rm_hr = self.root_visual.removeVisual(bg);
+        if (win32.failed(rm_hr)) {
+            diag.print("directx: IDCompositionVisual::RemoveVisual(background) failed (0x{x:0>8})", .{win32.hrHex(rm_hr)});
+            return win32.hrToError(rm_hr);
+        }
+        _ = bg.setContent(null);
+        _ = bg.release();
+        self.retireBg(entry.bg_swapchain.?);
+        entry.bg_visual = null;
+        entry.bg_swapchain = null;
+        entry.has_bg = false;
+        entry.bg_rgb = 0;
+        entry.bg_dirty = false;
+    }
+
+    /// Shows `sc`, a 1x1 swapchain of the color `rgb` that was presented and that no visual shows
+    /// yet, directly behind the underlay visual at `visual_addr`. `occluded` tells that the Present
+    /// reported the window as occluded.
+    ///
+    /// The visual must still be the one that had the generation `expected_gen` when the caller
+    /// looked it up: it may have let go of `surfaces_lock` since then to paint. Otherwise this is
+    /// error.UnknownHandle.
+    ///
+    /// The tree takes over the caller's reference to `sc` only if this succeeds. After a failure,
+    /// the tree is as before and does not use `sc`, which the caller releases.
+    pub fn attachUnderlayBackground(
+        self: *DCompTree,
+        gpa: Allocator,
+        visual_addr: usize,
+        expected_gen: u64,
+        sc: *dxgi.IDXGISwapChain1,
+        rgb: u32,
+        occluded: bool,
+        diag: *Diag,
+    ) Error!void {
+        const entry = self.findUnderlay(visual_addr) orelse {
+            diag.set("directx: the DirectComposition underlay visual was removed");
+            return error.UnknownHandle;
+        };
+        if (entry.gen != expected_gen) {
+            diag.set("directx: the DirectComposition underlay visual was removed");
+            return error.UnknownHandle;
+        }
+        // Room to retire every background swapchain in use, with this one, and the one it replaces
+        // (and to hold failed detachments in `pending_bg_removal` for retry): nothing that takes
+        // one out of the tree later can fail for lack of memory, and none is released before a commit.
+        const needed = self.liveBgCount() + 1;
+        self.retired_bg.ensureUnusedCapacity(gpa, needed) catch return error.OutOfMemory;
+        self.pending_bg_removal.ensureUnusedCapacity(gpa, needed) catch return error.OutOfMemory;
+
+        if (entry.bg_visual) |bg| {
+            const cnt_hr = bg.setContent(@ptrCast(sc));
+            if (win32.failed(cnt_hr)) {
+                diag.print("directx: IDCompositionVisual::SetContent(background) failed (0x{x:0>8})", .{win32.hrHex(cnt_hr)});
+                return win32.hrToError(cnt_hr);
+            }
+            self.retireBg(entry.bg_swapchain.?);
+        } else {
+            var bg_opt: ?*dcomp.IDCompositionVisual = null;
+            const vis_hr = self.device.createVisual(&bg_opt);
+            if (win32.failed(vis_hr) or bg_opt == null) {
+                diag.print("directx: IDCompositionDevice::CreateVisual(background) failed (0x{x:0>8})", .{win32.hrHex(vis_hr)});
+                return win32.hrToError(vis_hr);
+            }
+            const bg = bg_opt.?;
+            // Until AddVisual, the visual is not in the tree, so that dropping it undoes all of this.
+            errdefer {
+                _ = bg.setContent(null);
+                _ = bg.release();
+            }
+            // One pixel stretched over the rectangle: no filtering, and hard edges.
+            const im_hr = bg.setBitmapInterpolationMode(dcomp.DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+            if (win32.failed(im_hr)) {
+                diag.print("directx: IDCompositionVisual::SetBitmapInterpolationMode failed (0x{x:0>8})", .{win32.hrHex(im_hr)});
+                return win32.hrToError(im_hr);
+            }
+            const bm_hr = bg.setBorderMode(dcomp.DCOMPOSITION_BORDER_MODE_HARD);
+            if (win32.failed(bm_hr)) {
+                diag.print("directx: IDCompositionVisual::SetBorderMode failed (0x{x:0>8})", .{win32.hrHex(bm_hr)});
+                return win32.hrToError(bm_hr);
+            }
+            const cnt_hr = bg.setContent(@ptrCast(sc));
+            if (win32.failed(cnt_hr)) {
+                diag.print("directx: IDCompositionVisual::SetContent(background) failed (0x{x:0>8})", .{win32.hrHex(cnt_hr)});
+                return win32.hrToError(cnt_hr);
+            }
+            try applyBgGeometry(bg, entry.geometry(), diag);
+            // Directly below the underlay visual.
+            const add_hr = self.root_visual.addVisual(bg, false, entry.visual);
+            if (win32.failed(add_hr)) {
+                diag.print("directx: IDCompositionVisual::AddVisual(background) failed (0x{x:0>8})", .{win32.hrHex(add_hr)});
+                return win32.hrToError(add_hr);
+            }
+            entry.bg_visual = bg;
+        }
+        entry.bg_swapchain = sc;
+        entry.has_bg = true;
+        entry.bg_rgb = rgb;
+        entry.bg_dirty = occluded;
     }
 
     /// Commits for the host, unless its commits are held back.
@@ -274,11 +578,13 @@ pub const DCompTree = struct {
 
     pub fn commit(self: *DCompTree, diag: *Diag) Error!void {
         self.hold_host_commits = false;
+        self.retryPendingBgRemoval();
         const com_hr = self.device.commit();
         if (win32.failed(com_hr)) {
             diag.print("directx: IDCompositionDevice::Commit failed (0x{x:0>8})", .{win32.hrHex(com_hr)});
             return win32.hrToError(com_hr);
         }
+        self.drainRetiredBg();
     }
 
     /// Counts the result of one of the driver's commits, and returns the error to report. The first
@@ -1673,4 +1979,623 @@ test "B4: SwapChain.isCompatibleWithSize distinguishes HWND exact size from DCom
 
 test "O6: swapchain uses DXGI_SWAP_EFFECT_FLIP_DISCARD" {
     try std.testing.expectEqual(dxgi.DXGI_SWAP_EFFECT_FLIP_DISCARD, swap_effect);
+}
+
+/// A fake DirectComposition tree for the underlay visuals and their backgrounds. It keeps what the
+/// tree would show: the root's children from the bottom to the top, and each visual's offset,
+/// clip, transform and content.
+const FakeUnderlays = struct {
+    const max_visuals = 12;
+    const max_chains = 6;
+    const root_index = 0;
+    const swapchain_index = 1;
+
+    const Op = enum {
+        create_visual,
+        set_offset_x,
+        set_offset_y,
+        set_transform,
+        set_interpolation,
+        set_border,
+        set_clip,
+        clear_clip,
+        set_content,
+        add_visual,
+        remove_visual,
+    };
+
+    const Visual = struct {
+        com: dcomp.IDCompositionVisual,
+        live: bool = false,
+        releases: u32 = 0,
+        offset_x: f32 = 0,
+        offset_y: f32 = 0,
+        clip: ?dcomp.D2D_RECT_F = null,
+        transform: ?dcomp.D2D_MATRIX_3X2_F = null,
+        interpolation: ?u32 = null,
+        border: ?u32 = null,
+        content: ?*anyopaque = null,
+    };
+
+    var visual_vtbl: dcomp.IDCompositionVisual.Vtbl = undefined;
+    var device_vtbl: dcomp.IDCompositionDevice.Vtbl = undefined;
+    var target_vtbl: dcomp.IDCompositionTarget.Vtbl = undefined;
+    var chain_vtbl: dxgi.IDXGISwapChain1.Vtbl = undefined;
+    var device: dcomp.IDCompositionDevice = undefined;
+    var target: dcomp.IDCompositionTarget = undefined;
+    var visuals: [max_visuals]Visual = undefined;
+    var chains: [max_chains]dxgi.IDXGISwapChain1 = undefined;
+
+    /// The root's children, from the bottom to the top.
+    var children: [max_visuals]usize = undefined;
+    var child_count: usize = 0;
+
+    var chain_releases: [max_chains]u32 = undefined;
+    /// How many commits had succeeded when each swapchain was released.
+    var chain_released_after: [max_chains]u32 = undefined;
+    var commits: u32 = 0;
+    var commit_hr: win32.HRESULT = win32.S_OK;
+    /// The call that fails, for all visuals or for one.
+    var fail_op: ?Op = null;
+    var fail_visual: ?usize = null;
+    var created: u32 = 0;
+
+    fn indexOf(v: *dcomp.IDCompositionVisual) usize {
+        for (&visuals, 0..) |*fake, i| {
+            if (&fake.com == v) return i;
+        }
+        unreachable;
+    }
+
+    fn chainIndex(sc: *anyopaque) usize {
+        for (&chains, 0..) |*c, i| {
+            if (@as(*anyopaque, @ptrCast(c)) == sc) return i;
+        }
+        unreachable;
+    }
+
+    fn result(op: Op, v: *dcomp.IDCompositionVisual) win32.HRESULT {
+        if (fail_op != op) return win32.S_OK;
+        if (fail_visual) |i| if (i != indexOf(v)) return win32.S_OK;
+        return win32.E_FAIL;
+    }
+
+    fn visualRelease(v: *dcomp.IDCompositionVisual) callconv(.winapi) u32 {
+        const fake = &visuals[indexOf(v)];
+        fake.releases += 1;
+        fake.live = false;
+        return 0;
+    }
+
+    fn setOffsetX(v: *dcomp.IDCompositionVisual, x: f32) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_offset_x, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].offset_x = x;
+        return hr;
+    }
+
+    fn setOffsetY(v: *dcomp.IDCompositionVisual, y: f32) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_offset_y, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].offset_y = y;
+        return hr;
+    }
+
+    fn setTransform(v: *dcomp.IDCompositionVisual, m: *const dcomp.D2D_MATRIX_3X2_F) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_transform, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].transform = m.*;
+        return hr;
+    }
+
+    fn setInterpolation(v: *dcomp.IDCompositionVisual, mode: u32) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_interpolation, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].interpolation = mode;
+        return hr;
+    }
+
+    fn setBorder(v: *dcomp.IDCompositionVisual, mode: u32) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_border, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].border = mode;
+        return hr;
+    }
+
+    fn setClip(v: *dcomp.IDCompositionVisual, rect: *const dcomp.D2D_RECT_F) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_clip, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].clip = rect.*;
+        return hr;
+    }
+
+    fn setClipObject(v: *dcomp.IDCompositionVisual, clip: ?*anyopaque) callconv(.winapi) win32.HRESULT {
+        std.debug.assert(clip == null);
+        const hr = result(.clear_clip, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].clip = null;
+        return hr;
+    }
+
+    fn setContent(v: *dcomp.IDCompositionVisual, content: ?*anyopaque) callconv(.winapi) win32.HRESULT {
+        const hr = result(.set_content, v);
+        if (win32.succeeded(hr)) visuals[indexOf(v)].content = content;
+        return hr;
+    }
+
+    fn childPos(i: usize) ?usize {
+        return std.mem.indexOfScalar(usize, children[0..child_count], i);
+    }
+
+    fn addVisual(parent: *dcomp.IDCompositionVisual, child: *dcomp.IDCompositionVisual, above: win32.BOOL, reference: ?*dcomp.IDCompositionVisual) callconv(.winapi) win32.HRESULT {
+        std.debug.assert(indexOf(parent) == root_index);
+        const hr = result(.add_visual, child);
+        if (win32.failed(hr)) return hr;
+        const i = indexOf(child);
+        if (childPos(i) != null) return win32.E_INVALIDARG;
+        var at: usize = if (above != 0) child_count else 0;
+        if (reference) |r| {
+            const pos = childPos(indexOf(r)) orelse return win32.E_INVALIDARG;
+            at = if (above != 0) pos + 1 else pos;
+        }
+        std.mem.copyBackwards(usize, children[at + 1 .. child_count + 1], children[at..child_count]);
+        children[at] = i;
+        child_count += 1;
+        return win32.S_OK;
+    }
+
+    fn removeVisual(parent: *dcomp.IDCompositionVisual, child: *dcomp.IDCompositionVisual) callconv(.winapi) win32.HRESULT {
+        std.debug.assert(indexOf(parent) == root_index);
+        const hr = result(.remove_visual, child);
+        if (win32.failed(hr)) return hr;
+        const pos = childPos(indexOf(child)) orelse return win32.E_INVALIDARG;
+        std.mem.copyForwards(usize, children[pos .. child_count - 1], children[pos + 1 .. child_count]);
+        child_count -= 1;
+        return win32.S_OK;
+    }
+
+    fn removeAllVisuals(parent: *dcomp.IDCompositionVisual) callconv(.winapi) win32.HRESULT {
+        std.debug.assert(indexOf(parent) == root_index);
+        child_count = 0;
+        return win32.S_OK;
+    }
+
+    fn createVisual(_: *dcomp.IDCompositionDevice, out: *?*dcomp.IDCompositionVisual) callconv(.winapi) win32.HRESULT {
+        if (fail_op == .create_visual) return win32.E_FAIL;
+        // The lowest free one, as an allocator may give the address of a released visual again.
+        for (visuals[swapchain_index + 1 ..]) |*fake| {
+            if (fake.live) continue;
+            fake.* = .{ .com = .{ .vtbl = &visual_vtbl }, .live = true };
+            created += 1;
+            out.* = &fake.com;
+            return win32.S_OK;
+        }
+        unreachable;
+    }
+
+    fn commit(_: *dcomp.IDCompositionDevice) callconv(.winapi) win32.HRESULT {
+        if (win32.succeeded(commit_hr)) commits += 1;
+        return commit_hr;
+    }
+
+    /// The compositor does not tell of its frames.
+    fn getFrameStatistics(_: *dcomp.IDCompositionDevice, _: *dcomp.DCOMPOSITION_FRAME_STATISTICS) callconv(.winapi) win32.HRESULT {
+        return win32.E_FAIL;
+    }
+
+    fn deviceRelease(_: *dcomp.IDCompositionDevice) callconv(.winapi) u32 {
+        return 0;
+    }
+
+    fn setRoot(_: *dcomp.IDCompositionTarget, _: ?*dcomp.IDCompositionVisual) callconv(.winapi) win32.HRESULT {
+        return win32.S_OK;
+    }
+
+    fn targetRelease(_: *dcomp.IDCompositionTarget) callconv(.winapi) u32 {
+        return 0;
+    }
+
+    fn chainRelease(sc: *dxgi.IDXGISwapChain1) callconv(.winapi) u32 {
+        const i = chainIndex(sc);
+        chain_releases[i] += 1;
+        chain_released_after[i] = commits;
+        return 0;
+    }
+
+    /// A tree with its swapchain visual, and nothing else.
+    fn tree() DCompTree {
+        visual_vtbl.Release = visualRelease;
+        visual_vtbl.SetOffsetX = setOffsetX;
+        visual_vtbl.SetOffsetY = setOffsetY;
+        visual_vtbl.SetTransform = setTransform;
+        visual_vtbl.SetBitmapInterpolationMode = setInterpolation;
+        visual_vtbl.SetBorderMode = setBorder;
+        visual_vtbl.SetClip = setClip;
+        visual_vtbl.SetClip_Object = setClipObject;
+        visual_vtbl.SetContent = setContent;
+        visual_vtbl.AddVisual = addVisual;
+        visual_vtbl.RemoveVisual = removeVisual;
+        visual_vtbl.RemoveAllVisuals = removeAllVisuals;
+        device_vtbl.CreateVisual = createVisual;
+        device_vtbl.Commit = commit;
+        device_vtbl.GetFrameStatistics = getFrameStatistics;
+        device_vtbl.Release = deviceRelease;
+        target_vtbl.SetRoot = setRoot;
+        target_vtbl.Release = targetRelease;
+        chain_vtbl.Release = chainRelease;
+        device = .{ .vtbl = &device_vtbl };
+        target = .{ .vtbl = &target_vtbl };
+        visuals = @splat(.{ .com = .{ .vtbl = &visual_vtbl } });
+        visuals[root_index].live = true;
+        visuals[swapchain_index].live = true;
+        chains = @splat(.{ .vtbl = &chain_vtbl });
+        children[0] = swapchain_index;
+        child_count = 1;
+        chain_releases = @splat(0);
+        chain_released_after = @splat(0);
+        commits = 0;
+        commit_hr = win32.S_OK;
+        fail_op = null;
+        fail_visual = null;
+        created = 0;
+        return .{
+            .device = &device,
+            .target = &target,
+            .root_visual = &visuals[root_index].com,
+            .swapchain_visual = &visuals[swapchain_index].com,
+        };
+    }
+
+    fn failing(op: Op, visual: ?*dcomp.IDCompositionVisual) void {
+        fail_op = op;
+        fail_visual = if (visual) |v| indexOf(v) else null;
+    }
+
+    fn failNothing() void {
+        fail_op = null;
+        fail_visual = null;
+    }
+
+    fn state(v: *dcomp.IDCompositionVisual) *Visual {
+        return &visuals[indexOf(v)];
+    }
+
+    fn expectChildren(want: []const *dcomp.IDCompositionVisual) !void {
+        try std.testing.expectEqual(want.len, child_count);
+        for (want, children[0..child_count]) |w, got| try std.testing.expectEqual(indexOf(w), got);
+    }
+
+    /// What a visual with no bounds has: no offset and no clip.
+    fn expectHost(v: *dcomp.IDCompositionVisual, x: f32, y: f32, clip: ?dcomp.D2D_RECT_F) !void {
+        try std.testing.expectEqual([2]f32{ x, y }, [2]f32{ state(v).offset_x, state(v).offset_y });
+        try std.testing.expectEqual(clip, state(v).clip);
+    }
+
+    /// The background covers `x, y, w, h` of the surface, or nothing if `w` is 0.
+    fn expectBackground(bg: *dcomp.IDCompositionVisual, x: f32, y: f32, w: f32, h: f32) !void {
+        const side: f32 = if (w == 0) 0 else 1;
+        const matrix: dcomp.D2D_MATRIX_3X2_F = if (w == 0) .identity else .{ .m11 = w, .m12 = 0, .m21 = 0, .m22 = h, .m31 = x, .m32 = y };
+        try std.testing.expectEqual(@as(?dcomp.D2D_MATRIX_3X2_F, matrix), state(bg).transform);
+        try std.testing.expectEqual(@as(?dcomp.D2D_RECT_F, .{ .left = 0, .top = 0, .right = side, .bottom = side }), state(bg).clip);
+    }
+
+    fn attach(t: *DCompTree, visual: *dcomp.IDCompositionVisual, chain: usize, rgb: u32) Error!void {
+        var diag = Diag.none();
+        const gen = t.findUnderlay(@intFromPtr(visual)).?.gen;
+        try t.attachUnderlayBackground(std.testing.allocator, @intFromPtr(visual), gen, &chains[chain], rgb, false, &diag);
+    }
+
+    fn bounds(t: *DCompTree, visual: *dcomp.IDCompositionVisual, r: [4]i32, clip: [4]i32, visible: bool) Error!void {
+        var diag = Diag.none();
+        try t.setUnderlayVisualBounds(@intFromPtr(visual), r[0], r[1], r[2], r[3], clip[0], clip[1], clip[2], clip[3], visible, &diag);
+    }
+};
+
+test "an underlay's background is directly below it, and follows its bounds" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+    defer tree.deinit(gpa);
+    const sc_visual = tree.swapchain_visual;
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    const second = try tree.createUnderlayVisual(gpa, &diag);
+    try f.expectChildren(&.{ first, second, sc_visual });
+    try std.testing.expectEqual(@as(u64, 1), tree.findUnderlay(@intFromPtr(first)).?.gen);
+    try std.testing.expectEqual(@as(u64, 2), tree.findUnderlay(@intFromPtr(second)).?.gen);
+
+    // A background set before any bounds shows nowhere.
+    try f.attach(&tree, second, 0, 0x112233);
+    const e1 = tree.findUnderlay(@intFromPtr(second)).?;
+    const bg1 = e1.bg_visual.?;
+    try f.expectChildren(&.{ first, bg1, second, sc_visual });
+    try std.testing.expectEqual(@as(?u32, dcomp.DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR), f.state(bg1).interpolation);
+    try std.testing.expectEqual(@as(?u32, dcomp.DCOMPOSITION_BORDER_MODE_HARD), f.state(bg1).border);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&f.chains[0])), f.state(bg1).content);
+    try f.expectBackground(bg1, 0, 0, 0, 0);
+    try std.testing.expect(e1.has_bg and !e1.bg_dirty);
+    try std.testing.expectEqual(@as(u32, 0x112233), e1.bg_rgb);
+    try std.testing.expectEqual(@as(?*dxgi.IDXGISwapChain1, &f.chains[0]), e1.bg_swapchain);
+
+    // The bounds move both, to the same pixels.
+    try f.bounds(&tree, second, .{ 100, 50, 800, 600 }, .{ 50, 100, 500, 400 }, true);
+    try f.expectHost(second, 100, 50, .{ .left = 0, .top = 50, .right = 450, .bottom = 450 });
+    try f.expectBackground(bg1, 100, 100, 450, 400);
+    try f.bounds(&tree, second, .{ 10, 20, 30, 40 }, .{ 0, 0, 0, 0 }, true);
+    try f.expectHost(second, 10, 20, .{ .left = 0, .top = 0, .right = 30, .bottom = 40 });
+    try f.expectBackground(bg1, 10, 20, 30, 40);
+
+    // A background set after the bounds is there at once.
+    try f.bounds(&tree, first, .{ 1, 2, 3, 4 }, .{ 0, 0, 0, 0 }, true);
+    try f.attach(&tree, first, 1, 0x445566);
+    const bg0 = tree.findUnderlay(@intFromPtr(first)).?.bg_visual.?;
+    try f.expectChildren(&.{ bg0, first, bg1, second, sc_visual });
+    try f.expectBackground(bg0, 1, 2, 3, 4);
+
+    // Hidden, or clipped away: both show nothing.
+    try f.bounds(&tree, second, .{ 10, 20, 30, 40 }, .{ 0, 0, 0, 0 }, false);
+    try f.expectHost(second, 10, 20, .{ .left = 0, .top = 0, .right = 0, .bottom = 0 });
+    try f.expectBackground(bg1, 0, 0, 0, 0);
+    try f.bounds(&tree, second, .{ 10, 20, 30, 40 }, .{ 500, 500, 10, 10 }, true);
+    try f.expectHost(second, 10, 20, .{ .left = 0, .top = 0, .right = 0, .bottom = 0 });
+    try f.expectBackground(bg1, 0, 0, 0, 0);
+    try f.expectBackground(bg0, 1, 2, 3, 4);
+}
+
+test "a replaced or removed background swapchain is released only after a commit that succeeded" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+    defer tree.deinit(gpa);
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    try f.attach(&tree, first, 0, 0x112233);
+    const entry = tree.findUnderlay(@intFromPtr(first)).?;
+    const bg = entry.bg_visual.?;
+    try tree.commit(&diag);
+
+    // Another color is another swapchain in the same visual.
+    try tree.attachUnderlayBackground(gpa, @intFromPtr(first), entry.gen, &f.chains[1], 0x445566, true, &diag);
+    try std.testing.expectEqual(bg, entry.bg_visual.?);
+    try std.testing.expectEqual(@as(u32, 2), f.created); // the underlay and one background; none for the color
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&f.chains[1])), f.state(bg).content);
+    try std.testing.expectEqual(@as(u32, 0x445566), entry.bg_rgb);
+    try std.testing.expect(entry.bg_dirty); // its Present told of an occluded window
+    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 0, 0 }, f.chain_releases);
+
+    // The compositor still shows the first one while commits fail.
+    f.commit_hr = win32.E_FAIL;
+    try std.testing.expectError(error.Internal, tree.commit(&diag));
+    try f.attach(&tree, first, 2, 0x778899);
+    try std.testing.expect(!entry.bg_dirty);
+    try std.testing.expectError(error.Internal, tree.commit(&diag));
+    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 0, 0 }, f.chain_releases);
+    try std.testing.expectEqual(@as(usize, 2), tree.retired_bg.items.len);
+
+    // The host's held commits do not count either.
+    tree.hold_host_commits = true;
+    f.commit_hr = win32.S_OK;
+    try tree.commitForHost(&diag);
+    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 0, 0 }, f.chain_releases);
+
+    try tree.commit(&diag);
+    try std.testing.expectEqual([_]u32{ 1, 1, 0, 0, 0, 0 }, f.chain_releases);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+
+    // Without a color: the visual goes at once, the swapchain with the commit.
+    try tree.removeUnderlayBackground(@intFromPtr(first), &diag);
+    try f.expectChildren(&.{ first, tree.swapchain_visual });
+    try std.testing.expectEqual(@as(u32, 1), f.state(bg).releases);
+    try std.testing.expectEqual(@as(?*anyopaque, null), f.state(bg).content);
+    try std.testing.expect(!entry.has_bg and entry.bg_visual == null and entry.bg_swapchain == null);
+    try std.testing.expectEqual(@as(u32, 0), f.chain_releases[2]);
+    // Again, it does nothing.
+    try tree.removeUnderlayBackground(@intFromPtr(first), &diag);
+    try std.testing.expectEqual(@as(usize, 1), tree.retired_bg.items.len);
+    try tree.commitFrame(&diag);
+    try std.testing.expectEqual([_]u32{ 1, 1, 1, 0, 0, 0 }, f.chain_releases);
+
+    // A visual removed with its background.
+    try f.attach(&tree, first, 3, 0xaabbcc);
+    const bg2 = entry.bg_visual.?;
+    tree.removeUnderlayVisual(@intFromPtr(first));
+    try f.expectChildren(&.{tree.swapchain_visual});
+    try std.testing.expectEqual(@as(u32, 1), f.state(first).releases);
+    try std.testing.expect(!f.state(bg2).live);
+    try std.testing.expectEqual(@as(usize, 0), tree.underlay_visuals.items.len);
+    try std.testing.expectEqual(@as(u32, 0), f.chain_releases[3]);
+    try tree.commit(&diag);
+    try std.testing.expectEqual([_]u32{ 1, 1, 1, 1, 0, 0 }, f.chain_releases);
+}
+
+test "a background that cannot be removed stays the tree's" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+    defer tree.deinit(gpa);
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    try f.attach(&tree, first, 0, 0x112233);
+    const entry = tree.findUnderlay(@intFromPtr(first)).?;
+    const bg = entry.bg_visual.?;
+
+    f.failing(.remove_visual, bg);
+    try std.testing.expectError(error.Internal, tree.removeUnderlayBackground(@intFromPtr(first), &diag));
+    try f.expectChildren(&.{ bg, first, tree.swapchain_visual });
+    try std.testing.expect(f.state(bg).live);
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&f.chains[0])), f.state(bg).content);
+    try std.testing.expect(entry.has_bg and entry.bg_visual == bg and entry.bg_swapchain == &f.chains[0]);
+    try std.testing.expectEqual(@as(u32, 0x112233), entry.bg_rgb);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+
+    f.failNothing();
+    try tree.removeUnderlayBackground(@intFromPtr(first), &diag);
+    try std.testing.expect(!entry.has_bg);
+}
+
+test "a background that cannot be shown leaves the tree as it was, and the swapchain the caller's" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+    defer tree.deinit(gpa);
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    try f.bounds(&tree, first, .{ 1, 2, 3, 4 }, .{ 0, 0, 0, 0 }, true);
+    const entry = tree.findUnderlay(@intFromPtr(first)).?;
+
+    // The first one: its visual is dropped again.
+    for ([_]f.Op{ .create_visual, .set_interpolation, .set_border, .set_content, .set_transform, .set_clip, .add_visual }) |op| {
+        const before = f.created;
+        // The host's own visual is not what fails.
+        f.fail_op = op;
+        f.fail_visual = 3;
+        if (op == .create_visual) f.fail_visual = null;
+        try std.testing.expectError(error.Internal, f.attach(&tree, first, 0, 0x112233));
+        f.failNothing();
+        try f.expectChildren(&.{ first, tree.swapchain_visual });
+        try std.testing.expect(!entry.has_bg and entry.bg_visual == null and entry.bg_swapchain == null);
+        if (op != .create_visual) {
+            try std.testing.expectEqual(before + 1, f.created);
+            try std.testing.expect(!f.visuals[3].live);
+            try std.testing.expectEqual(@as(u32, 1), f.visuals[3].releases);
+            try std.testing.expectEqual(@as(?*anyopaque, null), f.visuals[3].content);
+        }
+        try std.testing.expectEqual(@as(u32, 0), f.chain_releases[0]);
+        try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+    }
+
+    // Another color: the visual keeps the one it has.
+    try f.attach(&tree, first, 0, 0x112233);
+    const bg = entry.bg_visual.?;
+    f.failing(.set_content, bg);
+    try std.testing.expectError(error.Internal, f.attach(&tree, first, 1, 0x445566));
+    f.failNothing();
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&f.chains[0])), f.state(bg).content);
+    try std.testing.expectEqual(@as(?*dxgi.IDXGISwapChain1, &f.chains[0]), entry.bg_swapchain);
+    try std.testing.expectEqual(@as(u32, 0x112233), entry.bg_rgb);
+    try std.testing.expectEqual(@as(usize, 0), tree.retired_bg.items.len);
+    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 0, 0 }, f.chain_releases);
+
+    // No memory to keep a replaced swapchain until the commit: nothing is replaced.
+    var failing_allocator = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    tree.retired_bg.clearAndFree(gpa);
+    try std.testing.expectError(error.OutOfMemory, tree.attachUnderlayBackground(failing_allocator.allocator(), @intFromPtr(first), entry.gen, &f.chains[1], 0x445566, false, &diag));
+    try std.testing.expectEqual(@as(?*anyopaque, @ptrCast(&f.chains[0])), f.state(bg).content);
+    try std.testing.expectEqual(@as(?*dxgi.IDXGISwapChain1, &f.chains[0]), entry.bg_swapchain);
+    // What takes a swapchain out of the tree needs none: the room is there since it came in.
+    try f.attach(&tree, first, 1, 0x445566);
+    try std.testing.expect(tree.retired_bg.capacity - tree.retired_bg.items.len >= 1);
+    tree.removeUnderlayVisual(@intFromPtr(first));
+    try std.testing.expectEqual(@as(usize, 2), tree.retired_bg.items.len);
+}
+
+test "bounds that fail halfway leave the underlay and its background where they were" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+    defer tree.deinit(gpa);
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    const entry = tree.findUnderlay(@intFromPtr(first)).?;
+
+    // A visual that never had bounds goes back to no offset and no clip.
+    for ([_]f.Op{ .set_offset_x, .set_offset_y, .set_clip }) |op| {
+        f.failing(op, first);
+        try std.testing.expectError(error.Internal, f.bounds(&tree, first, .{ 10, 20, 30, 40 }, .{ 0, 0, 0, 0 }, true));
+        f.failNothing();
+        try f.expectHost(first, 0, 0, null);
+        try std.testing.expect(!entry.has_bounds);
+    }
+
+    try f.attach(&tree, first, 0, 0x112233);
+    const bg = entry.bg_visual.?;
+    for ([_]f.Op{ .set_transform, .set_clip }) |op| {
+        f.failing(op, bg);
+        try std.testing.expectError(error.Internal, f.bounds(&tree, first, .{ 10, 20, 30, 40 }, .{ 0, 0, 0, 0 }, true));
+        f.failNothing();
+        try f.expectHost(first, 0, 0, null);
+        try f.expectBackground(bg, 0, 0, 0, 0);
+        try std.testing.expect(!entry.has_bounds);
+    }
+
+    // One that had bounds goes back to them.
+    try f.bounds(&tree, first, .{ 100, 50, 800, 600 }, .{ 50, 100, 500, 400 }, true);
+    const fails = [_]struct { op: f.Op, bg: bool }{
+        .{ .op = .set_offset_x, .bg = false },
+        .{ .op = .set_offset_y, .bg = false },
+        .{ .op = .set_clip, .bg = false },
+        .{ .op = .set_transform, .bg = true },
+        .{ .op = .set_clip, .bg = true },
+    };
+    for (fails) |fail| {
+        f.failing(fail.op, if (fail.bg) bg else first);
+        try std.testing.expectError(error.Internal, f.bounds(&tree, first, .{ 10, 20, 30, 40 }, .{ 0, 0, 0, 0 }, false));
+        f.failNothing();
+        try f.expectHost(first, 100, 50, .{ .left = 0, .top = 50, .right = 450, .bottom = 450 });
+        try f.expectBackground(bg, 100, 100, 450, 400);
+        try std.testing.expect(entry.has_bounds and entry.visible);
+        try std.testing.expectEqual([4]i64{ 100, 50, 800, 600 }, [4]i64{ entry.bx, entry.by, entry.bw, entry.bh });
+        try std.testing.expectEqual([4]i64{ 50, 100, 500, 400 }, [4]i64{ entry.cx, entry.cy, entry.cw, entry.ch });
+    }
+}
+
+test "an address that is not an underlay visual of the tree is refused before it is used" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+    defer tree.deinit(gpa);
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    try f.attach(&tree, first, 0, 0x112233);
+    const addr = @intFromPtr(first);
+    const gen = tree.findUnderlay(addr).?.gen;
+
+    // Misaligned ones, the tree's own visuals, and a background's visual.
+    const bg_addr = @intFromPtr(tree.findUnderlay(addr).?.bg_visual.?);
+    for ([_]usize{ 1, 0x1001, addr + 1, addr - 1, std.math.maxInt(usize), @intFromPtr(tree.root_visual), @intFromPtr(tree.swapchain_visual), bg_addr }) |bad| {
+        try std.testing.expect(!tree.hasUnderlayVisual(bad));
+        try std.testing.expectError(error.UnknownHandle, tree.setUnderlayVisualBounds(bad, 0, 0, 1, 1, 0, 0, 0, 0, true, &diag));
+        try std.testing.expectError(error.UnknownHandle, tree.removeUnderlayBackground(bad, &diag));
+        try std.testing.expectError(error.UnknownHandle, tree.attachUnderlayBackground(gpa, bad, gen, &f.chains[1], 0, false, &diag));
+        tree.removeUnderlayVisual(bad);
+    }
+    try std.testing.expect(tree.hasUnderlayVisual(addr));
+    try std.testing.expectEqual(@as(usize, 1), tree.underlay_visuals.items.len);
+    try std.testing.expectEqual(@as(?*dxgi.IDXGISwapChain1, &f.chains[0]), tree.findUnderlay(addr).?.bg_swapchain);
+    try std.testing.expectEqual([_]u32{ 0, 0, 0, 0, 0, 0 }, f.chain_releases);
+
+    // The same address is another visual once the first one is removed.
+    tree.removeUnderlayVisual(addr);
+    try std.testing.expectError(error.UnknownHandle, tree.attachUnderlayBackground(gpa, addr, gen, &f.chains[1], 0, false, &diag));
+    const second = try tree.createUnderlayVisual(gpa, &diag);
+    try std.testing.expectEqual(addr, @intFromPtr(second));
+    try std.testing.expectError(error.UnknownHandle, tree.attachUnderlayBackground(gpa, addr, gen, &f.chains[1], 0, false, &diag));
+    try std.testing.expect(!tree.findUnderlay(addr).?.has_bg);
+    try std.testing.expectEqual(@as(u32, 0), f.chain_releases[1]);
+    try tree.attachUnderlayBackground(gpa, addr, tree.findUnderlay(addr).?.gen, &f.chains[1], 0, false, &diag);
+}
+
+test "DCompTree.deinit releases the background swapchains after its commit" {
+    const f = FakeUnderlays;
+    const gpa = std.testing.allocator;
+    var diag = Diag.none();
+    var tree = f.tree();
+
+    const first = try tree.createUnderlayVisual(gpa, &diag);
+    const second = try tree.createUnderlayVisual(gpa, &diag);
+    try f.attach(&tree, first, 0, 0x112233);
+    try f.attach(&tree, first, 1, 0x445566); // 0 waits for a commit
+    try f.attach(&tree, second, 2, 0x778899);
+    const bg0 = tree.findUnderlay(@intFromPtr(first)).?.bg_visual.?;
+    const bg1 = tree.findUnderlay(@intFromPtr(second)).?.bg_visual.?;
+    try std.testing.expectEqual(@as(u32, 0), f.commits);
+
+    tree.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 1), f.commits);
+    try std.testing.expectEqual([_]u32{ 1, 1, 1, 0, 0, 0 }, f.chain_releases);
+    try std.testing.expectEqual([_]u32{ 1, 1, 1, 0, 0, 0 }, f.chain_released_after);
+    for ([_]*dcomp.IDCompositionVisual{ first, second, bg0, bg1 }) |v| {
+        try std.testing.expectEqual(@as(u32, 1), f.state(v).releases);
+    }
+    try std.testing.expectEqual(@as(?*anyopaque, null), f.state(bg0).content);
+    try std.testing.expectEqual(@as(?*anyopaque, null), f.state(bg1).content);
 }

@@ -3,7 +3,9 @@
 package zigdriver
 
 import (
+	"errors"
 	"image"
+	"image/color"
 	"os"
 	"runtime"
 	"testing"
@@ -242,5 +244,176 @@ func TestDX12SyncNextPresentWithRealDevice(t *testing.T) {
 	s.Dispose()
 	if err := g.End(graphicsdriver.FlushModePresent); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// An underlay visual's opaque background must work with the real Direct3D and DirectComposition:
+// set before and after the visual has bounds, changed, removed, and gone with its visual, from the
+// host's thread and from the hook of a frame, where it shows with the frame's commit. What is not a
+// visual of the surface is an error, and not a crash. GGFX_DIRECTX=warp runs it without a GPU.
+func TestDX12UnderlayVisualBackgroundWithRealDevice(t *testing.T) {
+	// A window belongs to the thread that made it.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() {
+		// Backgrounds that are still shown go with the driver.
+		if err := g.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	}()
+	if g.caps.Backend != BackendDX12 {
+		skipDX12(t, "not the DirectX 12 driver")
+	}
+	if g.lib.fnSurfaceDCompSetUnderlayVisualBackground == 0 {
+		skipDX12(t, "the driver does not export ggfx_surface_dcomp_set_underlay_visual_background")
+	}
+	surface, err := g.NewSurface(graphicsdriver.SurfaceDescriptor{
+		Kind: graphicsdriver.SurfaceKindHWND,
+		HWND: graphicsdriver.HWND(newTestCompositionWindow(t)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := surface.(*Surface)
+	if !s.SupportsUnderlay() {
+		skipDX12(t, "DirectComposition is not available")
+	}
+	// As the renderer reaches it.
+	var bg graphicsdriver.DCompBackgroundSurface = s
+	visual, err := s.CreateUnderlayVisual()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(what string, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	opaque := color.RGBA{R: 0x11, G: 0x22, B: 0x33, A: 0xff}
+	// Half transparent red is half as bright over black: the background is always opaque.
+	translucent := color.NRGBA{R: 0xff, A: 0x80}
+
+	// From the host's thread, with its own commits.
+	check("no color without a background", bg.SetUnderlayVisualBackground(visual, nil))
+	check("a color before the bounds", bg.SetUnderlayVisualBackground(visual, opaque))
+	check("bounds", s.SetUnderlayVisualBounds(visual, image.Rect(10, 20, 210, 120), image.Rectangle{}, true))
+	check("commit", s.CommitDComp())
+	check("the same color", bg.SetUnderlayVisualBackground(visual, opaque))
+	check("another color", bg.SetUnderlayVisualBackground(visual, translucent))
+	check("a third color before a commit", bg.SetUnderlayVisualBackground(visual, color.White))
+	check("clipped bounds", s.SetUnderlayVisualBounds(visual, image.Rect(10, 20, 210, 120), image.Rect(50, 50, 60, 60), true))
+	check("bounds that the clip misses", s.SetUnderlayVisualBounds(visual, image.Rect(10, 20, 210, 120), image.Rect(500, 500, 600, 600), true))
+	check("hidden bounds", s.SetUnderlayVisualBounds(visual, image.Rect(10, 20, 210, 120), image.Rectangle{}, false))
+	check("commit", s.CommitDComp())
+	check("no color", bg.SetUnderlayVisualBackground(visual, nil))
+	check("no color again", bg.SetUnderlayVisualBackground(visual, nil))
+	check("commit", s.CommitDComp())
+
+	// From the hook of a frame, where the driver commits the tree together with the frame.
+	g.SetMainThreadRunner(func(fn func()) {
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			fn()
+		}()
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			panic("deadlock: the hooks do not return")
+		}
+	})
+	prog, err := shader.CompileUser(builtinshader.ShaderSource(builtinshader.FilterNearest, builtinshader.AddressUnsafe))
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("Begin", g.Begin())
+	sh, err := g.NewShader(prog.Descriptor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	src, err := g.NewImage(8, 8, graphicsdriver.PixelFormatRGBA8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("WritePixels", src.WritePixels([]graphicsdriver.PixelsArgs{{Pixels: make([]byte, 8*8*4), Region: image.Rect(0, 0, 8, 8)}}))
+	check("End", g.End(graphicsdriver.FlushModeEndFrame))
+
+	var screen graphicsdriver.Image
+	frame := func(name string, c color.Color) {
+		t.Helper()
+		ran := 0
+		if !s.SyncNextPresent(func() {
+			ran++
+			if err := bg.SetUnderlayVisualBackground(visual, c); err != nil {
+				t.Errorf("%s: SetUnderlayVisualBackground: %v", name, err)
+			}
+			if err := s.SetUnderlayVisualBounds(visual, image.Rect(ran, 0, 64, 64), image.Rectangle{}, true); err != nil {
+				t.Errorf("%s: SetUnderlayVisualBounds: %v", name, err)
+			}
+			if err := s.CommitDComp(); err != nil {
+				t.Errorf("%s: CommitDComp: %v", name, err)
+			}
+		}) {
+			t.Fatalf("%s: SyncNextPresent = false, want true", name)
+		}
+		check(name+": Begin", g.Begin())
+		if screen == nil {
+			if screen, err = s.NewScreenImage(320, 240); err != nil {
+				t.Fatal(err)
+			}
+		}
+		quad := make([]float32, 4*graphics.VertexFloatCount)
+		graphics.QuadVerticesFromDstAndSrc(quad, 0, 0, 8, 8, 0, 0, 8, 8, 1, 1, 1, 1)
+		check(name+": SetVertices", g.SetVertices(quad, graphics.QuadIndices()))
+		var srcs [graphics.ShaderSrcImageCount]graphicsdriver.Image
+		srcs[0] = src
+		region := []graphicsdriver.DstRegion{{Region: image.Rect(0, 0, 8, 8), IndexCount: len(graphics.QuadIndices())}}
+		check(name+": DrawTriangles", g.DrawTriangles(screen, srcs, sh, region, 0, graphicsdriver.BlendCopy, graphicsdriver.RenderState{},
+			drivertest.MakeInternalUniforms(prog, 320, 240, g.FlipsY()), graphicsdriver.UniformVersions{Internal: 320}))
+		check(name+": End", g.End(graphicsdriver.FlushModePresent))
+		if ran != 1 {
+			t.Errorf("%s: the hook ran %d times, want 1", name, ran)
+		}
+	}
+	frame("a color with the first frame", opaque)
+	frame("the same color", opaque)
+	frame("another color", translucent)
+	frame("no color", nil)
+	frame("a color again", color.Black)
+
+	// Addresses that are not a visual of the surface, some of them not aligned as one is.
+	for _, bad := range []uintptr{0x1001, visual + 1, visual + unsafe.Sizeof(uintptr(0))} {
+		for _, c := range []color.Color{opaque, nil} {
+			if err := bg.SetUnderlayVisualBackground(bad, c); !errors.Is(err, ErrUnknownHandle) {
+				t.Errorf("SetUnderlayVisualBackground(%#x, %v) = %v, want ErrUnknownHandle", bad, c, err)
+			}
+		}
+		if err := s.SetUnderlayVisualBounds(bad, image.Rect(0, 0, 8, 8), image.Rectangle{}, true); !errors.Is(err, ErrUnknownHandle) {
+			t.Errorf("SetUnderlayVisualBounds(%#x) = %v, want ErrUnknownHandle", bad, err)
+		}
+		s.RemoveUnderlayVisual(bad)
+	}
+	check("the visual after those", bg.SetUnderlayVisualBackground(visual, opaque))
+
+	// A visual removed with its background is unknown from then on.
+	s.RemoveUnderlayVisual(visual)
+	for _, c := range []color.Color{opaque, nil} {
+		if err := bg.SetUnderlayVisualBackground(visual, c); !errors.Is(err, ErrUnknownHandle) {
+			t.Errorf("SetUnderlayVisualBackground(%v) of a removed visual = %v, want ErrUnknownHandle", c, err)
+		}
+	}
+	check("commit", s.CommitDComp())
+
+	// Two more with backgrounds, one of them changed without a commit, are left to Close.
+	for _, c := range []color.Color{color.White, translucent} {
+		v, err := s.CreateUnderlayVisual()
+		if err != nil {
+			t.Fatal(err)
+		}
+		check("a color for Close", bg.SetUnderlayVisualBackground(v, c))
+		check("another color for Close", bg.SetUnderlayVisualBackground(v, opaque))
 	}
 }

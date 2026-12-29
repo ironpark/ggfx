@@ -17,6 +17,7 @@ package host
 import (
 	"errors"
 	"image"
+	"image/color"
 	"time"
 
 	"github.com/ironpark/ggfx"
@@ -269,6 +270,28 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 		return errors.ErrUnsupported
 	}
 	return s.surface.SetUnderlayVisualBounds(visual, bounds, clip, visible)
+}
+
+// SetUnderlayVisualBackground fills the visible bounds of visual, an underlay visual created by
+// CreateUnderlayVisual, with an opaque solid background of the color c, directly behind the
+// visual's own content. The background follows the bounds, clip and visibility that
+// SetUnderlayVisualBounds sets, so it shows wherever the content is transparent or missing, such
+// as before a video's first frame. A nil c removes the background.
+//
+// A non-nil c is converted with c.RGBA and its alpha is then dropped: the background is always
+// opaque. As RGBA is alpha-premultiplied, an opaque color shows as it is and a translucent one
+// as if it were drawn over opaque black.
+//
+// Like the other changes to an underlay visual, the change shows with the next CommitDComp, or,
+// in a hook of SyncNextPresent, together with the frame.
+//
+// Returns errors.ErrUnsupported if s is nil, on non-DComp drivers, and on DComp drivers without
+// underlay backgrounds, such as an older driver library.
+func (s *Surface) SetUnderlayVisualBackground(visual uintptr, c color.Color) error {
+	if s == nil {
+		return errors.ErrUnsupported
+	}
+	return s.surface.SetUnderlayVisualBackground(visual, c)
 }
 
 // RemoveUnderlayVisual detaches visual from s's DirectComposition root visual and releases it.

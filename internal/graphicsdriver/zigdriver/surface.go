@@ -94,16 +94,17 @@ type Surface struct {
 }
 
 var (
-	_ graphicsdriver.Surface            = (*Surface)(nil)
-	_ graphicsdriver.KeptSurface        = (*Surface)(nil)
-	_ graphicsdriver.KeptResetter       = (*Surface)(nil)
-	_ graphicsdriver.DamagedSurface     = (*Surface)(nil)
-	_ graphicsdriver.WindowStateSurface = (*Surface)(nil)
-	_ graphicsdriver.UnderlaySurface    = (*Surface)(nil)
-	_ graphicsdriver.DCompSurface       = (*Surface)(nil)
-	_ graphicsdriver.ReadableSurface    = (*Surface)(nil)
-	_ graphicsdriver.LoopedSurface      = (*Surface)(nil)
-	_ graphicsdriver.MotionSurface      = (*Surface)(nil)
+	_ graphicsdriver.Surface                = (*Surface)(nil)
+	_ graphicsdriver.KeptSurface            = (*Surface)(nil)
+	_ graphicsdriver.KeptResetter           = (*Surface)(nil)
+	_ graphicsdriver.DamagedSurface         = (*Surface)(nil)
+	_ graphicsdriver.WindowStateSurface     = (*Surface)(nil)
+	_ graphicsdriver.UnderlaySurface        = (*Surface)(nil)
+	_ graphicsdriver.DCompSurface           = (*Surface)(nil)
+	_ graphicsdriver.DCompBackgroundSurface = (*Surface)(nil)
+	_ graphicsdriver.ReadableSurface        = (*Surface)(nil)
+	_ graphicsdriver.LoopedSurface          = (*Surface)(nil)
+	_ graphicsdriver.MotionSurface          = (*Surface)(nil)
 )
 
 func toABISurfaceDesc(backend uint32, desc graphicsdriver.SurfaceDescriptor) (SurfaceDesc, error) {
@@ -1004,6 +1005,12 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 	clip, visible = underlayClip(bounds, clip, visible)
 	b := clampedRect(bounds)
 	c := clampedRect(clip)
+	// If an explicit clip intersected bounds non-emptily, but narrowing its edges to int32
+	// collapsed either axis, hide the visual rather than passing a zero-size clip (which the
+	// driver interprets as "no clip" and would expose the full bounds).
+	if visible && !clip.Empty() && (c.X1 <= c.X0 || c.Y1 <= c.Y0) {
+		visible = false
+	}
 	s.g.mainErrMu.Lock()
 	s.g.mainErrBuf[0] = 0
 	st := s.g.lib.surfaceDCompSetUnderlayVisualBounds(
@@ -1018,6 +1025,41 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 	err := statusToError("surface_dcomp_set_underlay_visual_bounds", st, s.g.mainErrBuf[:])
 	s.g.mainErrMu.Unlock()
 	return err
+}
+
+// SetUnderlayVisualBackground implements graphicsdriver.DCompBackgroundSurface. It returns
+// ErrUnsupported with a driver library that is older than the export.
+func (s *Surface) SetUnderlayVisualBackground(visual uintptr, c color.Color) error {
+	// c.RGBA is the caller's code, so it runs before any lock is taken.
+	hasColor, rgb := underlayBackgroundRGB(c)
+	if s.disposed.Load() {
+		return ErrUnknownHandle
+	}
+	if visual == 0 {
+		return ErrInvalidArgument
+	}
+	s.g.devMu.RLock()
+	defer s.g.devMu.RUnlock()
+	if s.g.closed.Load() || s.g.dev == 0 {
+		return ErrClosed
+	}
+	if s.g.lib.fnSurfaceDCompSetUnderlayVisualBackground == 0 {
+		return ErrUnsupported
+	}
+	// The driver may paint and wait for the GPU in this call. Its message goes to a buffer of
+	// its own instead of mainErrBuf, so that the other calls that share mainErrMu, such as
+	// CommitDComp and a present on the main thread, do not wait for it.
+	var errBuf [256]byte
+	st := s.g.lib.surfaceDCompSetUnderlayVisualBackground(
+		s.g.dev,
+		s.id,
+		visual,
+		hasColor,
+		rgb,
+		&errBuf[0],
+		uintptr(len(errBuf)),
+	)
+	return statusToError("surface_dcomp_set_underlay_visual_background", st, errBuf[:])
 }
 
 // RemoveUnderlayVisual implements graphicsdriver.DCompSurface.
@@ -1078,6 +1120,18 @@ func (s *Surface) Dispose() {
 	if !s.g.closed.Load() {
 		s.g.queueDisposeSurface(s.id)
 	}
+}
+
+// underlayBackgroundRGB converts c to the driver's background color, 0x00RRGGBB. A nil c is no
+// background. The components are those of c.RGBA narrowed to 8 bits, so they are alpha-premultiplied:
+// a translucent color becomes what it looks like over opaque black. Each is cut to its byte, so
+// that a color whose RGBA is out of range cannot set the bits above them, which the driver rejects.
+func underlayBackgroundRGB(c color.Color) (hasColor bool, rgb uint32) {
+	if c == nil {
+		return false, 0
+	}
+	r, g, b, _ := c.RGBA()
+	return true, uint32(uint8(r>>8))<<16 | uint32(uint8(g>>8))<<8 | uint32(uint8(b>>8))
 }
 
 // underlayClip intersects a non-empty clip with bounds before either is narrowed to int32, where

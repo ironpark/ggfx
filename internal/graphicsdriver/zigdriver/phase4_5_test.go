@@ -19,6 +19,7 @@ package zigdriver
 import (
 	"errors"
 	"image"
+	"image/color"
 	"math"
 	"slices"
 	"strings"
@@ -64,6 +65,30 @@ func TestLibraryOptionalPhase4And5Symbols(t *testing.T) {
 			lib.fnSurfaceDCompSetUnderlayVisualBounds != 0 || lib.fnSurfaceDCompRemoveUnderlayVisual != 0 ||
 			lib.fnSurfaceDCompCommit != 0 {
 			t.Fatalf("missing %s: DComp symbols partially resolved", missing)
+		}
+	}
+
+	// The background export is not one of that group. A library without it, as v0.21.0 is, keeps
+	// all five, and a group that is missing one does not take it away either.
+	const bgName = "ggfx_surface_dcomp_set_underlay_visual_background"
+	for _, missing := range append([]string{bgName}, dcompNames...) {
+		lookupLibrarySymbolFn = func(_ uintptr, name string) (uintptr, error) {
+			if name == missing {
+				return 0, errors.New("missing: " + name)
+			}
+			return 0x1800, nil
+		}
+		lib, err := openAndVerifyLibrary("/nonexistent/fake.so")
+		if err != nil {
+			t.Fatalf("missing %s: openAndVerifyLibrary failed: %v", missing, err)
+		}
+		group := lib.fnSurfaceDCompDevice != 0 && lib.fnSurfaceDCompCreateUnderlayVisual != 0 &&
+			lib.fnSurfaceDCompSetUnderlayVisualBounds != 0 && lib.fnSurfaceDCompRemoveUnderlayVisual != 0 &&
+			lib.fnSurfaceDCompCommit != 0
+		bg := lib.fnSurfaceDCompSetUnderlayVisualBackground != 0
+		if wantGroup, wantBG := missing == bgName, missing != bgName; group != wantGroup || bg != wantBG {
+			t.Fatalf("missing %s: DComp group resolved = %t, background resolved = %t, want %t, %t",
+				missing, group, bg, wantGroup, wantBG)
 		}
 	}
 
@@ -119,6 +144,9 @@ func TestLibraryOptionalPhase4And5Symbols(t *testing.T) {
 		lib.fnVulkanDRMInfo == 0 || lib.fnImageImportDMABuf == 0 || lib.fnImageRetirePoll == 0 {
 		t.Fatal("expected all Phase 4 & 5 optional symbols to resolve")
 	}
+	if lib.fnSurfaceDCompSetUnderlayVisualBackground == 0 {
+		t.Fatal("expected ggfx_surface_dcomp_set_underlay_visual_background to resolve")
+	}
 	if lib.fnVulkanDRMNV12Info == 0 || lib.fnImageImportDMABufNV12 == 0 {
 		t.Fatal("expected the NV12 DMA-BUF symbols to resolve")
 	}
@@ -151,6 +179,9 @@ func TestSurfaceUnderlayAndDCompWiring(t *testing.T) {
 	}
 	if err := sNoSym.SetUnderlayVisualBounds(0x10, image.Rect(0, 0, 10, 10), image.Rect(0, 0, 10, 10), true); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("SetUnderlayVisualBounds without symbols = %v, want ErrUnsupported", err)
+	}
+	if err := sNoSym.SetUnderlayVisualBackground(0x10, color.Black); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("SetUnderlayVisualBackground without symbols = %v, want ErrUnsupported", err)
 	}
 	sNoSym.RemoveUnderlayVisual(0x10) // must not panic
 	if err := sNoSym.CommitDComp(); !errors.Is(err, errors.ErrUnsupported) {
@@ -259,6 +290,20 @@ func TestSurfaceUnderlayAndDCompWiring(t *testing.T) {
 		t.Fatalf("CommitDComp = (%v, committed=%v), want (nil, true)", err, committed)
 	}
 
+	// That library has the five exports of v0.21.0 and no background: they work as before, and
+	// only the background is unsupported, for a color and for its removal alike.
+	if gDX.lib.fnSurfaceDCompSetUnderlayVisualBackground != 0 {
+		t.Fatal("the library under test has a background export")
+	}
+	for _, c := range []color.Color{color.Black, nil} {
+		if err := sDX.SetUnderlayVisualBackground(vis, c); !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("SetUnderlayVisualBackground(%v) without its export = %v, want ErrUnsupported", c, err)
+		}
+	}
+	if got := sDX.DCompDevice(); got != 0xCAFEBABE {
+		t.Fatalf("DCompDevice after an unsupported background = %#x, want 0xCAFEBABE", got)
+	}
+
 	// Disposed surface fails closed cleanly.
 	sDX.disposed.Store(true)
 	if sDX.DCompDevice() != 0 {
@@ -269,6 +314,222 @@ func TestSurfaceUnderlayAndDCompWiring(t *testing.T) {
 	}
 	if err := sDX.CommitDComp(); !errors.Is(err, ErrUnknownHandle) {
 		t.Fatalf("disposed surface CommitDComp = %v, want ErrUnknownHandle", err)
+	}
+}
+
+// outOfRangeColor is a color whose RGBA breaks the contract of color.Color: its components are
+// above 0xffff.
+type outOfRangeColor struct{}
+
+func (outOfRangeColor) RGBA() (r, g, b, a uint32) {
+	return 0xffff_ffff, 0x0123_4567, 0x8000_ab00, 0xffff_ffff
+}
+
+func TestUnderlayBackgroundRGB(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		c        color.Color
+		hasColor bool
+		rgb      uint32
+	}{
+		{"nil", nil, false, 0},
+		// Black is a color, not the lack of one.
+		{"black", color.Black, true, 0x000000},
+		{"white", color.White, true, 0xffffff},
+		{"opaque RGBA", color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xff}, true, 0x123456},
+		{"opaque NRGBA", color.NRGBA{R: 0xfe, G: 0x01, B: 0x80, A: 0xff}, true, 0xfe0180},
+		{"opaque RGBA64", color.RGBA64{R: 0x12ff, G: 0x3400, B: 0x56ab, A: 0xffff}, true, 0x123456},
+		{"gray", color.Gray{Y: 0x7f}, true, 0x7f7f7f},
+		// Translucent colors are premultiplied: they are what they look like over opaque black.
+		{"translucent NRGBA", color.NRGBA{R: 0xff, G: 0x80, B: 0x00, A: 0x80}, true, 0x804000},
+		{"premultiplied RGBA", color.RGBA{R: 0x40, G: 0x20, B: 0x10, A: 0x40}, true, 0x402010},
+		{"transparent", color.NRGBA{R: 0xff, G: 0xff, B: 0xff, A: 0}, true, 0x000000},
+		{"transparent RGBA", color.Transparent, true, 0x000000},
+		// Whatever RGBA returns, no bit above the three bytes is set: the driver rejects those.
+		{"out of range", outOfRangeColor{}, true, 0xff45ab},
+	} {
+		hasColor, rgb := underlayBackgroundRGB(tc.c)
+		if hasColor != tc.hasColor || rgb != tc.rgb {
+			t.Errorf("%s: underlayBackgroundRGB = (%t, %#08x), want (%t, %#08x)", tc.name, hasColor, rgb, tc.hasColor, tc.rgb)
+		}
+		if rgb&0xff00_0000 != 0 {
+			t.Errorf("%s: rgb %#x has bits above 0x00RRGGBB", tc.name, rgb)
+		}
+	}
+}
+
+func TestSurfaceUnderlayVisualBackground(t *testing.T) {
+	type call struct {
+		dev, surface, visual, hasColor, rgb, errCap uintptr
+	}
+	var calls []call
+	var failWith int32
+	fnBackground := purego.NewCallback(func(dev, surface, visual, hasColor, rgb uintptr, errBuf *byte, errCap uintptr) uintptr {
+		calls = append(calls, call{dev, surface, visual, hasColor, rgb, errCap})
+		if failWith != StatusOK {
+			copy(unsafe.Slice(errBuf, errCap), "directx: no such visual\x00")
+		}
+		return uintptr(uint32(failWith))
+	})
+	g := &Graphics{
+		lib:  &library{fnSurfaceDCompSetUnderlayVisualBackground: fnBackground},
+		dev:  0xAA,
+		caps: DriverCaps{Backend: BackendDX12},
+	}
+	s := &Surface{g: g, id: 7}
+	const vis = 0xDEADBEE1 // odd: it is passed through as an address, never as a Go pointer
+
+	// What the driver gets for each kind of color.
+	for _, tc := range []struct {
+		name          string
+		c             color.Color
+		hasColor, rgb uintptr
+	}{
+		{"nil", nil, 0, 0},
+		{"black", color.Black, 1, 0x000000},
+		{"opaque", color.RGBA{R: 0x12, G: 0x34, B: 0x56, A: 0xff}, 1, 0x123456},
+		{"translucent NRGBA", color.NRGBA{R: 0xff, G: 0x80, B: 0x00, A: 0x80}, 1, 0x804000},
+		{"out of range", outOfRangeColor{}, 1, 0xff45ab},
+	} {
+		calls = nil
+		if err := s.SetUnderlayVisualBackground(vis, tc.c); err != nil {
+			t.Fatalf("%s: SetUnderlayVisualBackground = %v", tc.name, err)
+		}
+		want := call{dev: 0xAA, surface: 7, visual: vis, hasColor: tc.hasColor, rgb: tc.rgb, errCap: 256}
+		if len(calls) != 1 || calls[0] != want {
+			t.Fatalf("%s: the driver got %+v, want one call %+v", tc.name, calls, want)
+		}
+	}
+
+	// The driver's status and message are the error.
+	failWith = StatusErrInvalidArgument
+	err := s.SetUnderlayVisualBackground(vis, color.White)
+	if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), "directx: no such visual") ||
+		!strings.Contains(err.Error(), "surface_dcomp_set_underlay_visual_background") {
+		t.Fatalf("failed SetUnderlayVisualBackground = %v, want ErrInvalidArgument with the driver's message", err)
+	}
+	failWith = StatusErrUnsupported
+	if err := s.SetUnderlayVisualBackground(vis, nil); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("SetUnderlayVisualBackground on a backend without DirectComposition = %v, want ErrUnsupported", err)
+	}
+	failWith = StatusErrDeviceLost
+	if err := s.SetUnderlayVisualBackground(vis, color.White); !deviceLost(err) {
+		t.Fatalf("SetUnderlayVisualBackground on a lost device = %v, want a device loss", err)
+	}
+	failWith = StatusOK
+
+	// A zero visual never reaches the driver, with or without a color.
+	calls = nil
+	for _, c := range []color.Color{color.White, nil} {
+		if err := s.SetUnderlayVisualBackground(0, c); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("SetUnderlayVisualBackground(0, %v) = %v, want ErrInvalidArgument", c, err)
+		}
+	}
+
+	// It takes neither the lock of the shared error buffer, which a present on the main thread and
+	// the other DirectComposition calls hold, nor asks the color under the device lock.
+	g.mainErrMu.Lock()
+	done := make(chan error, 1)
+	go func() { done <- s.SetUnderlayVisualBackground(vis, lockProbeColor{t: t, g: g}) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("SetUnderlayVisualBackground with mainErrMu held = %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("SetUnderlayVisualBackground waits for mainErrMu")
+	}
+	g.mainErrMu.Unlock()
+	if len(calls) != 1 || calls[0].rgb != 0x010203 {
+		t.Fatalf("the driver got %+v, want one call with rgb 0x010203", calls)
+	}
+
+	// A closed device and a disposed surface fail before the driver is called; the surface first.
+	calls = nil
+	g.closed.Store(true)
+	if err := s.SetUnderlayVisualBackground(vis, color.White); !errors.Is(err, ErrClosed) {
+		t.Fatalf("SetUnderlayVisualBackground after Close = %v, want ErrClosed", err)
+	}
+	if err := s.SetUnderlayVisualBackground(vis, nil); !errors.Is(err, ErrClosed) {
+		t.Fatalf("SetUnderlayVisualBackground(nil) after Close = %v, want ErrClosed", err)
+	}
+	g.closed.Store(false)
+	g.dev = 0
+	if err := s.SetUnderlayVisualBackground(vis, color.White); !errors.Is(err, ErrClosed) {
+		t.Fatalf("SetUnderlayVisualBackground without a device = %v, want ErrClosed", err)
+	}
+	g.dev = 0xAA
+	s.disposed.Store(true)
+	for _, v := range []uintptr{vis, 0} {
+		if err := s.SetUnderlayVisualBackground(v, color.White); !errors.Is(err, ErrUnknownHandle) {
+			t.Fatalf("disposed surface SetUnderlayVisualBackground(%#x) = %v, want ErrUnknownHandle", v, err)
+		}
+	}
+	if len(calls) != 0 {
+		t.Fatalf("the driver was called %d times for a closed device or a disposed surface", len(calls))
+	}
+}
+
+// lockProbeColor is a color whose RGBA fails the test if it runs under the device lock.
+type lockProbeColor struct {
+	t *testing.T
+	g *Graphics
+}
+
+func (c lockProbeColor) RGBA() (r, g, b, a uint32) {
+	if !c.g.devMu.TryLock() {
+		c.t.Error("c.RGBA ran with the device lock held")
+	} else {
+		c.g.devMu.Unlock()
+	}
+	return 0x0101, 0x0202, 0x0303, 0xffff
+}
+
+// TestUnderlayVisualBackgroundRealDriver calls ggfx_surface_dcomp_set_underlay_visual_background
+// in the real driver on every backend, for its seven arguments to arrive where the driver reads
+// them. The driver checks them before it looks at the backend: a null visual and a color with bits
+// above 0x00RRGGBB are invalid everywhere, with the driver's message written through err_buf.
+func TestUnderlayVisualBackgroundRealDriver(t *testing.T) {
+	g := newTestGraphics(t, Options{Slots: 2})
+	defer func() { _ = g.Close() }()
+	if g.lib.fnSurfaceDCompSetUnderlayVisualBackground == 0 {
+		t.Skip("driver does not export ggfx_surface_dcomp_set_underlay_visual_background")
+	}
+	call := func(surface uint64, visual uintptr, hasColor bool, rgb uint32) error {
+		var errBuf [256]byte
+		st := g.lib.surfaceDCompSetUnderlayVisualBackground(g.dev, surface, visual, hasColor, rgb, &errBuf[0], uintptr(len(errBuf)))
+		return statusToError("surface_dcomp_set_underlay_visual_background", st, errBuf[:])
+	}
+	for _, tc := range []struct {
+		name     string
+		surface  uint64
+		visual   uintptr
+		hasColor bool
+		rgb      uint32
+		message  string
+	}{
+		{"zero surface", 0, 0x11, true, 0x112233, "surface_handle is 0"},
+		{"null visual", 1, 0, true, 0x112233, "visual is null"},
+		{"high bits", 1, 0x11, true, 0x0100_0000, "0x01000000"},
+	} {
+		err := call(tc.surface, tc.visual, tc.hasColor, tc.rgb)
+		if !errors.Is(err, ErrInvalidArgument) || !strings.Contains(err.Error(), tc.message) {
+			t.Errorf("%s: %v, want ErrInvalidArgument with %q", tc.name, err, tc.message)
+		}
+	}
+	if g.Caps().Backend == BackendDX12 {
+		return // there the visual is looked up, which is the backend's own test
+	}
+	// Elsewhere there is no DirectComposition; without a color, rgb's high bits do not matter.
+	for _, rgb := range []uint32{0x112233, 0xff00_0000} {
+		hasColor := rgb == 0x112233
+		if err := call(1, 0x11, hasColor, rgb); !errors.Is(err, ErrUnsupported) {
+			t.Errorf("hasColor %t, rgb %#x on %v: %v, want ErrUnsupported", hasColor, rgb, g.Caps().Backend, err)
+		}
+	}
+	s := &Surface{g: g, id: 1}
+	if err := s.SetUnderlayVisualBackground(0x11, color.NRGBA{R: 0xff, A: 0x80}); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("SetUnderlayVisualBackground on %v = %v, want ErrUnsupported", g.Caps().Backend, err)
 	}
 }
 
