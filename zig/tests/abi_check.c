@@ -419,7 +419,10 @@ CHECK_OFF(GgfxMetalExternalInfo, supports_opaque, 8);
 CHECK_OFF(GgfxMetalExternalInfo, supports_shared_event, 12);
 CHECK_OFF(GgfxMetalExternalInfo, format_count, 16);
 CHECK_OFF(GgfxMetalExternalInfo, formats, 20);
-CHECK_OFF(GgfxMetalExternalInfo, reserved, 52);
+/* nv12_flags is the trailing word that was reserved: the same offset, the same size. */
+CHECK_OFF(GgfxMetalExternalInfo, nv12_flags, 52);
+_Static_assert(sizeof(((GgfxMetalExternalInfo*)0)->nv12_flags) == 4, "GgfxMetalExternalInfo.nv12_flags must be 4 bytes");
+_Static_assert(offsetof(GgfxMetalExternalInfo, nv12_flags) + 4 == sizeof(GgfxMetalExternalInfo), "GgfxMetalExternalInfo.nv12_flags must be the last field");
 
 /* GgfxIOSurfaceDesc: 32 B, align 8 */
 CHECK_SIZE(GgfxIOSurfaceDesc, 32);
@@ -441,7 +444,9 @@ CHECK_OFF(GgfxDX12ExternalInfo, supports_fence, 16);
 CHECK_OFF(GgfxDX12ExternalInfo, supports_opaque_swizzle, 20);
 CHECK_OFF(GgfxDX12ExternalInfo, format_count, 24);
 CHECK_OFF(GgfxDX12ExternalInfo, formats, 28);
-CHECK_OFF(GgfxDX12ExternalInfo, reserved, 60);
+CHECK_OFF(GgfxDX12ExternalInfo, nv12_flags, 60);
+_Static_assert(sizeof(((GgfxDX12ExternalInfo*)0)->nv12_flags) == 4, "GgfxDX12ExternalInfo.nv12_flags must be 4 bytes");
+_Static_assert(offsetof(GgfxDX12ExternalInfo, nv12_flags) + 4 == sizeof(GgfxDX12ExternalInfo), "GgfxDX12ExternalInfo.nv12_flags must be the last field");
 
 /* GgfxD3DTextureDesc: 32 B, align 8 */
 CHECK_SIZE(GgfxD3DTextureDesc, 32);
@@ -451,3 +456,49 @@ CHECK_OFF(GgfxD3DTextureDesc, flags, 4);
 CHECK_OFF(GgfxD3DTextureDesc, handle, 8);
 CHECK_OFF(GgfxD3DTextureDesc, fence, 16);
 CHECK_OFF(GgfxD3DTextureDesc, fence_value, 24);
+
+/* NV12 external images: constants */
+_Static_assert(GGFX_YUV_MATRIX_DEFAULT == 0u && GGFX_YUV_MATRIX_BT601 == 1u && GGFX_YUV_MATRIX_BT709 == 2u && GGFX_YUV_MATRIX_BT2020 == 3u, "GGFX_YUV_MATRIX_* values");
+_Static_assert(GGFX_YUV_RANGE_DEFAULT == 0u && GGFX_YUV_RANGE_LIMITED == 1u && GGFX_YUV_RANGE_FULL == 2u, "GGFX_YUV_RANGE_* values");
+_Static_assert(GGFX_DRM_FORMAT_NV12 == 0x3231564eu, "GGFX_DRM_FORMAT_NV12 must be 'NV12'");
+_Static_assert(GGFX_DRM_FORMAT_NV12 == ((uint32_t)'N' | ((uint32_t)'V' << 8) | ((uint32_t)'1' << 16) | ((uint32_t)'2' << 24)), "GGFX_DRM_FORMAT_NV12 must be the little-endian fourcc");
+_Static_assert(GGFX_EXTERNAL_NV12_FLAG_SUPPORTED == (1u << 0), "GGFX_EXTERNAL_NV12_FLAG_SUPPORTED must be bit 0");
+/* The NV12 additions change neither the ABI version nor the pixel formats. */
+_Static_assert(GGFX_PIXEL_FORMAT_RGBA8 == 0 && GGFX_PIXEL_FORMAT_A8 == 1, "GGFX_PIXEL_FORMAT_* values");
+
+/* GgfxExternalNV12Out: 32 B, align 4 */
+CHECK_SIZE(GgfxExternalNV12Out, 32);
+_Static_assert(_Alignof(GgfxExternalNV12Out) == 4, "alignof(GgfxExternalNV12Out) != 4");
+CHECK_OFF(GgfxExternalNV12Out, struct_size, 0);
+CHECK_OFF(GgfxExternalNV12Out, width, 4);
+CHECK_OFF(GgfxExternalNV12Out, height, 8);
+CHECK_OFF(GgfxExternalNV12Out, uv_width, 12);
+CHECK_OFF(GgfxExternalNV12Out, uv_height, 16);
+CHECK_OFF(GgfxExternalNV12Out, yuv_matrix, 20);
+CHECK_OFF(GgfxExternalNV12Out, yuv_range, 24);
+CHECK_OFF(GgfxExternalNV12Out, reserved, 28);
+
+/* The NV12 exports' signatures: eight arguments each for the imports, six for the query. An
+ * initializer of another type is an error under -Werror. */
+static GgfxStatus (*const check_import_iosurface_nv12)(
+    GgfxDevice*, uint32_t, uint32_t, const GgfxIOSurfaceDesc*, uint64_t,
+    GgfxExternalNV12Out*, char*, size_t) = ggfx_image_import_iosurface_nv12;
+static GgfxStatus (*const check_import_d3d_texture_nv12)(
+    GgfxDevice*, uint32_t, uint32_t, const GgfxD3DTextureDesc*, uint64_t,
+    GgfxExternalNV12Out*, char*, size_t) = ggfx_image_import_d3d_texture_nv12;
+static GgfxStatus (*const check_import_dmabuf_nv12)(
+    GgfxDevice*, uint32_t, uint32_t, const GgfxDMABufDesc*, uint64_t,
+    GgfxExternalNV12Out*, char*, size_t) = ggfx_image_import_dmabuf_nv12;
+static GgfxStatus (*const check_vulkan_drm_nv12_info)(
+    GgfxDevice*, uint64_t*, uint32_t, uint32_t*, char*, size_t) = ggfx_vulkan_drm_nv12_info;
+
+/* Keeps the checks above from being unused; never called. */
+const void* ggfx_abi_check_nv12_exports(int i);
+const void* ggfx_abi_check_nv12_exports(int i) {
+    switch (i) {
+    case 0: return (const void*)&check_import_iosurface_nv12;
+    case 1: return (const void*)&check_import_d3d_texture_nv12;
+    case 2: return (const void*)&check_import_dmabuf_nv12;
+    default: return (const void*)&check_vulkan_drm_nv12_info;
+    }
+}
