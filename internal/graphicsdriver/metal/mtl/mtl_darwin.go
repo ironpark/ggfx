@@ -110,6 +110,7 @@ type PixelFormat uint16
 // of individual pixels in a texture.
 const (
 	PixelFormatR8UNorm        PixelFormat = 10  // Ordinary format with one 8-bit normalized unsigned integer component.
+	PixelFormatRG8UNorm       PixelFormat = 30  // Ordinary format with two 8-bit normalized unsigned integer components.
 	PixelFormatRGBA8UNorm     PixelFormat = 70  // Ordinary format with four 8-bit normalized unsigned integer components in RGBA order.
 	PixelFormatRGBA8UNormSRGB PixelFormat = 71  // Ordinary format with four 8-bit normalized unsigned integer components in RGBA order with conversion between sRGB and linear space.
 	PixelFormatBGRA8UNorm     PixelFormat = 80  // Ordinary format with four 8-bit normalized unsigned integer components in BGRA order.

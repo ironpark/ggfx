@@ -252,11 +252,13 @@ const Image = struct {
     depth_texture: mtl.Texture = .{},
     has_depth: bool = false,
 
-    // External IOSurface image state (read-only, non-atlased, exact width/height).
+    // External IOSurface image state (read-only, non-atlased, exact width/height). `texture` and
+    // `sampled` are those of `ext_backing`, which owns them: the two images of an NV12 surface
+    // share one backing. `is_nv12_plane` tells one of those two, whose `texture` is the R8 texture
+    // of the Y plane or the RG8 texture of the chroma plane, which only a shader makes pixels of.
     is_external: bool = false,
-    ext_surface: iosurface.IOSurfaceRef = null,
-    release_token: u64 = 0,
-    last_used_epoch: ?u64 = null,
+    ext_backing: ?*ExternalBacking = null,
+    is_nv12_plane: bool = false,
     readback_swap_rb: bool = false,
     readback_force_opaque: bool = false,
 
@@ -286,26 +288,51 @@ const Image = struct {
     }
 };
 
-const DeferredExternalImage = struct {
-    retire_epoch: u64,
-    texture: mtl.Texture,
-    sampled: mtl.Texture,
-    surface: iosurface.IOSurfaceRef,
-    release_token: u64,
-};
+/// The backing of one imported external IOSurface: its Metal textures, the IOSurface use count
+/// and CF reference, and the release token. The images of the import refer to it, one for a
+/// surface of one plane and two, the Y and the chroma plane, for an NV12 surface, and it is
+/// released, and its token retired, once, after all of them are disposed and the GPU is done
+/// with every command buffer that read either texture.
+const ExternalBacking = struct {
+    surface: iosurface.IOSurfaceRef = null,
+    /// The texture of a surface of one plane, or of the Y plane of an NV12 surface.
+    y_tex: mtl.Texture = .{},
+    /// The opaque view of `y_tex`, for a surface of one plane imported as opaque.
+    sampled: mtl.Texture = .{},
+    /// The texture of the chroma plane of an NV12 surface.
+    uv_tex: mtl.Texture = .{},
+    release_token: u64 = 0,
+    /// The images that are not disposed yet.
+    plane_refs: u32,
+    /// The latest epoch whose command buffer reads one of the textures; null if none ever did.
+    max_used_epoch: ?u64 = null,
+    /// Whether every image is disposed, and the backing waits in `deferred_external_backings`
+    /// for the GPU.
+    retired: bool = false,
 
-fn releaseExternalSurfaceResources(
-    tex: mtl.Texture,
-    sampled: mtl.Texture,
-    surface: iosurface.IOSurfaceRef,
-) void {
-    if (!sampled.isNull()) sampled.release();
-    if (!tex.isNull()) tex.release();
-    if (surface != null) {
-        iosurface.decrementUseCount(surface);
-        cf.release(surface);
+    fn markUsed(self: *ExternalBacking, epoch: u64) void {
+        if (self.max_used_epoch) |prev| {
+            if (epoch <= prev) return;
+        }
+        self.max_used_epoch = epoch;
     }
-}
+
+    /// Releases what the backing holds, in the one order that is right: the view, the textures,
+    /// the use count, the CF reference. What an import that failed never took is null, and left.
+    fn releaseResources(self: *ExternalBacking) void {
+        if (!self.sampled.isNull()) self.sampled.release();
+        if (!self.uv_tex.isNull()) self.uv_tex.release();
+        if (!self.y_tex.isNull()) self.y_tex.release();
+        if (self.surface != null) {
+            iosurface.decrementUseCount(self.surface);
+            cf.release(self.surface);
+        }
+        self.sampled = .{};
+        self.uv_tex = .{};
+        self.y_tex = .{};
+        self.surface = null;
+    }
+};
 
 fn fixupExternalReadback(px: []u8, swap_rb: bool, force_opaque: bool) void {
     if (!swap_rb and !force_opaque) return;
@@ -442,9 +469,14 @@ pub const Backend = struct {
     released_images: buffers.ReleasedBytes = .{},
 
     // Render-thread-only external IOSurface retirement state (never mutated by housekeepingMain).
-    deferred_external_images: std.ArrayList(DeferredExternalImage) = .empty,
+    // A backing is live while an image refers to it, then deferred until the GPU is done with it.
+    // Both lists have room, taken when a backing is imported, for every backing that may yet be
+    // deferred and for every token that may yet be retired: nothing allocates on the way out.
+    //   deferred_external_backings.capacity >= deferred.len + live_external_backings
+    //   retired_release_tokens.capacity     >= retired.len + outstanding_release_tokens
+    deferred_external_backings: std.ArrayList(*ExternalBacking) = .empty,
     retired_release_tokens: std.ArrayList(u64) = .empty,
-    live_external_images: usize = 0,
+    live_external_backings: usize = 0,
     outstanding_release_tokens: usize = 0,
     force_blit_readback_for_test: bool = false,
 
@@ -579,20 +611,28 @@ pub const Backend = struct {
         }
         self.releaseReadbackBuffer();
 
-        // 4b. Release all deferred external IOSurface images now that GPU work is idle.
-        for (self.deferred_external_images.items) |entry| {
-            releaseExternalSurfaceResources(entry.texture, entry.sampled, entry.surface);
+        // 4b. Release all deferred external IOSurface backings now that GPU work is idle.
+        for (self.deferred_external_backings.items) |backing| {
+            backing.releaseResources();
+            gpa.destroy(backing);
         }
-        self.deferred_external_images.deinit(gpa);
+        self.deferred_external_backings.deinit(gpa);
         self.retired_release_tokens.deinit(gpa);
-        self.live_external_images = 0;
+        self.live_external_backings = 0;
         self.outstanding_release_tokens = 0;
 
-        // 5. Release all live images.
+        // 5. Release all live images. An external backing goes with the last image that refers
+        // to it, so that the two planes of an NV12 surface release it once.
         for (self.images.items.items) |*slot| {
             if (slot.*) |*img| {
                 if (img.is_external) {
-                    releaseExternalSurfaceResources(img.texture, img.sampled, img.ext_surface);
+                    if (img.ext_backing) |backing| {
+                        backing.plane_refs -= 1;
+                        if (backing.plane_refs == 0) {
+                            backing.releaseResources();
+                            gpa.destroy(backing);
+                        }
+                    }
                 } else {
                     if (!img.depth_texture.isNull()) img.depth_texture.release();
                     if (!img.sampled.isNull()) img.sampled.release();
@@ -1281,22 +1321,18 @@ pub const Backend = struct {
             self.cache.invalidateTexture(@intFromPtr(img.sampled.id));
         }
         if (img.is_external) {
-            self.live_external_images -= 1;
-            if (img.last_used_epoch) |use_epoch| {
-                self.deferred_external_images.appendAssumeCapacity(.{
-                    .retire_epoch = use_epoch,
-                    .texture = img.texture,
-                    .sampled = img.sampled,
-                    .surface = img.ext_surface,
-                    .release_token = img.release_token,
-                });
-                self.reclaimDeferredExternalImages();
+            const backing = img.ext_backing orelse return;
+            backing.plane_refs -= 1;
+            // The other plane of an NV12 surface is not disposed yet: the textures of both stay.
+            if (backing.plane_refs > 0) return;
+            self.live_external_backings -= 1;
+            if (backing.max_used_epoch == null) {
+                // No command buffer ever read it.
+                self.destroyExternalBacking(backing);
             } else {
-                releaseExternalSurfaceResources(img.texture, img.sampled, img.ext_surface);
-                if (img.release_token != 0) {
-                    self.retired_release_tokens.appendAssumeCapacity(img.release_token);
-                    self.outstanding_release_tokens -= 1;
-                }
+                backing.retired = true;
+                self.deferred_external_backings.appendAssumeCapacity(backing);
+                self.reclaimDeferredExternalImages();
             }
             return;
         }
@@ -1997,16 +2033,14 @@ pub const Backend = struct {
                 self.cache.textures[i] = h;
             }
         }
-        // Stamp last_used_epoch AFTER the final CB & RCE are established (handles encoder rollover
+        // Stamp the backings' max_used_epoch AFTER the final CB & RCE are established (handles encoder rollover
         // and epoch 0 without any 0-sentinel ambiguity).
         if (has_external_src) {
             const use_epoch = self.ring.currentEpoch();
             for (dc.srcs) |src_id| {
                 if (src_id == 0) continue;
                 if (self.images.get(src_id)) |src_img| {
-                    if (src_img.is_external) {
-                        src_img.last_used_epoch = use_epoch;
-                    }
+                    if (src_img.ext_backing) |backing| backing.markUsed(use_epoch);
                 } else |_| {}
             }
         }
@@ -2330,6 +2364,11 @@ pub const Backend = struct {
         if (img.is_screen) {
             diag.set("metal: readPixels cannot be called on a screen image");
             return error.InvalidArgument;
+        }
+        if (img.is_nv12_plane) {
+            // A plane holds Y or CbCr samples, not the RGBA8 pixels the image's format tells of.
+            diag.set("metal: readPixels cannot be called on a plane of an NV12 external image");
+            return error.Unsupported;
         }
         if (img.texture.isNull()) {
             diag.set("metal: readPixels on disposed image");
@@ -2772,6 +2811,10 @@ pub const Backend = struct {
 
     /// Queries macOS Metal IOSurface external image import capabilities into `out_info`.
     /// Safe to call from any thread (reads only immutable capabilities cached at `init`).
+    ///
+    /// `formats` are the pixel formats of single-plane surfaces alone: a caller that does not know
+    /// of `importIOSurfaceNV12` reads them, and must not be told of a format it cannot import.
+    /// The NV12 formats ('420v', '420f') are told of by `nv12_flags`.
     pub fn metalExternalInfo(self: *const Backend, out_info: *abi.MetalExternalInfo) void {
         if (!self.iosurface_available) {
             out_info.available = 0;
@@ -2783,33 +2826,12 @@ pub const Backend = struct {
         out_info.format_count = 2;
         out_info.formats[0] = iosurface.pixel_format_bgra;
         out_info.formats[1] = iosurface.pixel_format_rgba;
-        out_info.nv12_flags = 0;
+        out_info.nv12_flags = abi.external_nv12_flag_supported;
     }
 
-    /// Imports a macOS IOSurface as an unmanaged, read-only, non-atlased external image under `id`.
-    /// Must be called on the render thread. On failure, `release_token` is not registered,
-    /// `out_width`/`out_height` are unchanged, and no IOSurface ref or use count is leaked.
-    pub fn importIOSurfaceImage(
-        self: *Backend,
-        id: u32,
-        desc: *const abi.IOSurfaceDesc,
-        release_token: u64,
-        out_width: *u32,
-        out_height: *u32,
-        diag: *Diag,
-    ) Error!void {
-        if (self.isDeviceLost()) {
-            diag.set("metal: device is lost");
-            return error.DeviceLost;
-        }
-        if (id == 0) {
-            diag.set("metal: importIOSurfaceImage image_id must not be 0");
-            return error.InvalidArgument;
-        }
-        if (self.images.contains(id)) {
-            diag.print("metal: duplicate image id {d}", .{id});
-            return error.DuplicateHandle;
-        }
+    /// What every IOSurface import checks of its descriptor before it looks at the surface's
+    /// layout, and the surface of the descriptor.
+    fn checkIOSurfaceDesc(self: *Backend, desc: *const abi.IOSurfaceDesc, diag: *Diag) Error!iosurface.IOSurfaceRef {
         if ((desc.flags & ~abi.external_image_flag_opaque) != 0) {
             diag.print("metal: IOSurfaceDesc contains unknown flags: 0x{x}", .{desc.flags});
             return error.InvalidArgument;
@@ -2835,7 +2857,249 @@ pub const Backend = struct {
             diag.print("metal: CFTypeID {d} is not IOSurface ({d})", .{ cf_type, io_type });
             return error.InvalidArgument;
         }
+        return surf;
+    }
 
+    /// Takes the room a new external backing may need on its way out, before anything of it is
+    /// taken: a slot of `deferred_external_backings`, and one of `retired_release_tokens` for a
+    /// token that is not 0. A backing that is imported after this is disposed, deferred and
+    /// retired without an allocation, and so without a failure that would drop its token.
+    fn reserveExternalBacking(self: *Backend, release_token: u64, diag: *Diag) Error!void {
+        self.deferred_external_backings.ensureUnusedCapacity(self.gpa, self.live_external_backings + 1) catch {
+            diag.set("metal: out of memory reserving deferred external image slot");
+            return error.OutOfMemory;
+        };
+        if (release_token != 0) {
+            self.retired_release_tokens.ensureUnusedCapacity(self.gpa, self.outstanding_release_tokens + 1) catch {
+                diag.set("metal: out of memory reserving retired release token slot");
+                return error.OutOfMemory;
+            };
+        }
+    }
+
+    /// Releases a backing no image refers to and the GPU is done with, retires its token, into
+    /// the room `reserveExternalBacking` took, and frees it.
+    fn destroyExternalBacking(self: *Backend, backing: *ExternalBacking) void {
+        backing.releaseResources();
+        if (backing.release_token != 0) {
+            self.retired_release_tokens.appendAssumeCapacity(backing.release_token);
+            self.outstanding_release_tokens -= 1;
+        }
+        self.gpa.destroy(backing);
+    }
+
+    /// Imports a macOS IOSurface of one plane as an unmanaged, read-only, non-atlased external
+    /// image under `id`. Must be called on the render thread. On failure, `release_token` is not
+    /// registered, `out_width`/`out_height` are unchanged, and no IOSurface ref or use count is
+    /// leaked. An NV12 surface ('420v', '420f') is refused: `importIOSurfaceNV12` imports one.
+    pub fn importIOSurfaceImage(
+        self: *Backend,
+        id: u32,
+        desc: *const abi.IOSurfaceDesc,
+        release_token: u64,
+        out_width: *u32,
+        out_height: *u32,
+        diag: *Diag,
+    ) Error!void {
+        if (self.isDeviceLost()) {
+            diag.set("metal: device is lost");
+            return error.DeviceLost;
+        }
+        if (id == 0) {
+            diag.set("metal: importIOSurfaceImage image_id must not be 0");
+            return error.InvalidArgument;
+        }
+        if (self.images.contains(id)) {
+            diag.print("metal: duplicate image id {d}", .{id});
+            return error.DuplicateHandle;
+        }
+        const surf = try self.checkIOSurfaceDesc(desc, diag);
+
+        // An NV12 surface is two images, which this import has no second ID for, whatever its
+        // planes are.
+        const pf = iosurface.getPixelFormat(surf);
+        if (iosurface.isNV12PixelFormat(pf)) {
+            diag.print("metal: NV12 IOSurface (pixel format 0x{x}) is not a single-plane surface: import it with ggfx_image_import_iosurface_nv12", .{pf});
+            return error.Unsupported;
+        }
+
+        const size = try self.importSinglePlaneSurface(id, surf, pf, desc.flags, release_token, diag);
+        out_width.* = size[0];
+        out_height.* = size[1];
+    }
+
+    /// Imports a macOS IOSurface as one or two unmanaged, read-only, non-atlased external images.
+    /// Must be called on the render thread, with `y_id` and `uv_id` two IDs that differ.
+    ///
+    /// A 'BGRA' or 'RGBA' surface is imported as `importIOSurfaceImage` imports it, under `y_id`
+    /// alone: `uv_id` stays unused, and `out` has its size and nothing else.
+    ///
+    /// A '420v' or '420f' surface (NV12) is imported as two images over one backing: its Y plane
+    /// under `y_id`, an R8 texture, and its chroma plane under `uv_id`, an RG8 texture of half the
+    /// size, rounded up. `release_token` is retired once, after both are disposed and the GPU is
+    /// done with either. `out` has both sizes, the matrix the surface names in its
+    /// "IOSurfaceYCbCrMatrix" value, or 0, and the range of its pixel format. The surface has no
+    /// alpha, so that the opaque flag of its descriptor says nothing of it.
+    ///
+    /// On failure neither ID nor `release_token` is registered, an image that is under one of
+    /// the IDs already stays as it is, and no IOSurface ref or use count is leaked.
+    pub fn importIOSurfaceNV12(
+        self: *Backend,
+        y_id: u32,
+        uv_id: u32,
+        desc: *const abi.IOSurfaceDesc,
+        release_token: u64,
+        out: *abi.ExternalNV12Out,
+        diag: *Diag,
+    ) Error!void {
+        if (self.isDeviceLost()) {
+            diag.set("metal: device is lost");
+            return error.DeviceLost;
+        }
+        if (y_id == 0 or uv_id == 0) {
+            diag.set("metal: importIOSurfaceNV12 image IDs must not be 0");
+            return error.InvalidArgument;
+        }
+        if (y_id == uv_id) {
+            diag.print("metal: importIOSurfaceNV12 image IDs must differ: both are {d}", .{y_id});
+            return error.InvalidArgument;
+        }
+        // Both, whatever the surface is: an import must not find out halfway that it has no ID
+        // for its second plane.
+        for ([_]u32{ y_id, uv_id }) |id| {
+            if (self.images.contains(id)) {
+                diag.print("metal: duplicate image id {d}", .{id});
+                return error.DuplicateHandle;
+            }
+        }
+        const surf = try self.checkIOSurfaceDesc(desc, diag);
+
+        // The pixel format tells which of the two layouts the surface is checked against, before
+        // anything of the layout is: the top-level element of an NV12 surface is not 4 bytes.
+        const pf = iosurface.getPixelFormat(surf);
+        if (!iosurface.isNV12PixelFormat(pf)) {
+            const size = try self.importSinglePlaneSurface(y_id, surf, pf, desc.flags, release_token, diag);
+            out.width = size[0];
+            out.height = size[1];
+            return;
+        }
+
+        var reason_buf: [192]u8 = undefined;
+        var reason: []const u8 = "";
+        const layout = iosurface.nv12Layout(iosurface.getNV12Info(surf), self.max_image_size, &reason_buf, &reason) orelse {
+            diag.print("metal: {s}", .{reason});
+            return error.InvalidArgument;
+        };
+
+        // Everything that may fail for want of memory, before anything of the surface is taken.
+        try self.reserveExternalBacking(release_token, diag);
+        self.images.items.ensureTotalCapacity(self.gpa, @as(usize, @max(y_id, uv_id)) + 1) catch {
+            diag.set("metal: out of memory reserving the image slots of an NV12 surface");
+            return error.OutOfMemory;
+        };
+        const backing = self.gpa.create(ExternalBacking) catch {
+            diag.set("metal: out of memory allocating the backing of an NV12 surface");
+            return error.OutOfMemory;
+        };
+        backing.* = .{ .release_token = release_token, .plane_refs = 2 };
+        // Whatever of the backing is taken by the time an error returns, in the one order.
+        errdefer {
+            backing.releaseResources();
+            self.gpa.destroy(backing);
+        }
+
+        // Retain surface and pin its use count.
+        _ = cf.retain(surf);
+        iosurface.incrementUseCount(surf);
+        backing.surface = surf;
+
+        backing.y_tex = self.device.newTextureWithIOSurface(.{
+            .texture_type = .type_2d,
+            .pixel_format = .r8_unorm,
+            .width = layout.width,
+            .height = layout.height,
+            .storage_mode = self.device.textureStorageMode(),
+            .usage = mtl.texture_usage_shader_read,
+        }, surf, 0);
+        if (backing.y_tex.isNull()) {
+            diag.print("metal: newTextureWithIOSurface({d}x{d}, format=0x{x}, plane 0) failed", .{ layout.width, layout.height, pf });
+            return error.OutOfMemory;
+        }
+        backing.uv_tex = self.device.newTextureWithIOSurface(.{
+            .texture_type = .type_2d,
+            .pixel_format = .rg8_unorm,
+            .width = layout.uv_width,
+            .height = layout.uv_height,
+            .storage_mode = self.device.textureStorageMode(),
+            .usage = mtl.texture_usage_shader_read,
+        }, surf, 1);
+        if (backing.uv_tex.isNull()) {
+            diag.print("metal: newTextureWithIOSurface({d}x{d}, format=0x{x}, plane 1) failed", .{ layout.uv_width, layout.uv_height, pf });
+            return error.OutOfMemory;
+        }
+
+        const w32: u32 = @intCast(layout.width);
+        const h32: u32 = @intCast(layout.height);
+        const uv_w32: u32 = @intCast(layout.uv_width);
+        const uv_h32: u32 = @intCast(layout.uv_height);
+        try self.images.put(self.gpa, y_id, .{
+            .width = w32,
+            .height = h32,
+            .internal_width = w32,
+            .internal_height = h32,
+            .format = .rgba8,
+            .is_screen = false,
+            .surface_handle = 0,
+            .texture = backing.y_tex,
+            .is_external = true,
+            .ext_backing = backing,
+            .is_nv12_plane = true,
+        });
+        self.images.put(self.gpa, uv_id, .{
+            .width = uv_w32,
+            .height = uv_h32,
+            .internal_width = uv_w32,
+            .internal_height = uv_h32,
+            .format = .rgba8,
+            .is_screen = false,
+            .surface_handle = 0,
+            .texture = backing.uv_tex,
+            .is_external = true,
+            .ext_backing = backing,
+            .is_nv12_plane = true,
+        }) catch |err| {
+            // Neither ID is left registered. The room for both was taken above, so that this is
+            // not reached.
+            _ = self.images.remove(y_id) catch {};
+            return err;
+        };
+
+        self.live_external_backings += 1;
+        if (release_token != 0) self.outstanding_release_tokens += 1;
+        out.width = w32;
+        out.height = h32;
+        out.uv_width = uv_w32;
+        out.uv_height = uv_h32;
+        out.yuv_matrix = switch (iosurface.yCbCrMatrix(surf)) {
+            .bt601 => abi.yuv_matrix_bt601,
+            .bt709 => abi.yuv_matrix_bt709,
+            .bt2020 => abi.yuv_matrix_bt2020,
+            .unknown => abi.yuv_matrix_default,
+        };
+        out.yuv_range = if (pf == iosurface.pixel_format_nv12_full) abi.yuv_range_full else abi.yuv_range_limited;
+    }
+
+    /// Imports `surf`, whose pixel format is `pf` and which is not an NV12 one, as a surface of
+    /// one plane under `id`, which must be unused, and returns its width and height.
+    fn importSinglePlaneSurface(
+        self: *Backend,
+        id: u32,
+        surf: iosurface.IOSurfaceRef,
+        pf: u32,
+        flags: u32,
+        release_token: u64,
+        diag: *Diag,
+    ) Error![2]u32 {
         const plane_count = iosurface.getPlaneCount(surf);
         if (plane_count != 0) {
             diag.print("metal: planar IOSurface (planeCount={d}) is not supported", .{plane_count});
@@ -2881,7 +3145,6 @@ pub const Backend = struct {
             return error.InvalidArgument;
         }
 
-        const pf = iosurface.getPixelFormat(surf);
         const mtl_pf: mtl.PixelFormat = switch (pf) {
             iosurface.pixel_format_bgra => .bgra8_unorm,
             iosurface.pixel_format_rgba => .rgba8_unorm,
@@ -2891,37 +3154,33 @@ pub const Backend = struct {
             },
         };
         const swap_rb = (pf == iosurface.pixel_format_bgra);
-        const is_opaque = (desc.flags & abi.external_image_flag_opaque) != 0;
+        const is_opaque = (flags & abi.external_image_flag_opaque) != 0;
         if (is_opaque and !self.supports_a8) {
             diag.set("metal: Opaque IOSurface requires MTLTextureSwizzle support");
             return error.Unsupported;
         }
 
-        // Maintain 2-level infallible capacity invariants BEFORE retaining OS resources:
-        //   deferred_external_images.capacity >= deferred.len + live_external_images + 1
-        //   retired_release_tokens.capacity   >= retired.len + outstanding_release_tokens + 1 (if token != 0)
-        self.deferred_external_images.ensureUnusedCapacity(self.gpa, self.live_external_images + 1) catch {
-            diag.set("metal: out of memory reserving deferred external image slot");
+        // Everything that may fail for want of memory, before anything of the surface is taken.
+        try self.reserveExternalBacking(release_token, diag);
+        const backing = self.gpa.create(ExternalBacking) catch {
+            diag.set("metal: out of memory allocating the backing of an external image");
             return error.OutOfMemory;
         };
-        if (release_token != 0) {
-            self.retired_release_tokens.ensureUnusedCapacity(self.gpa, self.outstanding_release_tokens + 1) catch {
-                diag.set("metal: out of memory reserving retired release token slot");
-                return error.OutOfMemory;
-            };
+        backing.* = .{ .release_token = release_token, .plane_refs = 1 };
+        // Whatever of the backing is taken by the time an error returns, in the one order.
+        errdefer {
+            backing.releaseResources();
+            self.gpa.destroy(backing);
         }
 
-        // Retain surface and pin its use count; LIFO errdefers unwind in exact reverse order.
+        // Retain surface and pin its use count.
         _ = cf.retain(surf);
         iosurface.incrementUseCount(surf);
-        errdefer {
-            iosurface.decrementUseCount(surf);
-            cf.release(surf);
-        }
+        backing.surface = surf;
 
         var usage: usize = mtl.texture_usage_shader_read;
         if (is_opaque) usage |= mtl.texture_usage_pixel_format_view;
-        const tex = self.device.newTextureWithIOSurface(.{
+        backing.y_tex = self.device.newTextureWithIOSurface(.{
             .texture_type = .type_2d,
             .pixel_format = mtl_pf,
             .width = w,
@@ -2929,25 +3188,24 @@ pub const Backend = struct {
             .storage_mode = self.device.textureStorageMode(),
             .usage = usage,
         }, surf, 0);
-        if (tex.isNull()) {
+        if (backing.y_tex.isNull()) {
             diag.print("metal: newTextureWithIOSurface({d}x{d}, format=0x{x}) failed", .{ w, h, pf });
             return error.OutOfMemory;
         }
-        errdefer tex.release();
 
-        var sampled: mtl.Texture = .{};
         if (is_opaque) {
-            sampled = tex.newTextureViewWithSwizzle(mtl_pf, .type_2d, mtl.TextureSwizzleChannels.rgb1);
+            const sampled = backing.y_tex.newTextureViewWithSwizzle(mtl_pf, .type_2d, mtl.TextureSwizzleChannels.rgb1);
             if (sampled.isNull()) {
                 diag.print("metal: newTextureViewWithSwizzle({d}x{d}) for opaque IOSurface failed", .{ w, h });
                 return error.Internal;
             }
-            if (sampled.id == tex.id) {
+            if (sampled.id == backing.y_tex.id) {
+                // The one object is released once, as the backing's texture.
                 diag.set("metal: newTextureViewWithSwizzle returned alias of backing texture");
                 return error.Internal;
             }
+            backing.sampled = sampled;
         }
-        errdefer if (!sampled.isNull()) sampled.release();
 
         const w32: u32 = @intCast(w);
         const h32: u32 = @intCast(h);
@@ -2959,24 +3217,23 @@ pub const Backend = struct {
             .format = .rgba8,
             .is_screen = false,
             .surface_handle = 0,
-            .texture = tex,
-            .sampled = sampled,
+            .texture = backing.y_tex,
+            .sampled = backing.sampled,
             .is_external = true,
-            .ext_surface = surf,
-            .release_token = release_token,
-            .last_used_epoch = null,
+            .ext_backing = backing,
             .readback_swap_rb = swap_rb,
             .readback_force_opaque = is_opaque,
         });
 
-        self.live_external_images += 1;
+        self.live_external_backings += 1;
         if (release_token != 0) self.outstanding_release_tokens += 1;
-        out_width.* = w32;
-        out_height.* = h32;
+        return .{ w32, h32 };
     }
 
+    /// Releases the deferred backings the GPU is done with: those whose textures no command
+    /// buffer that is pending, nor the open one, reads.
     fn reclaimDeferredExternalImages(self: *Backend) void {
-        if (self.deferred_external_images.items.len == 0) return;
+        if (self.deferred_external_backings.items.len == 0) return;
         const oldest_cb_epoch = self.ring.oldestPendingCommandBufferEpoch();
         const retire_before: ?u64 = if (!self.cb.isNull()) blk: {
             const cur = self.ring.currentEpoch();
@@ -2984,20 +3241,16 @@ pub const Backend = struct {
         } else oldest_cb_epoch;
 
         var write_idx: usize = 0;
-        for (self.deferred_external_images.items) |entry| {
-            const ready = if (retire_before) |rb| entry.retire_epoch < rb else true;
+        for (self.deferred_external_backings.items) |backing| {
+            const ready = if (retire_before) |rb| (if (backing.max_used_epoch) |used| used < rb else true) else true;
             if (ready) {
-                releaseExternalSurfaceResources(entry.texture, entry.sampled, entry.surface);
-                if (entry.release_token != 0) {
-                    self.retired_release_tokens.appendAssumeCapacity(entry.release_token);
-                    self.outstanding_release_tokens -= 1;
-                }
+                self.destroyExternalBacking(backing);
             } else {
-                self.deferred_external_images.items[write_idx] = entry;
+                self.deferred_external_backings.items[write_idx] = backing;
                 write_idx += 1;
             }
         }
-        self.deferred_external_images.shrinkRetainingCapacity(write_idx);
+        self.deferred_external_backings.shrinkRetainingCapacity(write_idx);
     }
 
     pub fn pollRetiredExternalImages(
@@ -4553,7 +4806,12 @@ test "metalExternalInfo reports IOSurface capabilities (real Metal)" {
     try std.testing.expectEqual(@as(u32, 2), info.format_count);
     try std.testing.expectEqual(iosurface.pixel_format_bgra, info.formats[0]);
     try std.testing.expectEqual(iosurface.pixel_format_rgba, info.formats[1]);
-    try std.testing.expectEqual(@as(u32, 0), info.nv12_flags);
+    // NV12 is told of by the flags, and never by the formats a caller of the single-plane import
+    // reads.
+    try std.testing.expectEqual(abi.external_nv12_flag_supported, info.nv12_flags);
+    for (info.formats) |format| {
+        try std.testing.expect(!iosurface.isNV12PixelFormat(format));
+    }
     try std.testing.expect(!be.submitWouldWait());
 }
 
@@ -4893,7 +5151,7 @@ test "external IOSurface epoch 0 draw, Pass 1 refusal, token cap draining, and d
         .regions = &regions,
     };
     try be.drawTriangles(&dc, &diag);
-    try std.testing.expectEqual(@as(?u64, 0), (try be.images.get(1)).last_used_epoch);
+    try std.testing.expectEqual(@as(?u64, 0), (try be.images.get(1)).ext_backing.?.max_used_epoch);
     try be.disposeImage(1);
 
     // Still inside uncommitted epoch 0: poll must return 0 and surface must stay in use!
@@ -5327,4 +5585,1199 @@ test "NoFlush methods report need_flush so Backend flushes outside surfaces_lock
     const motion_flushed = try sc.setMotionLayersNoFlush(std.testing.allocator, &.{}, true);
     try std.testing.expect(motion_flushed);
     ca.Transaction.flush();
+}
+
+/// What the tests of planar surfaces call in IOSurface and Core Foundation besides what the
+/// backend itself loads.
+const PlanarTestSyms = struct {
+    const CFArrayCreateFn = *const fn (cf.CFAllocatorRef, [*]const ?*const anyopaque, isize, ?*const anyopaque) callconv(.c) ?*anyopaque;
+    const CFStringCreateWithCStringFn = *const fn (cf.CFAllocatorRef, [*:0]const u8, u32) callconv(.c) cf.CFStringRef;
+
+    k_plane_info: cf.CFStringRef,
+    k_plane_width: cf.CFStringRef,
+    k_plane_height: cf.CFStringRef,
+    k_plane_bytes_per_element: cf.CFStringRef,
+    k_plane_bytes_per_row: cf.CFStringRef,
+    k_plane_offset: cf.CFStringRef,
+    k_plane_size: cf.CFStringRef,
+    k_alloc_size: cf.CFStringRef,
+    array_create: CFArrayCreateFn,
+    array_callbacks: *const anyopaque,
+    string_create: CFStringCreateWithCStringFn,
+
+    fn load() ?PlanarTestSyms {
+        // The libraries stay open: these are copies of their handles, to look symbols up with.
+        var lib_io = (iosurface.ensureLoaded() orelse return null).lib_iosurface;
+        var lib_cf = (cf.ensureLoaded() orelse return null).lib_cf;
+        return .{
+            .k_plane_info = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneInfo") orelse return null).*,
+            .k_plane_width = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneWidth") orelse return null).*,
+            .k_plane_height = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneHeight") orelse return null).*,
+            .k_plane_bytes_per_element = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneBytesPerElement") orelse return null).*,
+            .k_plane_bytes_per_row = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneBytesPerRow") orelse return null).*,
+            .k_plane_offset = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneOffset") orelse return null).*,
+            .k_plane_size = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfacePlaneSize") orelse return null).*,
+            .k_alloc_size = (lib_io.lookup(*const cf.CFStringRef, "kIOSurfaceAllocSize") orelse return null).*,
+            .array_create = lib_cf.lookup(CFArrayCreateFn, "CFArrayCreate") orelse return null,
+            .array_callbacks = lib_cf.lookup(*const anyopaque, "kCFTypeArrayCallBacks") orelse return null,
+            .string_create = lib_cf.lookup(CFStringCreateWithCStringFn, "CFStringCreateWithCString") orelse return null,
+        };
+    }
+};
+
+/// One plane of a test surface. A zero `bpr` or `size` is left to IOSurface.
+const TestPlane = struct {
+    w: u32,
+    h: u32,
+    bpe: u32,
+    bpr: u32 = 0,
+    offset: u32 = 0,
+    size: u32 = 0,
+};
+
+/// A test surface with planes. A zero `alloc_size` is left to IOSurface.
+const TestPlanarSpec = struct {
+    pf: u32,
+    w: u32,
+    h: u32,
+    planes: [3]TestPlane = undefined,
+    plane_count: usize = 0,
+    alloc_size: u32 = 0,
+};
+
+/// The layout of a `w` x `h` NV12 surface of pixel format `pf` as a decoder gives it: a chroma
+/// plane of half the size, rounded up, and rows padded to 64 bytes.
+fn nv12TestSpec(pf: u32, w: u32, h: u32) TestPlanarSpec {
+    const uv_w = (w + 1) / 2;
+    const uv_h = (h + 1) / 2;
+    const y_bpr = (w + 63) & ~@as(u32, 63);
+    const uv_bpr = (uv_w * 2 + 63) & ~@as(u32, 63);
+    var spec: TestPlanarSpec = .{ .pf = pf, .w = w, .h = h, .plane_count = 2, .alloc_size = y_bpr * h + uv_bpr * uv_h };
+    spec.planes[0] = .{ .w = w, .h = h, .bpe = 1, .bpr = y_bpr, .offset = 0, .size = y_bpr * h };
+    spec.planes[1] = .{ .w = uv_w, .h = uv_h, .bpe = 2, .bpr = uv_bpr, .offset = y_bpr * h, .size = uv_bpr * uv_h };
+    return spec;
+}
+
+/// Makes the surface of `spec`. The caller owns the result (+1), which is null if IOSurface
+/// refuses the layout.
+fn createPlanarTestIOSurface(spec: TestPlanarSpec) iosurface.IOSurfaceRef {
+    const f = iosurface.ensureLoaded() orelse return null;
+    const syms = PlanarTestSyms.load() orelse return null;
+
+    const set = struct {
+        fn number(dict: cf.CFMutableDictionaryRef, key: cf.CFStringRef, value: u32) void {
+            const num = cf.createNumberI32(@bitCast(value)) orelse return;
+            cf.dictionarySetValue(dict, key, num);
+            cf.release(num);
+        }
+    }.number;
+
+    var plane_dicts: [3]?*const anyopaque = @splat(null);
+    defer for (plane_dicts) |d| cf.release(@constCast(d));
+    for (spec.planes[0..spec.plane_count], 0..) |p, i| {
+        const d = cf.createMutableDictionary() orelse return null;
+        plane_dicts[i] = d;
+        set(d, syms.k_plane_width, p.w);
+        set(d, syms.k_plane_height, p.h);
+        set(d, syms.k_plane_bytes_per_element, p.bpe);
+        if (p.bpr != 0) set(d, syms.k_plane_bytes_per_row, p.bpr);
+        if (p.size != 0) {
+            set(d, syms.k_plane_offset, p.offset);
+            set(d, syms.k_plane_size, p.size);
+        }
+    }
+
+    const dict = cf.createMutableDictionary() orelse return null;
+    defer cf.release(dict);
+    set(dict, f.k_width, spec.w);
+    set(dict, f.k_height, spec.h);
+    set(dict, f.k_pixel_format, spec.pf);
+    if (spec.alloc_size != 0) set(dict, syms.k_alloc_size, spec.alloc_size);
+    if (spec.plane_count > 0) {
+        const arr = syms.array_create(null, &plane_dicts, @intCast(spec.plane_count), syms.array_callbacks) orelse return null;
+        defer cf.release(arr);
+        cf.dictionarySetValue(dict, syms.k_plane_info, arr);
+    }
+    return f.create(dict);
+}
+
+/// The Y sample at (x, y) of the pattern `fillNV12TestIOSurface` writes. No two neighbors are
+/// alike, on either axis.
+fn nv12TestY(x: usize, y: usize) u8 {
+    return @intCast(16 + (x * 7 + y * 13) % 220);
+}
+
+/// The Cb and Cr samples at (x, y) of the chroma plane of that pattern.
+fn nv12TestCbCr(x: usize, y: usize) [2]u8 {
+    return .{ @intCast(16 + (x * 29 + y * 5) % 225), @intCast(240 - (x * 3 + y * 31) % 225) };
+}
+
+/// Writes the test pattern into the planes of the `w` x `h` NV12 surface `surf`, 0xEE into the
+/// padding of every row, which nothing may show, and into `want` what `createNV12PlanesTestShader`
+/// draws of the surface: (Y, Cb, Cr, 255) for every pixel.
+fn fillNV12TestIOSurface(surf: iosurface.IOSurfaceRef, w: usize, h: usize, want: []u8) !void {
+    const f = iosurface.ensureLoaded() orelse return error.TestUnexpectedResult;
+    if (f.lock(surf, 0, null) != 0) return error.TestUnexpectedResult;
+    defer _ = f.unlock(surf, 0, null);
+    const uv_w = (w + 1) / 2;
+    const uv_h = (h + 1) / 2;
+
+    const y_base = f.get_base_address_of_plane(surf, 0) orelse return error.TestUnexpectedResult;
+    const y_bpr = f.get_bytes_per_row_of_plane(surf, 0);
+    try std.testing.expect(y_bpr >= w);
+    for (0..h) |y| {
+        const row = y_base[y * y_bpr ..][0..y_bpr];
+        @memset(row, 0xEE);
+        for (0..w) |x| row[x] = nv12TestY(x, y);
+    }
+    const uv_base = f.get_base_address_of_plane(surf, 1) orelse return error.TestUnexpectedResult;
+    const uv_bpr = f.get_bytes_per_row_of_plane(surf, 1);
+    try std.testing.expect(uv_bpr >= uv_w * 2);
+    for (0..uv_h) |y| {
+        const row = uv_base[y * uv_bpr ..][0..uv_bpr];
+        @memset(row, 0xEE);
+        for (0..uv_w) |x| {
+            const c = nv12TestCbCr(x, y);
+            row[2 * x] = c[0];
+            row[2 * x + 1] = c[1];
+        }
+    }
+
+    for (0..h) |y| {
+        for (0..w) |x| {
+            const c = nv12TestCbCr(x / 2, y / 2);
+            const o = (y * w + x) * 4;
+            want[o + 0] = nv12TestY(x, y);
+            want[o + 1] = c[0];
+            want[o + 2] = c[1];
+            want[o + 3] = 0xFF;
+        }
+    }
+}
+
+/// Makes a shader that shows the samples of an NV12 image as they are: the Y of source 0 in
+/// red, and the Cb and Cr of source 1, at half the position, in green and blue.
+fn createNV12PlanesTestShader(be: *Backend, shader_id: u32, diag: *Diag) Error!void {
+    const vs_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct VIn {
+        \\    float2 pos   [[attribute(0)]];
+        \\    float2 tex   [[attribute(1)]];
+        \\    float4 color [[attribute(2)]];
+        \\    float4 custom [[attribute(3)]];
+        \\};
+        \\struct Internal {
+        \\    float4 pad[14];
+        \\    float4x4 projection;
+        \\};
+        \\struct VOut {
+        \\    float4 pos [[position]];
+        \\    float2 tex;
+        \\};
+        \\vertex VOut ggfx_nv12_vs(VIn in [[stage_in]], constant Internal& u [[buffer(1)]]) {
+        \\    VOut out;
+        \\    out.pos = u.projection * float4(in.pos, 0.0f, 1.0f);
+        \\    out.tex = in.tex;
+        \\    return out;
+        \\}
+    ;
+    const fs_src =
+        \\#include <metal_stdlib>
+        \\using namespace metal;
+        \\struct VOut {
+        \\    float4 pos [[position]];
+        \\    float2 tex;
+        \\};
+        \\fragment float4 ggfx_nv12_fs(VOut in [[stage_in]],
+        \\                            texture2d<float> src0 [[texture(0)]],
+        \\                            texture2d<float> src1 [[texture(1)]]) {
+        \\    float y = src0.read(uint2(in.tex)).r;
+        \\    float2 c = src1.read(uint2(in.tex * 0.5f)).rg;
+        \\    return float4(y, c.x, c.y, 1.0f);
+        \\}
+    ;
+    const desc = abi.ShaderDesc{
+        .struct_size = @sizeOf(abi.ShaderDesc),
+        .format = @backingInt(abi.ShaderFormat.msl),
+        .texture_count = 2,
+        .user_uniform_dwords = 0,
+        .flags = 0,
+        .reserved = 0,
+        .vertex = .{
+            .code = vs_src.ptr,
+            .code_len = vs_src.len,
+            .entry = "ggfx_nv12_vs",
+            .entry_len = "ggfx_nv12_vs".len,
+            .reserved = 0,
+        },
+        .fragment = .{
+            .code = fs_src.ptr,
+            .code_len = fs_src.len,
+            .entry = "ggfx_nv12_fs",
+            .entry_len = "ggfx_nv12_fs".len,
+            .reserved = 0,
+        },
+    };
+    try be.createShader(shader_id, &desc, diag);
+}
+
+/// Draws sources `src0` and `src1` over all of the `w` x `h` image `dst` with `shader`, replacing
+/// what is there. A batch must be open.
+fn drawNV12TestQuad(be: *Backend, dst: u32, src0: u32, src1: u32, shader: u32, w: u32, h: u32, version: u64, diag: *Diag) !void {
+    const verts = makeFullQuadVertices(w, h);
+    const idxs = [_]u32{ 0, 1, 2, 1, 3, 2 };
+    try be.setVertices(&verts, &idxs, diag);
+    const internal = makeOrthoInternalUniforms(w, h);
+    const regions = [_]abi.DrawRegion{.{
+        .rect = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w), .y1 = @intCast(h) },
+        .index_count = 6,
+        .reserved = 0,
+    }};
+    const dc = replayer.DrawCall{
+        .dst = dst,
+        .srcs = .{ src0, src1, 0, 0 },
+        .shader = shader,
+        .index_offset = 0,
+        .blend = .{
+            .src_rgb = @backingInt(mtl.BlendFactor.one),
+            .src_a = @backingInt(mtl.BlendFactor.one),
+            .dst_rgb = @backingInt(mtl.BlendFactor.zero),
+            .dst_a = @backingInt(mtl.BlendFactor.zero),
+            .op_rgb = @backingInt(mtl.BlendOperation.add),
+            .op_a = @backingInt(mtl.BlendOperation.add),
+        },
+        .internal = &internal,
+        .internal_version = version,
+        .user = &.{},
+        .user_version = 0,
+        .regions = &regions,
+    };
+    try be.drawTriangles(&dc, diag);
+}
+
+/// Polls `be` until a release token is retired, and returns it, or null if none is in a second.
+/// More than one token at once is an error.
+fn pollOneRetiredToken(be: *Backend, diag: *Diag) !?u64 {
+    var toks: [4]u64 = undefined;
+    var waited: usize = 0;
+    while (waited < 500) : (waited += 1) {
+        const n = try be.pollRetiredExternalImages(&toks, diag);
+        if (n > 0) {
+            try std.testing.expectEqual(@as(u32, 1), n);
+            return toks[0];
+        }
+        time.sleepNs(2 * std.time.ns_per_ms);
+    }
+    return null;
+}
+
+/// Sets the "IOSurfaceYCbCrMatrix" value of `surf` to the string `name`. Returns false on a macOS
+/// that does not export the key.
+fn setTestIOSurfaceYCbCrMatrix(surf: iosurface.IOSurfaceRef, name: [:0]const u8) !bool {
+    const f = iosurface.ensureLoaded() orelse return error.TestUnexpectedResult;
+    if (f.k_ycbcr_matrix == null) return false;
+    const syms = PlanarTestSyms.load() orelse return error.TestUnexpectedResult;
+    const str = syms.string_create(null, name.ptr, cf.string_encoding_utf8) orelse return error.TestUnexpectedResult;
+    defer cf.release(@constCast(str));
+    f.set_value(surf, f.k_ycbcr_matrix, str);
+    return true;
+}
+
+const nv12_test_formats = [_]struct { pf: u32, range: u32 }{
+    .{ .pf = iosurface.pixel_format_nv12_limited, .range = abi.yuv_range_limited },
+    .{ .pf = iosurface.pixel_format_nv12_full, .range = abi.yuv_range_full },
+};
+
+test "importIOSurfaceNV12 '420v'/'420f' planes draw parity, readPixels Unsupported, one retirement (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    try createNV12PlanesTestShader(be, 1, &diag);
+
+    const sizes = [_][2]u32{ .{ 1, 1 }, .{ 5, 3 }, .{ 17, 9 }, .{ 1920, 1088 } };
+    var next_id: u32 = 10;
+    var version: u64 = 1;
+    for (nv12_test_formats) |fc| {
+        for (sizes) |sz| {
+            const w = sz[0];
+            const h = sz[1];
+            const uv_w = (w + 1) / 2;
+            const uv_h = (h + 1) / 2;
+
+            const surf = createPlanarTestIOSurface(nv12TestSpec(fc.pf, w, h)) orelse return error.TestUnexpectedResult;
+            defer cf.release(surf);
+            const want = try gpa.alloc(u8, @as(usize, w) * h * 4);
+            defer gpa.free(want);
+            try fillNV12TestIOSurface(surf, w, h, want);
+            try std.testing.expect(!iosurface.isInUse(surf));
+
+            const y_id = next_id;
+            const uv_id = next_id + 1;
+            const dst_id = next_id + 2;
+            const token: u64 = 0xA000 + @as(u64, next_id);
+            next_id += 3;
+
+            // The opaque flag says nothing of a surface without alpha, and is not an error.
+            const desc = abi.IOSurfaceDesc{
+                .struct_size = @sizeOf(abi.IOSurfaceDesc),
+                .flags = abi.external_image_flag_opaque,
+                .surface = @intFromPtr(surf),
+            };
+            var out: abi.ExternalNV12Out = .{};
+            try be.importIOSurfaceNV12(y_id, uv_id, &desc, token, &out, &diag);
+            try std.testing.expectEqual(w, out.width);
+            try std.testing.expectEqual(h, out.height);
+            try std.testing.expectEqual(uv_w, out.uv_width);
+            try std.testing.expectEqual(uv_h, out.uv_height);
+            try std.testing.expectEqual(fc.range, out.yuv_range);
+            try std.testing.expectEqual(abi.yuv_matrix_default, out.yuv_matrix);
+            try std.testing.expect(iosurface.isInUse(surf));
+
+            // Two images over one backing.
+            const y_img = try be.images.get(y_id);
+            const uv_img = try be.images.get(uv_id);
+            try std.testing.expect(y_img.is_external and y_img.is_nv12_plane);
+            try std.testing.expect(uv_img.is_external and uv_img.is_nv12_plane);
+            try std.testing.expect(y_img.ext_backing != null and y_img.ext_backing == uv_img.ext_backing);
+            try std.testing.expectEqual(@as(u32, 2), y_img.ext_backing.?.plane_refs);
+            try std.testing.expectEqual(uv_w, uv_img.width);
+            try std.testing.expectEqual(uv_h, uv_img.height);
+            const y_meta = be.imageMeta(y_id) orelse return error.TestUnexpectedResult;
+            const uv_meta = be.imageMeta(uv_id) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(y_meta.is_external and uv_meta.is_external);
+            try std.testing.expectEqual(w, y_meta.internal_width);
+            try std.testing.expectEqual(uv_h, uv_meta.internal_height);
+
+            // A plane is not RGBA8 pixels: reading one is refused, on both readback paths, and
+            // does not count as a use.
+            for ([_]bool{ false, true }) |force_blit| {
+                be.force_blit_readback_for_test = force_blit;
+                for ([_]u32{ y_id, uv_id }) |id| {
+                    var px: [4]u8 = @splat(0);
+                    const reads = [_]abi.ReadRegion{.{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = 1, .y1 = 1 }, .dst = &px, .dst_len = px.len }};
+                    try std.testing.expectError(error.Unsupported, be.readPixels(id, &reads, &diag));
+                }
+            }
+            be.force_blit_readback_for_test = false;
+            try std.testing.expectEqual(@as(?u64, null), y_img.ext_backing.?.max_used_epoch);
+
+            // A shader reads from the planes the samples the surface holds, texel for texel.
+            try be.newImage(dst_id, w, h, w, h, .rgba8, false, &diag);
+            try be.beginBatch(&diag);
+            try drawNV12TestQuad(be, dst_id, y_id, uv_id, 1, w, h, version, &diag);
+            version += 1;
+            var res: abi.SubmitResult = undefined;
+            try be.endBatch(.end_frame, &res, &diag);
+
+            const drawn = try gpa.alloc(u8, @as(usize, w) * h * 4);
+            defer gpa.free(drawn);
+            const dst_reads = [_]abi.ReadRegion{.{
+                .rect = .{ .x0 = 0, .y0 = 0, .x1 = @intCast(w), .y1 = @intCast(h) },
+                .dst = drawn.ptr,
+                .dst_len = drawn.len,
+            }};
+            try be.readPixels(dst_id, &dst_reads, &diag);
+            try std.testing.expectEqualSlices(u8, want, drawn);
+            try be.disposeImage(dst_id);
+
+            // The Y plane goes first: the backing stays, for the chroma plane, and so does the
+            // token.
+            try be.disposeImage(y_id);
+            try std.testing.expect(!be.images.contains(y_id));
+            var toks: [4]u64 = undefined;
+            for (0..10) |_| {
+                try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+                time.sleepNs(1 * std.time.ns_per_ms);
+            }
+            try std.testing.expect(iosurface.isInUse(surf));
+            try std.testing.expectEqual(@as(u32, 1), (try be.images.get(uv_id)).ext_backing.?.plane_refs);
+            try std.testing.expectEqual(@as(usize, 1), be.live_external_backings);
+
+            // With the last plane the token is retired, once.
+            try be.disposeImage(uv_id);
+            try std.testing.expectEqual(@as(usize, 0), be.live_external_backings);
+            try std.testing.expectEqual(@as(?u64, token), try pollOneRetiredToken(be, &diag));
+            try std.testing.expect(!iosurface.isInUse(surf));
+            try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+            try std.testing.expectEqual(@as(usize, 0), be.outstanding_release_tokens);
+            try std.testing.expectEqual(@as(usize, 0), be.deferred_external_backings.items.len);
+        }
+    }
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "importIOSurfaceImage rejects NV12; importIOSurfaceNV12 imports a single plane under y_id alone (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    var toks: [4]u64 = undefined;
+
+    // 1. The single-plane import refuses an NV12 surface, whether or not it has the planes of one.
+    for (nv12_test_formats) |fc| {
+        const real = createPlanarTestIOSurface(nv12TestSpec(fc.pf, 17, 9)) orelse return error.TestUnexpectedResult;
+        defer cf.release(real);
+        const no_planes = createMalformedTestIOSurface(16, 16, fc.pf, 4) orelse return error.TestUnexpectedResult;
+        defer cf.release(no_planes);
+        for ([_]iosurface.IOSurfaceRef{ real, no_planes }) |surf| {
+            const desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf) };
+            var w: u32 = 0xAAAA;
+            var h: u32 = 0xBBBB;
+            try std.testing.expectError(error.Unsupported, be.importIOSurfaceImage(1, &desc, 77, &w, &h, &diag));
+            try std.testing.expect(std.mem.indexOf(u8, diag.buf.?[0..@min(diag.len, diag.cap)], "ggfx_image_import_iosurface_nv12") != null);
+            try std.testing.expectEqual(@as(u32, 0xAAAA), w);
+            try std.testing.expectEqual(@as(u32, 0xBBBB), h);
+            try std.testing.expect(!be.images.contains(1));
+            try std.testing.expect(!iosurface.isInUse(surf));
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 0), be.live_external_backings);
+    try std.testing.expectEqual(@as(usize, 0), be.outstanding_release_tokens);
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+
+    // 2. The NV12 import takes a 'BGRA' or an 'RGBA' surface as the single-plane import does,
+    // under y_id alone.
+    const w: u32 = 17;
+    const h: u32 = 9;
+    var next_id: u32 = 10;
+    for ([_]u32{ iosurface.pixel_format_bgra, iosurface.pixel_format_rgba }) |pf| {
+        for ([_]bool{ false, true }) |is_opaque| {
+            if (is_opaque and !be.supports_a8) continue;
+            const surf = iosurface.createWithFormat(w, h, pf, 1) orelse return error.TestUnexpectedResult;
+            defer cf.release(surf);
+            var want: [w * h * 4]u8 = undefined;
+            try fillExternalTestIOSurface(surf, w, h, pf, is_opaque, &want);
+            // A matrix the surface names says nothing of a surface that is not YCbCr.
+            _ = try setTestIOSurfaceYCbCrMatrix(surf, "ITU_R_601_4");
+
+            const y_id = next_id;
+            const uv_id = next_id + 1;
+            next_id += 2;
+            const desc = abi.IOSurfaceDesc{
+                .struct_size = @sizeOf(abi.IOSurfaceDesc),
+                .flags = if (is_opaque) abi.external_image_flag_opaque else 0,
+                .surface = @intFromPtr(surf),
+            };
+            var out: abi.ExternalNV12Out = .{};
+            try be.importIOSurfaceNV12(y_id, uv_id, &desc, y_id, &out, &diag);
+            try std.testing.expectEqual(w, out.width);
+            try std.testing.expectEqual(h, out.height);
+            try std.testing.expectEqual(@as(u32, 0), out.uv_width);
+            try std.testing.expectEqual(@as(u32, 0), out.uv_height);
+            try std.testing.expectEqual(@as(u32, 0), out.yuv_matrix);
+            try std.testing.expectEqual(@as(u32, 0), out.yuv_range);
+            try std.testing.expect(be.images.contains(y_id));
+            try std.testing.expect(!be.images.contains(uv_id));
+            try std.testing.expect(be.imageMeta(uv_id) == null);
+            const img = try be.images.get(y_id);
+            try std.testing.expect(img.is_external and !img.is_nv12_plane);
+            try std.testing.expectEqual(@as(u32, 1), img.ext_backing.?.plane_refs);
+
+            // It is read as one imported the other way is.
+            var full: [w * h * 4]u8 = @splat(0);
+            const reads = [_]abi.ReadRegion{.{ .rect = .{ .x0 = 0, .y0 = 0, .x1 = w, .y1 = h }, .dst = &full, .dst_len = full.len }};
+            try be.readPixels(y_id, &reads, &diag);
+            try std.testing.expectEqualSlices(u8, &want, &full);
+
+            // uv_id is free for anything else.
+            try be.newImage(uv_id, 4, 4, 4, 4, .rgba8, false, &diag);
+            try be.disposeImage(uv_id);
+
+            try be.disposeImage(y_id);
+            try std.testing.expectEqual(@as(?u64, y_id), try pollOneRetiredToken(be, &diag));
+            try std.testing.expect(!iosurface.isInUse(surf));
+        }
+    }
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "importIOSurfaceNV12 refuses used and invalid IDs and keeps the images there (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const nv12 = createPlanarTestIOSurface(nv12TestSpec(iosurface.pixel_format_nv12_limited, 17, 9)) orelse return error.TestUnexpectedResult;
+    defer cf.release(nv12);
+    const bgra = iosurface.createBGRA(8, 8, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(bgra);
+    const nv12_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(nv12) };
+    const bgra_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(bgra) };
+
+    // An image of the backend's own under 5, and an NV12 import under 6 and 7.
+    try be.newImage(5, 3, 2, 16, 16, .rgba8, false, &diag);
+    const held = createPlanarTestIOSurface(nv12TestSpec(iosurface.pixel_format_nv12_full, 5, 3)) orelse return error.TestUnexpectedResult;
+    defer cf.release(held);
+    const held_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(held) };
+    var held_out: abi.ExternalNV12Out = .{};
+    try be.importIOSurfaceNV12(6, 7, &held_desc, 600, &held_out, &diag);
+
+    const Probe = struct {
+        fn untouched(out: *const abi.ExternalNV12Out) !void {
+            try std.testing.expectEqual(@as(u32, 0), out.width);
+            try std.testing.expectEqual(@as(u32, 0), out.height);
+            try std.testing.expectEqual(@as(u32, 0), out.uv_width);
+            try std.testing.expectEqual(@as(u32, 0), out.uv_height);
+            try std.testing.expectEqual(@as(u32, 0), out.yuv_matrix);
+            try std.testing.expectEqual(@as(u32, 0), out.yuv_range);
+        }
+    };
+
+    // Either ID in use, by an image of any kind, for a surface of either kind: nothing is imported,
+    // the other ID stays free, and what was there stays.
+    const taken = [_][2]u32{ .{ 5, 20 }, .{ 20, 5 }, .{ 6, 20 }, .{ 20, 6 }, .{ 7, 20 }, .{ 20, 7 }, .{ 6, 7 }, .{ 7, 6 }, .{ 5, 6 } };
+    for ([_]*const abi.IOSurfaceDesc{ &nv12_desc, &bgra_desc }) |desc| {
+        for (taken) |ids| {
+            var out: abi.ExternalNV12Out = .{};
+            try std.testing.expectError(error.DuplicateHandle, be.importIOSurfaceNV12(ids[0], ids[1], desc, 999, &out, &diag));
+            try Probe.untouched(&out);
+            try std.testing.expect(!be.images.contains(20));
+        }
+        // IDs the export itself refuses, were they to come through.
+        for ([_][2]u32{ .{ 0, 20 }, .{ 20, 0 }, .{ 0, 0 }, .{ 20, 20 } }) |ids| {
+            var out: abi.ExternalNV12Out = .{};
+            try std.testing.expectError(error.InvalidArgument, be.importIOSurfaceNV12(ids[0], ids[1], desc, 999, &out, &diag));
+            try Probe.untouched(&out);
+            try std.testing.expect(!be.images.contains(20));
+        }
+    }
+    try std.testing.expect(!iosurface.isInUse(nv12));
+    try std.testing.expect(!iosurface.isInUse(bgra));
+    try std.testing.expectEqual(@as(usize, 1), be.live_external_backings);
+    try std.testing.expectEqual(@as(usize, 1), be.outstanding_release_tokens);
+
+    // What was there is as it was.
+    const own = be.imageMeta(5) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(!own.is_external);
+    try std.testing.expectEqual(@as(u32, 16), own.internal_width);
+    const y_img = try be.images.get(6);
+    const uv_img = try be.images.get(7);
+    try std.testing.expect(y_img.is_nv12_plane and uv_img.is_nv12_plane);
+    try std.testing.expect(y_img.ext_backing == uv_img.ext_backing);
+    try std.testing.expectEqual(@as(u32, 2), y_img.ext_backing.?.plane_refs);
+    try std.testing.expectEqual(@as(u64, 600), y_img.ext_backing.?.release_token);
+    try std.testing.expect(iosurface.isInUse(held));
+
+    // The token of a refused import is never retired; that of the held one is, once.
+    var toks: [4]u64 = undefined;
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+    try be.disposeImage(7);
+    try be.disposeImage(6);
+    try std.testing.expectEqual(@as(?u64, 600), try pollOneRetiredToken(be, &diag));
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+    try std.testing.expect(!iosurface.isInUse(held));
+
+    // The IDs are free again, for an import of either kind.
+    var out: abi.ExternalNV12Out = .{};
+    try be.importIOSurfaceNV12(6, 7, &nv12_desc, 601, &out, &diag);
+    try std.testing.expectEqual(@as(u32, 9), out.uv_width);
+    try be.disposeImage(6);
+    try be.disposeImage(7);
+    try std.testing.expectEqual(@as(?u64, 601), try pollOneRetiredToken(be, &diag));
+}
+
+test "importIOSurfaceNV12 reports the YCbCr matrix the surface names (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    // The names themselves, as text.
+    try std.testing.expectEqual(iosurface.YCbCrMatrix.bt601, iosurface.yCbCrMatrixFromName("ITU_R_601_4"));
+    try std.testing.expectEqual(iosurface.YCbCrMatrix.bt709, iosurface.yCbCrMatrixFromName("ITU_R_709_2"));
+    try std.testing.expectEqual(iosurface.YCbCrMatrix.bt2020, iosurface.yCbCrMatrixFromName("ITU_R_2020"));
+    for ([_][]const u8{ "", "ITU_R_709", "ITU_R_709_2 ", "itu_r_709_2", "SMPTE_240M_1995", "IOSurfaceYCbCrMatrix" }) |name| {
+        try std.testing.expectEqual(iosurface.YCbCrMatrix.unknown, iosurface.yCbCrMatrixFromName(name));
+    }
+    try std.testing.expectEqual(iosurface.YCbCrMatrix.unknown, iosurface.yCbCrMatrix(null));
+
+    const Case = struct { name: ?[:0]const u8, want: u32 };
+    const cases = [_]Case{
+        .{ .name = null, .want = abi.yuv_matrix_default },
+        .{ .name = "ITU_R_601_4", .want = abi.yuv_matrix_bt601 },
+        .{ .name = "ITU_R_709_2", .want = abi.yuv_matrix_bt709 },
+        .{ .name = "ITU_R_2020", .want = abi.yuv_matrix_bt2020 },
+        .{ .name = "SMPTE_240M_1995", .want = abi.yuv_matrix_default },
+        .{ .name = "ITU_R_709", .want = abi.yuv_matrix_default },
+        .{ .name = "", .want = abi.yuv_matrix_default },
+        // A name that does not fit the buffer it is read into is none ggfx knows.
+        .{ .name = "ITU_R_2020_and_a_name_that_does_not_fit_the_buffer_it_is_read_into", .want = abi.yuv_matrix_default },
+    };
+    var id: u32 = 1;
+    var have_key = true;
+    for (nv12_test_formats) |fc| {
+        for (cases) |c| {
+            const surf = createPlanarTestIOSurface(nv12TestSpec(fc.pf, 17, 9)) orelse return error.TestUnexpectedResult;
+            defer cf.release(surf);
+            if (c.name) |name| {
+                if (!try setTestIOSurfaceYCbCrMatrix(surf, name)) {
+                    have_key = false;
+                    continue;
+                }
+            }
+            const desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf) };
+            var out: abi.ExternalNV12Out = .{};
+            try be.importIOSurfaceNV12(id, id + 1, &desc, 0, &out, &diag);
+            try std.testing.expectEqual(c.want, out.yuv_matrix);
+            try std.testing.expectEqual(fc.range, out.yuv_range);
+            try be.disposeImage(id);
+            try be.disposeImage(id + 1);
+            try std.testing.expect(!iosurface.isInUse(surf));
+            id += 2;
+        }
+    }
+
+    // A value that is no string, a CFNumber here, is told apart by its type, and is no matrix.
+    if (have_key) {
+        const f = iosurface.ensureLoaded() orelse return error.TestUnexpectedResult;
+        const surf = createPlanarTestIOSurface(nv12TestSpec(iosurface.pixel_format_nv12_limited, 17, 9)) orelse return error.TestUnexpectedResult;
+        defer cf.release(surf);
+        const num = cf.createNumberI32(709) orelse return error.TestUnexpectedResult;
+        defer cf.release(num);
+        f.set_value(surf, f.k_ycbcr_matrix, num);
+        try std.testing.expectEqual(iosurface.YCbCrMatrix.unknown, iosurface.yCbCrMatrix(surf));
+        const desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf) };
+        var out: abi.ExternalNV12Out = .{};
+        try be.importIOSurfaceNV12(id, id + 1, &desc, 0, &out, &diag);
+        try std.testing.expectEqual(abi.yuv_matrix_default, out.yuv_matrix);
+        try be.disposeImage(id);
+        try be.disposeImage(id + 1);
+
+        // The text of a string is read whole or not at all.
+        var small: [4]u8 = undefined;
+        var large: [32]u8 = undefined;
+        const key: cf.CFTypeRef = @constCast(f.k_ycbcr_matrix);
+        try std.testing.expect(cf.stringText(key, &small) == null);
+        try std.testing.expectEqualStrings("IOSurfaceYCbCrMatrix", cf.stringText(key, &large) orelse return error.TestUnexpectedResult);
+        try std.testing.expect(cf.stringText(num, &large) == null);
+        try std.testing.expect(cf.stringText(null, &large) == null);
+        try std.testing.expect(cf.stringText(surf, &large) == null);
+    }
+}
+
+test "nv12Layout accepts decoder layouts and refuses every other" {
+    const max_size: usize = 16384;
+    const Probe = struct {
+        fn valid(w: usize, h: usize) iosurface.NV12Info {
+            const uv_w = (w + 1) / 2;
+            const uv_h = (h + 1) / 2;
+            return .{
+                .plane_count = 2,
+                .width = w,
+                .height = h,
+                .alloc_size = w * h + uv_w * 2 * uv_h,
+                .y = .{ .width = w, .height = h, .bytes_per_element = 1, .bytes_per_row = w, .element_width = 1, .element_height = 1 },
+                .uv = .{ .width = uv_w, .height = uv_h, .bytes_per_element = 2, .bytes_per_row = uv_w * 2, .element_width = 1, .element_height = 1 },
+            };
+        }
+        fn refused(info: iosurface.NV12Info) !void {
+            var buf: [192]u8 = undefined;
+            var reason: []const u8 = "";
+            try std.testing.expect(iosurface.nv12Layout(info, max_size, &buf, &reason) == null);
+            try std.testing.expect(std.mem.startsWith(u8, reason, "NV12 IOSurface "));
+        }
+    };
+    var buf: [192]u8 = undefined;
+    var reason: []const u8 = "";
+
+    for ([_][2]usize{ .{ 1, 1 }, .{ 2, 2 }, .{ 5, 3 }, .{ 17, 9 }, .{ 1920, 1080 }, .{ 1920, 1088 }, .{ max_size, max_size }, .{ max_size, 1 }, .{ 1, max_size } }) |sz| {
+        var info = Probe.valid(sz[0], sz[1]);
+        const layout = iosurface.nv12Layout(info, max_size, &buf, &reason) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(sz[0], layout.width);
+        try std.testing.expectEqual(sz[1], layout.height);
+        try std.testing.expectEqual((sz[0] + 1) / 2, layout.uv_width);
+        try std.testing.expectEqual((sz[1] + 1) / 2, layout.uv_height);
+        // Rows and an allocation with padding are as good.
+        info.y.bytes_per_row += 64;
+        info.uv.bytes_per_row += 64;
+        info.alloc_size = info.y.bytes_per_row * info.y.height + info.uv.bytes_per_row * info.uv.height + 4096;
+        try std.testing.expect(iosurface.nv12Layout(info, max_size, &buf, &reason) != null);
+    }
+
+    const huge: usize = 1 << (@bitSizeOf(usize) - 1);
+    const all_ones: usize = std.math.maxInt(usize);
+    var info = Probe.valid(16, 16);
+
+    info.plane_count = 0;
+    try Probe.refused(info);
+    info.plane_count = 1;
+    try Probe.refused(info);
+    info.plane_count = 3;
+    try Probe.refused(info);
+
+    info = Probe.valid(16, 16);
+    info.width = 0;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.height = 0;
+    try Probe.refused(info);
+    try Probe.refused(Probe.valid(max_size + 1, 16));
+    try Probe.refused(Probe.valid(16, max_size + 1));
+    // A width that would wrap as it is halved and rounded up.
+    info = Probe.valid(16, 16);
+    info.width = all_ones;
+    info.y.width = all_ones;
+    try Probe.refused(info);
+
+    // The Y plane.
+    info = Probe.valid(16, 16);
+    info.y.width = 15;
+    try Probe.refused(info);
+    info.y.width = 17;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.y.height = 15;
+    try Probe.refused(info);
+    info.y.height = 17;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.y.element_width = 2;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.y.element_height = 2;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.y.element_width = 0;
+    info.y.element_height = 0;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.y.bytes_per_element = 0;
+    try Probe.refused(info);
+    info.y.bytes_per_element = 2;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.y.bytes_per_row = 15;
+    try Probe.refused(info);
+    info.y.bytes_per_row = 0;
+    try Probe.refused(info);
+
+    // The chroma plane. One of half the size rounded down has nothing under a last odd column
+    // or row.
+    info = Probe.valid(17, 9);
+    info.uv.width = 8;
+    try Probe.refused(info);
+    info = Probe.valid(17, 9);
+    info.uv.height = 4;
+    try Probe.refused(info);
+    info = Probe.valid(1, 1);
+    info.uv.width = 0;
+    info.uv.height = 0;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.width = 16;
+    info.uv.height = 16;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.width = 9;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.height = 9;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.element_width = 2;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.element_height = 2;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.bytes_per_element = 1;
+    try Probe.refused(info);
+    info.uv.bytes_per_element = 4;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.bytes_per_row = 15;
+    try Probe.refused(info);
+    // 17 bytes hold the 17 texels of the Y plane's row, not the 9 pairs of the chroma plane's.
+    info = Probe.valid(17, 9);
+    info.uv.bytes_per_row = 17;
+    try Probe.refused(info);
+
+    // The allocation.
+    info = Probe.valid(16, 16);
+    info.alloc_size -= 1;
+    try Probe.refused(info);
+    info.alloc_size = 16 * 16;
+    try Probe.refused(info);
+    info.alloc_size = 0;
+    try Probe.refused(info);
+    // Sizes whose products or whose sum wrap are not taken for small ones.
+    info = Probe.valid(16, 16);
+    info.y.bytes_per_row = huge;
+    info.alloc_size = all_ones;
+    try Probe.refused(info);
+    info = Probe.valid(16, 16);
+    info.uv.bytes_per_row = huge;
+    info.alloc_size = all_ones;
+    try Probe.refused(info);
+    info = Probe.valid(16, 1);
+    info.y.bytes_per_row = all_ones - 15;
+    info.uv.bytes_per_row = 16;
+    info.alloc_size = 0;
+    try Probe.refused(info);
+}
+
+test "importIOSurfaceNV12 rejects malformed NV12 surfaces without SIGABRT (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const Mutation = enum { no_planes, one_plane, three_planes, chroma_floor, chroma_full_size, luma_smaller, luma_two_bytes, chroma_one_byte, chroma_four_bytes };
+    var refused: usize = 0;
+    for (nv12_test_formats) |fc| {
+        for (std.enums.values(Mutation)) |mutation| {
+            var spec = nv12TestSpec(fc.pf, 17, 9);
+            switch (mutation) {
+                .no_planes => {
+                    spec.plane_count = 0;
+                    spec.alloc_size = 0;
+                },
+                .one_plane => {
+                    spec.plane_count = 1;
+                    spec.alloc_size = spec.planes[0].size;
+                },
+                .three_planes => {
+                    spec.planes[2] = spec.planes[1];
+                    spec.planes[2].offset = spec.planes[1].offset + spec.planes[1].size;
+                    spec.plane_count = 3;
+                    spec.alloc_size += spec.planes[2].size;
+                },
+                // Half the size rounded down: what a 17x9 surface must not be.
+                .chroma_floor => {
+                    spec.planes[1].w = spec.w / 2;
+                    spec.planes[1].h = spec.h / 2;
+                },
+                .chroma_full_size => {
+                    const uv = &spec.planes[1];
+                    uv.w = spec.w;
+                    uv.h = spec.h;
+                    uv.bpr = (spec.w * 2 + 63) & ~@as(u32, 63);
+                    uv.size = uv.bpr * uv.h;
+                    spec.alloc_size = uv.offset + uv.size;
+                },
+                .luma_smaller => {
+                    spec.planes[0].w = spec.w - 1;
+                    spec.planes[0].h = spec.h - 1;
+                },
+                .luma_two_bytes => {
+                    const y = &spec.planes[0];
+                    y.bpe = 2;
+                    y.bpr = (spec.w * 2 + 63) & ~@as(u32, 63);
+                    y.size = y.bpr * y.h;
+                    spec.planes[1].offset = y.size;
+                    spec.alloc_size = y.size + spec.planes[1].size;
+                },
+                .chroma_one_byte => spec.planes[1].bpe = 1,
+                .chroma_four_bytes => {
+                    const uv = &spec.planes[1];
+                    uv.bpe = 4;
+                    uv.bpr = (uv.w * 4 + 63) & ~@as(u32, 63);
+                    uv.size = uv.bpr * uv.h;
+                    spec.alloc_size = uv.offset + uv.size;
+                },
+            }
+            // IOSurface may refuse the layout itself, or make a valid one of it.
+            const surf = createPlanarTestIOSurface(spec) orelse continue;
+            defer cf.release(surf);
+            var reason_buf: [192]u8 = undefined;
+            var reason: []const u8 = "";
+            if (iosurface.nv12Layout(iosurface.getNV12Info(surf), be.max_image_size, &reason_buf, &reason) != null) continue;
+
+            const desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf) };
+            var out: abi.ExternalNV12Out = .{};
+            try std.testing.expectError(error.InvalidArgument, be.importIOSurfaceNV12(1, 2, &desc, 55, &out, &diag));
+            try std.testing.expectEqual(@as(u32, 0), out.width);
+            try std.testing.expectEqual(@as(u32, 0), out.uv_width);
+            try std.testing.expect(!be.images.contains(1));
+            try std.testing.expect(!be.images.contains(2));
+            try std.testing.expect(!iosurface.isInUse(surf));
+            refused += 1;
+        }
+    }
+    // Something was tested: IOSurface does make surfaces that claim to be NV12 and are not.
+    try std.testing.expect(refused >= 2 * 4);
+    try std.testing.expectEqual(@as(usize, 0), be.live_external_backings);
+    try std.testing.expectEqual(@as(usize, 0), be.outstanding_release_tokens);
+    var toks: [4]u64 = undefined;
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+    try std.testing.expect(!be.isDeviceLost());
+}
+
+test "NV12 planes share one backing: one deferral per backing, one token, and deinit cleanup (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    var be_deinited = false;
+    defer if (!be_deinited) be.deinit();
+
+    const w: u32 = 17;
+    const h: u32 = 9;
+    try createNV12PlanesTestShader(be, 1, &diag);
+    try be.newImage(100, w, h, w, h, .rgba8, false, &diag);
+    // An image of the backend's own, to draw with in place of a plane.
+    try be.newImage(101, (w + 1) / 2, (h + 1) / 2, 16, 16, .rgba8, false, &diag);
+
+    const Imported = struct {
+        surf: iosurface.IOSurfaceRef,
+        y_id: u32,
+        uv_id: u32,
+        token: u64,
+
+        fn make(backend: *Backend, y_id: u32, token: u64, d: *Diag) !@This() {
+            const surf = createPlanarTestIOSurface(nv12TestSpec(iosurface.pixel_format_nv12_limited, w, h)) orelse return error.TestUnexpectedResult;
+            errdefer cf.release(surf);
+            const desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf) };
+            var out: abi.ExternalNV12Out = .{};
+            try backend.importIOSurfaceNV12(y_id, y_id + 1, &desc, token, &out, d);
+            return .{ .surf = surf, .y_id = y_id, .uv_id = y_id + 1, .token = token };
+        }
+    };
+    var toks: [8]u64 = undefined;
+
+    // 1. Neither plane was read by a command buffer: the token is retired with the second
+    // dispose, at once, in either order, and with no deferral.
+    for ([_]bool{ false, true }) |uv_first| {
+        const im = try Imported.make(be, 10, 0x1000, &diag);
+        defer cf.release(im.surf);
+        try be.disposeImage(if (uv_first) im.uv_id else im.y_id);
+        try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+        try std.testing.expect(iosurface.isInUse(im.surf));
+        try std.testing.expectEqual(@as(usize, 1), be.live_external_backings);
+        try be.disposeImage(if (uv_first) im.y_id else im.uv_id);
+        try std.testing.expect(!iosurface.isInUse(im.surf));
+        try std.testing.expectEqual(@as(usize, 0), be.deferred_external_backings.items.len);
+        try std.testing.expectEqual(@as(u32, 1), try be.pollRetiredExternalImages(&toks, &diag));
+        try std.testing.expectEqual(@as(u64, 0x1000), toks[0]);
+        try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+        // A plane that is disposed is no image: disposing it again is an error, and no release.
+        try std.testing.expectError(error.UnknownHandle, be.disposeImage(im.y_id));
+        try std.testing.expectError(error.UnknownHandle, be.disposeImage(im.uv_id));
+    }
+
+    // 2. A draw read the planes: the backing waits for its command buffer, whichever plane is
+    // disposed last and whether or not that one was itself bound, and is deferred once.
+    const Case = struct { bind_uv: bool, last_is_uv: bool };
+    var version: u64 = 1;
+    for ([_]Case{
+        .{ .bind_uv = true, .last_is_uv = false },
+        .{ .bind_uv = true, .last_is_uv = true },
+        .{ .bind_uv = false, .last_is_uv = true },
+        .{ .bind_uv = false, .last_is_uv = false },
+    }) |c| {
+        const im = try Imported.make(be, 20, 0x2000, &diag);
+        defer cf.release(im.surf);
+
+        try be.beginBatch(&diag);
+        try drawNV12TestQuad(be, 100, im.y_id, if (c.bind_uv) im.uv_id else 101, 1, w, h, version, &diag);
+        version += 1;
+        const backing = (try be.images.get(im.y_id)).ext_backing.?;
+        try std.testing.expectEqual(@as(?u64, be.ring.currentEpoch()), backing.max_used_epoch);
+        try std.testing.expect(!backing.retired);
+
+        const first = if (c.last_is_uv) im.y_id else im.uv_id;
+        const last = if (c.last_is_uv) im.uv_id else im.y_id;
+        try be.disposeImage(first);
+        try std.testing.expectEqual(@as(usize, 0), be.deferred_external_backings.items.len);
+        try std.testing.expect(!backing.retired);
+        try be.disposeImage(last);
+        try std.testing.expectEqual(@as(usize, 1), be.deferred_external_backings.items.len);
+        try std.testing.expect(backing.retired);
+        try std.testing.expectEqual(@as(usize, 0), be.live_external_backings);
+
+        // Still inside the uncommitted command buffer: nothing is retired, and the surface stays.
+        try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+        try std.testing.expect(iosurface.isInUse(im.surf));
+
+        var res: abi.SubmitResult = undefined;
+        try be.endBatch(.intermediate, &res, &diag);
+        try std.testing.expectEqual(@as(?u64, 0x2000), try pollOneRetiredToken(be, &diag));
+        try std.testing.expect(!iosurface.isInUse(im.surf));
+        try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+        try std.testing.expectEqual(@as(usize, 0), be.deferred_external_backings.items.len);
+        try std.testing.expectEqual(@as(usize, 0), be.outstanding_release_tokens);
+    }
+
+    // 3. More backings than the lists first held, each of two planes, with and without a token:
+    // every token comes back once, through a buffer of one.
+    const bulk_count = 70;
+    var bulk: [bulk_count]Imported = undefined;
+    for (0..bulk_count) |i| {
+        const tok: u64 = if (i == 0) 0 else @as(u64, 3000 + i);
+        bulk[i] = try Imported.make(be, @intCast(200 + 2 * i), tok, &diag);
+    }
+    defer for (bulk) |im| cf.release(im.surf);
+    try std.testing.expectEqual(@as(usize, bulk_count), be.live_external_backings);
+    try std.testing.expectEqual(@as(usize, bulk_count - 1), be.outstanding_release_tokens);
+    for (bulk) |im| try be.disposeImage(im.uv_id);
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+    for (bulk) |im| try be.disposeImage(im.y_id);
+    try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&.{}, &diag));
+    var seen: [bulk_count]bool = @splat(false);
+    var drained: usize = 0;
+    var single: [1]u64 = undefined;
+    while (try be.pollRetiredExternalImages(&single, &diag) == 1) {
+        const i: usize = @intCast(single[0] - 3000);
+        try std.testing.expect(i >= 1 and i < bulk_count and !seen[i]);
+        seen[i] = true;
+        drained += 1;
+    }
+    try std.testing.expectEqual(@as(usize, bulk_count - 1), drained);
+    for (bulk) |im| try std.testing.expect(!iosurface.isInUse(im.surf));
+
+    // 4. deinit releases each backing once, whatever state it is in: both planes live, one
+    // plane disposed, and deferred on a command buffer that was never committed. The allocator
+    // of the test tells a backing that is freed twice or never.
+    const live = try Imported.make(be, 500, 500, &diag);
+    defer cf.release(live.surf);
+    const half = try Imported.make(be, 510, 510, &diag);
+    defer cf.release(half.surf);
+    const deferred = try Imported.make(be, 520, 520, &diag);
+    defer cf.release(deferred.surf);
+    const half_used = try Imported.make(be, 530, 530, &diag);
+    defer cf.release(half_used.surf);
+
+    try be.beginBatch(&diag);
+    try drawNV12TestQuad(be, 100, deferred.y_id, deferred.uv_id, 1, w, h, version, &diag);
+    try drawNV12TestQuad(be, 100, half_used.y_id, half_used.uv_id, 1, w, h, version + 1, &diag);
+    try be.disposeImage(half.y_id);
+    try be.disposeImage(deferred.y_id);
+    try be.disposeImage(deferred.uv_id);
+    try be.disposeImage(half_used.uv_id);
+    try std.testing.expectEqual(@as(usize, 3), be.live_external_backings);
+    try std.testing.expectEqual(@as(usize, 1), be.deferred_external_backings.items.len);
+
+    be.deinit();
+    be_deinited = true;
+    for ([_]Imported{ live, half, deferred, half_used }) |im| {
+        try std.testing.expect(!iosurface.isInUse(im.surf));
+    }
+}
+
+test "importIOSurfaceNV12 out of memory takes nothing of the surface and registers nothing (real Metal)" {
+    const gpa = std.testing.allocator;
+    if (objc.ensureLoaded() == null) return error.SkipZigTest;
+    if (mtl.createSystemDefaultDevice()) |d| d.release() else return error.SkipZigTest;
+
+    const pool = Backend.enterAutoreleasePool();
+    defer Backend.leaveAutoreleasePool(pool);
+
+    var err_buf: [256]u8 = undefined;
+    var diag = Diag.init(&err_buf, err_buf.len);
+    const opts = std.mem.zeroInit(abi.DeviceOptions, .{ .struct_size = @sizeOf(abi.DeviceOptions) });
+    var caps: abi.DriverCaps = undefined;
+    const be = try Backend.init(gpa, &opts, &caps, &diag);
+    defer be.deinit();
+
+    const nv12 = createPlanarTestIOSurface(nv12TestSpec(iosurface.pixel_format_nv12_full, 17, 9)) orelse return error.TestUnexpectedResult;
+    defer cf.release(nv12);
+    const bgra = iosurface.createBGRA(8, 8, 1) orelse return error.TestUnexpectedResult;
+    defer cf.release(bgra);
+
+    // Every allocation of an import fails in turn, of a surface of each kind, into a backend
+    // whose lists hold nothing yet: whichever fails, nothing of the surface is taken, neither
+    // ID is registered, and no token is owed.
+    var y_id: u32 = 40;
+    var failures: usize = 0;
+    for ([_]iosurface.IOSurfaceRef{ nv12, bgra }) |surf| {
+        const desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = @intFromPtr(surf) };
+        const token: u64 = 0x7000 + @as(u64, y_id);
+        const live_before = be.live_external_backings;
+        const owed_before = be.outstanding_release_tokens;
+        var fail_at: usize = 0;
+        while (true) : (fail_at += 1) {
+            try std.testing.expect(fail_at < 32);
+            var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_at, .resize_fail_index = 0 });
+            be.gpa = failing.allocator();
+            var out: abi.ExternalNV12Out = .{};
+            const result = be.importIOSurfaceNV12(y_id, y_id + 1, &desc, token, &out, &diag);
+            be.gpa = gpa;
+            if (result) |_| {
+                try std.testing.expect(out.width > 0);
+                break;
+            } else |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                failures += 1;
+                try std.testing.expectEqual(@as(u32, 0), out.width);
+                try std.testing.expect(!iosurface.isInUse(surf));
+                try std.testing.expect(!be.images.contains(y_id));
+                try std.testing.expect(!be.images.contains(y_id + 1));
+                try std.testing.expectEqual(live_before, be.live_external_backings);
+                try std.testing.expectEqual(owed_before, be.outstanding_release_tokens);
+                var toks: [4]u64 = undefined;
+                try std.testing.expectEqual(@as(u32, 0), try be.pollRetiredExternalImages(&toks, &diag));
+            }
+        }
+        // The import that got its memory is whole: its token comes back when it is disposed,
+        // with an allocator that gives nothing more.
+        try std.testing.expect(iosurface.isInUse(surf));
+        var none = std.testing.FailingAllocator.init(gpa, .{ .fail_index = 0, .resize_fail_index = 0 });
+        be.gpa = none.allocator();
+        try be.disposeImage(y_id);
+        if (be.images.contains(y_id + 1)) try be.disposeImage(y_id + 1);
+        const got = try pollOneRetiredToken(be, &diag);
+        be.gpa = gpa;
+        try std.testing.expectEqual(@as(?u64, token), got);
+        try std.testing.expect(!iosurface.isInUse(surf));
+        y_id += 2;
+    }
+    // The backing of each import, at the least, is an allocation that failed.
+    try std.testing.expect(failures >= 2);
 }

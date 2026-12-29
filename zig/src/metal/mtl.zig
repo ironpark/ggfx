@@ -32,6 +32,7 @@ pub const TextureType = enum(usize) {
 pub const PixelFormat = enum(u16) {
     invalid = 0,
     r8_unorm = 10,
+    rg8_unorm = 30,
     rgba8_unorm = 70,
     rgba8_unorm_srgb = 71,
     bgra8_unorm = 80,
