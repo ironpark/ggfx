@@ -106,13 +106,17 @@ pub fn selectNV12ImportPath(modifier: u64, multi_plane: bool, split_linear: bool
     return null;
 }
 
-/// The modifiers NV12 can be imported with: those of `multi_plane`, each once, and
-/// DRM_FORMAT_MOD_LINEAR where `split_linear` and not among them. The caller owns the result.
+/// The modifiers NV12 can be imported with through the 2-plane descriptor contract: those of
+/// `multi_plane` requiring exactly 2 memory planes, each once, and DRM_FORMAT_MOD_LINEAR where
+/// `split_linear` and not among them. Multi-plane modifiers that require auxiliary compression
+/// planes (3 or 4 planes) are omitted because the Go DMA-BUF NV12 descriptor only carries 2 planes.
+/// The caller owns the result.
 pub fn buildNV12Modifiers(gpa: Allocator, multi_plane: []const Nv12ModifierEntry, split_linear: bool) Error![]u64 {
     var list: std.ArrayList(u64) = .empty;
     errdefer list.deinit(gpa);
     list.ensureTotalCapacity(gpa, multi_plane.len + 1) catch return error.OutOfMemory;
     for (multi_plane) |entry| {
+        if (entry.plane_count != 2) continue;
         if (std.mem.indexOfScalar(u64, list.items, entry.modifier) == null) list.appendAssumeCapacity(entry.modifier);
     }
     if (split_linear and std.mem.indexOfScalar(u64, list.items, drm_format_mod_linear) == null) {

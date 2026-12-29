@@ -169,6 +169,11 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 // drawImagesOneByOne draws each of draws on i with DrawImage, as DrawImages is defined to: with
 // options' GeoM after a translation by the draw's X and Y, and the draw's ColorScale.
 func (i *Image) drawImagesOneByOne(draws []ImageDraw, options *DrawImageOptions) {
+	// Pre-validate every source's geometry (e.g. stale sub-image after SetOrigin) before drawing
+	// any entry so a later panic cannot leave earlier entries queued on i.
+	for _, dr := range draws {
+		_, _ = dr.Image.geometry()
+	}
 	op := *options
 	for _, dr := range draws {
 		op.GeoM.Reset()

@@ -50,27 +50,33 @@ func (g *Graphics) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
 	var errBuf [256]byte
 	info := VulkanDRMInfo{StructSize: uint32(unsafe.Sizeof(VulkanDRMInfo{}))}
 	st := g.lib.vulkanDRMInfo(g.dev, &info, nil, 0, &errBuf[0], uintptr(len(errBuf)))
-	if st != StatusOK || info.Available == 0 {
+	if st != StatusOK {
 		g.devMu.RUnlock()
 		return graphicsdriver.VulkanDRMInfo{}
 	}
 
 	var mods []VulkanDRMModifier
-	if info.ModifierCount > 0 {
+	if info.Available != 0 && info.ModifierCount > 0 {
 		mods = make([]VulkanDRMModifier, info.ModifierCount)
 		info2 := VulkanDRMInfo{StructSize: uint32(unsafe.Sizeof(VulkanDRMInfo{}))}
 		st = g.lib.vulkanDRMInfo(g.dev, &info2, &mods[0], uint32(len(mods)), &errBuf[0], uintptr(len(errBuf)))
-		if st != StatusOK || info2.Available == 0 {
+		if st != StatusOK {
 			g.devMu.RUnlock()
 			return graphicsdriver.VulkanDRMInfo{}
 		}
 		info = info2
-		if int(info.ModifierCount) < len(mods) {
+		if info.Available == 0 {
+			mods = nil
+		} else if int(info.ModifierCount) < len(mods) {
 			mods = mods[:info.ModifierCount]
 		}
 	}
 	nv12Mods := g.vulkanDRMNV12Modifiers(errBuf[:])
 	g.devMu.RUnlock()
+
+	if info.Available == 0 && len(nv12Mods) == 0 {
+		return graphicsdriver.VulkanDRMInfo{}
+	}
 
 	res := graphicsdriver.VulkanDRMInfo{
 		Available: true,
@@ -182,7 +188,17 @@ func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRele
 		st := g.lib.imageImportDMABufNV12(g.dev, yID, uvID, &abiDesc, tok, &out, &g.errBuf[0], uintptr(len(g.errBuf)))
 		// The single-plane export never takes NV12, so there is nothing to retry for it.
 		if st != StatusErrUnsupported || desc.FourCC == drmFormatNV12 {
-			return g.finishExternalNV12Import(op, st, yID, uvID, tok, &out)
+			wantNV12 := desc.FourCC == drmFormatNV12
+			return g.finishExternalNV12ImportChecked(op, st, yID, uvID, tok, &out, func(o *ExternalNV12Out) error {
+				if o.Width != abiDesc.Width || o.Height != abiDesc.Height {
+					return fmt.Errorf("dimensions %dx%d mismatch descriptor %dx%d", o.Width, o.Height, abiDesc.Width, abiDesc.Height)
+				}
+				gotNV12 := o.UVWidth != 0 || o.UVHeight != 0
+				if gotNV12 != wantNV12 {
+					return fmt.Errorf("plane kind mismatch (got nv12=%v, want %v)", gotNV12, wantNV12)
+				}
+				return nil
+			})
 		}
 		id, token, nv12Err = yID, tok, g.retryExternalImportSinglePlane(op, uvID)
 	} else {

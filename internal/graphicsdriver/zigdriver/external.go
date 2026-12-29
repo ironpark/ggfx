@@ -201,6 +201,10 @@ func (g *Graphics) beginExternalNV12Import(onRelease func()) (yID, uvID uint32, 
 // finishExternalNV12Import ends an import through an _nv12 export, which returned st and out
 // for the IDs and the token of beginExternalNV12Import.
 func (g *Graphics) finishExternalNV12Import(op string, st int32, yID, uvID uint32, token uint64, out *ExternalNV12Out) (graphicsdriver.ExternalImageResult, error) {
+	return g.finishExternalNV12ImportChecked(op, st, yID, uvID, token, out, nil)
+}
+
+func (g *Graphics) finishExternalNV12ImportChecked(op string, st int32, yID, uvID uint32, token uint64, out *ExternalNV12Out, extraCheck func(*ExternalNV12Out) error) (graphicsdriver.ExternalImageResult, error) {
 	if st != StatusOK {
 		// The driver registered neither ID nor the token. The Y ID is released last, to be
 		// the first one the next import takes.
@@ -213,7 +217,11 @@ func (g *Graphics) finishExternalNV12Import(op string, st int32, yID, uvID uint3
 	// The driver registered the chroma ID if it says there is a chroma plane, whatever else it
 	// says of it.
 	nv12 := out.UVWidth != 0 || out.UVHeight != 0
-	if err := checkExternalNV12Out(out); err != nil {
+	err := checkExternalNV12Out(out)
+	if err == nil && extraCheck != nil {
+		err = extraCheck(out)
+	}
+	if err != nil {
 		g.unregisterExternalRelease(token)
 		g.disposeBogusExternalImage(yID)
 		if nv12 {

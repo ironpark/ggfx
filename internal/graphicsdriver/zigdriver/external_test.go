@@ -1380,20 +1380,30 @@ func (d *nv12Driver) importUnsized() uintptr {
 }
 
 // nv12Kind is one of the three imports: the exports of its driver, with the _nv12 one or as a
-// v0.20 driver has them, and an import of a surface of 320x240, whose format the fakes do not
-// look at.
+// v0.20 driver has them, and an import of a 320x240 surface (single-plane via run, NV12 via
+// runNV12; for opaque handles both call the same descriptor).
 type nv12Kind struct {
 	name     string
 	nv12Op   string
 	legacyOp string
 	backend  uint32
+	evenOnly bool
 	lib      func(d *nv12Driver, v020 bool) *library
 	run      func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error)
+	runNV12  func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error)
 }
 
 var nv12TestDMABufDesc = graphicsdriver.DMABufDesc{
 	Width: 320, Height: 240, FourCC: graphicsdriver.DRMFormatARGB8888, SyncFileFD: -1,
 	Planes: []graphicsdriver.DMABufPlane{{FD: 11, Stride: 320 * 4}},
+}
+
+var nv12TestDMABufNV12Desc = graphicsdriver.DMABufDesc{
+	Width: 320, Height: 240, FourCC: graphicsdriver.DRMFormatNV12, SyncFileFD: -1,
+	Planes: []graphicsdriver.DMABufPlane{
+		{FD: 11, Stride: 320, Offset: 0},
+		{FD: 11, Stride: 320, Offset: 320 * 240},
+	},
 }
 
 var nv12Kinds = []nv12Kind{
@@ -1409,6 +1419,9 @@ var nv12Kinds = []nv12Kind{
 		run: func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
 			return g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xCAFE}, onRelease)
 		},
+		runNV12: func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+			return g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xCAFE}, onRelease)
+		},
 	},
 	{
 		name: "D3DTexture", nv12Op: "image_import_d3d_texture_nv12", legacyOp: "image_import_d3d_texture", backend: BackendDX12,
@@ -1422,9 +1435,12 @@ var nv12Kinds = []nv12Kind{
 		run: func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
 			return g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0xCAFE}, onRelease)
 		},
+		runNV12: func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+			return g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0xCAFE}, onRelease)
+		},
 	},
 	{
-		name: "DMABuf", nv12Op: "image_import_dmabuf_nv12", legacyOp: "image_import_dmabuf", backend: BackendVulkan,
+		name: "DMABuf", nv12Op: "image_import_dmabuf_nv12", legacyOp: "image_import_dmabuf", backend: BackendVulkan, evenOnly: true,
 		lib: func(d *nv12Driver, v020 bool) *library {
 			lib := &library{fnImageImportDMABuf: d.importUnsized()}
 			if !v020 {
@@ -1434,6 +1450,9 @@ var nv12Kinds = []nv12Kind{
 		},
 		run: func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
 			return g.NewExternalDMABufImage(nv12TestDMABufDesc, onRelease)
+		},
+		runNV12: func(g *Graphics, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+			return g.NewExternalDMABufImage(nv12TestDMABufNV12Desc, onRelease)
 		},
 	},
 }
@@ -1540,6 +1559,7 @@ func TestExternalNV12Import(t *testing.T) {
 				yID, uvID, token := d.yID, d.uvID, d.token
 
 				d.status = StatusOK
+				d.out = ExternalNV12Out{Width: 320, Height: 240}
 				next, err := k.run(g, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -1559,7 +1579,7 @@ func TestExternalNV12Import(t *testing.T) {
 			// A surface of one plane registers the Y ID alone: the other is free again at once.
 			t.Run("single plane", func(t *testing.T) {
 				g, d := newNV12Fixture(t, k, false)
-				d.out = ExternalNV12Out{Width: 17, Height: 9}
+				d.out = ExternalNV12Out{Width: 320, Height: 240}
 				var released atomic.Int32
 				res, err := k.run(g, func() { released.Add(1) })
 				if err != nil {
@@ -1574,11 +1594,11 @@ func TestExternalNV12Import(t *testing.T) {
 				if d.yID == 0 || d.uvID == 0 || d.yID == d.uvID || d.token == 0 {
 					t.Fatalf("called with IDs %d, %d and token %d", d.yID, d.uvID, d.token)
 				}
-				want := graphicsdriver.ExternalImageResult{Image: res.Image, Width: 17, Height: 9}
+				want := graphicsdriver.ExternalImageResult{Image: res.Image, Width: 320, Height: 240}
 				if res != want || res.IsNV12() {
-					t.Fatalf("result = %+v, want one image of 17x9 and the rest zero", res)
+					t.Fatalf("result = %+v, want one image of 320x240 and the rest zero", res)
 				}
-				checkExternalPlane(t, "Image", res.Image, d.yID, 17, 9)
+				checkExternalPlane(t, "Image", res.Image, d.yID, 320, 240)
 				if st := g.externalState(); !st.equal(externalState{tokens: 1}) {
 					t.Fatalf("state = %+v, want one token", st)
 				}
@@ -1604,7 +1624,7 @@ func TestExternalNV12Import(t *testing.T) {
 			// has something to retire once the image is disposed.
 			t.Run("single plane without callback", func(t *testing.T) {
 				g, d := newNV12Fixture(t, k, false)
-				d.out = ExternalNV12Out{Width: 17, Height: 9}
+				d.out = ExternalNV12Out{Width: 320, Height: 240}
 				res, err := k.run(g, nil)
 				if err != nil {
 					t.Fatal(err)
@@ -1631,7 +1651,7 @@ func TestExternalNV12Import(t *testing.T) {
 				g, d := newNV12Fixture(t, k, false)
 				d.out = ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120, YUVMatrix: yuvMatrixBT601, YUVRange: yuvRangeFull}
 				var released atomic.Int32
-				res, err := k.run(g, func() { released.Add(1) })
+				res, err := k.runNV12(g, func() { released.Add(1) })
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1693,7 +1713,7 @@ func TestExternalNV12Import(t *testing.T) {
 				for _, first := range []string{"Y", "UV"} {
 					g, d := newNV12Fixture(t, k, false)
 					d.out = ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120}
-					res, err := k.run(g, nil)
+					res, err := k.runNV12(g, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -1734,9 +1754,12 @@ func TestExternalNV12Import(t *testing.T) {
 
 			// The chroma plane of an odd size rounds up, as that of an IOSurface does.
 			t.Run("NV12 of an odd size", func(t *testing.T) {
+				if k.evenOnly {
+					t.Skip("descriptor requires even NV12 dimensions")
+				}
 				g, d := newNV12Fixture(t, k, false)
 				d.out = ExternalNV12Out{Width: 17, Height: 9, UVWidth: 9, UVHeight: 5, YUVMatrix: yuvMatrixBT2020, YUVRange: yuvRangeLimited}
-				res, err := k.run(g, nil)
+				res, err := k.runNV12(g, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -1808,7 +1831,7 @@ func TestExternalNV12Import(t *testing.T) {
 							if !c.nv12 && !slices.Contains(g.imageIDs.free, uvID) {
 								t.Fatalf("free IDs = %v, want the chroma ID %d the driver left unused", g.imageIDs.free, uvID)
 							}
-							d.out = ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120}
+							d.out = ExternalNV12Out{Width: 320, Height: 240}
 							next, err := k.run(g, nil)
 							if err != nil {
 								t.Fatal(err)
@@ -1910,7 +1933,7 @@ func TestExternalNV12Import(t *testing.T) {
 					t.Fatalf("state after a failed import = %+v, want nothing", st)
 				}
 				yID, uvID := d.yID, d.uvID
-				d.status, d.out = StatusOK, ExternalNV12Out{Width: 2, Height: 2, UVWidth: 1, UVHeight: 1}
+				d.status, d.out = StatusOK, ExternalNV12Out{Width: 320, Height: 240}
 				if _, err := k.run(g, nil); err != nil {
 					t.Fatal(err)
 				}
@@ -2006,5 +2029,67 @@ func TestExternalNV12ResultValues(t *testing.T) {
 			}
 			res.Dispose()
 		}
+	}
+}
+
+// A DMA-BUF descriptor carries both expected dimensions and whether the buffer is NV12;
+// a driver returning StatusOK with mismatched dimensions or plane kind is rejected through
+// the bogus-output disposal path.
+func TestExternalDMABufNV12OutputMismatch(t *testing.T) {
+	dmabufKind := nv12Kinds[2]
+	cases := []struct {
+		name         string
+		desc         graphicsdriver.DMABufDesc
+		out          ExternalNV12Out
+		wantChromaID bool
+	}{
+		{
+			name:         "single plane wrong dimensions",
+			desc:         nv12TestDMABufDesc,
+			out:          ExternalNV12Out{Width: 17, Height: 9},
+			wantChromaID: false,
+		},
+		{
+			name:         "single plane returns NV12",
+			desc:         nv12TestDMABufDesc,
+			out:          ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120},
+			wantChromaID: true,
+		},
+		{
+			name:         "NV12 returns single plane",
+			desc:         nv12TestDMABufNV12Desc,
+			out:          ExternalNV12Out{Width: 320, Height: 240},
+			wantChromaID: false,
+		},
+		{
+			name:         "NV12 wrong dimensions",
+			desc:         nv12TestDMABufNV12Desc,
+			out:          ExternalNV12Out{Width: 160, Height: 120, UVWidth: 80, UVHeight: 60},
+			wantChromaID: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			g, d := newNV12Fixture(t, dmabufKind, false)
+			d.out = c.out
+			var released atomic.Int32
+			res, err := g.NewExternalDMABufImage(c.desc, func() { released.Add(1) })
+			if !errors.Is(err, ErrInternal) {
+				t.Fatalf("err = %v, want ErrInternal", err)
+			}
+			if res != (graphicsdriver.ExternalImageResult{}) {
+				t.Fatalf("res = %+v, want zero", res)
+			}
+			wantDisposing := []uint32{d.yID}
+			if c.wantChromaID {
+				wantDisposing = append(wantDisposing, d.uvID)
+			}
+			if st := g.externalState(); !st.equal(externalState{disposing: wantDisposing}) {
+				t.Fatalf("state = %+v, want disposing %v", st, wantDisposing)
+			}
+			if released.Load() != 0 {
+				t.Fatalf("onRelease called %d times, want 0", released.Load())
+			}
+		})
 	}
 }

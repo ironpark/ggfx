@@ -208,7 +208,7 @@ func TestNewExternalImageDisposesInvalidResults(t *testing.T) {
 		})
 	}
 
-	// One image given for both planes is one image: it is disposed, and not twice by proxies.
+	// One image given for both planes is one image: it is disposed exactly once.
 	t.Run("one image for both planes", func(t *testing.T) {
 		both := &planeImage{}
 		_, _, _, _, err := graphicscommand.NewExternalImage(func() (graphicsdriver.ExternalImageResult, error) {
@@ -217,8 +217,23 @@ func TestNewExternalImageDisposesInvalidResults(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "one image for both planes") {
 			t.Fatalf("the error is %v, want one about the planes being one image", err)
 		}
-		if both.disposals == 0 {
-			t.Error("the image was not disposed")
+		if both.disposals != 1 {
+			t.Errorf("the image was disposed %d times, want 1", both.disposals)
+		}
+	})
+
+	// Aliased handles returned alongside an error are also disposed once.
+	t.Run("aliased partial result on error", func(t *testing.T) {
+		both := &planeImage{}
+		wantErr := errors.New("import failed")
+		_, _, _, _, err := graphicscommand.NewExternalImage(func() (graphicsdriver.ExternalImageResult, error) {
+			return graphicsdriver.ExternalImageResult{Image: both, UVImage: both, Width: 4, Height: 4}, wantErr
+		}, "test")
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("the error is %v, want %v", err, wantErr)
+		}
+		if both.disposals != 1 {
+			t.Errorf("the aliased image was disposed %d times, want 1", both.disposals)
 		}
 	})
 

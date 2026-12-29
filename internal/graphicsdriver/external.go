@@ -111,7 +111,7 @@ func (r ExternalImageResult) IsNV12() bool {
 
 // Dispose disposes the images of r, if any. It is for a result that is not kept.
 func (r ExternalImageResult) Dispose() {
-	if r.UVImage != nil {
+	if r.UVImage != nil && r.UVImage != r.Image {
 		r.UVImage.Dispose()
 	}
 	if r.Image != nil {

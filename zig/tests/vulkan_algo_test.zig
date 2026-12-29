@@ -5110,7 +5110,9 @@ test "queryNV12Support finds the two-plane modifiers and the linear split, each 
 
         const mods = try buildNV12Modifiers(gpa, res.multi_plane, res.split_linear);
         defer gpa.free(mods);
-        try testing.expectEqualSlices(u64, &.{ linear, y_tiled, ccs }, mods);
+        // Four-plane CCS is discovered internally but omitted from the exported list because
+        // the Go NV12 DMA-BUF descriptor contract only carries two planes.
+        try testing.expectEqualSlices(u64, &.{ linear, y_tiled }, mods);
     }
 
     // A two-plane import the device refuses is not listed; linear is still there by the split.

@@ -469,8 +469,41 @@ func TestVulkanDRMNV12InfoQuery(t *testing.T) {
 		})
 	}
 
-	// The NV12 query is not asked where the old one says the device imports no DMA-BUF.
-	t.Run("unavailable", func(t *testing.T) {
+	// Legacy RGBA unavailable (Available=0) does not suppress independent NV12 discovery;
+	// render node fields from the successful legacy query are preserved.
+	t.Run("legacy unavailable with NV12 split linear", func(t *testing.T) {
+		var nv12Calls int
+		g := &Graphics{dev: 0xBB, lib: &library{
+			fnVulkanDRMInfo: purego.NewCallback(func(dev uintptr, info *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uintptr, errBuf *byte, errCap uintptr) uintptr {
+				info.Available = 0
+				info.HasRender = 1
+				info.RenderMajor = drmMajor
+				info.RenderMinor = 128
+				return uintptr(StatusOK)
+			}),
+			fnVulkanDRMNV12Info: purego.NewCallback(func(dev uintptr, outMods *uint64, modCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
+				nv12Calls++
+				if outMods != nil && modCap > 0 {
+					*outMods = 0
+				}
+				*outCount = 1
+				return uintptr(StatusOK)
+			}),
+			fnImageImportDMABufNV12: 0x1,
+		}}
+		got := g.QueryVulkanDRMInfo()
+		if !got.Available || nv12Calls != 2 {
+			t.Fatalf("QueryVulkanDRMInfo() = %+v after %d NV12 queries, want Available with 2 NV12 queries", got, nv12Calls)
+		}
+		if got.RenderMajor != drmMajor || got.RenderMinor != 128 || got.RenderNode == "" {
+			t.Errorf("render node fields lost: major=%d minor=%d node=%q", got.RenderMajor, got.RenderMinor, got.RenderNode)
+		}
+		if !slices.Equal(got.Formats, []uint32{nv12}) || !slices.Equal(got.Modifiers[nv12], []uint64{0}) {
+			t.Errorf("Formats=%#x Modifiers=%#v, want NV12=[0]", got.Formats, got.Modifiers)
+		}
+	})
+
+	t.Run("unavailable when both legacy and NV12 are empty", func(t *testing.T) {
 		var nv12Calls int
 		g := &Graphics{dev: 0xBB, lib: &library{
 			fnVulkanDRMInfo: purego.NewCallback(func(dev uintptr, info *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uintptr, errBuf *byte, errCap uintptr) uintptr {
@@ -479,13 +512,13 @@ func TestVulkanDRMNV12InfoQuery(t *testing.T) {
 			}),
 			fnVulkanDRMNV12Info: purego.NewCallback(func(dev uintptr, outMods *uint64, modCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
 				nv12Calls++
-				*outCount = 1
+				*outCount = 0
 				return uintptr(StatusOK)
 			}),
 			fnImageImportDMABufNV12: 0x1,
 		}}
-		if got := g.QueryVulkanDRMInfo(); got.Available || len(got.Formats) != 0 || nv12Calls != 0 {
-			t.Fatalf("QueryVulkanDRMInfo() = %+v after %d NV12 queries, want nothing", got, nv12Calls)
+		if got := g.QueryVulkanDRMInfo(); got.Available || len(got.Formats) != 0 || nv12Calls != 1 {
+			t.Fatalf("QueryVulkanDRMInfo() = %+v after %d NV12 queries, want unavailable after 1 query", got, nv12Calls)
 		}
 	})
 }
