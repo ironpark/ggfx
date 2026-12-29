@@ -804,18 +804,18 @@ pub export fn ggfx_surface_dcomp_create_underlay_visual(
     return .ok;
 }
 
-/// Origin and size of an `abi.Rect`; an empty or inverted rect is all zeros, and a size too large
-/// for i32 saturates.
-const RectParts = struct { x: i32, y: i32, w: i32, h: i32 };
+/// Origin and 64-bit size of an `abi.Rect`; an empty or inverted rect is all zeros. Using i64
+/// extents preserves the full right/bottom endpoint even when `x1 - x0` exceeds `maxInt(i32)`
+/// (e.g. `[-2147483648, 1024)`).
+const RectParts = struct { x: i32, y: i32, w: i64, h: i64 };
 
 fn rectParts(r: abi.Rect) RectParts {
     if (r.x1 <= r.x0 or r.y1 <= r.y0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
-    const max: i64 = std.math.maxInt(i32);
     return .{
         .x = r.x0,
         .y = r.y0,
-        .w = @intCast(@min(@as(i64, r.x1) - r.x0, max)),
-        .h = @intCast(@min(@as(i64, r.y1) - r.y0, max)),
+        .w = @as(i64, r.x1) - r.x0,
+        .h = @as(i64, r.y1) - r.y0,
     };
 }
 
@@ -3166,11 +3166,12 @@ test {
     _ = null_backend;
 }
 
-test "rectParts turns an ABI rect into origin and size, saturating and zeroing empty rects" {
+test "rectParts turns an ABI rect into origin and i64 size, zeroing empty rects" {
     const max = std.math.maxInt(i32);
     const min = std.math.minInt(i32);
     try std.testing.expectEqual(RectParts{ .x = 2, .y = 3, .w = 5, .h = 7 }, rectParts(.{ .x0 = 2, .y0 = 3, .x1 = 7, .y1 = 10 }));
     try std.testing.expectEqual(RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 }, rectParts(.{ .x0 = 5, .y0 = 0, .x1 = 5, .y1 = 10 }));
     try std.testing.expectEqual(RectParts{ .x = 0, .y = 0, .w = 0, .h = 0 }, rectParts(.{ .x0 = 9, .y0 = 9, .x1 = 1, .y1 = 1 }));
-    try std.testing.expectEqual(RectParts{ .x = min, .y = min, .w = max, .h = max }, rectParts(.{ .x0 = min, .y0 = min, .x1 = max, .y1 = max }));
+    try std.testing.expectEqual(RectParts{ .x = min, .y = min, .w = @as(i64, max) - min, .h = @as(i64, max) - min }, rectParts(.{ .x0 = min, .y0 = min, .x1 = max, .y1 = max }));
+    try std.testing.expectEqual(RectParts{ .x = min, .y = 0, .w = @as(i64, 1024) - min, .h = 10 }, rectParts(.{ .x0 = min, .y0 = 0, .x1 = 1024, .y1 = 10 }));
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -294,6 +295,35 @@ func TestDX12SyncPresentBackgroundOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.check(t, "outside a hook", "background ffffff", "host commit")
+}
+
+// Narrowing a supplied clip that collapses to empty at int32 bounds must hide the visual rather
+// than passing an empty clip (which the native driver treats as unrestricted).
+func TestSetUnderlayVisualBoundsCollapsedClipHides(t *testing.T) {
+	if ^uint(0)>>32 == 0 {
+		t.Skip("64-bit int required for >MaxInt32 coordinates")
+	}
+	var gotVisible uintptr
+	var gotClip Rect
+	lib := &library{
+		fnSurfaceDCompSetUnderlayVisualBounds: purego.NewCallback(func(dev, surface, visual uintptr, bounds, clip *Rect, visible, errBuf, errCap uintptr) uintptr {
+			if clip != nil {
+				gotClip = *clip
+			}
+			gotVisible = visible
+			return uintptr(StatusOK)
+		}),
+	}
+	g := &Graphics{lib: lib, dev: 1}
+	s := &Surface{g: g, id: 7}
+	bounds := image.Rect(0, 0, math.MaxInt32+3, 10)
+	clip := image.Rect(math.MaxInt32+1, 0, math.MaxInt32+2, 10)
+	if err := s.SetUnderlayVisualBounds(1, bounds, clip, true); err != nil {
+		t.Fatalf("SetUnderlayVisualBounds: %v", err)
+	}
+	if gotVisible != 0 {
+		t.Fatalf("visible = %d (clip=%+v), want 0 when clamped clip collapsed", gotVisible, gotClip)
+	}
 }
 
 func TestDX12SyncPresentFailures(t *testing.T) {

@@ -89,12 +89,12 @@ pub const UnderlayGeometry = struct {
 pub fn computeUnderlayGeometry(
     bx: i32,
     by: i32,
-    bw: i32,
-    bh: i32,
+    bw: i64,
+    bh: i64,
     cx: i32,
     cy: i32,
-    cw: i32,
-    ch: i32,
+    cw: i64,
+    ch: i64,
     visible: bool,
 ) UnderlayGeometry {
     if (!visible or bw <= 0 or bh <= 0) return .hidden;
@@ -115,13 +115,18 @@ pub fn computeUnderlayGeometry(
     y1 = @min(y1, max);
     if (x1 <= x0 or y1 <= y0) return .hidden;
 
+    const local_clip = D2D_RECT_F{
+        .left = @floatFromInt(x0 - bx),
+        .top = @floatFromInt(y0 - by),
+        .right = @floatFromInt(x1 - bx),
+        .bottom = @floatFromInt(y1 - by),
+    };
+    // If the host visual's float32 local clip collapses (far from the origin), hide the
+    // background too so an opaque fill never appears where the host visual is clipped away.
+    if (local_clip.left >= local_clip.right or local_clip.top >= local_clip.bottom) return .hidden;
+
     return .{
-        .local_clip = .{
-            .left = @floatFromInt(x0 - bx),
-            .top = @floatFromInt(y0 - by),
-            .right = @floatFromInt(x1 - bx),
-            .bottom = @floatFromInt(y1 - by),
-        },
+        .local_clip = local_clip,
         .vis_visible = true,
         .vis_x = @floatFromInt(x0),
         .vis_y = @floatFromInt(y0),
@@ -134,12 +139,12 @@ pub fn computeUnderlayGeometry(
 pub fn computeUnderlayLocalClip(
     bx: i32,
     by: i32,
-    bw: i32,
-    bh: i32,
+    bw: i64,
+    bh: i64,
     cx: i32,
     cy: i32,
-    cw: i32,
-    ch: i32,
+    cw: i64,
+    ch: i64,
     visible: bool,
 ) D2D_RECT_F {
     return computeUnderlayGeometry(bx, by, bw, bh, cx, cy, cw, ch, visible).local_clip;
@@ -597,4 +602,14 @@ test "computeUnderlayGeometry does not overflow at the ends of i32" {
     const corner = computeUnderlayGeometry(min, min, 50, 50, min, min, 10, 10, true);
     try std.testing.expectEqual(D2D_RECT_F{ .left = 0, .top = 0, .right = 10, .bottom = 10 }, corner.local_clip);
     try std.testing.expectEqual([2]f32{ 10, 10 }, [2]f32{ corner.vis_w, corner.vis_h });
+
+    // Wide bounds spanning more than maxInt(i32) (i64 extent) intersected with a valid clip.
+    const wide_span = computeUnderlayGeometry(min, 0, @as(i64, 1024) - min, 10, 0, 0, 512, 10, true);
+    try std.testing.expect(wide_span.vis_visible);
+    try std.testing.expectEqual([4]f32{ 0, 0, 512, 10 }, [4]f32{ wide_span.vis_x, wide_span.vis_y, wide_span.vis_w, wide_span.vis_h });
+
+    // Float32 local-clip collapse (origin > 2^24 away from a 1px clip): both axes hide the
+    // background too, matching Go's computeUnderlayGeometry.
+    try expectHidden(computeUnderlayGeometry(-16_777_216, 0, 16_777_224, 10, 0, 0, 1, 10, true));
+    try expectHidden(computeUnderlayGeometry(0, -16_777_216, 10, 16_777_224, 0, 0, 10, 1, true));
 }

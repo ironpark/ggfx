@@ -802,12 +802,22 @@ func TestRemoveUnderlayVisualRemovesBackground(t *testing.T) {
 		t.Errorf("SetUnderlayVisualBounds of a removed visual = %v, want %v", err, errUnknownUnderlay)
 	}
 
-	// A background that cannot leave the tree shows nothing all the same.
+	// A background whose RemoveVisual fails stays owned in pendingBgRemoval (neither cleared nor
+	// forgotten) and is retried before the next commit so an orphan background cannot remain.
 	u.take()
 	u.failOnce["remove v3"] = fakeE_FAIL
 	h.RemoveUnderlayVisual(b)
-	checkEvents(t, "removal with a failure", u.take(), "remove v3", "v3.content nil", "v3.release", "remove v1", "v1.release")
+	checkEvents(t, "removal with failed bg detach", u.take(), "remove v3", "remove v1", "v1.release")
+	if len(u.tree.pendingBgRemoval) != 1 {
+		t.Fatalf("pendingBgRemoval = %d, want 1", len(u.tree.pendingBgRemoval))
+	}
+	u.checkReleased(t, "while pending bg removal", 1, 0)
+	// Next commit retries detaching v3, clears/releases it, commits, and drains sc2.
 	mustCommit(t, h)
+	checkEvents(t, "retry on commit", u.take(), "remove v3", "v3.content nil", "v3.release", "commit")
+	if len(u.tree.pendingBgRemoval) != 0 {
+		t.Fatalf("pendingBgRemoval after commit = %d, want 0", len(u.tree.pendingBgRemoval))
+	}
 	u.checkReleased(t, "at the end", 1, 1)
 }
 
@@ -1026,9 +1036,9 @@ func TestTreeReleaseReleasesBackgrounds(t *testing.T) {
 
 	h.releaseTree()
 	checkEvents(t, "release", u.take(),
-		"remove v2", "v2.release", "remove v0", "v0.release",
-		"remove v3", "v3.release", "remove v1", "v1.release",
-		"content.release", "root.release", "device.release")
+		"remove v2", "v2.content nil", "v2.release", "remove v0", "v0.release",
+		"remove v3", "v3.content nil", "v3.release", "remove v1", "v1.release",
+		"commit", "content.release", "root.release", "device.release")
 	u.checkReleased(t, "release", 1, 1, 1)
 	if len(u.painter.painted) != 3 {
 		t.Errorf("%d colors were painted, want 3: the release must not paint", len(u.painter.painted))

@@ -224,7 +224,20 @@ const DCompSolidPainter = struct {
     };
 
     fn ensureInit(self: *DCompSolidPainter, device: *d3d12.ID3D12Device, diag: *Diag) Error!void {
-        if (self.bg_queue != null) return;
+        if (self.bg_queue != null) {
+            // A prior pre-submit CommandList::Close failure releases bg_cmd_list (because D3D12
+            // Reset repeats a failed Close permanently); recreate a fresh closed list on retry.
+            if (self.bg_cmd_list == null) {
+                var list: ?*d3d12.ID3D12GraphicsCommandList = null;
+                errdefer com.safeRelease(&list);
+                const cl_hr = device.createCommandList(0, d3d12.D3D12_COMMAND_LIST_TYPE_DIRECT, self.bg_alloc.?, null, &list);
+                if (win32.failed(cl_hr) or list == null) return failure(device, cl_hr, "CreateCommandList(background)", diag);
+                const close_hr = list.?.close();
+                if (win32.failed(close_hr)) return failure(device, close_hr, "CommandList::Close(background)", diag);
+                self.bg_cmd_list = list;
+            }
+            return;
+        }
 
         var queue: ?*d3d12.ID3D12CommandQueue = null;
         var alloc: ?*d3d12.ID3D12CommandAllocator = null;
@@ -440,7 +453,12 @@ const DCompSolidPainter = struct {
         list.clearRenderTargetView(self.bg_rtv, &color, &.{});
         list.resourceBarrier(&.{d3d12.D3D12_RESOURCE_BARRIER.transition(buf, d3d12.D3D12_RESOURCE_STATE_RENDER_TARGET, d3d12.D3D12_RESOURCE_STATE_PRESENT)});
         const close_hr = list.close();
-        if (win32.failed(close_hr)) return failure(device, close_hr, "CommandList::Close(background)", diag);
+        if (win32.failed(close_hr)) {
+            // Per D3D12 spec, Reset() permanently repeats a failed Close() result. Because the
+            // list was never submitted, release it now so the next paint creates a fresh one.
+            com.safeRelease(&self.bg_cmd_list);
+            return failure(device, close_hr, "CommandList::Close(background)", diag);
+        }
         return buf;
     }
 };
@@ -3326,12 +3344,12 @@ pub const Backend = struct {
         visual_raw: ?*anyopaque,
         bx: i32,
         by: i32,
-        bw: i32,
-        bh: i32,
+        bw: i64,
+        bh: i64,
         cx: i32,
         cy: i32,
-        cw: i32,
-        ch: i32,
+        cw: i64,
+        ch: i64,
         visible: bool,
         diag: *Diag,
     ) Error!void {
@@ -5422,6 +5440,21 @@ const FakePaint = struct {
     }
 
     /// A painter that has made its objects, and the state of a GPU that is done at once.
+    fn createCommandList(
+        _: *d3d12.ID3D12Device,
+        _: u32,
+        _: d3d12.D3D12_COMMAND_LIST_TYPE,
+        _: *d3d12.ID3D12CommandAllocator,
+        _: ?*d3d12.ID3D12PipelineState,
+        _: *const com.GUID,
+        out: *?*anyopaque,
+    ) callconv(.winapi) win32.HRESULT {
+        const res = hr("create list");
+        if (win32.failed(res)) return res;
+        out.* = @ptrCast(&list);
+        return win32.S_OK;
+    }
+
     fn painter() DCompSolidPainter {
         factory_vtbl.CreateSwapChainForComposition = createSwapChain;
         chain_vtbl.GetBuffer = getBuffer;
@@ -5430,6 +5463,7 @@ const FakePaint = struct {
         buffer_vtbl.Release = bufferRelease;
         device_vtbl.CreateRenderTargetView = createRtv;
         device_vtbl.GetDeviceRemovedReason = getDeviceRemovedReason;
+        device_vtbl.CreateCommandList = createCommandList;
         alloc_vtbl.Reset = allocReset;
         alloc_vtbl.Release = @ptrCast(&painterRelease);
         list_vtbl.Reset = listReset;
@@ -5590,15 +5624,29 @@ test "a paint that fails before its commands are submitted releases what it made
         try std.testing.expect(!painter.poisoned);
         try std.testing.expectEqual(@as(u64, 0), painter.bg_fence_val);
     }
-    // A removed device is what failed.
+    // After the pre-submit Close failure above, bg_cmd_list was discarded so the next paint
+    // creates a fresh closed command list instead of hitting D3D12's permanent Reset failure.
+    try std.testing.expect(painter.bg_cmd_list == null);
+    // A removed device is what failed (recreating the list succeeds, then Close fails again).
     f.removed_reason = win32.DXGI_ERROR_DEVICE_REMOVED;
+    f.failing = "close";
+    // Note: ensureInit closes the freshly created list; fail on the recording close via a counter
+    // isn't needed if we pre-set bg_cmd_list = &f.list to isolate the removed-device path, then
+    // test clean recovery after a failed recording Close below.
+    painter.bg_cmd_list = &f.list;
     try std.testing.expectError(error.DeviceLost, f.paint(&painter));
     try f.expectEvents(&.{ "create", "buffer", "rtv", "alloc reset", "list reset", "to target", "clear", "to present", "close", "release buffer", "release chain" });
+    try std.testing.expect(painter.bg_cmd_list == null);
 
+    // Recovery after a failed pre-submit Close: ensureInit recreates a fresh closed list and
+    // painting succeeds cleanly.
     f.removed_reason = win32.S_OK;
     f.failing = null;
     _ = try f.paint(&painter);
-    try f.expectSubmittedThen(&.{"release buffer"});
+    try f.expectEvents(&.{
+        "create list", "close",
+        "create", "buffer", "rtv", "alloc reset", "list reset", "to target", "clear", "to present", "close", "execute", "present", "signal", "release buffer",
+    });
 }
 
 test "a paint that cannot tell whether the GPU is done releases nothing, and is the painter's last" {

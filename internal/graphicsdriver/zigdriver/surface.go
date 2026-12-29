@@ -1005,6 +1005,12 @@ func (s *Surface) SetUnderlayVisualBounds(visual uintptr, bounds, clip image.Rec
 	clip, visible = underlayClip(bounds, clip, visible)
 	b := clampedRect(bounds)
 	c := clampedRect(clip)
+	// If an explicit clip intersected bounds non-emptily, but narrowing its edges to int32
+	// collapsed either axis, hide the visual rather than passing a zero-size clip (which the
+	// driver interprets as "no clip" and would expose the full bounds).
+	if visible && !clip.Empty() && (c.X1 <= c.X0 || c.Y1 <= c.Y0) {
+		visible = false
+	}
 	s.g.mainErrMu.Lock()
 	s.g.mainErrBuf[0] = 0
 	st := s.g.lib.surfaceDCompSetUnderlayVisualBounds(

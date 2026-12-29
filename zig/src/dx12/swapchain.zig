@@ -64,12 +64,12 @@ pub const DCompTree = struct {
         has_bounds: bool = false,
         bx: i32 = 0,
         by: i32 = 0,
-        bw: i32 = 0,
-        bh: i32 = 0,
+        bw: i64 = 0,
+        bh: i64 = 0,
         cx: i32 = 0,
         cy: i32 = 0,
-        cw: i32 = 0,
-        ch: i32 = 0,
+        cw: i64 = 0,
+        ch: i64 = 0,
         visible: bool = false,
 
         /// Where the underlay shows. Without bounds, its background shows nowhere.
@@ -77,6 +77,13 @@ pub const DCompTree = struct {
             if (!self.has_bounds) return .hidden;
             return dcomp.computeUnderlayGeometry(self.bx, self.by, self.bw, self.bh, self.cx, self.cy, self.cw, self.ch, self.visible);
         }
+    };
+
+    /// A background visual whose `RemoveVisual` failed during `removeUnderlayVisual`. Ownership
+    /// stays with the tree and detachment is retried before every subsequent commit.
+    pub const PendingBgRemoval = struct {
+        visual: *dcomp.IDCompositionVisual,
+        swapchain: *dxgi.IDXGISwapChain1,
     };
 
     device: *dcomp.IDCompositionDevice,
@@ -92,6 +99,9 @@ pub const DCompTree = struct {
     /// `drainRetiredBg`). It always has room for every `bg_swapchain` in use, so that retiring one
     /// cannot fail (see `attachUnderlayBackground`).
     retired_bg: std.ArrayList(*dxgi.IDXGISwapChain1) = .empty,
+    /// Backgrounds whose `removeVisual` failed during `removeUnderlayVisual`; retried before each
+    /// commit. Pre-reserved alongside `retired_bg` so `removeUnderlayVisual` cannot OOM.
+    pending_bg_removal: std.ArrayList(PendingBgRemoval) = .empty,
     /// Set between a batch with a `sync_present` surface and `finishSyncPresent`, while the host's
     /// hooks run. The host's commits do nothing meanwhile, as the driver commits what the hooks
     /// changed together with the frame.
@@ -214,13 +224,21 @@ pub const DCompTree = struct {
             }
             _ = entry.visual.release();
         }
+        for (self.pending_bg_removal.items) |pending| {
+            _ = pending.visual.setContent(null);
+            _ = pending.visual.release();
+        }
         _ = self.target.setRoot(null);
         _ = self.device.commit();
         // The compositor has let go of the background swapchains with that commit, or never will.
         for (self.underlay_visuals.items) |entry| {
             if (entry.bg_swapchain) |sc| _ = sc.release();
         }
+        for (self.pending_bg_removal.items) |pending| {
+            _ = pending.swapchain.release();
+        }
         self.underlay_visuals.deinit(gpa);
+        self.pending_bg_removal.deinit(gpa);
         self.drainRetiredBg();
         self.retired_bg.deinit(gpa);
         _ = self.swapchain_visual.release();
@@ -243,11 +261,29 @@ pub const DCompTree = struct {
     }
 
     fn liveBgCount(self: *const DCompTree) usize {
-        var n: usize = 0;
+        var n: usize = self.pending_bg_removal.items.len;
         for (self.underlay_visuals.items) |entry| {
             if (entry.bg_swapchain != null) n += 1;
         }
         return n;
+    }
+
+    /// Retries detaching any background visuals whose `removeVisual` failed during
+    /// `removeUnderlayVisual`. Only once detachment succeeds is the visual released and its
+    /// swapchain queued for post-commit retirement.
+    fn retryPendingBgRemoval(self: *DCompTree) void {
+        var idx: usize = 0;
+        while (idx < self.pending_bg_removal.items.len) {
+            const p = self.pending_bg_removal.items[idx];
+            if (win32.failed(self.root_visual.removeVisual(p.visual))) {
+                idx += 1;
+                continue;
+            }
+            _ = p.visual.setContent(null);
+            _ = p.visual.release();
+            self.retireBg(p.swapchain);
+            _ = self.pending_bg_removal.swapRemove(idx);
+        }
     }
 
     /// Makes `sc` the content of the swapchain visual and commits. `previous` is the content it
@@ -360,12 +396,12 @@ pub const DCompTree = struct {
         visual_addr: usize,
         bx: i32,
         by: i32,
-        bw: i32,
-        bh: i32,
+        bw: i64,
+        bh: i64,
         cx: i32,
         cy: i32,
-        cw: i32,
-        ch: i32,
+        cw: i64,
+        ch: i64,
         visible: bool,
         diag: *Diag,
     ) Error!void {
@@ -399,16 +435,21 @@ pub const DCompTree = struct {
     }
 
     /// Removes an underlay visual from the tree, with its background. An address that is not one of
-    /// the tree's visuals does nothing.
+    /// the tree's visuals does nothing. If detaching the background visual fails, ownership stays
+    /// in `pending_bg_removal` and detachment is retried before every subsequent commit.
     pub fn removeUnderlayVisual(self: *DCompTree, visual_addr: usize) void {
         for (self.underlay_visuals.items, 0..) |entry, idx| {
             if (@intFromPtr(entry.visual) != visual_addr) continue;
             if (entry.bg_visual) |bg| {
-                _ = self.root_visual.removeVisual(bg);
-                _ = bg.setContent(null);
-                _ = bg.release();
+                const sc = entry.bg_swapchain.?;
+                if (win32.failed(self.root_visual.removeVisual(bg))) {
+                    self.pending_bg_removal.appendAssumeCapacity(.{ .visual = bg, .swapchain = sc });
+                } else {
+                    _ = bg.setContent(null);
+                    _ = bg.release();
+                    self.retireBg(sc);
+                }
             }
-            if (entry.bg_swapchain) |sc| self.retireBg(sc);
             _ = self.root_visual.removeVisual(entry.visual);
             _ = entry.visual.release();
             _ = self.underlay_visuals.swapRemove(idx);
@@ -471,10 +512,12 @@ pub const DCompTree = struct {
             diag.set("directx: the DirectComposition underlay visual was removed");
             return error.UnknownHandle;
         }
-        // Room to retire every background swapchain in use, with this one, and the one it replaces:
-        // nothing that takes one out of the tree later can fail for lack of memory, and none is
-        // released before a commit.
-        self.retired_bg.ensureUnusedCapacity(gpa, self.liveBgCount() + 1) catch return error.OutOfMemory;
+        // Room to retire every background swapchain in use, with this one, and the one it replaces
+        // (and to hold failed detachments in `pending_bg_removal` for retry): nothing that takes
+        // one out of the tree later can fail for lack of memory, and none is released before a commit.
+        const needed = self.liveBgCount() + 1;
+        self.retired_bg.ensureUnusedCapacity(gpa, needed) catch return error.OutOfMemory;
+        self.pending_bg_removal.ensureUnusedCapacity(gpa, needed) catch return error.OutOfMemory;
 
         if (entry.bg_visual) |bg| {
             const cnt_hr = bg.setContent(@ptrCast(sc));
@@ -535,6 +578,7 @@ pub const DCompTree = struct {
 
     pub fn commit(self: *DCompTree, diag: *Diag) Error!void {
         self.hold_host_commits = false;
+        self.retryPendingBgRemoval();
         const com_hr = self.device.commit();
         if (win32.failed(com_hr)) {
             diag.print("directx: IDCompositionDevice::Commit failed (0x{x:0>8})", .{win32.hrHex(com_hr)});

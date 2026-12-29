@@ -61,6 +61,10 @@ type dcompTree struct {
 	// commit that succeeded. The window might show them until the next one does, which releases them.
 	retiredBg []*_IDXGISwapChain
 
+	// pendingBgRemoval holds background visuals whose RemoveVisual failed during RemoveUnderlayVisual.
+	// Detachment is retried before every subsequent commit so neither visual nor swap chain is lost.
+	pendingBgRemoval []pendingBgVisual
+
 	// batch is set while a present runs the hooks of SyncNextPresent. The host's commits do nothing
 	// meanwhile, as the driver commits what the hooks changed together with the frame.
 	batch bool
@@ -142,20 +146,31 @@ func newDCompTree(window windows.HWND) (_ *dcompTree, ferr error) {
 	return t, nil
 }
 
+// pendingBgVisual holds a background visual and its swap chain when RemoveVisual failed during
+// RemoveUnderlayVisual, keeping ownership until detachment succeeds on a retry or tree release.
+type pendingBgVisual struct {
+	visual    *_IDCompositionVisual
+	swapChain *_IDXGISwapChain
+}
+
 // release removes the underlays the host left, with their backgrounds, and releases the whole tree. It
 // may be called again. It only releases references: the painter of the backgrounds might be closed
 // already.
 func (t *dcompTree) release() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	hadBg := len(t.retiredBg) > 0 || len(t.pendingBgRemoval) > 0
 	for _, u := range t.underlays {
 		if u.bgVisual != nil {
+			hadBg = true
 			if t.root != nil {
 				_ = t.root.RemoveVisual(u.bgVisual)
 			}
+			_ = u.bgVisual.SetContent(nil)
 			u.bgVisual.Release()
 		}
 		if u.bgSwapChain != nil {
+			hadBg = true
 			t.retiredBg = append(t.retiredBg, u.bgSwapChain)
 		}
 		if t.root != nil {
@@ -164,6 +179,23 @@ func (t *dcompTree) release() {
 		u.visual.Release()
 	}
 	t.underlays = nil
+	for _, p := range t.pendingBgRemoval {
+		if t.root != nil {
+			_ = t.root.RemoveVisual(p.visual)
+		}
+		_ = p.visual.SetContent(nil)
+		p.visual.Release()
+		t.retiredBg = append(t.retiredBg, p.swapChain)
+	}
+	t.pendingBgRemoval = nil
+	if hadBg && t.device != nil {
+		// Detach the root and attempt a final Commit so the compositor releases its references
+		// to the background swap chains before we release them (matching Zig DCompTree.deinit).
+		if t.target != nil {
+			_ = t.target.SetRoot(nil)
+		}
+		_ = t.device.Commit()
+	}
 	if t.content != nil {
 		t.content.Release()
 		t.content = nil
@@ -217,6 +249,7 @@ func (t *dcompTree) commitFrame() error {
 }
 
 func (t *dcompTree) commitFrameLocked() error {
+	t.retryPendingBgRemovalLocked()
 	after, at := t.lastFrameTime(t.device), int64(0)
 	if after != 0 {
 		at = t.stats.currentTime
@@ -261,11 +294,33 @@ func (t *dcompTree) commit() error {
 // window showed until now at most. After a failure they stay for the next commit, as the window might
 // still show them.
 func (t *dcompTree) commitLocked() error {
+	t.retryPendingBgRemovalLocked()
 	if err := t.device.Commit(); err != nil {
 		return err
 	}
 	t.drainRetiredBgLocked()
 	return nil
+}
+
+// retryPendingBgRemovalLocked retries detaching background visuals whose RemoveVisual failed
+// during RemoveUnderlayVisual. Only once detachment succeeds is the visual cleared/released and
+// its swap chain moved to retiredBg for post-commit release.
+func (t *dcompTree) retryPendingBgRemovalLocked() {
+	if len(t.pendingBgRemoval) == 0 || t.root == nil {
+		return
+	}
+	kept := t.pendingBgRemoval[:0]
+	for _, p := range t.pendingBgRemoval {
+		if err := t.root.RemoveVisual(p.visual); err != nil {
+			kept = append(kept, p)
+			continue
+		}
+		_ = p.visual.SetContent(nil)
+		p.visual.Release()
+		t.retiredBg = append(t.retiredBg, p.swapChain)
+	}
+	clear(t.pendingBgRemoval[len(kept):])
+	t.pendingBgRemoval = kept
 }
 
 // drainRetiredBgLocked releases the swap chains of the replaced and removed backgrounds.
@@ -1015,11 +1070,20 @@ func (h *compositionHost) RemoveUnderlayVisual(visual uintptr) {
 	u := t.underlays[i]
 	t.underlays = slices.Delete(t.underlays, i, i+1)
 	if u.bgVisual != nil {
-		// Even if the visual cannot leave the tree, it shows nothing from the next commit on.
 		if t.root != nil {
-			_ = t.root.RemoveVisual(u.bgVisual)
+			if err := t.root.RemoveVisual(u.bgVisual); err != nil {
+				// Keep ownership of the still-attached visual and its swap chain and retry
+				// detachment before subsequent commits so an orphan background cannot remain.
+				t.pendingBgRemoval = append(t.pendingBgRemoval, pendingBgVisual{
+					visual:    u.bgVisual,
+					swapChain: u.bgSwapChain,
+				})
+			} else {
+				t.dropBackgroundLocked(&u)
+			}
+		} else {
+			t.dropBackgroundLocked(&u)
 		}
-		t.dropBackgroundLocked(&u)
 	}
 	if t.root != nil {
 		_ = t.root.RemoveVisual(u.visual)
