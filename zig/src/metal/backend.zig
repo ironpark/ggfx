@@ -2783,7 +2783,7 @@ pub const Backend = struct {
         out_info.format_count = 2;
         out_info.formats[0] = iosurface.pixel_format_bgra;
         out_info.formats[1] = iosurface.pixel_format_rgba;
-        out_info.reserved = 0;
+        out_info.nv12_flags = 0;
     }
 
     /// Imports a macOS IOSurface as an unmanaged, read-only, non-atlased external image under `id`.
@@ -4553,7 +4553,7 @@ test "metalExternalInfo reports IOSurface capabilities (real Metal)" {
     try std.testing.expectEqual(@as(u32, 2), info.format_count);
     try std.testing.expectEqual(iosurface.pixel_format_bgra, info.formats[0]);
     try std.testing.expectEqual(iosurface.pixel_format_rgba, info.formats[1]);
-    try std.testing.expectEqual(@as(u32, 0), info.reserved);
+    try std.testing.expectEqual(@as(u32, 0), info.nv12_flags);
     try std.testing.expect(!be.submitWouldWait());
 }
 

@@ -349,11 +349,34 @@ enum {
 #define GGFX_DRM_FORMAT_XRGB8888     0x34325258u /* 'XR24' -> VK_FORMAT_B8G8R8A8_UNORM (a=1) */
 #define GGFX_DRM_FORMAT_ABGR8888     0x34324241u /* 'AB24' -> VK_FORMAT_R8G8B8A8_UNORM */
 #define GGFX_DRM_FORMAT_XBGR8888     0x34324258u /* 'XB24' -> VK_FORMAT_R8G8B8A8_UNORM (a=1) */
+/* 'NV12': 8-bit Y plane, then an interleaved CbCr plane at half size each way. Only
+ * ggfx_image_import_dmabuf_nv12 imports it; ggfx_image_import_dmabuf rejects it. */
+#define GGFX_DRM_FORMAT_NV12         0x3231564eu
 
 /* macOS IOSurface & Windows D3D shared texture external image constants (optional exports;
  * they do not change GGFX_DRIVER_ABI_VERSION, so discover them by symbol). */
 #define GGFX_EXTERNAL_MAX_FORMATS       8u
 #define GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE (1u << 0)
+
+/* NV12 (two-plane YCbCr 4:2:0) external image constants. The exports that use them are optional
+ * as well: they do not change GGFX_DRIVER_ABI_VERSION, so discover them by symbol.
+ *
+ * GgfxExternalNV12Out.yuv_matrix: the YCbCr-to-RGB matrix the surface's own metadata names;
+ * GGFX_YUV_MATRIX_DEFAULT where it names none. */
+#define GGFX_YUV_MATRIX_DEFAULT 0u
+#define GGFX_YUV_MATRIX_BT601   1u
+#define GGFX_YUV_MATRIX_BT709   2u
+#define GGFX_YUV_MATRIX_BT2020  3u
+
+/* GgfxExternalNV12Out.yuv_range: the sample range the surface's own metadata names;
+ * GGFX_YUV_RANGE_DEFAULT where it names none. */
+#define GGFX_YUV_RANGE_DEFAULT  0u
+#define GGFX_YUV_RANGE_LIMITED  1u /* Y in 16..235, Cb and Cr in 16..240 */
+#define GGFX_YUV_RANGE_FULL     2u /* Y, Cb and Cr in 0..255 */
+
+/* GgfxMetalExternalInfo.nv12_flags / GgfxDX12ExternalInfo.nv12_flags. The field is where a
+ * uint32_t reserved was, which older drivers leave 0 and older callers do not read. */
+#define GGFX_EXTERNAL_NV12_FLAG_SUPPORTED (1u << 0) /* the device imports NV12 through the _nv12 export */
 
 /* Opaque device handle */
 typedef struct GgfxDevice GgfxDevice;
@@ -708,8 +731,8 @@ typedef struct GgfxMetalExternalInfo {
     uint32_t supports_opaque;       /* 1 if MTLTextureSwizzle is available */
     uint32_t supports_shared_event; /* 0 in v1 (reserved) */
     uint32_t format_count;          /* <= GGFX_EXTERNAL_MAX_FORMATS */
-    uint32_t formats[GGFX_EXTERNAL_MAX_FORMATS]; /* OSType: 'BGRA', 'RGBA' */
-    uint32_t reserved;
+    uint32_t formats[GGFX_EXTERNAL_MAX_FORMATS]; /* OSType: 'BGRA', 'RGBA'; never an NV12 one */
+    uint32_t nv12_flags;            /* GGFX_EXTERNAL_NV12_FLAG_*; was reserved (0) */
 } GgfxMetalExternalInfo;
 
 typedef struct GgfxIOSurfaceDesc {
@@ -728,8 +751,8 @@ typedef struct GgfxDX12ExternalInfo {
     uint32_t supports_fence;          /* 0 or 1 */
     uint32_t supports_opaque_swizzle; /* 0 or 1 */
     uint32_t format_count;            /* <= GGFX_EXTERNAL_MAX_FORMATS */
-    uint32_t formats[GGFX_EXTERNAL_MAX_FORMATS]; /* DXGI_FORMAT: 87, 88, 28 */
-    uint32_t reserved;
+    uint32_t formats[GGFX_EXTERNAL_MAX_FORMATS]; /* DXGI_FORMAT: 87, 88, 28; never 103 (NV12) */
+    uint32_t nv12_flags;              /* GGFX_EXTERNAL_NV12_FLAG_*; was reserved (0) */
 } GgfxDX12ExternalInfo;
 
 typedef struct GgfxD3DTextureDesc {
@@ -739,6 +762,19 @@ typedef struct GgfxD3DTextureDesc {
     uint64_t fence;                   /* optional Windows NT HANDLE for ID3D12Fence (0 = ready) */
     uint64_t fence_value;             /* ignored when fence == 0 */
 } GgfxD3DTextureDesc;
+
+/* What ggfx_image_import_iosurface_nv12, ggfx_image_import_d3d_texture_nv12 and
+ * ggfx_image_import_dmabuf_nv12 imported. 32 bytes, aligned to 4. */
+typedef struct GgfxExternalNV12Out {
+    uint32_t struct_size; /* in: sizeof(GgfxExternalNV12Out), exactly */
+    uint32_t width;       /* luma width, > 0 */
+    uint32_t height;      /* luma height, > 0 */
+    uint32_t uv_width;    /* chroma width, (width + 1) / 2; 0 for a single-plane image */
+    uint32_t uv_height;   /* chroma height, (height + 1) / 2; 0 for a single-plane image */
+    uint32_t yuv_matrix;  /* GGFX_YUV_MATRIX_*; 0 for a single-plane image */
+    uint32_t yuv_range;   /* GGFX_YUV_RANGE_*; 0 for a single-plane image */
+    uint32_t reserved;    /* 0 */
+} GgfxExternalNV12Out;
 
 /* Command records (8-byte aligned inside GgfxBatch.cmds) */
 typedef struct GgfxVerticesHost {
@@ -1143,7 +1179,8 @@ GgfxStatus ggfx_vulkan_drm_info(GgfxDevice* dev, GgfxVulkanDRMInfo* out_info,
  * image_id. The caller retains ownership of all FDs in desc (the driver duplicates FDs it hands
  * to Vulkan and closes duplicates on error). release_token (optional, 0 for none) is reported by
  * ggfx_image_retire_poll only after image_id has been disposed AND every GPU submission referencing
- * it has completed. An optional export. */
+ * it has completed. Single-plane formats only: GGFX_DRM_FORMAT_NV12 fails with
+ * GGFX_ERR_UNSUPPORTED (see ggfx_image_import_dmabuf_nv12). An optional export. */
 GgfxStatus ggfx_image_import_dmabuf(GgfxDevice* dev, uint32_t image_id,
                                     const GgfxDMABufDesc* desc, uint64_t release_token,
                                     char* err, size_t cap);
@@ -1162,7 +1199,8 @@ GgfxStatus ggfx_metal_external_info(GgfxDevice* dev, GgfxMetalExternalInfo* out_
  * desc->surface (the driver retains and increments its use count until GPU reads complete).
  * release_token (optional, 0 for none) is reported by ggfx_image_retire_poll only after image_id
  * has been disposed AND every GPU submission referencing it has completed. On failure,
- * release_token is NOT registered and out_width/out_height are unchanged. An optional export. */
+ * release_token is NOT registered and out_width/out_height are unchanged. Single-plane pixel
+ * formats only (see ggfx_image_import_iosurface_nv12). An optional export. */
 GgfxStatus ggfx_image_import_iosurface(GgfxDevice* dev, uint32_t image_id,
                                        const GgfxIOSurfaceDesc* desc, uint64_t release_token,
                                        uint32_t* out_width, uint32_t* out_height,
@@ -1184,11 +1222,60 @@ GgfxStatus ggfx_dx12_external_info(GgfxDevice* dev, GgfxDX12ExternalInfo* out_in
  * references). release_token (optional, 0 for none) is reported by ggfx_image_retire_poll only
  * after image_id has been disposed AND every GPU submission referencing it has completed. On
  * failure, release_token is NOT registered and out_width/out_height are unchanged.
- * An optional export. */
+ * Single-plane formats only (see ggfx_image_import_d3d_texture_nv12). An optional export. */
 GgfxStatus ggfx_image_import_d3d_texture(GgfxDevice* dev, uint32_t image_id,
                                          const GgfxD3DTextureDesc* desc, uint64_t release_token,
                                          uint32_t* out_width, uint32_t* out_height,
                                          char* err, size_t cap);
+
+/* The three _nv12 imports below take the same descriptors as the imports above and add NV12.
+ * They share one contract:
+ *
+ * - out must not be NULL, and out->struct_size must equal sizeof(GgfxExternalNV12Out).
+ * - y_image_id and uv_image_id must be non-zero, different, and both unused.
+ * - A single-plane surface (a format the import above takes) registers y_image_id alone and leaves
+ *   uv_image_id unused; out->uv_width, uv_height, yuv_matrix and yuv_range are 0.
+ * - An NV12 surface registers y_image_id as its luma plane (one channel) and uv_image_id as its
+ *   chroma plane (two channels). Both are read-only sampled textures over one backing, kept until
+ *   both are disposed. out->uv_width and out->uv_height are greater than 0. Neither plane can be
+ *   read with ggfx_read_pixels. GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE is ignored.
+ * - release_token (optional, 0 for none) is reported by ggfx_image_retire_poll once, only after
+ *   every image registered here has been disposed AND every GPU submission referencing any of
+ *   them has completed.
+ * - On any error neither ID and no release_token is registered, an image already under either ID
+ *   is kept, and *out is unchanged.
+ *
+ * Each is an optional export, and exists in a driver whether or not its device imports NV12: an
+ * NV12 surface then fails with GGFX_ERR_UNSUPPORTED. Keep them at eight arguments. */
+
+/* [render-serialized] ggfx_image_import_iosurface with NV12: also imports pixel formats '420v'
+ * (video range) and '420f' (full range) where ggfx_metal_external_info sets
+ * GGFX_EXTERNAL_NV12_FLAG_SUPPORTED. */
+GgfxStatus ggfx_image_import_iosurface_nv12(GgfxDevice* dev, uint32_t y_image_id, uint32_t uv_image_id,
+                                            const GgfxIOSurfaceDesc* desc, uint64_t release_token,
+                                            GgfxExternalNV12Out* out, char* err, size_t cap);
+
+/* [render-serialized] ggfx_image_import_d3d_texture with NV12: also imports DXGI_FORMAT_NV12 (103)
+ * where ggfx_dx12_external_info sets GGFX_EXTERNAL_NV12_FLAG_SUPPORTED. */
+GgfxStatus ggfx_image_import_d3d_texture_nv12(GgfxDevice* dev, uint32_t y_image_id, uint32_t uv_image_id,
+                                              const GgfxD3DTextureDesc* desc, uint64_t release_token,
+                                              GgfxExternalNV12Out* out, char* err, size_t cap);
+
+/* [render-serialized] ggfx_image_import_dmabuf with NV12: also imports GGFX_DRM_FORMAT_NV12 with
+ * the modifiers ggfx_vulkan_drm_nv12_info lists. The caller must set
+ * desc->struct_size = sizeof(GgfxDMABufDesc); any other value fails with
+ * GGFX_ERR_INVALID_ARGUMENT without reading past struct_size. */
+GgfxStatus ggfx_image_import_dmabuf_nv12(GgfxDevice* dev, uint32_t y_image_id, uint32_t uv_image_id,
+                                         const GgfxDMABufDesc* desc, uint64_t release_token,
+                                         GgfxExternalNV12Out* out, char* err, size_t cap);
+
+/* [any-thread] Lists the DRM format modifiers the Vulkan device imports GGFX_DRM_FORMAT_NV12
+ * with; ggfx_vulkan_drm_info never lists that format. Writes up to mod_cap modifiers into
+ * out_mods, which may be NULL when mod_cap is 0, and stores how many there are in all in
+ * *out_count: 0 where the device imports no NV12. GGFX_ERR_UNSUPPORTED on backends without
+ * DMA-BUF NV12 import. On any error *out_count is unchanged. An optional export. */
+GgfxStatus ggfx_vulkan_drm_nv12_info(GgfxDevice* dev, uint64_t* out_mods, uint32_t mod_cap,
+                                     uint32_t* out_count, char* err, size_t cap);
 
 /* [render-serialized] Non-blockingly polls GPU submission fences, destroys retired deferred
  * resources, and pops up to token_cap retired external image release tokens into out_tokens,
