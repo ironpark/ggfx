@@ -2532,8 +2532,8 @@ test "bounds that fail halfway leave the underlay and its background where they 
         try f.expectHost(first, 100, 50, .{ .left = 0, .top = 50, .right = 450, .bottom = 450 });
         try f.expectBackground(bg, 100, 100, 450, 400);
         try std.testing.expect(entry.has_bounds and entry.visible);
-        try std.testing.expectEqual([4]i32{ 100, 50, 800, 600 }, [4]i32{ entry.bx, entry.by, entry.bw, entry.bh });
-        try std.testing.expectEqual([4]i32{ 50, 100, 500, 400 }, [4]i32{ entry.cx, entry.cy, entry.cw, entry.ch });
+        try std.testing.expectEqual([4]i64{ 100, 50, 800, 600 }, [4]i64{ entry.bx, entry.by, entry.bw, entry.bh });
+        try std.testing.expectEqual([4]i64{ 50, 100, 500, 400 }, [4]i64{ entry.cx, entry.cy, entry.cw, entry.ch });
     }
 }
 
