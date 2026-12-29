@@ -403,6 +403,7 @@ func initFake11ExtVtbls() {
 func newFakeGraphics11Ext(t *testing.T, withFence bool) (*graphics11, *fake11Ext) {
 	t.Helper()
 	fake11ExtOnce.Do(initFake11ExtVtbls)
+	ensureFakeCOMStack()
 	fake := &fake11Ext{
 		openTexDesc: _D3D11_TEXTURE2D_DESC{
 			Width:      17,
@@ -1151,6 +1152,7 @@ func initFake12ExtVtbls() {
 func newFakeGraphics12Ext(t *testing.T) (*graphics12, *fake12Ext) {
 	t.Helper()
 	fake12ExtOnce.Do(initFake12ExtVtbls)
+	ensureFakeCOMStack()
 	fake := &fake12Ext{
 		openResDesc: _D3D12_RESOURCE_DESC{
 			Dimension:        _D3D12_RESOURCE_DIMENSION_TEXTURE2D,
