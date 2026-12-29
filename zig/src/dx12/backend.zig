@@ -34,17 +34,20 @@ const Image = struct {
     format: abi.PixelFormat,
     is_screen: bool,
     is_external: bool = false,
+    /// One plane of an external NV12 texture: its Y plane, viewed as `R8_UNORM`, or its chroma
+    /// plane, viewed as `R8G8_UNORM`. A plane is sampled, and nothing else: it is not read.
+    is_nv12_plane: bool = false,
     ext_dxgi_format: dxgi.DXGI_FORMAT = dxgi.DXGI_FORMAT_R8G8B8A8_UNORM,
     ext_opaque: bool = false,
-    ever_used: bool = false,
-    wait_fence: ?*d3d12.ID3D12Fence = null,
-    wait_fence_value: u64 = 0,
-    wait_pending: bool = false,
-    release_token: u64 = 0,
+    /// The backing of an external image, which the two planes of an NV12 texture share. It owns
+    /// the resource, its state, the producer's fence and the release token.
+    ext: ?*ExternalBacking = null,
     readback_swap_rb: bool = false,
     readback_force_opaque: bool = false,
     surface_handle: u64,
+    /// The texture. That of an external image is its backing's, which this does not own.
     resource: ?*d3d12.ID3D12Resource,
+    /// The state of `resource`. That of an external image is its backing's instead.
     state: d3d12.D3D12_RESOURCE_STATES,
     cpu_srv: ?descriptors.CpuDescriptorSlot,
     cpu_rtv: ?descriptors.CpuDescriptorSlot,
@@ -67,17 +70,13 @@ const Image = struct {
     }
 };
 
-const ActiveExtResource = struct {
-    img_id: u32,
-    resource: *d3d12.ID3D12Resource,
-    state: d3d12.D3D12_RESOURCE_STATES,
-};
+/// The reference-counted backing of an external image (see `policy.ExternalBacking`).
+const ExternalBacking = policy.ExternalBacking(d3d12.ID3D12Resource, d3d12.ID3D12Fence);
+const ExternalTracker = policy.ExternalTracker(ExternalBacking);
 
-const PendingExtWait = struct {
-    img_id: u32,
-    fence: *d3d12.ID3D12Fence,
-    value: u64,
-};
+comptime {
+    std.debug.assert(policy.ResourceState == d3d12.D3D12_RESOURCE_STATES);
+}
 
 const ImgStateUndo = struct {
     id: u32,
@@ -92,13 +91,14 @@ const SurfStateUndo = struct {
 };
 
 const DeferredImage = struct {
+    /// The texture of an image that owns it. An external image has `ext` instead.
     resource: ?*d3d12.ID3D12Resource,
     cpu_srv: ?descriptors.CpuDescriptorSlot,
     cpu_rtv: ?descriptors.CpuDescriptorSlot,
     depth_resource: ?*d3d12.ID3D12Resource = null,
     cpu_dsv: ?descriptors.CpuDescriptorSlot = null,
-    wait_fence: ?*d3d12.ID3D12Fence = null,
-    release_token: u64 = 0,
+    /// The backing an external image releases one reference of.
+    ext: ?*ExternalBacking = null,
     stamp: policy.DeferredStamp = .{},
 };
 
@@ -200,6 +200,8 @@ pub const Backend = struct {
     dred_enabled: bool = false,
     allow_tearing: bool = false,
     supports_dcomp: bool = false,
+    /// The device samples the planes of `DXGI_FORMAT_NV12` textures (see `policy.nv12Supported`).
+    supports_nv12: bool = false,
     adapter_luid: win32.LUID = .{ .LowPart = 0, .HighPart = 0 },
     factory4: *dxgi.IDXGIFactory4,
     device: *d3d12.ID3D12Device,
@@ -247,10 +249,10 @@ pub const Backend = struct {
     surf_state_undo: std.ArrayList(SurfStateUndo) = .empty,
     depth_clear_undo: std.ArrayList(u32) = .empty,
 
-    // External D3D shared texture tracking (keyed by stable ID3D12Resource pointer so
-    // mid-list disposeImage still emits COMMON restore barriers and Queue.Wait).
-    active_ext_resources: std.ArrayList(ActiveExtResource) = .empty,
-    pending_ext_waits: std.ArrayList(PendingExtWait) = .empty,
+    // External D3D shared texture tracking, by backing: a backing outlives its images until the
+    // GPU is done with them, so a mid-list disposeImage still gets its COMMON restore barrier and
+    // its Queue.Wait, and the two planes of an NV12 texture get one of each.
+    ext: ExternalTracker = .{},
     retired_release_tokens: std.ArrayList(u64) = .empty,
     outstanding_release_tokens: usize = 0,
     ext_wait_submitted: bool = false,
@@ -507,7 +509,10 @@ pub const Backend = struct {
             frames_in_flight,
         );
 
-        // 9. Populate Backend instance and caps.
+        // 9. Probe NV12 sampling: the format itself, and those its two planes are viewed with.
+        const supports_nv12 = policy.probeNV12Support(device);
+
+        // 10. Populate Backend instance and caps.
         const self = gpa.create(Backend) catch return error.OutOfMemory;
         self.* = .{
             .gpa = gpa,
@@ -520,6 +525,7 @@ pub const Backend = struct {
             .dred_enabled = dred_enabled,
             .allow_tearing = allow_tearing,
             .supports_dcomp = supports_dcomp,
+            .supports_nv12 = supports_nv12,
             .adapter_luid = if (has_desc) adapter_desc.AdapterLuid else device.getAdapterLuid(),
             .factory4 = factory4,
             .device = device,
@@ -575,26 +581,25 @@ pub const Backend = struct {
         // Wait for GPU to finish all pending work across all frames before releasing anything.
         if (self.cmd_list_open) {
             if (self.cmd_list_has_work) {
-                self.restoreActiveExtResourcesToCommon();
+                self.restoreActiveExtBackingsToCommon();
             } else {
-                self.active_ext_resources.clearRetainingCapacity();
+                self.ext.abort();
             }
             const close_hr = self.cmd_list.close();
             self.cmd_list_open = false;
             if (win32.failed(close_hr)) {
                 self.cmd_list_has_work = false;
-                self.clearPendingExtTracking();
+                self.ext.abort();
                 self.markDeviceLost();
             } else if (self.cmd_list_has_work) {
                 if (self.issuePendingExtWaits(&dummy_diag)) |_| {
                     self.cmd_queue.executeCommandLists(&.{self.cmd_list});
                     self.cmd_list_has_work = false;
+                    self.ext.onSubmitted();
                 } else |_| {
                     self.cmd_list_has_work = false;
                     self.markDeviceLost();
                 }
-            } else {
-                self.clearPendingExtTracking();
             }
         }
         const close_ext_wait_timeout_ms: win32.DWORD = 2000;
@@ -627,8 +632,12 @@ pub const Backend = struct {
                     if (img.cpu_rtv) |r| self.descriptors.freeImageRtv(r);
                     if (img.cpu_dsv) |d| self.descriptors.freeImageDsv(d);
                     if (img.depth_resource) |dres| _ = dres.release();
-                    if (img.resource) |res| _ = res.release();
-                    if (img.wait_fence) |wf| _ = wf.release();
+                    if (img.ext) |backing| {
+                        // The backing owns the texture: it goes with the last of its planes.
+                        self.releaseExternalPlane(backing);
+                    } else if (img.resource) |res| {
+                        _ = res.release();
+                    }
                 }
                 slot.* = null;
             }
@@ -663,8 +672,7 @@ pub const Backend = struct {
         self.img_state_undo.deinit(gpa);
         self.surf_state_undo.deinit(gpa);
         self.depth_clear_undo.deinit(gpa);
-        self.active_ext_resources.deinit(gpa);
-        self.pending_ext_waits.deinit(gpa);
+        self.ext.deinit(gpa);
         self.retired_release_tokens.deinit(gpa);
         self.readback.deinit();
         com.safeRelease(&self.inflight_one_off_readback);
@@ -710,6 +718,11 @@ pub const Backend = struct {
     }
 
     pub fn abortBatch(self: *Backend) bool {
+        // The commands of the open list are discarded: external backings have the states they
+        // had before it, and its unsent fence waits are still to be sent. This comes first, while
+        // every backing the list used is alive: the wait below may release disposed ones.
+        self.ext.abort();
+
         const active_ptr: ?*upload.TrackedSharedBuffer = if (self.shared_upload != null) &self.shared_upload.? else null;
         self.retired_shared.onCommandListAborted(active_ptr);
         self.onDeferredAborted();
@@ -744,18 +757,8 @@ pub const Backend = struct {
             cur_slot.upload_ring.clearUniformCache();
         }
 
-        // Restore tracked resource/swapchain states, pending depth clears, and unsent external
-        // fence waits whose commands were discarded.
-        for (self.pending_ext_waits.items) |w| {
-            if (self.images.getOpt(w.img_id)) |img| {
-                if (img.wait_fence == w.fence) {
-                    img.wait_pending = true;
-                }
-            }
-        }
-        self.pending_ext_waits.clearRetainingCapacity();
-        self.active_ext_resources.clearRetainingCapacity();
-
+        // Restore tracked resource/swapchain states and pending depth clears whose commands were
+        // discarded.
         var i: usize = self.img_state_undo.items.len;
         while (i > 0) {
             i -= 1;
@@ -843,29 +846,34 @@ pub const Backend = struct {
         out_info.adapter_luid_high = self.adapter_luid.HighPart;
         out_info.supports_fence = 1;
         out_info.supports_opaque_swizzle = 1;
+        // The single-plane formats alone: a caller that knows of NV12 reads `nv12_flags`.
         out_info.format_count = 3;
         out_info.formats[0] = @intCast(dxgi.DXGI_FORMAT_B8G8R8A8_UNORM);
         out_info.formats[1] = @intCast(dxgi.DXGI_FORMAT_B8G8R8X8_UNORM);
         out_info.formats[2] = @intCast(dxgi.DXGI_FORMAT_R8G8B8A8_UNORM);
+        out_info.nv12_flags = if (self.supports_nv12) abi.external_nv12_flag_supported else 0;
     }
 
-    pub fn importD3DTextureImage(
-        self: *Backend,
-        id: u32,
-        desc: *const abi.D3DTextureDesc,
-        release_token: u64,
-        out_width: *u32,
-        out_height: *u32,
-        diag: *Diag,
-    ) Error!void {
-        if (id == 0) {
-            diag.set("directx: image_id must not be 0");
-            return error.InvalidArgument;
+    /// A shared texture opened for import, and the producer's fence if there is one. Both are
+    /// released by `release` unless a backing took them over.
+    const OpenedD3DTexture = struct {
+        tex: *d3d12.ID3D12Resource,
+        width: u32,
+        height: u32,
+        format: dxgi.DXGI_FORMAT,
+        wait_fence: ?*d3d12.ID3D12Fence = null,
+
+        fn release(self: *const OpenedD3DTexture) void {
+            if (self.wait_fence) |wf| _ = wf.release();
+            _ = self.tex.release();
         }
-        if (self.images.contains(id)) {
-            diag.print("directx: image_id {d} already exists", .{id});
-            return error.DuplicateHandle;
-        }
+    };
+
+    /// Opens the texture and the fence of `desc` and checks what an external texture must be: a
+    /// 2D texture of one sample and one array slice that a shader may read, of a format that is
+    /// imported. `allow_nv12` is whether NV12 is one: it is for `importD3DTextureNV12` alone.
+    /// The fence is opened last, once the texture is known to be imported.
+    fn openD3DTexture(self: *Backend, desc: *const abi.D3DTextureDesc, allow_nv12: bool, diag: *Diag) Error!OpenedD3DTexture {
         if (desc.handle == 0) {
             diag.set("directx: D3D shared texture handle is 0");
             return error.InvalidArgument;
@@ -912,29 +920,29 @@ pub const Backend = struct {
             diag.set("directx: external texture has D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE");
             return error.Unsupported;
         }
-
-        const req_opaque = (desc.flags & abi.external_image_flag_opaque) != 0;
-        var swap_rb = false;
-        var opaque_alpha = req_opaque;
-        switch (res_desc.Format) {
-            dxgi.DXGI_FORMAT_B8G8R8A8_UNORM => {
-                swap_rb = true;
+        switch (policy.classifyExternalFormat(res_desc.Format)) {
+            .single_plane => {},
+            .nv12 => {
+                if (!allow_nv12) {
+                    diag.set("directx: DXGI_FORMAT_NV12 is not a single-plane format: import it with ggfx_image_import_d3d_texture_nv12");
+                    return error.Unsupported;
+                }
+                if (!self.supports_nv12) {
+                    diag.set("directx: the device cannot sample DXGI_FORMAT_NV12 textures");
+                    return error.Unsupported;
+                }
+                if (!policy.validNV12Size(res_desc.Width, res_desc.Height, d3d12.D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION)) {
+                    diag.print("directx: external NV12 texture dimensions {d}x{d} must be even and at least 2x2", .{ res_desc.Width, res_desc.Height });
+                    return error.InvalidArgument;
+                }
             },
-            dxgi.DXGI_FORMAT_B8G8R8X8_UNORM => {
-                swap_rb = true;
-                opaque_alpha = true;
-            },
-            dxgi.DXGI_FORMAT_R8G8B8A8_UNORM => {},
-            else => {
+            .unsupported => {
                 diag.print("directx: unsupported external texture DXGI_FORMAT {d}", .{res_desc.Format});
                 return error.Unsupported;
             },
         }
 
         var wait_fence: ?*d3d12.ID3D12Fence = null;
-        errdefer if (wait_fence) |wf| {
-            _ = wf.release();
-        };
         if (desc.fence != 0) {
             const fence_usize = std.math.cast(usize, desc.fence) orelse {
                 diag.set("directx: D3D shared fence handle overflows pointer width");
@@ -949,16 +957,24 @@ pub const Backend = struct {
             wait_fence = @ptrCast(@alignCast(raw_fence.?));
         }
 
-        const cpu_srv = try self.descriptors.createImageSrvWithFormat(
-            self.gpa,
-            self.device,
-            tex,
-            res_desc.Format,
-            opaque_alpha,
-            diag,
-        );
-        errdefer self.descriptors.freeImageSrv(cpu_srv);
+        return .{
+            .tex = tex,
+            .width = @intCast(res_desc.Width),
+            .height = res_desc.Height,
+            .format = res_desc.Format,
+            .wait_fence = wait_fence,
+        };
+    }
 
+    /// Makes the backing of `opened`, of `plane_refs` images, which takes over its texture and
+    /// its fence, and counts `release_token` as outstanding. Nothing is left to undo if it fails.
+    fn createExternalBacking(
+        self: *Backend,
+        opened: *const OpenedD3DTexture,
+        desc: *const abi.D3DTextureDesc,
+        release_token: u64,
+        plane_refs: u32,
+    ) Error!*ExternalBacking {
         // Maintain infallible token-retirement capacity invariant:
         // retired_release_tokens.capacity >= retired.items.len + outstanding_nonzero_tokens.
         if (release_token != 0) {
@@ -967,37 +983,233 @@ pub const Backend = struct {
                 self.outstanding_release_tokens + 1,
             ) catch return error.OutOfMemory;
         }
+        const backing = self.gpa.create(ExternalBacking) catch return error.OutOfMemory;
+        backing.* = .{
+            .resource = opened.tex,
+            .state = d3d12.D3D12_RESOURCE_STATE_COMMON,
+            .wait_fence = opened.wait_fence,
+            .wait_value = desc.fence_value,
+            .wait_pending = opened.wait_fence != null,
+            .release_token = release_token,
+            .plane_refs = plane_refs,
+        };
+        if (release_token != 0) {
+            self.outstanding_release_tokens += 1;
+        }
+        return backing;
+    }
 
-        const width: u32 = @intCast(res_desc.Width);
-        const height: u32 = res_desc.Height;
+    /// Undoes `createExternalBacking` for an import that fails after it, leaving the texture and
+    /// the fence to their `OpenedD3DTexture`, and the token as if it had never been given.
+    fn discardExternalBacking(self: *Backend, backing: *ExternalBacking) void {
+        if (backing.release_token != 0) {
+            std.debug.assert(self.outstanding_release_tokens > 0);
+            self.outstanding_release_tokens -= 1;
+        }
+        self.gpa.destroy(backing);
+    }
+
+    /// Registers `opened`, a texture of one plane of RGBA or BGRA, as image `id`.
+    fn registerExternalSinglePlane(
+        self: *Backend,
+        id: u32,
+        opened: *const OpenedD3DTexture,
+        desc: *const abi.D3DTextureDesc,
+        release_token: u64,
+        diag: *Diag,
+    ) Error!void {
+        const req_opaque = (desc.flags & abi.external_image_flag_opaque) != 0;
+        var swap_rb = false;
+        var opaque_alpha = req_opaque;
+        switch (opened.format) {
+            dxgi.DXGI_FORMAT_B8G8R8A8_UNORM => {
+                swap_rb = true;
+            },
+            dxgi.DXGI_FORMAT_B8G8R8X8_UNORM => {
+                swap_rb = true;
+                opaque_alpha = true;
+            },
+            dxgi.DXGI_FORMAT_R8G8B8A8_UNORM => {},
+            else => {
+                diag.print("directx: unsupported external texture DXGI_FORMAT {d}", .{opened.format});
+                return error.Unsupported;
+            },
+        }
+
+        const cpu_srv = try self.descriptors.createImageSrvWithFormat(
+            self.gpa,
+            self.device,
+            opened.tex,
+            opened.format,
+            opaque_alpha,
+            0,
+            diag,
+        );
+        errdefer self.descriptors.freeImageSrv(cpu_srv);
+
+        const backing = try self.createExternalBacking(opened, desc, release_token, 1);
+        errdefer self.discardExternalBacking(backing);
+
         try self.images.put(self.gpa, id, .{
-            .width = width,
-            .height = height,
-            .internal_width = width,
-            .internal_height = height,
+            .width = opened.width,
+            .height = opened.height,
+            .internal_width = opened.width,
+            .internal_height = opened.height,
             .format = .rgba8,
             .is_screen = false,
             .is_external = true,
-            .ext_dxgi_format = res_desc.Format,
+            .ext_dxgi_format = opened.format,
             .ext_opaque = opaque_alpha,
-            .ever_used = false,
-            .wait_fence = wait_fence,
-            .wait_fence_value = desc.fence_value,
-            .wait_pending = wait_fence != null,
-            .release_token = release_token,
+            .ext = backing,
             .readback_swap_rb = swap_rb,
             .readback_force_opaque = opaque_alpha,
             .surface_handle = 0,
-            .resource = tex,
+            .resource = opened.tex,
             .state = d3d12.D3D12_RESOURCE_STATE_COMMON,
             .cpu_srv = cpu_srv,
             .cpu_rtv = null,
         });
-        if (release_token != 0) {
-            self.outstanding_release_tokens += 1;
+    }
+
+    /// Imports a texture of one plane. An NV12 texture has two, and is refused: it is imported
+    /// with `importD3DTextureNV12`.
+    pub fn importD3DTextureImage(
+        self: *Backend,
+        id: u32,
+        desc: *const abi.D3DTextureDesc,
+        release_token: u64,
+        out_width: *u32,
+        out_height: *u32,
+        diag: *Diag,
+    ) Error!void {
+        if (id == 0) {
+            diag.set("directx: image_id must not be 0");
+            return error.InvalidArgument;
         }
-        out_width.* = width;
-        out_height.* = height;
+        if (self.images.contains(id)) {
+            diag.print("directx: image_id {d} already exists", .{id});
+            return error.DuplicateHandle;
+        }
+        const opened = try self.openD3DTexture(desc, false, diag);
+        errdefer opened.release();
+
+        try self.registerExternalSinglePlane(id, &opened, desc, release_token, diag);
+        out_width.* = opened.width;
+        out_height.* = opened.height;
+    }
+
+    /// Imports a texture of one plane as `y_id` alone, or a `DXGI_FORMAT_NV12` one as `y_id`,
+    /// its Y plane, and `uv_id`, its chroma plane, over one backing. `out` tells which: the
+    /// chroma size is 0 for a texture of one plane. Neither ID nor `release_token` is registered
+    /// on an error.
+    pub fn importD3DTextureNV12(
+        self: *Backend,
+        y_id: u32,
+        uv_id: u32,
+        desc: *const abi.D3DTextureDesc,
+        release_token: u64,
+        out: *abi.ExternalNV12Out,
+        diag: *Diag,
+    ) Error!void {
+        if (y_id == 0 or uv_id == 0 or y_id == uv_id) {
+            diag.set("directx: y_image_id and uv_image_id must be two image IDs, neither 0");
+            return error.InvalidArgument;
+        }
+        // Both must be unused, whatever the texture turns out to be: an image in the way of
+        // either stays as it is.
+        for ([_]u32{ y_id, uv_id }) |id| {
+            if (self.images.contains(id)) {
+                diag.print("directx: image_id {d} already exists", .{id});
+                return error.DuplicateHandle;
+            }
+        }
+        const opened = try self.openD3DTexture(desc, true, diag);
+        errdefer opened.release();
+
+        if (policy.classifyExternalFormat(opened.format) != .nv12) {
+            try self.registerExternalSinglePlane(y_id, &opened, desc, release_token, diag);
+            out.width = opened.width;
+            out.height = opened.height;
+            out.uv_width = 0;
+            out.uv_height = 0;
+            out.yuv_matrix = 0;
+            out.yuv_range = 0;
+            return;
+        }
+
+        // An NV12 texture `openD3DTexture` lets through is one the device samples, of an even size.
+        const uv_width = opened.width / 2;
+        const uv_height = opened.height / 2;
+
+        // The planes are the plane slices of the resource: 0 is Y, 1 the chroma. NV12 has no
+        // alpha, so the opaque flag says nothing of it.
+        const y_srv = try self.descriptors.createImageSrvWithFormat(
+            self.gpa,
+            self.device,
+            opened.tex,
+            dxgi.DXGI_FORMAT_R8_UNORM,
+            false,
+            0,
+            diag,
+        );
+        errdefer self.descriptors.freeImageSrv(y_srv);
+        const uv_srv = try self.descriptors.createImageSrvWithFormat(
+            self.gpa,
+            self.device,
+            opened.tex,
+            dxgi.DXGI_FORMAT_R8G8_UNORM,
+            false,
+            1,
+            diag,
+        );
+        errdefer self.descriptors.freeImageSrv(uv_srv);
+
+        const backing = try self.createExternalBacking(&opened, desc, release_token, 2);
+        errdefer self.discardExternalBacking(backing);
+
+        try self.images.put(self.gpa, y_id, .{
+            .width = opened.width,
+            .height = opened.height,
+            .internal_width = opened.width,
+            .internal_height = opened.height,
+            .format = .rgba8,
+            .is_screen = false,
+            .is_external = true,
+            .is_nv12_plane = true,
+            .ext_dxgi_format = dxgi.DXGI_FORMAT_R8_UNORM,
+            .ext = backing,
+            .surface_handle = 0,
+            .resource = opened.tex,
+            .state = d3d12.D3D12_RESOURCE_STATE_COMMON,
+            .cpu_srv = y_srv,
+            .cpu_rtv = null,
+        });
+        errdefer _ = self.images.remove(y_id) catch unreachable;
+        try self.images.put(self.gpa, uv_id, .{
+            .width = uv_width,
+            .height = uv_height,
+            .internal_width = uv_width,
+            .internal_height = uv_height,
+            .format = .rgba8,
+            .is_screen = false,
+            .is_external = true,
+            .is_nv12_plane = true,
+            .ext_dxgi_format = dxgi.DXGI_FORMAT_R8G8_UNORM,
+            .ext = backing,
+            .surface_handle = 0,
+            .resource = opened.tex,
+            .state = d3d12.D3D12_RESOURCE_STATE_COMMON,
+            .cpu_srv = uv_srv,
+            .cpu_rtv = null,
+        });
+
+        // A texture says nothing of its color matrix or range.
+        out.width = opened.width;
+        out.height = opened.height;
+        out.uv_width = uv_width;
+        out.uv_height = uv_height;
+        out.yuv_matrix = 0;
+        out.yuv_range = 0;
     }
 
     pub fn pollRetiredExternalImages(
@@ -1106,20 +1318,24 @@ pub const Backend = struct {
         // Route descriptor recycling through the pre-reserved deferred_images slot so rollback
         // stays zero-allocation and wait-free. When no GPU work was submitted in this batch, COM
         // textures can be released immediately without waiting for frame reclamation.
+        // An external image does not own its texture: its backing does, and goes the same way.
+        const owned_res = if (img.ext == null) img.resource else null;
         if (!self.batch_had_submit) {
             if (img.depth_resource) |dres| _ = dres.release();
-            if (img.resource) |res| _ = res.release();
+            if (owned_res) |res| _ = res.release();
             self.slots_unguarded[self.batch_slot_index].deferred_images.appendAssumeCapacity(.{
                 .resource = null,
                 .cpu_srv = img.cpu_srv,
                 .cpu_rtv = img.cpu_rtv,
                 .depth_resource = null,
                 .cpu_dsv = img.cpu_dsv,
+                .ext = img.ext,
                 .stamp = .{ .serial = 0, .awaiting_submit = false },
             });
         } else {
             self.slots_unguarded[self.batch_slot_index].deferred_images.appendAssumeCapacity(.{
-                .resource = img.resource,
+                .resource = owned_res,
+                .ext = img.ext,
                 .cpu_srv = img.cpu_srv,
                 .cpu_rtv = img.cpu_rtv,
                 .depth_resource = img.depth_resource,
@@ -1712,7 +1928,9 @@ pub const Backend = struct {
 
     pub fn disposeImage(self: *Backend, id: u32) Error!void {
         const img_ptr = try self.images.get(id);
-        const immediate_ext = img_ptr.is_external and !img_ptr.ever_used;
+        // An external image no command list has used is released at once. The planes of an NV12
+        // texture are used together, as far as this goes: by their backing.
+        const immediate_ext = if (img_ptr.ext) |backing| !backing.ever_used else false;
         var slot: ?*FrameSlot = null;
         if (!img_ptr.is_screen and !immediate_ext) {
             var dummy = Diag.none();
@@ -1753,25 +1971,25 @@ pub const Backend = struct {
 
         if (immediate_ext) {
             self.releaseDeferredImage(.{
-                .resource = img.resource,
+                .resource = null,
                 .cpu_srv = img.cpu_srv,
                 .cpu_rtv = null,
                 .depth_resource = null,
                 .cpu_dsv = null,
-                .wait_fence = img.wait_fence,
-                .release_token = img.release_token,
+                .ext = img.ext,
             });
             return;
         }
 
+        // An external image releases one reference of its backing, which owns the texture: the
+        // backing goes once the GPU is done with the last of its images.
         slot.?.deferred_images.appendAssumeCapacity(.{
-            .resource = img.resource,
+            .resource = if (img.ext == null) img.resource else null,
             .cpu_srv = img.cpu_srv,
             .cpu_rtv = img.cpu_rtv,
             .depth_resource = img.depth_resource,
             .cpu_dsv = img.cpu_dsv,
-            .wait_fence = img.wait_fence,
-            .release_token = img.release_token,
+            .ext = img.ext,
             .stamp = policy.stampDeferred(self.cmd_list_open, self.cmd_list_has_work, self.last_submitted_serial),
         });
     }
@@ -2067,8 +2285,7 @@ pub const Backend = struct {
 
         // Reserve undo-log and external-tracking slots up front before mutating any tracked state.
         self.img_state_undo.ensureUnusedCapacity(self.gpa, 1 + abi.max_src_images) catch return error.OutOfMemory;
-        self.active_ext_resources.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
-        self.pending_ext_waits.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
+        self.ext.ensureUnusedCapacity(self.gpa, abi.max_src_images) catch return error.OutOfMemory;
         if (dst.is_screen) {
             self.surf_state_undo.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         } else if (dst.pending_depth_clear) {
@@ -2177,11 +2394,23 @@ pub const Backend = struct {
             }
         }
 
-        // Transition source images to PIXEL_SHADER_RESOURCE.
+        // Transition source images to PIXEL_SHADER_RESOURCE. An external one is transitioned by
+        // its backing, all subresources at once: the two planes of an NV12 texture are one
+        // resource, and the second of them finds it transitioned already.
         for (src_imgs, 0..) |s_opt, i| {
             if (s_opt) |src| {
                 const s_res = src.resource orelse return error.UnknownHandle;
-                if (src.state != d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
+                if (src.ext) |backing| {
+                    if (self.ext.transitionAssumeCapacity(backing, d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)) |old_state| {
+                        barriers[barrier_count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
+                            backing.resource,
+                            old_state,
+                            d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                        );
+                        barrier_count += 1;
+                    }
+                    self.ext.noteUseAssumeCapacity(backing);
+                } else if (src.state != d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) {
                     self.img_state_undo.appendAssumeCapacity(.{ .id = dc.srcs[i], .old_state = src.state });
                     barriers[barrier_count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
                         s_res,
@@ -2190,9 +2419,6 @@ pub const Backend = struct {
                     );
                     src.state = d3d12.D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
                     barrier_count += 1;
-                }
-                if (src.is_external) {
-                    self.recordExternalUseAssumeCapacity(dc.srcs[i], src, s_res, src.state);
                 }
             }
         }
@@ -2491,6 +2717,10 @@ pub const Backend = struct {
             diag.set("directx: readPixels cannot be called on a screen image");
             return error.InvalidArgument;
         }
+        if (img.is_nv12_plane) {
+            diag.set("directx: readPixels cannot be called on a plane of an external NV12 image");
+            return error.Unsupported;
+        }
         const tex = img.resource orelse return error.UnknownHandle;
         const bpp = img.format.bytesPerPixel();
 
@@ -2541,22 +2771,26 @@ pub const Backend = struct {
             _ = readback.release();
         };
 
-        if (img.is_external) {
-            self.active_ext_resources.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
-            self.pending_ext_waits.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
+        if (img.ext != null) {
+            self.ext.ensureUnusedCapacity(self.gpa, 1) catch return error.OutOfMemory;
         }
         try self.ensureCmdListOpen(diag);
 
-        if (img.state != d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        if (img.ext) |backing| {
+            if (self.ext.transitionAssumeCapacity(backing, d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE)) |old_state| {
+                const rb = [1]d3d12.D3D12_RESOURCE_BARRIER{
+                    d3d12.D3D12_RESOURCE_BARRIER.transition(tex, old_state, d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE),
+                };
+                self.cmd_list.resourceBarrier(&rb);
+            }
+            self.ext.noteUseAssumeCapacity(backing);
+        } else if (img.state != d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE) {
             try self.recordImgStateUndo(id, img.state);
             const rb = [1]d3d12.D3D12_RESOURCE_BARRIER{
                 d3d12.D3D12_RESOURCE_BARRIER.transition(tex, img.state, d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE),
             };
             self.cmd_list.resourceBarrier(&rb);
             img.state = d3d12.D3D12_RESOURCE_STATE_COPY_SOURCE;
-        }
-        if (img.is_external) {
-            self.recordExternalUseAssumeCapacity(id, img, tex, img.state);
         }
 
         const dst_loc = d3d12.D3D12_TEXTURE_COPY_LOCATION.placedFootprint(readback, layout);
@@ -3349,100 +3583,69 @@ pub const Backend = struct {
         self.resetCmdListState();
     }
 
-    fn recordExternalUseAssumeCapacity(
-        self: *Backend,
-        img_id: u32,
-        img: *Image,
-        res: *d3d12.ID3D12Resource,
-        state: d3d12.D3D12_RESOURCE_STATES,
-    ) void {
-        img.ever_used = true;
-        var found = false;
-        for (self.active_ext_resources.items) |*entry| {
-            if (entry.resource == res) {
-                entry.img_id = img_id;
-                entry.state = state;
-                found = true;
-                break;
+    /// Records the barriers that put the external backings the open command list used back in
+    /// the common state, where their producers expect them: one barrier over all subresources of
+    /// each, however many images of it were drawn.
+    fn restoreActiveExtBackingsToCommon(self: *Backend) void {
+        const Sink = struct {
+            cmd_list: *d3d12.ID3D12GraphicsCommandList,
+            barriers: [16]d3d12.D3D12_RESOURCE_BARRIER = undefined,
+            count: usize = 0,
+
+            pub fn transition(
+                sink: *@This(),
+                resource: *d3d12.ID3D12Resource,
+                before: d3d12.D3D12_RESOURCE_STATES,
+                after: d3d12.D3D12_RESOURCE_STATES,
+            ) void {
+                if (sink.count == sink.barriers.len) sink.flush();
+                sink.barriers[sink.count] = d3d12.D3D12_RESOURCE_BARRIER.transition(resource, before, after);
+                sink.count += 1;
             }
-        }
-        if (!found) {
-            self.active_ext_resources.appendAssumeCapacity(.{
-                .img_id = img_id,
-                .resource = res,
-                .state = state,
-            });
-        }
-        if (img.wait_fence) |wf| {
-            if (img.wait_pending) {
-                img.wait_pending = false;
-                self.pending_ext_waits.appendAssumeCapacity(.{
-                    .img_id = img_id,
-                    .fence = wf,
-                    .value = img.wait_fence_value,
-                });
+
+            fn flush(sink: *@This()) void {
+                if (sink.count == 0) return;
+                sink.cmd_list.resourceBarrier(sink.barriers[0..sink.count]);
+                sink.count = 0;
             }
-        }
+        };
+        if (self.ext.active.items.len == 0) return;
+        var sink = Sink{ .cmd_list = self.cmd_list };
+        self.ext.restoreToCommon(d3d12.D3D12_RESOURCE_STATE_COMMON, &sink);
+        sink.flush();
     }
 
-    fn restoreActiveExtResourcesToCommon(self: *Backend) void {
-        if (self.active_ext_resources.items.len == 0) return;
-        var barriers: [16]d3d12.D3D12_RESOURCE_BARRIER = undefined;
-        var count: usize = 0;
-        for (self.active_ext_resources.items) |entry| {
-            if (entry.state != d3d12.D3D12_RESOURCE_STATE_COMMON) {
-                if (count == barriers.len) {
-                    self.cmd_list.resourceBarrier(barriers[0..count]);
-                    count = 0;
-                }
-                barriers[count] = d3d12.D3D12_RESOURCE_BARRIER.transition(
-                    entry.resource,
-                    entry.state,
-                    d3d12.D3D12_RESOURCE_STATE_COMMON,
-                );
-                count += 1;
-                if (self.images.getOpt(entry.img_id)) |img| {
-                    if (img.resource == entry.resource) {
-                        img.state = d3d12.D3D12_RESOURCE_STATE_COMMON;
-                    }
-                }
-            }
-        }
-        if (count > 0) {
-            self.cmd_list.resourceBarrier(barriers[0..count]);
-        }
-        self.active_ext_resources.clearRetainingCapacity();
-    }
-
+    /// Has the queue wait for the fence of each external backing the closed command list is the
+    /// first to use, once per backing, before the list is executed.
     fn issuePendingExtWaits(self: *Backend, diag: *Diag) Error!void {
-        if (self.pending_ext_waits.items.len == 0) return;
-        defer self.pending_ext_waits.clearRetainingCapacity();
-        for (self.pending_ext_waits.items) |w| {
-            const w_hr = self.cmd_queue.wait(w.fence, w.value);
-            if (win32.failed(w_hr)) {
-                return self.diagnoseError(w_hr, "CommandQueue::Wait(external fence)", diag);
-            }
-            self.ext_wait_submitted = true;
-        }
-    }
+        const Queue = struct {
+            backend: *Backend,
+            diag: *Diag,
 
-    fn clearPendingExtTracking(self: *Backend) void {
-        self.active_ext_resources.clearRetainingCapacity();
-        self.pending_ext_waits.clearRetainingCapacity();
+            pub fn wait(q: @This(), fence: *d3d12.ID3D12Fence, value: u64) Error!void {
+                const w_hr = q.backend.cmd_queue.wait(fence, value);
+                if (win32.failed(w_hr)) {
+                    return q.backend.diagnoseError(w_hr, "CommandQueue::Wait(external fence)", q.diag);
+                }
+                q.backend.ext_wait_submitted = true;
+            }
+        };
+        try self.ext.issueWaits(Queue{ .backend = self, .diag = diag });
     }
 
     fn closeAndExecuteCmdList(self: *Backend, diag: *Diag) Error!void {
         if (!self.cmd_list_open) return;
         if (self.cmd_list_has_work) {
-            self.restoreActiveExtResourcesToCommon();
+            self.restoreActiveExtBackingsToCommon();
         } else {
-            self.active_ext_resources.clearRetainingCapacity();
+            // A list without work is not executed: what it did with external backings is undone.
+            self.ext.abort();
         }
         self.cmd_list_open = false;
         const hr = self.cmd_list.close();
         if (win32.failed(hr)) {
             self.cmd_list_has_work = false;
-            self.clearPendingExtTracking();
+            self.ext.abort();
             self.markDeviceLost();
             return self.diagnoseError(hr, "CommandList::Close", diag);
         }
@@ -3469,13 +3672,13 @@ pub const Backend = struct {
             self.slots_unguarded[self.frame_index].upload_ring.onSubmitted(serial);
             self.slots_unguarded[self.frame_index].submitted_serial = serial;
         } else {
-            self.pending_ext_waits.clearRetainingCapacity();
             self.onDeferredAborted();
             self.retired_shared.onCommandListAborted(active_ptr);
         }
         self.img_state_undo.clearRetainingCapacity();
         self.surf_state_undo.clearRetainingCapacity();
         self.depth_clear_undo.clearRetainingCapacity();
+        self.ext.onSubmitted();
     }
 
     fn waitForQueueIdleBounded(self: *Backend, timeout_ms: win32.DWORD, diag: *Diag) Error!void {
@@ -3600,12 +3803,23 @@ pub const Backend = struct {
         if (item.cpu_dsv) |d| self.descriptors.freeImageDsv(d);
         if (item.depth_resource) |dres| _ = dres.release();
         if (item.resource) |res| _ = res.release();
-        if (item.wait_fence) |wf| _ = wf.release();
-        if (item.release_token != 0) {
+        if (item.ext) |backing| self.releaseExternalPlane(backing);
+    }
+
+    /// Releases one image's reference of `backing`, once the GPU is done with the image. The last
+    /// one releases the texture and the producer's fence and retires the release token: once
+    /// for a backing, however many planes it had.
+    fn releaseExternalPlane(self: *Backend, backing: *ExternalBacking) void {
+        if (!backing.releasePlane()) return;
+        self.ext.forget(backing);
+        _ = backing.resource.release();
+        if (backing.wait_fence) |wf| _ = wf.release();
+        if (backing.release_token != 0) {
             std.debug.assert(self.outstanding_release_tokens > 0);
             self.outstanding_release_tokens -= 1;
-            self.retired_release_tokens.appendAssumeCapacity(item.release_token);
+            self.retired_release_tokens.appendAssumeCapacity(backing.release_token);
         }
+        self.gpa.destroy(backing);
     }
 
     fn onDeferredSubmitted(self: *Backend, serial: u64) void {

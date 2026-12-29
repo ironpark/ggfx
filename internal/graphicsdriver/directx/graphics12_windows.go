@@ -339,6 +339,7 @@ type graphics12 struct {
 	// External D3D shared texture support (dedicated monotonic retireFence independent of
 	// frameCount slot fences so FlushModeIntermediate drains retire promptly).
 	adapterLUID          _LUID
+	supportsNV12         bool
 	retireFence          *_ID3D12Fence
 	retireSerial         uint64
 	nextExtViewID        uint64
@@ -361,9 +362,16 @@ var (
 	_ graphicsdriver.ExternalReleasePoller = (*graphics12)(nil)
 )
 
+// extRecord12 is the backing of an external image: the resource, the state of all of its
+// subresources, the producer's fence and the release callback. An image of one plane is the only
+// reference to its record. The two planes of an NV12 texture share one, so that one barrier over
+// all subresources transitions both, the fence is waited for once, whichever plane is used
+// first, and the resource is released and the callback called once, after both are disposed.
 type extRecord12 struct {
-	resource       *_ID3D12Resource
-	state          _D3D12_RESOURCE_STATES
+	resource *_ID3D12Resource
+	state    _D3D12_RESOURCE_STATES
+	// planeRefs is how many images of the record are not disposed yet: 1, or 2 for NV12.
+	planeRefs      int
 	waitFence      *_ID3D12Fence
 	waitFenceValue uint64
 	waitPending    bool
@@ -529,6 +537,7 @@ func (g *graphics12) initializeDesktop(useWARP bool, useDebugLayer bool, useDRED
 			g.device = nil
 		}
 	}()
+	g.supportsNV12 = g.probeNV12Support()
 
 	if err := g.initializeMembers(); err != nil {
 		return err
@@ -2381,43 +2390,63 @@ func (g *graphics12) DrawQuads(dstImage graphicsdriver.Image, srcs [graphics.Sha
 	return nil
 }
 
+// probeNV12Support reports whether the device can sample the two planes of a DXGI_FORMAT_NV12
+// texture: the format itself as a 2D texture, and the formats its planes are viewed with.
+func (g *graphics12) probeNV12Support() bool {
+	if g.device == nil {
+		return false
+	}
+	return g.device.formatSupport1(_DXGI_FORMAT_NV12)&_D3D12_FORMAT_SUPPORT1_TEXTURE2D != 0 &&
+		g.device.formatSupport1(_DXGI_FORMAT_R8_UNORM)&_D3D12_FORMAT_SUPPORT1_SHADER_LOAD != 0 &&
+		g.device.formatSupport1(_DXGI_FORMAT_R8G8_UNORM)&_D3D12_FORMAT_SUPPORT1_SHADER_LOAD != 0
+}
+
 func (g *graphics12) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
 	if g.closedAtomic.Load() {
 		return graphicsdriver.D3DExternalInfo{}
 	}
+	formats := []uint32{
+		graphicsdriver.DXGIFormatB8G8R8A8UNorm,
+		graphicsdriver.DXGIFormatB8G8R8X8UNorm,
+		graphicsdriver.DXGIFormatR8G8B8A8UNorm,
+	}
+	if g.supportsNV12 {
+		formats = append(formats, graphicsdriver.DXGIFormatNV12)
+	}
 	return graphicsdriver.D3DExternalInfo{
-		Available:       true,
-		D3DVersion:      12,
-		AdapterLUIDLow:  g.adapterLUID.LowPart,
-		AdapterLUIDHigh: g.adapterLUID.HighPart,
-		DXGIFormats: []uint32{
-			graphicsdriver.DXGIFormatB8G8R8A8UNorm,
-			graphicsdriver.DXGIFormatB8G8R8X8UNorm,
-			graphicsdriver.DXGIFormatR8G8B8A8UNorm,
-		},
+		Available:             true,
+		D3DVersion:            12,
+		AdapterLUIDLow:        g.adapterLUID.LowPart,
+		AdapterLUIDHigh:       g.adapterLUID.HighPart,
+		DXGIFormats:           formats,
 		SupportsFence:         true,
 		SupportsOpaqueSwizzle: true,
 		MaxImageSize:          g.MaxImageSize(),
 	}
 }
 
-func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+// NewExternalD3DTextureImage implements graphicsdriver.D3DTextureImporter.
+//
+// A DXGI_FORMAT_NV12 texture gives two images, one of each plane, over one record (see
+// extRecord12). Any other gives one.
+func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	var none graphicsdriver.ExternalImageResult
 	if g.closed {
-		return nil, 0, 0, errors.New("directx: graphics driver is closed")
+		return none, errors.New("directx: graphics driver is closed")
 	}
 	if g.lost != nil {
-		return nil, 0, 0, g.lost
+		return none, g.lost
 	}
 	if g.device == nil || g.retireFence == nil {
-		return nil, 0, 0, errors.New("directx: D3D12 device is not initialized")
+		return none, errors.New("directx: D3D12 device is not initialized")
 	}
 	if desc.Handle == 0 {
-		return nil, 0, 0, errors.New("directx: D3D shared texture handle must be non-zero")
+		return none, errors.New("directx: D3D shared texture handle must be non-zero")
 	}
 
 	rawRes, err := g.device.OpenSharedHandle(windows.Handle(desc.Handle), &_IID_ID3D12Resource)
 	if err != nil {
-		return nil, 0, 0, err
+		return none, err
 	}
 	res := (*_ID3D12Resource)(rawRes)
 	var ok bool
@@ -2430,25 +2459,25 @@ func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 	resDesc := res.GetDesc()
 	maxSize := uint64(g.MaxImageSize())
 	if resDesc.Dimension != _D3D12_RESOURCE_DIMENSION_TEXTURE2D {
-		return nil, 0, 0, fmt.Errorf("directx: external resource must be TEXTURE2D, got dimension %d", resDesc.Dimension)
+		return none, fmt.Errorf("directx: external resource must be TEXTURE2D, got dimension %d", resDesc.Dimension)
 	}
 	if resDesc.Width == 0 || resDesc.Height == 0 || resDesc.Width > maxSize || uint64(resDesc.Height) > maxSize {
-		return nil, 0, 0, fmt.Errorf("directx: external texture dimensions %dx%d out of range [1, %d]", resDesc.Width, resDesc.Height, maxSize)
+		return none, fmt.Errorf("directx: external texture dimensions %dx%d out of range [1, %d]", resDesc.Width, resDesc.Height, maxSize)
 	}
 	if resDesc.DepthOrArraySize != 1 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture DepthOrArraySize must be 1, got %d", resDesc.DepthOrArraySize)
+		return none, fmt.Errorf("directx: external texture DepthOrArraySize must be 1, got %d", resDesc.DepthOrArraySize)
 	}
 	if resDesc.SampleDesc.Count != 1 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture must be single-sampled, got SampleDesc.Count=%d", resDesc.SampleDesc.Count)
+		return none, fmt.Errorf("directx: external texture must be single-sampled, got SampleDesc.Count=%d", resDesc.SampleDesc.Count)
 	}
 	if resDesc.MipLevels < 1 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture MipLevels must be >= 1, got %d", resDesc.MipLevels)
+		return none, fmt.Errorf("directx: external texture MipLevels must be >= 1, got %d", resDesc.MipLevels)
 	}
 	if resDesc.Flags&_D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE != 0 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture has D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: %w", errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: external texture has D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE: %w", errors.ErrUnsupported)
 	}
 
-	var swapRB, opaque bool
+	var nv12, swapRB, opaque bool
 	switch resDesc.Format {
 	case _DXGI_FORMAT_B8G8R8A8_UNORM:
 		swapRB = true
@@ -2458,15 +2487,24 @@ func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 		opaque = true
 	case _DXGI_FORMAT_R8G8B8A8_UNORM:
 		opaque = desc.Opaque
+	case _DXGI_FORMAT_NV12:
+		// NV12 has no alpha: Opaque says nothing of it, and is ignored.
+		if !g.supportsNV12 {
+			return none, fmt.Errorf("directx: the device cannot sample DXGI_FORMAT_NV12 textures: %w", errors.ErrUnsupported)
+		}
+		if resDesc.Width < 2 || resDesc.Height < 2 || resDesc.Width%2 != 0 || resDesc.Height%2 != 0 {
+			return none, fmt.Errorf("directx: external NV12 texture dimensions %dx%d must be even and at least 2x2", resDesc.Width, resDesc.Height)
+		}
+		nv12 = true
 	default:
-		return nil, 0, 0, fmt.Errorf("directx: unsupported external texture DXGI_FORMAT %d: %w", resDesc.Format, errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: unsupported external texture DXGI_FORMAT %d: %w", resDesc.Format, errors.ErrUnsupported)
 	}
 
 	var waitFence *_ID3D12Fence
 	if desc.Fence != 0 {
 		rawFence, err := g.device.OpenSharedHandle(windows.Handle(desc.Fence), &_IID_ID3D12Fence)
 		if err != nil {
-			return nil, 0, 0, err
+			return none, err
 		}
 		waitFence = (*_ID3D12Fence)(rawFence)
 		defer func() {
@@ -2476,12 +2514,10 @@ func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 		}()
 	}
 
-	g.nextExtViewID++
-	viewID := g.nextExtViewID
-
 	rec := &extRecord12{
 		resource:       res,
 		state:          _D3D12_RESOURCE_STATE_COMMON,
+		planeRefs:      1,
 		waitFence:      waitFence,
 		waitFenceValue: desc.FenceValue,
 		waitPending:    waitFence != nil,
@@ -2491,23 +2527,70 @@ func (g *graphics12) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 		g.liveExternal = make(map[*extRecord12]struct{})
 	}
 	g.liveExternal[rec] = struct{}{}
+	ok = true
 
-	img := &image12{
+	if !nv12 {
+		g.nextExtViewID++
+		img := &image12{
+			graphics:   g,
+			width:      int(resDesc.Width),
+			height:     int(resDesc.Height),
+			format:     graphicsdriver.PixelFormatRGBA8,
+			external:   true,
+			dxgiFormat: resDesc.Format,
+			opaque:     opaque,
+			swapRB:     swapRB,
+			extViewID:  g.nextExtViewID,
+			texture:    res,
+			resState:   _D3D12_RESOURCE_STATE_COMMON,
+			ext:        rec,
+		}
+		return graphicsdriver.ExternalImageResult{Image: img, Width: img.width, Height: img.height}, nil
+	}
+
+	// The planes of an NV12 resource are its plane slices: 0 is Y, viewed as R8_UNORM, and 1 the
+	// chroma, viewed as R8G8_UNORM. Each is a view of its own, with a view ID of its own.
+	rec.planeRefs = 2
+	g.nextExtViewID++
+	yImg := &image12{
 		graphics:   g,
 		width:      int(resDesc.Width),
 		height:     int(resDesc.Height),
 		format:     graphicsdriver.PixelFormatRGBA8,
 		external:   true,
-		dxgiFormat: resDesc.Format,
-		opaque:     opaque,
-		swapRB:     swapRB,
-		extViewID:  viewID,
+		nv12Plane:  true,
+		planeSlice: 0,
+		dxgiFormat: _DXGI_FORMAT_R8_UNORM,
+		extViewID:  g.nextExtViewID,
 		texture:    res,
 		resState:   _D3D12_RESOURCE_STATE_COMMON,
 		ext:        rec,
 	}
-	ok = true
-	return img, img.width, img.height, nil
+	g.nextExtViewID++
+	uvImg := &image12{
+		graphics:   g,
+		width:      int(resDesc.Width / 2),
+		height:     int(resDesc.Height / 2),
+		format:     graphicsdriver.PixelFormatRGBA8,
+		external:   true,
+		nv12Plane:  true,
+		planeSlice: 1,
+		dxgiFormat: _DXGI_FORMAT_R8G8_UNORM,
+		extViewID:  g.nextExtViewID,
+		texture:    res,
+		resState:   _D3D12_RESOURCE_STATE_COMMON,
+		ext:        rec,
+	}
+	// A texture says nothing of its color matrix or range: the zero values leave them to the
+	// caller's, and to the defaults.
+	return graphicsdriver.ExternalImageResult{
+		Image:    yImg,
+		UVImage:  uvImg,
+		Width:    yImg.width,
+		Height:   yImg.height,
+		UVWidth:  uvImg.width,
+		UVHeight: uvImg.height,
+	}, nil
 }
 
 func (g *graphics12) recordExternalUse(img *image12) {
@@ -2562,6 +2645,9 @@ func (g *graphics12) invalidateExtResourceSRV(res *_ID3D12Resource) {
 	}
 }
 
+// disposeExternalImage disposes img, an external image or one plane of an NV12 one. The record
+// is retired, and its callback called later, only with the last of its images: the other plane
+// of an NV12 texture might still be drawn, and the record tracks the state of both.
 func (g *graphics12) disposeExternalImage(img *image12) {
 	rec := img.ext
 	if rec == nil {
@@ -2569,6 +2655,11 @@ func (g *graphics12) disposeExternalImage(img *image12) {
 	}
 	img.ext = nil
 	img.texture = nil
+
+	rec.planeRefs--
+	if rec.planeRefs > 0 {
+		return
+	}
 
 	delete(g.liveExternal, rec)
 

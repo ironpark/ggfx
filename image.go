@@ -458,6 +458,16 @@ func NewImageFromImageWithOptions(source image.Image, options *NewImageFromImage
 			geoM.Translate(float64(b.Min.X), float64(b.Min.Y))
 		}
 		if options.Format == PixelFormatAlpha && source.Format() != PixelFormatAlpha {
+			if !source.isDisposed() && source.image.IsNV12() {
+				// NV12 images carry no alpha channel (always opaque 1.0); validate source
+				// geometry (e.g. stale sub-image) and fill the alpha destination opaque directly
+				// rather than routing through DrawRectShader, which rejects NV12 sources.
+				_, _ = source.geometry()
+				if !source.Bounds().Empty() {
+					i.Fill(color.Alpha{A: 0xff})
+				}
+				return i
+			}
 			// A draw into an alpha image keeps red: draw the source's alpha as (a, a, a, a).
 			size := source.Bounds().Size()
 			op := &DrawRectShaderOptions{GeoM: geoM, Blend: BlendCopy}

@@ -23,10 +23,13 @@ import (
 // IOSurfaceInfo describes the active macOS Metal driver's external IOSurface import
 // capabilities.
 type IOSurfaceInfo struct {
-	Available           bool
-	PixelFormats        []uint32 // OSType pixel formats, e.g. 'BGRA' (0x42475241), 'RGBA' (0x52474241)
-	SupportsOpaque      bool     // MTLTextureSwizzle available for Opaque: true
-	SupportsSharedEvent bool     // false in v1 (reserved for follow-up)
+	Available bool
+	// PixelFormats are the OSType pixel formats that can be imported: 'BGRA' (0x42475241) and
+	// 'RGBA' (0x52474241), and where the driver imports NV12, '420v' (0x34323076) and '420f'
+	// (0x34323066) (see [ggfx.IOSurfaceDesc]). An import of a format not listed fails.
+	PixelFormats        []uint32
+	SupportsOpaque      bool // MTLTextureSwizzle available for Opaque: true
+	SupportsSharedEvent bool // false in v1 (reserved for follow-up)
 	MaxImageSize        int
 }
 
@@ -51,13 +54,16 @@ func QueryIOSurfaceInfo() IOSurfaceInfo {
 // D3DExternalInfo describes the active Windows Direct3D driver's external shared
 // texture import capabilities.
 type D3DExternalInfo struct {
-	Available             bool
-	D3DVersion            int      // 11 or 12
-	AdapterLUIDLow        uint32   // Win32 LUID.LowPart
-	AdapterLUIDHigh       int32    // Win32 LUID.HighPart
-	DXGIFormats           []uint32 // DXGI_FORMAT values, e.g. 87 (BGRA8), 88 (BGRX8), 28 (RGBA8)
-	SupportsFence         bool     // shared ID3D11Fence / ID3D12Fence NT handle wait supported
-	SupportsOpaqueSwizzle bool     // true on D3D12, false on D3D11
+	Available       bool
+	D3DVersion      int    // 11 or 12
+	AdapterLUIDLow  uint32 // Win32 LUID.LowPart
+	AdapterLUIDHigh int32  // Win32 LUID.HighPart
+	// DXGIFormats are the DXGI_FORMAT values that can be imported: 87 (BGRA8), 88 (BGRX8) and 28
+	// (RGBA8), and where the driver and the device import NV12, 103 (DXGI_FORMAT_NV12) (see
+	// [ggfx.D3DSharedTextureDesc]). An import of a format not listed fails.
+	DXGIFormats           []uint32
+	SupportsFence         bool // shared ID3D11Fence / ID3D12Fence NT handle wait supported
+	SupportsOpaqueSwizzle bool // true on D3D12, false on D3D11
 	MaxImageSize          int
 }
 

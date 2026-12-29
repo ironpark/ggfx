@@ -21,6 +21,7 @@ import (
 	"image"
 	"math"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -117,6 +118,20 @@ func TestLibraryOptionalPhase4And5Symbols(t *testing.T) {
 	if lib.fnSurfaceDCompDevice == 0 || lib.fnSurfaceDCompCommit == 0 ||
 		lib.fnVulkanDRMInfo == 0 || lib.fnImageImportDMABuf == 0 || lib.fnImageRetirePoll == 0 {
 		t.Fatal("expected all Phase 4 & 5 optional symbols to resolve")
+	}
+	if lib.fnVulkanDRMNV12Info == 0 || lib.fnImageImportDMABufNV12 == 0 {
+		t.Fatal("expected the NV12 DMA-BUF symbols to resolve")
+	}
+
+	// The NV12 modifier query resolves by itself, as ggfx_vulkan_drm_info does, and the NV12
+	// import with the single-plane import alone.
+	if libNoDMABuf.fnVulkanDRMNV12Info == 0 || libNoDMABuf.fnImageImportDMABufNV12 != 0 {
+		t.Fatalf("missing ggfx_image_import_dmabuf: NV12 info %#x and import %#x, want the info alone",
+			libNoDMABuf.fnVulkanDRMNV12Info, libNoDMABuf.fnImageImportDMABufNV12)
+	}
+	if libNoRetire.fnVulkanDRMNV12Info == 0 || libNoRetire.fnImageImportDMABufNV12 != 0 {
+		t.Fatalf("missing ggfx_image_retire_poll: NV12 info %#x and import %#x, want the info alone",
+			libNoRetire.fnVulkanDRMNV12Info, libNoRetire.fnImageImportDMABufNV12)
 	}
 }
 
@@ -307,6 +322,286 @@ func TestVulkanDRMInfoQuery(t *testing.T) {
 	}
 }
 
+// NV12 has a query of its own, which a v0.20 driver lacks and a backend may not answer. It adds
+// the format where the driver can import it, and never makes QueryVulkanDRMInfo fail.
+func TestVulkanDRMNV12InfoQuery(t *testing.T) {
+	const (
+		argb = graphicsdriver.DRMFormatARGB8888
+		xrgb = graphicsdriver.DRMFormatXRGB8888
+		nv12 = graphicsdriver.DRMFormatNV12
+		tile = uint64(0x0100000000000002)
+	)
+	rgbMods := []VulkanDRMModifier{{FourCC: argb, Modifier: 0}, {FourCC: argb, Modifier: tile}, {FourCC: xrgb, Modifier: 0}}
+	rgbFormats := []uint32{argb, xrgb}
+
+	type nv12Call struct {
+		status int32
+		total  uint32   // *out_count on StatusOK
+		mods   []uint64 // written to out_mods, as many as fit
+	}
+	for _, c := range []struct {
+		name       string
+		noInfo     bool // the driver has no ggfx_vulkan_drm_nv12_info
+		noImport   bool // the driver has no ggfx_image_import_dmabuf_nv12
+		legacy     []VulkanDRMModifier
+		calls      []nv12Call // the answers of the NV12 query, the last one repeated
+		wantCalls  int
+		wantNV12   []uint64 // nil if NV12 is left out
+		wantLegacy []uint32
+	}{
+		{name: "v0.20 library", noInfo: true, noImport: true, legacy: rgbMods, wantLegacy: rgbFormats},
+		{name: "info without import", noImport: true, legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 2, []uint64{0, tile}}}, wantLegacy: rgbFormats},
+		{name: "import without info", noInfo: true, legacy: rgbMods, wantLegacy: rgbFormats},
+		{name: "modifiers", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 2, []uint64{0, tile}}}, wantCalls: 2, wantNV12: []uint64{0, tile}, wantLegacy: rgbFormats},
+		{name: "one modifier", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 1, []uint64{tile}}}, wantCalls: 2, wantNV12: []uint64{tile}, wantLegacy: rgbFormats},
+		{name: "unsupported", legacy: rgbMods,
+			calls: []nv12Call{{status: StatusErrUnsupported}}, wantCalls: 1, wantLegacy: rgbFormats},
+		{name: "no modifier", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 0, nil}}, wantCalls: 1, wantLegacy: rgbFormats},
+		{name: "other error", legacy: rgbMods,
+			calls: []nv12Call{{status: StatusErrInternal}}, wantCalls: 1, wantLegacy: rgbFormats},
+		{name: "error of the second call", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 2, nil}, {status: StatusErrOutOfMemory}}, wantCalls: 2, wantLegacy: rgbFormats},
+		{name: "unsupported at the second call", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 2, nil}, {status: StatusErrUnsupported}}, wantCalls: 2, wantLegacy: rgbFormats},
+		{name: "none left at the second call", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 2, nil}, {StatusOK, 0, nil}}, wantCalls: 2, wantLegacy: rgbFormats},
+		{name: "fewer at the second call", legacy: rgbMods,
+			calls: []nv12Call{{StatusOK, 3, nil}, {StatusOK, 1, []uint64{tile}}}, wantCalls: 2, wantNV12: []uint64{tile}, wantLegacy: rgbFormats},
+		// The list grew between the two calls: the buffer is grown and filled again.
+		{name: "more at the second call", legacy: rgbMods,
+			calls:     []nv12Call{{StatusOK, 1, nil}, {StatusOK, 3, []uint64{7}}, {StatusOK, 3, []uint64{0, tile, 9}}},
+			wantCalls: 3, wantNV12: []uint64{0, tile, 9}, wantLegacy: rgbFormats},
+		// A count that never settles is given up on.
+		{name: "ever more", legacy: rgbMods,
+			calls:     []nv12Call{{StatusOK, 1, nil}, {StatusOK, 2, nil}, {StatusOK, 3, nil}, {StatusOK, 4, nil}, {StatusOK, 5, nil}},
+			wantCalls: 5, wantLegacy: rgbFormats},
+		{name: "NV12 alone", legacy: nil,
+			calls: []nv12Call{{StatusOK, 1, []uint64{0}}}, wantCalls: 2, wantNV12: []uint64{0}},
+		{name: "nothing at all", legacy: nil,
+			calls: []nv12Call{{StatusOK, 0, nil}}, wantCalls: 1},
+		// ggfx_vulkan_drm_info lists no NV12. If it did, that would not be NV12 to import.
+		{name: "listed by the old query of a v0.20 library", noInfo: true, noImport: true,
+			legacy: append([]VulkanDRMModifier{{FourCC: nv12, Modifier: 5}}, rgbMods...), wantLegacy: rgbFormats},
+		{name: "listed by the old query and unsupported",
+			legacy: append(slices.Clone(rgbMods), VulkanDRMModifier{FourCC: nv12, Modifier: 5}),
+			calls:  []nv12Call{{status: StatusErrUnsupported}}, wantCalls: 1, wantLegacy: rgbFormats},
+		{name: "listed by both queries",
+			legacy: append(slices.Clone(rgbMods), VulkanDRMModifier{FourCC: nv12, Modifier: 5}),
+			calls:  []nv12Call{{StatusOK, 2, []uint64{0, tile}}}, wantCalls: 2, wantNV12: []uint64{0, tile}, wantLegacy: rgbFormats},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var nv12Calls int
+			var nilBufferWithCap, firstHadBuffer, countWasSet bool
+			lib := &library{
+				fnVulkanDRMInfo: purego.NewCallback(func(dev uintptr, info *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uintptr, errBuf *byte, errCap uintptr) uintptr {
+					info.Available = 1
+					info.ModifierCount = uint32(len(c.legacy))
+					if outMods != nil && modCap > 0 {
+						copy(unsafe.Slice(outMods, modCap), c.legacy)
+					}
+					return uintptr(StatusOK)
+				}),
+			}
+			if !c.noInfo {
+				lib.fnVulkanDRMNV12Info = purego.NewCallback(func(dev uintptr, outMods *uint64, modCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
+					call := c.calls[min(nv12Calls, len(c.calls)-1)]
+					nv12Calls++
+					if nv12Calls == 1 && (outMods != nil || modCap != 0) {
+						firstHadBuffer = true
+					}
+					if outMods == nil && modCap != 0 {
+						nilBufferWithCap = true
+					}
+					if *outCount != 0 {
+						countWasSet = true
+					}
+					if call.status != StatusOK {
+						writeNativeErrBuf(errBuf, errCap, "no NV12 modifiers")
+						return uintptr(call.status)
+					}
+					if outMods != nil && modCap > 0 {
+						copy(unsafe.Slice(outMods, modCap), call.mods)
+					}
+					*outCount = call.total
+					return uintptr(StatusOK)
+				})
+			}
+			if !c.noImport {
+				lib.fnImageImportDMABufNV12 = 0x1
+			}
+
+			g := &Graphics{lib: lib, dev: 0xBB}
+			got := g.QueryVulkanDRMInfo()
+			if !got.Available {
+				t.Fatalf("QueryVulkanDRMInfo() = %+v, want Available", got)
+			}
+			if nv12Calls != c.wantCalls {
+				t.Errorf("%d calls of the NV12 query, want %d", nv12Calls, c.wantCalls)
+			}
+			if firstHadBuffer || nilBufferWithCap || countWasSet {
+				t.Errorf("NV12 query: first call with a buffer %v, nil buffer with a capacity %v, count not zeroed %v",
+					firstHadBuffer, nilBufferWithCap, countWasSet)
+			}
+
+			wantFormats := slices.Clone(c.wantLegacy)
+			if c.wantNV12 != nil {
+				wantFormats = append(wantFormats, nv12)
+			}
+			if !slices.Equal(got.Formats, wantFormats) {
+				t.Errorf("Formats = %#x, want %#x", got.Formats, wantFormats)
+			}
+			mods, listed := got.Modifiers[nv12]
+			if listed != (c.wantNV12 != nil) || !slices.Equal(mods, c.wantNV12) {
+				t.Errorf("Modifiers[NV12] = %#x (listed %v), want %#x", mods, listed, c.wantNV12)
+			}
+			if len(got.Modifiers) != len(wantFormats) {
+				t.Errorf("Modifiers has %d formats, want the %d of Formats", len(got.Modifiers), len(wantFormats))
+			}
+			if len(c.wantLegacy) > 0 {
+				if !slices.Equal(got.Modifiers[argb], []uint64{0, tile}) || !slices.Equal(got.Modifiers[xrgb], []uint64{0}) {
+					t.Errorf("RGB modifiers = %#x and %#x", got.Modifiers[argb], got.Modifiers[xrgb])
+				}
+			}
+		})
+	}
+
+	// Legacy RGBA unavailable (Available=0) does not suppress independent NV12 discovery;
+	// render node fields from the successful legacy query are preserved.
+	t.Run("legacy unavailable with NV12 split linear", func(t *testing.T) {
+		var nv12Calls int
+		g := &Graphics{dev: 0xBB, lib: &library{
+			fnVulkanDRMInfo: purego.NewCallback(func(dev uintptr, info *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uintptr, errBuf *byte, errCap uintptr) uintptr {
+				info.Available = 0
+				info.HasRender = 1
+				info.RenderMajor = drmMajor
+				info.RenderMinor = 128
+				return uintptr(StatusOK)
+			}),
+			fnVulkanDRMNV12Info: purego.NewCallback(func(dev uintptr, outMods *uint64, modCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
+				nv12Calls++
+				if outMods != nil && modCap > 0 {
+					*outMods = 0
+				}
+				*outCount = 1
+				return uintptr(StatusOK)
+			}),
+			fnImageImportDMABufNV12: 0x1,
+		}}
+		got := g.QueryVulkanDRMInfo()
+		if !got.Available || nv12Calls != 2 {
+			t.Fatalf("QueryVulkanDRMInfo() = %+v after %d NV12 queries, want Available with 2 NV12 queries", got, nv12Calls)
+		}
+		if got.RenderMajor != drmMajor || got.RenderMinor != 128 || got.RenderNode == "" {
+			t.Errorf("render node fields lost: major=%d minor=%d node=%q", got.RenderMajor, got.RenderMinor, got.RenderNode)
+		}
+		if !slices.Equal(got.Formats, []uint32{nv12}) || !slices.Equal(got.Modifiers[nv12], []uint64{0}) {
+			t.Errorf("Formats=%#x Modifiers=%#v, want NV12=[0]", got.Formats, got.Modifiers)
+		}
+	})
+
+	t.Run("unavailable when both legacy and NV12 are empty", func(t *testing.T) {
+		var nv12Calls int
+		g := &Graphics{dev: 0xBB, lib: &library{
+			fnVulkanDRMInfo: purego.NewCallback(func(dev uintptr, info *VulkanDRMInfo, outMods *VulkanDRMModifier, modCap uintptr, errBuf *byte, errCap uintptr) uintptr {
+				info.Available = 0
+				return uintptr(StatusOK)
+			}),
+			fnVulkanDRMNV12Info: purego.NewCallback(func(dev uintptr, outMods *uint64, modCap uintptr, outCount *uint32, errBuf *byte, errCap uintptr) uintptr {
+				nv12Calls++
+				*outCount = 0
+				return uintptr(StatusOK)
+			}),
+			fnImageImportDMABufNV12: 0x1,
+		}}
+		if got := g.QueryVulkanDRMInfo(); got.Available || len(got.Formats) != 0 || nv12Calls != 1 {
+			t.Fatalf("QueryVulkanDRMInfo() = %+v after %d NV12 queries, want unavailable after 1 query", got, nv12Calls)
+		}
+	})
+}
+
+// A DMA-BUF says its format, so the driver knows an NV12 buffer before it asks.
+func TestExternalDMABufNV12Import(t *testing.T) {
+	kind := nv12Kinds[2]
+	nv12Desc := graphicsdriver.DMABufDesc{
+		Width: 320, Height: 240, FourCC: graphicsdriver.DRMFormatNV12, SyncFileFD: -1,
+		Planes: []graphicsdriver.DMABufPlane{{FD: 11, Stride: 320}, {FD: 11, Stride: 320, Offset: 320 * 240}},
+	}
+
+	// A v0.20 driver has no import for it, and is not asked.
+	t.Run("v0.20 library", func(t *testing.T) {
+		g, d := newNV12Fixture(t, kind, true)
+		res, err := g.NewExternalDMABufImage(nv12Desc, func() { t.Error("onRelease of a failed import called") })
+		if !errors.Is(err, ErrUnsupported) || !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("err = %v, want ErrUnsupported", err)
+		}
+		if res != (graphicsdriver.ExternalImageResult{}) || d.calls != 0 || d.legacyCalls != 0 {
+			t.Fatalf("result %+v after %d _nv12 and %d single-plane calls, want nothing and none", res, d.calls, d.legacyCalls)
+		}
+		if st := g.externalState(); !st.equal(externalState{}) || g.imageIDs.next != 0 {
+			t.Fatalf("state = %+v with %d IDs taken, want nothing", st, g.imageIDs.next)
+		}
+		// An invalid NV12 buffer is an invalid argument all the same.
+		odd := nv12Desc
+		odd.Width = 321
+		if _, err := g.NewExternalDMABufImage(odd, nil); !errors.Is(err, ErrInvalidArgument) {
+			t.Fatalf("err of an odd width = %v, want ErrInvalidArgument", err)
+		}
+	})
+
+	t.Run("NV12", func(t *testing.T) {
+		g, d := newNV12Fixture(t, kind, false)
+		d.out = ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120}
+		res, err := g.NewExternalDMABufImage(nv12Desc, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.fourCC != graphicsdriver.DRMFormatNV12 || d.calls != 1 || d.legacyCalls != 0 {
+			t.Fatalf("format %#x after %d _nv12 and %d single-plane calls", d.fourCC, d.calls, d.legacyCalls)
+		}
+		want := graphicsdriver.ExternalImageResult{Image: res.Image, UVImage: res.UVImage, Width: 320, Height: 240, UVWidth: 160, UVHeight: 120}
+		if res != want {
+			t.Fatalf("result = %+v, want %+v", res, want)
+		}
+		checkExternalPlane(t, "Image", res.Image, d.yID, 320, 240)
+		checkExternalPlane(t, "UVImage", res.UVImage, d.uvID, 160, 120)
+		res.Dispose()
+	})
+
+	// The single-plane import takes no NV12, so "unsupported" is the answer as it is.
+	t.Run("unsupported", func(t *testing.T) {
+		g, d := newNV12Fixture(t, kind, false)
+		d.status, d.errMsg = StatusErrUnsupported, "no NV12 modifier"
+		_, err := g.NewExternalDMABufImage(nv12Desc, func() { t.Error("onRelease of a failed import called") })
+		if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "no NV12 modifier") {
+			t.Fatalf("err = %v, want the ErrUnsupported of the driver", err)
+		}
+		if d.calls != 1 || d.legacyCalls != 0 {
+			t.Fatalf("%d _nv12 and %d single-plane calls, want 1 and 0", d.calls, d.legacyCalls)
+		}
+		if st := g.externalState(); !st.equal(externalState{}) || !slices.Equal(g.imageIDs.free, []uint32{d.uvID, d.yID}) {
+			t.Fatalf("state = %+v, free IDs %v, want nothing kept", st, g.imageIDs.free)
+		}
+	})
+
+	// The size of an image of one plane is the one the driver gives too, where it gives one.
+	t.Run("single plane", func(t *testing.T) {
+		g, d := newNV12Fixture(t, kind, false)
+		d.out = ExternalNV12Out{Width: 320, Height: 240}
+		res, err := g.NewExternalDMABufImage(nv12TestDMABufDesc, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if d.fourCC != graphicsdriver.DRMFormatARGB8888 || res.UVImage != nil || res.Width != 320 || res.Height != 240 {
+			t.Fatalf("format %#x, result %+v", d.fourCC, res)
+		}
+		res.Dispose()
+	})
+}
+
 func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	var (
 		failImport    bool
@@ -371,7 +666,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	// Failed import must not invoke onRelease and must recycle the allocated image ID.
 	failImport = true
 	failedReleaseCalled := false
-	if _, err := g.NewExternalDMABufImage(desc, func() { failedReleaseCalled = true }); err == nil {
+	if _, err := importDMABuf(g, desc, func() { failedReleaseCalled = true }); err == nil {
 		t.Fatal("expected import failure")
 	}
 	if failedReleaseCalled {
@@ -381,7 +676,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 
 	// Successful import marshals descriptor accurately and reuses recycled image ID 1.
 	var released []string
-	img1, err := g.NewExternalDMABufImage(desc, func() {
+	img1, err := importDMABuf(g, desc, func() {
 		// Verify lock-free callback execution by querying DRM info / acquiring no deadlock.
 		_ = g.QueryVulkanDRMInfo()
 		released = append(released, "img1")
@@ -391,6 +686,9 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	}
 	if lastImageID != 1 {
 		t.Fatalf("img1 imageID = %d, want recycled 1", lastImageID)
+	}
+	if zi := img1.(*Image); zi.width != 320 || zi.height != 240 || !zi.external {
+		t.Fatalf("img1 = %+v, want an external image of the 320x240 of desc", zi)
 	}
 	if lastDesc.StructSize != uint32(unsafe.Sizeof(DMABufDesc{})) ||
 		lastDesc.Width != 320 || lastDesc.Height != 240 ||
@@ -424,7 +722,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	}
 
 	// Second external image stays un-retired until Close().
-	img2, err := g.NewExternalDMABufImage(desc, func() {
+	img2, err := importDMABuf(g, desc, func() {
 		released = append(released, "img2")
 	})
 	if err != nil {
@@ -504,7 +802,7 @@ func TestPollExternalReleasesSubmitsRequeuedDisposals(t *testing.T) {
 	defer func() { _ = g.Close() }()
 
 	released := 0
-	img, err := g.NewExternalDMABufImage(graphicsdriver.DMABufDesc{
+	img, err := importDMABuf(g, graphicsdriver.DMABufDesc{
 		Width: 16, Height: 16, FourCC: graphicsdriver.DRMFormatARGB8888,
 		Planes: []graphicsdriver.DMABufPlane{{FD: 11, Stride: 64}},
 	}, func() { released++ })

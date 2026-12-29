@@ -25,19 +25,37 @@ import (
 const (
 	IOSurfacePixelFormatBGRA uint32 = 0x42475241 // 'BGRA'
 	IOSurfacePixelFormatRGBA uint32 = 0x52474241 // 'RGBA'
+
+	// The bi-planar 8-bit 4:2:0 formats, NV12: a plane of Y and a plane of interleaved Cb, Cr at
+	// half the size. The format tells the range of the samples.
+	IOSurfacePixelFormatNV12Limited uint32 = 0x34323076 // '420v' (video range)
+	IOSurfacePixelFormatNV12Full    uint32 = 0x34323066 // '420f' (full range)
 )
 
 // Supported Windows DXGI_FORMAT values for external Direct3D shared texture import.
 const (
-	DXGIFormatR8G8B8A8UNorm uint32 = 28 // DXGI_FORMAT_R8G8B8A8_UNORM
-	DXGIFormatB8G8R8A8UNorm uint32 = 87 // DXGI_FORMAT_B8G8R8A8_UNORM
-	DXGIFormatB8G8R8X8UNorm uint32 = 88 // DXGI_FORMAT_B8G8R8X8_UNORM
+	DXGIFormatR8G8B8A8UNorm uint32 = 28  // DXGI_FORMAT_R8G8B8A8_UNORM
+	DXGIFormatB8G8R8A8UNorm uint32 = 87  // DXGI_FORMAT_B8G8R8A8_UNORM
+	DXGIFormatB8G8R8X8UNorm uint32 = 88  // DXGI_FORMAT_B8G8R8X8_UNORM
+	DXGIFormatNV12          uint32 = 103 // DXGI_FORMAT_NV12
+)
+
+// The DXGI_FORMAT values the planes of a DXGI_FORMAT_NV12 texture are viewed with. They are not
+// formats of a texture to import.
+const (
+	DXGIFormatR8UNorm   uint32 = 61 // DXGI_FORMAT_R8_UNORM (plane 0: Y)
+	DXGIFormatR8G8UNorm uint32 = 49 // DXGI_FORMAT_R8G8_UNORM (plane 1: Cb, Cr)
 )
 
 // IOSurfaceDesc describes a macOS IOSurface to import into a Metal graphics driver.
 type IOSurfaceDesc struct {
 	Surface uintptr
 	Opaque  bool
+
+	// YUVMatrix and YUVRange are how an NV12 surface is converted to RGB. Any other surface
+	// ignores them, but they must be valid.
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
 }
 
 // IOSurfaceInfo reports the active Metal driver's external IOSurface import capabilities.
@@ -56,6 +74,49 @@ type D3DSharedTextureDesc struct {
 	Fence      uintptr
 	FenceValue uint64
 	Opaque     bool
+
+	// YUVMatrix and YUVRange are how a DXGI_FORMAT_NV12 texture is converted to RGB. Any other
+	// texture ignores them, but they must be valid.
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
+}
+
+// ExternalImageResult is what the import of an external image gives.
+//
+// An image of one plane has Image alone, Width x Height pixels of premultiplied RGBA8 as far as
+// sampling goes, and the other members zero.
+//
+// An NV12 image has two: Image is the Y plane, Width x Height texels whose red channel is Y, and
+// UVImage the chroma plane, UVWidth x UVHeight texels whose red and green channels are Cb and
+// Cr, with UVWidth == (Width+1)/2 and UVHeight == (Height+1)/2. The two are views of one backing
+// the driver counts the references of: the backing is released, and the release callback of the
+// import called, once, after both are disposed and the GPU is done with them. Neither is read
+// with ReadPixels, which reports an error. YUVMatrix and YUVRange are what the surface says of
+// itself, or the defaults where it says nothing (see ResolveYUVOptions).
+type ExternalImageResult struct {
+	Image   Image
+	UVImage Image
+
+	Width, Height     int
+	UVWidth, UVHeight int
+
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
+}
+
+// IsNV12 reports whether r is an NV12 image, of two planes.
+func (r ExternalImageResult) IsNV12() bool {
+	return r.UVImage != nil
+}
+
+// Dispose disposes the images of r, if any. It is for a result that is not kept.
+func (r ExternalImageResult) Dispose() {
+	if r.UVImage != nil && r.UVImage != r.Image {
+		r.UVImage.Dispose()
+	}
+	if r.Image != nil {
+		r.Image.Dispose()
+	}
 }
 
 // D3DExternalInfo reports the active DirectX driver's external shared texture import capabilities.
@@ -77,10 +138,10 @@ type IOSurfaceImporter interface {
 	// It is safe to call from any goroutine.
 	QueryIOSurfaceInfo() IOSurfaceInfo
 
-	// NewExternalIOSurfaceImage imports desc and returns the backing image together with the
-	// surface's authoritative pixel dimensions (width, height). Must be called on the render thread.
-	// On error, onRelease is not registered or called.
-	NewExternalIOSurfaceImage(desc IOSurfaceDesc, onRelease func()) (img Image, width, height int, err error)
+	// NewExternalIOSurfaceImage imports desc and returns the backing image, or the two of an NV12
+	// surface, together with the surface's authoritative pixel dimensions. Must be called on the
+	// render thread. On error, onRelease is not registered or called.
+	NewExternalIOSurfaceImage(desc IOSurfaceDesc, onRelease func()) (ExternalImageResult, error)
 }
 
 // D3DTextureImporter is implemented by graphics drivers that can query Windows Direct3D external
@@ -90,16 +151,19 @@ type D3DTextureImporter interface {
 	// It is safe to call from any goroutine.
 	QueryD3DExternalInfo() D3DExternalInfo
 
-	// NewExternalD3DTextureImage imports desc and returns the backing image together with the
-	// texture's authoritative pixel dimensions (width, height). Must be called on the render thread.
-	// On error, onRelease is not registered or called.
-	NewExternalD3DTextureImage(desc D3DSharedTextureDesc, onRelease func()) (img Image, width, height int, err error)
+	// NewExternalD3DTextureImage imports desc and returns the backing image, or the two of an NV12
+	// texture, together with the texture's authoritative pixel dimensions. Must be called on the
+	// render thread. On error, onRelease is not registered or called.
+	NewExternalD3DTextureImage(desc D3DSharedTextureDesc, onRelease func()) (ExternalImageResult, error)
 }
 
-// IsSupportedIOSurfacePixelFormat reports whether format is supported for external IOSurface import.
+// IsSupportedIOSurfacePixelFormat reports whether format is supported for external IOSurface
+// import, by a driver that imports every format ggfx knows of: what a driver imports is what its
+// IOSurfaceInfo lists.
 func IsSupportedIOSurfacePixelFormat(format uint32) bool {
 	switch format {
-	case IOSurfacePixelFormatBGRA, IOSurfacePixelFormatRGBA:
+	case IOSurfacePixelFormatBGRA, IOSurfacePixelFormatRGBA,
+		IOSurfacePixelFormatNV12Limited, IOSurfacePixelFormatNV12Full:
 		return true
 	default:
 		return false
@@ -107,10 +171,11 @@ func IsSupportedIOSurfacePixelFormat(format uint32) bool {
 }
 
 // IsSupportedD3DExternalDXGIFormat reports whether format is supported for external Direct3D shared
-// texture import.
+// texture import, by a driver that imports every format ggfx knows of: what a driver imports is
+// what its D3DExternalInfo lists.
 func IsSupportedD3DExternalDXGIFormat(format uint32) bool {
 	switch format {
-	case DXGIFormatR8G8B8A8UNorm, DXGIFormatB8G8R8A8UNorm, DXGIFormatB8G8R8X8UNorm:
+	case DXGIFormatR8G8B8A8UNorm, DXGIFormatB8G8R8A8UNorm, DXGIFormatB8G8R8X8UNorm, DXGIFormatNV12:
 		return true
 	default:
 		return false
@@ -122,7 +187,7 @@ func ValidateIOSurfaceDesc(desc IOSurfaceDesc) error {
 	if desc.Surface == 0 {
 		return errors.New("graphicsdriver: IOSurface handle must be non-zero")
 	}
-	return nil
+	return ValidateYUVOptions(desc.YUVMatrix, desc.YUVRange)
 }
 
 // ValidateD3DSharedTextureDesc validates a Direct3D shared texture descriptor before handing it
@@ -131,7 +196,7 @@ func ValidateD3DSharedTextureDesc(desc D3DSharedTextureDesc) error {
 	if desc.Handle == 0 {
 		return errors.New("graphicsdriver: D3D shared texture handle must be non-zero")
 	}
-	return nil
+	return ValidateYUVOptions(desc.YUVMatrix, desc.YUVRange)
 }
 
 // ExternalReleaseDispatcher runs external-image release callbacks serially on a dedicated

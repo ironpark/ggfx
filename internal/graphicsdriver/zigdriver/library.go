@@ -163,6 +163,13 @@ type library struct {
 	fnSubmitWouldWait       uintptr
 	fnFinishSyncPresent     uintptr
 
+	// Optional NV12 external image exports, which a v0.20 driver does not have. Each import is
+	// resolved only with the single-plane import beside it, and is tried before it when present.
+	fnImageImportIOSurfaceNV12  uintptr
+	fnImageImportD3DTextureNV12 uintptr
+	fnImageImportDMABufNV12     uintptr
+	fnVulkanDRMNV12Info         uintptr
+
 	// fnSurfaceTrySyncPresent is 0 in a library that cannot tell whether a frame has started.
 	fnSurfaceTrySyncPresent uintptr
 }
@@ -560,6 +567,60 @@ func (l *library) imageImportD3DTexture(dev uintptr, imageID uint32, desc *D3DTe
 	runtime.KeepAlive(desc)
 	runtime.KeepAlive(outWidth)
 	runtime.KeepAlive(outHeight)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+// importNV12 calls one of the three _nv12 imports, which share one contract of eight arguments:
+// fn(dev, y_image_id, uv_image_id, desc, release_token, out, err, cap).
+func (l *library) importNV12(fn, dev uintptr, yID, uvID uint32, desc unsafe.Pointer, releaseToken uint64, out *ExternalNV12Out, errBuf *byte, errCap uintptr) int32 {
+	if fn == 0 {
+		return StatusErrUnsupported
+	}
+	r := call8(fn,
+		dev,
+		uintptr(yID),
+		uintptr(uvID),
+		uintptr(desc),
+		uintptr(releaseToken),
+		uintptr(unsafe.Pointer(out)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(desc)
+	runtime.KeepAlive(out)
+	runtime.KeepAlive(errBuf)
+	return int32(r)
+}
+
+func (l *library) imageImportIOSurfaceNV12(dev uintptr, yID, uvID uint32, desc *IOSurfaceDesc, releaseToken uint64, out *ExternalNV12Out, errBuf *byte, errCap uintptr) int32 {
+	return l.importNV12(l.fnImageImportIOSurfaceNV12, dev, yID, uvID, unsafe.Pointer(desc), releaseToken, out, errBuf, errCap)
+}
+
+func (l *library) imageImportD3DTextureNV12(dev uintptr, yID, uvID uint32, desc *D3DTextureDesc, releaseToken uint64, out *ExternalNV12Out, errBuf *byte, errCap uintptr) int32 {
+	return l.importNV12(l.fnImageImportD3DTextureNV12, dev, yID, uvID, unsafe.Pointer(desc), releaseToken, out, errBuf, errCap)
+}
+
+func (l *library) imageImportDMABufNV12(dev uintptr, yID, uvID uint32, desc *DMABufDesc, releaseToken uint64, out *ExternalNV12Out, errBuf *byte, errCap uintptr) int32 {
+	return l.importNV12(l.fnImageImportDMABufNV12, dev, yID, uvID, unsafe.Pointer(desc), releaseToken, out, errBuf, errCap)
+}
+
+// vulkanDRMNV12Info writes up to modCap of the modifiers the device imports NV12 with to
+// outMods, which may be nil when modCap is 0, and how many there are in all to outCount.
+func (l *library) vulkanDRMNV12Info(dev uintptr, outMods *uint64, modCap uint32, outCount *uint32, errBuf *byte, errCap uintptr) int32 {
+	if l.fnVulkanDRMNV12Info == 0 {
+		return StatusErrUnsupported
+	}
+	r := call6(l.fnVulkanDRMNV12Info,
+		dev,
+		uintptr(unsafe.Pointer(outMods)),
+		uintptr(modCap),
+		uintptr(unsafe.Pointer(outCount)),
+		uintptr(unsafe.Pointer(errBuf)),
+		errCap,
+	)
+	runtime.KeepAlive(outMods)
+	runtime.KeepAlive(outCount)
 	runtime.KeepAlive(errBuf)
 	return int32(r)
 }
@@ -1036,9 +1097,18 @@ func openAndVerifyLibrary(path string) (*library, error) {
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_vulkan_drm_info"); err == nil {
 		lib.fnVulkanDRMInfo = addr
 	}
+	// Optional NV12 modifier query, apart from ggfx_vulkan_drm_info, which lists no NV12.
+	if addr, err := lookupLibrarySymbolFn(h, "ggfx_vulkan_drm_nv12_info"); err == nil {
+		lib.fnVulkanDRMNV12Info = addr
+	}
+	// The _nv12 imports are optional within each bundle below: a v0.20 driver has none of them,
+	// and still loads, imports single-plane images and reports no NV12.
 	if lib.fnImageRetirePoll != 0 {
 		if addr, err := lookupLibrarySymbolFn(h, "ggfx_image_import_dmabuf"); err == nil {
 			lib.fnImageImportDMABuf = addr
+			if nv12, err := lookupLibrarySymbolFn(h, "ggfx_image_import_dmabuf_nv12"); err == nil {
+				lib.fnImageImportDMABufNV12 = nv12
+			}
 		}
 		// Optional macOS Metal IOSurface external image exports (info + import + retire_poll bundle).
 		metalInfo, errMetalInfo := lookupLibrarySymbolFn(h, "ggfx_metal_external_info")
@@ -1046,6 +1116,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 		if errMetalInfo == nil && errMetalImport == nil {
 			lib.fnMetalExternalInfo = metalInfo
 			lib.fnImageImportIOSurface = metalImport
+			if nv12, err := lookupLibrarySymbolFn(h, "ggfx_image_import_iosurface_nv12"); err == nil {
+				lib.fnImageImportIOSurfaceNV12 = nv12
+			}
 		}
 		// Optional Windows DX12 shared texture external image exports (info + import + retire_poll bundle).
 		dx12Info, errDX12Info := lookupLibrarySymbolFn(h, "ggfx_dx12_external_info")
@@ -1053,6 +1126,9 @@ func openAndVerifyLibrary(path string) (*library, error) {
 		if errDX12Info == nil && errDX12Import == nil {
 			lib.fnDX12ExternalInfo = dx12Info
 			lib.fnImageImportD3DTexture = dx12Import
+			if nv12, err := lookupLibrarySymbolFn(h, "ggfx_image_import_d3d_texture_nv12"); err == nil {
+				lib.fnImageImportD3DTextureNV12 = nv12
+			}
 		}
 	}
 	if addr, err := lookupLibrarySymbolFn(h, "ggfx_submit_would_wait"); err == nil {

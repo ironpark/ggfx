@@ -35,6 +35,12 @@ import (
 // Width and height are read from the texture itself. Pixels are interpreted as premultiplied
 // alpha with no color-space conversion.
 //
+// Where [github.com/ironpark/ggfx/host.QueryD3DExternalInfo] lists it, DXGI_FORMAT_NV12 (103) is
+// supported as well: what a video decoder gives. Such a texture is imported without a copy and
+// converted to RGB as it is drawn (see YUVMatrix and YUVRange below). Its width and height are
+// even, and it has no alpha: Opaque is ignored, and the image is opaque. A decoder that outputs
+// into a texture array (ArraySize > 1) must copy the frame to a shared texture of its own first.
+//
 // Note: Windows defaults to Direct3D 11 unless configured for D3D12 or built with -tags ggfxzig.
 // On D3D11, Opaque: true is supported natively for B8G8R8X8_UNORM only; passing Opaque: true for
 // B8G8R8A8_UNORM or R8G8B8A8_UNORM returns errors.ErrUnsupported (check
@@ -52,6 +58,12 @@ type D3DSharedTextureDesc struct {
 	Fence      uintptr // Optional Windows NT HANDLE for shared ID3D12Fence/ID3D11Fence (0 = ready)
 	FenceValue uint64
 	Opaque     bool // sample alpha as 1.0 and read back alpha as 0xFF (B8G8R8X8 is always opaque)
+
+	// YUVMatrix and YUVRange are how a DXGI_FORMAT_NV12 texture is converted to RGB. A texture
+	// tells neither: the zero values are BT.709 and limited range. A texture that is not NV12
+	// ignores them, but a value that is none of the constants is an error.
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
 }
 
 // NewExternalD3DTextureImage imports a Windows Direct3D shared 2D texture into an unmanaged,
@@ -67,6 +79,13 @@ type D3DSharedTextureDesc struct {
 // Pixels are interpreted as premultiplied alpha RGBA8 with no color-space conversion; setting
 // desc.Opaque forces sampled alpha to 1.0 and readback alpha to 0xFF without modifying RGB
 // (see [D3DSharedTextureDesc] for the Direct3D 11 SupportsOpaqueSwizzle restriction).
+//
+// A DXGI_FORMAT_NV12 texture gives an image like any other: its Format is [PixelFormatRGBA], and
+// DrawImage, DrawImages, DrawTriangles, SubImage, ReadPixels, At and RGBA64At work on it,
+// converting to opaque RGB with desc.YUVMatrix and desc.YUVRange. It cannot be one of the Images
+// of DrawTrianglesShader or DrawRectShader, which panic: draw it to an RGBA image first. Reading
+// its pixels draws them to a temporary image first, so that a read is slower than one of an RGBA
+// texture, and is not cached.
 //
 // onRelease runs on a goroutine of its own, never on the render thread, one callback at a time
 // and in no particular order. Unless the host runs with SingleThread, it may call ggfx functions
@@ -89,6 +108,8 @@ func NewExternalD3DTextureImage(desc D3DSharedTextureDesc, onRelease func()) (*I
 		Fence:      desc.Fence,
 		FenceValue: desc.FenceValue,
 		Opaque:     desc.Opaque,
+		YUVMatrix:  graphicsdriver.YUVMatrix(desc.YUVMatrix),
+		YUVRange:   graphicsdriver.YUVRange(desc.YUVRange),
 	}
 	if err := graphicsdriver.ValidateD3DSharedTextureDesc(drvDesc); err != nil {
 		return nil, err

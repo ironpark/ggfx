@@ -17,6 +17,8 @@ package render
 import (
 	"cmp"
 	"errors"
+	"fmt"
+	"image"
 	"slices"
 
 	"github.com/ironpark/ggfx/internal/atlas"
@@ -199,7 +201,7 @@ func newExternalImage(
 		return nil, err
 	}
 	w, h := atlasImg.Size()
-	return &Image{
+	img := &Image{
 		img:       atlasImg,
 		width:     w,
 		height:    h,
@@ -208,7 +210,73 @@ func newExternalImage(
 		external:  true,
 		id:        lastImageID.Add(1),
 		lastBlend: graphicsdriver.BlendSourceOver,
-	}, nil
+	}
+	// An NV12 image is one image here as well: the atlas image holds both of its planes. An
+	// image of one plane has none of the below.
+	if atlasImg.IsNV12() {
+		img.nv12 = true
+		img.uvWidth, img.uvHeight = atlasImg.UVSize()
+		img.yuvMatrix, img.yuvRange = atlasImg.YUVMeta()
+	}
+	return img, nil
+}
+
+// IsNV12 reports whether i is an NV12 external image: one whose pixels are in two planes of YCbCr
+// on the GPU, converted to RGB as they are sampled. Its Format is PixelFormatRGBA8 all the same,
+// as it is what a draw from it and a read of it give. An NV12 image is drawn with DrawTriangles
+// and one of the NV12 shaders (see atlas.NV12Shader) alone. It never changes, and is safe to
+// call from any goroutine.
+func (i *Image) IsNV12() bool {
+	return i.nv12
+}
+
+// YUVMeta returns the matrix and the range an NV12 image is converted to RGB with, neither of them
+// a default, and the defaults for any other image.
+func (i *Image) YUVMeta() (graphicsdriver.YUVMatrix, graphicsdriver.YUVRange) {
+	return i.yuvMatrix, i.yuvRange
+}
+
+// UVSize returns the size of the chroma plane of an NV12 image in texels, and 0, 0 for any other
+// image.
+func (i *Image) UVSize() (width, height int) {
+	return i.uvWidth, i.uvHeight
+}
+
+// NV12Uniforms returns the uniform block of the NV12 shaders for a draw from srcRegion of i, an
+// NV12 image (see graphicsdriver.NV12Uniforms). srcRegion is in pixels of i, as the source region
+// of the draw is.
+func (i *Image) NV12Uniforms(srcRegion image.Rectangle) [graphicsdriver.NV12UniformDwordCount]uint32 {
+	return graphicsdriver.NV12Uniforms(i.yuvMatrix, i.yuvRange, srcRegion, i.uvWidth, i.uvHeight)
+}
+
+// readNV12Locked reads region of i, an NV12 image, as premultiplied RGBA8 into pixels: the part
+// of region outside the image reads as transparent black. i's mutex must be held, which keeps i
+// from being deallocated meanwhile. Nothing is cached: the pixels of an external image are not
+// ggfx's to know of.
+func (i *Image) readNV12Locked(pixels []byte, region image.Rectangle) error {
+	if l := 4 * region.Dx() * region.Dy(); len(pixels) != l {
+		panic(fmt.Sprintf("render: len(pixels) was %d but must be %d", len(pixels), l))
+	}
+	inside := region.Intersect(image.Rect(0, 0, i.width, i.height))
+	if inside.Empty() {
+		clear(pixels)
+		return nil
+	}
+	if inside == region {
+		return i.img.ReadPixelsNV12(driver, pixels, region, i.NV12Uniforms(region))
+	}
+
+	clear(pixels)
+	buf := make([]byte, 4*inside.Dx()*inside.Dy())
+	if err := i.img.ReadPixelsNV12(driver, buf, inside, i.NV12Uniforms(inside)); err != nil {
+		return err
+	}
+	rowBytes := 4 * inside.Dx()
+	for y := range inside.Dy() {
+		dst := 4 * ((inside.Min.Y+y-region.Min.Y)*region.Dx() + inside.Min.X - region.Min.X)
+		copy(pixels[dst:dst+rowBytes], buf[y*rowBytes:(y+1)*rowBytes])
+	}
+	return nil
 }
 
 // NewExternalIOSurfaceImage imports a macOS IOSurface into an unmanaged, non-atlased read-only

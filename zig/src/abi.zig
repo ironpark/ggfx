@@ -205,11 +205,37 @@ pub const drm_format_argb8888: u32 = 0x34325241; // 'AR24'
 pub const drm_format_xrgb8888: u32 = 0x34325258; // 'XR24'
 pub const drm_format_abgr8888: u32 = 0x34324241; // 'AB24'
 pub const drm_format_xbgr8888: u32 = 0x34324258; // 'XB24'
+/// 'NV12': an 8-bit Y plane, then an interleaved CbCr plane at half size each way. Only
+/// `ggfx_image_import_dmabuf_nv12` imports it; `ggfx_image_import_dmabuf` rejects it.
+pub const drm_format_nv12: u32 = 0x3231564e;
 
 // macOS IOSurface & Windows D3D shared texture external image constants (optional exports;
 // discovered by symbol; the ABI version is unchanged)
 pub const external_max_formats: u32 = 8;
 pub const external_image_flag_opaque: u32 = 1 << 0;
+
+// NV12 (two-plane YCbCr 4:2:0) external image constants (optional exports as well; discovered
+// by symbol; the ABI version is unchanged).
+
+/// `ExternalNV12Out.yuv_matrix`: the YCbCr-to-RGB matrix the surface's own metadata names;
+/// `yuv_matrix_default` where it names none.
+pub const yuv_matrix_default: u32 = 0;
+pub const yuv_matrix_bt601: u32 = 1;
+pub const yuv_matrix_bt709: u32 = 2;
+pub const yuv_matrix_bt2020: u32 = 3;
+
+/// `ExternalNV12Out.yuv_range`: the sample range the surface's own metadata names;
+/// `yuv_range_default` where it names none.
+pub const yuv_range_default: u32 = 0;
+/// Y in 16..235, Cb and Cr in 16..240.
+pub const yuv_range_limited: u32 = 1;
+/// Y, Cb and Cr in 0..255.
+pub const yuv_range_full: u32 = 2;
+
+/// `MetalExternalInfo` / `DX12ExternalInfo` NV12 flags: the device imports NV12 through the
+/// `_nv12` export. The flags are where a `reserved: u32` was, which older drivers leave 0 and
+/// older callers do not read.
+pub const external_nv12_flag_supported: u32 = 1 << 0;
 
 pub const Rect = extern struct {
     x0: i32,
@@ -699,8 +725,10 @@ pub const MetalExternalInfo = extern struct {
     supports_opaque: u32,
     supports_shared_event: u32,
     format_count: u32,
+    /// OSType pixel formats of single-plane surfaces; never an NV12 one, which the flags tell of.
     formats: [external_max_formats]u32,
-    reserved: u32 = 0,
+    /// `external_nv12_flag_*`. Was `reserved`, always 0.
+    nv12_flags: u32 = 0,
 };
 
 pub const IOSurfaceDesc = extern struct {
@@ -719,8 +747,10 @@ pub const DX12ExternalInfo = extern struct {
     supports_fence: u32,
     supports_opaque_swizzle: u32,
     format_count: u32,
+    /// DXGI_FORMAT values of single-plane formats; never 103 (NV12), which `nv12_flags` tells of.
     formats: [external_max_formats]u32,
-    reserved: u32 = 0,
+    /// `external_nv12_flag_*`. Was `reserved`, always 0.
+    nv12_flags: u32 = 0,
 };
 
 pub const D3DTextureDesc = extern struct {
@@ -729,6 +759,24 @@ pub const D3DTextureDesc = extern struct {
     handle: u64,
     fence: u64 = 0,
     fence_value: u64 = 0,
+};
+
+/// What `ggfx_image_import_iosurface_nv12`, `ggfx_image_import_d3d_texture_nv12` and
+/// `ggfx_image_import_dmabuf_nv12` imported.
+pub const ExternalNV12Out = extern struct {
+    /// Set by the caller to `@sizeOf(ExternalNV12Out)`, exactly.
+    struct_size: u32 = @sizeOf(ExternalNV12Out),
+    /// Luma size, each greater than 0.
+    width: u32 = 0,
+    height: u32 = 0,
+    /// Chroma size, `(width + 1) / 2` by `(height + 1) / 2`; 0 for a single-plane image.
+    uv_width: u32 = 0,
+    uv_height: u32 = 0,
+    /// One of `yuv_matrix_*`; 0 for a single-plane image.
+    yuv_matrix: u32 = 0,
+    /// One of `yuv_range_*`; 0 for a single-plane image.
+    yuv_range: u32 = 0,
+    reserved: u32 = 0,
 };
 
 pub const VerticesHost = extern struct {
@@ -1264,7 +1312,7 @@ comptime {
     checkOffset(MetalExternalInfo, "supports_shared_event", 12);
     checkOffset(MetalExternalInfo, "format_count", 16);
     checkOffset(MetalExternalInfo, "formats", 20);
-    checkOffset(MetalExternalInfo, "reserved", 52);
+    checkOffset(MetalExternalInfo, "nv12_flags", 52);
 
     checkSize(IOSurfaceDesc, 32);
     checkAlign(IOSurfaceDesc, 8);
@@ -1284,7 +1332,7 @@ comptime {
     checkOffset(DX12ExternalInfo, "supports_opaque_swizzle", 20);
     checkOffset(DX12ExternalInfo, "format_count", 24);
     checkOffset(DX12ExternalInfo, "formats", 28);
-    checkOffset(DX12ExternalInfo, "reserved", 60);
+    checkOffset(DX12ExternalInfo, "nv12_flags", 60);
 
     checkSize(D3DTextureDesc, 32);
     checkAlign(D3DTextureDesc, 8);
@@ -1293,12 +1341,27 @@ comptime {
     checkOffset(D3DTextureDesc, "handle", 8);
     checkOffset(D3DTextureDesc, "fence", 16);
     checkOffset(D3DTextureDesc, "fence_value", 24);
+
+    checkSize(ExternalNV12Out, 32);
+    checkAlign(ExternalNV12Out, 4);
+    checkOffset(ExternalNV12Out, "struct_size", 0);
+    checkOffset(ExternalNV12Out, "width", 4);
+    checkOffset(ExternalNV12Out, "height", 8);
+    checkOffset(ExternalNV12Out, "uv_width", 12);
+    checkOffset(ExternalNV12Out, "uv_height", 16);
+    checkOffset(ExternalNV12Out, "yuv_matrix", 20);
+    checkOffset(ExternalNV12Out, "yuv_range", 24);
+    checkOffset(ExternalNV12Out, "reserved", 28);
 }
 
 test "abi version and status constants" {
     try std.testing.expectEqual(@as(u32, 3), driver_abi_version);
     try std.testing.expectEqual(@as(u32, 8), external_max_formats);
     try std.testing.expectEqual(@as(u32, 1), external_image_flag_opaque);
+    // The NV12 additions leave the ABI version and the pixel formats as they were.
+    try std.testing.expectEqual(@as(usize, 2), @typeInfo(PixelFormat).@"enum".field_values.len);
+    try std.testing.expectEqual(@as(u32, 0), @backingInt(PixelFormat.rgba8));
+    try std.testing.expectEqual(@as(u32, 1), @backingInt(PixelFormat.a8));
     try std.testing.expectEqual(@as(i32, 0), @backingInt(Status.ok));
     try std.testing.expectEqual(@as(i32, 13), @backingInt(Status.err_leak_detected));
     try std.testing.expectEqual(@as(u32, 255), @backingInt(Backend.null));
@@ -1318,4 +1381,39 @@ test "abi version and status constants" {
     try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 11, .op_rgb = 0, .op_a = 0 }).isValid());
     try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 5, .op_a = 0 }).isValid());
     try std.testing.expect(!(Blend{ .src_rgb = 1, .src_a = 1, .dst_rgb = 0, .dst_a = 0, .op_rgb = 0, .op_a = 5 }).isValid());
+}
+
+test "NV12 external image constants and ExternalNV12Out layout" {
+    try std.testing.expectEqual(@as(u32, 0), yuv_matrix_default);
+    try std.testing.expectEqual(@as(u32, 1), yuv_matrix_bt601);
+    try std.testing.expectEqual(@as(u32, 2), yuv_matrix_bt709);
+    try std.testing.expectEqual(@as(u32, 3), yuv_matrix_bt2020);
+    try std.testing.expectEqual(@as(u32, 0), yuv_range_default);
+    try std.testing.expectEqual(@as(u32, 1), yuv_range_limited);
+    try std.testing.expectEqual(@as(u32, 2), yuv_range_full);
+    try std.testing.expectEqual(@as(u32, 1), external_nv12_flag_supported);
+
+    // 'NV12' as a little-endian fourcc, and none of the single-plane formats.
+    try std.testing.expectEqual(std.mem.readInt(u32, "NV12", .little), drm_format_nv12);
+    try std.testing.expectEqual(@as(u32, 0x3231564e), drm_format_nv12);
+    for ([_]u32{ drm_format_argb8888, drm_format_xrgb8888, drm_format_abgr8888, drm_format_xbgr8888 }) |single| {
+        try std.testing.expect(single != drm_format_nv12);
+    }
+
+    // A default-initialized out is what a caller passes: its own size, and nothing else.
+    const out: ExternalNV12Out = .{};
+    try std.testing.expectEqual(@as(u32, 32), out.struct_size);
+    for (std.mem.asBytes(&out)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0), b);
+
+    // The flags took the place of the trailing reserved word: the structs are as large as before.
+    try std.testing.expectEqual(@as(usize, 56), @sizeOf(MetalExternalInfo));
+    try std.testing.expectEqual(@as(usize, 52), @offsetOf(MetalExternalInfo, "nv12_flags"));
+    try std.testing.expectEqual(@as(usize, @sizeOf(MetalExternalInfo) - 4), @offsetOf(MetalExternalInfo, "nv12_flags"));
+    try std.testing.expectEqual(@as(usize, 64), @sizeOf(DX12ExternalInfo));
+    try std.testing.expectEqual(@as(usize, 60), @offsetOf(DX12ExternalInfo, "nv12_flags"));
+    try std.testing.expectEqual(@as(usize, @sizeOf(DX12ExternalInfo) - 4), @offsetOf(DX12ExternalInfo, "nv12_flags"));
+    inline for (.{ MetalExternalInfo, DX12ExternalInfo }) |Info| {
+        try std.testing.expect(!@hasField(Info, "reserved"));
+        try std.testing.expectEqual(u32, @FieldType(Info, "nv12_flags"));
+    }
 }

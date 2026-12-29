@@ -211,6 +211,9 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           go test -tags ggfxzig -shuffle=on -v ./internal/graphicsdriver/zigdriver
+          go test -tags ggfxzig -c -o "$RUNNER_TEMP/root_dmabuf.test" .
+          sudo env GGFX_DRIVER_STRICT=1 GGFX_DMABUF_STRICT=1 \
+            "$RUNNER_TEMP/root_dmabuf.test" -test.v -test.run '^TestDMABufNV12'
 
       # With ggfxnoembed the program has no library in it and takes the path linked into it.
       - name: go test (macOS linked Zig driver path)

@@ -30,7 +30,7 @@ func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphic
 	if _, ok := graphicsDriver.(graphicsdriver.DMABufImporter); !ok {
 		return nil, errors.ErrUnsupported
 	}
-	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, error) {
+	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, *graphicscommand.Image, graphicsdriver.YUVMatrix, graphicsdriver.YUVRange, error) {
 		return graphicscommand.NewExternalDMABufImage(graphicsDriver, desc, wrappedRelease)
 	}, onRelease, onDeallocate)
 }

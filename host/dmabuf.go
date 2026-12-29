@@ -27,8 +27,11 @@ type VulkanDRMInfo struct {
 	RenderNode  string // e.g. "/dev/dri/renderD128"
 	RenderMajor int64
 	RenderMinor int64
-	Formats     []uint32
-	Modifiers   map[uint32][]uint64
+	// Formats are the DRM FourCC formats that can be imported, and Modifiers the DRM format
+	// modifiers each can be imported with. DRM_FORMAT_NV12 (0x3231564e) is among them where the
+	// driver and the device import NV12 (see [ggfx.DMABufDesc]).
+	Formats   []uint32
+	Modifiers map[uint32][]uint64
 }
 
 // PollReleases collects external images ([ggfx.NewExternalDMABufImage],

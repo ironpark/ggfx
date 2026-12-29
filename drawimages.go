@@ -40,7 +40,8 @@ type ImageDraw struct {
 // many small images drawn alike, as the glyphs of a text are: images that share an atlas are
 // drawn as one, without the cost of a DrawImage each.
 //
-// Where a draw could not skip mipmaps, each image is drawn with DrawImage.
+// Where a draw could not skip mipmaps, or one of the images is an NV12 external image (see
+// [YUVMatrix]), each image is drawn with DrawImage.
 func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	i.copyCheck()
 
@@ -48,6 +49,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	// later in the slice cannot panic after earlier entries have already been flushed or drawn
 	// (e.g. in the mipmap fallback path).
 	dstDisposed := i.isDisposed()
+	var hasNV12 bool
 	for k, dr := range draws {
 		if dr.Image == nil {
 			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages must not be nil", k))
@@ -61,6 +63,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 		if !dr.Image.CanBeSource() {
 			panic(fmt.Sprintf("ggfx: draws[%d].Image to DrawImages cannot be used as a rendering source", k))
 		}
+		hasNV12 = hasNV12 || dr.Image.image.IsNV12()
 	}
 	var filter builtinshader.Filter
 	if options != nil {
@@ -79,6 +82,13 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 	dstRegion := dstBounds.Sub(dstOrigin)
 	if options == nil {
 		options = &DrawImageOptions{}
+	}
+	if hasNV12 {
+		// An NV12 image is drawn with a shader and uniforms of its own, which the quads drawn as
+		// one below cannot have. Every draw was validated above, so that none of these panics
+		// after another has drawn.
+		i.drawImagesOneByOne(draws, options)
+		return
 	}
 
 	geoM := options.GeoM
@@ -117,14 +127,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 			cr, cg, cb, ca := dr.ColorScale.apply(1, 1, 1, 1)
 			q := graphics.QuadInstanceFromSrcAndScale(float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, d, float32(tx), float32(ty), cr, cg, cb, ca)
 			if checkMipmap && render.QuadInstanceUsesMipmap(q) {
-				op := *options
-				for _, dr := range draws {
-					op.GeoM.Reset()
-					op.GeoM.Translate(dr.X, dr.Y)
-					op.GeoM.Concat(options.GeoM)
-					op.ColorScale = dr.ColorScale
-					i.DrawImage(dr.Image, &op)
-				}
+				i.drawImagesOneByOne(draws, options)
 				return
 			}
 			qs[k] = q
@@ -152,14 +155,7 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 		qvs := vs[k*quad : (k+1)*quad]
 		graphics.QuadVerticesFromSrcAndMatrix(qvs, float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, b, c, d, float32(tx), float32(ty), cr, cg, cb, ca)
 		if checkMipmap && render.QuadUsesMipmap(qvs) {
-			op := *options
-			for _, dr := range draws {
-				op.GeoM.Reset()
-				op.GeoM.Translate(dr.X, dr.Y)
-				op.GeoM.Concat(options.GeoM)
-				op.ColorScale = dr.ColorScale
-				i.DrawImage(dr.Image, &op)
-			}
+			i.drawImagesOneByOne(draws, options)
 			return
 		}
 		srcs[k] = img.image
@@ -168,4 +164,22 @@ func (i *Image) DrawImages(draws []ImageDraw, options *DrawImageOptions) {
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
 	i.image.DrawQuads(srcs, vs, options.Blend.internalBlend(), dstRegion, regs, shader.shader)
+}
+
+// drawImagesOneByOne draws each of draws on i with DrawImage, as DrawImages is defined to: with
+// options' GeoM after a translation by the draw's X and Y, and the draw's ColorScale.
+func (i *Image) drawImagesOneByOne(draws []ImageDraw, options *DrawImageOptions) {
+	// Pre-validate every source's geometry (e.g. stale sub-image after SetOrigin) before drawing
+	// any entry so a later panic cannot leave earlier entries queued on i.
+	for _, dr := range draws {
+		_, _ = dr.Image.geometry()
+	}
+	op := *options
+	for _, dr := range draws {
+		op.GeoM.Reset()
+		op.GeoM.Translate(dr.X, dr.Y)
+		op.GeoM.Concat(options.GeoM)
+		op.ColorScale = dr.ColorScale
+		i.DrawImage(dr.Image, &op)
+	}
 }

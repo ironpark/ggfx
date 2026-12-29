@@ -120,6 +120,46 @@ pub const CpuDescriptorPool = struct {
 const SrvTableKey = policy.SrvTableKey;
 const FrameSrvRingState = policy.FrameSrvCache;
 
+/// The description of the view of an external texture (see `createImageSrvWithFormat`). A plane
+/// of an NV12 texture is sampled with its components as they are (0x1688), whatever
+/// `opaque_alpha` is: Y as (Y, 0, 0, 1) and the chroma as (Cb, Cr, 0, 1).
+pub fn externalSrvDesc(dxgi_fmt: dxgi.DXGI_FORMAT, opaque_alpha: bool, plane_slice: u32) d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC {
+    const is_plane = dxgi_fmt == dxgi.DXGI_FORMAT_R8_UNORM or dxgi_fmt == dxgi.DXGI_FORMAT_R8G8_UNORM;
+    const mapping: u32 = if (opaque_alpha and !is_plane)
+        d3d12.D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE
+    else
+        d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    return .{
+        .Format = dxgi_fmt,
+        .ViewDimension = d3d12.D3D12_SRV_DIMENSION_TEXTURE2D,
+        .Shader4ComponentMapping = mapping,
+        .u = .{ .Texture2D = .{ .MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = plane_slice, .ResourceMinLODClamp = 0.0 } },
+    };
+}
+
+test "externalSrvDesc views the planes of an NV12 texture by plane slice, unswizzled" {
+    const rgba = externalSrvDesc(dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, false, 0);
+    try std.testing.expectEqual(@as(u32, 0x1688), rgba.Shader4ComponentMapping);
+    try std.testing.expectEqual(@as(u32, 0), rgba.u.Texture2D.PlaneSlice);
+    const rgb_opaque = externalSrvDesc(dxgi.DXGI_FORMAT_B8G8R8A8_UNORM, true, 0);
+    try std.testing.expectEqual(@as(u32, 0x1A88), rgb_opaque.Shader4ComponentMapping);
+
+    for ([_]bool{ false, true }) |opaque_alpha| {
+        const y = externalSrvDesc(dxgi.DXGI_FORMAT_R8_UNORM, opaque_alpha, 0);
+        try std.testing.expectEqual(dxgi.DXGI_FORMAT_R8_UNORM, y.Format);
+        try std.testing.expectEqual(d3d12.D3D12_SRV_DIMENSION_TEXTURE2D, y.ViewDimension);
+        try std.testing.expectEqual(@as(u32, 0x1688), y.Shader4ComponentMapping);
+        try std.testing.expectEqual(@as(u32, 0), y.u.Texture2D.PlaneSlice);
+        try std.testing.expectEqual(@as(u32, 1), y.u.Texture2D.MipLevels);
+
+        const uv = externalSrvDesc(dxgi.DXGI_FORMAT_R8G8_UNORM, opaque_alpha, 1);
+        try std.testing.expectEqual(dxgi.DXGI_FORMAT_R8G8_UNORM, uv.Format);
+        try std.testing.expectEqual(@as(u32, 0x1688), uv.Shader4ComponentMapping);
+        try std.testing.expectEqual(@as(u32, 1), uv.u.Texture2D.PlaneSlice);
+        try std.testing.expectEqual(@as(u32, 1), uv.u.Texture2D.MipLevels);
+    }
+}
+
 pub const DescriptorManager = struct {
     cbv_srv_uav_size: u32,
     rtv_size: u32,
@@ -250,6 +290,10 @@ pub const DescriptorManager = struct {
         return slot;
     }
 
+    /// Creates the view of an external texture. `plane_slice` is the plane of a planar format
+    /// the view shows: 0 for a single-plane texture and for the Y plane of an NV12 one, viewed
+    /// as `R8_UNORM`, and 1 for its chroma plane, viewed as `R8G8_UNORM`. A plane has no alpha
+    /// to force: `opaque_alpha` is for single-plane textures.
     pub fn createImageSrvWithFormat(
         self: *DescriptorManager,
         gpa: Allocator,
@@ -257,19 +301,11 @@ pub const DescriptorManager = struct {
         resource: *d3d12.ID3D12Resource,
         dxgi_fmt: dxgi.DXGI_FORMAT,
         opaque_alpha: bool,
+        plane_slice: u32,
         diag: *Diag,
     ) Error!CpuDescriptorSlot {
         const slot = try self.cpu_srv_pool.alloc(gpa, device, diag);
-        const mapping: u32 = if (opaque_alpha)
-            d3d12.D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE
-        else
-            d3d12.D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        const srv_desc = d3d12.D3D12_SHADER_RESOURCE_VIEW_DESC{
-            .Format = dxgi_fmt,
-            .ViewDimension = d3d12.D3D12_SRV_DIMENSION_TEXTURE2D,
-            .Shader4ComponentMapping = mapping,
-            .u = .{ .Texture2D = .{ .MostDetailedMip = 0, .MipLevels = 1, .PlaneSlice = 0, .ResourceMinLODClamp = 0.0 } },
-        };
+        const srv_desc = externalSrvDesc(dxgi_fmt, opaque_alpha, plane_slice);
         device.createShaderResourceView(resource, &srv_desc, slot.handle);
         return slot;
     }

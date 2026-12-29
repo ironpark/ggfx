@@ -21,7 +21,9 @@ import (
 	"errors"
 	"image"
 	"os"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unsafe"
@@ -241,13 +243,19 @@ func newDMABufFixture(t *testing.T, width, height int) *dmabufFixture {
 	return f
 }
 
+// importBuf imports a buffer of one plane. Whichever export of the driver imports it, the
+// result is one image of the size of the buffer.
 func (f *dmabufFixture) importBuf(t *testing.T, desc graphicsdriver.DMABufDesc, onRelease func()) graphicsdriver.Image {
 	t.Helper()
-	img, err := f.g.NewExternalDMABufImage(desc, onRelease)
+	res, err := f.g.NewExternalDMABufImage(desc, onRelease)
 	if err != nil {
 		t.Fatalf("NewExternalDMABufImage: %v", err)
 	}
-	return img
+	want := graphicsdriver.ExternalImageResult{Image: res.Image, Width: desc.Width, Height: desc.Height}
+	if res.Image == nil || res != want {
+		t.Fatalf("NewExternalDMABufImage = %+v, want one image of %dx%d", res, desc.Width, desc.Height)
+	}
+	return res.Image
 }
 
 // draw submits a frame that copies src to dst.
@@ -420,6 +428,82 @@ func TestDMABufWaitsForTheProducer(t *testing.T) {
 	}
 }
 
+// What QueryVulkanDRMInfo says of NV12 is what the import does with an NV12 buffer. A driver
+// without the NV12 exports, a backend without an NV12 import and a device without NV12 all list
+// no modifier and refuse the buffer, and go on importing buffers of one plane.
+func TestDMABufNV12(t *testing.T) {
+	const w, h = 64, 32
+	f := newDMABufFixture(t, w, h)
+	// The buffer has four bytes a pixel, more than the one and a half of NV12.
+	buf := newDMABuf(t, w, h)
+	buf.fill(t, solid([4]byte{0x80, 0x80, 0x80, 0x80}))
+	desc := graphicsdriver.DMABufDesc{
+		Width: w, Height: h, FourCC: graphicsdriver.DRMFormatNV12, SyncFileFD: -1,
+		Planes: []graphicsdriver.DMABufPlane{
+			{FD: buf.fd, Stride: w, Offset: uint32(buf.offset), Modifier: drmFormatModLinear},
+			{FD: buf.fd, Stride: w, Offset: uint32(buf.offset + w*h), Modifier: drmFormatModLinear},
+		},
+	}
+
+	info := f.g.QueryVulkanDRMInfo()
+	mods, listed := info.Modifiers[graphicsdriver.DRMFormatNV12]
+	if listed != slices.Contains(info.Formats, graphicsdriver.DRMFormatNV12) || listed != (len(mods) > 0) {
+		t.Fatalf("NV12 in Formats %#x and its modifiers %#x disagree", info.Formats, mods)
+	}
+	if listed && (f.g.lib.fnImageImportDMABufNV12 == 0 || f.g.lib.fnVulkanDRMNV12Info == 0) {
+		t.Fatal("NV12 is listed by a driver without the exports that import it")
+	}
+	before := openFDs(t)
+
+	if !slices.Contains(mods, drmFormatModLinear) {
+		t.Logf("the device imports no linear NV12 (modifiers %#x): the import is refused", mods)
+		res, err := f.g.NewExternalDMABufImage(desc, func() { t.Error("onRelease of a refused import called") })
+		if !errors.Is(err, ErrUnsupported) || res != (graphicsdriver.ExternalImageResult{}) {
+			t.Fatalf("NewExternalDMABufImage of NV12 = %+v, %v, want ErrUnsupported", res, err)
+		}
+	} else {
+		var released atomic.Int32
+		res, err := f.g.NewExternalDMABufImage(desc, func() { released.Add(1) })
+		if err != nil {
+			t.Fatalf("NewExternalDMABufImage of NV12 with a listed modifier: %v", err)
+		}
+		if res.Image == nil || res.UVImage == nil || res.Width != w || res.Height != h || res.UVWidth != w/2 || res.UVHeight != h/2 {
+			t.Fatalf("NewExternalDMABufImage of NV12 = %+v, want planes of %dx%d and %dx%d", res, w, h, w/2, h/2)
+		}
+		if err := graphicsdriver.ValidateYUVOptions(res.YUVMatrix, res.YUVRange); err != nil {
+			t.Fatal(err)
+		}
+		// The buffer is released once, after both planes are disposed.
+		f.dispose(t, res.UVImage)
+		for range 3 {
+			if err := f.g.PollExternalReleases(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f.g.waitExternalReleases()
+		if released.Load() != 0 {
+			t.Fatal("onRelease called while the Y plane lives")
+		}
+		f.dispose(t, res.Image)
+		f.waitReleased(t, func() bool { return released.Load() > 0 })
+		if n := released.Load(); n != 1 {
+			t.Fatalf("onRelease called %d times, want 1", n)
+		}
+	}
+
+	// A buffer of one plane is imported as before, under IDs the NV12 import left free.
+	buf.fill(t, solid([4]byte{10, 20, 30, 0xff}))
+	released := false
+	img := f.importBuf(t, buf.desc(graphicsdriver.DRMFormatABGR8888), func() { released = true })
+	f.draw(t, img)
+	f.checkDst(t, solid([4]byte{10, 20, 30, 0xff}))
+	f.dispose(t, img)
+	f.waitReleased(t, func() bool { return released })
+	if after := openFDs(t); after != before {
+		t.Errorf("%d descriptors are open, want the %d of before", after, before)
+	}
+}
+
 func openFDs(t *testing.T) int {
 	t.Helper()
 	entries, err := os.ReadDir("/proc/self/fd")
@@ -456,7 +540,7 @@ func TestDMABufLeavesNoDescriptor(t *testing.T) {
 			bad := desc
 			bad.Planes = []graphicsdriver.DMABufPlane{desc.Planes[0]}
 			bad.Planes[0].Modifier = 0x0100000000000001
-			if _, err := f.g.NewExternalDMABufImage(bad, nil); !errors.Is(err, ErrUnsupported) {
+			if _, err := importDMABuf(f.g, bad, nil); !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("an import with a foreign modifier = %v, want ErrUnsupported", err)
 			}
 		}

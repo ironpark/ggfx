@@ -1006,3 +1006,51 @@ func TestDrawImageAndDrawImagesMipmapEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestDrawImagesStaleSubImagePanicsBeforeDrawing(t *testing.T) {
+	src1 := ggfx.NewImage(8, 8)
+	defer src1.Deallocate()
+	src1.Fill(color.RGBA{R: 0xff, A: 0xff})
+
+	parent := ggfx.NewImage(8, 8)
+	defer parent.Deallocate()
+	parent.Fill(color.RGBA{B: 0xff, A: 0xff})
+	stale := parent.SubImage(image.Rect(0, 0, 4, 4)).(*ggfx.Image)
+	parent.SetOrigin(image.Pt(1, 1))
+
+	dst := ggfx.NewImage(16, 16)
+	defer dst.Deallocate()
+	bg := color.RGBA{G: 0x40, A: 0xff}
+	dst.Fill(bg)
+
+	// Trigger the drawImagesOneByOne fallback via linear downscale (mipmap path),
+	// with a valid first entry and a stale sub-image second entry.
+	var op ggfx.DrawImageOptions
+	op.Filter = ggfx.FilterLinear
+	op.GeoM.Scale(0.25, 0.25)
+
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		dst.DrawImages([]ggfx.ImageDraw{
+			{Image: src1, X: 0, Y: 0},
+			{Image: stale, X: 8, Y: 0},
+		}, &op)
+	}()
+	if !panicked {
+		t.Fatal("DrawImages with stale sub-image did not panic")
+	}
+
+	// Destination must remain completely untouched after recovering the panic.
+	for y := range 16 {
+		for x := range 16 {
+			if got := dst.At(x, y).(color.RGBA); got != bg {
+				t.Fatalf("pixel (%d,%d) = %v after recovered panic, want untouched %v", x, y, got, bg)
+			}
+		}
+	}
+}

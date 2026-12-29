@@ -67,6 +67,70 @@ pub const DrmModifierEntry = struct {
     }
 };
 
+/// DRM_FORMAT_MOD_LINEAR.
+pub const drm_format_mod_linear: u64 = 0;
+
+/// The formats of the two planes of NV12: what the view of each plane has, and what the image of
+/// each plane has where the planes are imported as two images.
+pub const nv12_plane_formats = [2]vk.Format{ .r8_unorm, .r8g8_unorm };
+
+/// A modifier with which this device imports a DRM_FORMAT_NV12 DMA-BUF as one two-plane image
+/// (VK_FORMAT_G8_B8R8_2PLANE_420_UNORM) whose planes are sampled through an R8 and an R8G8 view.
+pub const Nv12ModifierEntry = struct {
+    modifier: u64,
+    /// Memory planes the modifier defines for the format: 2 or more.
+    plane_count: u32,
+    /// Largest importable luma size with SAMPLED usage.
+    max_width: u32,
+    max_height: u32,
+};
+
+/// How a DRM_FORMAT_NV12 DMA-BUF is imported.
+pub const Nv12ImportPath = enum {
+    /// One two-plane VkImage over one DMA-BUF object.
+    multi_plane,
+    /// DRM_FORMAT_MOD_LINEAR only: an R8 VkImage of the Y plane and an R8G8 VkImage of the CbCr
+    /// plane, each with dedicated memory of its own, over one DMA-BUF object or two.
+    split_linear,
+};
+
+/// Chooses how to import an NV12 buffer of `modifier`, or null where the device has no way.
+/// `multi_plane` tells whether the device imports the modifier as one image, `split_linear`
+/// whether it imports linear R8 and R8G8 images, and `same_buffer` whether all planes are in one
+/// DMA-BUF object. One image is preferred; a linear buffer is split where the device has no
+/// linear two-plane import or the planes are in separate objects, which one image cannot be
+/// bound to. `multi_plane` with `same_buffer` false is for the caller to refuse.
+pub fn selectNV12ImportPath(modifier: u64, multi_plane: bool, split_linear: bool, same_buffer: bool) ?Nv12ImportPath {
+    if (modifier == drm_format_mod_linear and split_linear and (!multi_plane or !same_buffer)) return .split_linear;
+    if (multi_plane) return .multi_plane;
+    return null;
+}
+
+/// The modifiers NV12 can be imported with through the 2-plane descriptor contract: those of
+/// `multi_plane` requiring exactly 2 memory planes, each once, and DRM_FORMAT_MOD_LINEAR where
+/// `split_linear` and not among them. Multi-plane modifiers that require auxiliary compression
+/// planes (3 or 4 planes) are omitted because the Go DMA-BUF NV12 descriptor only carries 2 planes.
+/// The caller owns the result.
+pub fn buildNV12Modifiers(gpa: Allocator, multi_plane: []const Nv12ModifierEntry, split_linear: bool) Error![]u64 {
+    var list: std.ArrayList(u64) = .empty;
+    errdefer list.deinit(gpa);
+    list.ensureTotalCapacity(gpa, multi_plane.len + 1) catch return error.OutOfMemory;
+    for (multi_plane) |entry| {
+        if (entry.plane_count != 2) continue;
+        if (std.mem.indexOfScalar(u64, list.items, entry.modifier) == null) list.appendAssumeCapacity(entry.modifier);
+    }
+    if (split_linear and std.mem.indexOfScalar(u64, list.items, drm_format_mod_linear) == null) {
+        list.appendAssumeCapacity(drm_format_mod_linear);
+    }
+    return list.toOwnedSlice(gpa) catch return error.OutOfMemory;
+}
+
+/// The size limits of the split import: the luma size both an R8 image of it and an R8G8 image of
+/// half of it fit.
+pub fn nv12SplitLinearMax(r8_max: u32, r8g8_max: u32) u32 {
+    return @min(r8_max, std.math.mul(u32, r8g8_max, 2) catch std.math.maxInt(u32));
+}
+
 /// Whether the device can import a sync_file as a binary semaphore payload.
 fn canImportSyncFd(
     get_props: ?vk.PFN_vkGetPhysicalDeviceExternalSemaphoreProperties,
@@ -83,14 +147,25 @@ fn canImportSyncFd(
 
 /// Returns the image format limits for importing a DMA-BUF of `format` with `modifier` and
 /// `usage`, or null when that combination cannot be imported.
+///
+/// `create_flags` are the VkImageCreateFlags of the image. With MUTABLE_FORMAT_BIT `view_formats`
+/// lists the formats of its views, as an image with a modifier must tell them; without it
+/// `view_formats` is empty.
 fn queryDMABufImport(
     get_props: vk.PFN_vkGetPhysicalDeviceImageFormatProperties2,
     phys: vk.PhysicalDevice,
     format: vk.Format,
     modifier: u64,
     usage: vk.Flags,
+    create_flags: vk.Flags,
+    view_formats: []const vk.Format,
 ) ?vk.ImageFormatProperties {
+    const format_list = vk.ImageFormatListCreateInfo{
+        .viewFormatCount = @intCast(view_formats.len),
+        .pViewFormats = if (view_formats.len > 0) view_formats.ptr else null,
+    };
     const mod_info = vk.PhysicalDeviceImageDrmFormatModifierInfoEXT{
+        .pNext = if (view_formats.len > 0) &format_list else null,
         .drmFormatModifier = modifier,
         .sharingMode = .exclusive,
     };
@@ -104,7 +179,7 @@ fn queryDMABufImport(
         .type = .@"2d",
         .tiling = .drm_format_modifier_ext,
         .usage = usage,
-        .flags = 0,
+        .flags = create_flags,
     };
     var ext_props = vk.ExternalImageFormatProperties{};
     var props = vk.ImageFormatProperties2{ .pNext = &ext_props };
@@ -181,6 +256,185 @@ pub fn validateDMABufDesc(desc: *const abi.DMABufDesc, max_image_size: u32, diag
         }
     }
     return mapping;
+}
+
+/// The DRM format modifiers the device lists for `format`, which the caller owns; empty where it
+/// lists none.
+fn listFormatModifiers(
+    gpa: Allocator,
+    get_fmt2: vk.PFN_vkGetPhysicalDeviceFormatProperties2,
+    phys: vk.PhysicalDevice,
+    format: vk.Format,
+) Error![]vk.DrmFormatModifierPropertiesEXT {
+    var mod_list = vk.DrmFormatModifierPropertiesListEXT{};
+    var fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
+    get_fmt2(phys, format, &fmt2);
+    if (mod_list.drmFormatModifierCount == 0) return &.{};
+
+    const mods = gpa.alloc(vk.DrmFormatModifierPropertiesEXT, mod_list.drmFormatModifierCount) catch return error.OutOfMemory;
+    errdefer gpa.free(mods);
+    @memset(mods, .{});
+    mod_list.pDrmFormatModifierProperties = mods.ptr;
+    fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
+    get_fmt2(phys, format, &fmt2);
+    // The count is that of the entries written, which may be fewer than first told.
+    const n = @min(mod_list.drmFormatModifierCount, mods.len);
+    if (n == mods.len) return mods;
+    if (n == 0) {
+        gpa.free(mods);
+        return &.{};
+    }
+    return gpa.realloc(mods, n) catch return error.OutOfMemory;
+}
+
+/// The entry of `modifier` among `mods` where an image of it can be sampled.
+fn sampledModifier(mods: []const vk.DrmFormatModifierPropertiesEXT, modifier: u64) ?vk.DrmFormatModifierPropertiesEXT {
+    for (mods) |mp| {
+        if (mp.drmFormatModifier != modifier) continue;
+        if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.sampled_image_bit) == 0) continue;
+        return mp;
+    }
+    return null;
+}
+
+/// What the device imports of DRM_FORMAT_NV12, found once at device creation.
+pub const Nv12Support = struct {
+    multi_plane: []Nv12ModifierEntry = &.{},
+    split_linear: bool = false,
+    split_linear_max_w: u32 = 0,
+    split_linear_max_h: u32 = 0,
+};
+
+/// Finds the two ways of importing NV12 (see `Nv12ImportPath`), each on its own. The caller owns
+/// `multi_plane` of the result.
+pub fn queryNV12Support(
+    gpa: Allocator,
+    get_fmt2: vk.PFN_vkGetPhysicalDeviceFormatProperties2,
+    get_img_fmt2: vk.PFN_vkGetPhysicalDeviceImageFormatProperties2,
+    phys: vk.PhysicalDevice,
+) Error!Nv12Support {
+    const r8_mods = try listFormatModifiers(gpa, get_fmt2, phys, nv12_plane_formats[0]);
+    defer if (r8_mods.len > 0) gpa.free(r8_mods);
+    const r8g8_mods = try listFormatModifiers(gpa, get_fmt2, phys, nv12_plane_formats[1]);
+    defer if (r8g8_mods.len > 0) gpa.free(r8g8_mods);
+    const nv12_mods = try listFormatModifiers(gpa, get_fmt2, phys, .g8_b8r8_2plane_420_unorm);
+    defer if (nv12_mods.len > 0) gpa.free(nv12_mods);
+
+    // One two-plane image, whose planes are sampled through views of the plane formats: the
+    // views take their format features from those formats with the image's modifier, so both
+    // must be sampled with it, and the image must be importable with views of them.
+    var multi_plane: std.ArrayList(Nv12ModifierEntry) = .empty;
+    errdefer multi_plane.deinit(gpa);
+    for (nv12_mods) |mp| {
+        if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.sampled_image_bit) == 0) continue;
+        // NV12 has two planes, so a modifier has at least two memory planes for it.
+        if (mp.drmFormatModifierPlaneCount < 2 or mp.drmFormatModifierPlaneCount > abi.dmabuf_max_planes) continue;
+        if (sampledModifier(r8_mods, mp.drmFormatModifier) == null) continue;
+        if (sampledModifier(r8g8_mods, mp.drmFormatModifier) == null) continue;
+        var listed = false;
+        for (multi_plane.items) |e| listed = listed or e.modifier == mp.drmFormatModifier;
+        if (listed) continue;
+        const limits = queryDMABufImport(
+            get_img_fmt2,
+            phys,
+            .g8_b8r8_2plane_420_unorm,
+            mp.drmFormatModifier,
+            vk.ImageUsage.sampled_bit,
+            vk.ImageCreate.mutable_format_bit,
+            &nv12_plane_formats,
+        ) orelse continue;
+        multi_plane.append(gpa, .{
+            .modifier = mp.drmFormatModifier,
+            .plane_count = mp.drmFormatModifierPlaneCount,
+            .max_width = limits.maxExtent.width,
+            .max_height = limits.maxExtent.height,
+        }) catch return error.OutOfMemory;
+    }
+
+    // Two linear single-plane images, one per plane.
+    var res: Nv12Support = .{};
+    split: {
+        const r8 = sampledModifier(r8_mods, drm_format_mod_linear) orelse break :split;
+        const r8g8 = sampledModifier(r8g8_mods, drm_format_mod_linear) orelse break :split;
+        if (r8.drmFormatModifierPlaneCount != 1 or r8g8.drmFormatModifierPlaneCount != 1) break :split;
+        const r8_limits = queryDMABufImport(get_img_fmt2, phys, nv12_plane_formats[0], drm_format_mod_linear, vk.ImageUsage.sampled_bit, 0, &.{}) orelse break :split;
+        const r8g8_limits = queryDMABufImport(get_img_fmt2, phys, nv12_plane_formats[1], drm_format_mod_linear, vk.ImageUsage.sampled_bit, 0, &.{}) orelse break :split;
+        res.split_linear_max_w = nv12SplitLinearMax(r8_limits.maxExtent.width, r8g8_limits.maxExtent.width);
+        res.split_linear_max_h = nv12SplitLinearMax(r8_limits.maxExtent.height, r8g8_limits.maxExtent.height);
+        res.split_linear = res.split_linear_max_w >= 2 and res.split_linear_max_h >= 2;
+    }
+
+    res.multi_plane = multi_plane.toOwnedSlice(gpa) catch return error.OutOfMemory;
+    return res;
+}
+
+/// Validates a `GgfxDMABufDesc` of DRM_FORMAT_NV12 strictly before issuing any OS/Vulkan calls:
+/// an even size of 2 or more each way, a Y plane and a CbCr plane (and whatever further memory
+/// planes the modifier defines, which the caller checks against it), one explicit modifier for
+/// all of them, and rows of at least `width` bytes in both planes (the CbCr plane has `width / 2`
+/// pairs of bytes a row).
+pub fn validateDMABufNV12Desc(desc: *const abi.DMABufDesc, max_image_size: u32, diag: *Diag) Error!void {
+    if (desc.struct_size != @sizeOf(abi.DMABufDesc)) {
+        diag.print("vulkan: DMABufDesc struct_size mismatch: got {d}, want {d}", .{
+            desc.struct_size,
+            @sizeOf(abi.DMABufDesc),
+        });
+        return error.InvalidArgument;
+    }
+    if (desc.fourcc != abi.drm_format_nv12) {
+        diag.print("vulkan: DMA-BUF fourcc 0x{x:0>8} is not DRM_FORMAT_NV12", .{desc.fourcc});
+        return error.InvalidArgument;
+    }
+    if (desc.width < 2 or desc.height < 2 or desc.width > max_image_size or desc.height > max_image_size) {
+        diag.print("vulkan: invalid NV12 DMA-BUF dimensions {d}x{d} (each 2..{d})", .{
+            desc.width,
+            desc.height,
+            max_image_size,
+        });
+        return error.InvalidArgument;
+    }
+    if ((desc.width & 1) != 0 or (desc.height & 1) != 0) {
+        diag.print("vulkan: NV12 DMA-BUF dimensions {d}x{d} must be even", .{ desc.width, desc.height });
+        return error.InvalidArgument;
+    }
+    if (desc.plane_count < 2 or desc.plane_count > abi.dmabuf_max_planes) {
+        diag.print("vulkan: invalid NV12 DMA-BUF plane_count {d} (must be 2..{d})", .{
+            desc.plane_count,
+            abi.dmabuf_max_planes,
+        });
+        return error.InvalidArgument;
+    }
+    if (desc.sync_file_fd < -1) {
+        diag.print("vulkan: invalid DMA-BUF sync_file_fd {d}", .{desc.sync_file_fd});
+        return error.InvalidArgument;
+    }
+    const modifier = desc.planes[0].modifier;
+    if (modifier == abi.drm_format_mod_invalid) {
+        diag.set("vulkan: DMA-BUF import needs an explicit DRM format modifier, not DRM_FORMAT_MOD_INVALID");
+        return error.Unsupported;
+    }
+    for (desc.planes[0..desc.plane_count], 0..) |p, idx| {
+        if (p.fd < 0) {
+            diag.print("vulkan: DMA-BUF plane {d} has invalid fd {d}", .{ idx, p.fd });
+            return error.InvalidArgument;
+        }
+        if (p.stride == 0) {
+            diag.print("vulkan: DMA-BUF plane {d} has zero stride", .{idx});
+            return error.InvalidArgument;
+        }
+        if (idx < 2 and p.stride < desc.width) {
+            diag.print("vulkan: NV12 DMA-BUF plane {d} stride {d} < minimum row bytes {d}", .{ idx, p.stride, desc.width });
+            return error.InvalidArgument;
+        }
+        if (p.modifier != modifier) {
+            diag.print("vulkan: DMA-BUF plane {d} modifier 0x{x} mismatches plane 0 modifier 0x{x}", .{
+                idx,
+                p.modifier,
+                modifier,
+            });
+            return error.InvalidArgument;
+        }
+    }
 }
 
 const required_a8_features: vk.Flags =
@@ -320,19 +574,49 @@ pub const Device = struct {
     drm_has_render: bool = false,
     drm_render_major: i64 = 0,
     drm_render_minor: i64 = 0,
+    /// The single-plane RGBA (fourcc, modifier) pairs: what `ggfx_vulkan_drm_info` lists. NV12 is
+    /// never among them, so that a caller that knows nothing of NV12 is not told of it.
     drm_modifiers: []DrmModifierEntry = &.{},
 
+    // DRM_FORMAT_NV12 import, of which `ggfx_vulkan_drm_nv12_info` tells. All of it is written
+    // at device creation and never after, so any thread may read it.
+    /// Modifiers imported as one two-plane image.
+    nv12_multi_plane_modifiers: []Nv12ModifierEntry = &.{},
+    /// DRM_FORMAT_MOD_LINEAR can be imported as an R8 image and an R8G8 image, up to this luma size.
+    nv12_split_linear_supported: bool = false,
+    nv12_split_linear_max_w: u32 = 0,
+    nv12_split_linear_max_h: u32 = 0,
+    /// Every modifier NV12 can be imported with, each once (see `buildNV12Modifiers`).
+    nv12_modifiers: []u64 = &.{},
+
     /// DMA-BUF import needs explicit DRM format modifiers (so the producer's layout can be
-    /// described), VK_EXT_queue_family_foreign (so ownership and layout can be acquired from
-    /// the producer without discarding its contents) and at least one (fourcc, modifier) pair
-    /// the device can import (see `drm_modifiers`).
-    pub fn supportsDMABufImport(self: *const Device) bool {
+    /// described) and VK_EXT_queue_family_foreign (so ownership and layout can be acquired from
+    /// the producer without discarding its contents).
+    fn hasDMABufImportExtensions(self: *const Device) bool {
         return self.has_external_memory_fd and
             self.has_external_memory_dma_buf and
             self.has_drm_format_modifier and
             self.has_queue_family_foreign and
-            self.disp.vkGetMemoryFdPropertiesKHR != null and
-            self.drm_modifiers.len > 0;
+            self.disp.vkGetMemoryFdPropertiesKHR != null;
+    }
+
+    /// Whether single-plane RGBA DMA-BUFs can be imported: the extensions and at least one
+    /// (fourcc, modifier) pair the device can import (see `drm_modifiers`).
+    pub fn supportsDMABufImport(self: *const Device) bool {
+        return self.hasDMABufImportExtensions() and self.drm_modifiers.len > 0;
+    }
+
+    /// Whether DRM_FORMAT_NV12 DMA-BUFs can be imported: the extensions and at least one
+    /// modifier the device can import them with (see `nv12_modifiers`).
+    pub fn supportsDMABufNV12Import(self: *const Device) bool {
+        return self.hasDMABufImportExtensions() and self.nv12_modifiers.len > 0;
+    }
+
+    pub fn lookupNV12MultiPlaneModifier(self: *const Device, modifier: u64) ?Nv12ModifierEntry {
+        for (self.nv12_multi_plane_modifiers) |entry| {
+            if (entry.modifier == modifier) return entry;
+        }
+        return null;
     }
 
     pub fn lookupModifierFeatures(self: *const Device, fourcc: u32, modifier: u64) ?DrmModifierEntry {
@@ -504,30 +788,23 @@ pub const Device = struct {
 
         // Only modifiers that can actually be imported are listed; see `supportsDMABufImport`.
         const get_img_fmt2 = inst.disp.vkGetPhysicalDeviceImageFormatProperties2;
-        if (has_ext_mem_dmabuf and can_drm_mod and has_qf_foreign and dev_disp.vkGetMemoryFdPropertiesKHR != null and
-            inst.disp.vkGetPhysicalDeviceFormatProperties2 != null and get_img_fmt2 != null)
-        {
+        const can_import_dmabuf = has_ext_mem_dmabuf and can_drm_mod and has_qf_foreign and
+            dev_disp.vkGetMemoryFdPropertiesKHR != null and
+            inst.disp.vkGetPhysicalDeviceFormatProperties2 != null and get_img_fmt2 != null;
+        if (can_import_dmabuf) {
             const get_fmt2 = inst.disp.vkGetPhysicalDeviceFormatProperties2.?;
             for (supported_drm_fourccs) |fourcc| {
                 const mapping = mapFourCC(fourcc).?;
-                var mod_list = vk.DrmFormatModifierPropertiesListEXT{};
-                var fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
-                get_fmt2(best_phys, mapping.vk_format, &fmt2);
-                if (mod_list.drmFormatModifierCount == 0) continue;
+                const tmp = try listFormatModifiers(gpa, get_fmt2, best_phys, mapping.vk_format);
+                defer if (tmp.len > 0) gpa.free(tmp);
 
-                const tmp = gpa.alloc(vk.DrmFormatModifierPropertiesEXT, mod_list.drmFormatModifierCount) catch return error.OutOfMemory;
-                defer gpa.free(tmp);
-                mod_list.pDrmFormatModifierProperties = tmp.ptr;
-                fmt2 = vk.FormatProperties2{ .pNext = &mod_list };
-                get_fmt2(best_phys, mapping.vk_format, &fmt2);
-
-                for (tmp[0..mod_list.drmFormatModifierCount]) |mp| {
+                for (tmp) |mp| {
                     if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.sampled_image_bit) == 0) continue;
                     if (mp.drmFormatModifierPlaneCount == 0 or mp.drmFormatModifierPlaneCount > abi.dmabuf_max_planes) continue;
-                    const limits = queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit) orelse continue;
+                    const limits = queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit, 0, &.{}) orelse continue;
                     // Adding TRANSFER_SRC can shrink the limits, so they are kept separately.
                     const transfer_limits: ?vk.ImageFormatProperties = if ((mp.drmFormatModifierTilingFeatures & vk.FormatFeature.transfer_src_bit) != 0)
-                        queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit | vk.ImageUsage.transfer_src_bit)
+                        queryDMABufImport(get_img_fmt2.?, best_phys, mapping.vk_format, mp.drmFormatModifier, vk.ImageUsage.sampled_bit | vk.ImageUsage.transfer_src_bit, 0, &.{})
                     else
                         null;
                     drm_mod_list.append(gpa, .{
@@ -544,6 +821,15 @@ pub const Device = struct {
         }
         const drm_modifiers = drm_mod_list.toOwnedSlice(gpa) catch return error.OutOfMemory;
         errdefer if (drm_modifiers.len > 0) gpa.free(drm_modifiers);
+
+        // DRM_FORMAT_NV12 is found apart from the formats above and listed apart from them.
+        const nv12: Nv12Support = if (can_import_dmabuf)
+            try queryNV12Support(gpa, inst.disp.vkGetPhysicalDeviceFormatProperties2.?, get_img_fmt2.?, best_phys)
+        else
+            .{};
+        errdefer if (nv12.multi_plane.len > 0) gpa.free(nv12.multi_plane);
+        const nv12_modifiers = try buildNV12Modifiers(gpa, nv12.multi_plane, nv12.split_linear);
+        errdefer if (nv12_modifiers.len > 0) gpa.free(nv12_modifiers);
 
         var graphics_queue: vk.Queue = null;
         dev_disp.vkGetDeviceQueue(dev_handle, best_qf, 0, &graphics_queue);
@@ -618,6 +904,11 @@ pub const Device = struct {
             .drm_render_major = drm_render_major,
             .drm_render_minor = drm_render_minor,
             .drm_modifiers = drm_modifiers,
+            .nv12_multi_plane_modifiers = nv12.multi_plane,
+            .nv12_split_linear_supported = nv12.split_linear,
+            .nv12_split_linear_max_w = nv12.split_linear_max_w,
+            .nv12_split_linear_max_h = nv12.split_linear_max_h,
+            .nv12_modifiers = nv12_modifiers,
         };
     }
 
@@ -640,6 +931,14 @@ pub const Device = struct {
         if (self.drm_modifiers.len > 0) {
             gpa.free(self.drm_modifiers);
             self.drm_modifiers = &.{};
+        }
+        if (self.nv12_multi_plane_modifiers.len > 0) {
+            gpa.free(self.nv12_multi_plane_modifiers);
+            self.nv12_multi_plane_modifiers = &.{};
+        }
+        if (self.nv12_modifiers.len > 0) {
+            gpa.free(self.nv12_modifiers);
+            self.nv12_modifiers = &.{};
         }
         if (self.handle != null) {
             self.disp.vkDestroyDevice(self.handle, null);

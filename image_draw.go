@@ -95,6 +95,9 @@ var _ [4*graphics.VertexFloatCount - unsafe.Sizeof(Vertex{})]struct{}
 //
 // When the given image is as same as i, DrawImage panics.
 //
+// An NV12 external image (see [YUVMatrix]) is converted to RGB as it is drawn, with its alpha 1.
+// It has no mipmaps: a draw that shrinks it reads it as it is, with any filter.
+//
 // DrawImage works more efficiently as batches
 // when the successive calls of DrawImage satisfy the below conditions:
 //
@@ -163,6 +166,14 @@ func (i *Image) DrawImage(img *Image, options *DrawImageOptions) {
 
 	sx0, sy0, sx1, sy1 := sr.Min.X, sr.Min.Y, sr.Max.X, sr.Max.Y
 	cr, cg, cb, ca := options.ColorScale.apply(1, 1, 1, 1)
+
+	if img.image.IsNV12() {
+		// An NV12 image is drawn with a shader of its own, and never as a quad.
+		var vs [4 * graphics.VertexFloatCount]float32
+		graphics.QuadVerticesFromSrcAndMatrix(vs[:], float32(sx0), float32(sy0), float32(sx1), float32(sy1), a, b, c, d, tx, ty, cr, cg, cb, ca)
+		i.drawNV12(img.image, vs[:], graphics.QuadIndices(), blend, dr, sr, filter, builtinshader.AddressUnsafe)
+		return
+	}
 
 	shader := builtinShader(filter, builtinshader.AddressUnsafe)
 	skipMipmap := options.DisableMipmaps || canSkipMipmap(det, filter)
@@ -324,6 +335,11 @@ type Index interface {
 // When the given image is disposed, DrawTriangles panics.
 //
 // When the image i is disposed and the given image is not, DrawTriangles does nothing.
+//
+// An NV12 external image (see [YUVMatrix]) is converted to RGB as it is drawn, and has no
+// mipmaps. It has no alpha: with AddressClampToZero the alpha of a fragment is how much of what
+// the filter reads is inside the image, so that its edge fades out as that of an opaque RGBA
+// image does.
 func (i *Image) DrawTriangles[I Index](vertices []Vertex, indices []I, img *Image, options *DrawTrianglesOptions) {
 	i.copyCheck()
 
@@ -427,6 +443,12 @@ func (i *Image) drawTriangles(s *drawScratch, vertices []Vertex, indices []uint3
 	}
 	graphics.ConvertVertices(vs, vertexFloats(vertices), dx, dy, sx, sy, flags)
 
+	if img.image.IsNV12() {
+		// An NV12 image is drawn with a shader of its own.
+		i.drawNV12(img.image, vs, indices, blend, dr, sr, filter, address)
+		return
+	}
+
 	srcs := [graphics.ShaderSrcImageCount]*render.Image{img.image}
 
 	shader := builtinShader(filter, address)
@@ -526,6 +548,10 @@ var _ [len(DrawTrianglesShaderOptions{}.Images) - graphics.ShaderSrcImageCount]s
 //
 // When a specified image is non-nil and is disposed, DrawTrianglesShader panics.
 //
+// When a specified image is an NV12 external image (see [YUVMatrix]), DrawTrianglesShader panics:
+// a shader reads its sources as they are, and those of an NV12 image are planes of YCbCr. Draw
+// the image to an RGBA image with [Image.DrawImage] first, and give that one.
+//
 // If Uniforms was not created by the given shader, DrawTrianglesShader panics.
 //
 // Even if a result is an invalid color as a premultiplied-alpha color, i.e. an alpha value exceeds other color values,
@@ -555,6 +581,7 @@ func (i *Image) DrawTrianglesShader[I Index](vertices []Vertex, indices []I, sha
 			if img.isDisposed() {
 				panic("ggfx: the given image to DrawTrianglesShader must not be disposed")
 			}
+			panicIfNV12ShaderSource("DrawTrianglesShader", img)
 		}
 		checkUniforms(shader, options.Uniforms)
 	}
@@ -683,6 +710,8 @@ var _ [len(DrawRectShaderOptions{}.Images)]struct{} = [graphics.ShaderSrcImageCo
 // When the given shader was created with [NewShader3D], DrawRectShader panics.
 // When one of the specified image is non-nil and its size is different from (width, height), DrawRectShader panics.
 // When one of the specified image is non-nil and is disposed, DrawRectShader panics.
+// When one of the specified image is an NV12 external image (see [YUVMatrix]), DrawRectShader
+// panics, as [Image.DrawTrianglesShader] does.
 //
 // If Uniforms was not created by the given shader, DrawRectShader panics.
 //
@@ -715,6 +744,7 @@ func (i *Image) DrawRectShader(width, height int, shader *Shader, options *DrawR
 			if img.isDisposed() {
 				panic("ggfx: the given image to DrawRectShader must not be disposed")
 			}
+			panicIfNV12ShaderSource("DrawRectShader", img)
 		}
 		checkUniforms(shader, options.Uniforms)
 	}

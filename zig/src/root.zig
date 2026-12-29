@@ -963,6 +963,12 @@ pub export fn ggfx_image_import_dmabuf(
         diag.set("desc is null");
         return .err_invalid_argument;
     };
+    // This export registers one image, so it never takes a format of two planes, whatever the
+    // backend imports. A desc of another size is the backend's to reject, unread here.
+    if (desc.struct_size == @sizeOf(abi.DMABufDesc) and desc.fourcc == abi.drm_format_nv12) {
+        diag.set("DRM_FORMAT_NV12 is not a single-plane format: import it with ggfx_image_import_dmabuf_nv12");
+        return .err_unsupported;
+    }
     if (!@hasDecl(backend.Impl, "importDMABufImage")) {
         diag.set("DMA-BUF external image import is not supported by this backend");
         return .err_unsupported;
@@ -1010,7 +1016,7 @@ fn callMetalExternalInfo(
     if (out_info.format_count > abi.external_max_formats) {
         out_info.format_count = abi.external_max_formats;
     }
-    out_info.reserved = 0;
+    out_info.nv12_flags = nv12InfoFlags(Impl, "importIOSurfaceNV12", out_info.available, out_info.nv12_flags);
     return .ok;
 }
 
@@ -1112,7 +1118,7 @@ fn callDX12ExternalInfo(
     if (out_info.format_count > abi.external_max_formats) {
         out_info.format_count = abi.external_max_formats;
     }
-    out_info.reserved = 0;
+    out_info.nv12_flags = nv12InfoFlags(Impl, "importD3DTextureNV12", out_info.available, out_info.nv12_flags);
     return .ok;
 }
 
@@ -1174,6 +1180,268 @@ fn callImportD3DTexture(
     };
     out_width.* = width;
     out_height.* = height;
+    return .ok;
+}
+
+/// The NV12 flags of an external info query: those a backend may set, and none unless it also
+/// has the import that goes with them, so that a caller is never told of NV12 it cannot import.
+fn nv12InfoFlags(comptime Impl: type, comptime import_decl: []const u8, available: u32, flags: u32) u32 {
+    if (!@hasDecl(Impl, import_decl) or available == 0) return 0;
+    return flags & abi.external_nv12_flag_supported;
+}
+
+/// What the three `_nv12` imports check of `out` and of the image IDs, alike and before the
+/// backend is asked. Returns `out`, or null with `diag` set: the status is then
+/// `err_invalid_argument`. `*out` is only read.
+fn checkNV12Targets(
+    y_image_id: u32,
+    uv_image_id: u32,
+    out_opt: ?*abi.ExternalNV12Out,
+    diag: *Diag,
+) ?*abi.ExternalNV12Out {
+    const out = out_opt orelse {
+        diag.set("out is null");
+        return null;
+    };
+    if (out.struct_size != @sizeOf(abi.ExternalNV12Out)) {
+        diag.print("ExternalNV12Out struct_size mismatch: got {d}, want {d}", .{
+            out.struct_size,
+            @sizeOf(abi.ExternalNV12Out),
+        });
+        return null;
+    }
+    if (y_image_id == 0) {
+        diag.set("y_image_id must not be 0");
+        return null;
+    }
+    if (uv_image_id == 0) {
+        diag.set("uv_image_id must not be 0");
+        return null;
+    }
+    if (y_image_id == uv_image_id) {
+        diag.print("y_image_id and uv_image_id must differ: both are {d}", .{y_image_id});
+        return null;
+    }
+    return out;
+}
+
+/// Asks the backend's `method` for an import that `checkNV12Targets` and the caller's own checks
+/// of `desc` have passed, and publishes what it imported. The backend writes to a scratch value:
+/// `*out` changes on success alone, whatever the backend wrote before it failed.
+///
+/// Optional backend contract, one method per platform, each registering `y_id` alone for a
+/// single-plane surface and `y_id` with `uv_id` over one backing for an NV12 one, and neither
+/// ID nor `release_token` on any error:
+///   pub fn importIOSurfaceNV12(self: *Backend, y_id: u32, uv_id: u32, desc: *const abi.IOSurfaceDesc, release_token: u64, out: *abi.ExternalNV12Out, diag: *Diag) Error!void
+///   pub fn importD3DTextureNV12(self: *Backend, y_id: u32, uv_id: u32, desc: *const abi.D3DTextureDesc, release_token: u64, out: *abi.ExternalNV12Out, diag: *Diag) Error!void
+///   pub fn importDMABufNV12(self: *Backend, y_id: u32, uv_id: u32, desc: *const abi.DMABufDesc, release_token: u64, out: *abi.ExternalNV12Out, diag: *Diag) Error!void
+/// `out` comes in with `struct_size` set and every other field 0.
+fn dispatchImportNV12(
+    comptime Impl: type,
+    comptime method: []const u8,
+    comptime unsupported: []const u8,
+    dev: *Device,
+    impl: *Impl,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc: anytype,
+    release_token: u64,
+    out: *abi.ExternalNV12Out,
+    diag: *Diag,
+) abi.Status {
+    if (!@hasDecl(Impl, method)) {
+        diag.set(unsupported);
+        return .err_unsupported;
+    }
+    var imported: abi.ExternalNV12Out = .{};
+    @field(Impl, method)(impl, y_image_id, uv_image_id, desc, release_token, &imported, diag) catch |err| {
+        if (err == error.DeviceLost or impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    imported.struct_size = @sizeOf(abi.ExternalNV12Out);
+    imported.reserved = 0;
+    out.* = imported;
+    return .ok;
+}
+
+fn callImportIOSurfaceNV12(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc_opt: ?*const abi.IOSurfaceDesc,
+    release_token: u64,
+    out_opt: ?*abi.ExternalNV12Out,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const desc = desc_opt orelse {
+        diag.set("desc is null");
+        return .err_invalid_argument;
+    };
+    const out = checkNV12Targets(y_image_id, uv_image_id, out_opt, diag) orelse return .err_invalid_argument;
+    if (desc.struct_size != @sizeOf(abi.IOSurfaceDesc)) {
+        diag.print("IOSurfaceDesc struct_size mismatch: got {d}, want {d}", .{
+            desc.struct_size,
+            @sizeOf(abi.IOSurfaceDesc),
+        });
+        return .err_invalid_argument;
+    }
+    if ((desc.flags & ~abi.external_image_flag_opaque) != 0) {
+        diag.print("IOSurfaceDesc contains unknown flags: 0x{x}", .{desc.flags});
+        return .err_invalid_argument;
+    }
+    if (desc.surface == 0) {
+        diag.set("IOSurfaceDesc surface is 0");
+        return .err_invalid_argument;
+    }
+    if (desc.shared_event != 0 or desc.shared_event_value != 0) {
+        diag.set("IOSurfaceDesc shared_event is not supported");
+        return .err_unsupported;
+    }
+    return dispatchImportNV12(
+        Impl,
+        "importIOSurfaceNV12",
+        "IOSurface NV12 external image import is not supported by this backend",
+        dev,
+        impl,
+        y_image_id,
+        uv_image_id,
+        desc,
+        release_token,
+        out,
+        diag,
+    );
+}
+
+fn callImportD3DTextureNV12(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc_opt: ?*const abi.D3DTextureDesc,
+    release_token: u64,
+    out_opt: ?*abi.ExternalNV12Out,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const desc = desc_opt orelse {
+        diag.set("desc is null");
+        return .err_invalid_argument;
+    };
+    const out = checkNV12Targets(y_image_id, uv_image_id, out_opt, diag) orelse return .err_invalid_argument;
+    if (desc.struct_size != @sizeOf(abi.D3DTextureDesc)) {
+        diag.print("D3DTextureDesc struct_size mismatch: got {d}, want {d}", .{
+            desc.struct_size,
+            @sizeOf(abi.D3DTextureDesc),
+        });
+        return .err_invalid_argument;
+    }
+    if ((desc.flags & ~abi.external_image_flag_opaque) != 0) {
+        diag.print("D3DTextureDesc contains unknown flags: 0x{x}", .{desc.flags});
+        return .err_invalid_argument;
+    }
+    if (desc.handle == 0) {
+        diag.set("D3DTextureDesc handle is 0");
+        return .err_invalid_argument;
+    }
+    return dispatchImportNV12(
+        Impl,
+        "importD3DTextureNV12",
+        "Direct3D 12 NV12 external image import is not supported by this backend",
+        dev,
+        impl,
+        y_image_id,
+        uv_image_id,
+        desc,
+        release_token,
+        out,
+        diag,
+    );
+}
+
+fn callImportDMABufNV12(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc_opt: ?*const abi.DMABufDesc,
+    release_token: u64,
+    out_opt: ?*abi.ExternalNV12Out,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const desc = desc_opt orelse {
+        diag.set("desc is null");
+        return .err_invalid_argument;
+    };
+    const out = checkNV12Targets(y_image_id, uv_image_id, out_opt, diag) orelse return .err_invalid_argument;
+    // The planes, the format and the modifier are the backend's to check, as they are for
+    // ggfx_image_import_dmabuf.
+    if (desc.struct_size != @sizeOf(abi.DMABufDesc)) {
+        diag.print("DMABufDesc struct_size mismatch: got {d}, want {d}", .{
+            desc.struct_size,
+            @sizeOf(abi.DMABufDesc),
+        });
+        return .err_invalid_argument;
+    }
+    return dispatchImportNV12(
+        Impl,
+        "importDMABufNV12",
+        "DMA-BUF NV12 external image import is not supported by this backend",
+        dev,
+        impl,
+        y_image_id,
+        uv_image_id,
+        desc,
+        release_token,
+        out,
+        diag,
+    );
+}
+
+/// Optional backend contract for the NV12 modifiers of Vulkan DMA-BUF import:
+///   pub fn queryVulkanDRMNV12Info(self: *Backend, out_mods: ?[*]u64, mod_cap: u32, out_count: *u32, diag: *Diag) Error!void
+/// It writes at most `mod_cap` modifiers to `out_mods`, which is null only when `mod_cap` is 0,
+/// and stores how many there are in all in `out_count`, which comes in as 0. Any thread may call
+/// it. `*out_count` of the caller changes on success alone.
+fn callVulkanDRMNV12Info(
+    comptime Impl: type,
+    dev: *Device,
+    impl: *Impl,
+    out_mods_opt: ?[*]u64,
+    mod_cap: u32,
+    out_count_opt: ?*u32,
+    diag: *Diag,
+) abi.Status {
+    if (!checkNotLost(dev, diag)) return .err_device_lost;
+    const out_count = out_count_opt orelse {
+        diag.set("out_count is null");
+        return .err_invalid_argument;
+    };
+    if (mod_cap > 0 and out_mods_opt == null) {
+        diag.set("out_mods is null with non-zero mod_cap");
+        return .err_invalid_argument;
+    }
+    if (!@hasDecl(Impl, "queryVulkanDRMNV12Info")) {
+        diag.set("DMA-BUF NV12 external image import is not supported by this backend");
+        return .err_unsupported;
+    }
+    var count: u32 = 0;
+    impl.queryVulkanDRMNV12Info(out_mods_opt, mod_cap, &count, diag) catch |err| {
+        if (err == error.DeviceLost or impl.isDeviceLost()) {
+            dev.markLost();
+            return .err_device_lost;
+        }
+        return errors.toStatus(err);
+    };
+    out_count.* = count;
     return .ok;
 }
 
@@ -1269,6 +1537,110 @@ pub export fn ggfx_image_import_d3d_texture(
         out_height_opt,
         &diag,
     );
+}
+
+// The three NV12 imports take eight arguments, as many as the two above may.
+pub export fn ggfx_image_import_iosurface_nv12(
+    dev_opt: ?*Device,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc_opt: ?*const abi.IOSurfaceDesc,
+    release_token: u64,
+    out_opt: ?*abi.ExternalNV12Out,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    const pool = enterAutoreleasePool();
+    defer leaveAutoreleasePool(pool);
+
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callImportIOSurfaceNV12(
+        backend.Impl,
+        dev,
+        dev.impl,
+        y_image_id,
+        uv_image_id,
+        desc_opt,
+        release_token,
+        out_opt,
+        &diag,
+    );
+}
+
+pub export fn ggfx_image_import_d3d_texture_nv12(
+    dev_opt: ?*Device,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc_opt: ?*const abi.D3DTextureDesc,
+    release_token: u64,
+    out_opt: ?*abi.ExternalNV12Out,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callImportD3DTextureNV12(
+        backend.Impl,
+        dev,
+        dev.impl,
+        y_image_id,
+        uv_image_id,
+        desc_opt,
+        release_token,
+        out_opt,
+        &diag,
+    );
+}
+
+pub export fn ggfx_image_import_dmabuf_nv12(
+    dev_opt: ?*Device,
+    y_image_id: u32,
+    uv_image_id: u32,
+    desc_opt: ?*const abi.DMABufDesc,
+    release_token: u64,
+    out_opt: ?*abi.ExternalNV12Out,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callImportDMABufNV12(
+        backend.Impl,
+        dev,
+        dev.impl,
+        y_image_id,
+        uv_image_id,
+        desc_opt,
+        release_token,
+        out_opt,
+        &diag,
+    );
+}
+
+pub export fn ggfx_vulkan_drm_nv12_info(
+    dev_opt: ?*Device,
+    out_mods_opt: ?[*]u64,
+    mod_cap: u32,
+    out_count_opt: ?*u32,
+    err_buf: ?[*]u8,
+    err_cap: usize,
+) callconv(.c) abi.Status {
+    var diag = Diag.init(err_buf, err_cap);
+    const dev = dev_opt orelse {
+        diag.set("dev is null");
+        return .err_invalid_argument;
+    };
+    return callVulkanDRMNV12Info(backend.Impl, dev, dev.impl, out_mods_opt, mod_cap, out_count_opt, &diag);
 }
 
 pub export fn ggfx_image_retire_poll(
@@ -1860,7 +2232,7 @@ test "external image dispatch publishes dimensions only on success, clamps forma
             out.format_count = if (self.overreport_formats) 99 else 2;
             out.formats[0] = 0x42475241; // 'BGRA'
             out.formats[1] = 0x52474241; // 'RGBA'
-            out.reserved = 0xDEAD_BEEF;
+            out.nv12_flags = 0xDEAD_BEEF;
         }
 
         pub fn dx12ExternalInfo(self: *const @This(), out: *abi.DX12ExternalInfo) void {
@@ -1873,7 +2245,7 @@ test "external image dispatch publishes dimensions only on success, clamps forma
             out.formats[0] = 87;
             out.formats[1] = 88;
             out.formats[2] = 28;
-            out.reserved = 0xDEAD_BEEF;
+            out.nv12_flags = 0xDEAD_BEEF;
         }
 
         pub fn importIOSurfaceImage(
@@ -1931,7 +2303,8 @@ test "external image dispatch publishes dimensions only on success, clamps forma
     var err_buf: [256]u8 = @splat(0);
     var diag = Diag.init(&err_buf, err_buf.len);
 
-    // Info queries succeed, preserve struct_size, clear reserved, and clamp format_count <= 8.
+    // Info queries succeed, preserve struct_size, and clamp format_count <= 8. A backend without
+    // the NV12 imports reports no NV12 flags, whatever it wrote there.
     mock.overreport_formats = true;
     var m_info = std.mem.zeroes(abi.MetalExternalInfo);
     m_info.struct_size = @sizeOf(abi.MetalExternalInfo);
@@ -1939,7 +2312,7 @@ test "external image dispatch publishes dimensions only on success, clamps forma
     try std.testing.expectEqual(@as(u32, @sizeOf(abi.MetalExternalInfo)), m_info.struct_size);
     try std.testing.expectEqual(@as(u32, 1), m_info.available);
     try std.testing.expectEqual(@as(u32, abi.external_max_formats), m_info.format_count);
-    try std.testing.expectEqual(@as(u32, 0), m_info.reserved);
+    try std.testing.expectEqual(@as(u32, 0), m_info.nv12_flags);
 
     var d_info = std.mem.zeroes(abi.DX12ExternalInfo);
     d_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
@@ -1948,7 +2321,7 @@ test "external image dispatch publishes dimensions only on success, clamps forma
     try std.testing.expectEqual(@as(u32, 0x1234_5678), d_info.adapter_luid_low);
     try std.testing.expectEqual(@as(i32, -1), d_info.adapter_luid_high);
     try std.testing.expectEqual(@as(u32, abi.external_max_formats), d_info.format_count);
-    try std.testing.expectEqual(@as(u32, 0), d_info.reserved);
+    try std.testing.expectEqual(@as(u32, 0), d_info.nv12_flags);
 
     // Import failure leaves out_width/out_height untouched even if backend mutates its scratch out params.
     const io_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = 0x1234 };
@@ -2000,6 +2373,565 @@ test "external image dispatch publishes dimensions only on success, clamps forma
     try std.testing.expect(dev2.isLost());
     try std.testing.expectEqual(@as(u32, 33), w);
     try std.testing.expectEqual(@as(u32, 19), h);
+}
+
+test "NV12 exports take eight arguments, the info query six" {
+    // Go calls these through purego, which passes at most eight arguments in registers the way
+    // darwin/arm64 expects.
+    const fn_len = struct {
+        fn of(comptime f: anytype) usize {
+            return @typeInfo(@TypeOf(f)).@"fn".param_types.len;
+        }
+    };
+    try std.testing.expectEqual(@as(usize, 8), fn_len.of(ggfx_image_import_iosurface_nv12));
+    try std.testing.expectEqual(@as(usize, 8), fn_len.of(ggfx_image_import_d3d_texture_nv12));
+    try std.testing.expectEqual(@as(usize, 8), fn_len.of(ggfx_image_import_dmabuf_nv12));
+    try std.testing.expectEqual(@as(usize, 6), fn_len.of(ggfx_vulkan_drm_nv12_info));
+    try std.testing.expectEqual(@as(usize, 8), fn_len.of(ggfx_image_import_iosurface));
+    try std.testing.expectEqual(@as(usize, 8), fn_len.of(ggfx_image_import_d3d_texture));
+}
+
+test "NV12 external image exports enforce validation, leave out untouched, and are unsupported on the null backend" {
+    if (backend.Impl != null_backend.Backend) return;
+
+    const out_size: u32 = @sizeOf(abi.ExternalNV12Out);
+    const Probe = struct {
+        /// An out as a caller passes it, but with every byte after struct_size a sentinel.
+        fn fresh() abi.ExternalNV12Out {
+            var out: abi.ExternalNV12Out = undefined;
+            @memset(std.mem.asBytes(&out), 0xC3);
+            out.struct_size = @sizeOf(abi.ExternalNV12Out);
+            return out;
+        }
+
+        fn expectUntouched(out: *const abi.ExternalNV12Out, struct_size: u32) !void {
+            try std.testing.expectEqual(struct_size, out.struct_size);
+            for (std.mem.asBytes(out)[@sizeOf(u32)..]) |b| try std.testing.expectEqual(@as(u8, 0xC3), b);
+        }
+
+        fn expectDiag(buf: []const u8, needle: []const u8) !void {
+            try std.testing.expect(std.mem.indexOf(u8, std.mem.sliceTo(buf, 0), needle) != null);
+        }
+    };
+
+    var err_buf: [256]u8 = @splat(0);
+    var out = Probe.fresh();
+
+    const io_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = 0x1000 };
+    const d3d_desc = abi.D3DTextureDesc{ .struct_size = @sizeOf(abi.D3DTextureDesc), .flags = 0, .handle = 0x2000 };
+    var dmabuf_desc: abi.DMABufDesc = std.mem.zeroes(abi.DMABufDesc);
+    dmabuf_desc.struct_size = @sizeOf(abi.DMABufDesc);
+    dmabuf_desc.width = 64;
+    dmabuf_desc.height = 36;
+    dmabuf_desc.fourcc = abi.drm_format_nv12;
+    dmabuf_desc.sync_file_fd = -1;
+    dmabuf_desc.plane_count = 2;
+
+    var mods: [4]u64 = @splat(0x5151_5151_5151_5151);
+    var mod_count: u32 = 0xABCD_0123;
+
+    // 1. A null device fails every export and writes nothing.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(null, 1, 2, &io_desc, 10, &out, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "dev is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(null, 1, 2, &d3d_desc, 10, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(null, 1, 2, &dmabuf_desc, 10, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_nv12_info(null, &mods, mods.len, &mod_count, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "dev is null");
+    try Probe.expectUntouched(&out, out_size);
+    try std.testing.expectEqual(@as(u32, 0xABCD_0123), mod_count);
+
+    const opts = abi.DeviceOptions{
+        .struct_size = @sizeOf(abi.DeviceOptions),
+        .abi_version = abi.driver_abi_version,
+        .backend = @backingInt(abi.Backend.null),
+        .color_space = 1,
+        .flags = 0,
+        .frames_in_flight = 2,
+        .dx_feature_level = 0,
+        .main_thread_mode = 0,
+        .reserved = .{ 0, 0 },
+    };
+    var dev: ?*Device = null;
+    var caps: abi.DriverCaps = undefined;
+    try std.testing.expectEqual(abi.Status.ok, ggfx_device_create(&opts, &dev, &caps, &err_buf, err_buf.len));
+    errdefer _ = ggfx_device_destroy(dev, &err_buf, err_buf.len);
+
+    // 2. A null desc and a null out.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, null, 1, &out, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "desc is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, null, 1, &out, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "desc is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, 1, 2, null, 1, &out, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "desc is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, &io_desc, 1, null, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "out is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d3d_desc, 1, null, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "out is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &dmabuf_desc, 1, null, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "out is null");
+    try Probe.expectUntouched(&out, out_size);
+
+    // 3. out.struct_size must be the struct's size exactly: nothing is read or written past it.
+    for ([_]u32{ 0, 4, out_size - 4, out_size + 4, 0xFFFF_FFFF }) |bad_sz| {
+        out = Probe.fresh();
+        out.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, &io_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "ExternalNV12Out struct_size mismatch");
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d3d_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "ExternalNV12Out struct_size mismatch");
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &dmabuf_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "ExternalNV12Out struct_size mismatch");
+        try Probe.expectUntouched(&out, bad_sz);
+    }
+    var tiny_out: u32 align(@alignOf(abi.ExternalNV12Out)) = 4;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, &io_desc, 1, @ptrCast(&tiny_out), &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d3d_desc, 1, @ptrCast(&tiny_out), &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &dmabuf_desc, 1, @ptrCast(&tiny_out), &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(u32, 4), tiny_out);
+    out = Probe.fresh();
+
+    // 4. Both IDs non-zero and different.
+    const IDs = struct { y: u32, uv: u32, diag: []const u8 };
+    for ([_]IDs{
+        .{ .y = 0, .uv = 2, .diag = "y_image_id must not be 0" },
+        .{ .y = 1, .uv = 0, .diag = "uv_image_id must not be 0" },
+        .{ .y = 0, .uv = 0, .diag = "y_image_id must not be 0" },
+        .{ .y = 7, .uv = 7, .diag = "must differ" },
+    }) |ids| {
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, ids.y, ids.uv, &io_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, ids.diag);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, ids.y, ids.uv, &d3d_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, ids.diag);
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, ids.y, ids.uv, &dmabuf_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, ids.diag);
+    }
+    try Probe.expectUntouched(&out, out_size);
+
+    // 5. desc.struct_size must be exact too, and a short desc is read at offset 0 alone.
+    for ([_]u32{ 0, 4, @sizeOf(abi.IOSurfaceDesc) - 8, @sizeOf(abi.IOSurfaceDesc) + 8 }) |bad_sz| {
+        var d = io_desc;
+        d.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "IOSurfaceDesc struct_size mismatch");
+    }
+    for ([_]u32{ 0, 4, @sizeOf(abi.D3DTextureDesc) - 8, @sizeOf(abi.D3DTextureDesc) + 8 }) |bad_sz| {
+        var d = d3d_desc;
+        d.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "D3DTextureDesc struct_size mismatch");
+    }
+    for ([_]u32{ 0, 4, @sizeOf(abi.DMABufDesc) - 24, @sizeOf(abi.DMABufDesc) + 24 }) |bad_sz| {
+        var d = dmabuf_desc;
+        d.struct_size = bad_sz;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "DMABufDesc struct_size mismatch");
+    }
+    var tiny_desc: [2]u32 align(8) = .{ 8, 0xFFFF_FFFF };
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, @ptrCast(&tiny_desc), 1, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, @ptrCast(&tiny_desc), 1, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_dmabuf_nv12(dev, 1, 2, @ptrCast(&tiny_desc), 1, &out, &err_buf, err_buf.len));
+    try Probe.expectUntouched(&out, out_size);
+
+    // 6. The descriptors' own fields are checked as the single-plane imports check them.
+    for ([_]u32{ 2, 3, 1 << 31, 0xFFFF_FFFF }) |bad_flags| {
+        var io = io_desc;
+        io.flags = bad_flags;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, &io, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "unknown flags");
+        var d3d = d3d_desc;
+        d3d.flags = bad_flags;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d3d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "unknown flags");
+    }
+    {
+        var d = io_desc;
+        d.surface = 0;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_iosurface_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "surface is 0");
+    }
+    {
+        var d = io_desc;
+        d.shared_event = 0x5555;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_iosurface_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "shared_event");
+        d.shared_event = 0;
+        d.shared_event_value = 1;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_iosurface_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "shared_event");
+    }
+    {
+        var d = d3d_desc;
+        d.handle = 0;
+        try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "handle is 0");
+    }
+    try Probe.expectUntouched(&out, out_size);
+
+    // 7. What passes every check reaches a backend that has no NV12 import: unsupported, with a
+    // message that says so, and out as it was. The opaque flag is no error.
+    {
+        var io = io_desc;
+        io.flags = abi.external_image_flag_opaque;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_iosurface_nv12(dev, 1, 2, &io, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "IOSurface NV12 external image import is not supported by this backend");
+        var d3d = d3d_desc;
+        d3d.flags = abi.external_image_flag_opaque;
+        d3d.fence_value = 42;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d3d, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "Direct3D 12 NV12 external image import is not supported by this backend");
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &dmabuf_desc, 1, &out, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "DMA-BUF NV12 external image import is not supported by this backend");
+        // A single-plane format goes the same way: the export is for both.
+        var rgba = dmabuf_desc;
+        rgba.fourcc = abi.drm_format_abgr8888;
+        rgba.plane_count = 1;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &rgba, 1, &out, &err_buf, err_buf.len));
+    }
+    try Probe.expectUntouched(&out, out_size);
+
+    // 8. The single-plane DMA-BUF import never takes NV12, and says where it goes.
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_dmabuf(dev, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "ggfx_image_import_dmabuf_nv12");
+    {
+        var rgba = dmabuf_desc;
+        rgba.fourcc = abi.drm_format_argb8888;
+        rgba.plane_count = 1;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_dmabuf(dev, 1, &rgba, 1, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "DMA-BUF external image import is not supported by this backend");
+        // A desc of another size is not read for its format.
+        var short = dmabuf_desc;
+        short.struct_size = 8;
+        try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_image_import_dmabuf(dev, 1, &short, 1, &err_buf, err_buf.len));
+        try Probe.expectDiag(&err_buf, "DMA-BUF external image import is not supported by this backend");
+    }
+
+    // 9. The NV12 modifier query: its own null checks, then unsupported, the count as it was.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_nv12_info(dev, &mods, mods.len, null, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "out_count is null");
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, ggfx_vulkan_drm_nv12_info(dev, null, 4, &mod_count, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "out_mods is null with non-zero mod_cap");
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_vulkan_drm_nv12_info(dev, null, 0, &mod_count, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "not supported by this backend");
+    try std.testing.expectEqual(abi.Status.err_unsupported, ggfx_vulkan_drm_nv12_info(dev, &mods, mods.len, &mod_count, &err_buf, err_buf.len));
+    try std.testing.expectEqual(@as(u32, 0xABCD_0123), mod_count);
+    for (mods) |m| try std.testing.expectEqual(@as(u64, 0x5151_5151_5151_5151), m);
+
+    // 10. A lost device says so before any other argument is looked at, and writes nothing.
+    dev.?.markLost();
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_iosurface_nv12(dev, 0, 0, null, 0, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_iosurface_nv12(dev, 1, 2, &io_desc, 1, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_d3d_texture_nv12(dev, 0, 0, null, 0, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_d3d_texture_nv12(dev, 1, 2, &d3d_desc, 1, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_dmabuf_nv12(dev, 0, 0, null, 0, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_dmabuf_nv12(dev, 1, 2, &dmabuf_desc, 1, &out, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_image_import_dmabuf(dev, 1, &dmabuf_desc, 1, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_vulkan_drm_nv12_info(dev, null, 4, null, &err_buf, err_buf.len));
+    try std.testing.expectEqual(abi.Status.err_device_lost, ggfx_vulkan_drm_nv12_info(dev, &mods, mods.len, &mod_count, &err_buf, err_buf.len));
+    try Probe.expectDiag(&err_buf, "device is lost");
+    try Probe.expectUntouched(&out, out_size);
+    try std.testing.expectEqual(@as(u32, 0xABCD_0123), mod_count);
+
+    try std.testing.expectEqual(abi.Status.ok, ggfx_device_destroy(dev, &err_buf, err_buf.len));
+}
+
+test "NV12 dispatch publishes out only on success, passes IDs and token through, gates the info flags, and latches device-lost" {
+    const MockBackend = struct {
+        fail_err: ?Error = null,
+        lost: bool = false,
+        single_plane: bool = false,
+        available: u32 = 1,
+        calls: u32 = 0,
+        last_y: u32 = 0,
+        last_uv: u32 = 0,
+        last_token: u64 = 0,
+        /// The scratch out as the backend received it.
+        seen: abi.ExternalNV12Out = undefined,
+        nv12_mods: []const u64 = &.{},
+        last_mod_cap: u32 = 0,
+        seen_count: u32 = 0xFFFF_FFFF,
+
+        pub fn isDeviceLost(self: *const @This()) bool {
+            return self.lost;
+        }
+
+        pub fn metalExternalInfo(self: *const @This(), out: *abi.MetalExternalInfo) void {
+            out.available = self.available;
+            out.format_count = 2;
+            out.formats[0] = 0x42475241; // 'BGRA'
+            out.formats[1] = 0x52474241; // 'RGBA'
+            out.nv12_flags = 0xDEAD_BEEF;
+        }
+
+        pub fn dx12ExternalInfo(self: *const @This(), out: *abi.DX12ExternalInfo) void {
+            out.available = self.available;
+            out.format_count = 3;
+            out.formats[0] = 87;
+            out.formats[1] = 88;
+            out.formats[2] = 28;
+            out.nv12_flags = 0xDEAD_BEEF;
+        }
+
+        fn import(
+            self: *@This(),
+            y_id: u32,
+            uv_id: u32,
+            release_token: u64,
+            out: *abi.ExternalNV12Out,
+            diag: *Diag,
+            w: u32,
+            h: u32,
+        ) Error!void {
+            self.calls += 1;
+            self.last_y = y_id;
+            self.last_uv = uv_id;
+            self.last_token = release_token;
+            self.seen = out.*;
+            // Whatever comes of it, the backend scribbles over all it was given.
+            out.* = .{
+                .struct_size = 0xBAD0_BAD0,
+                .width = w,
+                .height = h,
+                .uv_width = if (self.single_plane) 0 else (w + 1) / 2,
+                .uv_height = if (self.single_plane) 0 else (h + 1) / 2,
+                .yuv_matrix = if (self.single_plane) 0 else abi.yuv_matrix_bt709,
+                .yuv_range = if (self.single_plane) 0 else abi.yuv_range_limited,
+                .reserved = 0xBAD1_BAD1,
+            };
+            if (self.fail_err) |err| {
+                diag.set("mock nv12 failure");
+                return err;
+            }
+        }
+
+        pub fn importIOSurfaceNV12(
+            self: *@This(),
+            y_id: u32,
+            uv_id: u32,
+            _: *const abi.IOSurfaceDesc,
+            release_token: u64,
+            out: *abi.ExternalNV12Out,
+            diag: *Diag,
+        ) Error!void {
+            return self.import(y_id, uv_id, release_token, out, diag, 17, 9);
+        }
+
+        pub fn importD3DTextureNV12(
+            self: *@This(),
+            y_id: u32,
+            uv_id: u32,
+            _: *const abi.D3DTextureDesc,
+            release_token: u64,
+            out: *abi.ExternalNV12Out,
+            diag: *Diag,
+        ) Error!void {
+            return self.import(y_id, uv_id, release_token, out, diag, 1920, 1080);
+        }
+
+        pub fn importDMABufNV12(
+            self: *@This(),
+            y_id: u32,
+            uv_id: u32,
+            desc: *const abi.DMABufDesc,
+            release_token: u64,
+            out: *abi.ExternalNV12Out,
+            diag: *Diag,
+        ) Error!void {
+            return self.import(y_id, uv_id, release_token, out, diag, desc.width, desc.height);
+        }
+
+        pub fn queryVulkanDRMNV12Info(
+            self: *@This(),
+            out_mods: ?[*]u64,
+            mod_cap: u32,
+            out_count: *u32,
+            diag: *Diag,
+        ) Error!void {
+            self.last_mod_cap = mod_cap;
+            self.seen_count = out_count.*;
+            out_count.* = @intCast(self.nv12_mods.len);
+            if (out_mods) |dst| {
+                const n = @min(mod_cap, self.nv12_mods.len);
+                @memcpy(dst[0..n], self.nv12_mods[0..n]);
+            }
+            if (self.fail_err) |err| {
+                diag.set("mock nv12 info failure");
+                return err;
+            }
+        }
+    };
+
+    var dev = Device{ .alloc_state = .init, .impl = undefined };
+    var mock = MockBackend{};
+    var err_buf: [256]u8 = @splat(0);
+    var diag = Diag.init(&err_buf, err_buf.len);
+
+    // The info queries keep the one NV12 flag there is, of a backend that has the import and
+    // says it is available, and drop every other bit.
+    var m_info = std.mem.zeroes(abi.MetalExternalInfo);
+    m_info.struct_size = @sizeOf(abi.MetalExternalInfo);
+    try std.testing.expectEqual(abi.Status.ok, callMetalExternalInfo(MockBackend, &dev, &mock, &m_info, &diag));
+    try std.testing.expectEqual(abi.external_nv12_flag_supported, m_info.nv12_flags);
+    try std.testing.expectEqual(@as(u32, 2), m_info.format_count);
+    var d_info = std.mem.zeroes(abi.DX12ExternalInfo);
+    d_info.struct_size = @sizeOf(abi.DX12ExternalInfo);
+    try std.testing.expectEqual(abi.Status.ok, callDX12ExternalInfo(MockBackend, &dev, &mock, &d_info, &diag));
+    try std.testing.expectEqual(abi.external_nv12_flag_supported, d_info.nv12_flags);
+    try std.testing.expectEqual(@as(u32, 3), d_info.format_count);
+    mock.available = 0;
+    try std.testing.expectEqual(abi.Status.ok, callMetalExternalInfo(MockBackend, &dev, &mock, &m_info, &diag));
+    try std.testing.expectEqual(@as(u32, 0), m_info.nv12_flags);
+    try std.testing.expectEqual(abi.Status.ok, callDX12ExternalInfo(MockBackend, &dev, &mock, &d_info, &diag));
+    try std.testing.expectEqual(@as(u32, 0), d_info.nv12_flags);
+    mock.available = 1;
+
+    const io_desc = abi.IOSurfaceDesc{ .struct_size = @sizeOf(abi.IOSurfaceDesc), .flags = 0, .surface = 0x1234 };
+    const d3d_desc = abi.D3DTextureDesc{ .struct_size = @sizeOf(abi.D3DTextureDesc), .flags = 0, .handle = 0x5678 };
+    var dmabuf_desc: abi.DMABufDesc = std.mem.zeroes(abi.DMABufDesc);
+    dmabuf_desc.struct_size = @sizeOf(abi.DMABufDesc);
+    dmabuf_desc.width = 64;
+    dmabuf_desc.height = 36;
+    dmabuf_desc.fourcc = abi.drm_format_nv12;
+    dmabuf_desc.plane_count = 2;
+
+    const before = abi.ExternalNV12Out{
+        .width = 111,
+        .height = 222,
+        .uv_width = 333,
+        .uv_height = 444,
+        .yuv_matrix = 555,
+        .yuv_range = 666,
+        .reserved = 777,
+    };
+    var out = before;
+
+    // What fails validation never reaches the backend.
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callImportIOSurfaceNV12(MockBackend, &dev, &mock, 5, 5, &io_desc, 1, &out, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callImportD3DTextureNV12(MockBackend, &dev, &mock, 0, 5, &d3d_desc, 1, &out, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callImportDMABufNV12(MockBackend, &dev, &mock, 5, 0, &dmabuf_desc, 1, &out, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callImportDMABufNV12(MockBackend, &dev, &mock, 5, 6, &dmabuf_desc, 1, null, &diag));
+    try std.testing.expectEqual(@as(u32, 0), mock.calls);
+    try std.testing.expectEqual(before, out);
+
+    // A backend failure leaves out as it was, though the backend wrote to what it was given.
+    mock.fail_err = error.Unsupported;
+    try std.testing.expectEqual(abi.Status.err_unsupported, callImportIOSurfaceNV12(MockBackend, &dev, &mock, 5, 6, &io_desc, 99, &out, &diag));
+    try std.testing.expectEqualStrings("mock nv12 failure", diag.slice());
+    try std.testing.expectEqual(before, out);
+    mock.fail_err = error.DuplicateHandle;
+    try std.testing.expectEqual(abi.Status.err_duplicate_handle, callImportD3DTextureNV12(MockBackend, &dev, &mock, 5, 6, &d3d_desc, 99, &out, &diag));
+    try std.testing.expectEqual(before, out);
+    mock.fail_err = error.InvalidArgument;
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callImportDMABufNV12(MockBackend, &dev, &mock, 5, 6, &dmabuf_desc, 99, &out, &diag));
+    try std.testing.expectEqual(before, out);
+    try std.testing.expectEqual(@as(u32, 3), mock.calls);
+    try std.testing.expect(!dev.isLost());
+
+    // Success publishes what was imported, with the size and the reserved word set here. The
+    // backend is handed an out of its own, with struct_size set and nothing else.
+    mock.fail_err = null;
+    try std.testing.expectEqual(abi.Status.ok, callImportIOSurfaceNV12(MockBackend, &dev, &mock, 7, 8, &io_desc, 101, &out, &diag));
+    try std.testing.expectEqual(abi.ExternalNV12Out{}, mock.seen);
+    try std.testing.expectEqual(abi.ExternalNV12Out{
+        .width = 17,
+        .height = 9,
+        .uv_width = 9,
+        .uv_height = 5,
+        .yuv_matrix = abi.yuv_matrix_bt709,
+        .yuv_range = abi.yuv_range_limited,
+    }, out);
+    try std.testing.expectEqual(@as(u32, 7), mock.last_y);
+    try std.testing.expectEqual(@as(u32, 8), mock.last_uv);
+    try std.testing.expectEqual(@as(u64, 101), mock.last_token);
+
+    out = before;
+    try std.testing.expectEqual(abi.Status.ok, callImportD3DTextureNV12(MockBackend, &dev, &mock, 9, 10, &d3d_desc, 102, &out, &diag));
+    try std.testing.expectEqual(abi.ExternalNV12Out{
+        .width = 1920,
+        .height = 1080,
+        .uv_width = 960,
+        .uv_height = 540,
+        .yuv_matrix = abi.yuv_matrix_bt709,
+        .yuv_range = abi.yuv_range_limited,
+    }, out);
+    try std.testing.expectEqual(@as(u32, 9), mock.last_y);
+    try std.testing.expectEqual(@as(u32, 10), mock.last_uv);
+    try std.testing.expectEqual(@as(u64, 102), mock.last_token);
+
+    out = before;
+    try std.testing.expectEqual(abi.Status.ok, callImportDMABufNV12(MockBackend, &dev, &mock, 11, 12, &dmabuf_desc, 0, &out, &diag));
+    try std.testing.expectEqual(abi.ExternalNV12Out{
+        .width = 64,
+        .height = 36,
+        .uv_width = 32,
+        .uv_height = 18,
+        .yuv_matrix = abi.yuv_matrix_bt709,
+        .yuv_range = abi.yuv_range_limited,
+    }, out);
+    try std.testing.expectEqual(@as(u32, 11), mock.last_y);
+    try std.testing.expectEqual(@as(u32, 12), mock.last_uv);
+    try std.testing.expectEqual(@as(u64, 0), mock.last_token);
+
+    // A single-plane import is told by a chroma size of 0.
+    mock.single_plane = true;
+    out = before;
+    try std.testing.expectEqual(abi.Status.ok, callImportIOSurfaceNV12(MockBackend, &dev, &mock, 13, 14, &io_desc, 103, &out, &diag));
+    try std.testing.expectEqual(abi.ExternalNV12Out{ .width = 17, .height = 9 }, out);
+    mock.single_plane = false;
+
+    // The modifier query: the count is of all there are, whatever the room; a failure leaves the
+    // caller's count as it was.
+    const all_mods = [_]u64{ 0, 0x0100_0000_0000_0002, 0x0100_0000_0000_0004 };
+    mock.nv12_mods = &all_mods;
+    var mods: [2]u64 = @splat(0xEEEE_EEEE_EEEE_EEEE);
+    var count: u32 = 0xABCD;
+    try std.testing.expectEqual(abi.Status.ok, callVulkanDRMNV12Info(MockBackend, &dev, &mock, &mods, mods.len, &count, &diag));
+    try std.testing.expectEqual(@as(u32, 3), count);
+    try std.testing.expectEqual(@as(u32, 0), mock.seen_count);
+    try std.testing.expectEqual(@as(u32, 2), mock.last_mod_cap);
+    try std.testing.expectEqualSlices(u64, all_mods[0..2], &mods);
+    count = 0xABCD;
+    try std.testing.expectEqual(abi.Status.ok, callVulkanDRMNV12Info(MockBackend, &dev, &mock, null, 0, &count, &diag));
+    try std.testing.expectEqual(@as(u32, 3), count);
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callVulkanDRMNV12Info(MockBackend, &dev, &mock, null, 1, &count, &diag));
+    try std.testing.expectEqual(abi.Status.err_invalid_argument, callVulkanDRMNV12Info(MockBackend, &dev, &mock, &mods, mods.len, null, &diag));
+    count = 0xABCD;
+    mock.fail_err = error.OutOfMemory;
+    try std.testing.expectEqual(abi.Status.err_out_of_memory, callVulkanDRMNV12Info(MockBackend, &dev, &mock, &mods, mods.len, &count, &diag));
+    try std.testing.expectEqual(@as(u32, 0xABCD), count);
+    try std.testing.expect(!dev.isLost());
+
+    // A backend that is lost, or says DeviceLost, latches the device; out stays as it was, and
+    // nothing reaches the backend afterwards.
+    out = before;
+    mock.fail_err = error.OutOfMemory;
+    mock.lost = true;
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportD3DTextureNV12(MockBackend, &dev, &mock, 15, 16, &d3d_desc, 104, &out, &diag));
+    try std.testing.expect(dev.isLost());
+    try std.testing.expectEqual(before, out);
+    const calls = mock.calls;
+    mock.fail_err = null;
+    mock.lost = false;
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportIOSurfaceNV12(MockBackend, &dev, &mock, 17, 18, &io_desc, 105, &out, &diag));
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportDMABufNV12(MockBackend, &dev, &mock, 17, 18, &dmabuf_desc, 105, &out, &diag));
+    try std.testing.expectEqual(abi.Status.err_device_lost, callVulkanDRMNV12Info(MockBackend, &dev, &mock, &mods, mods.len, &count, &diag));
+    try std.testing.expectEqual(calls, mock.calls);
+    try std.testing.expectEqual(before, out);
+
+    var dev2 = Device{ .alloc_state = .init, .impl = undefined };
+    mock.fail_err = error.DeviceLost;
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportIOSurfaceNV12(MockBackend, &dev2, &mock, 19, 20, &io_desc, 106, &out, &diag));
+    try std.testing.expect(dev2.isLost());
+    try std.testing.expectEqual(before, out);
+
+    var dev3 = Device{ .alloc_state = .init, .impl = undefined };
+    try std.testing.expectEqual(abi.Status.err_device_lost, callImportDMABufNV12(MockBackend, &dev3, &mock, 19, 20, &dmabuf_desc, 106, &out, &diag));
+    try std.testing.expect(dev3.isLost());
+
+    var dev4 = Device{ .alloc_state = .init, .impl = undefined };
+    count = 0xABCD;
+    try std.testing.expectEqual(abi.Status.err_device_lost, callVulkanDRMNV12Info(MockBackend, &dev4, &mock, &mods, mods.len, &count, &diag));
+    try std.testing.expect(dev4.isLost());
+    try std.testing.expectEqual(@as(u32, 0xABCD), count);
 }
 
 test {

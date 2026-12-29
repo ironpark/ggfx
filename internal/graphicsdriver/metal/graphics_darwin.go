@@ -149,13 +149,16 @@ type Graphics struct {
 	// forceBlitReadbackForTest forces ReadPixels to take the non-unified-memory blit path in tests.
 	forceBlitReadbackForTest bool
 
-	// External IOSurface image capability cache and GPU-retirement tracking.
-	extInfoOnce     sync.Once
-	extInfo         graphicsdriver.IOSurfaceInfo
-	extClosed       atomic.Bool
-	liveExternal    map[*Image]struct{}
-	retiredExternal []retiredExternal
-	extDispatcher   graphicsdriver.ExternalReleaseDispatcher
+	// External IOSurface image capability cache and GPU-retirement tracking. liveExternal are
+	// the external images that are not disposed, and liveExternalBackings the backings they
+	// refer to: one of an NV12 surface is that of two images.
+	extInfoOnce          sync.Once
+	extInfo              graphicsdriver.IOSurfaceInfo
+	extClosed            atomic.Bool
+	liveExternal         map[*Image]struct{}
+	liveExternalBackings map[*externalResource]struct{}
+	retiredExternal      []retiredExternal
+	extDispatcher        graphicsdriver.ExternalReleaseDispatcher
 
 	closed bool
 }
@@ -2241,8 +2244,7 @@ func (g *Graphics) prepareDraw(dst *Image, srcs [graphics.ShaderSrcImageCount]*I
 			st.textures[i] = t
 		}
 		if src := srcs[i]; src != nil && src.external {
-			src.extUsed = true
-			src.extLastUsedGen = g.gen
+			src.extResource.markUsed(g.gen)
 		}
 	}
 
@@ -2520,11 +2522,13 @@ type Image struct {
 	pendingDepthClear bool
 	clearDepth        float32
 
-	// External IOSurface image state (read-only, non-atlased, exact width/height).
+	// External IOSurface image state (read-only, non-atlased, exact width/height). extResource
+	// is the backing, which the two images of an NV12 surface share and which records the use
+	// of its textures. extNV12Plane tells one of those two: texture is then the R8 texture of
+	// the Y plane or the RG8 texture of the chroma plane, which only a shader makes pixels of.
 	external       bool
 	extResource    *externalResource
-	extUsed        bool
-	extLastUsedGen int64
+	extNV12Plane   bool
 	extSwapRB      bool
 	extForceOpaque bool
 }
@@ -2615,6 +2619,10 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.screen {
 		return fmt.Errorf("metal: ReadPixels cannot be called on the screen")
 	}
+	if i.extNV12Plane {
+		// A plane holds Y or CbCr samples, not the RGBA8 pixels the image's format tells of.
+		return fmt.Errorf("metal: ReadPixels cannot be called on a plane of an NV12 external image: %w", errors.ErrUnsupported)
+	}
 	if i.texture == (mtl.Texture{}) {
 		return fmt.Errorf("metal: ReadPixels on a disposed image")
 	}
@@ -2666,8 +2674,7 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		if byRenderPass {
 			err := g.encodeReadback(readbackSrc, readbackFmt, buf, align, bpp, args)
 			if i.external {
-				i.extUsed = true
-				i.extLastUsedGen = g.gen
+				i.extResource.markUsed(g.gen)
 			}
 			if err != nil {
 				errs = append(errs, err)
@@ -2676,8 +2683,7 @@ func (i *Image) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 		} else {
 			g.encodeBlitReadback(i.texture, buf, align, bpp, args)
 			if i.external {
-				i.extUsed = true
-				i.extLastUsedGen = g.gen
+				i.extResource.markUsed(g.gen)
 			}
 		}
 	}

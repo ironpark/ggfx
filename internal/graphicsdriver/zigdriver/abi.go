@@ -194,6 +194,33 @@ const (
 	ExternalImageFlagOpaque uint32 = 1 << 0
 )
 
+// MetalExternalInfo.NV12Flags / DX12ExternalInfo.NV12Flags bits (GGFX_EXTERNAL_NV12_FLAG_*).
+const (
+	// externalNV12FlagSupported says the device imports NV12 through the _nv12 export.
+	externalNV12FlagSupported uint32 = 1 << 0
+)
+
+// drmFormatNV12 is GGFX_DRM_FORMAT_NV12, 'NV12': the one format ggfx_vulkan_drm_nv12_info
+// lists the modifiers of.
+const drmFormatNV12 uint32 = 0x3231564e
+
+// ExternalNV12Out.YUVMatrix values (GGFX_YUV_MATRIX_*): the matrix the surface's own metadata
+// names, or yuvMatrixDefault where it names none.
+const (
+	yuvMatrixDefault uint32 = 0
+	yuvMatrixBT601   uint32 = 1
+	yuvMatrixBT709   uint32 = 2
+	yuvMatrixBT2020  uint32 = 3
+)
+
+// ExternalNV12Out.YUVRange values (GGFX_YUV_RANGE_*): the range the surface's own metadata
+// names, or yuvRangeDefault where it names none.
+const (
+	yuvRangeDefault uint32 = 0
+	yuvRangeLimited uint32 = 1
+	yuvRangeFull    uint32 = 2
+)
+
 // Miscellaneous ABI constants.
 const (
 	DamageFull            uint32 = 0xFFFFFFFF
@@ -589,8 +616,9 @@ type MetalExternalInfo struct {
 	SupportsOpaque      uint32
 	SupportsSharedEvent uint32
 	FormatCount         uint32
-	Formats             [ExternalMaxFormats]uint32
-	Reserved            uint32
+	Formats             [ExternalMaxFormats]uint32 // never an NV12 format
+	// NV12Flags is where a reserved field was, which a driver without NV12 leaves 0.
+	NV12Flags uint32
 }
 
 // IOSurfaceDesc mirrors GgfxIOSurfaceDesc (32 B, align 8).
@@ -613,8 +641,9 @@ type DX12ExternalInfo struct {
 	SupportsFence         uint32
 	SupportsOpaqueSwizzle uint32
 	FormatCount           uint32
-	Formats               [ExternalMaxFormats]uint32
-	Reserved              uint32
+	Formats               [ExternalMaxFormats]uint32 // never DXGI_FORMAT_NV12
+	// NV12Flags is where a reserved field was, which a driver without NV12 leaves 0.
+	NV12Flags uint32
 }
 
 // D3DTextureDesc mirrors GgfxD3DTextureDesc (32 B, align 8).
@@ -625,6 +654,20 @@ type D3DTextureDesc struct {
 	Handle     uint64
 	Fence      uint64
 	FenceValue uint64
+}
+
+// ExternalNV12Out mirrors GgfxExternalNV12Out (32 B, align 4): what one of the three _nv12
+// imports imported. The caller sets StructSize, and the driver writes the rest on success alone.
+type ExternalNV12Out struct {
+	_          structs.HostLayout
+	StructSize uint32
+	Width      uint32 // luma width, > 0
+	Height     uint32 // luma height, > 0
+	UVWidth    uint32 // (Width+1)/2, or 0 for an image of one plane
+	UVHeight   uint32 // (Height+1)/2, or 0 for an image of one plane
+	YUVMatrix  uint32 // yuvMatrix*
+	YUVRange   uint32 // yuvRange*
+	Reserved   uint32
 }
 
 // VerticesHost mirrors GgfxVerticesHost (24 B).
@@ -898,6 +941,11 @@ const (
 	_ = uint(32 - unsafe.Sizeof(D3DTextureDesc{}))
 	_ = uint(unsafe.Alignof(D3DTextureDesc{}) - 8)
 	_ = uint(8 - unsafe.Alignof(D3DTextureDesc{}))
+
+	_ = uint(unsafe.Sizeof(ExternalNV12Out{}) - 32)
+	_ = uint(32 - unsafe.Sizeof(ExternalNV12Out{}))
+	_ = uint(unsafe.Alignof(ExternalNV12Out{}) - 4)
+	_ = uint(4 - unsafe.Alignof(ExternalNV12Out{}))
 
 	_ = uint(unsafe.Sizeof(VerticesHost{}) - 24)
 	_ = uint(24 - unsafe.Sizeof(VerticesHost{}))

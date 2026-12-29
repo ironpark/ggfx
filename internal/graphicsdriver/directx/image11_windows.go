@@ -34,7 +34,11 @@ type image11 struct {
 	surface *surface11
 	screen  bool
 
-	external    bool
+	external bool
+	// nv12Plane reports whether the image is one plane of an external DXGI_FORMAT_NV12 texture:
+	// its Y plane, viewed as R8_UNORM, or its chroma plane, viewed as R8G8_UNORM. The two share
+	// ext. A plane is sampled, and nothing else: it is not read.
+	nv12Plane   bool
 	dxgiFormat  _DXGI_FORMAT
 	swapRB      bool
 	forceOpaque bool
@@ -108,6 +112,9 @@ func (i *image11) ClearDepth(depth float32, region image.Rectangle) error {
 func (i *image11) ReadPixels(args []graphicsdriver.PixelsArgs) error {
 	if i.screen {
 		return errors.New("directx: ReadPixels cannot be called on the screen")
+	}
+	if i.nv12Plane {
+		return fmt.Errorf("directx: ReadPixels cannot be called on a plane of an external NV12 image: %w", errors.ErrUnsupported)
 	}
 	if i.external && i.ext == nil {
 		return errors.New("directx: the image is already disposed")

@@ -34,6 +34,9 @@ const (
 	DRMFormatXRGB8888 uint32 = 'X' | ('R' << 8) | ('2' << 16) | ('4' << 24)
 	DRMFormatABGR8888 uint32 = 'A' | ('B' << 8) | ('2' << 16) | ('4' << 24)
 	DRMFormatXBGR8888 uint32 = 'X' | ('B' << 8) | ('2' << 16) | ('4' << 24)
+
+	// DRMFormatNV12 is 8-bit 4:2:0 in two planes: Y, then interleaved Cb, Cr at half the size.
+	DRMFormatNV12 uint32 = 'N' | ('V' << 8) | ('1' << 16) | ('2' << 24) // 0x3231564e
 )
 
 // DMABufPlane describes one memory plane of a Linux DMA-BUF image.
@@ -51,6 +54,11 @@ type DMABufDesc struct {
 	FourCC     uint32
 	SyncFileFD int // -1 if none
 	Planes     []DMABufPlane
+
+	// YUVMatrix and YUVRange are how a DRM_FORMAT_NV12 buffer is converted to RGB. Any other
+	// buffer ignores them, but they must be valid.
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
 }
 
 // VulkanDRMInfo reports the Linux Vulkan device's DRM render node and supported
@@ -68,7 +76,11 @@ type VulkanDRMInfo struct {
 // capabilities and import external DMA-BUF images.
 type DMABufImporter interface {
 	QueryVulkanDRMInfo() VulkanDRMInfo
-	NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (Image, error)
+
+	// NewExternalDMABufImage imports desc and returns the backing image, or the two of an NV12
+	// buffer, together with its pixel dimensions. Must be called on the render thread. On error,
+	// onRelease is not registered or called.
+	NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (ExternalImageResult, error)
 }
 
 // ExternalReleasePoller is implemented by graphics drivers that import external images. A driver
@@ -84,10 +96,12 @@ type ExternalReleasePoller interface {
 	SubmitWouldWait() bool
 }
 
-// IsSupportedDMABufFourCC reports whether fourcc is supported for external DMA-BUF import.
+// IsSupportedDMABufFourCC reports whether fourcc is supported for external DMA-BUF import, by a
+// driver that imports every format ggfx knows of: what a driver imports is what its VulkanDRMInfo
+// lists.
 func IsSupportedDMABufFourCC(fourcc uint32) bool {
 	switch fourcc {
-	case DRMFormatARGB8888, DRMFormatXRGB8888, DRMFormatABGR8888, DRMFormatXBGR8888:
+	case DRMFormatARGB8888, DRMFormatXRGB8888, DRMFormatABGR8888, DRMFormatXBGR8888, DRMFormatNV12:
 		return true
 	default:
 		return false
@@ -96,7 +110,14 @@ func IsSupportedDMABufFourCC(fourcc uint32) bool {
 
 // ValidateDMABufDesc validates a DMA-BUF descriptor before handing it to a native driver.
 // If maxImageSize > 0, Width and Height must not exceed maxImageSize.
+//
+// A DRM_FORMAT_NV12 buffer has even dimensions and exactly two planes: Y, a byte a pixel, and
+// interleaved Cb, Cr at half the size, two bytes a chroma texel. A row of either is Width bytes
+// then, which the stride of each must hold.
 func ValidateDMABufDesc(desc DMABufDesc, maxImageSize int) error {
+	if err := ValidateYUVOptions(desc.YUVMatrix, desc.YUVRange); err != nil {
+		return err
+	}
 	if desc.Width <= 0 || desc.Height <= 0 {
 		return fmt.Errorf("graphicsdriver: invalid DMA-BUF dimensions %dx%d", desc.Width, desc.Height)
 	}
@@ -116,7 +137,18 @@ func ValidateDMABufDesc(desc DMABufDesc, maxImageSize int) error {
 		return fmt.Errorf("graphicsdriver: invalid DMA-BUF plane count %d (must be 1..%d)", len(desc.Planes), DMABufMaxPlanes)
 	}
 
+	nv12 := desc.FourCC == DRMFormatNV12
 	minRowBytes := uint64(desc.Width) * 4
+	if nv12 {
+		if desc.Width%2 != 0 || desc.Height%2 != 0 {
+			return fmt.Errorf("graphicsdriver: NV12 DMA-BUF dimensions %dx%d must be even", desc.Width, desc.Height)
+		}
+		if len(desc.Planes) != 2 {
+			return fmt.Errorf("graphicsdriver: NV12 DMA-BUF needs 2 planes (Y, CbCr), not %d", len(desc.Planes))
+		}
+		// A row of the chroma plane is Width/2 texels of 2 bytes: Width bytes, as one of Y is.
+		minRowBytes = uint64(desc.Width)
+	}
 	if minRowBytes > math.MaxUint32 {
 		return errors.New("graphicsdriver: DMA-BUF row stride overflows uint32")
 	}
@@ -134,6 +166,10 @@ func ValidateDMABufDesc(desc DMABufDesc, maxImageSize int) error {
 		if idx == 0 {
 			if uint64(p.Stride) < minRowBytes {
 				return fmt.Errorf("graphicsdriver: DMA-BUF plane 0 stride %d is smaller than row bytes %d", p.Stride, minRowBytes)
+			}
+		} else if nv12 {
+			if uint64(p.Stride) < minRowBytes {
+				return fmt.Errorf("graphicsdriver: NV12 DMA-BUF plane %d stride %d is smaller than row bytes %d", idx, p.Stride, minRowBytes)
 			}
 		} else if p.Stride == 0 {
 			return fmt.Errorf("graphicsdriver: DMA-BUF plane %d stride must be non-zero", idx)

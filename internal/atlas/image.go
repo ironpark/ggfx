@@ -378,6 +378,21 @@ type imageImpl struct {
 	// release follows the release of an external image. It is nil for any other.
 	release *externalRelease
 
+	// nv12 reports whether the image is an NV12 external image: backend is then its Y plane, and
+	// uvBackend its chroma plane, uvWidth x uvHeight texels. It never changes.
+	nv12              bool
+	uvWidth, uvHeight int
+
+	// yuvMatrix and yuvRange are how an NV12 image is converted to RGB. They never change.
+	yuvMatrix graphicsdriver.YUVMatrix
+	yuvRange  graphicsdriver.YUVRange
+
+	// uvBackend is the chroma plane of an NV12 image, and nil for any other, and once the image is
+	// deallocated. The image owns it as it owns backend: no Image, cleanup or deferred function
+	// of its own stands for it, and releaseBackend disposes the two together, so that neither
+	// can outlive the other, whatever deallocates the image and whatever is discarded meanwhile.
+	uvBackend *backend
+
 	node *packing.Node
 
 	// pageIndex is the image's index in its page's images, while it is on a page.
@@ -572,6 +587,20 @@ func (i *Image) DrawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 }
 
 func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertices []float32, indices []uint32, blend graphicsdriver.Blend, renderState graphicsdriver.RenderState, dstRegion image.Rectangle, srcRegions [graphics.ShaderSrcImageCount]image.Rectangle, shader *Shader, uniforms []uint32) {
+	// An NV12 image is drawn from its two planes, as the NV12 shaders read them: its Y plane is
+	// source 0, and its chroma plane, which the image owns and no caller has a handle of, goes to
+	// source 1 here. The planes are looked up now, with backendsM held, in a frame or as a deferred
+	// draw runs, so that the two are those of one and the same allocation.
+	var uv *backend
+	if src := srcs[0]; src != nil && src.nv12 && srcs[1] == nil {
+		if src.uvBackend == nil {
+			// The image was deallocated, for good: there is nothing to draw from, and no blank
+			// image to allocate in its place as for an image that is not external.
+			return
+		}
+		uv = src.uvBackend
+	}
+
 	backends := make([]*backend, 0, len(srcs))
 	for _, src := range srcs {
 		if src == nil {
@@ -635,6 +664,11 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 			// src might already registered, but assigning it again is not harmful.
 			imagesToPutOnSourceBackend.add(src)
 		}
+	}
+	if uv != nil {
+		imgs[1] = uv.backendImage
+		srcRegions[1] = nv12ChromaRegion(srcRegions[0], uv.width, uv.height)
+		uv.sourceInThisFrame = true
 	}
 
 	if i.invalidateOnLostDraw {
@@ -931,6 +965,15 @@ func (i *imageImpl) releaseBackend() {
 		i.node = nil
 	}()
 
+	// The chroma plane of an NV12 image goes with its Y plane, here and nowhere else. The driver
+	// releases what the two share once both are disposed.
+	if uv := i.uvBackend; uv != nil {
+		i.uvBackend = nil
+		uv.backendImage.Dispose()
+		uv.backendImage = nil
+		removeBackend(uv)
+	}
+
 	if i.isOnAtlas() {
 		i.backend.removeImage(i)
 		i.backend.page.Free(i.node)
@@ -944,9 +987,13 @@ func (i *imageImpl) releaseBackend() {
 
 	i.backend.backendImage.Dispose()
 	i.backend.backendImage = nil
+	removeBackend(i.backend)
+}
 
+// removeBackend removes b, whose image is disposed, from theBackends.
+func removeBackend(b *backend) {
 	for idx, sh := range theBackends {
-		if sh == i.backend {
+		if sh == b {
 			copy(theBackends[idx:], theBackends[idx+1:])
 			theBackends[len(theBackends)-1] = nil
 			theBackends = theBackends[:len(theBackends)-1]

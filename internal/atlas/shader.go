@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/ironpark/ggfx/internal/builtinshader"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
@@ -125,6 +126,39 @@ var (
 		return newBuiltinShader([]byte(builtinshader.ClearShaderSource), "clear")
 	})
 )
+
+var (
+	nv12Shaders  [builtinshader.FilterCount][builtinshader.AddressCount]atomic.Pointer[Shader]
+	nv12ShadersM sync.Mutex
+)
+
+// NV12Shader returns the shader that draws an NV12 external image with filter and address: one of
+// nine, made at its first use and kept. A draw with it takes the Y plane of the image as source 0,
+// which DrawTriangles completes with the chroma plane as source 1, and the uniform block
+// graphicsdriver.NV12Uniforms returns. It is safe to call from any goroutine.
+func NV12Shader(filter builtinshader.Filter, address builtinshader.Address) *Shader {
+	if filter < 0 || filter >= builtinshader.FilterCount {
+		panic(fmt.Sprintf("atlas: invalid filter %d", filter))
+	}
+	if address < 0 || address >= builtinshader.AddressCount {
+		panic(fmt.Sprintf("atlas: invalid address %d", address))
+	}
+	if s := nv12Shaders[filter][address].Load(); s != nil {
+		return s
+	}
+
+	nv12ShadersM.Lock()
+	defer nv12ShadersM.Unlock()
+	if s := nv12Shaders[filter][address].Load(); s != nil {
+		return s
+	}
+	name := "nv12-" + [...]string{"nearest", "linear", "pixelated"}[filter] + [...]string{"", "-clamptozero", "-repeat"}[address]
+	// The shader reads the planes within the regions of a draw alone, with any address mode: it
+	// clamps or wraps every position it reads at (see builtinshader.NV12ShaderSource).
+	s := newBuiltinShader(builtinshader.NV12ShaderSource(filter, address), name)
+	nv12Shaders[filter][address].Store(s)
+	return s
+}
 
 func newBuiltinShader(src []byte, name string) *Shader {
 	ir, err := shader.CompileUser(src)

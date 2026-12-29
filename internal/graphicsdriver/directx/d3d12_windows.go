@@ -201,6 +201,36 @@ const (
 	_D3D12_DSV_FLAG_READ_ONLY_STENCIL _D3D12_DSV_FLAGS = 0x2
 )
 
+// _D3D12_FEATURE selects what ID3D12Device::CheckFeatureSupport is asked. The values are those of
+// the D3D12_FEATURE enumeration of d3d12.h, which starts D3D12_OPTIONS (0), ARCHITECTURE (1),
+// FEATURE_LEVELS (2), FORMAT_SUPPORT (3).
+type _D3D12_FEATURE int32
+
+const (
+	_D3D12_FEATURE_FORMAT_SUPPORT _D3D12_FEATURE = 3
+)
+
+// _D3D12_FORMAT_SUPPORT1 is the Support1 member of D3D12_FEATURE_DATA_FORMAT_SUPPORT, as bits.
+type _D3D12_FORMAT_SUPPORT1 uint32
+
+const (
+	_D3D12_FORMAT_SUPPORT1_TEXTURE2D   _D3D12_FORMAT_SUPPORT1 = 0x20
+	_D3D12_FORMAT_SUPPORT1_SHADER_LOAD _D3D12_FORMAT_SUPPORT1 = 0x100
+)
+
+// _D3D12_FEATURE_DATA_FORMAT_SUPPORT is what CheckFeatureSupport reads and writes for
+// _D3D12_FEATURE_FORMAT_SUPPORT: the caller sets Format, the device the two others.
+type _D3D12_FEATURE_DATA_FORMAT_SUPPORT struct {
+	_        structs.HostLayout
+	Format   _DXGI_FORMAT
+	Support1 _D3D12_FORMAT_SUPPORT1
+	Support2 uint32
+}
+
+// Three 32-bit members, as in d3d12.h, on every architecture.
+var _ [unsafe.Sizeof(_D3D12_FEATURE_DATA_FORMAT_SUPPORT{}) - 12]struct{}
+var _ [12 - unsafe.Sizeof(_D3D12_FEATURE_DATA_FORMAT_SUPPORT{})]struct{}
+
 type _D3D12_FENCE_FLAGS int32
 
 const (
@@ -1202,6 +1232,28 @@ type _ID3D12Device_Vtbl struct {
 	CreateCommandSignature           uintptr
 	GetResourceTiling                uintptr
 	GetAdapterLuid                   uintptr
+}
+
+// CheckFeatureSupport asks the device about feature. data is the D3D12_FEATURE_DATA_* structure
+// of the feature, size bytes of it, which the device reads and fills.
+func (i *_ID3D12Device) CheckFeatureSupport(feature _D3D12_FEATURE, data unsafe.Pointer, size uint32) error {
+	r, _, _ := syscall.Syscall6(i.vtbl.CheckFeatureSupport, 4, uintptr(unsafe.Pointer(i)),
+		uintptr(feature), uintptr(data), uintptr(size),
+		0, 0)
+	runtime.KeepAlive(data)
+	if uint32(r) != uint32(windows.S_OK) {
+		return fmt.Errorf("directx: ID3D12Device::CheckFeatureSupport failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return nil
+}
+
+// formatSupport1 reports the Support1 bits of format, or none if the device does not know it.
+func (i *_ID3D12Device) formatSupport1(format _DXGI_FORMAT) _D3D12_FORMAT_SUPPORT1 {
+	data := _D3D12_FEATURE_DATA_FORMAT_SUPPORT{Format: format}
+	if err := i.CheckFeatureSupport(_D3D12_FEATURE_FORMAT_SUPPORT, unsafe.Pointer(&data), uint32(unsafe.Sizeof(data))); err != nil {
+		return 0
+	}
+	return data.Support1
 }
 
 func (i *_ID3D12Device) CreateCommandAllocator(typ _D3D12_COMMAND_LIST_TYPE) (*_ID3D12CommandAllocator, error) {
