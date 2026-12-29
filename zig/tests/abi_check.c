@@ -502,3 +502,15 @@ const void* ggfx_abi_check_nv12_exports(int i) {
     default: return (const void*)&check_vulkan_drm_nv12_info;
     }
 }
+
+/* The DirectComposition underlay background export's signature: seven arguments, none wider than
+ * a register. An initializer of another type is an error under -Werror. */
+static GgfxStatus (*const check_dcomp_set_underlay_visual_background)(
+    GgfxDevice*, uint64_t, void*, uint32_t, uint32_t, char*, size_t) =
+    ggfx_surface_dcomp_set_underlay_visual_background;
+
+/* Keeps the check above from being unused; never called. */
+const void* ggfx_abi_check_dcomp_exports(void);
+const void* ggfx_abi_check_dcomp_exports(void) {
+    return (const void*)&check_dcomp_set_underlay_visual_background;
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"image/color"
 	"slices"
 	"strings"
 	"sync"
@@ -146,6 +147,14 @@ func newFakeDX12(t *testing.T) *fakeDX12 {
 		f.events = append(f.events, "bounds")
 		return uintptr(StatusOK)
 	})
+	lib.fnSurfaceDCompSetUnderlayVisualBackground = purego.NewCallback(func(dev, surface, visual, hasColor, rgb, errBuf, errCap uintptr) uintptr {
+		if hasColor == 0 {
+			f.events = append(f.events, "background off")
+		} else {
+			f.events = append(f.events, fmt.Sprintf("background %06x", rgb))
+		}
+		return uintptr(StatusOK)
+	})
 	lib.fnSurfaceDCompCommit = purego.NewCallback(func(dev, surface, errBuf, errCap uintptr) uintptr {
 		f.events = append(f.events, "host commit")
 		return uintptr(StatusOK)
@@ -228,6 +237,63 @@ func TestDX12SyncPresentOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.check(t, "third present", "submit")
+}
+
+// A hook may set and remove an underlay visual's background: the driver gets it between the
+// submission and what shows the frame, in the order of the hook's calls, so that it shows with the
+// frame as the bounds do.
+func TestDX12SyncPresentBackgroundOrder(t *testing.T) {
+	f := newFakeDX12(t)
+	s := &Surface{g: f.g, id: 7}
+
+	if !s.SyncNextPresent(func() {
+		if err := s.SetUnderlayVisualBackground(1, color.NRGBA{R: 0x10, G: 0x20, B: 0x30, A: 0xff}); err != nil {
+			t.Error(err)
+		}
+		if err := s.SetUnderlayVisualBounds(1, image.Rect(0, 0, 4, 4), image.Rectangle{}, true); err != nil {
+			t.Error(err)
+		}
+		if err := s.SetUnderlayVisualBackground(1, color.Black); err != nil {
+			t.Error(err)
+		}
+		if err := s.CommitDComp(); err != nil {
+			t.Error(err)
+		}
+	}) {
+		t.Fatal("SyncNextPresent = false, want true")
+	}
+	f.hook(t, s, "after")
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "present", "request 7", "submit", "background 102030", "bounds", "background 000000", "host commit", "after", "finish")
+
+	// Removing it in the next frame's hook, and nothing once no hook is left.
+	if !s.SyncNextPresent(func() {
+		if err := s.SetUnderlayVisualBackground(1, nil); err != nil {
+			t.Error(err)
+		}
+	}) {
+		t.Fatal("SyncNextPresent = false, want true")
+	}
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "second present", "request 7", "submit", "background off", "finish")
+	if err := f.present(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "third present", "submit")
+
+	// Outside a hook the call goes to the driver at once; the host commits it.
+	f.events = nil
+	if err := s.SetUnderlayVisualBackground(1, color.White); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CommitDComp(); err != nil {
+		t.Fatal(err)
+	}
+	f.check(t, "outside a hook", "background ffffff", "host commit")
 }
 
 func TestDX12SyncPresentFailures(t *testing.T) {

@@ -17,6 +17,7 @@ package host_test
 import (
 	"errors"
 	"image"
+	"image/color"
 	"testing"
 
 	"github.com/ironpark/ggfx"
@@ -28,6 +29,7 @@ var (
 	_ func(*host.Surface) uintptr                                                = (*host.Surface).DCompDevice
 	_ func(*host.Surface) (uintptr, error)                                       = (*host.Surface).CreateUnderlayVisual
 	_ func(*host.Surface, uintptr, image.Rectangle, image.Rectangle, bool) error = (*host.Surface).SetUnderlayVisualBounds
+	_ func(*host.Surface, uintptr, color.Color) error                            = (*host.Surface).SetUnderlayVisualBackground
 	_ func(*host.Surface, uintptr)                                               = (*host.Surface).RemoveUnderlayVisual
 	_ func(*host.Surface) error                                                  = (*host.Surface).CommitDComp
 
@@ -66,6 +68,12 @@ func TestFrozenAPITypesAndSafeDefaults(t *testing.T) {
 	}
 	if err := nilSurf.SetUnderlayVisualBounds(1, image.Rect(0, 0, 10, 10), image.Rect(0, 0, 10, 10), true); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("nil Surface.SetUnderlayVisualBounds() = %v, want ErrUnsupported", err)
+	}
+	if err := nilSurf.SetUnderlayVisualBackground(1, color.Black); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("nil Surface.SetUnderlayVisualBackground(color) = %v, want ErrUnsupported", err)
+	}
+	if err := nilSurf.SetUnderlayVisualBackground(1, nil); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("nil Surface.SetUnderlayVisualBackground(nil) = %v, want ErrUnsupported", err)
 	}
 	nilSurf.RemoveUnderlayVisual(1)
 	if err := nilSurf.CommitDComp(); !errors.Is(err, errors.ErrUnsupported) {

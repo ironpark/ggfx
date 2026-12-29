@@ -235,6 +235,14 @@ type DCompSurface interface {
 	CommitDComp() error
 }
 
+// DCompBackgroundSurface is an optional capability for a DCompSurface that can display a solid
+// opaque background directly behind an underlay visual. A nil c removes the background. A change
+// shows with the next commit of the surface's IDCompositionDevice, as the other changes to an
+// underlay visual do.
+type DCompBackgroundSurface interface {
+	SetUnderlayVisualBackground(visual uintptr, c color.Color) error
+}
+
 // Optional capabilities implemented by Image instances.
 
 // UncommittedImage is an optional capability for a graphicsdriver.Image whose native
