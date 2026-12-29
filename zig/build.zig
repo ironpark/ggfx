@@ -204,9 +204,10 @@ pub fn build(b: *std.Build) void {
         "-Werror",
         "-c",
         "-Iinclude",
-        "tests/abi_check.c",
-        "-o",
     });
+    c_abi_check.addFileInput(b.path("include/ggfx_driver.h"));
+    c_abi_check.addFileArg(b.path("tests/abi_check.c"));
+    c_abi_check.addArg("-o");
     _ = c_abi_check.addOutputFileArg("abi_check.o");
     test_step.dependOn(&c_abi_check.step);
 
