@@ -371,7 +371,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	// Failed import must not invoke onRelease and must recycle the allocated image ID.
 	failImport = true
 	failedReleaseCalled := false
-	if _, err := g.NewExternalDMABufImage(desc, func() { failedReleaseCalled = true }); err == nil {
+	if _, err := g.newExternalDMABufImage(desc, func() { failedReleaseCalled = true }); err == nil {
 		t.Fatal("expected import failure")
 	}
 	if failedReleaseCalled {
@@ -381,7 +381,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 
 	// Successful import marshals descriptor accurately and reuses recycled image ID 1.
 	var released []string
-	img1, err := g.NewExternalDMABufImage(desc, func() {
+	img1, err := g.newExternalDMABufImage(desc, func() {
 		// Verify lock-free callback execution by querying DRM info / acquiring no deadlock.
 		_ = g.QueryVulkanDRMInfo()
 		released = append(released, "img1")
@@ -424,7 +424,7 @@ func TestExternalDMABufImportAndDeferredRelease(t *testing.T) {
 	}
 
 	// Second external image stays un-retired until Close().
-	img2, err := g.NewExternalDMABufImage(desc, func() {
+	img2, err := g.newExternalDMABufImage(desc, func() {
 		released = append(released, "img2")
 	})
 	if err != nil {
@@ -504,7 +504,7 @@ func TestPollExternalReleasesSubmitsRequeuedDisposals(t *testing.T) {
 	defer func() { _ = g.Close() }()
 
 	released := 0
-	img, err := g.NewExternalDMABufImage(graphicsdriver.DMABufDesc{
+	img, err := g.newExternalDMABufImage(graphicsdriver.DMABufDesc{
 		Width: 16, Height: 16, FourCC: graphicsdriver.DRMFormatARGB8888,
 		Planes: []graphicsdriver.DMABufPlane{{FD: 11, Stride: 64}},
 	}, func() { released++ })

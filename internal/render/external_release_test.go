@@ -92,8 +92,16 @@ func (d *importerDriver) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
 	return graphicsdriver.VulkanDRMInfo{}
 }
 
-func (d *importerDriver) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
-	return &importedImage{d: d, onRelease: onRelease}, nil
+// A fake that no longer has the methods of the importers would not be one, without a word.
+var (
+	_ graphicsdriver.DMABufImporter     = (*importerDriver)(nil)
+	_ graphicsdriver.DMABufImporter     = (*externalContractDriver)(nil)
+	_ graphicsdriver.IOSurfaceImporter  = (*externalContractDriver)(nil)
+	_ graphicsdriver.D3DTextureImporter = (*externalContractDriver)(nil)
+)
+
+func (d *importerDriver) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	return graphicsdriver.ExternalImageResult{Image: &importedImage{d: d, onRelease: onRelease}, Width: desc.Width, Height: desc.Height}, nil
 }
 
 func (d *importerDriver) PollExternalReleases() error {
@@ -641,30 +649,30 @@ func (d *externalContractDriver) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMIn
 	return graphicsdriver.VulkanDRMInfo{}
 }
 
-func (d *externalContractDriver) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
-	return d.newExternal(desc.Width, desc.Height, onRelease), nil
+func (d *externalContractDriver) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	return graphicsdriver.ExternalImageResult{Image: d.newExternal(desc.Width, desc.Height, onRelease), Width: desc.Width, Height: desc.Height}, nil
 }
 
 func (d *externalContractDriver) QueryIOSurfaceInfo() graphicsdriver.IOSurfaceInfo {
 	return d.ioInfo
 }
 
-func (d *externalContractDriver) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+func (d *externalContractDriver) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
 	if err := graphicsdriver.ValidateIOSurfaceDesc(desc); err != nil {
-		return nil, 0, 0, err
+		return graphicsdriver.ExternalImageResult{}, err
 	}
-	return d.newExternal(d.importW, d.importH, onRelease), d.importW, d.importH, nil
+	return graphicsdriver.ExternalImageResult{Image: d.newExternal(d.importW, d.importH, onRelease), Width: d.importW, Height: d.importH}, nil
 }
 
 func (d *externalContractDriver) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
 	return d.d3dInfo
 }
 
-func (d *externalContractDriver) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+func (d *externalContractDriver) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
 	if err := graphicsdriver.ValidateD3DSharedTextureDesc(desc); err != nil {
-		return nil, 0, 0, err
+		return graphicsdriver.ExternalImageResult{}, err
 	}
-	return d.newExternal(d.importW, d.importH, onRelease), d.importW, d.importH, nil
+	return graphicsdriver.ExternalImageResult{Image: d.newExternal(d.importW, d.importH, onRelease), Width: d.importW, Height: d.importH}, nil
 }
 
 func (d *externalContractDriver) PollExternalReleases() error {

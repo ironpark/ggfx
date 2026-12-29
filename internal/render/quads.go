@@ -78,6 +78,15 @@ func putQuadScratch(s *quadScratch) {
 	quadScratches.Put(s)
 }
 
+// panicNV12QuadSource panics for a quad draw from an NV12 external image. A quad draw has one
+// source texture and a shader without uniforms, and an NV12 image is two planes converted with a
+// matrix: it is drawn with DrawTriangles and one of the NV12 shaders (see atlas.NV12Shader).
+// Drawing its Y plane as RGBA instead would show garbage without a word, so the draw is refused
+// up front, before anything is locked or queued.
+func panicNV12QuadSource(caller string) {
+	panic("render: Image." + caller + ": an NV12 external image cannot be drawn as a quad; draw it with DrawTriangles and an NV12 shader")
+}
+
 // DrawQuads draws quads, quad k of four vertices in vertices from srcs[k] within srcRegions[k],
 // as one DrawTriangles a quad would with canSkipMipmap, in order: the vertices are in the
 // sources' own coordinates. A source may be listed more than once, and none may be i.
@@ -102,6 +111,10 @@ func (i *Image) DrawQuads(srcs []*Image, vertices []float32, blend graphicsdrive
 			panic("render: Image.DrawQuads: source images must be different from the receiver")
 		}
 		if src != prev {
+			if src.nv12 {
+				s.locked = locked
+				panicNV12QuadSource("DrawQuads")
+			}
 			locked = append(locked, src)
 			prev = src
 		}
@@ -191,6 +204,9 @@ func (i *Image) DrawQuad(src *Image, quad graphics.QuadInstance, blend graphicsd
 	if src == nil {
 		return
 	}
+	if src.nv12 {
+		panicNV12QuadSource("DrawQuad")
+	}
 	if src == i {
 		panic("render: Image.DrawQuad: source image must be different from the receiver")
 	}
@@ -233,6 +249,10 @@ func (i *Image) DrawQuadInstances(srcs []*Image, quads []graphics.QuadInstance, 
 			panic("render: Image.DrawQuadInstances: source images must be different from the receiver")
 		}
 		if src != prev {
+			if src.nv12 {
+				s.locked = locked
+				panicNV12QuadSource("DrawQuadInstances")
+			}
 			locked = append(locked, src)
 			prev = src
 		}

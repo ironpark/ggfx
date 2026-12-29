@@ -28,6 +28,13 @@ import (
 // from the surface itself. Pixels are interpreted as premultiplied alpha with no color-space
 // conversion.
 //
+// Where [github.com/ironpark/ggfx/host.QueryIOSurfaceInfo] lists them, the bi-planar 8-bit
+// 4:2:0 formats '420v' (0x34323076, limited range) and '420f' (0x34323066, full range), NV12,
+// are supported as well: what a video decoder or a camera gives. Such a surface is imported
+// without a copy and converted to RGB as it is drawn (see YUVMatrix and YUVRange below). It may
+// have an odd width or height, its chroma plane then being (width+1)/2 x (height+1)/2. It has no
+// alpha: Opaque is ignored, and the image is opaque.
+//
 // Preconditions & ownership: Surface must be a valid, live local IOSurfaceRef for the duration
 // of the call (passing a dangling or cross-process raw pointer is undefined behavior). The
 // caller retains ownership and may CFRelease it once [NewExternalIOSurfaceImage] returns.
@@ -41,6 +48,13 @@ import (
 type IOSurfaceDesc struct {
 	Surface uintptr // IOSurfaceRef (non-zero, valid local CF object)
 	Opaque  bool    // sample alpha as 1.0 and read back alpha as 0xFF (RGB unchanged)
+
+	// YUVMatrix and YUVRange are how an NV12 surface is converted to RGB. The zero values take
+	// the matrix from the surface's "IOSurfaceYCbCrMatrix" attachment, or BT.709 without one, and
+	// the range from the pixel format. A surface that is not NV12 ignores them, but a value that
+	// is none of the constants is an error.
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
 }
 
 // NewExternalIOSurfaceImage imports a macOS IOSurface into an unmanaged, non-atlased, read-only
@@ -55,6 +69,13 @@ type IOSurfaceDesc struct {
 //
 // Pixels are interpreted as premultiplied alpha RGBA8 with no color-space conversion; setting
 // desc.Opaque forces sampled alpha to 1.0 and readback alpha to 0xFF without modifying RGB.
+//
+// An NV12 surface gives an image like any other: its Format is [PixelFormatRGBA], and DrawImage,
+// DrawImages, DrawTriangles, SubImage, ReadPixels, At and RGBA64At work on it, converting to
+// opaque RGB with desc.YUVMatrix and desc.YUVRange. It cannot be one of the Images of
+// DrawTrianglesShader or DrawRectShader, which panic: draw it to an RGBA image first. Reading
+// its pixels draws them to a temporary image first, so that a read is slower than one of an RGBA
+// surface, and is not cached.
 //
 // onRelease runs on a goroutine of its own, never on the render thread, one callback at a time
 // and in no particular order. Unless the host runs with SingleThread, it may call ggfx functions
@@ -73,8 +94,10 @@ func NewExternalIOSurfaceImage(desc IOSurfaceDesc, onRelease func()) (*Image, er
 		return nil, errors.New("ggfx: NewExternalIOSurfaceImage cannot be called after Terminate")
 	}
 	drvDesc := graphicsdriver.IOSurfaceDesc{
-		Surface: desc.Surface,
-		Opaque:  desc.Opaque,
+		Surface:   desc.Surface,
+		Opaque:    desc.Opaque,
+		YUVMatrix: graphicsdriver.YUVMatrix(desc.YUVMatrix),
+		YUVRange:  graphicsdriver.YUVRange(desc.YUVRange),
 	}
 	if err := graphicsdriver.ValidateIOSurfaceDesc(drvDesc); err != nil {
 		return nil, err

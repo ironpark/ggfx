@@ -166,7 +166,7 @@ func TestIOSurfaceQueryAndDegradation(t *testing.T) {
 			if info := g.QueryIOSurfaceInfo(); info.Available {
 				t.Fatalf("QueryIOSurfaceInfo() = %+v, want Available=false", info)
 			}
-			if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x1234}, nil); !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupported) {
+			if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x1234}, nil); !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("NewExternalIOSurfaceImage() err = %v, want errors.ErrUnsupported", err)
 			}
 		})
@@ -274,7 +274,7 @@ func TestIOSurfaceQueryAndDegradation(t *testing.T) {
 	if got := g.QueryIOSurfaceInfo(); got.Available {
 		t.Fatalf("closed device QueryIOSurfaceInfo() = %+v, want Available=false", got)
 	}
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x1234}, nil); !errors.Is(err, ErrClosed) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x1234}, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed device NewExternalIOSurfaceImage() err = %v, want ErrClosed", err)
 	}
 }
@@ -296,7 +296,7 @@ func TestD3DExternalQueryAndDegradation(t *testing.T) {
 			if info := g.QueryD3DExternalInfo(); info.Available {
 				t.Fatalf("QueryD3DExternalInfo() = %+v, want Available=false", info)
 			}
-			if _, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, nil); !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupported) {
+			if _, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, nil); !errors.Is(err, errors.ErrUnsupported) || !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("NewExternalD3DTextureImage() err = %v, want errors.ErrUnsupported", err)
 			}
 		})
@@ -407,7 +407,7 @@ func TestD3DExternalQueryAndDegradation(t *testing.T) {
 	if got := g.QueryD3DExternalInfo(); got.Available {
 		t.Fatalf("closed device QueryD3DExternalInfo() = %+v, want Available=false", got)
 	}
-	if _, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, nil); !errors.Is(err, ErrClosed) {
+	if _, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, nil); !errors.Is(err, ErrClosed) {
 		t.Fatalf("closed device NewExternalD3DTextureImage() err = %v, want ErrClosed", err)
 	}
 }
@@ -479,7 +479,7 @@ func TestExternalIOSurfaceImportLifecycleAndRollback(t *testing.T) {
 	g.ring.init(2)
 
 	// Zero Surface handle is rejected before calling into native code.
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{}, func() {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{}, func() {
 		t.Error("onRelease must not be called on validation error")
 	}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("zero surface err = %v, want ErrInvalidArgument", err)
@@ -492,7 +492,7 @@ func TestExternalIOSurfaceImportLifecycleAndRollback(t *testing.T) {
 	importStatus = StatusErrInvalidArgument
 	importErrMsg = "bad iosurface stride"
 	failedRelease := false
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xDEAD, Opaque: true}, func() {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xDEAD, Opaque: true}, func() {
 		failedRelease = true
 	}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("native failure err = %v, want ErrInvalidArgument", err)
@@ -511,7 +511,7 @@ func TestExternalIOSurfaceImportLifecycleAndRollback(t *testing.T) {
 	importStatus = StatusOK
 	importW, importH = 0, 9
 	zeroDimRelease := false
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xBEEF}, func() {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xBEEF}, func() {
 		zeroDimRelease = true
 	}); !errors.Is(err, ErrInternal) {
 		t.Fatalf("zero-dimension import err = %v, want ErrInternal", err)
@@ -545,7 +545,7 @@ func TestExternalIOSurfaceImportLifecycleAndRollback(t *testing.T) {
 	importW, importH = 17, 9
 	var releasedMu sync.Mutex
 	var released []string
-	img1, w, h, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
+	img1, w, h, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
 		Surface: 0xCAFE0001,
 		Opaque:  true,
 	}, func() {
@@ -616,7 +616,7 @@ func TestExternalIOSurfaceImportLifecycleAndRollback(t *testing.T) {
 	}
 
 	// Second import with Opaque: false checks Flags == 0 and stays alive until Close().
-	img2, w2, h2, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
+	img2, w2, h2, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
 		Surface: 0xCAFE0002,
 		Opaque:  false,
 	}, func() {
@@ -660,7 +660,7 @@ func TestExternalIOSurfaceImportLifecycleAndRollback(t *testing.T) {
 	var bulkImgs []graphicsdriver.Image
 	startTok := len(importedToks)
 	for range bulkTotal {
-		im, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xCAFE1000}, func() {
+		im, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0xCAFE1000}, func() {
 			bulkCount.Add(1)
 		})
 		if err != nil {
@@ -764,7 +764,7 @@ func TestExternalD3DTextureImportLifecycleAndRollback(t *testing.T) {
 	g.ring.init(2)
 
 	// Zero Handle rejected before native call.
-	if _, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{}, func() {
+	if _, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{}, func() {
 		t.Error("onRelease must not be called on validation error")
 	}); !errors.Is(err, ErrInvalidArgument) {
 		t.Fatalf("zero handle err = %v, want ErrInvalidArgument", err)
@@ -777,7 +777,7 @@ func TestExternalD3DTextureImportLifecycleAndRollback(t *testing.T) {
 	importStatus = StatusErrUnsupported
 	importErrMsg = "unsupported dxgi format"
 	failedRelease := false
-	if _, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	if _, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle:     0x1111,
 		Fence:      0x2222,
 		FenceValue: 99,
@@ -801,7 +801,7 @@ func TestExternalD3DTextureImportLifecycleAndRollback(t *testing.T) {
 	importStatus = StatusOK
 	importW, importH = 17, 0
 	zeroDimRelease := false
-	if _, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x3333}, func() {
+	if _, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x3333}, func() {
 		zeroDimRelease = true
 	}); !errors.Is(err, ErrInternal) {
 		t.Fatalf("zero-dimension import err = %v, want ErrInternal", err)
@@ -830,7 +830,7 @@ func TestExternalD3DTextureImportLifecycleAndRollback(t *testing.T) {
 	importStatus = StatusOK
 	var releasedMu sync.Mutex
 	var released []string
-	img1, w, h, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	img1, w, h, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle:     0xAA01,
 		Fence:      0xBB02,
 		FenceValue: 0x0123456789ABCDEF,
@@ -864,7 +864,7 @@ func TestExternalD3DTextureImportLifecycleAndRollback(t *testing.T) {
 	}
 
 	// Second image stays unretired until Close().
-	img2, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	img2, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle: 0xAA02,
 	}, func() {
 		releasedMu.Lock()
@@ -954,7 +954,7 @@ func TestExternalUntrackedNilReleasePollsNativeRetire(t *testing.T) {
 	defer func() { _ = g.Close() }()
 
 	// Direct zigdriver import with nil onRelease passes release_token == 0.
-	img, w, h, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x5555}, nil)
+	img, w, h, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0x5555}, nil)
 	if err != nil || w != 16 || h != 16 {
 		t.Fatalf("NewExternalIOSurfaceImage(nil) = (%dx%d, %v)", w, h, err)
 	}

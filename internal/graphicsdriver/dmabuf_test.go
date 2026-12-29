@@ -25,13 +25,14 @@ func TestIsSupportedDMABufFourCC(t *testing.T) {
 		DRMFormatXRGB8888,
 		DRMFormatABGR8888,
 		DRMFormatXBGR8888,
+		DRMFormatNV12,
 	}
 	for _, cc := range supported {
 		if !IsSupportedDMABufFourCC(cc) {
 			t.Errorf("IsSupportedDMABufFourCC(0x%08x) = false, want true", cc)
 		}
 	}
-	for _, cc := range []uint32{0, 0x3231564E /* NV12 */, 0x30335241 /* AR30 */, 0xFFFFFFFF} {
+	for _, cc := range []uint32{0, 0x3132564E /* NV21 */, 0x30313050 /* P010 */, 0x30335241 /* AR30 */, 0xFFFFFFFF} {
 		if IsSupportedDMABufFourCC(cc) {
 			t.Errorf("IsSupportedDMABufFourCC(0x%08x) = true, want false", cc)
 		}
@@ -76,7 +77,8 @@ func TestValidateDMABufDesc(t *testing.T) {
 		{"neg_height", 4096, func(d *DMABufDesc) { d.Height = -1 }},
 		{"exceeds_max_width", 512, func(d *DMABufDesc) {}},
 		{"exceeds_max_height", 640, func(d *DMABufDesc) { d.Height = 641 }},
-		{"unsupported_fourcc", 4096, func(d *DMABufDesc) { d.FourCC = 0x3231564E }},
+		{"unsupported_fourcc", 4096, func(d *DMABufDesc) { d.FourCC = 0x30335241 /* AR30 */ }},
+		{"nv12_fourcc_with_rgba_layout", 4096, func(d *DMABufDesc) { d.FourCC = DRMFormatNV12 }},
 		{"invalid_sync_fd_neg2", 4096, func(d *DMABufDesc) { d.SyncFileFD = -2 }},
 		{"invalid_sync_fd_overflow", 4096, func(d *DMABufDesc) { d.SyncFileFD = math.MaxInt32 + 1 }},
 		{"no_planes", 4096, func(d *DMABufDesc) { d.Planes = nil }},
@@ -111,6 +113,9 @@ func FuzzValidateDMABufDesc(f *testing.F) {
 	f.Add(640, 480, DRMFormatARGB8888, -1, 1, 5, uint32(2560), uint32(0), uint64(0), 4096)
 	f.Add(0, 0, uint32(0), -2, 0, -1, uint32(0), uint32(0), DRMFormatModInvalid, 1024)
 	f.Add(1920, 1080, DRMFormatXRGB8888, 3, 2, 10, uint32(7680), uint32(4096), uint64(1), 8192)
+	f.Add(1920, 1080, DRMFormatNV12, -1, 2, 10, uint32(1920), uint32(0), uint64(0), 8192)
+	f.Add(1921, 1080, DRMFormatNV12, -1, 2, 10, uint32(1921), uint32(0), uint64(0), 8192)
+	f.Add(1920, 1080, DRMFormatNV12, -1, 1, 10, uint32(960), uint32(0), uint64(0), 8192)
 
 	f.Fuzz(func(t *testing.T, w, h int, fourcc uint32, syncFD, planeCount, fd int, stride, offset uint32, mod uint64, maxSize int) {
 		var planes []DMABufPlane
@@ -154,7 +159,19 @@ func FuzzValidateDMABufDesc(f *testing.F) {
 					t.Fatalf("accepted negative plane FD: %d", p.FD)
 				}
 			}
-			if uint64(desc.Planes[0].Stride) < uint64(desc.Width)*4 {
+			if desc.FourCC == DRMFormatNV12 {
+				if desc.Width%2 != 0 || desc.Height%2 != 0 {
+					t.Fatalf("accepted odd NV12 dimensions: %+v", desc)
+				}
+				if len(desc.Planes) != 2 {
+					t.Fatalf("accepted NV12 with %d planes", len(desc.Planes))
+				}
+				for idx, p := range desc.Planes {
+					if uint64(p.Stride) < uint64(desc.Width) {
+						t.Fatalf("accepted insufficient NV12 plane %d stride %d for width %d", idx, p.Stride, desc.Width)
+					}
+				}
+			} else if uint64(desc.Planes[0].Stride) < uint64(desc.Width)*4 {
 				t.Fatalf("accepted insufficient stride %d for width %d", desc.Planes[0].Stride, desc.Width)
 			}
 		}

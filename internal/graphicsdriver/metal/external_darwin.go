@@ -120,7 +120,16 @@ func (g *Graphics) QueryIOSurfaceInfo() graphicsdriver.IOSurfaceInfo {
 }
 
 // NewExternalIOSurfaceImage implements graphicsdriver.IOSurfaceImporter.
-func (g *Graphics) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+func (g *Graphics) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	img, w, h, err := g.newExternalIOSurfaceImage(desc, onRelease)
+	if err != nil {
+		return graphicsdriver.ExternalImageResult{}, err
+	}
+	return graphicsdriver.ExternalImageResult{Image: img, Width: w, Height: h}, nil
+}
+
+// newExternalIOSurfaceImage imports a surface of one plane, and returns its image and size.
+func (g *Graphics) newExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
 	if g.closed {
 		return nil, 0, 0, errors.New("metal: graphics driver is closed")
 	}

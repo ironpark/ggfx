@@ -37,6 +37,13 @@ type DMABufPlane struct {
 // the modifier defines; DRM_FORMAT_MOD_INVALID (implicit modifiers) is refused. All planes
 // must live in one DMA-BUF object: planes in separate objects (disjoint) are refused.
 //
+// Where [github.com/ironpark/ggfx/host.QueryVulkanDRMInfo] lists it, DRM_FORMAT_NV12
+// (0x3231564e) is supported as well: what a video decoder or a camera gives. Such a buffer is
+// imported without a copy and converted to RGB as it is drawn (see YUVMatrix and YUVRange
+// below). Its Width and Height are even, and it has exactly two planes: Y, then interleaved
+// Cb, Cr at half the size, the stride of each at least Width bytes. With DRM_FORMAT_MOD_LINEAR
+// the two may be in separate DMA-BUF objects. It has no alpha: the image is opaque.
+//
 // The caller retains ownership of all file descriptors in Planes and SyncFileFD and
 // may close them once [NewExternalDMABufImage] returns.
 //
@@ -55,6 +62,12 @@ type DMABufDesc struct {
 	// the producer must have finished writing before the import.
 	SyncFileFD int
 	Planes     []DMABufPlane
+
+	// YUVMatrix and YUVRange are how a DRM_FORMAT_NV12 buffer is converted to RGB. A buffer tells
+	// neither: the zero values are BT.709 and limited range. A buffer that is not NV12 ignores
+	// them, but a value that is none of the constants is an error.
+	YUVMatrix YUVMatrix
+	YUVRange  YUVRange
 }
 
 // NewExternalDMABufImage imports a Linux DMA-BUF into an unmanaged, non-atlased
@@ -64,6 +77,13 @@ type DMABufDesc struct {
 // (when the driver supports readback for its modifier), and deallocated, but drawing into
 // it, writing its pixels or filling it panics. Deallocate disposes of it for good; unlike
 // other images it is not reallocated on next use.
+//
+// A DRM_FORMAT_NV12 buffer gives an image like any other: its Format is [PixelFormatRGBA], and
+// DrawImage, DrawImages, DrawTriangles, SubImage, ReadPixels, At and RGBA64At work on it,
+// converting to opaque RGB with desc.YUVMatrix and desc.YUVRange. It cannot be one of the Images
+// of DrawTrianglesShader or DrawRectShader, which panic: draw it to an RGBA image first. Reading
+// its pixels draws them to a temporary image first, so that a read is slower than one of an RGBA
+// buffer, and is not cached.
 //
 // onRelease runs on a goroutine of its own, never on the render thread, one callback at
 // a time and in no particular order. Unless the host runs with SingleThread, it may call
@@ -103,6 +123,8 @@ func NewExternalDMABufImage(desc DMABufDesc, onRelease func()) (*Image, error) {
 		FourCC:     desc.FourCC,
 		SyncFileFD: syncFD,
 		Planes:     drvPlanes,
+		YUVMatrix:  graphicsdriver.YUVMatrix(desc.YUVMatrix),
+		YUVRange:   graphicsdriver.YUVRange(desc.YUVRange),
 	}
 	if err := graphicsdriver.ValidateDMABufDesc(drvDesc, 0); err != nil {
 		return nil, err

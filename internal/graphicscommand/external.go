@@ -47,29 +47,69 @@ func QueryD3DExternalInfo(graphicsDriver graphicsdriver.Graphics) graphicsdriver
 	return importer.QueryD3DExternalInfo()
 }
 
-// NewExternalImage synchronously runs importFn on the render thread and wraps the resulting
-// driver image in a live, non-screen, RGBA8 Image proxy using the authoritative (width, height)
-// returned by importFn without InternalImageSize rounding.
-func NewExternalImage(importFn func() (img graphicsdriver.Image, width, height int, err error), attribute string) (*Image, error) {
-	var drvImg graphicsdriver.Image
-	var width, height int
-	var err error
+// NewExternalImage synchronously runs importFn on the render thread and wraps the driver image it
+// gives in a live, non-screen, RGBA8 Image proxy of the authoritative size importFn returns,
+// without InternalImageSize rounding.
+//
+// For an NV12 image (see graphicsdriver.ExternalImageResult) importFn gives two driver images:
+// yImg is the proxy of the Y plane, of the image's size, and uvImg that of the chroma plane, of
+// its own. uvImg is nil for an image of one plane. The two proxies are disposed separately, and
+// the driver releases their shared backing after both are. yuvMatrix and yuvRange are those the
+// result reports, which a caller resolves against what it asked for (see
+// graphicsdriver.ResolveYUVOptions); they are the defaults for an image of one plane.
+//
+// A result that is not a valid one is disposed, both images of it, and reported as an error.
+func NewExternalImage(importFn func() (graphicsdriver.ExternalImageResult, error), attribute string) (yImg, uvImg *Image, yuvMatrix graphicsdriver.YUVMatrix, yuvRange graphicsdriver.YUVRange, err error) {
+	var res graphicsdriver.ExternalImageResult
 	if threadErr := runOnRenderThread(func() {
-		drvImg, width, height, err = importFn()
-		if err == nil && (drvImg == nil || width <= 0 || height <= 0) {
-			if drvImg != nil {
-				drvImg.Dispose()
-				drvImg = nil
-			}
-			err = fmt.Errorf("graphicscommand: external image import returned invalid dimensions %dx%d", width, height)
+		res, err = importFn()
+		if err != nil {
+			// A driver that fails gives no image. One that gives some anyway has them disposed.
+			res.Dispose()
+			res = graphicsdriver.ExternalImageResult{}
+			return
+		}
+		if err = validateExternalImageResult(res); err != nil {
+			res.Dispose()
+			res = graphicsdriver.ExternalImageResult{}
 		}
 	}, true); threadErr != nil {
-		return nil, threadErr
+		return nil, nil, 0, 0, threadErr
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, 0, 0, err
 	}
 
+	yImg = newExternalImageProxy(res.Image, res.Width, res.Height, attribute)
+	if !res.IsNV12() {
+		return yImg, nil, graphicsdriver.YUVMatrixDefault, graphicsdriver.YUVRangeDefault, nil
+	}
+	uvImg = newExternalImageProxy(res.UVImage, res.UVWidth, res.UVHeight, attribute+"-uv")
+	return yImg, uvImg, res.YUVMatrix, res.YUVRange, nil
+}
+
+// validateExternalImageResult reports what is wrong with the result of an import that succeeded.
+func validateExternalImageResult(res graphicsdriver.ExternalImageResult) error {
+	if res.Image == nil || res.Width <= 0 || res.Height <= 0 {
+		return fmt.Errorf("graphicscommand: external image import returned invalid dimensions %dx%d", res.Width, res.Height)
+	}
+	if !res.IsNV12() {
+		return nil
+	}
+	if res.UVImage == res.Image {
+		return errors.New("graphicscommand: external NV12 image import returned one image for both planes")
+	}
+	// The chroma plane is half the size, rounded up: the shaders read it at half a luma position.
+	if res.UVWidth != (res.Width+1)/2 || res.UVHeight != (res.Height+1)/2 {
+		return fmt.Errorf("graphicscommand: external NV12 image import returned a %dx%d chroma plane for a %dx%d image", res.UVWidth, res.UVHeight, res.Width, res.Height)
+	}
+	if err := graphicsdriver.ValidateYUVOptions(res.YUVMatrix, res.YUVRange); err != nil {
+		return fmt.Errorf("graphicscommand: external NV12 image import returned invalid color metadata: %w", err)
+	}
+	return nil
+}
+
+func newExternalImageProxy(drvImg graphicsdriver.Image, width, height int, attribute string) *Image {
 	return &Image{
 		image:          drvImg,
 		state:          proxyLive,
@@ -80,32 +120,50 @@ func NewExternalImage(importFn func() (img graphicsdriver.Image, width, height i
 		format:         graphicsdriver.PixelFormatRGBA8,
 		attribute:      attribute,
 		id:             genNextImageID(),
-	}, nil
+	}
 }
 
 // NewExternalIOSurfaceImage synchronously imports a macOS IOSurface image on the render thread
-// and returns a live, non-screen, RGBA8 Image proxy sized to the surface's authoritative dimensions.
-func NewExternalIOSurfaceImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.IOSurfaceDesc, onRelease func()) (*Image, error) {
+// and returns a live, non-screen, RGBA8 Image proxy sized to the surface's authoritative
+// dimensions, and for an NV12 surface the proxy of its chroma plane as well, with the matrix and
+// range it is converted to RGB with (see NewExternalImage).
+func NewExternalIOSurfaceImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.IOSurfaceDesc, onRelease func()) (yImg, uvImg *Image, yuvMatrix graphicsdriver.YUVMatrix, yuvRange graphicsdriver.YUVRange, err error) {
 	importer, ok := graphicsDriver.(graphicsdriver.IOSurfaceImporter)
 	if !ok {
-		return nil, errors.ErrUnsupported
+		return nil, nil, 0, 0, errors.ErrUnsupported
 	}
-	return NewExternalImage(func() (graphicsdriver.Image, int, int, error) {
+	return newResolvedExternalImage(desc.YUVMatrix, desc.YUVRange, func() (graphicsdriver.ExternalImageResult, error) {
 		return importer.NewExternalIOSurfaceImage(desc, onRelease)
 	}, "iosurface")
 }
 
 // NewExternalD3DTextureImage synchronously imports a Windows Direct3D shared texture on the render
 // thread and returns a live, non-screen, RGBA8 Image proxy sized to the texture's authoritative
-// dimensions.
-func NewExternalD3DTextureImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (*Image, error) {
+// dimensions, and for an NV12 texture the proxy of its chroma plane as well, with the matrix and
+// range it is converted to RGB with (see NewExternalImage).
+func NewExternalD3DTextureImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (yImg, uvImg *Image, yuvMatrix graphicsdriver.YUVMatrix, yuvRange graphicsdriver.YUVRange, err error) {
 	importer, ok := graphicsDriver.(graphicsdriver.D3DTextureImporter)
 	if !ok {
-		return nil, errors.ErrUnsupported
+		return nil, nil, 0, 0, errors.ErrUnsupported
 	}
-	return NewExternalImage(func() (graphicsdriver.Image, int, int, error) {
+	return newResolvedExternalImage(desc.YUVMatrix, desc.YUVRange, func() (graphicsdriver.ExternalImageResult, error) {
 		return importer.NewExternalD3DTextureImage(desc, onRelease)
 	}, "d3d")
+}
+
+// newResolvedExternalImage is NewExternalImage with the matrix and range of an NV12 image resolved:
+// what the descriptor asked for (reqM, reqR), else what the import found, else what the defaults
+// stand for (see graphicsdriver.ResolveYUVOptions).
+func newResolvedExternalImage(reqM graphicsdriver.YUVMatrix, reqR graphicsdriver.YUVRange, importFn func() (graphicsdriver.ExternalImageResult, error), attribute string) (yImg, uvImg *Image, yuvMatrix graphicsdriver.YUVMatrix, yuvRange graphicsdriver.YUVRange, err error) {
+	yImg, uvImg, detM, detR, err := NewExternalImage(importFn, attribute)
+	if err != nil {
+		return nil, nil, 0, 0, err
+	}
+	if uvImg == nil {
+		return yImg, nil, graphicsdriver.YUVMatrixDefault, graphicsdriver.YUVRangeDefault, nil
+	}
+	yuvMatrix, yuvRange = graphicsdriver.ResolveYUVOptions(reqM, reqR, detM, detR)
+	return yImg, uvImg, yuvMatrix, yuvRange, nil
 }
 
 // RunExternal runs f on the render thread with the driver, after every command queued so far, and

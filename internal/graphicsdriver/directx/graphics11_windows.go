@@ -1776,7 +1776,17 @@ func (g *graphics11) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
 	}
 }
 
-func (g *graphics11) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+// NewExternalD3DTextureImage implements graphicsdriver.D3DTextureImporter.
+func (g *graphics11) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	img, w, h, err := g.newExternalD3DTextureImage(desc, onRelease)
+	if err != nil {
+		return graphicsdriver.ExternalImageResult{}, err
+	}
+	return graphicsdriver.ExternalImageResult{Image: img, Width: w, Height: h}, nil
+}
+
+// newExternalD3DTextureImage imports a texture of one plane, and returns its image and size.
+func (g *graphics11) newExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
 	if g.closed {
 		return nil, 0, 0, errors.New("directx: graphics driver is closed")
 	}

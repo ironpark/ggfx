@@ -243,7 +243,7 @@ func newDMABufFixture(t *testing.T, width, height int) *dmabufFixture {
 
 func (f *dmabufFixture) importBuf(t *testing.T, desc graphicsdriver.DMABufDesc, onRelease func()) graphicsdriver.Image {
 	t.Helper()
-	img, err := f.g.NewExternalDMABufImage(desc, onRelease)
+	img, err := f.g.newExternalDMABufImage(desc, onRelease)
 	if err != nil {
 		t.Fatalf("NewExternalDMABufImage: %v", err)
 	}
@@ -456,7 +456,7 @@ func TestDMABufLeavesNoDescriptor(t *testing.T) {
 			bad := desc
 			bad.Planes = []graphicsdriver.DMABufPlane{desc.Planes[0]}
 			bad.Planes[0].Modifier = 0x0100000000000001
-			if _, err := f.g.NewExternalDMABufImage(bad, nil); !errors.Is(err, ErrUnsupported) {
+			if _, err := f.g.newExternalDMABufImage(bad, nil); !errors.Is(err, ErrUnsupported) {
 				t.Fatalf("an import with a foreign modifier = %v, want ErrUnsupported", err)
 			}
 		}

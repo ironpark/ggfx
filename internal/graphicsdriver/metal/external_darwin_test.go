@@ -345,7 +345,7 @@ func TestExternalIOSurfaceImportDrawReadbackAndOpaque(t *testing.T) {
 				}
 
 				released := make(chan struct{}, 1)
-				ext, gotW, gotH, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
+				ext, gotW, gotH, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
 					Surface: surf,
 					Opaque:  opaque,
 				}, func() {
@@ -478,7 +478,7 @@ func TestExternalIOSurfaceReadOnlyGuards(t *testing.T) {
 	g := newClosableTestGraphics(t)
 	const w, h = 17, 9
 	surf := createTestIOSurface(t, w, h, graphicsdriver.IOSurfacePixelFormatBGRA, 4)
-	ext, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, nil)
+	ext, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, nil)
 	if err != nil {
 		t.Fatalf("NewExternalIOSurfaceImage: %v", err)
 	}
@@ -532,7 +532,7 @@ func TestExternalIOSurfaceGen0FirstSubmitDeferralAndUnusedDispose(t *testing.T) 
 
 		var releaseCount atomic.Int32
 		released := make(chan struct{}, 2)
-		ext, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, func() {
+		ext, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, func() {
 			releaseCount.Add(1)
 			released <- struct{}{}
 		})
@@ -619,7 +619,7 @@ func TestExternalIOSurfaceGen0FirstSubmitDeferralAndUnusedDispose(t *testing.T) 
 		surf := createTestIOSurface(t, 17, 9, graphicsdriver.IOSurfacePixelFormatRGBA, 4)
 		var releaseCount atomic.Int32
 		released := make(chan struct{}, 2)
-		ext, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, func() {
+		ext, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, func() {
 			releaseCount.Add(1)
 			released <- struct{}{}
 		})
@@ -652,7 +652,7 @@ func TestExternalIOSurfaceMidFrameCommitAndRedraw(t *testing.T) {
 	want := fillTestIOSurface(t, surf, w, h, graphicsdriver.IOSurfacePixelFormatBGRA, true)
 
 	released := make(chan struct{}, 1)
-	ext, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
+	ext, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{
 		Surface: surf,
 		Opaque:  true,
 	}, func() {
@@ -747,18 +747,18 @@ func TestExternalIOSurfaceMalformedRejectionNoAbort(t *testing.T) {
 	cb := func() { called.Store(true) }
 
 	// 1. Zero handle -> ErrInvalidArgument.
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0}, cb); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: 0}, cb); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("Surface=0 err = %v, want ErrInvalidArgument", err)
 	}
 
 	// 2. Non-IOSurface CFType (CFStringRef) -> ErrInvalidArgument.
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: ioSurface.kSRGB}, cb); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: ioSurface.kSRGB}, cb); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("CFStringRef err = %v, want ErrInvalidArgument", err)
 	}
 
 	// 3. Mismatched BytesPerElement=1 with pixelFormat='BGRA' (would SIGABRT inside Metal without validation!).
 	badBPE := createTestIOSurface(t, 64, 64, graphicsdriver.IOSurfacePixelFormatBGRA, 1)
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: badBPE}, cb); !errors.Is(err, ErrInvalidArgument) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: badBPE}, cb); !errors.Is(err, ErrInvalidArgument) {
 		t.Errorf("BytesPerElement=1 err = %v, want ErrInvalidArgument", err)
 	}
 	if ioSurfaceInUse(badBPE) {
@@ -767,17 +767,17 @@ func TestExternalIOSurfaceMalformedRejectionNoAbort(t *testing.T) {
 
 	// 4. Unsupported pixel format ('ARGB' = 0x41524742) and missing pixel format (0) -> ErrUnsupported.
 	badPF := createTestIOSurface(t, 16, 16, 0x41524742, 4)
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: badPF}, cb); !errors.Is(err, errors.ErrUnsupported) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: badPF}, cb); !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("unsupported pixel format err = %v, want ErrUnsupported", err)
 	}
 	noPF := createTestIOSurface(t, 16, 16, 0, 4)
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: noPF}, cb); !errors.Is(err, errors.ErrUnsupported) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: noPF}, cb); !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("missing pixel format err = %v, want ErrUnsupported", err)
 	}
 
 	// 5. Planar NV12 surface -> ErrUnsupported.
 	nv12 := createPlanarNV12TestIOSurface(t, 32, 32)
-	if _, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: nv12}, cb); !errors.Is(err, errors.ErrUnsupported) {
+	if _, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: nv12}, cb); !errors.Is(err, errors.ErrUnsupported) {
 		t.Errorf("planar NV12 err = %v, want ErrUnsupported", err)
 	}
 
@@ -871,7 +871,7 @@ func TestExternalIOSurfaceTrimAndCloseDrain(t *testing.T) {
 		const w, h = 17, 9
 		surf := createTestIOSurface(t, w, h, graphicsdriver.IOSurfacePixelFormatBGRA, 4)
 		released := make(chan struct{}, 1)
-		ext, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, func() {
+		ext, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surf}, func() {
 			released <- struct{}{}
 		})
 		if err != nil {
@@ -925,7 +925,7 @@ func TestExternalIOSurfaceTrimAndCloseDrain(t *testing.T) {
 		liveDone := make(chan struct{}, 2)
 		retiredDone := make(chan struct{}, 2)
 
-		extLive, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surfLive}, func() {
+		extLive, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surfLive}, func() {
 			// Re-entrant QueryIOSurfaceInfo during/after Close must not deadlock.
 			_ = g.QueryIOSurfaceInfo()
 			liveCount.Add(1)
@@ -934,7 +934,7 @@ func TestExternalIOSurfaceTrimAndCloseDrain(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		extRetired, _, _, err := g.NewExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surfRetired}, func() {
+		extRetired, _, _, err := g.newExternalIOSurfaceImage(graphicsdriver.IOSurfaceDesc{Surface: surfRetired}, func() {
 			retiredCount.Add(1)
 			retiredDone <- struct{}{}
 		})

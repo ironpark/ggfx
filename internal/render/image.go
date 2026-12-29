@@ -60,6 +60,14 @@ type Image struct {
 	// that is read-only, non-atlased, and bypasses pixelCache.
 	external bool
 
+	// nv12 reports whether the image is an external image of two planes of YCbCr, NV12 (see
+	// IsNV12): uvWidth x uvHeight is then the size of its chroma plane, and yuvMatrix and yuvRange
+	// are how it is converted to RGB. None of them changes once the image is made.
+	nv12              bool
+	uvWidth, uvHeight int
+	yuvMatrix         graphicsdriver.YUVMatrix
+	yuvRange          graphicsdriver.YUVRange
+
 	// id determines the order to lock mu among multiple images.
 	id int64
 
@@ -375,6 +383,20 @@ func (i *Image) drawTriangles(srcs [graphics.ShaderSrcImageCount]*Image, vertice
 	if i.external {
 		panic("render: cannot draw into an external image")
 	}
+	// An NV12 image is two planes, drawn from as sources 0 and 1 by one of the NV12 shaders, which
+	// the caller draws with: it is the first source, and the second, where its chroma plane goes
+	// (see atlas.Image.DrawTriangles), is free.
+	for k, src := range srcs {
+		if src == nil || !src.nv12 {
+			continue
+		}
+		if k != 0 {
+			panic("render: Image.DrawTriangles: an NV12 external image must be the first source")
+		}
+		if srcs[1] != nil {
+			panic("render: Image.DrawTriangles: the second source must be free for the chroma plane of an NV12 external image")
+		}
+	}
 	if i.disposed.Load() {
 		return
 	}
@@ -552,6 +574,10 @@ func (i *Image) readPixel(x, y int) ([4]byte, error) {
 		if x < 0 || y < 0 || x >= i.width || y >= i.height {
 			return pix, nil
 		}
+		if i.nv12 {
+			err := i.readNV12Locked(pix[:], image.Rect(x, y, x+1, y+1))
+			return pix, err
+		}
 		_, err := i.img.ReadPixels(driver, pix[:i.format.BytesPerPixel()], image.Rect(x, y, x+1, y+1))
 		return pix, err
 	}
@@ -567,6 +593,9 @@ func (i *Image) readPixels(pixels []byte, region image.Rectangle) error {
 		return nil
 	}
 	if i.external {
+		if i.nv12 {
+			return i.readNV12Locked(pixels, region)
+		}
 		_, err := i.img.ReadPixels(driver, pixels, region)
 		return err
 	}

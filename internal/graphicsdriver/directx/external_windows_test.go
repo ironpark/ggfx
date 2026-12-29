@@ -471,7 +471,7 @@ func TestGraphics11ExternalImportValidation(t *testing.T) {
 	t.Run("KeyedMutexRejected", func(t *testing.T) {
 		g, fake := newFakeGraphics11Ext(t, true)
 		fake.openTexDesc.MiscFlags |= uint32(_D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX)
-		_, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, nil)
+		_, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, nil)
 		if !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatalf("err = %v, want ErrUnsupported", err)
 		}
@@ -484,7 +484,7 @@ func TestGraphics11ExternalImportValidation(t *testing.T) {
 		for _, fmtVal := range []_DXGI_FORMAT{_DXGI_FORMAT_B8G8R8A8_UNORM, _DXGI_FORMAT_R8G8B8A8_UNORM} {
 			g, fake := newFakeGraphics11Ext(t, true)
 			fake.openTexDesc.Format = fmtVal
-			_, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234, Opaque: true}, nil)
+			_, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234, Opaque: true}, nil)
 			if !errors.Is(err, errors.ErrUnsupported) {
 				t.Fatalf("format %d + Opaque: err = %v, want ErrUnsupported", fmtVal, err)
 			}
@@ -498,7 +498,7 @@ func TestGraphics11ExternalImportValidation(t *testing.T) {
 		for _, opaqueFlag := range []bool{false, true} {
 			g, fake := newFakeGraphics11Ext(t, true)
 			fake.openTexDesc.Format = _DXGI_FORMAT_B8G8R8X8_UNORM
-			img, w, h, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234, Opaque: opaqueFlag}, nil)
+			img, w, h, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234, Opaque: opaqueFlag}, nil)
 			if err != nil {
 				t.Fatalf("BGRX Opaque=%v failed: %v", opaqueFlag, err)
 			}
@@ -523,7 +523,7 @@ func TestGraphics11ExternalImportValidation(t *testing.T) {
 
 	t.Run("FenceWithoutDevice5Rejected", func(t *testing.T) {
 		g, _ := newFakeGraphics11Ext(t, false)
-		_, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234, Fence: 0x5678, FenceValue: 1}, nil)
+		_, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234, Fence: 0x5678, FenceValue: 1}, nil)
 		if !errors.Is(err, errors.ErrUnsupported) {
 			t.Fatalf("err = %v, want ErrUnsupported", err)
 		}
@@ -535,7 +535,7 @@ func TestGraphics11ExternalDrawWaitDisposeAndPollFence(t *testing.T) {
 	g, fake := newFakeGraphics11Ext(t, true)
 
 	var released atomic.Int32
-	img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle:     0x1234,
 		Fence:      0x5678,
 		FenceValue: 42,
@@ -637,7 +637,7 @@ func TestGraphics11ExternalEventQueryFallbackAndReadPixels(t *testing.T) {
 	fake.openTexPixels = raw
 
 	var released atomic.Int32
-	img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, func() {
+	img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1234}, func() {
 		released.Add(1)
 	})
 	if err != nil {
@@ -702,7 +702,7 @@ func TestGraphics11ExternalCloseTimeoutAbandonsCOMButDrainsCallbacks(t *testing.
 	fake.fenceCompleted = 0
 
 	var released atomic.Int32
-	img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle:     0x1234,
 		Fence:      0x5678,
 		FenceValue: 1,
@@ -736,7 +736,7 @@ func TestGraphics11ExternalDisposeUnusedImmediateAndDeviceRemoved(t *testing.T) 
 
 	// 1. Unused external image disposes and fires onRelease immediately without End().
 	var unusedReleased atomic.Int32
-	unusedImg, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	unusedImg, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle: 0x1001,
 		Fence:  0x2001,
 	}, func() {
@@ -753,7 +753,7 @@ func TestGraphics11ExternalDisposeUnusedImmediateAndDeviceRemoved(t *testing.T) 
 
 	// 1b. Trim retires unstamped retired external entries once waitForGPUIdle confirms idle.
 	var trimReleased atomic.Int32
-	trimImg, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1003}, func() {
+	trimImg, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1003}, func() {
 		trimReleased.Add(1)
 	})
 	if err != nil {
@@ -774,7 +774,7 @@ func TestGraphics11ExternalDisposeUnusedImmediateAndDeviceRemoved(t *testing.T) 
 	}
 
 	// 2. retireFence.GetCompletedValue() == math.MaxUint64 latches device-removed error.
-	usedImg, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1002}, nil)
+	usedImg, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x1002}, nil)
 	if err != nil {
 		t.Fatalf("import used: %v", err)
 	}
@@ -1174,14 +1174,14 @@ func TestGraphics12ExternalQueryAndValidation(t *testing.T) {
 
 	// DENY_SHADER_RESOURCE rejected.
 	fake.openResDesc.Flags = _D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE
-	if _, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100}, nil); !errors.Is(err, errors.ErrUnsupported) {
+	if _, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100}, nil); !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("DENY_SHADER_RESOURCE: err = %v, want ErrUnsupported", err)
 	}
 
 	// Valid BGRA8 with Opaque: true -> Shader4ComponentMapping == 0x1A88.
 	fake.openResDesc.Flags = _D3D12_RESOURCE_FLAG_NONE
 	fake.openResDesc.Format = _DXGI_FORMAT_B8G8R8A8_UNORM
-	img, w, h, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Opaque: true}, nil)
+	img, w, h, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Opaque: true}, nil)
 	if err != nil {
 		t.Fatalf("import BGRA+Opaque: %v", err)
 	}
@@ -1202,7 +1202,7 @@ func TestGraphics12ExternalSubmitOrderCommonRestoreWaitAndRetireFence(t *testing
 	g, fake := newFakeGraphics12Ext(t)
 
 	var released atomic.Int32
-	img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle:     0x100,
 		Fence:      0x200,
 		FenceValue: 99,
@@ -1321,11 +1321,11 @@ func TestGraphics12ExternalSRVTableKeyDistinctForSamePointerAndReadPixels(t *tes
 	// Force two imports to share the exact same COM pointer with different Opaque flags.
 	sharedPtr := &_ID3D12Resource{vtbl: &fake12ExtResVtbl}
 	fake.reuseResPtr = sharedPtr
-	imgAlpha, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Opaque: false}, nil)
+	imgAlpha, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Opaque: false}, nil)
 	if err != nil {
 		t.Fatalf("import alpha: %v", err)
 	}
-	imgOpaque, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Opaque: true}, nil)
+	imgOpaque, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Opaque: true}, nil)
 	if err != nil {
 		t.Fatalf("import opaque: %v", err)
 	}
@@ -1381,7 +1381,7 @@ func TestGraphics12ExternalWaitFailureSkipsExecuteAndCloseTimeoutDrains(t *testi
 	t.Run("WaitFailureSkipsExecute", func(t *testing.T) {
 		g, fake := newFakeGraphics12Ext(t)
 		fake.waitHR = fakeE_FAIL
-		img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Fence: 0x200, FenceValue: 5}, nil)
+		img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Fence: 0x200, FenceValue: 5}, nil)
 		if err != nil {
 			t.Fatalf("import: %v", err)
 		}
@@ -1404,7 +1404,7 @@ func TestGraphics12ExternalWaitFailureSkipsExecuteAndCloseTimeoutDrains(t *testi
 		fake.retireCompleted = 0
 
 		var released atomic.Int32
-		img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Fence: 0x200, FenceValue: 1}, func() {
+		img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x100, Fence: 0x200, FenceValue: 1}, func() {
 			released.Add(1)
 		})
 		if err != nil {
@@ -1436,7 +1436,7 @@ func TestGraphics12ExternalWaitFailureSkipsExecuteAndCloseTimeoutDrains(t *testi
 		fake.retireCompleted = 0
 
 		var released atomic.Int32
-		img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+		img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 			Handle:     0x100,
 			Fence:      0x200,
 			FenceValue: 7,
@@ -1476,7 +1476,7 @@ func TestGraphics12ExternalPostPresentIdleDeallocateAndDeviceRemoved(t *testing.
 	g, fake := newFakeGraphics12Ext(t)
 
 	var released atomic.Int32
-	img, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
+	img, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{
 		Handle: 0x100,
 		Opaque: true,
 	}, func() {
@@ -1539,7 +1539,7 @@ func TestGraphics12ExternalPostPresentIdleDeallocateAndDeviceRemoved(t *testing.
 	}
 
 	// Verify retireFence == MaxUint64 latches device lost.
-	img2, _, _, err := g.NewExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x101}, nil)
+	img2, _, _, err := g.newExternalD3DTextureImage(graphicsdriver.D3DSharedTextureDesc{Handle: 0x101}, nil)
 	if err != nil {
 		t.Fatalf("import 2: %v", err)
 	}

@@ -112,7 +112,16 @@ func (g *Graphics) QueryIOSurfaceInfo() graphicsdriver.IOSurfaceInfo {
 
 // NewExternalIOSurfaceImage implements graphicsdriver.IOSurfaceImporter.
 // Must be called on the render thread.
-func (g *Graphics) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+func (g *Graphics) NewExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	img, w, h, err := g.newExternalIOSurfaceImage(desc, onRelease)
+	if err != nil {
+		return graphicsdriver.ExternalImageResult{}, err
+	}
+	return graphicsdriver.ExternalImageResult{Image: img, Width: w, Height: h}, nil
+}
+
+// newExternalIOSurfaceImage imports a surface of one plane, and returns its image and size.
+func (g *Graphics) newExternalIOSurfaceImage(desc graphicsdriver.IOSurfaceDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
 	if g.closed.Load() {
 		return nil, 0, 0, ErrClosed
 	}
@@ -204,7 +213,16 @@ func (g *Graphics) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
 
 // NewExternalD3DTextureImage implements graphicsdriver.D3DTextureImporter.
 // Must be called on the render thread.
-func (g *Graphics) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+func (g *Graphics) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	img, w, h, err := g.newExternalD3DTextureImage(desc, onRelease)
+	if err != nil {
+		return graphicsdriver.ExternalImageResult{}, err
+	}
+	return graphicsdriver.ExternalImageResult{Image: img, Width: w, Height: h}, nil
+}
+
+// newExternalD3DTextureImage imports a texture of one plane, and returns its image and size.
+func (g *Graphics) newExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
 	if g.closed.Load() {
 		return nil, 0, 0, ErrClosed
 	}

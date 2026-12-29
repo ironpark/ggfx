@@ -93,7 +93,20 @@ func (g *Graphics) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
 
 // NewExternalDMABufImage implements graphicsdriver.DMABufImporter.
 // Must be called on the render thread.
-func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
+func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
+	// The import below is that of a buffer of one plane of RGBA.
+	if desc.FourCC == graphicsdriver.DRMFormatNV12 {
+		return graphicsdriver.ExternalImageResult{}, fmt.Errorf("%w: NV12 DMA-BUF import is not available in this driver build", ErrUnsupported)
+	}
+	img, err := g.newExternalDMABufImage(desc, onRelease)
+	if err != nil {
+		return graphicsdriver.ExternalImageResult{}, err
+	}
+	return graphicsdriver.ExternalImageResult{Image: img, Width: desc.Width, Height: desc.Height}, nil
+}
+
+// newExternalDMABufImage imports a buffer of one plane, and returns its image.
+func (g *Graphics) newExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
 	if g.closed.Load() {
 		return nil, ErrClosed
 	}

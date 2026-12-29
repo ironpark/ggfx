@@ -16,9 +16,12 @@ package atlas
 
 import (
 	"errors"
+	"fmt"
 	"image"
 	"runtime"
 
+	"github.com/ironpark/ggfx/internal/builtinshader"
+	"github.com/ironpark/ggfx/internal/graphics"
 	"github.com/ironpark/ggfx/internal/graphicscommand"
 	"github.com/ironpark/ggfx/internal/graphicsdriver"
 )
@@ -28,8 +31,18 @@ func (i *Image) Size() (int, int) {
 	return i.width, i.height
 }
 
+// ExternalImportFunc imports an external image, to be released with onRelease, and returns the
+// image, or the two planes of an NV12 one with how they are converted to RGB, as
+// graphicscommand.NewExternalImage does. uvImg is nil for an image of one plane.
+type ExternalImportFunc func(onRelease func()) (yImg, uvImg *graphicscommand.Image, yuvMatrix graphicsdriver.YUVMatrix, yuvRange graphicsdriver.YUVRange, err error)
+
 // NewExternalImage imports an externally backed GPU texture into an isolated, unmanaged,
 // non-atlased atlas Image using importFn.
+//
+// An NV12 image, of two planes, is one Image all the same: the Image owns the chroma plane as it
+// owns the Y plane, and they are disposed together when it is deallocated or collected (see
+// imageImpl.uvBackend). A draw from it with one of the NV12 shaders takes the chroma plane by
+// itself (see NV12Shader).
 //
 // Even when onRelease is nil, NewExternalImage installs internal release tracking and passes a
 // non-nil release wrapper to importFn so that Deallocate and GC cleanup flush disposals and let
@@ -40,7 +53,7 @@ func (i *Image) Size() (int, int) {
 // for the release from then on (see PollExternalReleases). It must not block, nor call this package.
 func NewExternalImage(
 	graphicsDriver graphicsdriver.Graphics,
-	importFn func(onRelease func()) (*graphicscommand.Image, error),
+	importFn ExternalImportFunc,
 	onRelease, onDeallocate func(),
 ) (*Image, error) {
 	if !inited.Load() {
@@ -61,7 +74,7 @@ func NewExternalImage(
 		}
 	}
 
-	cmdImg, err := importFn(wrappedRelease)
+	cmdImg, uvCmdImg, yuvMatrix, yuvRange, err := importFn(wrappedRelease)
 	if err != nil {
 		return nil, err
 	}
@@ -73,19 +86,34 @@ func NewExternalImage(
 		backendImage: cmdImg,
 		format:       graphicsdriver.PixelFormatRGBA8,
 	}
-	i := &Image{
-		imageImpl: &imageImpl{
-			width:     w,
-			height:    h,
-			imageType: ImageTypeUnmanaged,
-			format:    graphicsdriver.PixelFormatRGBA8,
-			backend:   b,
-			release:   release,
-		},
+	impl := &imageImpl{
+		width:     w,
+		height:    h,
+		imageType: ImageTypeUnmanaged,
+		format:    graphicsdriver.PixelFormatRGBA8,
+		backend:   b,
+		release:   release,
 	}
+	if uvCmdImg != nil {
+		uvW, uvH := uvCmdImg.Size()
+		impl.nv12 = true
+		impl.uvWidth, impl.uvHeight = uvW, uvH
+		impl.yuvMatrix, impl.yuvRange = graphicsdriver.ResolveYUVOptions(yuvMatrix, yuvRange, graphicsdriver.YUVMatrixDefault, graphicsdriver.YUVRangeDefault)
+		impl.uvBackend = &backend{
+			width:        uvW,
+			height:       uvH,
+			backendImage: uvCmdImg,
+			format:       graphicsdriver.PixelFormatRGBA8,
+		}
+	}
+	i := &Image{imageImpl: impl}
 
 	backendsM.Lock()
 	theBackends = append(theBackends, b)
+	if impl.uvBackend != nil {
+		theBackends = append(theBackends, impl.uvBackend)
+	}
+	// One cleanup stands for the image, both planes of it.
 	i.cleanup = runtime.AddCleanup(i, (*imageImpl).cleanup, i.imageImpl)
 	backendsM.Unlock()
 
@@ -98,7 +126,7 @@ func NewExternalIOSurfaceImage(graphicsDriver graphicsdriver.Graphics, desc grap
 	if _, ok := graphicsDriver.(graphicsdriver.IOSurfaceImporter); !ok {
 		return nil, errors.ErrUnsupported
 	}
-	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, error) {
+	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, *graphicscommand.Image, graphicsdriver.YUVMatrix, graphicsdriver.YUVRange, error) {
 		return graphicscommand.NewExternalIOSurfaceImage(graphicsDriver, desc, wrappedRelease)
 	}, onRelease, onDeallocate)
 }
@@ -109,9 +137,93 @@ func NewExternalD3DTextureImage(graphicsDriver graphicsdriver.Graphics, desc gra
 	if _, ok := graphicsDriver.(graphicsdriver.D3DTextureImporter); !ok {
 		return nil, errors.ErrUnsupported
 	}
-	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, error) {
+	return NewExternalImage(graphicsDriver, func(wrappedRelease func()) (*graphicscommand.Image, *graphicscommand.Image, graphicsdriver.YUVMatrix, graphicsdriver.YUVRange, error) {
 		return graphicscommand.NewExternalD3DTextureImage(graphicsDriver, desc, wrappedRelease)
 	}, onRelease, onDeallocate)
+}
+
+// IsNV12 reports whether the image is an NV12 external image: one drawn from two planes, with
+// one of the NV12 shaders (see NV12Shader), and read with ReadPixelsNV12. It never changes, and
+// is safe to call from any goroutine.
+func (i *Image) IsNV12() bool {
+	return i.nv12
+}
+
+// UVSize returns the size of the chroma plane of an NV12 image in texels, and 0, 0 for any other
+// image. It never changes, and is safe to call from any goroutine.
+func (i *Image) UVSize() (int, int) {
+	return i.uvWidth, i.uvHeight
+}
+
+// YUVMeta returns the matrix and the range an NV12 image is converted to RGB with, neither of
+// them a default, and the defaults for any other image. They never change, and YUVMeta is safe to
+// call from any goroutine.
+func (i *Image) YUVMeta() (graphicsdriver.YUVMatrix, graphicsdriver.YUVRange) {
+	return i.yuvMatrix, i.yuvRange
+}
+
+// nv12ChromaRegion returns the texels of a uvW x uvH chroma plane under the luma pixels of
+// region, or an empty rectangle for an empty region.
+func nv12ChromaRegion(region image.Rectangle, uvW, uvH int) image.Rectangle {
+	if region.Empty() {
+		return image.Rectangle{}
+	}
+	// An arithmetic shift floors, for a negative value as well.
+	r := image.Rect(region.Min.X>>1, region.Min.Y>>1, (region.Max.X+1)>>1, (region.Max.Y+1)>>1)
+	return r.Intersect(image.Rect(0, 0, uvW, uvH))
+}
+
+// ReadPixelsNV12 reads region of an NV12 image as premultiplied RGBA8, 4 bytes a pixel, converted
+// with uniforms, the uniform block of the NV12 shaders (see graphicsdriver.NV12Uniforms). region
+// must be within the image.
+//
+// The planes of an NV12 image cannot be read as they are, and hold no RGBA either: region is
+// drawn, pixel for pixel, to a temporary image, which is read in its place. Like ReadPixels,
+// ReadPixelsNV12 works inside a frame and outside one, where it runs what was deferred so far,
+// and flushes the commands queued. The caller keeps the image from being deallocated meanwhile.
+//
+// A deallocated image reads as transparent black.
+func (i *Image) ReadPixelsNV12(graphicsDriver graphicsdriver.Graphics, dst []byte, region image.Rectangle, uniforms [graphicsdriver.NV12UniformDwordCount]uint32) error {
+	if !i.nv12 {
+		panic("atlas: ReadPixelsNV12 is for an NV12 image")
+	}
+	w, h := region.Dx(), region.Dy()
+	if l := 4 * w * h; len(dst) != l {
+		panic(fmt.Sprintf("atlas: len(dst) must be %d but %d at ReadPixelsNV12", l, len(dst)))
+	}
+	if region.Empty() {
+		return nil
+	}
+	if !region.In(image.Rect(0, 0, i.width, i.height)) {
+		panic(fmt.Sprintf("atlas: region %v is out of the %dx%d image at ReadPixelsNV12", region, i.width, i.height))
+	}
+
+	// Each call below takes backendsM by itself: none is made with it held. Outside a frame the
+	// draw is deferred, and the read runs it with whatever else was, as any read does.
+	tmp := NewImage(w, h, ImageTypeUnmanaged)
+	defer tmp.Deallocate()
+
+	var vs [4 * graphics.VertexFloatCount]float32
+	graphics.QuadVerticesFromDstAndSrc(
+		vs[:],
+		0, 0, float32(w), float32(h),
+		float32(region.Min.X), float32(region.Min.Y), float32(region.Max.X), float32(region.Max.Y),
+		1, 1, 1, 1,
+	)
+	dr := image.Rect(0, 0, w, h)
+	tmp.DrawTriangles(
+		[graphics.ShaderSrcImageCount]*Image{i},
+		vs[:],
+		graphics.QuadIndices(),
+		graphicsdriver.BlendCopy,
+		graphicsdriver.RenderState{},
+		dr,
+		[graphics.ShaderSrcImageCount]image.Rectangle{region},
+		NV12Shader(builtinshader.FilterNearest, builtinshader.AddressUnsafe),
+		uniforms[:],
+	)
+	_, err := tmp.ReadPixels(graphicsDriver, dst, dr)
+	return err
 }
 
 // ExternalTarget is the driver's image of a destination of DrawExternally, as f sees it.

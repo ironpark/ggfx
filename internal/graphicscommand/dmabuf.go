@@ -73,15 +73,16 @@ func IsTerminalError(err error) bool {
 	return isTerminalError(err)
 }
 
-// NewExternalDMABufImage synchronously imports a Linux DMA-BUF image on the
-// render thread and returns a live, non-screen, RGBA8 Image proxy.
-func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.DMABufDesc, onRelease func()) (*Image, error) {
+// NewExternalDMABufImage synchronously imports a Linux DMA-BUF image on the render thread and
+// returns a live, non-screen, RGBA8 Image proxy, and for a DRM_FORMAT_NV12 buffer the proxy of its
+// chroma plane as well, with the matrix and range it is converted to RGB with (see
+// NewExternalImage).
+func NewExternalDMABufImage(graphicsDriver graphicsdriver.Graphics, desc graphicsdriver.DMABufDesc, onRelease func()) (yImg, uvImg *Image, yuvMatrix graphicsdriver.YUVMatrix, yuvRange graphicsdriver.YUVRange, err error) {
 	importer, ok := graphicsDriver.(graphicsdriver.DMABufImporter)
 	if !ok {
-		return nil, errors.ErrUnsupported
+		return nil, nil, 0, 0, errors.ErrUnsupported
 	}
-	return NewExternalImage(func() (graphicsdriver.Image, int, int, error) {
-		drvImg, err := importer.NewExternalDMABufImage(desc, onRelease)
-		return drvImg, desc.Width, desc.Height, err
+	return newResolvedExternalImage(desc.YUVMatrix, desc.YUVRange, func() (graphicsdriver.ExternalImageResult, error) {
+		return importer.NewExternalDMABufImage(desc, onRelease)
 	}, "dmabuf")
 }
