@@ -144,6 +144,7 @@ type graphics11 struct {
 	adapterLUID         _LUID
 	extAvailable        bool
 	supportsFence       bool
+	supportsNV12        bool
 	device1             *_ID3D11Device1
 	device5             *_ID3D11Device5
 	deviceContext4      *_ID3D11DeviceContext4
@@ -190,9 +191,18 @@ func (q *extEventQuery11) releaseRef() {
 	}
 }
 
+// extRecord11 is the backing of an external image: the texture, its views, the producer's fence
+// and the release callback. An image of one plane is the only reference to its record. The two
+// planes of an NV12 texture share one, so that the fence is waited for once, whichever plane is
+// used first, and the texture is released and the callback called once, after both are disposed.
 type extRecord11 struct {
-	texture        *_ID3D11Texture2D
-	srv            *_ID3D11ShaderResourceView
+	texture *_ID3D11Texture2D
+	// srvY is the view of the whole texture, or of the Y plane (R8_UNORM) of an NV12 one.
+	srvY *_ID3D11ShaderResourceView
+	// srvUV is the view of the chroma plane (R8G8_UNORM) of an NV12 texture, nil otherwise.
+	srvUV *_ID3D11ShaderResourceView
+	// planeRefs is how many images of the record are not disposed yet: 1, or 2 for NV12.
+	planeRefs      int
 	waitFence      *_ID3D11Fence
 	waitFenceValue uint64
 	waitPending    bool
@@ -218,9 +228,13 @@ func (r *extRecord11) releaseCOM() {
 		r.eventQuery.releaseRef()
 		r.eventQuery = nil
 	}
-	if r.srv != nil {
-		r.srv.Release()
-		r.srv = nil
+	if r.srvY != nil {
+		r.srvY.Release()
+		r.srvY = nil
+	}
+	if r.srvUV != nil {
+		r.srvUV.Release()
+		r.srvUV = nil
 	}
 	if r.texture != nil {
 		r.texture.Release()
@@ -351,6 +365,7 @@ func newGraphics11(useWARP bool, useDebugLayer bool) (gr11 *graphics11, ferr err
 	if d1, err := g.device.QueryInterface(&_IID_ID3D11Device1); err == nil && d1 != nil {
 		g.device1 = (*_ID3D11Device1)(d1)
 		g.extAvailable = true
+		g.supportsNV12 = g.probeNV12Support()
 	}
 	if d5, err := g.device.QueryInterface(&_IID_ID3D11Device5); err == nil && d5 != nil {
 		dev5 := (*_ID3D11Device5)(d5)
@@ -1756,20 +1771,41 @@ func (g *graphics11) releaseExternalDeviceInterfaces() {
 	}
 }
 
+// probeNV12Support reports whether the device can sample the two planes of a DXGI_FORMAT_NV12
+// texture: the format itself as a 2D texture, and the formats its planes are viewed with.
+func (g *graphics11) probeNV12Support() bool {
+	if g.device == nil {
+		return false
+	}
+	if s, err := g.device.CheckFormatSupport(_DXGI_FORMAT_NV12); err != nil || s&_D3D11_FORMAT_SUPPORT_TEXTURE2D == 0 {
+		return false
+	}
+	for _, f := range []_DXGI_FORMAT{_DXGI_FORMAT_R8_UNORM, _DXGI_FORMAT_R8G8_UNORM} {
+		if s, err := g.device.CheckFormatSupport(f); err != nil || s&_D3D11_FORMAT_SUPPORT_SHADER_LOAD == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func (g *graphics11) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
 	if g.closedAtomic.Load() || !g.extAvailable {
 		return graphicsdriver.D3DExternalInfo{}
 	}
+	formats := []uint32{
+		graphicsdriver.DXGIFormatB8G8R8A8UNorm,
+		graphicsdriver.DXGIFormatB8G8R8X8UNorm,
+		graphicsdriver.DXGIFormatR8G8B8A8UNorm,
+	}
+	if g.supportsNV12 {
+		formats = append(formats, graphicsdriver.DXGIFormatNV12)
+	}
 	return graphicsdriver.D3DExternalInfo{
-		Available:       true,
-		D3DVersion:      11,
-		AdapterLUIDLow:  g.adapterLUID.LowPart,
-		AdapterLUIDHigh: g.adapterLUID.HighPart,
-		DXGIFormats: []uint32{
-			graphicsdriver.DXGIFormatB8G8R8A8UNorm,
-			graphicsdriver.DXGIFormatB8G8R8X8UNorm,
-			graphicsdriver.DXGIFormatR8G8B8A8UNorm,
-		},
+		Available:             true,
+		D3DVersion:            11,
+		AdapterLUIDLow:        g.adapterLUID.LowPart,
+		AdapterLUIDHigh:       g.adapterLUID.HighPart,
+		DXGIFormats:           formats,
 		SupportsFence:         g.supportsFence,
 		SupportsOpaqueSwizzle: false,
 		MaxImageSize:          g.MaxImageSize(),
@@ -1777,35 +1813,30 @@ func (g *graphics11) QueryD3DExternalInfo() graphicsdriver.D3DExternalInfo {
 }
 
 // NewExternalD3DTextureImage implements graphicsdriver.D3DTextureImporter.
+//
+// A DXGI_FORMAT_NV12 texture gives two images, one of each plane, over one record (see
+// extRecord11). Any other gives one.
 func (g *graphics11) NewExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
-	img, w, h, err := g.newExternalD3DTextureImage(desc, onRelease)
-	if err != nil {
-		return graphicsdriver.ExternalImageResult{}, err
-	}
-	return graphicsdriver.ExternalImageResult{Image: img, Width: w, Height: h}, nil
-}
-
-// newExternalD3DTextureImage imports a texture of one plane, and returns its image and size.
-func (g *graphics11) newExternalD3DTextureImage(desc graphicsdriver.D3DSharedTextureDesc, onRelease func()) (graphicsdriver.Image, int, int, error) {
+	var none graphicsdriver.ExternalImageResult
 	if g.closed {
-		return nil, 0, 0, errors.New("directx: graphics driver is closed")
+		return none, errors.New("directx: graphics driver is closed")
 	}
 	if g.extDeviceRemovedErr != nil {
-		return nil, 0, 0, g.extDeviceRemovedErr
+		return none, g.extDeviceRemovedErr
 	}
 	if g.device1 == nil {
-		return nil, 0, 0, fmt.Errorf("directx: ID3D11Device1 is unavailable for shared NT texture import: %w", errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: ID3D11Device1 is unavailable for shared NT texture import: %w", errors.ErrUnsupported)
 	}
 	if desc.Handle == 0 {
-		return nil, 0, 0, errors.New("directx: D3D shared texture handle must be non-zero")
+		return none, errors.New("directx: D3D shared texture handle must be non-zero")
 	}
 	if desc.Fence != 0 && (!g.supportsFence || g.device5 == nil || g.deviceContext4 == nil) {
-		return nil, 0, 0, fmt.Errorf("directx: D3D11 shared fence synchronization requires ID3D11Device5 and ID3D11DeviceContext4: %w", errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: D3D11 shared fence synchronization requires ID3D11Device5 and ID3D11DeviceContext4: %w", errors.ErrUnsupported)
 	}
 
 	rawTex, err := g.device1.OpenSharedResource1(windows.Handle(desc.Handle), &_IID_ID3D11Texture2D)
 	if err != nil {
-		return nil, 0, 0, err
+		return none, err
 	}
 	tex := (*_ID3D11Texture2D)(rawTex)
 	var ok bool
@@ -1818,65 +1849,97 @@ func (g *graphics11) newExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 	texDesc := tex.GetDesc()
 	maxSize := uint32(g.MaxImageSize())
 	if texDesc.Width == 0 || texDesc.Height == 0 || texDesc.Width > maxSize || texDesc.Height > maxSize {
-		return nil, 0, 0, fmt.Errorf("directx: external texture dimensions %dx%d out of range [1, %d]", texDesc.Width, texDesc.Height, maxSize)
+		return none, fmt.Errorf("directx: external texture dimensions %dx%d out of range [1, %d]", texDesc.Width, texDesc.Height, maxSize)
 	}
 	if texDesc.ArraySize != 1 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture ArraySize must be 1, got %d", texDesc.ArraySize)
+		return none, fmt.Errorf("directx: external texture ArraySize must be 1, got %d", texDesc.ArraySize)
 	}
 	if texDesc.SampleDesc.Count != 1 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture must be single-sampled, got SampleDesc.Count=%d", texDesc.SampleDesc.Count)
+		return none, fmt.Errorf("directx: external texture must be single-sampled, got SampleDesc.Count=%d", texDesc.SampleDesc.Count)
 	}
 	if texDesc.MipLevels < 1 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture MipLevels must be >= 1, got %d", texDesc.MipLevels)
+		return none, fmt.Errorf("directx: external texture MipLevels must be >= 1, got %d", texDesc.MipLevels)
 	}
 	if texDesc.BindFlags&uint32(_D3D11_BIND_SHADER_RESOURCE) == 0 {
-		return nil, 0, 0, fmt.Errorf("directx: external texture must have D3D11_BIND_SHADER_RESOURCE: %w", errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: external texture must have D3D11_BIND_SHADER_RESOURCE: %w", errors.ErrUnsupported)
 	}
 	if texDesc.MiscFlags&uint32(_D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX) != 0 {
-		return nil, 0, 0, fmt.Errorf("directx: keyed-mutex shared textures are not supported; create with D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE and synchronize with a shared fence: %w", errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: keyed-mutex shared textures are not supported; create with D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE and synchronize with a shared fence: %w", errors.ErrUnsupported)
 	}
 
-	var swapRB, forceOpaque bool
+	// The format of the view of the first plane, which is the whole texture unless it is NV12.
+	var (
+		nv12        bool
+		swapRB      bool
+		forceOpaque bool
+		viewFormat  = texDesc.Format
+	)
 	switch texDesc.Format {
 	case _DXGI_FORMAT_B8G8R8X8_UNORM:
 		swapRB = true
 		forceOpaque = true
 	case _DXGI_FORMAT_B8G8R8A8_UNORM:
 		if desc.Opaque {
-			return nil, 0, 0, fmt.Errorf("directx: D3D11 does not support Opaque swizzle for B8G8R8A8_UNORM; use B8G8R8X8_UNORM or D3D12: %w", errors.ErrUnsupported)
+			return none, fmt.Errorf("directx: D3D11 does not support Opaque swizzle for B8G8R8A8_UNORM; use B8G8R8X8_UNORM or D3D12: %w", errors.ErrUnsupported)
 		}
 		swapRB = true
 	case _DXGI_FORMAT_R8G8B8A8_UNORM:
 		if desc.Opaque {
-			return nil, 0, 0, fmt.Errorf("directx: D3D11 does not support Opaque swizzle for R8G8B8A8_UNORM; use B8G8R8X8_UNORM or D3D12: %w", errors.ErrUnsupported)
+			return none, fmt.Errorf("directx: D3D11 does not support Opaque swizzle for R8G8B8A8_UNORM; use B8G8R8X8_UNORM or D3D12: %w", errors.ErrUnsupported)
 		}
+	case _DXGI_FORMAT_NV12:
+		// NV12 has no alpha: Opaque says nothing of it, and is ignored.
+		if !g.supportsNV12 {
+			return none, fmt.Errorf("directx: the device cannot sample DXGI_FORMAT_NV12 textures: %w", errors.ErrUnsupported)
+		}
+		if texDesc.Width < 2 || texDesc.Height < 2 || texDesc.Width%2 != 0 || texDesc.Height%2 != 0 {
+			return none, fmt.Errorf("directx: external NV12 texture dimensions %dx%d must be even and at least 2x2", texDesc.Width, texDesc.Height)
+		}
+		nv12 = true
+		viewFormat = _DXGI_FORMAT_R8_UNORM
 	default:
-		return nil, 0, 0, fmt.Errorf("directx: unsupported external texture DXGI_FORMAT %d: %w", texDesc.Format, errors.ErrUnsupported)
+		return none, fmt.Errorf("directx: unsupported external texture DXGI_FORMAT %d: %w", texDesc.Format, errors.ErrUnsupported)
 	}
 
+	// A view of a plane of an NV12 texture is told from the other by its format alone: R8_UNORM
+	// is the Y plane, R8G8_UNORM the chroma one.
 	srvDesc := _D3D11_SHADER_RESOURCE_VIEW_DESC{
-		Format:        texDesc.Format,
+		Format:        viewFormat,
 		ViewDimension: _D3D11_SRV_DIMENSION_TEXTURE2D,
 		Texture2D: _D3D11_TEX2D_SRV{
 			MostDetailedMip: 0,
 			MipLevels:       1,
 		},
 	}
-	srv, err := g.device.CreateShaderResourceView(unsafe.Pointer(tex), &srvDesc)
+	srvY, err := g.device.CreateShaderResourceView(unsafe.Pointer(tex), &srvDesc)
 	if err != nil {
-		return nil, 0, 0, err
+		return none, err
 	}
 	defer func() {
-		if !ok && srv != nil {
-			srv.Release()
+		if !ok && srvY != nil {
+			srvY.Release()
 		}
 	}()
+
+	var srvUV *_ID3D11ShaderResourceView
+	if nv12 {
+		srvDesc.Format = _DXGI_FORMAT_R8G8_UNORM
+		srvUV, err = g.device.CreateShaderResourceView(unsafe.Pointer(tex), &srvDesc)
+		if err != nil {
+			return none, err
+		}
+		defer func() {
+			if !ok && srvUV != nil {
+				srvUV.Release()
+			}
+		}()
+	}
 
 	var waitFence *_ID3D11Fence
 	if desc.Fence != 0 {
 		waitFence, err = g.device5.OpenSharedFence(windows.Handle(desc.Fence))
 		if err != nil {
-			return nil, 0, 0, err
+			return none, err
 		}
 		defer func() {
 			if !ok && waitFence != nil {
@@ -1887,7 +1950,9 @@ func (g *graphics11) newExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 
 	rec := &extRecord11{
 		texture:        tex,
-		srv:            srv,
+		srvY:           srvY,
+		srvUV:          srvUV,
+		planeRefs:      1,
 		waitFence:      waitFence,
 		waitFenceValue: desc.FenceValue,
 		waitPending:    waitFence != nil,
@@ -1897,21 +1962,57 @@ func (g *graphics11) newExternalD3DTextureImage(desc graphicsdriver.D3DSharedTex
 		g.liveExternal = make(map[*extRecord11]struct{})
 	}
 	g.liveExternal[rec] = struct{}{}
+	ok = true
 
-	img := &image11{
+	if !nv12 {
+		img := &image11{
+			graphics:           g,
+			width:              int(texDesc.Width),
+			height:             int(texDesc.Height),
+			external:           true,
+			dxgiFormat:         texDesc.Format,
+			swapRB:             swapRB,
+			forceOpaque:        forceOpaque,
+			texture:            tex,
+			shaderResourceView: srvY,
+			ext:                rec,
+		}
+		return graphicsdriver.ExternalImageResult{Image: img, Width: img.width, Height: img.height}, nil
+	}
+
+	rec.planeRefs = 2
+	yImg := &image11{
 		graphics:           g,
 		width:              int(texDesc.Width),
 		height:             int(texDesc.Height),
 		external:           true,
-		dxgiFormat:         texDesc.Format,
-		swapRB:             swapRB,
-		forceOpaque:        forceOpaque,
+		nv12Plane:          true,
+		dxgiFormat:         _DXGI_FORMAT_R8_UNORM,
 		texture:            tex,
-		shaderResourceView: srv,
+		shaderResourceView: srvY,
 		ext:                rec,
 	}
-	ok = true
-	return img, img.width, img.height, nil
+	uvImg := &image11{
+		graphics:           g,
+		width:              int(texDesc.Width / 2),
+		height:             int(texDesc.Height / 2),
+		external:           true,
+		nv12Plane:          true,
+		dxgiFormat:         _DXGI_FORMAT_R8G8_UNORM,
+		texture:            tex,
+		shaderResourceView: srvUV,
+		ext:                rec,
+	}
+	// A texture says nothing of its color matrix or range: the zero values leave them to the
+	// caller's, and to the defaults.
+	return graphicsdriver.ExternalImageResult{
+		Image:    yImg,
+		UVImage:  uvImg,
+		Width:    yImg.width,
+		Height:   yImg.height,
+		UVWidth:  uvImg.width,
+		UVHeight: uvImg.height,
+	}, nil
 }
 
 func (g *graphics11) prepareExternalUse(img *image11) error {
@@ -1954,23 +2055,33 @@ func (g *graphics11) checkDeviceRemovedReason(err error) error {
 	return nil
 }
 
+// disposeExternalImage disposes img, an external image or one plane of an NV12 one. The record
+// is retired, and its callback called later, only with the last of its images: the other plane
+// of an NV12 texture might still be drawn.
 func (g *graphics11) disposeExternalImage(img *image11) {
 	rec := img.ext
 	if rec == nil {
 		return
 	}
+	srv := img.shaderResourceView
 	img.ext = nil
 	img.texture = nil
 	img.shaderResourceView = nil
 
 	// Unbind SRV slots with a full-length nil array (passing nil slice sends NumViews=0!)
 	// so the immediate context drops its internal COM reference to the external SRV/texture.
-	if g.deviceContext != nil && rec.srv != nil {
-		if !g.state.bound || slices.Contains(g.state.srvs[:], rec.srv) {
+	// Each plane unbinds its own view; the record keeps both until it is released.
+	if g.deviceContext != nil && srv != nil {
+		if !g.state.bound || slices.Contains(g.state.srvs[:], srv) {
 			var nilSRVs [graphics.ShaderSrcImageCount]*_ID3D11ShaderResourceView
 			g.deviceContext.PSSetShaderResources(0, nilSRVs[:])
 			g.state = drawState11{}
 		}
+	}
+
+	rec.planeRefs--
+	if rec.planeRefs > 0 {
+		return
 	}
 
 	delete(g.liveExternal, rec)

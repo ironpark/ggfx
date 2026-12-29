@@ -37,7 +37,12 @@ type image12 struct {
 	surface *surface12
 	screen  bool
 
-	external   bool
+	external bool
+	// nv12Plane reports whether the image is one plane of an external DXGI_FORMAT_NV12 resource,
+	// and planeSlice which: 0 is the Y plane, viewed as R8_UNORM, and 1 the chroma plane, viewed
+	// as R8G8_UNORM. The two share ext. A plane is sampled, and nothing else: it is not read.
+	nv12Plane  bool
+	planeSlice uint32
 	dxgiFormat _DXGI_FORMAT
 	opaque     bool
 	swapRB     bool
@@ -140,6 +145,9 @@ func (i *image12) dsvFormat() _DXGI_FORMAT {
 }
 
 func (i *image12) ReadPixels(args []graphicsdriver.PixelsArgs) error {
+	if i.nv12Plane {
+		return fmt.Errorf("directx: ReadPixels cannot be called on a plane of an external NV12 image: %w", errors.ErrUnsupported)
+	}
 	if i.graphics.lost != nil {
 		return i.graphics.lost
 	}
@@ -374,10 +382,14 @@ func (i *image12) renderTargetFormat() _DXGI_FORMAT {
 //
 // An A8 image is an R8 texture whose view maps all four components to the red one, so that it
 // samples as (v, v, v, v), as graphicsdriver.PixelFormatA8 requires.
+//
+// A plane of an NV12 texture is the plane slice of the resource, with the components as they
+// are (0x1688): the Y plane samples as (Y, 0, 0, 1) and the chroma plane as (Cb, Cr, 0, 1).
+// Whether the texture was imported as opaque does not matter.
 func (i *image12) shaderResourceViewDesc() _D3D12_SHADER_RESOURCE_VIEW_DESC {
 	if i.external {
 		mapping := uint32(_D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING)
-		if i.opaque {
+		if i.opaque && !i.nv12Plane {
 			mapping = _D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE
 		}
 		return _D3D12_SHADER_RESOURCE_VIEW_DESC{
@@ -385,7 +397,8 @@ func (i *image12) shaderResourceViewDesc() _D3D12_SHADER_RESOURCE_VIEW_DESC {
 			ViewDimension:           _D3D12_SRV_DIMENSION_TEXTURE2D,
 			Shader4ComponentMapping: mapping,
 			Texture2D: _D3D12_TEX2D_SRV{
-				MipLevels: 1,
+				MipLevels:  1,
+				PlaneSlice: i.planeSlice,
 			},
 		}
 	}

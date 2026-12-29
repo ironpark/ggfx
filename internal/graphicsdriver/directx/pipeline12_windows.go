@@ -174,12 +174,15 @@ func (p *descriptorPool12) release() {
 // For external images (which retire independently via retireFence and may have different DXGI
 // formats or opaque swizzle views), dxgiFmts, opaqueMask, and monotonic extViewID prevent any
 // cache collision, and invalidateResourceSRV evicts retired pointers across all frame slots.
+// The two planes of an NV12 texture are one resource: they differ in dxgiFmts (R8_UNORM and
+// R8G8_UNORM), in planeSlices and in extViewIDs, so that a table never has one for the other.
 type srvTableKey struct {
-	resources  [graphics.ShaderSrcImageCount]*_ID3D12Resource
-	formats    [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
-	dxgiFmts   [graphics.ShaderSrcImageCount]_DXGI_FORMAT
-	extViewIDs [graphics.ShaderSrcImageCount]uint64
-	opaqueMask uint8
+	resources   [graphics.ShaderSrcImageCount]*_ID3D12Resource
+	formats     [graphics.ShaderSrcImageCount]graphicsdriver.PixelFormat
+	dxgiFmts    [graphics.ShaderSrcImageCount]_DXGI_FORMAT
+	planeSlices [graphics.ShaderSrcImageCount]uint32
+	extViewIDs  [graphics.ShaderSrcImageCount]uint64
+	opaqueMask  uint8
 }
 
 func makeSRVTableKey(srcs [graphics.ShaderSrcImageCount]*image12) srvTableKey {
@@ -190,6 +193,7 @@ func makeSRVTableKey(srcs [graphics.ShaderSrcImageCount]*image12) srvTableKey {
 			key.formats[i] = src.format
 			if src.external {
 				key.dxgiFmts[i] = src.dxgiFormat
+				key.planeSlices[i] = src.planeSlice
 				key.extViewIDs[i] = src.extViewID
 				if src.opaque {
 					key.opaqueMask |= 1 << uint(i)

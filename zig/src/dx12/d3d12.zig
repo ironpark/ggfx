@@ -6,6 +6,7 @@ const win32 = @import("win32.zig");
 const com = @import("com.zig");
 const dxgi = @import("dxgi.zig");
 const d3dcompiler = @import("d3dcompiler.zig");
+const policy = @import("policy.zig");
 
 const BOOL = win32.BOOL;
 const HRESULT = win32.HRESULT;
@@ -59,6 +60,14 @@ pub inline fn encodeShader4ComponentMapping(src0: UINT, src1: UINT, src2: UINT, 
 pub const D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING: UINT = encodeShader4ComponentMapping(0, 1, 2, 3);
 pub const D3D12_SHADER_4_COMPONENT_MAPPING_R_R_R_R: UINT = encodeShader4ComponentMapping(0, 0, 0, 0);
 pub const D3D12_SHADER_4_COMPONENT_MAPPING_OPAQUE: UINT = encodeShader4ComponentMapping(0, 1, 2, 5);
+
+// ID3D12Device::CheckFeatureSupport of a format. The values and the layout are those of
+// policy.zig, where every host tests them.
+pub const D3D12_FEATURE = i32;
+pub const D3D12_FEATURE_FORMAT_SUPPORT: D3D12_FEATURE = policy.d3d12_feature_format_support;
+pub const D3D12_FORMAT_SUPPORT1_TEXTURE2D: UINT = policy.format_support1_texture2d;
+pub const D3D12_FORMAT_SUPPORT1_SHADER_LOAD: UINT = policy.format_support1_shader_load;
+pub const D3D12_FEATURE_DATA_FORMAT_SUPPORT = policy.FormatSupportData;
 
 pub const D3D_FEATURE_LEVEL = i32;
 pub const D3D_FEATURE_LEVEL_11_0: D3D_FEATURE_LEVEL = 0xb000;
@@ -1314,7 +1323,7 @@ pub const ID3D12Device = extern struct {
         CreateGraphicsPipelineState: *const fn (*ID3D12Device, *const D3D12_GRAPHICS_PIPELINE_STATE_DESC, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
         CreateComputePipelineState: PlaceholderFn,
         CreateCommandList: *const fn (*ID3D12Device, UINT, D3D12_COMMAND_LIST_TYPE, *ID3D12CommandAllocator, ?*ID3D12PipelineState, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
-        CheckFeatureSupport: PlaceholderFn,
+        CheckFeatureSupport: *const fn (*ID3D12Device, D3D12_FEATURE, *anyopaque, UINT) callconv(.winapi) HRESULT,
         CreateDescriptorHeap: *const fn (*ID3D12Device, *const D3D12_DESCRIPTOR_HEAP_DESC, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
         GetDescriptorHandleIncrementSize: *const fn (*ID3D12Device, D3D12_DESCRIPTOR_HEAP_TYPE) callconv(.winapi) UINT,
         CreateRootSignature: *const fn (*ID3D12Device, UINT, *const anyopaque, usize, *const GUID, *?*anyopaque) callconv(.winapi) HRESULT,
@@ -1475,6 +1484,18 @@ pub const ID3D12Device = extern struct {
         const hr = self.vtbl.CreateFence(self, initial_value, flags, &IID_ID3D12Fence, &raw);
         out.* = if (win32.succeeded(hr) and raw != null) @ptrCast(@alignCast(raw.?)) else null;
         return hr;
+    }
+
+    /// The `Support1` bits of `format`, or none if the device does not know the format.
+    pub fn formatSupport1(self: *ID3D12Device, format: DXGI_FORMAT) UINT {
+        var data = D3D12_FEATURE_DATA_FORMAT_SUPPORT{ .Format = format };
+        const hr = self.vtbl.CheckFeatureSupport(
+            self,
+            D3D12_FEATURE_FORMAT_SUPPORT,
+            @ptrCast(&data),
+            @sizeOf(D3D12_FEATURE_DATA_FORMAT_SUPPORT),
+        );
+        return if (win32.succeeded(hr)) data.Support1 else 0;
     }
 
     pub inline fn openSharedHandle(
@@ -1745,7 +1766,21 @@ comptime {
     std.debug.assert(@offsetOf(D3D12_GRAPHICS_PIPELINE_STATE_DESC, "RTVFormats") == 580);
     std.debug.assert(@offsetOf(D3D12_GRAPHICS_PIPELINE_STATE_DESC, "Flags") == 648);
 
+    // DXGI_FORMAT Format; D3D12_FORMAT_SUPPORT1 Support1; D3D12_FORMAT_SUPPORT2 Support2.
+    std.debug.assert(@sizeOf(D3D12_FEATURE_DATA_FORMAT_SUPPORT) == 12);
+    std.debug.assert(@offsetOf(D3D12_FEATURE_DATA_FORMAT_SUPPORT, "Support1") == 4);
+    std.debug.assert(@offsetOf(D3D12_FEATURE_DATA_FORMAT_SUPPORT, "Support2") == 8);
+    std.debug.assert(DXGI_FORMAT == i32);
+    std.debug.assert(dxgi.DXGI_FORMAT_NV12 == policy.dxgi_format_nv12);
+    std.debug.assert(dxgi.DXGI_FORMAT_R8_UNORM == policy.dxgi_format_r8_unorm);
+    std.debug.assert(dxgi.DXGI_FORMAT_R8G8_UNORM == policy.dxgi_format_r8g8_unorm);
+
     // Vtable slot verification
+    // IUnknown [0..2], ID3D12Object [3..6], then ID3D12Device: GetNodeCount (7),
+    // CreateCommandQueue, CreateCommandAllocator, CreateGraphicsPipelineState,
+    // CreateComputePipelineState, CreateCommandList (12), CheckFeatureSupport (13).
+    com.expectVtblSlot(ID3D12Device.Vtbl, "CheckFeatureSupport", 13);
+    com.expectVtblSlot(ID3D12Device.Vtbl, "CreateDescriptorHeap", 14);
     com.expectVtblSlot(ID3D12Debug.Vtbl, "EnableDebugLayer", 3);
     com.expectVtblSlot(ID3D12DeviceRemovedExtendedDataSettings.Vtbl, "SetAutoBreadcrumbsEnablement", 3);
     com.expectVtblSlot(ID3D12DeviceRemovedExtendedDataSettings.Vtbl, "SetPageFaultEnablement", 4);
