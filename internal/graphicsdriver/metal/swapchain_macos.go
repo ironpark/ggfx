@@ -182,6 +182,16 @@ var ioSurface struct {
 	kWidth, kHeight, kBytesPerElement               uintptr
 	kPixelFormat, kColorSpace                       uintptr
 	kSRGB, kDisplayP3                               uintptr
+
+	// What the import of a bi-planar (NV12) surface reads of its planes.
+	getWidthOfPlane, getHeightOfPlane                uintptr
+	getBytesPerElementOfPlane, getBytesPerRowOfPlane uintptr
+	getElementWidthOfPlane, getElementHeightOfPlane  uintptr
+
+	// What tells the YCbCr matrix of a surface. These are optional: any may be zero, and the
+	// matrix is then not known (see ioSurfaceYCbCrMatrix).
+	copyValue, kYCbCrMatrix               uintptr
+	cfStringGetTypeID, cfStringGetCString uintptr
 }
 
 const (
@@ -213,6 +223,14 @@ func loadIOSurface() error {
 			p, err := purego.Dlsym(libs["/System/Library/Frameworks/"+lib+".framework/"+lib], name)
 			if err != nil {
 				errs = append(errs, err)
+			}
+			return p
+		}
+		// optional is fn for a symbol the loader does without: one that is missing is 0.
+		optional := func(lib, name string) uintptr {
+			p, err := purego.Dlsym(libs["/System/Library/Frameworks/"+lib+".framework/"+lib], name)
+			if err != nil {
+				return 0
 			}
 			return p
 		}
@@ -259,6 +277,20 @@ func loadIOSurface() error {
 		s.valueCallbacks = fn("CoreFoundation", "kCFTypeDictionaryValueCallBacks")
 		s.kSRGB = constant("CoreGraphics", "kCGColorSpaceSRGB")
 		s.kDisplayP3 = constant("CoreGraphics", "kCGColorSpaceDisplayP3")
+		s.getWidthOfPlane = fn("IOSurface", "IOSurfaceGetWidthOfPlane")
+		s.getHeightOfPlane = fn("IOSurface", "IOSurfaceGetHeightOfPlane")
+		s.getBytesPerElementOfPlane = fn("IOSurface", "IOSurfaceGetBytesPerElementOfPlane")
+		s.getBytesPerRowOfPlane = fn("IOSurface", "IOSurfaceGetBytesPerRowOfPlane")
+		s.getElementWidthOfPlane = fn("IOSurface", "IOSurfaceGetElementWidthOfPlane")
+		s.getElementHeightOfPlane = fn("IOSurface", "IOSurfaceGetElementHeightOfPlane")
+		// The key is the one constant of the matrix IOSurface exports: the names of the matrices
+		// (kIOSurfaceYCbCrMatrix_ITU_R_*) are not symbols of it, and are compared as text.
+		s.copyValue = optional("IOSurface", "IOSurfaceCopyValue")
+		if p := optional("IOSurface", "kIOSurfaceYCbCrMatrix"); p != 0 {
+			s.kYCbCrMatrix = **(**uintptr)(unsafe.Pointer(&p))
+		}
+		s.cfStringGetTypeID = optional("CoreFoundation", "CFStringGetTypeID")
+		s.cfStringGetCString = optional("CoreFoundation", "CFStringGetCString")
 		s.err = errors.Join(errs...)
 	})
 	return s.err
