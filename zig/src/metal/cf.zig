@@ -18,6 +18,8 @@ const CFReleaseFn = *const fn (CFTypeRef) callconv(.c) void;
 const CFDictionaryCreateMutableFn = *const fn (CFAllocatorRef, isize, ?*const anyopaque, ?*const anyopaque) callconv(.c) CFMutableDictionaryRef;
 const CFDictionarySetValueFn = *const fn (CFMutableDictionaryRef, ?*const anyopaque, ?*const anyopaque) callconv(.c) void;
 const CFNumberCreateFn = *const fn (CFAllocatorRef, isize, ?*const anyopaque) callconv(.c) CFNumberRef;
+const CFStringGetTypeIDFn = *const fn () callconv(.c) CFTypeID;
+const CFStringGetCStringFn = *const fn (CFStringRef, [*]u8, isize, u32) callconv(.c) u8;
 const CGColorSpaceCreateWithNameFn = *const fn (CFStringRef) callconv(.c) CGColorSpaceRef;
 const CGColorSpaceReleaseFn = *const fn (CGColorSpaceRef) callconv(.c) void;
 
@@ -30,6 +32,11 @@ pub const Functions = struct {
     number_create: CFNumberCreateFn,
     key_callbacks: *const anyopaque,
     value_callbacks: *const anyopaque,
+
+    /// What reads a CFString as text. Optional: nothing but `stringEquals` needs them, which
+    /// tells no string equal without them.
+    string_get_type_id: ?CFStringGetTypeIDFn,
+    string_get_cstring: ?CFStringGetCStringFn,
 
     cg_color_space_create_with_name: CGColorSpaceCreateWithNameFn,
     cg_color_space_release: CGColorSpaceReleaseFn,
@@ -76,6 +83,8 @@ fn loadInternal() ?Functions {
         .number_create = num_create,
         .key_callbacks = key_cb,
         .value_callbacks = val_cb,
+        .string_get_type_id = lib_cf.lookup(CFStringGetTypeIDFn, "CFStringGetTypeID"),
+        .string_get_cstring = lib_cf.lookup(CFStringGetCStringFn, "CFStringGetCString"),
         .cg_color_space_create_with_name = cg_create,
         .cg_color_space_release = cg_release,
         .k_cg_color_space_srgb = srgb_sym.*,
@@ -101,6 +110,22 @@ pub inline fn release(ref: CFTypeRef) void {
     if (ref == null) return;
     const f = ensureLoaded() orelse return;
     f.cf_release(ref);
+}
+
+/// kCFStringEncodingUTF8.
+pub const string_encoding_utf8: u32 = 0x08000100;
+
+/// Reads `ref` as UTF-8 text into `buf`, if it is a CFString whose text and its terminator fit.
+/// Returns null for null, for a value of another type, for a text that does not fit, and where
+/// Core Foundation lacks the functions that read one.
+pub fn stringText(ref: CFTypeRef, buf: []u8) ?[]const u8 {
+    if (ref == null or buf.len == 0) return null;
+    const f = ensureLoaded() orelse return null;
+    const string_type_id = f.string_get_type_id orelse return null;
+    const get_cstring = f.string_get_cstring orelse return null;
+    if (f.cf_get_type_id(ref) != string_type_id()) return null;
+    if (get_cstring(ref, buf.ptr, @intCast(buf.len), string_encoding_utf8) == 0) return null;
+    return std.mem.sliceTo(buf, 0);
 }
 
 pub inline fn createMutableDictionary() CFMutableDictionaryRef {
