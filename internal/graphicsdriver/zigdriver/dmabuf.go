@@ -69,6 +69,7 @@ func (g *Graphics) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
 			mods = mods[:info.ModifierCount]
 		}
 	}
+	nv12Mods := g.vulkanDRMNV12Modifiers(errBuf[:])
 	g.devMu.RUnlock()
 
 	res := graphicsdriver.VulkanDRMInfo{
@@ -79,45 +80,79 @@ func (g *Graphics) QueryVulkanDRMInfo() graphicsdriver.VulkanDRMInfo {
 		res.RenderMinor = info.RenderMinor
 		res.RenderNode = resolveDRMRenderNode(info.RenderMajor, info.RenderMinor)
 	}
-	if len(mods) > 0 {
-		res.Modifiers = make(map[uint32][]uint64, 4)
-		for _, m := range mods {
-			if _, exists := res.Modifiers[m.FourCC]; !exists {
-				res.Formats = append(res.Formats, m.FourCC)
-			}
-			res.Modifiers[m.FourCC] = append(res.Modifiers[m.FourCC], m.Modifier)
+	if len(mods) > 0 || len(nv12Mods) > 0 {
+		res.Modifiers = make(map[uint32][]uint64, 5)
+	}
+	for _, m := range mods {
+		// NV12 is not ggfx_vulkan_drm_info's to list: it is reported below or not at all.
+		if m.FourCC == drmFormatNV12 {
+			continue
 		}
+		if _, exists := res.Modifiers[m.FourCC]; !exists {
+			res.Formats = append(res.Formats, m.FourCC)
+		}
+		res.Modifiers[m.FourCC] = append(res.Modifiers[m.FourCC], m.Modifier)
+	}
+	if len(nv12Mods) > 0 {
+		res.Formats = append(res.Formats, drmFormatNV12)
+		res.Modifiers[drmFormatNV12] = nv12Mods
 	}
 	return res
 }
 
-// NewExternalDMABufImage implements graphicsdriver.DMABufImporter.
-// Must be called on the render thread.
-func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
-	// The import below is that of a buffer of one plane of RGBA.
-	if desc.FourCC == graphicsdriver.DRMFormatNV12 {
-		return graphicsdriver.ExternalImageResult{}, fmt.Errorf("%w: NV12 DMA-BUF import is not available in this driver build", ErrUnsupported)
+// vulkanDRMNV12Modifiers returns the modifiers the device imports NV12 with, or nil if the
+// loaded driver cannot both list and import them, as a v0.20 one cannot, or its device imports
+// none. A failure of the query is no failure of QueryVulkanDRMInfo: NV12 is then left out.
+// The caller holds devMu.
+func (g *Graphics) vulkanDRMNV12Modifiers(errBuf []byte) []uint64 {
+	if g.lib.fnVulkanDRMNV12Info == 0 || g.lib.fnImageImportDMABufNV12 == 0 {
+		return nil
 	}
-	img, err := g.newExternalDMABufImage(desc, onRelease)
-	if err != nil {
-		return graphicsdriver.ExternalImageResult{}, err
+	var count uint32
+	if st := g.lib.vulkanDRMNV12Info(g.dev, nil, 0, &count, &errBuf[0], uintptr(len(errBuf))); st != StatusOK {
+		return nil
 	}
-	return graphicsdriver.ExternalImageResult{Image: img, Width: desc.Width, Height: desc.Height}, nil
+	// The count is asked for again with each buffer, which is grown if it is too small by then.
+	for range 4 {
+		if count == 0 {
+			return nil
+		}
+		mods := make([]uint64, count)
+		var total uint32
+		if st := g.lib.vulkanDRMNV12Info(g.dev, &mods[0], count, &total, &errBuf[0], uintptr(len(errBuf))); st != StatusOK {
+			return nil
+		}
+		if total <= count {
+			return mods[:total:total]
+		}
+		count = total
+	}
+	return nil
 }
 
-// newExternalDMABufImage imports a buffer of one plane, and returns its image.
-func (g *Graphics) newExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.Image, error) {
+// NewExternalDMABufImage implements graphicsdriver.DMABufImporter.
+// Must be called on the render thread.
+//
+// A driver with ggfx_image_import_dmabuf_nv12 imports through it, whatever the format is: that
+// gives the one image of a single-plane buffer and the two of an NV12 one. A driver without it,
+// a v0.20 one, imports single-plane buffers alone, and so does one whose backend has the export
+// and no NV12 import behind it (see retryExternalImportSinglePlane).
+func (g *Graphics) NewExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRelease func()) (graphicsdriver.ExternalImageResult, error) {
 	if g.closed.Load() {
-		return nil, ErrClosed
+		return graphicsdriver.ExternalImageResult{}, ErrClosed
 	}
 	if !g.lib.hasDMABufExternal() {
-		return nil, fmt.Errorf("%w: DMA-BUF external image import is not available in this driver build", ErrUnsupported)
+		return graphicsdriver.ExternalImageResult{}, fmt.Errorf("%w: DMA-BUF external image import is not available in this driver build", ErrUnsupported)
 	}
 	if g.dev == 0 {
-		return nil, ErrClosed
+		return graphicsdriver.ExternalImageResult{}, ErrClosed
 	}
 	if err := graphicsdriver.ValidateDMABufDesc(desc, g.MaxImageSize()); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+		return graphicsdriver.ExternalImageResult{}, fmt.Errorf("%w: %v", ErrInvalidArgument, err)
+	}
+	nv12Export := g.lib.fnImageImportDMABufNV12 != 0
+	if !nv12Export && desc.FourCC == drmFormatNV12 {
+		return graphicsdriver.ExternalImageResult{}, fmt.Errorf("%w: NV12 DMA-BUF import is not available in this driver build", ErrUnsupported)
 	}
 
 	var abiDesc DMABufDesc
@@ -136,30 +171,28 @@ func (g *Graphics) newExternalDMABufImage(desc graphicsdriver.DMABufDesc, onRele
 		}
 	}
 
-	id := g.imageIDs.alloc()
-	token := g.registerExternalRelease(onRelease)
+	var (
+		id      uint32
+		token   uint64
+		nv12Err error
+	)
+	if nv12Export {
+		const op = "image_import_dmabuf_nv12"
+		yID, uvID, tok, out := g.beginExternalNV12Import(onRelease)
+		st := g.lib.imageImportDMABufNV12(g.dev, yID, uvID, &abiDesc, tok, &out, &g.errBuf[0], uintptr(len(g.errBuf)))
+		// The single-plane export never takes NV12, so there is nothing to retry for it.
+		if st != StatusErrUnsupported || desc.FourCC == drmFormatNV12 {
+			return g.finishExternalNV12Import(op, st, yID, uvID, tok, &out)
+		}
+		id, token, nv12Err = yID, tok, g.retryExternalImportSinglePlane(op, uvID)
+	} else {
+		id, token = g.imageIDs.alloc(), g.registerExternalRelease(onRelease)
+		g.errBuf[0] = 0
+	}
 
-	g.errBuf[0] = 0
+	// The single-plane export gives no size: the image has that of desc.
 	st := g.lib.imageImportDMABuf(g.dev, id, &abiDesc, token, &g.errBuf[0], uintptr(len(g.errBuf)))
-	if st != StatusOK {
-		g.imageIDs.release(id)
-		g.unregisterExternalRelease(token)
-		return nil, statusToError("image_import_dmabuf", st, g.errBuf[:])
-	}
-	if token == 0 {
-		g.trackUntrackedExternalImage(id)
-	}
-
-	return &Image{
-		g:              g,
-		id:             id,
-		width:          desc.Width,
-		height:         desc.Height,
-		internalWidth:  desc.Width,
-		internalHeight: desc.Height,
-		format:         graphicsdriver.PixelFormatRGBA8,
-		external:       true,
-	}, nil
+	return g.finishExternalImport("image_import_dmabuf", st, id, token, abiDesc.Width, abiDesc.Height, nv12Err)
 }
 
 // PollExternalReleases implements graphicsdriver.ExternalReleasePoller.

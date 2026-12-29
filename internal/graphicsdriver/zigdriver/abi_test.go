@@ -8,6 +8,10 @@ import (
 	"flag"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -37,6 +41,15 @@ func TestABILayout(t *testing.T) {
 	}
 	if ExternalMaxFormats != 8 || ExternalImageFlagOpaque != (1<<0) {
 		t.Fatalf("unexpected external image constants: maxFormats=%d opaqueFlag=%#x", ExternalMaxFormats, ExternalImageFlagOpaque)
+	}
+	if externalNV12FlagSupported != (1<<0) || drmFormatNV12 != 0x3231564e {
+		t.Fatalf("unexpected NV12 constants: supportedFlag=%#x drmFormat=%#x", externalNV12FlagSupported, drmFormatNV12)
+	}
+	if yuvMatrixDefault != 0 || yuvMatrixBT601 != 1 || yuvMatrixBT709 != 2 || yuvMatrixBT2020 != 3 {
+		t.Fatalf("unexpected YUV matrices: %d %d %d %d", yuvMatrixDefault, yuvMatrixBT601, yuvMatrixBT709, yuvMatrixBT2020)
+	}
+	if yuvRangeDefault != 0 || yuvRangeLimited != 1 || yuvRangeFull != 2 {
+		t.Fatalf("unexpected YUV ranges: %d %d %d", yuvRangeDefault, yuvRangeLimited, yuvRangeFull)
 	}
 
 	type fieldCheck struct {
@@ -299,7 +312,7 @@ func TestABILayout(t *testing.T) {
 		{"MetalExternalInfo.SupportsSharedEvent", unsafe.Offsetof(MetalExternalInfo{}.SupportsSharedEvent), 12},
 		{"MetalExternalInfo.FormatCount", unsafe.Offsetof(MetalExternalInfo{}.FormatCount), 16},
 		{"MetalExternalInfo.Formats", unsafe.Offsetof(MetalExternalInfo{}.Formats), 20},
-		{"MetalExternalInfo.Reserved", unsafe.Offsetof(MetalExternalInfo{}.Reserved), 52},
+		{"MetalExternalInfo.NV12Flags", unsafe.Offsetof(MetalExternalInfo{}.NV12Flags), 52},
 
 		{"sizeof(IOSurfaceDesc)", unsafe.Sizeof(IOSurfaceDesc{}), 32},
 		{"alignof(IOSurfaceDesc)", unsafe.Alignof(IOSurfaceDesc{}), 8},
@@ -319,7 +332,7 @@ func TestABILayout(t *testing.T) {
 		{"DX12ExternalInfo.SupportsOpaqueSwizzle", unsafe.Offsetof(DX12ExternalInfo{}.SupportsOpaqueSwizzle), 20},
 		{"DX12ExternalInfo.FormatCount", unsafe.Offsetof(DX12ExternalInfo{}.FormatCount), 24},
 		{"DX12ExternalInfo.Formats", unsafe.Offsetof(DX12ExternalInfo{}.Formats), 28},
-		{"DX12ExternalInfo.Reserved", unsafe.Offsetof(DX12ExternalInfo{}.Reserved), 60},
+		{"DX12ExternalInfo.NV12Flags", unsafe.Offsetof(DX12ExternalInfo{}.NV12Flags), 60},
 
 		{"sizeof(D3DTextureDesc)", unsafe.Sizeof(D3DTextureDesc{}), 32},
 		{"alignof(D3DTextureDesc)", unsafe.Alignof(D3DTextureDesc{}), 8},
@@ -328,6 +341,18 @@ func TestABILayout(t *testing.T) {
 		{"D3DTextureDesc.Handle", unsafe.Offsetof(D3DTextureDesc{}.Handle), 8},
 		{"D3DTextureDesc.Fence", unsafe.Offsetof(D3DTextureDesc{}.Fence), 16},
 		{"D3DTextureDesc.FenceValue", unsafe.Offsetof(D3DTextureDesc{}.FenceValue), 24},
+
+		// NV12 external image import result
+		{"sizeof(ExternalNV12Out)", unsafe.Sizeof(ExternalNV12Out{}), 32},
+		{"alignof(ExternalNV12Out)", unsafe.Alignof(ExternalNV12Out{}), 4},
+		{"ExternalNV12Out.StructSize", unsafe.Offsetof(ExternalNV12Out{}.StructSize), 0},
+		{"ExternalNV12Out.Width", unsafe.Offsetof(ExternalNV12Out{}.Width), 4},
+		{"ExternalNV12Out.Height", unsafe.Offsetof(ExternalNV12Out{}.Height), 8},
+		{"ExternalNV12Out.UVWidth", unsafe.Offsetof(ExternalNV12Out{}.UVWidth), 12},
+		{"ExternalNV12Out.UVHeight", unsafe.Offsetof(ExternalNV12Out{}.UVHeight), 16},
+		{"ExternalNV12Out.YUVMatrix", unsafe.Offsetof(ExternalNV12Out{}.YUVMatrix), 20},
+		{"ExternalNV12Out.YUVRange", unsafe.Offsetof(ExternalNV12Out{}.YUVRange), 24},
+		{"ExternalNV12Out.Reserved", unsafe.Offsetof(ExternalNV12Out{}.Reserved), 28},
 
 		// Command records
 		{"sizeof(CmdSetVertices)", unsafe.Sizeof(CmdSetVertices{}), 40},
@@ -429,6 +454,95 @@ func TestABILayout(t *testing.T) {
 		if c.got != c.want {
 			t.Errorf("%s = %d, want %d", c.name, c.got, c.want)
 		}
+	}
+}
+
+// The NV12 constants and the layout of the structs that carry them are those of ggfx_driver.h,
+// which is read here where the source tree has it.
+func TestABINV12MatchesHeader(t *testing.T) {
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "zig", "include", "ggfx_driver.h"))
+	if err != nil {
+		t.Skipf("no ggfx_driver.h to compare with: %v", err)
+	}
+	header := string(src)
+
+	defines := map[string]uint64{}
+	for _, m := range regexp.MustCompile(`(?m)^#define\s+(GGFX_\w+)\s+(?:\(1u << (\d+)\)|(0x[0-9a-fA-F]+|\d+)u)\s`).FindAllStringSubmatch(header, -1) {
+		if m[2] != "" {
+			shift, _ := strconv.ParseUint(m[2], 10, 6)
+			defines[m[1]] = 1 << shift
+			continue
+		}
+		v, err := strconv.ParseUint(m[3], 0, 64)
+		if err != nil {
+			t.Fatalf("%s: %v", m[1], err)
+		}
+		defines[m[1]] = v
+	}
+	for _, c := range []struct {
+		name string
+		got  uint32
+	}{
+		{"GGFX_EXTERNAL_NV12_FLAG_SUPPORTED", externalNV12FlagSupported},
+		{"GGFX_DRM_FORMAT_NV12", drmFormatNV12},
+		{"GGFX_YUV_MATRIX_DEFAULT", yuvMatrixDefault},
+		{"GGFX_YUV_MATRIX_BT601", yuvMatrixBT601},
+		{"GGFX_YUV_MATRIX_BT709", yuvMatrixBT709},
+		{"GGFX_YUV_MATRIX_BT2020", yuvMatrixBT2020},
+		{"GGFX_YUV_RANGE_DEFAULT", yuvRangeDefault},
+		{"GGFX_YUV_RANGE_LIMITED", yuvRangeLimited},
+		{"GGFX_YUV_RANGE_FULL", yuvRangeFull},
+		{"GGFX_EXTERNAL_MAX_FORMATS", ExternalMaxFormats},
+		{"GGFX_EXTERNAL_IMAGE_FLAG_OPAQUE", ExternalImageFlagOpaque},
+	} {
+		want, ok := defines[c.name]
+		if !ok {
+			t.Errorf("ggfx_driver.h defines no %s", c.name)
+		} else if uint64(c.got) != want {
+			t.Errorf("%s = %#x here, and %#x in ggfx_driver.h", c.name, c.got, want)
+		}
+	}
+
+	// The members of the three structs, in order: all are uint32_t or int32_t but the array
+	// of formats, so the order is the layout.
+	members := func(name string) []string {
+		t.Helper()
+		m := regexp.MustCompile(`(?s)typedef struct ` + name + ` \{(.*?)\} ` + name + `;`).FindStringSubmatch(header)
+		if m == nil {
+			t.Fatalf("ggfx_driver.h has no struct %s", name)
+		}
+		var res []string
+		for _, f := range regexp.MustCompile(`(?m)^\s*(u?int32_t)\s+(\w+)(\[\w+\])?;`).FindAllStringSubmatch(m[1], -1) {
+			res = append(res, f[2])
+		}
+		return res
+	}
+	for _, c := range []struct {
+		name string
+		want []string
+	}{
+		{"GgfxExternalNV12Out", []string{"struct_size", "width", "height", "uv_width", "uv_height", "yuv_matrix", "yuv_range", "reserved"}},
+		{"GgfxMetalExternalInfo", []string{"struct_size", "available", "supports_opaque", "supports_shared_event", "format_count", "formats", "nv12_flags"}},
+		{"GgfxDX12ExternalInfo", []string{"struct_size", "available", "adapter_luid_low", "adapter_luid_high", "supports_fence", "supports_opaque_swizzle", "format_count", "formats", "nv12_flags"}},
+	} {
+		if got := members(c.name); !slices.Equal(got, c.want) {
+			t.Errorf("%s has members %v in ggfx_driver.h, and %v are mirrored here", c.name, got, c.want)
+		}
+	}
+
+	// Each _nv12 import takes eight arguments, the most call8 passes.
+	for _, name := range []string{"ggfx_image_import_iosurface_nv12", "ggfx_image_import_d3d_texture_nv12", "ggfx_image_import_dmabuf_nv12"} {
+		m := regexp.MustCompile(`(?s)GgfxStatus ` + name + `\((.*?)\);`).FindStringSubmatch(header)
+		if m == nil {
+			t.Errorf("ggfx_driver.h declares no %s", name)
+		} else if n := strings.Count(m[1], ",") + 1; n != 8 {
+			t.Errorf("%s takes %d arguments in ggfx_driver.h, want 8", name, n)
+		}
+	}
+	if m := regexp.MustCompile(`(?s)GgfxStatus ggfx_vulkan_drm_nv12_info\((.*?)\);`).FindStringSubmatch(header); m == nil {
+		t.Error("ggfx_driver.h declares no ggfx_vulkan_drm_nv12_info")
+	} else if n := strings.Count(m[1], ",") + 1; n != 6 {
+		t.Errorf("ggfx_vulkan_drm_nv12_info takes %d arguments in ggfx_driver.h, want 6", n)
 	}
 }
 
