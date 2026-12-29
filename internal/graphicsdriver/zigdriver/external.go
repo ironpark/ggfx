@@ -214,21 +214,20 @@ func (g *Graphics) finishExternalNV12ImportChecked(op string, st int32, yID, uvI
 		return graphicsdriver.ExternalImageResult{}, statusToError(op, st, g.errBuf[:])
 	}
 
-	// The driver registered the chroma ID if it says there is a chroma plane, whatever else it
-	// says of it.
+	// The driver registered the chroma ID if it says there is a chroma plane.
 	nv12 := out.UVWidth != 0 || out.UVHeight != 0
 	err := checkExternalNV12Out(out)
 	if err == nil && extraCheck != nil {
 		err = extraCheck(out)
 	}
 	if err != nil {
+		// The driver reported StatusOK with a bogus or inconsistent out struct, so we cannot
+		// trust out's UV dimensions to tell whether uvID was registered. Queue disposal of both
+		// IDs (disposing an unregistered ID is a no-op in the replayer) and keep both pending
+		// until flushed so neither can collide with a subsequent import.
 		g.unregisterExternalRelease(token)
 		g.disposeBogusExternalImage(yID)
-		if nv12 {
-			g.disposeBogusExternalImage(uvID)
-		} else {
-			g.imageIDs.release(uvID)
-		}
+		g.disposeBogusExternalImage(uvID)
 		return graphicsdriver.ExternalImageResult{}, fmt.Errorf("%w: %s returned %v", ErrInternal, op, err)
 	}
 

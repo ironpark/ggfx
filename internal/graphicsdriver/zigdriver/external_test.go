@@ -1815,21 +1815,17 @@ func TestExternalNV12Import(t *testing.T) {
 							}
 							yID, uvID, token := d.yID, d.uvID, d.token
 
-							wantDisposing := []uint32{yID}
-							if c.nv12 {
-								wantDisposing = append(wantDisposing, uvID)
-							}
+							// On a bogus StatusOK output we cannot trust out to say whether uvID
+							// was registered, so both IDs are defensively queued for disposal.
+							wantDisposing := []uint32{yID, uvID}
 							if st := g.externalState(); !st.equal(externalState{disposing: wantDisposing}) {
 								t.Fatalf("state = %+v, want the disposal of %v and nothing else", st, wantDisposing)
 							}
-							// No registered ID is one the next import may take.
+							// Neither ID may be reused until the disposal flush reaches the driver.
 							for _, id := range wantDisposing {
 								if slices.Contains(g.imageIDs.free, id) || !slices.Contains(g.imageIDs.pending, id) {
 									t.Fatalf("ID %d: free %v, pending %v, want it pending", id, g.imageIDs.free, g.imageIDs.pending)
 								}
-							}
-							if !c.nv12 && !slices.Contains(g.imageIDs.free, uvID) {
-								t.Fatalf("free IDs = %v, want the chroma ID %d the driver left unused", g.imageIDs.free, uvID)
 							}
 							d.out = ExternalNV12Out{Width: 320, Height: 240}
 							next, err := k.run(g, nil)
@@ -2038,34 +2034,29 @@ func TestExternalNV12ResultValues(t *testing.T) {
 func TestExternalDMABufNV12OutputMismatch(t *testing.T) {
 	dmabufKind := nv12Kinds[2]
 	cases := []struct {
-		name         string
-		desc         graphicsdriver.DMABufDesc
-		out          ExternalNV12Out
-		wantChromaID bool
+		name string
+		desc graphicsdriver.DMABufDesc
+		out  ExternalNV12Out
 	}{
 		{
-			name:         "single plane wrong dimensions",
-			desc:         nv12TestDMABufDesc,
-			out:          ExternalNV12Out{Width: 17, Height: 9},
-			wantChromaID: false,
+			name: "single plane wrong dimensions",
+			desc: nv12TestDMABufDesc,
+			out:  ExternalNV12Out{Width: 17, Height: 9},
 		},
 		{
-			name:         "single plane returns NV12",
-			desc:         nv12TestDMABufDesc,
-			out:          ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120},
-			wantChromaID: true,
+			name: "single plane returns NV12",
+			desc: nv12TestDMABufDesc,
+			out:  ExternalNV12Out{Width: 320, Height: 240, UVWidth: 160, UVHeight: 120},
 		},
 		{
-			name:         "NV12 returns single plane",
-			desc:         nv12TestDMABufNV12Desc,
-			out:          ExternalNV12Out{Width: 320, Height: 240},
-			wantChromaID: false,
+			name: "NV12 returns single plane",
+			desc: nv12TestDMABufNV12Desc,
+			out:  ExternalNV12Out{Width: 320, Height: 240},
 		},
 		{
-			name:         "NV12 wrong dimensions",
-			desc:         nv12TestDMABufNV12Desc,
-			out:          ExternalNV12Out{Width: 160, Height: 120, UVWidth: 80, UVHeight: 60},
-			wantChromaID: true,
+			name: "NV12 wrong dimensions",
+			desc: nv12TestDMABufNV12Desc,
+			out:  ExternalNV12Out{Width: 160, Height: 120, UVWidth: 80, UVHeight: 60},
 		},
 	}
 	for _, c := range cases {
@@ -2080,10 +2071,7 @@ func TestExternalDMABufNV12OutputMismatch(t *testing.T) {
 			if res != (graphicsdriver.ExternalImageResult{}) {
 				t.Fatalf("res = %+v, want zero", res)
 			}
-			wantDisposing := []uint32{d.yID}
-			if c.wantChromaID {
-				wantDisposing = append(wantDisposing, d.uvID)
-			}
+			wantDisposing := []uint32{d.yID, d.uvID}
 			if st := g.externalState(); !st.equal(externalState{disposing: wantDisposing}) {
 				t.Fatalf("state = %+v, want disposing %v", st, wantDisposing)
 			}

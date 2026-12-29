@@ -740,3 +740,25 @@ func TestNV12PublicLifecycle(t *testing.T) {
 		t.Errorf("%d planes were disposed, want 2", n)
 	}
 }
+
+func TestNV12NewImageFromImageAlphaFormat(t *testing.T) {
+	d := render.UseNV12TestDriver(t, false)
+	f := render.NewNV12TestFrame(6, 4, graphicsdriver.YUVMatrixDefault, graphicsdriver.YUVRangeDefault)
+	img := newNV12Image(t, d, f, ggfx.YUVMatrixDefault, ggfx.YUVRangeDefault, nil)
+	defer img.Deallocate()
+
+	alphaImg := ggfx.NewImageFromImageWithOptions(img, &ggfx.NewImageFromImageOptions{
+		Format: ggfx.PixelFormatAlpha,
+	})
+	defer alphaImg.Deallocate()
+	if alphaImg.Format() != ggfx.PixelFormatAlpha {
+		t.Fatalf("Format() = %v, want PixelFormatAlpha", alphaImg.Format())
+	}
+	pix := make([]byte, 6*4)
+	alphaImg.ReadPixels(pix)
+	for i, b := range pix {
+		if b != 0xff {
+			t.Fatalf("alpha pixel[%d] = %#x, want 0xff (opaque)", i, b)
+		}
+	}
+}
