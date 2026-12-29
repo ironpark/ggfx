@@ -876,3 +876,544 @@ test "external D3D shader component mapping, submitWouldWaitOnSlot, and readback
     fixupExternalReadback(&rgba_alpha, false, false);
     try testing.expectEqualSlices(u8, &[_]u8{ 51, 34, 17, 42 }, &rgba_alpha);
 }
+
+// --- NV12 external textures ---
+//
+// What the backend needs to know of `ID3D12Device::CheckFeatureSupport`, and the bookkeeping of
+// an external texture's backing, are here rather than with the COM types so that every host
+// tests them.
+
+/// `D3D12_FEATURE_FORMAT_SUPPORT` of the `D3D12_FEATURE` enumeration (d3d12.h), which starts
+/// `D3D12_OPTIONS` (0), `ARCHITECTURE` (1), `FEATURE_LEVELS` (2), `FORMAT_SUPPORT` (3).
+pub const d3d12_feature_format_support: i32 = 3;
+/// `D3D12_FORMAT_SUPPORT1_TEXTURE2D`.
+pub const format_support1_texture2d: u32 = 0x20;
+/// `D3D12_FORMAT_SUPPORT1_SHADER_LOAD`.
+pub const format_support1_shader_load: u32 = 0x100;
+
+pub const dxgi_format_r8g8_unorm: i32 = 49;
+pub const dxgi_format_r8_unorm: i32 = 61;
+pub const dxgi_format_nv12: i32 = 103;
+
+/// `D3D12_FEATURE_DATA_FORMAT_SUPPORT`: the caller sets `Format`, the device the two others.
+pub const FormatSupportData = extern struct {
+    Format: i32,
+    Support1: u32 = 0,
+    Support2: u32 = 0,
+};
+
+/// Whether a device can sample the two planes of a `DXGI_FORMAT_NV12` texture, from the
+/// `Support1` bits of the format itself and of the formats its planes are viewed with: the Y
+/// plane as `R8_UNORM` and the chroma plane as `R8G8_UNORM`.
+pub fn nv12Supported(nv12_support1: u32, r8_support1: u32, r8g8_support1: u32) bool {
+    return (nv12_support1 & format_support1_texture2d) != 0 and
+        (r8_support1 & format_support1_shader_load) != 0 and
+        (r8g8_support1 & format_support1_shader_load) != 0;
+}
+
+/// Asks `device` for the three formats `nv12Supported` needs. `device.formatSupport1(format)`
+/// returns the `Support1` bits of a `DXGI_FORMAT`, and 0 for one the device does not know.
+pub fn probeNV12Support(device: anytype) bool {
+    return nv12Supported(
+        device.formatSupport1(dxgi_format_nv12),
+        device.formatSupport1(dxgi_format_r8_unorm),
+        device.formatSupport1(dxgi_format_r8g8_unorm),
+    );
+}
+
+/// How an external D3D texture of a `DXGI_FORMAT` is imported.
+pub const ExternalFormatClass = enum {
+    /// One plane of RGBA or BGRA, by either import.
+    single_plane,
+    /// The two planes of NV12, by the NV12 import alone: the single-plane import refuses it.
+    nv12,
+    unsupported,
+};
+
+pub fn classifyExternalFormat(dxgi_format: i32) ExternalFormatClass {
+    return switch (dxgi_format) {
+        28, 87, 88 => .single_plane, // R8G8B8A8_UNORM, B8G8R8A8_UNORM, B8G8R8X8_UNORM
+        dxgi_format_nv12 => .nv12,
+        else => .unsupported,
+    };
+}
+
+/// A size an NV12 texture may have: even, as its chroma plane is half of each, and at least 2.
+pub fn validNV12Size(width: u64, height: u64, max_size: u64) bool {
+    return width >= 2 and height >= 2 and width <= max_size and height <= max_size and
+        width % 2 == 0 and height % 2 == 0;
+}
+
+/// `D3D12_RESOURCE_STATES`.
+pub const ResourceState = i32;
+
+/// The backing of an external D3D texture: the resource, the state of all of its subresources,
+/// the producer's fence and the token to retire.
+///
+/// An image of one plane is the only reference to its backing. The two planes of an NV12 texture
+/// are two images over one backing, so that one barrier over all subresources transitions both,
+/// the fence is waited for once, whichever plane is used first, and the resource is released and
+/// the token retired once, after both are disposed and the GPU is done with them.
+pub fn ExternalBacking(comptime Resource: type, comptime Fence: type) type {
+    return struct {
+        const Self = @This();
+
+        resource: *Resource,
+        /// The state of every subresource of `resource`.
+        state: ResourceState = 0,
+        wait_fence: ?*Fence = null,
+        wait_value: u64 = 0,
+        /// The fence is still to be waited for, before the first command list that uses the
+        /// resource is executed.
+        wait_pending: bool = false,
+        release_token: u64 = 0,
+        /// How many images of the backing are not released yet: 1, or 2 for NV12.
+        plane_refs: u32 = 1,
+        /// The open command list uses the resource: it is in `ExternalTracker.active`.
+        used_in_cmd_list: bool = false,
+        /// Some command list has used the resource, so that the GPU might still do.
+        ever_used: bool = false,
+        /// The last image is released: the resource and the token are to go, once.
+        retired: bool = false,
+
+        /// Releases one image of the backing. Reports whether it was the last, which is when the
+        /// caller releases the resource and the fence and retires the token.
+        pub fn releasePlane(self: *Self) bool {
+            std.debug.assert(!self.retired and self.plane_refs > 0);
+            self.plane_refs -= 1;
+            if (self.plane_refs != 0) return false;
+            self.retired = true;
+            return true;
+        }
+    };
+}
+
+/// What the open command list does with external backings: which ones it uses, which fences it
+/// must wait for before it is executed, and which states to restore if it is discarded.
+///
+/// All of it is by backing, never by image: the two planes of an NV12 texture bound to one draw
+/// make one entry of each list.
+pub fn ExternalTracker(comptime Backing: type) type {
+    return struct {
+        const Self = @This();
+
+        pub const StateUndo = struct {
+            backing: *Backing,
+            old_state: ResourceState,
+        };
+
+        /// The backings the open command list uses, to be back in the common state when it closes.
+        active: std.ArrayList(*Backing) = .empty,
+        /// The backings whose fence the queue waits for before it executes the open command list.
+        pending_waits: std.ArrayList(*Backing) = .empty,
+        /// The states the open command list changed, oldest first.
+        state_undo: std.ArrayList(StateUndo) = .empty,
+
+        pub fn deinit(self: *Self, gpa: std.mem.Allocator) void {
+            self.active.deinit(gpa);
+            self.pending_waits.deinit(gpa);
+            self.state_undo.deinit(gpa);
+        }
+
+        /// Makes room for `n` uses, each with a transition, so that they cannot fail.
+        pub fn ensureUnusedCapacity(self: *Self, gpa: std.mem.Allocator, n: usize) std.mem.Allocator.Error!void {
+            try self.active.ensureUnusedCapacity(gpa, n);
+            try self.pending_waits.ensureUnusedCapacity(gpa, n);
+            try self.state_undo.ensureUnusedCapacity(gpa, n);
+        }
+
+        /// Sets the state of `backing`. Returns the state it had if that is another one, for which
+        /// the caller records one barrier over all subresources, and null if it is there already.
+        pub fn transitionAssumeCapacity(self: *Self, backing: *Backing, new_state: ResourceState) ?ResourceState {
+            const old = backing.state;
+            if (old == new_state) return null;
+            self.state_undo.appendAssumeCapacity(.{ .backing = backing, .old_state = old });
+            backing.state = new_state;
+            return old;
+        }
+
+        /// Notes that the open command list uses `backing`.
+        pub fn noteUseAssumeCapacity(self: *Self, backing: *Backing) void {
+            backing.ever_used = true;
+            if (!backing.used_in_cmd_list) {
+                backing.used_in_cmd_list = true;
+                self.active.appendAssumeCapacity(backing);
+            }
+            if (backing.wait_fence != null and backing.wait_pending) {
+                backing.wait_pending = false;
+                self.pending_waits.appendAssumeCapacity(backing);
+            }
+        }
+
+        /// Before the command list closes: has `sink.transition(resource, before, after)` record
+        /// the barrier of each used backing that is not in `common`, which the producer expects.
+        pub fn restoreToCommon(self: *Self, common: ResourceState, sink: anytype) void {
+            for (self.active.items) |backing| {
+                backing.used_in_cmd_list = false;
+                if (backing.state != common) {
+                    sink.transition(backing.resource, backing.state, common);
+                    backing.state = common;
+                }
+            }
+            self.active.clearRetainingCapacity();
+        }
+
+        /// Before the command list is executed: has `queue.wait(fence, value)` wait for each fence,
+        /// once. A wait that fails loses the device, and the others are not tried.
+        pub fn issueWaits(self: *Self, queue: anytype) !void {
+            defer self.pending_waits.clearRetainingCapacity();
+            for (self.pending_waits.items) |backing| {
+                try queue.wait(backing.wait_fence.?, backing.wait_value);
+            }
+        }
+
+        /// The command list was executed: its transitions are done.
+        pub fn onSubmitted(self: *Self) void {
+            self.state_undo.clearRetainingCapacity();
+        }
+
+        /// The command list was discarded, executed or not: the backings have the states they had
+        /// before it, and the fences it did not wait for are still to be waited for.
+        pub fn abort(self: *Self) void {
+            for (self.pending_waits.items) |backing| backing.wait_pending = true;
+            self.pending_waits.clearRetainingCapacity();
+            for (self.active.items) |backing| backing.used_in_cmd_list = false;
+            self.active.clearRetainingCapacity();
+            var i: usize = self.state_undo.items.len;
+            while (i > 0) {
+                i -= 1;
+                const u = self.state_undo.items[i];
+                u.backing.state = u.old_state;
+            }
+            self.state_undo.clearRetainingCapacity();
+        }
+
+        /// `backing` is about to be destroyed: nothing refers to it any more.
+        pub fn forget(self: *Self, backing: *Backing) void {
+            removeAll(*Backing, &self.active, backing);
+            removeAll(*Backing, &self.pending_waits, backing);
+            var keep: usize = 0;
+            for (self.state_undo.items) |u| {
+                if (u.backing == backing) continue;
+                self.state_undo.items[keep] = u;
+                keep += 1;
+            }
+            self.state_undo.items.len = keep;
+            backing.used_in_cmd_list = false;
+        }
+
+        fn removeAll(comptime T: type, list: *std.ArrayList(T), value: T) void {
+            var keep: usize = 0;
+            for (list.items) |item| {
+                if (item == value) continue;
+                list.items[keep] = item;
+                keep += 1;
+            }
+            list.items.len = keep;
+        }
+    };
+}
+
+const TestResource = struct { id: u32 };
+const TestFence = struct { id: u32 };
+const TestBacking = ExternalBacking(TestResource, TestFence);
+const TestTracker = ExternalTracker(TestBacking);
+
+const test_state_common: ResourceState = 0;
+const test_state_psr: ResourceState = 0x80;
+const test_state_copy_source: ResourceState = 0x800;
+
+/// Records the barriers and the waits of a tracker, as the command list and the queue would.
+const TestGpu = struct {
+    const Barrier = struct { resource: *TestResource, before: ResourceState, after: ResourceState };
+    const Wait = struct { fence: *TestFence, value: u64 };
+
+    barriers: [8]Barrier = undefined,
+    barrier_count: usize = 0,
+    waits: [8]Wait = undefined,
+    wait_count: usize = 0,
+    fail_wait: bool = false,
+
+    pub fn transition(self: *TestGpu, resource: *TestResource, before: ResourceState, after: ResourceState) void {
+        self.barriers[self.barrier_count] = .{ .resource = resource, .before = before, .after = after };
+        self.barrier_count += 1;
+    }
+
+    pub fn wait(self: *TestGpu, fence: *TestFence, value: u64) Error!void {
+        if (self.fail_wait) return error.DeviceLost;
+        self.waits[self.wait_count] = .{ .fence = fence, .value = value };
+        self.wait_count += 1;
+    }
+
+    /// Binds `backing` as a draw's source, as `drawTriangles` does for each source image.
+    fn bind(self: *TestGpu, tracker: *TestTracker, backing: *TestBacking, state: ResourceState) void {
+        if (tracker.transitionAssumeCapacity(backing, state)) |old| {
+            self.transition(backing.resource, old, state);
+        }
+        tracker.noteUseAssumeCapacity(backing);
+    }
+};
+
+test "NV12: D3D12_FEATURE_DATA_FORMAT_SUPPORT layout and the support bits" {
+    // DXGI_FORMAT Format; D3D12_FORMAT_SUPPORT1 Support1; D3D12_FORMAT_SUPPORT2 Support2.
+    try testing.expectEqual(@as(usize, 12), @sizeOf(FormatSupportData));
+    try testing.expectEqual(@as(usize, 4), @alignOf(FormatSupportData));
+    try testing.expectEqual(@as(usize, 0), @offsetOf(FormatSupportData, "Format"));
+    try testing.expectEqual(@as(usize, 4), @offsetOf(FormatSupportData, "Support1"));
+    try testing.expectEqual(@as(usize, 8), @offsetOf(FormatSupportData, "Support2"));
+
+    try testing.expectEqual(@as(i32, 3), d3d12_feature_format_support);
+    try testing.expectEqual(@as(u32, 0x20), format_support1_texture2d);
+    try testing.expectEqual(@as(u32, 0x100), format_support1_shader_load);
+    try testing.expectEqual(@as(i32, 103), dxgi_format_nv12);
+    try testing.expectEqual(@as(i32, 61), dxgi_format_r8_unorm);
+    try testing.expectEqual(@as(i32, 49), dxgi_format_r8g8_unorm);
+
+    // All three are needed, and other bits do not stand in for them.
+    try testing.expect(nv12Supported(0x20, 0x100, 0x100));
+    try testing.expect(nv12Supported(0xffff_ffff, 0xffff_ffff, 0xffff_ffff));
+    try testing.expect(!nv12Supported(0, 0x100, 0x100));
+    try testing.expect(!nv12Supported(0x20, 0, 0x100));
+    try testing.expect(!nv12Supported(0x20, 0x100, 0));
+    try testing.expect(!nv12Supported(0x100, 0x20, 0x20));
+    try testing.expect(!nv12Supported(0, 0, 0));
+}
+
+test "NV12: probeNV12Support asks the device for NV12, R8 and R8G8" {
+    const FakeDevice = struct {
+        nv12: u32,
+        r8: u32,
+        r8g8: u32,
+        asked: [3]i32 = @splat(0),
+        calls: usize = 0,
+
+        pub fn formatSupport1(self: *@This(), format: i32) u32 {
+            self.asked[self.calls] = format;
+            self.calls += 1;
+            return switch (format) {
+                dxgi_format_nv12 => self.nv12,
+                dxgi_format_r8_unorm => self.r8,
+                dxgi_format_r8g8_unorm => self.r8g8,
+                else => 0,
+            };
+        }
+    };
+
+    var all = FakeDevice{ .nv12 = 0x20, .r8 = 0x300, .r8g8 = 0x300 };
+    try testing.expect(probeNV12Support(&all));
+    try testing.expectEqual(@as(usize, 3), all.calls);
+    try testing.expectEqualSlices(i32, &.{ 103, 61, 49 }, &all.asked);
+
+    // A device that does not know NV12 at all reports no bits for it.
+    var no_nv12 = FakeDevice{ .nv12 = 0, .r8 = 0x300, .r8g8 = 0x300 };
+    try testing.expect(!probeNV12Support(&no_nv12));
+    var no_r8g8 = FakeDevice{ .nv12 = 0x20, .r8 = 0x300, .r8g8 = 0x20 };
+    try testing.expect(!probeNV12Support(&no_r8g8));
+}
+
+test "NV12: the single-plane import refuses NV12, and an NV12 size is even" {
+    try testing.expectEqual(ExternalFormatClass.single_plane, classifyExternalFormat(28));
+    try testing.expectEqual(ExternalFormatClass.single_plane, classifyExternalFormat(87));
+    try testing.expectEqual(ExternalFormatClass.single_plane, classifyExternalFormat(88));
+    try testing.expectEqual(ExternalFormatClass.nv12, classifyExternalFormat(dxgi_format_nv12));
+    // The formats of the planes are views, not textures to import.
+    try testing.expectEqual(ExternalFormatClass.unsupported, classifyExternalFormat(dxgi_format_r8_unorm));
+    try testing.expectEqual(ExternalFormatClass.unsupported, classifyExternalFormat(dxgi_format_r8g8_unorm));
+    try testing.expectEqual(ExternalFormatClass.unsupported, classifyExternalFormat(104)); // P010
+    try testing.expectEqual(ExternalFormatClass.unsupported, classifyExternalFormat(0));
+
+    try testing.expect(validNV12Size(2, 2, 16384));
+    try testing.expect(validNV12Size(1920, 1080, 16384));
+    try testing.expect(validNV12Size(16384, 16384, 16384));
+    try testing.expect(!validNV12Size(0, 2, 16384));
+    try testing.expect(!validNV12Size(2, 0, 16384));
+    try testing.expect(!validNV12Size(17, 10, 16384));
+    try testing.expect(!validNV12Size(16, 9, 16384));
+    try testing.expect(!validNV12Size(16386, 2, 16384));
+    try testing.expect(!validNV12Size(2, 16386, 16384));
+}
+
+test "NV12: ExternalBacking retires once, with the last of its planes" {
+    var res = TestResource{ .id = 1 };
+
+    var single = TestBacking{ .resource = &res, .release_token = 7 };
+    try testing.expectEqual(@as(u32, 1), single.plane_refs);
+    try testing.expect(single.releasePlane());
+    try testing.expect(single.retired);
+
+    var nv12 = TestBacking{ .resource = &res, .release_token = 8, .plane_refs = 2 };
+    try testing.expect(!nv12.releasePlane());
+    try testing.expect(!nv12.retired);
+    try testing.expectEqual(@as(u32, 1), nv12.plane_refs);
+    try testing.expect(nv12.releasePlane());
+    try testing.expect(nv12.retired);
+    try testing.expectEqual(@as(u32, 0), nv12.plane_refs);
+}
+
+test "NV12: both planes in one draw make one barrier, one wait and one restore" {
+    const gpa = testing.allocator;
+    var res = TestResource{ .id = 1 };
+    var fence = TestFence{ .id = 2 };
+    var backing = TestBacking{
+        .resource = &res,
+        .wait_fence = &fence,
+        .wait_value = 42,
+        .wait_pending = true,
+        .plane_refs = 2,
+    };
+    var tracker = TestTracker{};
+    defer tracker.deinit(gpa);
+    var gpu = TestGpu{};
+
+    // One draw with the Y plane in slot 0 and the chroma plane in slot 1, then another.
+    for (0..2) |_| {
+        try tracker.ensureUnusedCapacity(gpa, 2);
+        gpu.bind(&tracker, &backing, test_state_psr);
+        gpu.bind(&tracker, &backing, test_state_psr);
+    }
+    try testing.expectEqual(@as(usize, 1), gpu.barrier_count);
+    try testing.expectEqual(test_state_common, gpu.barriers[0].before);
+    try testing.expectEqual(test_state_psr, gpu.barriers[0].after);
+    try testing.expectEqual(@as(usize, 1), tracker.active.items.len);
+    try testing.expectEqual(@as(usize, 1), tracker.pending_waits.items.len);
+    try testing.expectEqual(@as(usize, 1), tracker.state_undo.items.len);
+    try testing.expect(backing.used_in_cmd_list and backing.ever_used and !backing.wait_pending);
+
+    // Close: one barrier back to common. Execute: one wait.
+    tracker.restoreToCommon(test_state_common, &gpu);
+    try testing.expectEqual(@as(usize, 2), gpu.barrier_count);
+    try testing.expectEqual(&res, gpu.barriers[1].resource);
+    try testing.expectEqual(test_state_psr, gpu.barriers[1].before);
+    try testing.expectEqual(test_state_common, gpu.barriers[1].after);
+    try testing.expectEqual(test_state_common, backing.state);
+    try testing.expect(!backing.used_in_cmd_list);
+    try tracker.issueWaits(&gpu);
+    tracker.onSubmitted();
+    try testing.expectEqual(@as(usize, 1), gpu.wait_count);
+    try testing.expectEqual(&fence, gpu.waits[0].fence);
+    try testing.expectEqual(@as(u64, 42), gpu.waits[0].value);
+    try testing.expectEqual(@as(usize, 0), tracker.active.items.len + tracker.pending_waits.items.len + tracker.state_undo.items.len);
+
+    // The next command list transitions again, but does not wait again.
+    try tracker.ensureUnusedCapacity(gpa, 2);
+    gpu.bind(&tracker, &backing, test_state_psr);
+    gpu.bind(&tracker, &backing, test_state_psr);
+    tracker.restoreToCommon(test_state_common, &gpu);
+    try tracker.issueWaits(&gpu);
+    tracker.onSubmitted();
+    try testing.expectEqual(@as(usize, 4), gpu.barrier_count);
+    try testing.expectEqual(@as(usize, 1), gpu.wait_count);
+}
+
+test "NV12: two backings in one draw are tracked apart" {
+    const gpa = testing.allocator;
+    var res_a = TestResource{ .id = 1 };
+    var res_b = TestResource{ .id = 2 };
+    var fence_b = TestFence{ .id = 3 };
+    var a = TestBacking{ .resource = &res_a, .plane_refs = 2 };
+    var b = TestBacking{ .resource = &res_b, .wait_fence = &fence_b, .wait_value = 5, .wait_pending = true };
+    var tracker = TestTracker{};
+    defer tracker.deinit(gpa);
+    var gpu = TestGpu{};
+
+    try tracker.ensureUnusedCapacity(gpa, 3);
+    gpu.bind(&tracker, &a, test_state_psr);
+    gpu.bind(&tracker, &a, test_state_psr);
+    gpu.bind(&tracker, &b, test_state_psr);
+    try testing.expectEqual(@as(usize, 2), gpu.barrier_count);
+    try testing.expectEqual(@as(usize, 2), tracker.active.items.len);
+    try testing.expectEqual(@as(usize, 1), tracker.pending_waits.items.len);
+
+    // A read of the other one in the same command list is another transition of it alone.
+    try tracker.ensureUnusedCapacity(gpa, 1);
+    gpu.bind(&tracker, &b, test_state_copy_source);
+    try testing.expectEqual(@as(usize, 3), gpu.barrier_count);
+    try testing.expectEqual(&res_b, gpu.barriers[2].resource);
+    try testing.expectEqual(test_state_psr, gpu.barriers[2].before);
+    try testing.expectEqual(@as(usize, 2), tracker.active.items.len);
+
+    tracker.restoreToCommon(test_state_common, &gpu);
+    try testing.expectEqual(@as(usize, 5), gpu.barrier_count);
+    try testing.expectEqual(test_state_copy_source, gpu.barriers[4].before);
+    try tracker.issueWaits(&gpu);
+    tracker.onSubmitted();
+    try testing.expectEqual(@as(usize, 1), gpu.wait_count);
+}
+
+test "NV12: an aborted command list restores the state and the wait of a backing" {
+    const gpa = testing.allocator;
+    var res = TestResource{ .id = 1 };
+    var fence = TestFence{ .id = 2 };
+    var backing = TestBacking{
+        .resource = &res,
+        .wait_fence = &fence,
+        .wait_value = 9,
+        .wait_pending = true,
+        .plane_refs = 2,
+    };
+    var tracker = TestTracker{};
+    defer tracker.deinit(gpa);
+    var gpu = TestGpu{};
+
+    try tracker.ensureUnusedCapacity(gpa, 3);
+    gpu.bind(&tracker, &backing, test_state_psr);
+    gpu.bind(&tracker, &backing, test_state_psr);
+    gpu.bind(&tracker, &backing, test_state_copy_source);
+    try testing.expectEqual(@as(usize, 2), tracker.state_undo.items.len);
+
+    tracker.abort();
+    try testing.expectEqual(test_state_common, backing.state);
+    try testing.expect(backing.wait_pending);
+    try testing.expect(!backing.used_in_cmd_list);
+    // It was used all the same: its release waits for the GPU.
+    try testing.expect(backing.ever_used);
+    try testing.expectEqual(@as(usize, 0), tracker.active.items.len + tracker.pending_waits.items.len + tracker.state_undo.items.len);
+
+    // The wait is issued with the next command list that uses the backing, and once.
+    try tracker.ensureUnusedCapacity(gpa, 2);
+    gpu.bind(&tracker, &backing, test_state_psr);
+    gpu.bind(&tracker, &backing, test_state_psr);
+    tracker.restoreToCommon(test_state_common, &gpu);
+    try tracker.issueWaits(&gpu);
+    tracker.onSubmitted();
+    try testing.expectEqual(@as(usize, 1), gpu.wait_count);
+
+    // A wait that fails is not left to be tried again: the device is lost.
+    var other = TestBacking{ .resource = &res, .wait_fence = &fence, .wait_value = 10, .wait_pending = true };
+    try tracker.ensureUnusedCapacity(gpa, 1);
+    gpu.bind(&tracker, &other, test_state_psr);
+    tracker.restoreToCommon(test_state_common, &gpu);
+    gpu.fail_wait = true;
+    try testing.expectError(error.DeviceLost, tracker.issueWaits(&gpu));
+    try testing.expectEqual(@as(usize, 0), tracker.pending_waits.items.len);
+}
+
+test "NV12: a backing that is destroyed is in no list of the tracker" {
+    const gpa = testing.allocator;
+    var res_a = TestResource{ .id = 1 };
+    var res_b = TestResource{ .id = 2 };
+    var fence = TestFence{ .id = 3 };
+    var a = TestBacking{ .resource = &res_a, .wait_fence = &fence, .wait_value = 1, .wait_pending = true, .plane_refs = 2 };
+    var b = TestBacking{ .resource = &res_b };
+    var tracker = TestTracker{};
+    defer tracker.deinit(gpa);
+    var gpu = TestGpu{};
+
+    try tracker.ensureUnusedCapacity(gpa, 3);
+    gpu.bind(&tracker, &a, test_state_psr);
+    gpu.bind(&tracker, &b, test_state_psr);
+    gpu.bind(&tracker, &a, test_state_copy_source);
+
+    // Both planes of `a` are released, and so `a` is: only `b` is left to restore and to undo.
+    try testing.expect(!a.releasePlane());
+    try testing.expect(a.releasePlane());
+    tracker.forget(&a);
+    try testing.expectEqual(@as(usize, 1), tracker.active.items.len);
+    try testing.expectEqual(&b, tracker.active.items[0]);
+    try testing.expectEqual(@as(usize, 0), tracker.pending_waits.items.len);
+    try testing.expectEqual(@as(usize, 1), tracker.state_undo.items.len);
+    try testing.expectEqual(&b, tracker.state_undo.items[0].backing);
+
+    tracker.abort();
+    try testing.expectEqual(test_state_common, b.state);
+}

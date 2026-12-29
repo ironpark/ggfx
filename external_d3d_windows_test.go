@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"slices"
 	"structs"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -54,6 +55,7 @@ const (
 	dxgiTestFormatR8G8B8A8UNorm = 28
 	dxgiTestFormatB8G8R8A8UNorm = 87
 	dxgiTestFormatB8G8R8X8UNorm = 88
+	dxgiTestFormatNV12          = 103
 	hrENotImpl                  = 0x80004001
 	hrDXGIErrorUnsupported      = 0x887A0004
 	hrEInvalidArg               = 0x80070057
@@ -181,6 +183,13 @@ func newTestD3D11Producer(t *testing.T, luidLow uint32, luidHigh int32) *testD3D
 
 func (p *testD3D11Producer) createSharedTexture(t *testing.T, w, h uint32, dxgiFormat int32, miscFlags uint32, initialPixels []byte) (*testCOMObj, windows.Handle) {
 	t.Helper()
+	return p.createSharedTextureWithPitch(t, w, h, dxgiFormat, miscFlags, initialPixels, w*4)
+}
+
+// createSharedTextureWithPitch is createSharedTexture for pixels whose rows are pitch bytes
+// apart. Those of a planar format are its planes, one after the other, all at that pitch.
+func (p *testD3D11Producer) createSharedTextureWithPitch(t *testing.T, w, h uint32, dxgiFormat int32, miscFlags uint32, initialPixels []byte, pitch uint32) (*testCOMObj, windows.Handle) {
+	t.Helper()
 	desc := testD3D11Tex2DDesc{
 		Width:       w,
 		Height:      h,
@@ -197,7 +206,7 @@ func (p *testD3D11Producer) createSharedTexture(t *testing.T, w, h uint32, dxgiF
 	if len(initialPixels) > 0 {
 		initData = testD3D11SubresourceData{
 			PSysMem:     unsafe.Pointer(&initialPixels[0]),
-			SysMemPitch: w * 4,
+			SysMemPitch: pitch,
 		}
 		initPtr = unsafe.Pointer(&initData)
 	}
@@ -560,4 +569,595 @@ func TestExternalD3DTextureRejectsKeyedMutexAndInvalidHandles(t *testing.T) {
 			t.Fatalf("onRelease must not be called when import fails")
 		}
 	}
+}
+
+// --- NV12 ---
+
+// d3dNV12Frame is the samples of an NV12 texture: w x h of Y, and w/2 x h/2 pairs of Cb and Cr.
+// Both are even: Direct3D makes no NV12 texture of an odd size.
+type d3dNV12Frame struct {
+	w, h     int
+	uvW, uvH int
+	y        []byte
+	cbcr     []byte
+}
+
+// newD3DNV12PatternFrame returns a frame whose every sample differs from its neighbors', within
+// what a limited range holds, so that it is a valid frame of either range.
+func newD3DNV12PatternFrame(w, h int) *d3dNV12Frame {
+	f := &d3dNV12Frame{w: w, h: h, uvW: w / 2, uvH: h / 2, y: make([]byte, w*h), cbcr: make([]byte, w*h/2)}
+	for y := range h {
+		for x := range w {
+			f.y[y*w+x] = byte(16 + (x*37+y*59)%220)
+		}
+	}
+	for y := range f.uvH {
+		for x := range f.uvW {
+			f.cbcr[(y*f.uvW+x)*2] = byte(16 + (x*71+y*43+30)%225)
+			f.cbcr[(y*f.uvW+x)*2+1] = byte(240 - (x*53+y*97+110)%225)
+		}
+	}
+	return f
+}
+
+// fillRows sets the luma rows [y0, y1), both even, and the chroma under them to one color.
+func (f *d3dNV12Frame) fillRows(y0, y1 int, y, cb, cr byte) {
+	for row := y0; row < y1; row++ {
+		for x := range f.w {
+			f.y[row*f.w+x] = y
+		}
+	}
+	for row := y0 / 2; row < y1/2; row++ {
+		for x := range f.uvW {
+			f.cbcr[(row*f.uvW+x)*2] = cb
+			f.cbcr[(row*f.uvW+x)*2+1] = cr
+		}
+	}
+}
+
+// share makes a shared NV12 texture of the frame on the producer's device: the rows of the Y
+// plane, then those of the interleaved chroma plane, w bytes each.
+func (f *d3dNV12Frame) share(t *testing.T, p *testD3D11Producer, miscFlags uint32) (*testCOMObj, windows.Handle) {
+	t.Helper()
+	pixels := make([]byte, 0, len(f.y)+len(f.cbcr))
+	pixels = append(pixels, f.y...)
+	pixels = append(pixels, f.cbcr...)
+	return p.createSharedTextureWithPitch(t, uint32(f.w), uint32(f.h), dxgiTestFormatNV12, miscFlags, pixels, uint32(f.w))
+}
+
+// d3dNV12RefRGB converts the samples (y, cb, cr), as bytes, to RGB bytes with the equations of
+// the ITU-R recommendations themselves, apart from the driver's: E'R = E'Y + 2(1-Kr)E'Cr and so
+// on, from the samples scaled as the range says. A texture tells neither a matrix nor a range:
+// the defaults are BT.709 and the limited range.
+func d3dNV12RefRGB(m ggfx.YUVMatrix, r ggfx.YUVRange, y, cb, cr float64) [3]float64 {
+	var kr, kb float64
+	switch m {
+	case ggfx.YUVMatrixBT601:
+		kr, kb = 0.299, 0.114
+	case ggfx.YUVMatrixBT2020:
+		kr, kb = 0.2627, 0.0593
+	default:
+		kr, kb = 0.2126, 0.0722
+	}
+	kg := 1 - kr - kb
+	var ey, epb, epr float64
+	if r == ggfx.YUVRangeFull {
+		ey, epb, epr = y/255, (cb-128)/255, (cr-128)/255
+	} else {
+		ey, epb, epr = (y-16)/219, (cb-128)/224, (cr-128)/224
+	}
+	red := ey + 2*(1-kr)*epr
+	blue := ey + 2*(1-kb)*epb
+	green := (ey - kr*red - kb*blue) / kg
+	clamp := func(v float64) float64 { return min(max(v, 0), 1) * 255 }
+	return [3]float64{clamp(red), clamp(green), clamp(blue)}
+}
+
+// refAt returns the color of the luma pixel (x, y) of f, which takes the chroma texel it lies on.
+func (f *d3dNV12Frame) refAt(m ggfx.YUVMatrix, r ggfx.YUVRange, x, y int) [3]float64 {
+	c := ((y/2)*f.uvW + x/2) * 2
+	return d3dNV12RefRGB(m, r, float64(f.y[y*f.w+x]), float64(f.cbcr[c]), float64(f.cbcr[c+1]))
+}
+
+// d3dNV12Tolerance is how far a channel may be from its reference: 2/255.
+const d3dNV12Tolerance = 2.0
+
+func d3dNV12Near(got []byte, want [3]float64, wantA float64, tol float64) bool {
+	for k := range 3 {
+		if d := float64(got[k]) - want[k]; d < -tol-0.5 || d > tol+0.5 {
+			return false
+		}
+	}
+	d := float64(got[3]) - wantA
+	return d >= -tol-0.5 && d <= tol+0.5
+}
+
+// checkD3DNV12Pixels compares pix, RGBA8 pixels of a dw x dh image, with want at every pixel.
+func checkD3DNV12Pixels(t *testing.T, label string, pix []byte, dw, dh int, want func(x, y int) ([3]float64, float64)) {
+	t.Helper()
+	bad := 0
+	for y := range dh {
+		for x := range dw {
+			o := (y*dw + x) * 4
+			rgb, a := want(x, y)
+			if d3dNV12Near(pix[o:o+4], rgb, a, d3dNV12Tolerance) {
+				continue
+			}
+			if bad < 6 {
+				t.Errorf("%s: pixel (%d, %d) = %v, want (%.1f, %.1f, %.1f, %.0f) within %v", label, x, y, pix[o:o+4], rgb[0], rgb[1], rgb[2], a, d3dNV12Tolerance)
+			}
+			bad++
+		}
+	}
+	if bad > 0 {
+		t.Fatalf("%s: %d of %d pixels are off", label, bad, dw*dh)
+	}
+}
+
+// requireD3DNV12 skips the test unless the active driver imports NV12 textures.
+func requireD3DNV12(t *testing.T) host.D3DExternalInfo {
+	t.Helper()
+	info := host.QueryD3DExternalInfo()
+	if !info.Available {
+		t.Skipf("active driver (%v) does not support D3D external textures", host.CurrentDriver())
+	}
+	if !slices.Contains(info.DXGIFormats, dxgiTestFormatNV12) {
+		t.Skipf("active driver (%v) does not advertise DXGI_FORMAT_NV12: %v", host.CurrentDriver(), info.DXGIFormats)
+	}
+	return info
+}
+
+// d3dReleaseCounter counts the calls of an onRelease, which there is to be one of for a texture,
+// however many planes it has.
+type d3dReleaseCounter struct {
+	n  atomic.Int32
+	ch chan struct{}
+}
+
+func newD3DReleaseCounter() *d3dReleaseCounter {
+	return &d3dReleaseCounter{ch: make(chan struct{}, 8)}
+}
+
+func (c *d3dReleaseCounter) onRelease() {
+	c.n.Add(1)
+	select {
+	case c.ch <- struct{}{}:
+	default:
+	}
+}
+
+// expectOnce waits for the callback of an image that was deallocated, and checks that it is
+// called once: it flushes and polls again after it, as the release of a second plane would need.
+func (c *d3dReleaseCounter) expectOnce(t *testing.T, scratch *ggfx.Image, what string) {
+	t.Helper()
+	flushInFrameDisposals(scratch)
+	waitForRelease(t, c.ch, what)
+	for range 5 {
+		flushInFrameDisposals(scratch)
+		_, _ = host.PollReleases()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := c.n.Load(); n != 1 {
+		t.Fatalf("%s: onRelease ran %d times, want 1", what, n)
+	}
+}
+
+// TestExternalD3DNV12QueryInfo checks that NV12 is listed with the single-plane formats, not
+// instead of them.
+func TestExternalD3DNV12QueryInfo(t *testing.T) {
+	info := requireD3DNV12(t)
+	for _, wantFmt := range []uint32{dxgiTestFormatB8G8R8A8UNorm, dxgiTestFormatB8G8R8X8UNorm, dxgiTestFormatR8G8B8A8UNorm, dxgiTestFormatNV12} {
+		if n := len(slices.DeleteFunc(slices.Clone(info.DXGIFormats), func(f uint32) bool { return f != wantFmt })); n != 1 {
+			t.Errorf("DXGIFormats %v lists %d %d times, want once", info.DXGIFormats, wantFmt, n)
+		}
+	}
+}
+
+// TestExternalD3DNV12MatricesRangesAndSizes imports shared NV12 textures of a producer device
+// with each matrix and each range, and checks every pixel the image gives, read and drawn,
+// against the ITU-R equations, and that the texture is released once.
+func TestExternalD3DNV12MatricesRangesAndSizes(t *testing.T) {
+	info := requireD3DNV12(t)
+	producer := newTestD3D11Producer(t, info.AdapterLUIDLow, info.AdapterLUIDHigh)
+
+	// The matrices and the ranges give colors far enough apart for a wrong one to be told.
+	probe := newD3DNV12PatternFrame(18, 10)
+	apart := func(a, b [3]float64) bool {
+		for k := range 3 {
+			if d := a[k] - b[k]; d > 3*d3dNV12Tolerance || d < -3*d3dNV12Tolerance {
+				return true
+			}
+		}
+		return false
+	}
+	told := func(a, b func(x, y int) [3]float64) int {
+		n := 0
+		for y := range probe.h {
+			for x := range probe.w {
+				if apart(a(x, y), b(x, y)) {
+					n++
+				}
+			}
+		}
+		return n
+	}
+	for _, pair := range [][2]ggfx.YUVMatrix{{ggfx.YUVMatrixBT601, ggfx.YUVMatrixBT709}, {ggfx.YUVMatrixBT709, ggfx.YUVMatrixBT2020}, {ggfx.YUVMatrixBT601, ggfx.YUVMatrixBT2020}} {
+		n := told(
+			func(x, y int) [3]float64 { return probe.refAt(pair[0], ggfx.YUVRangeLimited, x, y) },
+			func(x, y int) [3]float64 { return probe.refAt(pair[1], ggfx.YUVRangeLimited, x, y) },
+		)
+		if n < probe.w*probe.h/4 {
+			t.Fatalf("the test frame tells matrices %d and %d apart at %d pixels only", pair[0], pair[1], n)
+		}
+	}
+	if n := told(
+		func(x, y int) [3]float64 { return probe.refAt(ggfx.YUVMatrixBT709, ggfx.YUVRangeLimited, x, y) },
+		func(x, y int) [3]float64 { return probe.refAt(ggfx.YUVMatrixBT709, ggfx.YUVRangeFull, x, y) },
+	); n < probe.w*probe.h/4 {
+		t.Fatalf("the test frame tells the ranges apart at %d pixels only", n)
+	}
+
+	matrixCases := []struct {
+		name    string
+		request ggfx.YUVMatrix
+		want    ggfx.YUVMatrix
+	}{
+		{"default709", ggfx.YUVMatrixDefault, ggfx.YUVMatrixBT709},
+		{"bt601", ggfx.YUVMatrixBT601, ggfx.YUVMatrixBT601},
+		{"bt709", ggfx.YUVMatrixBT709, ggfx.YUVMatrixBT709},
+		{"bt2020", ggfx.YUVMatrixBT2020, ggfx.YUVMatrixBT2020},
+	}
+	rangeCases := []struct {
+		name    string
+		request ggfx.YUVRange
+		want    ggfx.YUVRange
+	}{
+		{"default_limited", ggfx.YUVRangeDefault, ggfx.YUVRangeLimited},
+		{"limited", ggfx.YUVRangeLimited, ggfx.YUVRangeLimited},
+		{"full", ggfx.YUVRangeFull, ggfx.YUVRangeFull},
+	}
+	sizes := []struct{ w, h int }{{2, 2}, {16, 8}, {18, 10}}
+
+	scratch := ggfx.NewImage(4, 4)
+	defer scratch.Deallocate()
+
+	for _, rc := range rangeCases {
+		for _, mc := range matrixCases {
+			for _, sz := range sizes {
+				t.Run(fmt.Sprintf("%s/%s/%dx%d", rc.name, mc.name, sz.w, sz.h), func(t *testing.T) {
+					w, h := sz.w, sz.h
+					frame := newD3DNV12PatternFrame(w, h)
+					tex, handle := frame.share(t, producer, d3dTestMiscShared|d3dTestMiscSharedNTHandle)
+					defer tex.release()
+
+					// Opaque says nothing of a texture without alpha: it is not refused, on
+					// Direct3D 11 either.
+					released := newD3DReleaseCounter()
+					img, err := ggfx.NewExternalD3DTextureImage(ggfx.D3DSharedTextureDesc{
+						Handle:    uintptr(handle),
+						Opaque:    w%4 == 0,
+						YUVMatrix: mc.request,
+						YUVRange:  rc.request,
+					}, released.onRelease)
+					// Ownership contract: caller may CloseHandle immediately after import returns.
+					_ = windows.CloseHandle(handle)
+					if err != nil {
+						t.Fatalf("NewExternalD3DTextureImage: %v", err)
+					}
+					if got := img.Bounds(); got != image.Rect(0, 0, w, h) {
+						t.Fatalf("Bounds() = %v, want %v", got, image.Rect(0, 0, w, h))
+					}
+					want := func(x, y int) ([3]float64, float64) {
+						return frame.refAt(mc.want, rc.want, x, y), 255
+					}
+
+					pix := make([]byte, w*h*4)
+					img.ReadPixels(pix)
+					checkD3DNV12Pixels(t, "ReadPixels", pix, w, h, want)
+
+					for _, p := range []image.Point{{0, 0}, {w - 1, h - 1}, {w / 2, h / 2}, {w - 1, 0}, {0, h - 1}} {
+						rgb, _ := want(p.X, p.Y)
+						c := color.RGBAModel.Convert(img.At(p.X, p.Y)).(color.RGBA)
+						if !d3dNV12Near([]byte{c.R, c.G, c.B, c.A}, rgb, 255, d3dNV12Tolerance) {
+							t.Errorf("At(%d, %d) = %v, want (%.1f, %.1f, %.1f, 255)", p.X, p.Y, c, rgb[0], rgb[1], rgb[2])
+						}
+						c64 := img.RGBA64At(p.X, p.Y)
+						if c64.A != 0xffff || !d3dNV12Near([]byte{byte(c64.R >> 8), byte(c64.G >> 8), byte(c64.B >> 8), byte(c64.A >> 8)}, rgb, 255, d3dNV12Tolerance) {
+							t.Errorf("RGBA64At(%d, %d) = %v, want (%.1f, %.1f, %.1f, 255)", p.X, p.Y, c64, rgb[0], rgb[1], rgb[2])
+						}
+					}
+					// Outside the image there is nothing.
+					if c := color.RGBAModel.Convert(img.At(-1, 0)).(color.RGBA); c != (color.RGBA{}) {
+						t.Errorf("At(-1, 0) = %v, want zero", c)
+					}
+					if c := color.RGBAModel.Convert(img.At(w, h)).(color.RGBA); c != (color.RGBA{}) {
+						t.Errorf("At(%d, %d) = %v, want zero", w, h, c)
+					}
+
+					// Drawn at its size with each filter, the image is what it reads as.
+					for _, filter := range []ggfx.Filter{ggfx.FilterNearest, ggfx.FilterLinear, ggfx.FilterPixelated} {
+						dst := ggfx.NewImage(w, h)
+						dst.DrawImage(img, &ggfx.DrawImageOptions{Blend: ggfx.BlendCopy, Filter: filter})
+						dst.ReadPixels(pix)
+						dst.Deallocate()
+						checkD3DNV12Pixels(t, fmt.Sprintf("DrawImage(filter %d)", filter), pix, w, h, want)
+					}
+
+					// Like any external image, it is read-only.
+					assertPanics(t, "WritePixels", func() { img.WritePixels(make([]byte, w*h*4)) })
+					assertPanics(t, "Fill", func() { img.Fill(color.White) })
+					assertPanics(t, "DrawImage(dst)", func() { img.DrawImage(scratch, nil) })
+
+					if n := released.n.Load(); n != 0 {
+						t.Fatalf("onRelease ran %d times before Deallocate", n)
+					}
+					img.Deallocate()
+					released.expectOnce(t, scratch, t.Name())
+				})
+			}
+		}
+	}
+}
+
+// TestExternalD3DNV12PaddedFrameSubImageNoBleed imports a texture with 8 rows of padding under
+// its picture, as a decoder gives for a picture whose height is not a multiple of 16 (1920x1088
+// for 1920x1080), whose padding holds another color than the picture's last rows, and checks
+// that nothing of the padding shows through the sub-image of the picture, drawn with the linear
+// filter at a scale that puts fragments across the picture's last row.
+func TestExternalD3DNV12PaddedFrameSubImageNoBleed(t *testing.T) {
+	info := requireD3DNV12(t)
+	producer := newTestD3D11Producer(t, info.AdapterLUIDLow, info.AdapterLUIDHigh)
+	const (
+		w, h     = 64, 48
+		pictureH = 40
+		flatY0   = 32 // the picture's last rows are of one color from here on
+	)
+	// The picture's last rows and the padding differ in every sample.
+	const (
+		picY, picCb, picCr = 120, 100, 160
+		padY, padCb, padCr = 235, 240, 16
+	)
+
+	scratch := ggfx.NewImage(4, 4)
+	defer scratch.Deallocate()
+
+	for _, yuvRange := range []ggfx.YUVRange{ggfx.YUVRangeLimited, ggfx.YUVRangeFull} {
+		t.Run(fmt.Sprintf("range_%d", yuvRange), func(t *testing.T) {
+			frame := newD3DNV12PatternFrame(w, h)
+			frame.fillRows(flatY0, pictureH, picY, picCb, picCr)
+			frame.fillRows(pictureH, h, padY, padCb, padCr)
+			tex, handle := frame.share(t, producer, d3dTestMiscShared|d3dTestMiscSharedNTHandle)
+			defer tex.release()
+
+			released := newD3DReleaseCounter()
+			img, err := ggfx.NewExternalD3DTextureImage(ggfx.D3DSharedTextureDesc{
+				Handle:    uintptr(handle),
+				YUVMatrix: ggfx.YUVMatrixBT709,
+				YUVRange:  yuvRange,
+			}, released.onRelease)
+			_ = windows.CloseHandle(handle)
+			if err != nil {
+				t.Fatalf("NewExternalD3DTextureImage: %v", err)
+			}
+			if got := img.Bounds(); got != image.Rect(0, 0, w, h) {
+				t.Fatalf("Bounds() = %v, want %v", got, image.Rect(0, 0, w, h))
+			}
+			sub := img.SubImage(image.Rect(0, 0, w, pictureH)).(*ggfx.Image)
+			if got := sub.Bounds(); got != image.Rect(0, 0, w, pictureH) {
+				t.Fatalf("sub-image Bounds() = %v, want %v", got, image.Rect(0, 0, w, pictureH))
+			}
+
+			pic := d3dNV12RefRGB(ggfx.YUVMatrixBT709, yuvRange, picY, picCb, picCr)
+			pad := d3dNV12RefRGB(ggfx.YUVMatrixBT709, yuvRange, padY, padCb, padCr)
+			apart := 0.0
+			for k := range 3 {
+				apart = max(apart, pic[k]-pad[k], pad[k]-pic[k])
+			}
+			if apart < 60 {
+				t.Fatalf("the picture's color %v and the padding's %v are too alike to tell a bleed", pic, pad)
+			}
+
+			// The sub-image reads as the picture, to its last row.
+			subPix := make([]byte, w*pictureH*4)
+			sub.ReadPixels(subPix)
+			checkD3DNV12Pixels(t, "sub-image ReadPixels", subPix, w, pictureH, func(x, y int) ([3]float64, float64) {
+				return frame.refAt(ggfx.YUVMatrixBT709, yuvRange, x, y), 255
+			})
+			c := color.RGBAModel.Convert(sub.At(w-1, pictureH-1)).(color.RGBA)
+			if !d3dNV12Near([]byte{c.R, c.G, c.B, c.A}, pic, 255, d3dNV12Tolerance) {
+				t.Errorf("sub-image At(last pixel) = %v, want the picture's %v", c, pic)
+			}
+			if c := color.RGBAModel.Convert(sub.At(0, pictureH)).(color.RGBA); c != (color.RGBA{}) {
+				t.Errorf("sub-image At(0, %d) = %v, want zero: the padding is outside it", pictureH, c)
+			}
+
+			// Scaled by 1.5 down the image, the last destination rows read between the centers of
+			// the rows around the picture's edge: 59 maps to 39.67, a sixth into row 40.
+			const (
+				scaleX, scaleY = 0.25, 1.5
+				dw             = w / 4
+				subDH          = pictureH * 3 / 2
+				fullDH         = h * 3 / 2
+				firstFlatRow   = flatY0*3/2 + 2 // the first row that reads the flat rows alone
+			)
+			draw := func(src *ggfx.Image, dh int, filter ggfx.Filter) []byte {
+				dst := ggfx.NewImage(dw, dh)
+				defer dst.Deallocate()
+				op := &ggfx.DrawImageOptions{Blend: ggfx.BlendCopy, Filter: filter}
+				op.GeoM.Scale(scaleX, scaleY)
+				dst.DrawImage(src, op)
+				pix := make([]byte, dw*dh*4)
+				dst.ReadPixels(pix)
+				return pix
+			}
+			rowsAre := func(label string, pix []byte, y0, y1 int, want [3]float64) {
+				t.Helper()
+				for y := y0; y < y1; y++ {
+					for x := range dw {
+						o := (y*dw + x) * 4
+						if !d3dNV12Near(pix[o:o+4], want, 255, d3dNV12Tolerance) {
+							t.Fatalf("%s: pixel (%d, %d) = %v, want (%.1f, %.1f, %.1f, 255) within %v", label, x, y, pix[o:o+4], want[0], want[1], want[2], d3dNV12Tolerance)
+						}
+					}
+				}
+			}
+
+			for _, filter := range []ggfx.Filter{ggfx.FilterLinear, ggfx.FilterNearest, ggfx.FilterPixelated} {
+				pix := draw(sub, subDH, filter)
+				rowsAre(fmt.Sprintf("sub-image, filter %d", filter), pix, firstFlatRow, subDH, pic)
+			}
+
+			// The whole texture drawn the same way does show the padding in those rows: the check
+			// above would see a bleed if there were one.
+			pix := draw(img, fullDH, ggfx.FilterLinear)
+			o := ((subDH-1)*dw + dw/2) * 4
+			if d3dNV12Near(pix[o:o+4], pic, 255, 2*d3dNV12Tolerance) {
+				t.Fatalf("the whole texture's row %d = %v is the picture's color: the padding is not where the test puts it", subDH-1, pix[o:o+4])
+			}
+			rowsAre("whole texture padding", pix, subDH+3, fullDH, pad)
+
+			// Drawn with triangles from the sub-image, with each address mode that reads inside it.
+			for _, address := range []ggfx.Address{ggfx.AddressUnsafe, ggfx.AddressClampToZero} {
+				dst := ggfx.NewImage(dw, subDH)
+				vs := []ggfx.Vertex{
+					{DstX: 0, DstY: 0, SrcX: 0, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+					{DstX: dw, DstY: 0, SrcX: w, SrcY: 0, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+					{DstX: 0, DstY: subDH, SrcX: 0, SrcY: pictureH, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+					{DstX: dw, DstY: subDH, SrcX: w, SrcY: pictureH, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1},
+				}
+				dst.DrawTriangles(vs, []uint16{0, 1, 2, 1, 2, 3}, sub, &ggfx.DrawTrianglesOptions{Blend: ggfx.BlendCopy, Filter: ggfx.FilterLinear, Address: address})
+				tri := make([]byte, dw*subDH*4)
+				dst.ReadPixels(tri)
+				dst.Deallocate()
+				// With AddressClampToZero the very last row fades out, at the picture's color: the
+				// rows before it are whole.
+				rowsAre(fmt.Sprintf("DrawTriangles, address %d", address), tri, firstFlatRow, subDH-1, pic)
+				last := tri[((subDH-1)*dw+dw/2)*4:][:4]
+				if a := float64(last[3]); a < 128 {
+					t.Errorf("DrawTriangles, address %d: last row alpha = %v, want most of a pixel", address, a)
+				} else {
+					premultiplied := [3]float64{pic[0] * a / 255, pic[1] * a / 255, pic[2] * a / 255}
+					if !d3dNV12Near(last, premultiplied, a, d3dNV12Tolerance) {
+						t.Errorf("DrawTriangles, address %d: last row = %v, want the picture's color %v at alpha %v", address, last, pic, a)
+					}
+				}
+			}
+
+			// The sub-image is a view of the image: deallocating the image releases the texture.
+			if n := released.n.Load(); n != 0 {
+				t.Fatalf("onRelease ran %d times before Deallocate", n)
+			}
+			img.Deallocate()
+			released.expectOnce(t, scratch, t.Name())
+		})
+	}
+}
+
+// TestExternalD3DNV12FenceSync imports an NV12 texture with a shared fence of its producer: the
+// two planes wait for the one fence, and the texture is drawn, more than once in a frame, read,
+// and released once.
+func TestExternalD3DNV12FenceSync(t *testing.T) {
+	info := requireD3DNV12(t)
+	if !info.SupportsFence {
+		t.Skip("D3D external texture fence sync unavailable on active driver")
+	}
+	producer := newTestD3D11Producer(t, info.AdapterLUIDLow, info.AdapterLUIDHigh)
+
+	const w, h = 16, 8
+	frame := newD3DNV12PatternFrame(w, h)
+	tex, texHandle := frame.share(t, producer, d3dTestMiscShared|d3dTestMiscSharedNTHandle)
+	defer tex.release()
+
+	fence, fenceHandle := producer.createSharedFence(t, 0)
+	defer fence.release()
+	producer.signalFence(t, fence, 1)
+
+	released := newD3DReleaseCounter()
+	img, err := ggfx.NewExternalD3DTextureImage(ggfx.D3DSharedTextureDesc{
+		Handle:     uintptr(texHandle),
+		Fence:      uintptr(fenceHandle),
+		FenceValue: 1,
+		YUVMatrix:  ggfx.YUVMatrixBT601,
+		YUVRange:   ggfx.YUVRangeFull,
+	}, released.onRelease)
+	_ = windows.CloseHandle(texHandle)
+	_ = windows.CloseHandle(fenceHandle)
+	if err != nil {
+		t.Fatalf("NewExternalD3DTextureImage(NV12, fence): %v", err)
+	}
+	want := func(x, y int) ([3]float64, float64) {
+		return frame.refAt(ggfx.YUVMatrixBT601, ggfx.YUVRangeFull, x, y), 255
+	}
+
+	// Two draws of the image side by side in one frame, and a read of each half.
+	dst := ggfx.NewImage(2*w, h)
+	defer dst.Deallocate()
+	for k := range 2 {
+		op := &ggfx.DrawImageOptions{Blend: ggfx.BlendCopy}
+		op.GeoM.Translate(float64(k*w), 0)
+		dst.DrawImage(img, op)
+	}
+	got := make([]byte, 2*w*h*4)
+	dst.ReadPixels(got)
+	checkD3DNV12Pixels(t, "two draws", got, 2*w, h, func(x, y int) ([3]float64, float64) {
+		return want(x%w, y)
+	})
+
+	// The image is read after it was drawn, and drawn again after it was read.
+	pix := make([]byte, w*h*4)
+	img.ReadPixels(pix)
+	checkD3DNV12Pixels(t, "ReadPixels", pix, w, h, want)
+	again := ggfx.NewImage(w, h)
+	defer again.Deallocate()
+	again.DrawImage(img, &ggfx.DrawImageOptions{Blend: ggfx.BlendCopy, Filter: ggfx.FilterLinear})
+	again.ReadPixels(pix)
+	checkD3DNV12Pixels(t, "redraw", pix, w, h, want)
+
+	if n := released.n.Load(); n != 0 {
+		t.Fatalf("onRelease ran %d times before Deallocate", n)
+	}
+	img.Deallocate()
+	released.expectOnce(t, dst, "NV12 fence sync")
+}
+
+// TestExternalD3DNV12Rejects checks what an NV12 import refuses, without calling onRelease.
+func TestExternalD3DNV12Rejects(t *testing.T) {
+	info := requireD3DNV12(t)
+	producer := newTestD3D11Producer(t, info.AdapterLUIDLow, info.AdapterLUIDHigh)
+	frame := newD3DNV12PatternFrame(16, 8)
+
+	t.Run("InvalidYUVOptions", func(t *testing.T) {
+		tex, handle := frame.share(t, producer, d3dTestMiscShared|d3dTestMiscSharedNTHandle)
+		defer tex.release()
+		defer windows.CloseHandle(handle)
+		for _, desc := range []ggfx.D3DSharedTextureDesc{
+			{Handle: uintptr(handle), YUVMatrix: ggfx.YUVMatrix(200)},
+			{Handle: uintptr(handle), YUVRange: ggfx.YUVRange(200)},
+		} {
+			called := false
+			if _, err := ggfx.NewExternalD3DTextureImage(desc, func() { called = true }); err == nil {
+				t.Errorf("YUVMatrix %d, YUVRange %d: import succeeded", desc.YUVMatrix, desc.YUVRange)
+			}
+			if called {
+				t.Errorf("YUVMatrix %d, YUVRange %d: onRelease called for an import that failed", desc.YUVMatrix, desc.YUVRange)
+			}
+		}
+	})
+
+	t.Run("KeyedMutex", func(t *testing.T) {
+		if info.D3DVersion != 11 {
+			t.Skip("Direct3D 12 does not tell a keyed-mutex texture from another")
+		}
+		tex, handle := frame.share(t, producer, d3dTestMiscSharedKeyedMutex|d3dTestMiscSharedNTHandle)
+		defer tex.release()
+		defer windows.CloseHandle(handle)
+		called := false
+		_, err := ggfx.NewExternalD3DTextureImage(ggfx.D3DSharedTextureDesc{Handle: uintptr(handle)}, func() { called = true })
+		if !errors.Is(err, errors.ErrUnsupported) {
+			t.Fatalf("keyed-mutex NV12 texture err = %v, want ErrUnsupported", err)
+		}
+		if called {
+			t.Fatalf("onRelease must not be called when import fails")
+		}
+	})
 }

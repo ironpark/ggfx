@@ -44,6 +44,14 @@ const (
 	_D3D11_FENCE_FLAG_SHARED _D3D11_FENCE_FLAG = 0x2
 )
 
+// _D3D11_FORMAT_SUPPORT is what ID3D11Device::CheckFormatSupport reports of a format, as bits.
+type _D3D11_FORMAT_SUPPORT uint32
+
+const (
+	_D3D11_FORMAT_SUPPORT_TEXTURE2D   _D3D11_FORMAT_SUPPORT = 0x20
+	_D3D11_FORMAT_SUPPORT_SHADER_LOAD _D3D11_FORMAT_SUPPORT = 0x100
+)
+
 type _D3D11_BIND_FLAG int32
 
 const (
@@ -739,6 +747,18 @@ type _ID3D11Device_Vtbl struct {
 	GetImmediateContext                  uintptr
 	SetExceptionMode                     uintptr
 	GetExceptionMode                     uintptr
+}
+
+// CheckFormatSupport reports what the device supports of format. A format the device does not
+// know at all is an error (E_FAIL or E_INVALIDARG), which is to be read as no support.
+func (i *_ID3D11Device) CheckFormatSupport(format _DXGI_FORMAT) (_D3D11_FORMAT_SUPPORT, error) {
+	var support uint32
+	r, _, _ := syscall.Syscall(i.vtbl.CheckFormatSupport, 3, uintptr(unsafe.Pointer(i)),
+		uintptr(format), uintptr(unsafe.Pointer(&support)))
+	if uint32(r) != uint32(windows.S_OK) {
+		return 0, fmt.Errorf("directx: ID3D11Device::CheckFormatSupport failed: %w", handleError(windows.Handle(uint32(r))))
+	}
+	return _D3D11_FORMAT_SUPPORT(support), nil
 }
 
 func (i *_ID3D11Device) CreateBlendState(pBlendStateDesc *_D3D11_BLEND_DESC) (*_ID3D11BlendState, error) {
