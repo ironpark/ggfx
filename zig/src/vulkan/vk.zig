@@ -161,6 +161,7 @@ pub const StructureType = enum(u32) {
     memory_dedicated_allocate_info = 1000127001,
     image_memory_requirements_info_2 = 1000146001,
     memory_requirements_2 = 1000146003,
+    image_format_list_create_info = 1000147000,
     bind_image_memory_info = 1000157001,
     drm_format_modifier_properties_list_ext = 1000158000,
     physical_device_image_drm_format_modifier_info_ext = 1000158002,
@@ -181,11 +182,14 @@ pub const PhysicalDeviceType = enum(u32) {
 pub const Format = enum(i32) {
     undefined = 0,
     r8_unorm = 9,
+    r8g8_unorm = 16,
     r8g8b8a8_unorm = 37,
     b8g8r8a8_unorm = 44,
     r32g32_sfloat = 103,
     r32g32b32a32_sfloat = 109,
     d32_sfloat = 126,
+    /// Two planes: 8-bit Y, then interleaved 8-bit Cb, Cr at half the size each way (NV12).
+    g8_b8r8_2plane_420_unorm = 1000156003,
     _,
 };
 
@@ -435,6 +439,12 @@ pub const BufferUsage = struct {
     pub const vertex_buffer_bit: Flags = 0x00000080;
 };
 
+pub const ImageCreate = struct {
+    /// Views of the image may have a format other than its own: for a multi-planar image, the
+    /// format of one of its planes.
+    pub const mutable_format_bit: Flags = 0x00000008;
+};
+
 pub const ImageUsage = struct {
     pub const transfer_src_bit: Flags = 0x00000001;
     pub const transfer_dst_bit: Flags = 0x00000002;
@@ -446,6 +456,9 @@ pub const ImageUsage = struct {
 pub const ImageAspect = struct {
     pub const color_bit: Flags = 0x00000001;
     pub const depth_bit: Flags = 0x00000002;
+    /// The planes of a multi-planar image, as the aspect of a view of one of them.
+    pub const plane_0_bit: Flags = 0x00000010;
+    pub const plane_1_bit: Flags = 0x00000020;
 };
 
 pub const ExternalMemoryHandleType = struct {
@@ -1463,6 +1476,14 @@ pub const ExternalMemoryImageCreateInfo = extern struct {
     handleTypes: Flags = 0,
 };
 
+/// The formats views of an image may have (VK_KHR_image_format_list, core in Vulkan 1.2).
+pub const ImageFormatListCreateInfo = extern struct {
+    sType: StructureType = .image_format_list_create_info,
+    pNext: ?*const anyopaque = null,
+    viewFormatCount: u32 = 0,
+    pViewFormats: ?[*]const Format = null,
+};
+
 pub const SubresourceLayout = extern struct {
     offset: DeviceSize = 0,
     size: DeviceSize = 0,
@@ -1840,6 +1861,9 @@ comptime {
     assertOffset(DrmFormatModifierPropertiesListEXT, "pDrmFormatModifierProperties", 24);
     assertSize(ExternalMemoryImageCreateInfo, 24);
     assertSize(SubresourceLayout, 40);
+    assertSize(ImageFormatListCreateInfo, 32);
+    assertOffset(ImageFormatListCreateInfo, "viewFormatCount", 16);
+    assertOffset(ImageFormatListCreateInfo, "pViewFormats", 24);
     assertSize(ImageDrmFormatModifierExplicitCreateInfoEXT, 40);
     assertOffset(ImageDrmFormatModifierExplicitCreateInfoEXT, "drmFormatModifier", 16);
     assertOffset(ImageDrmFormatModifierExplicitCreateInfoEXT, "drmFormatModifierPlaneCount", 24);

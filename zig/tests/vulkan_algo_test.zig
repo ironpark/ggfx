@@ -4260,3 +4260,1859 @@ test "O7: ImageBarrierBatch coalesces multi-image color and depth transitions in
     try std.testing.expectEqual(vk.ImageAspect.color_bit, BarrierRecorder.last_barriers[0].subresourceRange.aspectMask);
     try std.testing.expectEqual(vk.ImageAspect.depth_bit, BarrierRecorder.last_barriers[1].subresourceRange.aspectMask);
 }
+
+// =============================================================================
+// NV12 DMA-BUF import: shared external backings, capability discovery, validation
+// =============================================================================
+
+const testing = std.testing;
+const Allocator = std.mem.Allocator;
+const Error = errors.Error;
+const ext_mod = vulkan.external_backing;
+const ext_import = vulkan.external_import;
+const ExternalBacking = ext_mod.ExternalBacking;
+const Tracker = ext_mod.Tracker;
+const OwnershipTransfer = ext_mod.OwnershipTransfer;
+const max_planes = ext_mod.max_planes;
+const FourCCMapping = device_mod.FourCCMapping;
+const Nv12ImportPath = device_mod.Nv12ImportPath;
+const Nv12ModifierEntry = device_mod.Nv12ModifierEntry;
+const Nv12Support = device_mod.Nv12Support;
+const drm_format_mod_linear = device_mod.drm_format_mod_linear;
+const supported_drm_fourccs = device_mod.supported_drm_fourccs;
+const mapFourCC = device_mod.mapFourCC;
+const selectNV12ImportPath = device_mod.selectNV12ImportPath;
+const buildNV12Modifiers = device_mod.buildNV12Modifiers;
+const nv12SplitLinearMax = device_mod.nv12SplitLinearMax;
+const validateDMABufNV12Desc = device_mod.validateDMABufNV12Desc;
+const queryNV12Support = device_mod.queryNV12Support;
+
+fn handle(comptime T: type, n: u64) T {
+    return @fromBackingInt(@intCast(n));
+}
+
+/// Records what a `Tracker` asks of the command buffer and of the device.
+const Recorder = struct {
+    const Event = struct {
+        kind: enum { acquire, release, transition },
+        images: [max_planes]vk.Image = @splat(.null_handle),
+        image_count: usize = 0,
+        layout: vk.ImageLayout,
+        old_layout: vk.ImageLayout = .undefined,
+    };
+
+    events: std.ArrayList(Event) = .empty,
+    destroyed: std.ArrayList(*ExternalBacking) = .empty,
+    tokens: std.ArrayList(u64) = .empty,
+
+    fn deinit(self: *Recorder) void {
+        self.events.deinit(testing.allocator);
+        self.destroyed.deinit(testing.allocator);
+        self.tokens.deinit(testing.allocator);
+    }
+
+    fn push(self: *Recorder, ev: Event, images: []const vk.Image) void {
+        var e = ev;
+        e.image_count = images.len;
+        @memcpy(e.images[0..images.len], images);
+        self.events.append(testing.allocator, e) catch @panic("OOM");
+    }
+
+    pub fn ownership(self: *Recorder, images: []const vk.Image, layout: vk.ImageLayout, transfer: OwnershipTransfer) void {
+        self.push(.{ .kind = if (transfer == .acquire) .acquire else .release, .layout = layout }, images);
+    }
+
+    pub fn transition(self: *Recorder, images: []const vk.Image, old: vk.ImageLayout, new: vk.ImageLayout) void {
+        self.push(.{ .kind = .transition, .layout = new, .old_layout = old }, images);
+    }
+
+    pub fn destroyBacking(self: *Recorder, b: *ExternalBacking) void {
+        self.destroyed.append(testing.allocator, b) catch @panic("OOM");
+        if (b.release_token != 0) self.tokens.append(testing.allocator, b.release_token) catch @panic("OOM");
+    }
+
+    fn count(self: *const Recorder, kind: @FieldType(Event, "kind")) usize {
+        var n: usize = 0;
+        for (self.events.items) |e| n += @intFromBool(e.kind == kind);
+        return n;
+    }
+};
+
+/// An NV12 backing of two images (one per plane) and two fences, as the split import of
+/// disjoint buffers makes it.
+fn splitNV12(token: u64) ExternalBacking {
+    return .{
+        .images = .{ handle(vk.Image, 0x10), handle(vk.Image, 0x11) },
+        .image_count = 2,
+        .memories = .{ handle(vk.DeviceMemory, 0x20), handle(vk.DeviceMemory, 0x21) },
+        .mem_count = 2,
+        .views = .{ handle(vk.ImageView, 0x30), handle(vk.ImageView, 0x31) },
+        .view_count = 2,
+        .acquire_semaphores = .{ handle(vk.Semaphore, 0x40), handle(vk.Semaphore, 0x41) },
+        .acquire_sem_count = 2,
+        .release_token = token,
+        .plane_refs = 2,
+    };
+}
+
+fn adoptForTest(t: *Tracker, b: *ExternalBacking) !void {
+    try t.reserveBacking(testing.allocator);
+    t.adopt(b);
+}
+
+test "ExternalBacking: binding Y and UV acquires, waits and releases once per backing" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var spent: std.ArrayList(vk.Semaphore) = .empty;
+    defer spent.deinit(testing.allocator);
+
+    var b = splitNV12(7);
+    try adoptForTest(&t, &b);
+    try testing.expect(!b.readableIn(.shader_read_only_optimal));
+    try testing.expect(!t.acquiresForeign());
+
+    // A draw binds the Y plane, then the UV plane: two uses of one backing.
+    try t.reserveUses(testing.allocator, 2);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expect(b.readableIn(.shader_read_only_optimal));
+    try testing.expect(t.acquiresForeign());
+
+    // One acquire, of both images at once.
+    try testing.expectEqual(@as(usize, 1), rec.events.items.len);
+    try testing.expectEqual(.acquire, rec.events.items[0].kind);
+    try testing.expectEqual(@as(usize, 2), rec.events.items[0].image_count);
+    try testing.expectEqual(b.images[0], rec.events.items[0].images[0]);
+    try testing.expectEqual(b.images[1], rec.events.items[0].images[1]);
+    try testing.expectEqual(vk.ImageLayout.shader_read_only_optimal, rec.events.items[0].layout);
+
+    // Tracked once, and both fences waited for once.
+    try testing.expectEqual(@as(usize, 1), t.pending_ext_releases.items.len);
+    try testing.expectEqual(@as(usize, 1), t.pending_ext_waits.items.len);
+    try testing.expectEqual(@as(usize, 2), t.waitSemaphoreCount());
+
+    // A second draw of the same command buffer records nothing.
+    try t.reserveUses(testing.allocator, 2);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expectEqual(@as(usize, 1), rec.events.items.len);
+    try testing.expectEqual(@as(usize, 1), t.pending_ext_releases.items.len);
+    try testing.expectEqual(@as(usize, 2), t.waitSemaphoreCount());
+
+    // One release, of both images, back to GENERAL.
+    t.recordReleases(&rec);
+    try testing.expectEqual(@as(usize, 2), rec.events.items.len);
+    try testing.expectEqual(.release, rec.events.items[1].kind);
+    try testing.expectEqual(@as(usize, 2), rec.events.items[1].image_count);
+    try testing.expectEqual(vk.ImageLayout.shader_read_only_optimal, rec.events.items[1].layout);
+    try testing.expectEqual(vk.ImageLayout.general, b.layout);
+    try testing.expect(!b.in_graphics_queue);
+
+    // The submission consumes the fences, once.
+    try spent.ensureUnusedCapacity(testing.allocator, t.waitSemaphoreCount());
+    t.submitted(5, &spent);
+    try testing.expectEqualSlices(vk.Semaphore, &.{ handle(vk.Semaphore, 0x40), handle(vk.Semaphore, 0x41) }, spent.items);
+    try testing.expectEqual(@as(u8, 0), b.acquire_sem_count);
+    try testing.expectEqual(vk.Semaphore.null_handle, b.acquire_semaphores[0]);
+    try testing.expectEqual(vk.Semaphore.null_handle, b.acquire_semaphores[1]);
+    try testing.expectEqual(@as(u64, 5), b.last_used_serial);
+    try testing.expect(!b.used_in_active_cb and !b.wait_queued);
+    try testing.expect(!t.acquiresForeign());
+
+    // The next command buffer acquires again, and waits for nothing of the producer's.
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expectEqual(@as(usize, 2), rec.count(.acquire));
+    try testing.expectEqual(@as(usize, 0), t.waitSemaphoreCount());
+    try testing.expectEqual(@as(usize, 0), t.pending_ext_waits.items.len);
+    t.recordReleases(&rec);
+    t.submitted(6, &spent);
+    try testing.expectEqual(@as(usize, 2), spent.items.len);
+    try testing.expectEqual(@as(usize, 2), rec.count(.release));
+}
+
+test "ExternalBacking: a layout change within a command buffer transitions without a second acquire" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var spent: std.ArrayList(vk.Semaphore) = .empty;
+    defer spent.deinit(testing.allocator);
+
+    // An RGBA backing: one image, one handle, no fence.
+    var b: ExternalBacking = .{
+        .images = .{ handle(vk.Image, 1), .null_handle },
+        .image_count = 1,
+        .plane_refs = 1,
+    };
+    try adoptForTest(&t, &b);
+
+    try t.reserveUses(testing.allocator, 2);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.use(&b, .transfer_src_optimal, &rec);
+    try testing.expectEqual(@as(usize, 2), rec.events.items.len);
+    try testing.expectEqual(.acquire, rec.events.items[0].kind);
+    try testing.expectEqual(.transition, rec.events.items[1].kind);
+    try testing.expectEqual(vk.ImageLayout.shader_read_only_optimal, rec.events.items[1].old_layout);
+    try testing.expectEqual(vk.ImageLayout.transfer_src_optimal, rec.events.items[1].layout);
+    try testing.expectEqual(@as(usize, 1), rec.events.items[1].image_count);
+    try testing.expect(b.readableIn(.transfer_src_optimal));
+    try testing.expect(!b.readableIn(.shader_read_only_optimal));
+    try testing.expectEqual(@as(usize, 1), t.pending_ext_releases.items.len);
+    try testing.expectEqual(@as(usize, 0), t.pending_ext_waits.items.len);
+
+    // Released from the layout it is in.
+    t.recordReleases(&rec);
+    try testing.expectEqual(.release, rec.events.items[2].kind);
+    try testing.expectEqual(vk.ImageLayout.transfer_src_optimal, rec.events.items[2].layout);
+    t.submitted(1, &spent);
+    try testing.expectEqual(@as(usize, 0), spent.items.len);
+}
+
+test "ExternalBacking: abortBatch leaves ownership, layout and fences for the next command buffer" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var spent: std.ArrayList(vk.Semaphore) = .empty;
+    defer spent.deinit(testing.allocator);
+
+    var b = splitNV12(9);
+    b.last_used_serial = 3;
+    try adoptForTest(&t, &b);
+
+    try t.reserveUses(testing.allocator, 2);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expectEqual(@as(usize, 2), t.waitSemaphoreCount());
+
+    t.aborted();
+    // Nothing was acquired, nothing is tracked, and the fences are still the backing's.
+    try testing.expect(!b.in_graphics_queue and !b.used_in_active_cb and !b.wait_queued);
+    try testing.expectEqual(vk.ImageLayout.general, b.layout);
+    try testing.expectEqual(@as(u8, 2), b.acquire_sem_count);
+    try testing.expectEqual(handle(vk.Semaphore, 0x40), b.acquire_semaphores[0]);
+    try testing.expectEqual(handle(vk.Semaphore, 0x41), b.acquire_semaphores[1]);
+    try testing.expectEqual(@as(u64, 3), b.last_used_serial);
+    try testing.expectEqual(@as(usize, 0), t.pending_ext_releases.items.len);
+    try testing.expectEqual(@as(usize, 0), t.pending_ext_waits.items.len);
+    try testing.expectEqual(@as(usize, 0), t.waitSemaphoreCount());
+    try testing.expect(!t.acquiresForeign());
+    try testing.expectEqual(@as(usize, 0), rec.count(.release));
+
+    // An abort after the releases were recorded (a submission that failed) is the same.
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.recordReleases(&rec);
+    t.aborted();
+    try testing.expect(!b.in_graphics_queue and !b.used_in_active_cb and !b.wait_queued);
+    try testing.expectEqual(@as(u8, 2), b.acquire_sem_count);
+
+    // The next command buffer acquires and waits again, and its submission consumes them.
+    const acquires_before = rec.count(.acquire);
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expectEqual(acquires_before + 1, rec.count(.acquire));
+    try testing.expectEqual(@as(usize, 2), t.waitSemaphoreCount());
+    t.recordReleases(&rec);
+    try spent.ensureUnusedCapacity(testing.allocator, t.waitSemaphoreCount());
+    t.submitted(4, &spent);
+    try testing.expectEqual(@as(usize, 2), spent.items.len);
+    try testing.expectEqual(@as(u8, 0), b.acquire_sem_count);
+}
+
+test "ExternalBacking: plane_refs keeps the backing until both planes are disposed of and the GPU is done" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var spent: std.ArrayList(vk.Semaphore) = .empty;
+    defer spent.deinit(testing.allocator);
+
+    var b = splitNV12(42);
+    try adoptForTest(&t, &b);
+    try testing.expectEqual(@as(usize, 1), t.live);
+
+    // Used and submitted as serial 8.
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.recordReleases(&rec);
+    try spent.ensureUnusedCapacity(testing.allocator, t.waitSemaphoreCount());
+    t.submitted(8, &spent);
+
+    // Disposing of the Y plane alone retires nothing.
+    try testing.expect(!t.dropPlane(&b));
+    try testing.expectEqual(@as(u8, 1), b.plane_refs);
+    try testing.expect(!b.retired);
+    try testing.expectEqual(@as(usize, 1), t.live);
+    t.reclaim(100, &rec);
+    try testing.expectEqual(@as(usize, 0), rec.destroyed.items.len);
+
+    // The UV plane still draws.
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    t.recordReleases(&rec);
+    t.submitted(9, &spent);
+
+    // With the UV plane the backing is retired, but serial 9 is not complete.
+    try testing.expect(t.dropPlane(&b));
+    try testing.expect(b.retired);
+    try testing.expectEqual(@as(usize, 0), t.live);
+    try testing.expectEqual(@as(usize, 1), t.retired.items.len);
+    t.reclaim(8, &rec);
+    try testing.expectEqual(@as(usize, 0), rec.destroyed.items.len);
+
+    // Once it is, the backing is destroyed and its token told, once.
+    t.reclaim(9, &rec);
+    t.reclaim(10, &rec);
+    try testing.expectEqual(@as(usize, 1), rec.destroyed.items.len);
+    try testing.expectEqual(&b, rec.destroyed.items[0]);
+    try testing.expectEqualSlices(u64, &.{42}, rec.tokens.items);
+    try testing.expectEqual(@as(usize, 0), t.retired.items.len);
+}
+
+test "ExternalBacking: a backing retired inside a command buffer is released by it and outlives it" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var spent: std.ArrayList(vk.Semaphore) = .empty;
+    defer spent.deinit(testing.allocator);
+
+    var b = splitNV12(1);
+    b.last_used_serial = 2;
+    try adoptForTest(&t, &b);
+
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expect(!t.dropPlane(&b));
+    try testing.expect(t.dropPlane(&b));
+
+    // The open command buffer uses it: complete serials do not make it reclaimable.
+    t.reclaim(std.math.maxInt(u64), &rec);
+    try testing.expectEqual(@as(usize, 0), rec.destroyed.items.len);
+
+    // Its release is still recorded, once, and its fences still waited for.
+    t.recordReleases(&rec);
+    try testing.expectEqual(@as(usize, 1), rec.count(.release));
+    try testing.expectEqual(@as(usize, 2), rec.events.items[1].image_count);
+    try spent.ensureUnusedCapacity(testing.allocator, t.waitSemaphoreCount());
+    t.submitted(3, &spent);
+    try testing.expectEqual(@as(usize, 2), spent.items.len);
+
+    t.reclaim(2, &rec);
+    try testing.expectEqual(@as(usize, 0), rec.destroyed.items.len);
+    t.reclaim(3, &rec);
+    try testing.expectEqual(@as(usize, 1), rec.destroyed.items.len);
+    try testing.expectEqualSlices(u64, &.{1}, rec.tokens.items);
+}
+
+test "ExternalBacking: a backing retired inside an aborted command buffer waits for earlier submissions only" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+
+    var b = splitNV12(77);
+    b.last_used_serial = 4;
+    try adoptForTest(&t, &b);
+
+    try t.reserveUses(testing.allocator, 1);
+    t.use(&b, .shader_read_only_optimal, &rec);
+    try testing.expect(!t.dropPlane(&b));
+    try testing.expect(t.dropPlane(&b));
+    t.aborted();
+
+    // The fences were never waited for: they are destroyed with the backing, which still has them.
+    try testing.expectEqual(@as(u8, 2), b.acquire_sem_count);
+    t.reclaim(3, &rec);
+    try testing.expectEqual(@as(usize, 0), rec.destroyed.items.len);
+    t.reclaim(4, &rec);
+    try testing.expectEqual(@as(usize, 1), rec.destroyed.items.len);
+    try testing.expectEqual(@as(u8, 2), rec.destroyed.items[0].acquire_sem_count);
+    try testing.expectEqualSlices(u64, &.{77}, rec.tokens.items);
+}
+
+test "ExternalBacking: two backings in one command buffer are tracked apart, a never-used one retires at once" {
+    var t: Tracker = .{};
+    defer t.deinit(testing.allocator);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+    var spent: std.ArrayList(vk.Semaphore) = .empty;
+    defer spent.deinit(testing.allocator);
+
+    var nv12 = splitNV12(1);
+    var rgba: ExternalBacking = .{
+        .images = .{ handle(vk.Image, 0x50), .null_handle },
+        .image_count = 1,
+        .acquire_semaphores = .{ handle(vk.Semaphore, 0x60), .null_handle },
+        .acquire_sem_count = 1,
+        .release_token = 2,
+        .plane_refs = 1,
+    };
+    var unused = splitNV12(0);
+    try adoptForTest(&t, &nv12);
+    try adoptForTest(&t, &rgba);
+    try adoptForTest(&t, &unused);
+    try testing.expectEqual(@as(usize, 3), t.live);
+
+    try t.reserveUses(testing.allocator, 3);
+    t.use(&nv12, .shader_read_only_optimal, &rec);
+    t.use(&rgba, .shader_read_only_optimal, &rec);
+    t.use(&nv12, .shader_read_only_optimal, &rec);
+    try testing.expectEqual(@as(usize, 2), rec.count(.acquire));
+    try testing.expectEqual(@as(usize, 2), t.pending_ext_releases.items.len);
+    try testing.expectEqual(@as(usize, 3), t.waitSemaphoreCount());
+
+    t.recordReleases(&rec);
+    try testing.expectEqual(@as(usize, 2), rec.count(.release));
+    try spent.ensureUnusedCapacity(testing.allocator, t.waitSemaphoreCount());
+    t.submitted(1, &spent);
+    try testing.expectEqual(@as(usize, 3), spent.items.len);
+
+    // A backing no submission used is reclaimable as soon as it is retired, and tells no token.
+    try testing.expect(!t.dropPlane(&unused));
+    try testing.expect(t.dropPlane(&unused));
+    t.reclaim(0, &rec);
+    try testing.expectEqual(@as(usize, 1), rec.destroyed.items.len);
+    try testing.expectEqual(&unused, rec.destroyed.items[0]);
+    try testing.expectEqual(@as(usize, 0), rec.tokens.items.len);
+
+    // Teardown destroys what is retired, whatever serial is complete.
+    try testing.expect(t.dropPlane(&rgba));
+    t.drain(&rec);
+    try testing.expectEqual(@as(usize, 2), rec.destroyed.items.len);
+    try testing.expectEqualSlices(u64, &.{2}, rec.tokens.items);
+    try testing.expectEqual(@as(usize, 1), t.live);
+}
+
+test "ExternalBacking: retiring never allocates once the backing was reserved" {
+    var failing = std.testing.FailingAllocator.init(testing.allocator, .{});
+    const gpa = failing.allocator();
+    var t: Tracker = .{};
+    defer t.deinit(gpa);
+    var rec: Recorder = .{};
+    defer rec.deinit();
+
+    var backings: [9]ExternalBacking = undefined;
+    for (&backings, 0..) |*b, i| {
+        b.* = splitNV12(i + 1);
+        try t.reserveBacking(gpa);
+        t.adopt(b);
+    }
+
+    // Allocation fails from here on: every drop still succeeds.
+    failing.fail_index = failing.alloc_index;
+    for (&backings) |*b| {
+        try testing.expect(!t.dropPlane(b));
+        try testing.expect(t.dropPlane(b));
+    }
+    try testing.expectError(error.OutOfMemory, t.reserveUses(gpa, 1024));
+    try testing.expectEqual(@as(usize, 9), t.retired.items.len);
+    try testing.expectEqual(@as(usize, 0), t.live);
+    t.reclaim(0, &rec);
+    try testing.expectEqual(@as(usize, 9), rec.destroyed.items.len);
+    try testing.expectEqual(@as(usize, 9), rec.tokens.items.len);
+}
+
+test "selectNV12ImportPath prefers one image and splits a linear buffer it cannot bind as one" {
+    const linear = drm_format_mod_linear;
+    const tiled: u64 = 0x0100_0000_0000_0002;
+
+    // Linear, one buffer object: one image where the device has it, else split.
+    try testing.expectEqual(Nv12ImportPath.multi_plane, selectNV12ImportPath(linear, true, true, true).?);
+    try testing.expectEqual(Nv12ImportPath.multi_plane, selectNV12ImportPath(linear, true, false, true).?);
+    try testing.expectEqual(Nv12ImportPath.split_linear, selectNV12ImportPath(linear, false, true, true).?);
+    // Linear, two buffer objects: split wherever the device can, even if it has one image too.
+    try testing.expectEqual(Nv12ImportPath.split_linear, selectNV12ImportPath(linear, true, true, false).?);
+    try testing.expectEqual(Nv12ImportPath.split_linear, selectNV12ImportPath(linear, false, true, false).?);
+    // Without the split, two buffer objects are left to the one-image import to refuse.
+    try testing.expectEqual(Nv12ImportPath.multi_plane, selectNV12ImportPath(linear, true, false, false).?);
+    // No other modifier is ever split.
+    try testing.expectEqual(Nv12ImportPath.multi_plane, selectNV12ImportPath(tiled, true, true, true).?);
+    try testing.expectEqual(Nv12ImportPath.multi_plane, selectNV12ImportPath(tiled, true, true, false).?);
+    try testing.expectEqual(@as(?Nv12ImportPath, null), selectNV12ImportPath(tiled, false, true, true));
+    try testing.expectEqual(@as(?Nv12ImportPath, null), selectNV12ImportPath(tiled, false, true, false));
+    // Nothing at all.
+    try testing.expectEqual(@as(?Nv12ImportPath, null), selectNV12ImportPath(linear, false, false, true));
+    try testing.expectEqual(@as(?Nv12ImportPath, null), selectNV12ImportPath(linear, false, false, false));
+}
+
+test "buildNV12Modifiers lists every modifier once, linear for the split included" {
+    const gpa = testing.allocator;
+    const tiled: u64 = 0x0100_0000_0000_0002;
+    const entry = struct {
+        fn of(modifier: u64) Nv12ModifierEntry {
+            return .{ .modifier = modifier, .plane_count = 2, .max_width = 4096, .max_height = 4096 };
+        }
+    }.of;
+
+    // Nothing importable: nothing listed.
+    {
+        const mods = try buildNV12Modifiers(gpa, &.{}, false);
+        defer gpa.free(mods);
+        try testing.expectEqual(@as(usize, 0), mods.len);
+    }
+    // The split alone (lavapipe): linear.
+    {
+        const mods = try buildNV12Modifiers(gpa, &.{}, true);
+        defer gpa.free(mods);
+        try testing.expectEqualSlices(u64, &.{drm_format_mod_linear}, mods);
+    }
+    // Linear from both: once.
+    {
+        const mods = try buildNV12Modifiers(gpa, &.{ entry(tiled), entry(drm_format_mod_linear) }, true);
+        defer gpa.free(mods);
+        try testing.expectEqualSlices(u64, &.{ tiled, drm_format_mod_linear }, mods);
+    }
+    // The split adds linear to a device that has only a tiled two-plane import.
+    {
+        const mods = try buildNV12Modifiers(gpa, &.{entry(tiled)}, true);
+        defer gpa.free(mods);
+        try testing.expectEqualSlices(u64, &.{ tiled, drm_format_mod_linear }, mods);
+    }
+    // No split: the two-plane modifiers as they are, a repeated one once.
+    {
+        const mods = try buildNV12Modifiers(gpa, &.{ entry(tiled), entry(tiled) }, false);
+        defer gpa.free(mods);
+        try testing.expectEqualSlices(u64, &.{tiled}, mods);
+    }
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: Allocator) !void {
+            const mods = try buildNV12Modifiers(a, &.{ entry(0x0100_0000_0000_0002), entry(drm_format_mod_linear) }, true);
+            a.free(mods);
+        }
+    }.run, .{});
+}
+
+test "nv12SplitLinearMax is bounded by the luma image and by twice the chroma image" {
+    try testing.expectEqual(@as(u32, 16384), nv12SplitLinearMax(16384, 16384));
+    try testing.expectEqual(@as(u32, 8192), nv12SplitLinearMax(16384, 4096));
+    try testing.expectEqual(@as(u32, 4096), nv12SplitLinearMax(4096, 16384));
+    try testing.expectEqual(@as(u32, 0), nv12SplitLinearMax(4096, 0));
+    try testing.expectEqual(std.math.maxInt(u32), nv12SplitLinearMax(std.math.maxInt(u32), std.math.maxInt(u32)));
+}
+
+test "validateDMABufNV12Desc enforces even sizes, two planes, one explicit modifier and row bytes" {
+    var diag_buf: [256]u8 = undefined;
+    var diag = Diag.init(&diag_buf, diag_buf.len);
+
+    var good: abi.DMABufDesc = std.mem.zeroes(abi.DMABufDesc);
+    good.struct_size = @sizeOf(abi.DMABufDesc);
+    good.width = 64;
+    good.height = 36;
+    good.fourcc = abi.drm_format_nv12;
+    good.sync_file_fd = -1;
+    good.plane_count = 2;
+    good.planes[0] = .{ .fd = 3, .stride = 64, .offset = 0, .modifier = 0 };
+    good.planes[1] = .{ .fd = 3, .stride = 64, .offset = 64 * 36, .modifier = 0 };
+    try validateDMABufNV12Desc(&good, 4096, &diag);
+
+    // The smallest and the largest size, padded rows, two buffer objects, a sync_file.
+    {
+        var d = good;
+        d.width = 2;
+        d.height = 2;
+        d.planes[0].stride = 2;
+        d.planes[1].stride = 2;
+        try validateDMABufNV12Desc(&d, 4096, &diag);
+        d.width = 4096;
+        d.height = 4096;
+        d.planes[0].stride = 4096;
+        d.planes[1].stride = 4160;
+        d.planes[1].fd = 4;
+        d.planes[1].offset = 0;
+        d.sync_file_fd = 9;
+        try validateDMABufNV12Desc(&d, 4096, &diag);
+    }
+
+    const Case = struct {
+        fn expect(base: abi.DMABufDesc, want: Error, d_ptr: *Diag, mutate: *const fn (*abi.DMABufDesc) void) !void {
+            var d = base;
+            mutate(&d);
+            try testing.expectError(want, validateDMABufNV12Desc(&d, 4096, d_ptr));
+        }
+    };
+    const M = struct {
+        fn structSize(d: *abi.DMABufDesc) void {
+            d.struct_size -= 4;
+        }
+        fn fourcc(d: *abi.DMABufDesc) void {
+            d.fourcc = abi.drm_format_argb8888;
+        }
+        fn oddWidth(d: *abi.DMABufDesc) void {
+            d.width = 63;
+        }
+        fn oddHeight(d: *abi.DMABufDesc) void {
+            d.height = 35;
+        }
+        fn zeroWidth(d: *abi.DMABufDesc) void {
+            d.width = 0;
+        }
+        fn zeroHeight(d: *abi.DMABufDesc) void {
+            d.height = 0;
+        }
+        fn wide(d: *abi.DMABufDesc) void {
+            d.width = 4098;
+            d.planes[0].stride = 4098;
+            d.planes[1].stride = 4098;
+        }
+        fn tall(d: *abi.DMABufDesc) void {
+            d.height = 4098;
+        }
+        fn onePlane(d: *abi.DMABufDesc) void {
+            d.plane_count = 1;
+        }
+        fn noPlane(d: *abi.DMABufDesc) void {
+            d.plane_count = 0;
+        }
+        fn fivePlanes(d: *abi.DMABufDesc) void {
+            d.plane_count = 5;
+        }
+        fn badSync(d: *abi.DMABufDesc) void {
+            d.sync_file_fd = -2;
+        }
+        fn badFd(d: *abi.DMABufDesc) void {
+            d.planes[1].fd = -1;
+        }
+        fn zeroStride(d: *abi.DMABufDesc) void {
+            d.planes[0].stride = 0;
+        }
+        fn shortLuma(d: *abi.DMABufDesc) void {
+            d.planes[0].stride = 63;
+        }
+        fn shortChroma(d: *abi.DMABufDesc) void {
+            // Half the luma stride is not enough: a row of CbCr pairs is `width` bytes.
+            d.planes[1].stride = 32;
+        }
+        fn mixedModifier(d: *abi.DMABufDesc) void {
+            d.planes[1].modifier = 1;
+        }
+        fn invalidModifier(d: *abi.DMABufDesc) void {
+            d.planes[0].modifier = abi.drm_format_mod_invalid;
+            d.planes[1].modifier = abi.drm_format_mod_invalid;
+        }
+        fn thirdPlaneUnset(d: *abi.DMABufDesc) void {
+            // A third memory plane is checked like the others: here its FD and stride are 0.
+            d.plane_count = 3;
+            d.planes[2].fd = -1;
+        }
+    };
+    try Case.expect(good, error.InvalidArgument, &diag, M.structSize);
+    try Case.expect(good, error.InvalidArgument, &diag, M.fourcc);
+    try Case.expect(good, error.InvalidArgument, &diag, M.oddWidth);
+    try Case.expect(good, error.InvalidArgument, &diag, M.oddHeight);
+    try Case.expect(good, error.InvalidArgument, &diag, M.zeroWidth);
+    try Case.expect(good, error.InvalidArgument, &diag, M.zeroHeight);
+    try Case.expect(good, error.InvalidArgument, &diag, M.wide);
+    try Case.expect(good, error.InvalidArgument, &diag, M.tall);
+    try Case.expect(good, error.InvalidArgument, &diag, M.onePlane);
+    try Case.expect(good, error.InvalidArgument, &diag, M.noPlane);
+    try Case.expect(good, error.InvalidArgument, &diag, M.fivePlanes);
+    try Case.expect(good, error.InvalidArgument, &diag, M.badSync);
+    try Case.expect(good, error.InvalidArgument, &diag, M.badFd);
+    try Case.expect(good, error.InvalidArgument, &diag, M.zeroStride);
+    try Case.expect(good, error.InvalidArgument, &diag, M.shortLuma);
+    try Case.expect(good, error.InvalidArgument, &diag, M.shortChroma);
+    try Case.expect(good, error.InvalidArgument, &diag, M.mixedModifier);
+    try Case.expect(good, error.Unsupported, &diag, M.invalidModifier);
+    try Case.expect(good, error.InvalidArgument, &diag, M.thirdPlaneUnset);
+
+    // A modifier with more memory planes passes with all of them described.
+    {
+        var d = good;
+        d.plane_count = 4;
+        d.planes[2] = .{ .fd = 3, .stride = 16, .offset = 8192, .modifier = 0 };
+        d.planes[3] = .{ .fd = 3, .stride = 16, .offset = 12288, .modifier = 0 };
+        try validateDMABufNV12Desc(&d, 4096, &diag);
+    }
+
+    // DRM_FORMAT_NV12 is no single-plane format: the legacy list and mapping never have it.
+    try testing.expectEqual(@as(?FourCCMapping, null), mapFourCC(abi.drm_format_nv12));
+    try testing.expect(std.mem.indexOfScalar(u32, &supported_drm_fourccs, abi.drm_format_nv12) == null);
+}
+
+/// A device as `queryNV12Support` sees it: the modifiers of each format and what can be imported.
+const FakeDrmDevice = struct {
+    const Mod = vk.DrmFormatModifierPropertiesEXT;
+    const sampled = vk.FormatFeature.sampled_image_bit;
+
+    r8: []const Mod = &.{},
+    r8g8: []const Mod = &.{},
+    nv12: []const Mod = &.{},
+    /// Modifiers a two-plane import is refused with, whatever the format list tells.
+    refuse_nv12_import: []const u64 = &.{},
+    r8_max: u32 = 16384,
+    r8g8_max: u32 = 16384,
+    nv12_max: u32 = 8192,
+    /// What the two-plane import queries were made with.
+    nv12_queries: u32 = 0,
+    nv12_queries_well_formed: u32 = 0,
+    /// The driver writes fewer modifiers than it first told.
+    truncate_lists: bool = false,
+
+    var current: *FakeDrmDevice = undefined;
+
+    fn modsOf(self: *const FakeDrmDevice, format: vk.Format) []const Mod {
+        return switch (format) {
+            .r8_unorm => self.r8,
+            .r8g8_unorm => self.r8g8,
+            .g8_b8r8_2plane_420_unorm => self.nv12,
+            else => &.{},
+        };
+    }
+
+    fn getFormatProperties2(_: vk.PhysicalDevice, format: vk.Format, out: *vk.FormatProperties2) callconv(.c) void {
+        const self = current;
+        const list: *vk.DrmFormatModifierPropertiesListEXT = @ptrCast(@alignCast(out.pNext.?));
+        std.debug.assert(list.sType == .drm_format_modifier_properties_list_ext);
+        const mods = self.modsOf(format);
+        if (list.pDrmFormatModifierProperties) |dst| {
+            var n = @min(mods.len, list.drmFormatModifierCount);
+            if (self.truncate_lists and n > 1) n -= 1;
+            @memcpy(dst[0..n], mods[0..n]);
+            list.drmFormatModifierCount = @intCast(n);
+        } else {
+            list.drmFormatModifierCount = @intCast(mods.len);
+        }
+    }
+
+    fn getImageFormatProperties2(
+        _: vk.PhysicalDevice,
+        info: *const vk.PhysicalDeviceImageFormatInfo2,
+        out: *vk.ImageFormatProperties2,
+    ) callconv(.c) vk.Result {
+        const self = current;
+        if (info.tiling != .drm_format_modifier_ext or info.usage != vk.ImageUsage.sampled_bit) return .error_format_not_supported;
+        const ext_info: *const vk.PhysicalDeviceExternalImageFormatInfo = @ptrCast(@alignCast(info.pNext.?));
+        if (ext_info.sType != .physical_device_external_image_format_info) return .error_format_not_supported;
+        if (ext_info.handleType != vk.ExternalMemoryHandleType.dma_buf_bit_ext) return .error_format_not_supported;
+        const mod_info: *const vk.PhysicalDeviceImageDrmFormatModifierInfoEXT = @ptrCast(@alignCast(ext_info.pNext.?));
+        if (mod_info.sType != .physical_device_image_drm_format_modifier_info_ext) return .error_format_not_supported;
+
+        var listed = false;
+        for (self.modsOf(info.format)) |m| listed = listed or m.drmFormatModifier == mod_info.drmFormatModifier;
+        if (!listed) return .error_format_not_supported;
+
+        var max: u32 = undefined;
+        switch (info.format) {
+            .r8_unorm, .r8g8_unorm => {
+                // A single-plane image has one format: no flags, no format list.
+                if (info.flags != 0 or mod_info.pNext != null) return .error_format_not_supported;
+                max = if (info.format == .r8_unorm) self.r8_max else self.r8g8_max;
+            },
+            .g8_b8r8_2plane_420_unorm => {
+                self.nv12_queries += 1;
+                // With a modifier, MUTABLE_FORMAT_BIT needs the formats of the views.
+                if (info.flags != vk.ImageCreate.mutable_format_bit) return .error_format_not_supported;
+                const fmt_list: *const vk.ImageFormatListCreateInfo = @ptrCast(@alignCast(mod_info.pNext orelse return .error_format_not_supported));
+                if (fmt_list.sType != .image_format_list_create_info or fmt_list.viewFormatCount != 2) return .error_format_not_supported;
+                const formats = fmt_list.pViewFormats.?[0..2];
+                if (formats[0] != .r8_unorm or formats[1] != .r8g8_unorm) return .error_format_not_supported;
+                self.nv12_queries_well_formed += 1;
+                if (std.mem.indexOfScalar(u64, self.refuse_nv12_import, mod_info.drmFormatModifier) != null) return .error_format_not_supported;
+                max = self.nv12_max;
+            },
+            else => return .error_format_not_supported,
+        }
+
+        out.imageFormatProperties = .{
+            .maxExtent = .{ .width = max, .height = max, .depth = 1 },
+            .maxMipLevels = 1,
+            .maxArrayLayers = 1,
+            .sampleCounts = vk.SampleCount.@"1_bit",
+            .maxResourceSize = 1 << 30,
+        };
+        const ext_props: *vk.ExternalImageFormatProperties = @ptrCast(@alignCast(out.pNext.?));
+        ext_props.externalMemoryProperties.externalMemoryFeatures =
+            vk.ExternalMemoryFeature.importable_bit | vk.ExternalMemoryFeature.dedicated_only_bit;
+        return .success;
+    }
+
+    fn query(self: *FakeDrmDevice, gpa: Allocator) Error!Nv12Support {
+        current = self;
+        return queryNV12Support(gpa, getFormatProperties2, getImageFormatProperties2, null);
+    }
+};
+
+test "queryNV12Support finds the two-plane modifiers and the linear split, each on its own" {
+    const gpa = testing.allocator;
+    const Mod = FakeDrmDevice.Mod;
+    const sampled = FakeDrmDevice.sampled;
+    const linear = drm_format_mod_linear;
+    const y_tiled: u64 = 0x0100_0000_0000_0002;
+    const ccs: u64 = 0x0100_0000_0000_0004;
+    const other: u64 = 0x0100_0000_0000_0009;
+
+    // lavapipe: linear single-plane formats, no two-plane modifier at all. The split alone.
+    {
+        var dev: FakeDrmDevice = .{
+            .r8 = &[_]Mod{.{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled }},
+            .r8g8 = &[_]Mod{.{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled }},
+            .r8g8_max = 4096,
+        };
+        const res = try dev.query(gpa);
+        defer if (res.multi_plane.len > 0) gpa.free(res.multi_plane);
+        try testing.expectEqual(@as(usize, 0), res.multi_plane.len);
+        try testing.expect(res.split_linear);
+        // Luma up to what the half-size chroma image allows.
+        try testing.expectEqual(@as(u32, 8192), res.split_linear_max_w);
+        try testing.expectEqual(@as(u32, 8192), res.split_linear_max_h);
+        try testing.expectEqual(@as(u32, 0), dev.nv12_queries);
+
+        const mods = try buildNV12Modifiers(gpa, res.multi_plane, res.split_linear);
+        defer gpa.free(mods);
+        try testing.expectEqualSlices(u64, &.{linear}, mods);
+    }
+
+    // A GPU: linear and tiled two-plane imports, and the split too.
+    {
+        const single = [_]Mod{
+            .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+            .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+            .{ .drmFormatModifier = ccs, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+        };
+        var dev: FakeDrmDevice = .{
+            .r8 = &single,
+            // R8G8 cannot be sampled with `other`.
+            .r8g8 = &(single ++ [_]Mod{.{ .drmFormatModifier = other, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = 0 }}),
+            .nv12 = &[_]Mod{
+                .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+                .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+                // Four memory planes: Y, CbCr and a compression plane of each.
+                .{ .drmFormatModifier = ccs, .drmFormatModifierPlaneCount = 4, .drmFormatModifierTilingFeatures = sampled },
+                // Not sampled as two planes, a view format that is not sampled, too many planes,
+                // fewer planes than the format has, and a repeated entry: none is listed.
+                .{ .drmFormatModifier = 0x11, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = 0 },
+                .{ .drmFormatModifier = other, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+                .{ .drmFormatModifier = 0x12, .drmFormatModifierPlaneCount = 5, .drmFormatModifierTilingFeatures = sampled },
+                .{ .drmFormatModifier = 0x13, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+                .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+            },
+        };
+        const res = try dev.query(gpa);
+        defer if (res.multi_plane.len > 0) gpa.free(res.multi_plane);
+        try testing.expectEqual(@as(usize, 3), res.multi_plane.len);
+        try testing.expectEqual(linear, res.multi_plane[0].modifier);
+        try testing.expectEqual(@as(u32, 2), res.multi_plane[0].plane_count);
+        try testing.expectEqual(@as(u32, 8192), res.multi_plane[0].max_width);
+        try testing.expectEqual(@as(u32, 8192), res.multi_plane[0].max_height);
+        try testing.expectEqual(y_tiled, res.multi_plane[1].modifier);
+        try testing.expectEqual(ccs, res.multi_plane[2].modifier);
+        try testing.expectEqual(@as(u32, 4), res.multi_plane[2].plane_count);
+        try testing.expect(res.split_linear);
+        try testing.expectEqual(@as(u32, 16384), res.split_linear_max_w);
+        // Every two-plane import was asked with MUTABLE_FORMAT_BIT and the two view formats.
+        try testing.expectEqual(@as(u32, 3), dev.nv12_queries);
+        try testing.expectEqual(@as(u32, 3), dev.nv12_queries_well_formed);
+
+        const mods = try buildNV12Modifiers(gpa, res.multi_plane, res.split_linear);
+        defer gpa.free(mods);
+        try testing.expectEqualSlices(u64, &.{ linear, y_tiled, ccs }, mods);
+    }
+
+    // A two-plane import the device refuses is not listed; linear is still there by the split.
+    {
+        const single = [_]Mod{
+            .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+            .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+        };
+        var dev: FakeDrmDevice = .{
+            .r8 = &single,
+            .r8g8 = &single,
+            .nv12 = &[_]Mod{
+                .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+                .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+            },
+            .refuse_nv12_import = &.{linear},
+        };
+        const res = try dev.query(gpa);
+        defer if (res.multi_plane.len > 0) gpa.free(res.multi_plane);
+        try testing.expectEqual(@as(usize, 1), res.multi_plane.len);
+        try testing.expectEqual(y_tiled, res.multi_plane[0].modifier);
+        try testing.expect(res.split_linear);
+        try testing.expectEqual(Nv12ImportPath.split_linear, selectNV12ImportPath(linear, false, res.split_linear, true).?);
+    }
+
+    // No split where one of the plane formats is not linear, not sampled, or not one plane.
+    {
+        const lin = [_]Mod{.{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled }};
+        const unsampled = [_]Mod{.{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = 0 }};
+        const two_planes = [_]Mod{.{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled }};
+        const tiled_only = [_]Mod{.{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled }};
+        const cases = [_]FakeDrmDevice{
+            .{ .r8 = &lin },
+            .{ .r8g8 = &lin },
+            .{ .r8 = &lin, .r8g8 = &unsampled },
+            .{ .r8 = &two_planes, .r8g8 = &lin },
+            .{ .r8 = &lin, .r8g8 = &tiled_only },
+            .{ .r8 = &lin, .r8g8 = &lin, .r8g8_max = 0 },
+            .{},
+        };
+        for (cases) |c| {
+            var dev = c;
+            const res = try dev.query(gpa);
+            defer if (res.multi_plane.len > 0) gpa.free(res.multi_plane);
+            try testing.expect(!res.split_linear);
+            try testing.expectEqual(@as(usize, 0), res.multi_plane.len);
+            const mods = try buildNV12Modifiers(gpa, res.multi_plane, res.split_linear);
+            defer if (mods.len > 0) gpa.free(mods);
+            try testing.expectEqual(@as(usize, 0), mods.len);
+        }
+    }
+
+    // A driver that writes fewer modifiers than it told: only those written are read.
+    {
+        const lin = [_]Mod{
+            .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+            .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+        };
+        var dev: FakeDrmDevice = .{ .r8 = &lin, .r8g8 = &lin, .truncate_lists = true };
+        const res = try dev.query(gpa);
+        defer if (res.multi_plane.len > 0) gpa.free(res.multi_plane);
+        try testing.expect(!res.split_linear);
+    }
+
+    // Host OOM anywhere leaks nothing.
+    try testing.checkAllAllocationFailures(gpa, struct {
+        fn run(a: Allocator) !void {
+            const single = [_]Mod{
+                .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+                .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 1, .drmFormatModifierTilingFeatures = sampled },
+            };
+            var dev: FakeDrmDevice = .{
+                .r8 = &single,
+                .r8g8 = &single,
+                .nv12 = &[_]Mod{
+                    .{ .drmFormatModifier = linear, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+                    .{ .drmFormatModifier = y_tiled, .drmFormatModifierPlaneCount = 2, .drmFormatModifierTilingFeatures = sampled },
+                },
+            };
+            const res = try dev.query(a);
+            if (res.multi_plane.len > 0) a.free(res.multi_plane);
+        }
+    }.run, .{});
+}
+
+// -----------------------------------------------------------------------------
+// DMA-BUF import against a mock device: what is asked of Vulkan, and what is left on failure
+// -----------------------------------------------------------------------------
+
+/// A device that records what `external_import.Importer` asks of it, owns the FDs it is given as
+/// a driver does, and can fail the n-th call.
+const ExtImportMock = struct {
+    const ImageRec = struct {
+        alive: bool = true,
+        format: vk.Format = .undefined,
+        flags: vk.Flags = 0,
+        usage: vk.Flags = 0,
+        tiling: vk.ImageTiling = .optimal,
+        width: u32 = 0,
+        height: u32 = 0,
+        modifier: u64 = 0,
+        plane_count: u32 = 0,
+        layouts: [4]vk.SubresourceLayout = @splat(.{}),
+        handle_types: vk.Flags = 0,
+        view_formats: [2]vk.Format = @splat(.undefined),
+        view_format_count: u32 = 0,
+        bound_memory: vk.DeviceMemory = .null_handle,
+    };
+    const MemRec = struct {
+        alive: bool = true,
+        fd: i32 = -1,
+        handle_type: vk.Flags = 0,
+        dedicated_image: vk.Image = .null_handle,
+        size: u64 = 0,
+        mem_type: u32 = 0,
+    };
+    const ViewRec = struct {
+        alive: bool = true,
+        image: vk.Image = .null_handle,
+        format: vk.Format = .undefined,
+        aspect: vk.Flags = 0,
+        components: vk.ComponentMapping = .{},
+    };
+    const SemRec = struct {
+        alive: bool = true,
+        imported: bool = false,
+    };
+
+    images: [8]ImageRec = @splat(.{}),
+    image_count: usize = 0,
+    memories: [8]MemRec = @splat(.{}),
+    memory_count: usize = 0,
+    views: [8]ViewRec = @splat(.{}),
+    view_count: usize = 0,
+    semaphores: [8]SemRec = @splat(.{}),
+    semaphore_count: usize = 0,
+
+    // Failure injection (1-based call counter over the calls that can fail; 0 = disabled).
+    api_calls: usize = 0,
+    fail_on_call: usize = 0,
+    violations: usize = 0,
+
+    // The stand-in for the DMA-BUF fence export.
+    fence_exports: usize = 0,
+    fence_export_fds: [4]i32 = @splat(-1),
+    /// The buffers have no pending writes, or the kernel exports no fences.
+    no_fences: bool = false,
+
+    var current: *ExtImportMock = undefined;
+
+    const image_base: u64 = 0x1000;
+    const memory_base: u64 = 0x2000;
+    const view_base: u64 = 0x3000;
+    const semaphore_base: u64 = 0x4000;
+
+    fn fails(self: *ExtImportMock) bool {
+        self.api_calls += 1;
+        return self.fail_on_call != 0 and self.api_calls == self.fail_on_call;
+    }
+
+    fn imageRec(self: *ExtImportMock, h: vk.Image) *ImageRec {
+        return &self.images[@intCast(@backingInt(h) - image_base)];
+    }
+
+    fn memoryRec(self: *ExtImportMock, h: vk.DeviceMemory) *MemRec {
+        return &self.memories[@intCast(@backingInt(h) - memory_base)];
+    }
+
+    fn viewRec(self: *ExtImportMock, h: vk.ImageView) *ViewRec {
+        return &self.views[@intCast(@backingInt(h) - view_base)];
+    }
+
+    fn semaphoreRec(self: *ExtImportMock, h: vk.Semaphore) *SemRec {
+        return &self.semaphores[@intCast(@backingInt(h) - semaphore_base)];
+    }
+
+    fn liveObjects(self: *const ExtImportMock) usize {
+        var n: usize = 0;
+        for (self.images[0..self.image_count]) |r| n += @intFromBool(r.alive);
+        for (self.memories[0..self.memory_count]) |r| n += @intFromBool(r.alive);
+        for (self.views[0..self.view_count]) |r| n += @intFromBool(r.alive);
+        for (self.semaphores[0..self.semaphore_count]) |r| n += @intFromBool(r.alive);
+        return n;
+    }
+
+    fn vkCreateImage(_: vk.Device, ci: *const vk.ImageCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.Image) callconv(.c) vk.Result {
+        const self = current;
+        if (self.fails()) return .error_out_of_device_memory;
+        var rec: ImageRec = .{
+            .format = ci.format,
+            .flags = ci.flags,
+            .usage = ci.usage,
+            .tiling = ci.tiling,
+            .width = ci.extent.width,
+            .height = ci.extent.height,
+        };
+        if (ci.extent.depth != 1 or ci.mipLevels != 1 or ci.arrayLayers != 1 or ci.imageType != .@"2d" or
+            ci.samples != vk.SampleCount.@"1_bit" or ci.sharingMode != .exclusive or ci.initialLayout != .undefined)
+        {
+            self.violations += 1;
+        }
+        // The chain: the explicit modifier, the external memory handle type, and the view
+        // formats where the image has views of other formats.
+        const mod_ci: *const vk.ImageDrmFormatModifierExplicitCreateInfoEXT = @ptrCast(@alignCast(ci.pNext.?));
+        if (mod_ci.sType != .image_drm_format_modifier_explicit_create_info_ext) self.violations += 1;
+        rec.modifier = mod_ci.drmFormatModifier;
+        rec.plane_count = mod_ci.drmFormatModifierPlaneCount;
+        for (0..@min(rec.plane_count, 4)) |i| rec.layouts[i] = mod_ci.pPlaneLayouts.?[i];
+        const ext_ci: *const vk.ExternalMemoryImageCreateInfo = @ptrCast(@alignCast(mod_ci.pNext.?));
+        if (ext_ci.sType != .external_memory_image_create_info) self.violations += 1;
+        rec.handle_types = ext_ci.handleTypes;
+        if (ext_ci.pNext) |next| {
+            const list: *const vk.ImageFormatListCreateInfo = @ptrCast(@alignCast(next));
+            if (list.sType != .image_format_list_create_info or list.pNext != null) self.violations += 1;
+            rec.view_format_count = list.viewFormatCount;
+            for (0..@min(list.viewFormatCount, 2)) |i| rec.view_formats[i] = list.pViewFormats.?[i];
+        }
+        // VUID-VkImageCreateInfo-tiling-02353: with a modifier, MUTABLE_FORMAT_BIT needs a
+        // format list.
+        if ((rec.flags & vk.ImageCreate.mutable_format_bit) != 0 and rec.view_format_count == 0) self.violations += 1;
+        self.images[self.image_count] = rec;
+        out.* = @fromBackingInt(image_base + self.image_count);
+        self.image_count += 1;
+        return .success;
+    }
+
+    fn vkDestroyImage(_: vk.Device, h: vk.Image, _: ?*const vk.AllocationCallbacks) callconv(.c) void {
+        const rec = current.imageRec(h);
+        if (!rec.alive) current.violations += 1;
+        rec.alive = false;
+    }
+
+    fn vkGetImageMemoryRequirements(_: vk.Device, h: vk.Image, out: *vk.MemoryRequirements) callconv(.c) void {
+        const rec = current.imageRec(h);
+        out.* = .{ .size = @as(u64, rec.width) * rec.height * 4, .alignment = 4096, .memoryTypeBits = 0b01 };
+    }
+
+    fn vkGetMemoryFdPropertiesKHR(_: vk.Device, handle_type: vk.Flags, fd: i32, out: *vk.MemoryFdPropertiesKHR) callconv(.c) vk.Result {
+        const self = current;
+        if (self.fails()) return .error_invalid_external_handle;
+        if (handle_type != vk.ExternalMemoryHandleType.dma_buf_bit_ext or fd < 0) self.violations += 1;
+        out.memoryTypeBits = 0b11;
+        return .success;
+    }
+
+    fn vkAllocateMemory(_: vk.Device, info: *const vk.MemoryAllocateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.DeviceMemory) callconv(.c) vk.Result {
+        const self = current;
+        // A failed allocation leaves the FD the caller's.
+        if (self.fails()) return .error_out_of_device_memory;
+        const import: *const vk.ImportMemoryFdInfoKHR = @ptrCast(@alignCast(info.pNext.?));
+        if (import.sType != .import_memory_fd_info_khr) self.violations += 1;
+        const dedicated: *const vk.MemoryDedicatedAllocateInfo = @ptrCast(@alignCast(import.pNext.?));
+        if (dedicated.sType != .memory_dedicated_allocate_info or dedicated.buffer != .null_handle) self.violations += 1;
+        self.memories[self.memory_count] = .{
+            .fd = import.fd,
+            .handle_type = import.handleType,
+            .dedicated_image = dedicated.image,
+            .size = info.allocationSize,
+            .mem_type = info.memoryTypeIndex,
+        };
+        out.* = @fromBackingInt(memory_base + self.memory_count);
+        self.memory_count += 1;
+        return .success;
+    }
+
+    fn vkFreeMemory(_: vk.Device, h: vk.DeviceMemory, _: ?*const vk.AllocationCallbacks) callconv(.c) void {
+        const rec = current.memoryRec(h);
+        if (!rec.alive) current.violations += 1;
+        rec.alive = false;
+        // The driver owns the FD of an import.
+        ext_import.closeFd(rec.fd);
+    }
+
+    fn vkBindImageMemory(_: vk.Device, img: vk.Image, mem: vk.DeviceMemory, offset: vk.DeviceSize) callconv(.c) vk.Result {
+        const self = current;
+        if (self.fails()) return .error_out_of_device_memory;
+        const rec = self.imageRec(img);
+        if (offset != 0 or rec.bound_memory != .null_handle) self.violations += 1;
+        rec.bound_memory = mem;
+        return .success;
+    }
+
+    fn vkCreateImageView(_: vk.Device, ci: *const vk.ImageViewCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.ImageView) callconv(.c) vk.Result {
+        const self = current;
+        if (self.fails()) return .error_out_of_device_memory;
+        if (ci.viewType != .@"2d" or ci.pNext != null or ci.subresourceRange.levelCount != 1 or ci.subresourceRange.layerCount != 1) {
+            self.violations += 1;
+        }
+        self.views[self.view_count] = .{
+            .image = ci.image,
+            .format = ci.format,
+            .aspect = ci.subresourceRange.aspectMask,
+            .components = ci.components,
+        };
+        out.* = @fromBackingInt(view_base + self.view_count);
+        self.view_count += 1;
+        return .success;
+    }
+
+    fn vkDestroyImageView(_: vk.Device, h: vk.ImageView, _: ?*const vk.AllocationCallbacks) callconv(.c) void {
+        const rec = current.viewRec(h);
+        if (!rec.alive) current.violations += 1;
+        rec.alive = false;
+    }
+
+    fn vkCreateSemaphore(_: vk.Device, _: *const vk.SemaphoreCreateInfo, _: ?*const vk.AllocationCallbacks, out: *vk.Semaphore) callconv(.c) vk.Result {
+        const self = current;
+        if (self.fails()) return .error_out_of_device_memory;
+        self.semaphores[self.semaphore_count] = .{};
+        out.* = @fromBackingInt(semaphore_base + self.semaphore_count);
+        self.semaphore_count += 1;
+        return .success;
+    }
+
+    fn vkDestroySemaphore(_: vk.Device, h: vk.Semaphore, _: ?*const vk.AllocationCallbacks) callconv(.c) void {
+        const rec = current.semaphoreRec(h);
+        if (!rec.alive) current.violations += 1;
+        rec.alive = false;
+    }
+
+    fn vkImportSemaphoreFdKHR(_: vk.Device, info: *const vk.ImportSemaphoreFdInfoKHR) callconv(.c) vk.Result {
+        const self = current;
+        // A failed import leaves the FD the caller's.
+        if (self.fails()) return .error_invalid_external_handle;
+        const rec = self.semaphoreRec(info.semaphore);
+        if (rec.imported or info.flags != vk.SemaphoreImport.temporary_bit or
+            info.handleType != vk.ExternalSemaphoreHandleType.sync_fd_bit or info.fd < 0)
+        {
+            self.violations += 1;
+        }
+        rec.imported = true;
+        // The driver takes the sync_file.
+        ext_import.closeFd(info.fd);
+        return .success;
+    }
+
+    fn exportFence(fd: i32) Error!?i32 {
+        const self = current;
+        self.fence_export_fds[self.fence_exports] = fd;
+        self.fence_exports += 1;
+        if (self.no_fences) return null;
+        // Any descriptor of its own does for a sync_file here.
+        return try ext_import.dupFdCloexec(fd);
+    }
+
+    /// A device with the DMA-BUF import extensions and no importable format: tests add those.
+    fn makeDevice(self: *ExtImportMock) device_mod.Device {
+        var disp: loader_mod.DeviceDispatch = undefined;
+        disp.vkCreateImage = vkCreateImage;
+        disp.vkDestroyImage = vkDestroyImage;
+        disp.vkGetImageMemoryRequirements = vkGetImageMemoryRequirements;
+        disp.vkGetMemoryFdPropertiesKHR = vkGetMemoryFdPropertiesKHR;
+        disp.vkAllocateMemory = vkAllocateMemory;
+        disp.vkFreeMemory = vkFreeMemory;
+        disp.vkBindImageMemory = vkBindImageMemory;
+        disp.vkCreateImageView = vkCreateImageView;
+        disp.vkDestroyImageView = vkDestroyImageView;
+        disp.vkCreateSemaphore = vkCreateSemaphore;
+        disp.vkDestroySemaphore = vkDestroySemaphore;
+        disp.vkImportSemaphoreFdKHR = vkImportSemaphoreFdKHR;
+
+        var mem_props = std.mem.zeroes(vk.PhysicalDeviceMemoryProperties);
+        mem_props.memoryTypeCount = 2;
+        mem_props.memoryTypes[0] = .{ .propertyFlags = vk.MemoryProperty.device_local_bit, .heapIndex = 0 };
+        mem_props.memoryTypes[1] = .{ .propertyFlags = vk.MemoryProperty.host_visible_bit, .heapIndex = 0 };
+        mem_props.memoryHeapCount = 1;
+
+        return .{
+            .phys = @ptrCast(self),
+            .handle = @ptrCast(self),
+            .disp = disp,
+            .graphics_queue_family = 0,
+            .graphics_queue = @ptrCast(self),
+            .props = std.mem.zeroes(vk.PhysicalDeviceProperties),
+            .mem_props = mem_props,
+            .has_swapchain = false,
+            .supports_a8 = true,
+            .unified_memory = false,
+            .max_image_size = 4096,
+            .has_external_memory_fd = true,
+            .has_external_memory_dma_buf = true,
+            .has_drm_format_modifier = true,
+            .has_external_semaphore_fd = true,
+            .has_queue_family_foreign = true,
+        };
+    }
+
+    fn importer(self: *ExtImportMock, dev: *const device_mod.Device) ext_import.Importer {
+        current = self;
+        return .{ .dev = dev, .export_fence = exportFence };
+    }
+};
+
+/// Descriptors to stand for DMA-BUFs: two pipes are two objects, and both ends of one pipe are
+/// two descriptors of one object.
+const TestFds = struct {
+    a: [2]i32,
+    b: [2]i32,
+
+    fn open() !TestFds {
+        var res: TestFds = undefined;
+        if (std.os.linux.errno(std.os.linux.pipe2(&res.a, .{ .CLOEXEC = true })) != .SUCCESS) return error.SkipZigTest;
+        if (std.os.linux.errno(std.os.linux.pipe2(&res.b, .{ .CLOEXEC = true })) != .SUCCESS) {
+            ext_import.closeFd(res.a[0]);
+            ext_import.closeFd(res.a[1]);
+            return error.SkipZigTest;
+        }
+        return res;
+    }
+
+    fn close(self: *const TestFds) void {
+        for ([_]i32{ self.a[0], self.a[1], self.b[0], self.b[1] }) |fd| ext_import.closeFd(fd);
+    }
+
+    fn isOpen(fd: i32) bool {
+        const F_GETFD: i32 = 1;
+        return std.os.linux.errno(std.os.linux.fcntl(fd, F_GETFD, @as(usize, 0))) == .SUCCESS;
+    }
+
+    fn openCount() usize {
+        var n: usize = 0;
+        var fd: i32 = 0;
+        while (fd < 512) : (fd += 1) n += @intFromBool(isOpen(fd));
+        return n;
+    }
+};
+
+fn nv12TestDesc(y_fd: i32, uv_fd: i32, modifier: u64) abi.DMABufDesc {
+    var d: abi.DMABufDesc = std.mem.zeroes(abi.DMABufDesc);
+    d.struct_size = @sizeOf(abi.DMABufDesc);
+    d.width = 64;
+    d.height = 36;
+    d.fourcc = abi.drm_format_nv12;
+    d.sync_file_fd = -1;
+    d.plane_count = 2;
+    d.planes[0] = .{ .fd = y_fd, .stride = 80, .offset = 0, .modifier = modifier };
+    d.planes[1] = .{ .fd = uv_fd, .stride = 96, .offset = 4096, .modifier = modifier };
+    return d;
+}
+
+fn expectEmptyBacking(b: *const ExternalBacking, token: u64) !void {
+    try testing.expectEqual(@as(u8, 0), b.image_count);
+    try testing.expectEqual(@as(u8, 0), b.mem_count);
+    try testing.expectEqual(@as(u8, 0), b.view_count);
+    try testing.expectEqual(@as(u8, 0), b.acquire_sem_count);
+    try testing.expectEqual(@as(u8, 0), b.plane_refs);
+    try testing.expectEqual(token, b.release_token);
+    for (b.images) |h| try testing.expectEqual(vk.Image.null_handle, h);
+    for (b.memories) |h| try testing.expectEqual(vk.DeviceMemory.null_handle, h);
+    for (b.views) |h| try testing.expectEqual(vk.ImageView.null_handle, h);
+    for (b.acquire_semaphores) |h| try testing.expectEqual(vk.Semaphore.null_handle, h);
+}
+
+const tiled_modifier: u64 = 0x0100_0000_0000_0002;
+
+test "importNV12 split_linear: an R8 and an R8G8 image, each with dedicated memory of its own" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var diag = Diag.none();
+    const fds = try TestFds.open();
+    defer fds.close();
+    const open_before = TestFds.openCount();
+
+    var mock: ExtImportMock = .{};
+    var dev = mock.makeDevice();
+    var mods = [_]u64{drm_format_mod_linear};
+    dev.nv12_modifiers = &mods;
+    dev.nv12_split_linear_supported = true;
+    dev.nv12_split_linear_max_w = 4096;
+    dev.nv12_split_linear_max_h = 4096;
+    const importer = mock.importer(&dev);
+
+    // One DMA-BUF object, given as two descriptors of it.
+    const desc = nv12TestDesc(fds.a[0], fds.a[1], drm_format_mod_linear);
+    var b: ExternalBacking = .{ .release_token = 5 };
+    try testing.expectEqual(Nv12ImportPath.split_linear, try importer.importNV12(&b, &desc, &diag));
+    try testing.expectEqual(@as(usize, 0), mock.violations);
+
+    // Two images: the Y plane as R8, and the CbCr plane as R8G8 at half the size, each a
+    // single-plane linear image with the layout of its own plane and nothing else.
+    try testing.expectEqual(@as(u8, 2), b.image_count);
+    try testing.expectEqual(@as(usize, 2), mock.image_count);
+    const y = mock.imageRec(b.images[0]);
+    const uv = mock.imageRec(b.images[1]);
+    try testing.expectEqual(vk.Format.r8_unorm, y.format);
+    try testing.expectEqual(@as(u32, 64), y.width);
+    try testing.expectEqual(@as(u32, 36), y.height);
+    try testing.expectEqual(@as(u64, 0), y.layouts[0].offset);
+    try testing.expectEqual(@as(u64, 80), y.layouts[0].rowPitch);
+    try testing.expectEqual(vk.Format.r8g8_unorm, uv.format);
+    try testing.expectEqual(@as(u32, 32), uv.width);
+    try testing.expectEqual(@as(u32, 18), uv.height);
+    try testing.expectEqual(@as(u64, 4096), uv.layouts[0].offset);
+    try testing.expectEqual(@as(u64, 96), uv.layouts[0].rowPitch);
+    for ([_]*const ExtImportMock.ImageRec{ y, uv }) |rec| {
+        try testing.expectEqual(vk.ImageTiling.drm_format_modifier_ext, rec.tiling);
+        try testing.expectEqual(drm_format_mod_linear, rec.modifier);
+        try testing.expectEqual(@as(u32, 1), rec.plane_count);
+        try testing.expectEqual(vk.ImageUsage.sampled_bit, rec.usage);
+        try testing.expectEqual(@as(vk.Flags, 0), rec.flags);
+        try testing.expectEqual(@as(u32, 0), rec.view_format_count);
+        try testing.expectEqual(vk.ExternalMemoryHandleType.dma_buf_bit_ext, rec.handle_types);
+        try testing.expectEqual(@as(u64, 0), rec.layouts[0].size);
+    }
+
+    // Two imports of the DMA-BUF, each dedicated to its own image and bound to it at 0, through
+    // a duplicate of the caller's descriptor: no memory serves two images.
+    try testing.expectEqual(@as(u8, 2), b.mem_count);
+    try testing.expectEqual(@as(usize, 2), mock.memory_count);
+    for (0..2) |i| {
+        const mem = mock.memoryRec(b.memories[i]);
+        try testing.expectEqual(b.images[i], mem.dedicated_image);
+        try testing.expectEqual(b.memories[i], mock.imageRec(b.images[i]).bound_memory);
+        try testing.expectEqual(vk.ExternalMemoryHandleType.dma_buf_bit_ext, mem.handle_type);
+        try testing.expectEqual(@as(u32, 0), mem.mem_type);
+        try testing.expect(mem.fd != desc.planes[i].fd);
+        try testing.expect(ext_import.fdsShareInode(mem.fd, desc.planes[i].fd));
+    }
+    try testing.expect(mock.memoryRec(b.memories[0]).fd != mock.memoryRec(b.memories[1]).fd);
+
+    // The Y view, then the CbCr view: each the whole of its image, unswizzled.
+    try testing.expectEqual(@as(u8, 2), b.view_count);
+    const y_view = mock.viewRec(b.views[0]);
+    const uv_view = mock.viewRec(b.views[1]);
+    try testing.expectEqual(b.images[0], y_view.image);
+    try testing.expectEqual(vk.Format.r8_unorm, y_view.format);
+    try testing.expectEqual(vk.ImageAspect.color_bit, y_view.aspect);
+    try testing.expectEqual(b.images[1], uv_view.image);
+    try testing.expectEqual(vk.Format.r8g8_unorm, uv_view.format);
+    try testing.expectEqual(vk.ImageAspect.color_bit, uv_view.aspect);
+    try testing.expectEqual(vk.ComponentSwizzle.identity, y_view.components.r);
+    try testing.expectEqual(vk.ComponentSwizzle.identity, uv_view.components.g);
+
+    // One object: its implicit fence once, from the first plane's descriptor.
+    try testing.expectEqual(@as(usize, 1), mock.fence_exports);
+    try testing.expectEqual(desc.planes[0].fd, mock.fence_export_fds[0]);
+    try testing.expectEqual(@as(u8, 1), b.acquire_sem_count);
+    try testing.expect(mock.semaphoreRec(b.acquire_semaphores[0]).imported);
+
+    // Nothing of the caller's was taken or changed.
+    try testing.expectEqual(@as(u64, 5), b.release_token);
+    try testing.expectEqual(@as(u8, 0), b.plane_refs);
+    for ([_]i32{ fds.a[0], fds.a[1], fds.b[0], fds.b[1] }) |fd| try testing.expect(TestFds.isOpen(fd));
+    try testing.expectEqual(open_before + 2, TestFds.openCount());
+
+    // Destroying the backing leaves nothing: no object, no descriptor but the caller's.
+    importer.destroyResources(&b);
+    try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+    try testing.expectEqual(@as(usize, 0), mock.violations);
+    try testing.expectEqual(open_before, TestFds.openCount());
+}
+
+test "importNV12 split_linear: planes in two DMA-BUF objects import each its own, with both fences" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var diag = Diag.none();
+    const fds = try TestFds.open();
+    defer fds.close();
+    const open_before = TestFds.openCount();
+
+    var mock: ExtImportMock = .{};
+    var dev = mock.makeDevice();
+    // A device that also has a linear two-plane import: two objects are split all the same.
+    var multi = [_]Nv12ModifierEntry{.{ .modifier = drm_format_mod_linear, .plane_count = 2, .max_width = 4096, .max_height = 4096 }};
+    var mods = [_]u64{drm_format_mod_linear};
+    dev.nv12_multi_plane_modifiers = &multi;
+    dev.nv12_modifiers = &mods;
+    dev.nv12_split_linear_supported = true;
+    dev.nv12_split_linear_max_w = 4096;
+    dev.nv12_split_linear_max_h = 4096;
+    const importer = mock.importer(&dev);
+
+    var desc = nv12TestDesc(fds.a[0], fds.b[0], drm_format_mod_linear);
+    desc.planes[1].offset = 0;
+    var b: ExternalBacking = .{};
+    try testing.expectEqual(Nv12ImportPath.split_linear, try importer.importNV12(&b, &desc, &diag));
+    try testing.expectEqual(@as(usize, 0), mock.violations);
+
+    try testing.expectEqual(@as(u8, 2), b.image_count);
+    try testing.expectEqual(@as(u8, 2), b.mem_count);
+    try testing.expectEqual(vk.Format.r8_unorm, mock.imageRec(b.images[0]).format);
+    try testing.expectEqual(vk.Format.r8g8_unorm, mock.imageRec(b.images[1]).format);
+    try testing.expectEqual(@as(u64, 0), mock.imageRec(b.images[1]).layouts[0].offset);
+    // Each image is bound to the object of its own plane.
+    const y_mem = mock.memoryRec(b.memories[0]);
+    const uv_mem = mock.memoryRec(b.memories[1]);
+    try testing.expect(ext_import.fdsShareInode(y_mem.fd, fds.a[0]));
+    try testing.expect(!ext_import.fdsShareInode(y_mem.fd, fds.b[0]));
+    try testing.expect(ext_import.fdsShareInode(uv_mem.fd, fds.b[0]));
+    try testing.expect(!ext_import.fdsShareInode(uv_mem.fd, fds.a[0]));
+    try testing.expectEqual(b.images[0], y_mem.dedicated_image);
+    try testing.expectEqual(b.images[1], uv_mem.dedicated_image);
+
+    // Two objects: the implicit fence of each, in the order of the planes.
+    try testing.expectEqual(@as(usize, 2), mock.fence_exports);
+    try testing.expectEqual(fds.a[0], mock.fence_export_fds[0]);
+    try testing.expectEqual(fds.b[0], mock.fence_export_fds[1]);
+    try testing.expectEqual(@as(u8, 2), b.acquire_sem_count);
+    try testing.expect(b.acquire_semaphores[0] != b.acquire_semaphores[1]);
+    try testing.expectEqual(open_before + 2, TestFds.openCount());
+
+    importer.destroyResources(&b);
+    try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+    try testing.expectEqual(open_before, TestFds.openCount());
+
+    // The same buffer in one object goes to the two-plane import of this device instead.
+    var mock2: ExtImportMock = .{};
+    const importer2 = mock2.importer(&dev);
+    const one = nv12TestDesc(fds.a[0], fds.a[1], drm_format_mod_linear);
+    var b2: ExternalBacking = .{};
+    try testing.expectEqual(Nv12ImportPath.multi_plane, try importer2.importNV12(&b2, &one, &diag));
+    try testing.expectEqual(@as(u8, 1), b2.image_count);
+    try testing.expectEqual(@as(usize, 1), mock2.fence_exports);
+    importer2.destroyResources(&b2);
+    try testing.expectEqual(@as(usize, 0), mock2.liveObjects());
+    try testing.expectEqual(open_before, TestFds.openCount());
+}
+
+test "importNV12 multi_plane: one two-plane image, one memory, a view of each plane" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var diag = Diag.none();
+    const fds = try TestFds.open();
+    defer fds.close();
+    const open_before = TestFds.openCount();
+
+    var mock: ExtImportMock = .{};
+    var dev = mock.makeDevice();
+    var multi = [_]Nv12ModifierEntry{.{ .modifier = tiled_modifier, .plane_count = 2, .max_width = 1024, .max_height = 512 }};
+    var mods = [_]u64{ tiled_modifier, drm_format_mod_linear };
+    dev.nv12_multi_plane_modifiers = &multi;
+    dev.nv12_modifiers = &mods;
+    dev.nv12_split_linear_supported = true;
+    dev.nv12_split_linear_max_w = 4096;
+    dev.nv12_split_linear_max_h = 4096;
+    const importer = mock.importer(&dev);
+
+    const desc = nv12TestDesc(fds.a[0], fds.a[1], tiled_modifier);
+    var b: ExternalBacking = .{ .release_token = 11 };
+    try testing.expectEqual(Nv12ImportPath.multi_plane, try importer.importNV12(&b, &desc, &diag));
+    try testing.expectEqual(@as(usize, 0), mock.violations);
+
+    // One image of both planes, laid out as the producer says, whose views may have the
+    // formats of its planes.
+    try testing.expectEqual(@as(u8, 1), b.image_count);
+    try testing.expectEqual(@as(usize, 1), mock.image_count);
+    const img = mock.imageRec(b.images[0]);
+    try testing.expectEqual(vk.Format.g8_b8r8_2plane_420_unorm, img.format);
+    try testing.expectEqual(@as(u32, 64), img.width);
+    try testing.expectEqual(@as(u32, 36), img.height);
+    try testing.expectEqual(vk.ImageTiling.drm_format_modifier_ext, img.tiling);
+    try testing.expectEqual(tiled_modifier, img.modifier);
+    try testing.expectEqual(@as(u32, 2), img.plane_count);
+    try testing.expectEqual(@as(u64, 0), img.layouts[0].offset);
+    try testing.expectEqual(@as(u64, 80), img.layouts[0].rowPitch);
+    try testing.expectEqual(@as(u64, 4096), img.layouts[1].offset);
+    try testing.expectEqual(@as(u64, 96), img.layouts[1].rowPitch);
+    try testing.expectEqual(vk.ImageUsage.sampled_bit, img.usage);
+    try testing.expectEqual(vk.ImageCreate.mutable_format_bit, img.flags);
+    try testing.expectEqual(@as(u32, 2), img.view_format_count);
+    try testing.expectEqual(vk.Format.r8_unorm, img.view_formats[0]);
+    try testing.expectEqual(vk.Format.r8g8_unorm, img.view_formats[1]);
+    try testing.expectEqual(vk.ExternalMemoryHandleType.dma_buf_bit_ext, img.handle_types);
+
+    // One dedicated memory, of the one object.
+    try testing.expectEqual(@as(u8, 1), b.mem_count);
+    try testing.expectEqual(@as(usize, 1), mock.memory_count);
+    const mem = mock.memoryRec(b.memories[0]);
+    try testing.expectEqual(b.images[0], mem.dedicated_image);
+    try testing.expectEqual(b.memories[0], img.bound_memory);
+    try testing.expect(mem.fd != fds.a[0] and ext_import.fdsShareInode(mem.fd, fds.a[0]));
+
+    // The Y view is plane 0 as R8, the CbCr view plane 1 as R8G8, both of the one image.
+    try testing.expectEqual(@as(u8, 2), b.view_count);
+    const y_view = mock.viewRec(b.views[0]);
+    const uv_view = mock.viewRec(b.views[1]);
+    try testing.expectEqual(b.images[0], y_view.image);
+    try testing.expectEqual(vk.Format.r8_unorm, y_view.format);
+    try testing.expectEqual(vk.ImageAspect.plane_0_bit, y_view.aspect);
+    try testing.expectEqual(b.images[0], uv_view.image);
+    try testing.expectEqual(vk.Format.r8g8_unorm, uv_view.format);
+    try testing.expectEqual(vk.ImageAspect.plane_1_bit, uv_view.aspect);
+
+    try testing.expectEqual(@as(usize, 1), mock.fence_exports);
+    try testing.expectEqual(@as(u8, 1), b.acquire_sem_count);
+    importer.destroyResources(&b);
+    try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+    try testing.expectEqual(open_before, TestFds.openCount());
+
+    // What this path refuses, before it asks anything of Vulkan.
+    const Refused = struct {
+        fn expect(imp: ext_import.Importer, m: *ExtImportMock, d: *const abi.DMABufDesc, want: Error) !void {
+            var dg = Diag.none();
+            var bb: ExternalBacking = .{ .release_token = 3 };
+            const calls = m.api_calls;
+            try testing.expectError(want, imp.importNV12(&bb, d, &dg));
+            try testing.expectEqual(calls, m.api_calls);
+            try expectEmptyBacking(&bb, 3);
+        }
+    };
+    // Planes in two objects cannot be one image; no modifier but linear is split.
+    try Refused.expect(importer, &mock, &nv12TestDesc(fds.a[0], fds.b[0], tiled_modifier), error.Unsupported);
+    // As many memory planes as the modifier defines.
+    {
+        var d = nv12TestDesc(fds.a[0], fds.a[1], tiled_modifier);
+        d.plane_count = 3;
+        d.planes[2] = .{ .fd = fds.a[0], .stride = 16, .offset = 8192, .modifier = tiled_modifier };
+        try Refused.expect(importer, &mock, &d, error.InvalidArgument);
+    }
+    // Within the size the device told for the modifier.
+    {
+        var d = nv12TestDesc(fds.a[0], fds.a[1], tiled_modifier);
+        d.width = 1026;
+        d.planes[0].stride = 1026;
+        d.planes[1].stride = 1026;
+        try Refused.expect(importer, &mock, &d, error.InvalidArgument);
+        d.width = 64;
+        d.height = 514;
+        try Refused.expect(importer, &mock, &d, error.InvalidArgument);
+    }
+    // A modifier the device imports no NV12 with.
+    try Refused.expect(importer, &mock, &nv12TestDesc(fds.a[0], fds.a[1], 0x0100_0000_0000_0009), error.Unsupported);
+    // A linear buffer of three planes is not what the split imports.
+    {
+        var d = nv12TestDesc(fds.a[0], fds.a[1], drm_format_mod_linear);
+        d.plane_count = 3;
+        d.planes[2] = .{ .fd = fds.a[0], .stride = 16, .offset = 8192, .modifier = drm_format_mod_linear };
+        try Refused.expect(importer, &mock, &d, error.InvalidArgument);
+    }
+    // Larger than the split takes.
+    {
+        dev.nv12_split_linear_max_w = 32;
+        defer dev.nv12_split_linear_max_w = 4096;
+        try Refused.expect(importer, &mock, &nv12TestDesc(fds.a[0], fds.a[1], drm_format_mod_linear), error.InvalidArgument);
+    }
+    // A descriptor that fails validation.
+    {
+        var d = nv12TestDesc(fds.a[0], fds.a[1], tiled_modifier);
+        d.width = 63;
+        try Refused.expect(importer, &mock, &d, error.InvalidArgument);
+    }
+    try testing.expectEqual(open_before, TestFds.openCount());
+}
+
+test "importNV12 fences: the caller's sync_file instead of the implicit ones, and none where there are none" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var diag = Diag.none();
+    const fds = try TestFds.open();
+    defer fds.close();
+    const open_before = TestFds.openCount();
+
+    var mock: ExtImportMock = .{};
+    var dev = mock.makeDevice();
+    var mods = [_]u64{drm_format_mod_linear};
+    dev.nv12_modifiers = &mods;
+    dev.nv12_split_linear_supported = true;
+    dev.nv12_split_linear_max_w = 4096;
+    dev.nv12_split_linear_max_h = 4096;
+    const importer = mock.importer(&dev);
+
+    // A sync_file of the caller's: one semaphore of a duplicate of it, even for two objects,
+    // and no implicit fence is asked for.
+    {
+        var desc = nv12TestDesc(fds.a[0], fds.b[0], drm_format_mod_linear);
+        desc.sync_file_fd = fds.b[1];
+        var b: ExternalBacking = .{};
+        _ = try importer.importNV12(&b, &desc, &diag);
+        try testing.expectEqual(@as(usize, 0), mock.fence_exports);
+        try testing.expectEqual(@as(u8, 1), b.acquire_sem_count);
+        try testing.expect(mock.semaphoreRec(b.acquire_semaphores[0]).imported);
+        try testing.expect(TestFds.isOpen(fds.b[1]));
+        // The driver took the duplicate: only the two memory imports are open besides.
+        try testing.expectEqual(open_before + 2, TestFds.openCount());
+        importer.destroyResources(&b);
+        try testing.expectEqual(open_before, TestFds.openCount());
+    }
+
+    // No fence to be had: nothing to wait for, and no semaphore left behind.
+    {
+        mock.no_fences = true;
+        defer mock.no_fences = false;
+        const sems_before = mock.semaphore_count;
+        const desc = nv12TestDesc(fds.a[0], fds.b[0], drm_format_mod_linear);
+        var b: ExternalBacking = .{};
+        _ = try importer.importNV12(&b, &desc, &diag);
+        try testing.expectEqual(@as(usize, 2), mock.fence_exports);
+        try testing.expectEqual(@as(u8, 0), b.acquire_sem_count);
+        try testing.expectEqual(sems_before, mock.semaphore_count);
+        importer.destroyResources(&b);
+    }
+
+    // A device that imports no sync_file: a sync_file of the caller's is refused, and without
+    // one the import waits for nothing and asks for no fence.
+    {
+        dev.has_external_semaphore_fd = false;
+        defer dev.has_external_semaphore_fd = true;
+        const exports_before = mock.fence_exports;
+        var desc = nv12TestDesc(fds.a[0], fds.a[1], drm_format_mod_linear);
+        desc.sync_file_fd = fds.b[1];
+        var b: ExternalBacking = .{};
+        const calls = mock.api_calls;
+        try testing.expectError(error.Unsupported, importer.importNV12(&b, &desc, &diag));
+        try testing.expectEqual(calls, mock.api_calls);
+        try expectEmptyBacking(&b, 0);
+
+        desc.sync_file_fd = -1;
+        _ = try importer.importNV12(&b, &desc, &diag);
+        try testing.expectEqual(exports_before, mock.fence_exports);
+        try testing.expectEqual(@as(u8, 0), b.acquire_sem_count);
+        importer.destroyResources(&b);
+    }
+
+    // A device that imports no NV12 at all.
+    {
+        dev.nv12_modifiers = &.{};
+        defer dev.nv12_modifiers = &mods;
+        var b: ExternalBacking = .{ .release_token = 8 };
+        const calls = mock.api_calls;
+        try testing.expectError(error.Unsupported, importer.importNV12(&b, &nv12TestDesc(fds.a[0], fds.a[1], drm_format_mod_linear), &diag));
+        try testing.expectEqual(calls, mock.api_calls);
+        try expectEmptyBacking(&b, 8);
+    }
+
+    try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+    try testing.expectEqual(@as(usize, 0), mock.violations);
+    try testing.expectEqual(open_before, TestFds.openCount());
+}
+
+test "importNV12: any Vulkan call failing leaves no object, no descriptor and an empty backing" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const fds = try TestFds.open();
+    defer fds.close();
+    const open_before = TestFds.openCount();
+
+    const Case = struct { modifier: u64, uv_fd: i32, sync_fd: i32, path: Nv12ImportPath, calls: usize };
+    const cases = [_]Case{
+        // One object, split: 2 x (image, fd properties, allocate, bind), 2 views, 1 fence x
+        // (semaphore, import).
+        .{ .modifier = drm_format_mod_linear, .uv_fd = fds.a[1], .sync_fd = -1, .path = .split_linear, .calls = 12 },
+        // Two objects, split: a second fence.
+        .{ .modifier = drm_format_mod_linear, .uv_fd = fds.b[0], .sync_fd = -1, .path = .split_linear, .calls = 14 },
+        // Two objects and a sync_file of the caller's.
+        .{ .modifier = drm_format_mod_linear, .uv_fd = fds.b[0], .sync_fd = fds.b[1], .path = .split_linear, .calls = 12 },
+        // One two-plane image: (image, fd properties, allocate, bind), 2 views, 1 fence.
+        .{ .modifier = tiled_modifier, .uv_fd = fds.a[1], .sync_fd = -1, .path = .multi_plane, .calls = 8 },
+    };
+    for (cases) |c| {
+        var desc = nv12TestDesc(fds.a[0], c.uv_fd, c.modifier);
+        desc.sync_file_fd = c.sync_fd;
+
+        var fail_on: usize = 1;
+        while (true) : (fail_on += 1) {
+            var mock: ExtImportMock = .{ .fail_on_call = fail_on };
+            var dev = mock.makeDevice();
+            var multi = [_]Nv12ModifierEntry{.{ .modifier = tiled_modifier, .plane_count = 2, .max_width = 4096, .max_height = 4096 }};
+            var mods = [_]u64{ tiled_modifier, drm_format_mod_linear };
+            dev.nv12_multi_plane_modifiers = &multi;
+            dev.nv12_modifiers = &mods;
+            dev.nv12_split_linear_supported = true;
+            dev.nv12_split_linear_max_w = 4096;
+            dev.nv12_split_linear_max_h = 4096;
+            const importer = mock.importer(&dev);
+
+            var diag = Diag.none();
+            var b: ExternalBacking = .{ .release_token = 21 };
+            if (importer.importNV12(&b, &desc, &diag)) |path| {
+                // Past the last call that can fail.
+                try testing.expectEqual(c.path, path);
+                try testing.expectEqual(c.calls + 1, fail_on);
+                try testing.expectEqual(c.calls, mock.api_calls);
+                importer.destroyResources(&b);
+                try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+                try testing.expectEqual(@as(usize, 0), mock.violations);
+                try testing.expectEqual(open_before, TestFds.openCount());
+                break;
+            } else |err| {
+                try testing.expect(err == error.OutOfMemory or err == error.InvalidArgument);
+                try testing.expectEqual(fail_on, mock.api_calls);
+                // Everything made before the failure is destroyed, once; the duplicated
+                // descriptors are closed, whether Vulkan had taken them or not; the caller's are
+                // open; and the backing is as it came in, token and all.
+                try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+                try testing.expectEqual(@as(usize, 0), mock.violations);
+                try testing.expectEqual(open_before, TestFds.openCount());
+                try expectEmptyBacking(&b, 21);
+            }
+            try testing.expect(fail_on <= 32);
+        }
+    }
+    for ([_]i32{ fds.a[0], fds.a[1], fds.b[0], fds.b[1] }) |fd| try testing.expect(TestFds.isOpen(fd));
+}
+
+test "importRGBA: one image over one DMA-BUF object, as before the backings were shared" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const fds = try TestFds.open();
+    defer fds.close();
+    const open_before = TestFds.openCount();
+
+    var rgba_mods = [_]device_mod.DrmModifierEntry{
+        .{ .fourcc = abi.drm_format_xrgb8888, .modifier = 0, .plane_count = 1, .max_width = 4096, .max_height = 4096, .transfer_max_width = 2048, .transfer_max_height = 2048 },
+        .{ .fourcc = abi.drm_format_abgr8888, .modifier = tiled_modifier, .plane_count = 2, .max_width = 4096, .max_height = 4096, .transfer_max_width = 0, .transfer_max_height = 0 },
+    };
+    var desc: abi.DMABufDesc = std.mem.zeroes(abi.DMABufDesc);
+    desc.struct_size = @sizeOf(abi.DMABufDesc);
+    desc.width = 64;
+    desc.height = 36;
+    desc.fourcc = abi.drm_format_xrgb8888;
+    desc.sync_file_fd = -1;
+    desc.plane_count = 1;
+    desc.planes[0] = .{ .fd = fds.a[0], .stride = 272, .offset = 128, .modifier = 0 };
+
+    // XRGB8888, linear: B8G8R8A8 with readback, alpha forced to one in the view.
+    {
+        var mock: ExtImportMock = .{};
+        var dev = mock.makeDevice();
+        dev.drm_modifiers = &rgba_mods;
+        const importer = mock.importer(&dev);
+        var diag = Diag.none();
+        var b: ExternalBacking = .{ .release_token = 2 };
+        const res = try importer.importRGBA(&b, &desc, &diag);
+        try testing.expectEqual(vk.Format.b8g8r8a8_unorm, res.vk_format);
+        try testing.expect(res.opaque_alpha);
+        try testing.expect(res.supports_transfer_src);
+        try testing.expectEqual(@as(u8, 1), b.image_count);
+        try testing.expectEqual(@as(u8, 1), b.mem_count);
+        try testing.expectEqual(@as(u8, 1), b.view_count);
+        try testing.expectEqual(@as(u8, 1), b.acquire_sem_count);
+        const img = mock.imageRec(b.images[0]);
+        try testing.expectEqual(vk.Format.b8g8r8a8_unorm, img.format);
+        try testing.expectEqual(vk.ImageUsage.sampled_bit | vk.ImageUsage.transfer_src_bit, img.usage);
+        try testing.expectEqual(@as(vk.Flags, 0), img.flags);
+        try testing.expectEqual(@as(u32, 0), img.view_format_count);
+        try testing.expectEqual(@as(u32, 1), img.plane_count);
+        try testing.expectEqual(@as(u64, 128), img.layouts[0].offset);
+        try testing.expectEqual(@as(u64, 272), img.layouts[0].rowPitch);
+        try testing.expectEqual(b.images[0], mock.memoryRec(b.memories[0]).dedicated_image);
+        const view = mock.viewRec(b.views[0]);
+        try testing.expectEqual(vk.ImageAspect.color_bit, view.aspect);
+        try testing.expectEqual(vk.ComponentSwizzle.one, view.components.a);
+        try testing.expectEqual(@as(usize, 1), mock.fence_exports);
+        try testing.expectEqual(@as(usize, 0), mock.violations);
+        importer.destroyResources(&b);
+        try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+        try testing.expectEqual(open_before, TestFds.openCount());
+    }
+
+    // ABGR8888 with a two-plane modifier: both memory planes in one image, no readback, and a
+    // second object refused.
+    {
+        var mock: ExtImportMock = .{};
+        var dev = mock.makeDevice();
+        dev.drm_modifiers = &rgba_mods;
+        const importer = mock.importer(&dev);
+        var diag = Diag.none();
+        var d = desc;
+        d.fourcc = abi.drm_format_abgr8888;
+        d.plane_count = 2;
+        d.planes[0].modifier = tiled_modifier;
+        d.planes[1] = .{ .fd = fds.a[1], .stride = 32, .offset = 16384, .modifier = tiled_modifier };
+        var b: ExternalBacking = .{};
+        const res = try importer.importRGBA(&b, &d, &diag);
+        try testing.expectEqual(vk.Format.r8g8b8a8_unorm, res.vk_format);
+        try testing.expect(!res.opaque_alpha and !res.supports_transfer_src);
+        const img = mock.imageRec(b.images[0]);
+        try testing.expectEqual(vk.ImageUsage.sampled_bit, img.usage);
+        try testing.expectEqual(@as(u32, 2), img.plane_count);
+        try testing.expectEqual(@as(u64, 16384), img.layouts[1].offset);
+        try testing.expectEqual(vk.ComponentSwizzle.identity, mock.viewRec(b.views[0]).components.a);
+        importer.destroyResources(&b);
+
+        d.planes[1].fd = fds.b[0];
+        var b2: ExternalBacking = .{ .release_token = 4 };
+        const calls = mock.api_calls;
+        try testing.expectError(error.Unsupported, importer.importRGBA(&b2, &d, &diag));
+        try testing.expectEqual(calls, mock.api_calls);
+        try expectEmptyBacking(&b2, 4);
+        // DRM_FORMAT_NV12 is never a single-plane import.
+        d = nv12TestDesc(fds.a[0], fds.a[1], 0);
+        try testing.expectError(error.Unsupported, importer.importRGBA(&b2, &d, &diag));
+        try testing.expectEqual(calls, mock.api_calls);
+        try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+    }
+
+    // Any call failing: (image, fd properties, allocate, bind), a view, a fence x (semaphore,
+    // import).
+    var fail_on: usize = 1;
+    while (true) : (fail_on += 1) {
+        var mock: ExtImportMock = .{ .fail_on_call = fail_on };
+        var dev = mock.makeDevice();
+        dev.drm_modifiers = &rgba_mods;
+        const importer = mock.importer(&dev);
+        var diag = Diag.none();
+        var b: ExternalBacking = .{ .release_token = 6 };
+        if (importer.importRGBA(&b, &desc, &diag)) |_| {
+            try testing.expectEqual(@as(usize, 8), fail_on);
+            importer.destroyResources(&b);
+            try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+            try testing.expectEqual(open_before, TestFds.openCount());
+            break;
+        } else |_| {
+            try testing.expectEqual(@as(usize, 0), mock.liveObjects());
+            try testing.expectEqual(@as(usize, 0), mock.violations);
+            try testing.expectEqual(open_before, TestFds.openCount());
+            try expectEmptyBacking(&b, 6);
+        }
+        try testing.expect(fail_on <= 16);
+    }
+}
