@@ -505,8 +505,8 @@ func TestUnderlayLocalClip(t *testing.T) {
 		{"partial", image.Rect(0, 100, 300, 1000), true, _D2D_RECT_F{Left: 0, Top: 50, Right: 200, Bottom: 300}},
 		{"outside", image.Rect(600, 0, 700, 100), true, _D2D_RECT_F{}},
 	} {
-		if got := underlayLocalClip(b, tc.clip, tc.visible); got != tc.want {
-			t.Errorf("%s: underlayLocalClip = %+v, want %+v", tc.name, got, tc.want)
+		if got := computeUnderlayGeometry(b, tc.clip, tc.visible).hostClip; got != tc.want {
+			t.Errorf("%s: the host's clip = %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
 }

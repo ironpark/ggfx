@@ -1074,6 +1074,14 @@ type _ID3D11DeviceContext_Vtbl struct {
 	FinishCommandList                         uintptr
 }
 
+// ClearRenderTargetView fills the whole render target with colorRGBA.
+func (i *_ID3D11DeviceContext) ClearRenderTargetView(pRenderTargetView *_ID3D11RenderTargetView, colorRGBA *[4]float32) {
+	_, _, _ = syscall.Syscall(i.vtbl.ClearRenderTargetView, 3, uintptr(unsafe.Pointer(i)),
+		uintptr(unsafe.Pointer(pRenderTargetView)), uintptr(unsafe.Pointer(colorRGBA)))
+	runtime.KeepAlive(pRenderTargetView)
+	runtime.KeepAlive(colorRGBA)
+}
+
 func (i *_ID3D11DeviceContext) ClearState() {
 	_, _, _ = syscall.Syscall(i.vtbl.ClearState, 1, uintptr(unsafe.Pointer(i)),
 		0, 0)

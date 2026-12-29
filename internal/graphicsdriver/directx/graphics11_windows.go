@@ -158,6 +158,13 @@ type graphics11 struct {
 	retiredExternal     []*extRecord11
 	extDispatcher       graphicsdriver.ExternalReleaseDispatcher
 
+	// bgPainter paints the backgrounds of the surfaces' underlay visuals, on the host's threads. It is
+	// set once, before any surface exists, and closed by Close. liveTrees are the DirectComposition
+	// trees of all the surfaces that are not disposed, including those without a screen image, which
+	// surfaces does not hold.
+	bgPainter dcompSolidPainter
+	liveTrees dcompTreeSet
+
 	closed       bool
 	closedAtomic atomic.Bool
 }
@@ -309,6 +316,9 @@ func newGraphics11(useWARP bool, useDebugLayer bool) (gr11 *graphics11, ferr err
 	if useWARP {
 		driverType = _D3D_DRIVER_TYPE_WARP
 	}
+	// The painter creates its own device when a host first asks for a background, and knows nothing
+	// of g but the kind of its device.
+	g.bgPainter = newDCompSolidPainter11(driverType)
 
 	var flags _D3D11_CREATE_DEVICE_FLAG
 	if useDebugLayer {
@@ -570,6 +580,16 @@ func (g *graphics11) Close() error {
 	g.closed = true
 	g.closedAtomic.Store(true)
 
+	// No background is painted from here on, whichever way Close returns. The painter's device is
+	// its own, so it does not matter what g's GPU work is up to.
+	if g.bgPainter != nil {
+		g.bgPainter.close()
+	}
+	var hooks *syncHooks
+	if g.graphicsInfra != nil {
+		hooks = &g.graphicsInfra.hooks
+	}
+
 	var errs []error
 	hasExternal := len(g.liveExternal) > 0 || len(g.retiredExternal) > 0 || g.extWaitSubmitted
 	if hasExternal && g.device != nil && g.deviceContext != nil {
@@ -583,6 +603,8 @@ func (g *graphics11) Close() error {
 			// deliver remaining onRelease callbacks outside any lock.
 			cbs := g.drainExternalResources(false)
 			g.extDispatcher.Dispatch(cbs)
+			// The trees are no GPU resources: releasing them only takes the windows' contents away.
+			g.liveTrees.close(hooks)
 			return errors.Join(errs...)
 		}
 	}
@@ -591,6 +613,8 @@ func (g *graphics11) Close() error {
 		s.Dispose()
 	}
 	g.surfaces = nil
+	// The surfaces without a screen image are not among g.surfaces, but have their trees all the same.
+	g.liveTrees.close(hooks)
 	g.tmpSwapChains = nil
 	g.tmpPresentSurfaces = nil
 
@@ -833,10 +857,21 @@ func (g *graphics11) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphics
 	if err != nil {
 		return nil, err
 	}
+	if !g.liveTrees.add(tree) {
+		if tree != nil {
+			tree.release()
+		}
+		return nil, errors.New("directx: the graphics is closed")
+	}
 	return &surface11{
-		compositionHost: compositionHost{tree: tree, hooks: &g.graphicsInfra.hooks},
-		graphics:        g,
-		window:          w,
+		compositionHost: compositionHost{
+			tree:      tree,
+			hooks:     &g.graphicsInfra.hooks,
+			painter:   g.bgPainter,
+			liveTrees: &g.liveTrees,
+		},
+		graphics: g,
+		window:   w,
 	}, nil
 }
 

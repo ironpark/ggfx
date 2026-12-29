@@ -350,6 +350,13 @@ type graphics12 struct {
 	retiredExternal      []*extRecord12
 	extDispatcher        graphicsdriver.ExternalReleaseDispatcher
 
+	// bgPainter paints the backgrounds of the surfaces' underlay visuals, on the host's threads. It is
+	// set once, before any surface exists, and closed by Close. liveTrees are the DirectComposition
+	// trees of all the surfaces that are not disposed, including those without a screen image, which
+	// surfaces does not hold.
+	bgPainter dcompSolidPainter
+	liveTrees dcompTreeSet
+
 	closed       bool
 	closedAtomic atomic.Bool
 }
@@ -467,6 +474,14 @@ func (g *graphics12) initializeDesktop(useWARP bool, useDebugLayer bool, useDRED
 		settings.Release()
 		g.dredEnabled = true
 	}
+
+	// The painter of the underlays' backgrounds creates a Direct3D 11 device of its own when a host
+	// first asks for a background, and knows nothing of g but the kind of its device.
+	driverType := _D3D_DRIVER_TYPE_HARDWARE
+	if useWARP {
+		driverType = _D3D_DRIVER_TYPE_WARP
+	}
+	g.bgPainter = newDCompSolidPainter11(driverType)
 
 	f, err := _CreateDXGIFactory()
 	if err != nil {
@@ -768,6 +783,16 @@ func (g *graphics12) Close() error {
 	g.closed = true
 	g.closedAtomic.Store(true)
 
+	// No background is painted from here on, whichever way Close returns. The painter's device is
+	// its own, so it does not matter what g's GPU work is up to.
+	if g.bgPainter != nil {
+		g.bgPainter.close()
+	}
+	var hooks *syncHooks
+	if g.graphicsInfra != nil {
+		hooks = &g.graphicsInfra.hooks
+	}
+
 	var errs []error
 	if g.drawCommandList != nil && g.commandQueue != nil && g.fences[g.frameIndex] != nil && g.fenceWaitEvent != 0 {
 		if g.extWaitSubmitted || len(g.pendingExtFenceWaits) > 0 {
@@ -788,6 +813,8 @@ func (g *graphics12) Close() error {
 				// but dispatch all remaining external release callbacks outside any lock.
 				cbs := g.drainExternalResources(false)
 				g.extDispatcher.Dispatch(cbs)
+				// The trees are no GPU resources: releasing them only takes the windows' contents away.
+				g.liveTrees.close(hooks)
 				return errors.Join(errs...)
 			}
 		} else if err := g.finishGPUWork(false); err != nil {
@@ -799,6 +826,7 @@ func (g *graphics12) Close() error {
 			if !g.isDeviceRemoved(err) && g.signalAndWait() != nil {
 				cbs := g.drainExternalResources(false)
 				g.extDispatcher.Dispatch(cbs)
+				g.liveTrees.close(hooks)
 				return errors.Join(errs...)
 			}
 		}
@@ -839,6 +867,8 @@ func (g *graphics12) Close() error {
 	g.tmpSwapChains = nil
 	g.tmpPresentSurfaces = nil
 	g.tmpPresentBarriers = nil
+	// The trees of all the surfaces go now, with or without a screen image, disposed later or never.
+	g.liveTrees.close(hooks)
 
 	g.releaseMembers()
 
@@ -1067,10 +1097,21 @@ func (g *graphics12) NewSurface(desc graphicsdriver.SurfaceDescriptor) (graphics
 	if err != nil {
 		return nil, err
 	}
+	if !g.liveTrees.add(tree) {
+		if tree != nil {
+			tree.release()
+		}
+		return nil, errors.New("directx: the graphics is closed")
+	}
 	return &surface12{
-		compositionHost: compositionHost{tree: tree, hooks: &g.graphicsInfra.hooks},
-		graphics:        g,
-		window:          w,
+		compositionHost: compositionHost{
+			tree:      tree,
+			hooks:     &g.graphicsInfra.hooks,
+			painter:   g.bgPainter,
+			liveTrees: &g.liveTrees,
+		},
+		graphics: g,
+		window:   w,
 	}, nil
 }
 
