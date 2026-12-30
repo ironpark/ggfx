@@ -1,5 +1,10 @@
 # ggfx
 
+> **Moved:** This repository has moved to **[github.com/ggstaxx/ggfx](https://github.com/ggstaxx/ggfx)**.
+>
+> Development and new releases (`v0.23.0+`) continue at `github.com/ggstaxx/ggfx`.
+> This repository is archived as read-only so existing references to `github.com/ironpark/ggfx@v0.22.0` and earlier remain intact.
+
 ggfx is the renderer of [ggui](https://github.com/ironpark/ggui): it draws
 images, shaders and vectors on the GPU and presents them on surfaces that a
 window system owns. It began as a fork of
